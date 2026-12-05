@@ -741,8 +741,11 @@ def _codex_binary_supports_oar(
         available = False
     if deadline is not None:
         deadline.remaining()
-    with _OAR_CODEX_BINARY_CACHE_LOCK:
-        _OAR_CODEX_BINARY_CACHE[cache_key] = available
+    # A restarting host or an unavailable installation can recover without
+    # changing the executable. Retry that probe on the next session.
+    if available:
+        with _OAR_CODEX_BINARY_CACHE_LOCK:
+            _OAR_CODEX_BINARY_CACHE[cache_key] = True
     return available
 
 

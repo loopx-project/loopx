@@ -1372,12 +1372,12 @@ class CodexChatAgentSession:
                 self._response_waiters.pop(request_id, None)
 
     def compact_history(self, *, check: Callable[[], None] | None = None) -> int | None:
+        self._primed_turn_prompt_mode = None
         if self._oar_session_key is not None:
             from .chat.oar_codex_chat import compact_oar_codex_chat
 
-            return compact_oar_codex_chat(self)
+            return compact_oar_codex_chat(self, check=check)
         from .capabilities.native_chat.codex_adapter import compact_native_history
-        self._primed_turn_prompt_mode = None
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,

@@ -6,6 +6,7 @@ import base64
 from contextlib import closing, contextmanager, nullcontext
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -291,6 +292,27 @@ def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
     assert is_ordinary_oar_codex_chat_eligible(**base) is False  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("kind", ["completed", "rejected", "failed", "aborted", "unconfirmed"])
+def test_oar_codex_compaction_requires_native_completion(tmp_path, kind):
+    checks = []
+
+    def compact(key, *, timeout_ms):
+        assert key == "bound-key"
+        return {"session_key": key, "outcome": {"kind": kind}}
+
+    session = CodexChatAgentSession(
+        process=None, messages=queue.Queue(), thread_id="native-thread", work_dir=tmp_path,
+        _oar_client=SimpleNamespace(compact=compact), _oar_session_key="bound-key",
+    )
+    if kind == "completed":
+        # The completion frame does not report available context tokens.
+        assert session.compact_history(check=lambda: checks.append("checked")) is None
+    else:
+        with pytest.raises(CodexChatAgentError, match="compaction"):
+            session.compact_history(check=lambda: checks.append("checked"))
+    assert checks == ["checked", "checked"]
+
+
 def test_oar_codex_chat_reports_only_current_turn_envelope_intents(tmp_path: Path) -> None:
     client = _scripted_client(tmp_path)
     packet = {"message": "Understood.", "context_handoff": {"agent_id": "test-agent"}}
@@ -489,6 +511,42 @@ def test_default_oar_goal_worker_dispatches_a_workspace_scoped_turn(tmp_path, mo
     mismatch = subprocess.run([*argv, "--runtime", "codex"], capture_output=True, text=True, timeout=20)
     assert mismatch.returncode == 1 and "belongs to 'opencode'" in mismatch.stdout
     assert json.loads(state_file.read_text())["nativeSessionId"] == result["sessionId"]
+
+
+@pytest.mark.parametrize("probe_failure", ["transport", "unavailable"])
+def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, monkeypatch, probe_failure):
+    from loopx.control_plane.turn_driver import codex_cli
+
+    executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "native.jsonl")
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setattr(codex_cli, "_looks_like_python_shim", lambda _binary: False)
+    client = OarSessionClient(runtime_dir=tmp_path / "oar")
+    monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
+    real_probe = client.probe_runtime
+    attempts = []
+
+    def probe(*args, **kwargs):
+        attempts.append(kwargs["executable_path"])
+        if len(attempts) == 1:
+            if probe_failure == "transport":
+                raise OarHostError("host_unavailable", "test host restarting", failure_kind="transport_lost")
+            return {"available": False}
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_runtime", probe)
+    try:
+        for expected_shared in (False, True, True):
+            session = CodexChatAgentSession.start(
+                codex_bin=str(executable), work_dir=tmp_path, goal_id=None, objective="Ordinary chat",
+            )
+            try:
+                assert (session._oar_session_key is not None) == expected_shared
+            finally:
+                session.close()
+        assert attempts == [str(executable)] * 2
+    finally:
+        client.shutdown()
+        client.close_transport()
 
 
 @pytest.mark.parametrize("home_variable", [None, "CODEX_HOME", "LOOPX_CHAT_CODEX_HOME"])
