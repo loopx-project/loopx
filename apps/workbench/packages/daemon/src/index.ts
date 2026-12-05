@@ -48,6 +48,9 @@ async function main(): Promise<void> {
   adoptLegacyEnv();
   loadDotEnv();
   adoptLegacyEnv();
+  if (process.env.LOOCHAT_LOOPX_STATUS_URL) {
+    console.warn('LOOCHAT_LOOPX_STATUS_URL is deprecated and ignored. Set LOOCHAT_LOOPX_CORE_URL for all Core routes.');
+  }
   // Launch authority belongs to this daemon, never to agent/tool children.
   const lifecycleSocket = process.env.LOOCHAT_LIFECYCLE_SOCKET;
   delete process.env.LOOCHAT_LIFECYCLE_SOCKET;
