@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
+import { acceptRouterBatch } from './fixtures/router-signal-receiver.js';
 import { PushService } from '../src/push.js';
 import { Store, urgencyOf } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -1132,7 +1133,12 @@ test('first topic signal goes to Router; after subscribe and delegate later repl
   const h = await setup();
   const data = h.file('lark-channel.json', '{}'); const batches: any[][] = [];
   const original = h.service.router.receiveSignals;
-  h.service.router.receiveSignals = async lines => { batches.push(lines.split('\n').map(line => JSON.parse(line))); return { threadId: h.thread.id }; };
+  h.service.router.receiveSignals = async (lines, keys) => {
+    assert.ok(keys);
+    acceptRouterBatch(h.store, h.cwd, keys, h.thread.id);
+    batches.push(lines.split('\n').map(line => JSON.parse(line)));
+    return { threadId: h.thread.id };
+  };
   h.store.saveHubSetting('personalRouter', { threadId: h.thread.id, introduced: true });
   const channel = new LarkChannel(h.store, h.service, { executable: resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data } });
   const feed = (id: string, content = '材料补充好了') => writeFileSync(data, JSON.stringify({ tasks: [], messages: [{ message_id: id, thread_id: 'omt_chain', sender: { id: 'ou_watch' }, content }] }));
@@ -1163,6 +1169,36 @@ test('first topic signal goes to Router; after subscribe and delegate later repl
   } finally { h.service.router.receiveSignals = original; await channel.dispose(); await h.close(); }
 });
 
+test('the matter overview counts only its unresolved deliveries and keeps old ones reachable', async () => {
+  const h = await setup();
+  try {
+    const first = (await (await h.api('/api/todos', 'POST', { text: 'Review first matter' })).json()).id;
+    const second = (await (await h.api('/api/todos', 'POST', { text: 'Review second matter' })).json()).id;
+    const held = { outcome: 'unconfirmed' as const, matterIds: [first, second],
+      workerStates: [{ matterId: first, state: 'unconfirmed' as const }], deliveries: [{ matterId: second, threadId: h.thread.id }] };
+    const message = { summary: 'Synthetic delivery details' };
+    h.store.insertSignal('lark-message:old', message, held, '2026-01-01T00:00:00Z');
+    for (let i = 0; i < 55; i++) {
+      h.store.insertSignal('lark-message:recent-' + i, message, { outcome: 'delivered', matterIds: [first, second] }, '2026-11-01T00:00:00Z');
+    }
+    const list = async () => (await (await h.api('/api/todos')).json()) as Array<{ id: string; unconfirmedWorkerDeliveries?: number }>;
+    const todos = await list();
+    assert.equal(todos.find(t => t.id === first)?.unconfirmedWorkerDeliveries, 1);
+    assert.equal(todos.find(t => t.id === second)?.unconfirmedWorkerDeliveries, undefined);
+    assert.doesNotMatch(JSON.stringify(todos), /Synthetic delivery details/);
+    const signals = async (id: string) => (await (await h.api('/api/personal/signals?matterId=' + id)).json()).signals;
+    const [firstSignal] = await signals(first);
+    assert.equal(firstSignal.key, 'lark-message:old');
+    assert.equal(firstSignal.review, undefined);
+    const routerQueue = '/api/personal/signals?outcome=unconfirmed';
+    assert.deepEqual((await (await h.api(routerQueue)).json()).signals, []);
+    assert.equal((await (await h.api(routerQueue + '&view=count')).json()).count, 0);
+    assert.notEqual((await signals(second))[0].key, 'lark-message:old');
+    h.store.updateSignalDisposition('lark-message:old', { ...held, outcome: 'delivered', workerStates: [] });
+    assert.equal((await list()).find(t => t.id === first)?.unconfirmedWorkerDeliveries, undefined);
+  } finally { await h.close(); }
+});
+
 test('signals propose matters with archived provenance and never redefine approved work', async () => {
   const h = await setup(); try {
     h.store.insertSignal('lark-calendar:evt9', { summary: '评审会已结束', source: { type: 'lark-calendar', ref: 'evt9' }, thread: { kind: 'lark-thread', ref: 'omt_meet' }, meeting: { event: 'ended', meetingId: 'mtg9' } },
@@ -1184,5 +1220,33 @@ test('signals propose matters with archived provenance and never redefine approv
     const added = await h.cli(['todo', 'add', '--owner', 'me', '--text-file', h.file('sig.txt', '纪要待办'), '--signal', 'lark-calendar:evt9']);
     assert.equal(added.proposed, true);
     assert.deepEqual(h.store.getSignal('lark-calendar:evt9')?.disposition.matterIds, [todo.id, added.id]);
+  } finally { await h.close(); }
+});
+
+test('matter source pages resume after the last sort position even if the boundary row disappears', async () => {
+  const h = await setup();
+  try {
+    const matter = 'review-pages', sibling = 'other-matter';
+    h.store.createTodo(matter, 'First matter', null, {});
+    h.store.createTodo(sibling, 'Second matter', null, {});
+    const held = { outcome: 'unconfirmed' as const, matterIds: [matter, sibling],
+      workerStates: [{ matterId: matter, state: 'unconfirmed' as const }], deliveries: [{ matterId: sibling, threadId: h.thread.id }] };
+    const keys = Array.from({ length: 51 }, (_, i) => 'lark-message:page-' + String(i + 1).padStart(3, '0'));
+    for (const key of keys) h.store.insertSignal(key, { summary: key }, held, '2026-06-01T00:00:00Z');
+    h.store.insertSignal('confirmed', { summary: 'Already delivered' }, { outcome: 'delivered', matterIds: [matter] }, '2026-07-01T00:00:00Z');
+    const root = '/api/personal/signals';
+    const endpoint = root + '?matterId=' + matter;
+    const page = await (await h.api(endpoint)).json();
+    assert.deepEqual(page.signals.map((row: { key: string }) => row.key), keys.slice(0, 50));
+    assert.equal(typeof page.nextCursor, 'string');
+    const cursor = encodeURIComponent(page.nextCursor);
+    assert.equal((await h.api(root + '?cursor=' + cursor)).status, 400);
+    assert.equal((await h.api(root + '?matterId=' + sibling + '&cursor=' + cursor)).status, 400);
+    assert.equal((await h.api(endpoint + '&cursor=bad')).status, 400);
+    h.store.db.prepare('DELETE FROM signals WHERE key=?').run(keys[49]);
+    h.store.insertSignal('newer', {}, held, '2026-08-01T00:00:00Z');
+    const last = await (await h.api(endpoint + '&cursor=' + cursor)).json();
+    assert.deepEqual(last.signals.map((row: { key: string }) => row.key), [keys[50], 'confirmed']);
+    assert.equal(last.nextCursor, null);
   } finally { await h.close(); }
 });
