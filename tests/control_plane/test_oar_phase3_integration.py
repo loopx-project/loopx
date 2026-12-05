@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 import sys
@@ -392,26 +392,35 @@ def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_clo
 
 
 def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
+    from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
+
     script = tmp_path / "fake-codex-app-server.py"
     script.write_text(
         f"#!{sys.executable}\n"
-        "import json, sys\n"
+        "import json, os, sys\n"
         f"LOG = {str(log_path)!r}\n"
+        f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
+        "def record(method, params=None):\n"
+        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "        print(json.dumps({'method': method, 'params': params, 'home': os.getenv('CODEX_HOME'),\n"
+        "                          'private_keys': [k for k in private_keys if k in os.environ]}), file=fh)\n"
+        "if '--version' in sys.argv: record('version'); print('codex-cli 0.170.0'); sys.exit()\n"
+        "if '--help' in sys.argv: record('help'); print('Usage: codex app-server'); sys.exit()\n"
         "for raw in sys.stdin:\n"
         "    line = raw.strip()\n"
         "    if not line:\n"
         "        continue\n"
         "    msg = json.loads(line)\n"
         "    method = msg.get('method')\n"
-        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
-        "        fh.write(json.dumps({'method': method, 'params': msg.get('params')}) + '\\n')\n"
+        "    record(method, msg.get('params'))\n"
         "    req_id = msg.get('id')\n"
         "    if req_id is None:\n"
         "        continue\n"
         "    if method == 'initialize':\n"
         "        result = {'userAgent': 'fake-codex/0.120.0'}\n"
-        "    elif method == 'thread/start':\n"
-        "        result = {'thread': {'id': 'direct-thread-1'}, 'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
+        "    elif method in {'thread/start', 'thread/resume'}:\n"
+        "        result = {'thread': {'id': 'direct-thread-1'}, 'sandbox': {'type': 'readOnly'},\n"
+        "                  'model': 'gpt-5.4', 'reasoningEffort': 'medium'}\n"
         "    elif method == 'turn/start':\n"
         "        result = {'turn': {'id': 'direct-turn-1'}}\n"
         "    elif method in {'thread/name/set', 'thread/inject_items'}:\n"
@@ -428,6 +437,61 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
     )
     os.chmod(script, 0o755)
     return script
+
+
+@pytest.mark.parametrize("home_variable", [None, "CODEX_HOME", "LOOPX_CHAT_CODEX_HOME"])
+def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path, monkeypatch, home_variable):
+    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
+    from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_store import ChatSessionStore
+
+    workspace = tmp_path / "notes"
+    workspace.mkdir()
+    log = tmp_path / "native.jsonl"
+    executable = _write_fake_direct_codex_app_server(tmp_path, log)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LOOPX_CHAT_CODEX_HOME", raising=False)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    for key in OPENVIKING_SCRUB_ENV_KEYS:
+        monkeypatch.setenv(key, "private-test-marker")
+    if home_variable is None:
+        monkeypatch.setenv("CALLI_HUB_TOKEN", "private-test-marker")
+        monkeypatch.setenv("LOOCHAT_TOKEN", "private-test-marker")
+    home = tmp_path / (".codex" if home_variable is None else "isolated-account")
+    if home_variable:
+        monkeypatch.setenv(home_variable, str(home))
+    contexts = ChatProjectContexts([workspace], workspace_grant="workspace_read", filesystem_scope="host_default")
+    project_ref = contexts.available()[0]["project_ref"]
+    client = OarSessionClient(runtime_dir=tmp_path / "oar")
+    monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
+    # Permit this Python protocol fixture to undergo the real OAR version/help checks.
+    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli._looks_like_python_shim", lambda binary: binary != str(executable))
+    store = ChatSessionStore(tmp_path / "runtime")
+    try:
+        for mode in ["new", "resume_latest"]:
+            with closing(ChatRuntimeController(store=store, codex_bin=str(executable), project_contexts=contexts)) as runtime:
+                with monkeypatch.context() as ambient:
+                    ambient.setenv("CODEX_HOME", str(tmp_path / "different-account"))
+                    session, resumed = runtime.open_session(goal_id=None, agent_id="codex", work_dir=workspace,
+                        objective="Ordinary project", mode=mode, project_ref=project_ref)
+                assert resumed == (mode == "resume_latest")
+                assert session["upstream_thread_id"] == "direct-thread-1"
+                assert session["codex_home"] == str(home)
+                assert (runtime.adapters[session["session_id"]].session._oar_session_key is not None) == (home_variable is None)
+                if home_variable is None:
+                    assert [row["native_session_id"] for row in client.list_sessions()["sessions"]] == ["direct-thread-1"]
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        assert all(not event["private_keys"] for event in events)
+        if home_variable is None:
+            assert any(event["method"] == "help" for event in events)
+        opens = [(event["method"], event["home"]) for event in events
+                 if event["method"] in {"thread/start", "thread/resume"}]
+        assert opens == [("thread/start", str(home)), ("thread/resume", str(home))]
+    finally:
+        client.shutdown()
+        client.close_transport()
 
 
 def test_codex_app_server_adapter_start_oar_empty_history_and_direct_fallback_for_history_import(

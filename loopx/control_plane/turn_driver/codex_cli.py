@@ -711,7 +711,7 @@ def _looks_like_python_shim(resolved: str) -> bool:
     return False
 
 
-def _codex_binary_supports_oar(resolved: str) -> bool:
+def _codex_binary_supports_oar(resolved: str, *, client_environment: Mapping[str, str] | None = None) -> bool:
     """Return True if ``resolved`` is a real Codex CLI verified by OAR's probe."""
     try:
         mtime_ns = Path(resolved).stat().st_mtime_ns
@@ -727,7 +727,7 @@ def _codex_binary_supports_oar(resolved: str) -> bool:
             _OAR_CODEX_BINARY_CACHE[cache_key] = False
         return False
     try:
-        probe = default_oar_client().probe_runtime("codex", executable_path=resolved)
+        probe = default_oar_client().probe_runtime("codex", executable_path=resolved, client_environment=client_environment)
         available = bool(probe.get("available"))
     except Exception:
         available = False

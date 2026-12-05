@@ -100,6 +100,8 @@ def is_ordinary_oar_codex_chat_eligible(
     answer_review_context: Mapping[str, Any] | None,
     owner_git_write: bool,
     codex_home: Path | None,
+    default_codex_home: Path | None = None,
+    runtime_env: Mapping[str, str] | None = None,
     compatibility_catalog_path: Path | None,
     fork_thread_id: str | None,
     account_runtime_root: Path | None,
@@ -128,7 +130,7 @@ def is_ordinary_oar_codex_chat_eligible(
             metadata_review_context is not None,
             answer_review_context is not None,
             owner_git_write,
-            codex_home is not None,
+            codex_home is not None and codex_home != default_codex_home,
             compatibility_catalog_path is not None,
             fork_thread_id is not None,
             bool(host_config),
@@ -140,7 +142,7 @@ def is_ordinary_oar_codex_chat_eligible(
         return False
     if oar_client is not None:
         return True
-    return oar_execution_engine_selected() and _codex_binary_supports_oar(resolved_binary)
+    return oar_execution_engine_selected() and _codex_binary_supports_oar(resolved_binary, client_environment=runtime_env)
 
 
 def start_oar_codex_chat_session(
@@ -148,6 +150,7 @@ def start_oar_codex_chat_session(
     *,
     resolved_binary: str,
     root: Path,
+    runtime_env: Mapping[str, str],
     goal_id: str | None,
     objective: str,
     selected_sandbox: str,
@@ -191,7 +194,8 @@ def start_oar_codex_chat_session(
 
     try:
         with launch_guard() if launch_guard is not None else nullcontext():
-            opened = client.open_session(open_params, timeout=max(30.0, response_timeout_sec))
+            opened = client.open_session(open_params, timeout=max(30.0, response_timeout_sec),
+                                         client_environment=runtime_env)
     except OarHostError as exc:
         raise error_cls(
             f"OAR Codex chat session could not start: {exc}",

@@ -206,11 +206,12 @@ def _storage_path(override: Path | None, env_key: str) -> Path | None:
     return Path(os.path.abspath(override))
 
 
-def _client_environment() -> dict[str, str]:
+def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     # Each process-backed runtime belongs to the caller, independent of which
     # caller happened to start the shared daemon. Never lend host/hub authority.
     private = {"LOOPX_OAR_HOST_TOKEN", "LOOCHAT_HUB_TOKEN", "CALLI_HUB_TOKEN", "LOOCHAT_TOKEN", "CALLI_TOKEN"}
-    return {key: value for key, value in os.environ.items() if key not in private and not key.startswith("LOOCHAT_OAR_CORE_")}
+    source = os.environ if environ is None else environ
+    return {key: value for key, value in source.items() if key not in private and not key.startswith("LOOCHAT_OAR_CORE_")}
 
 
 def _default_runtime_dir() -> Path:
@@ -961,8 +962,10 @@ class OarSessionClient:
         cwd: str | None = None,
         include_models: bool = False,
         executable_path: str | None = None,
+        client_environment: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
-        params: dict[str, object] = {"runtime_id": runtime_id, "include_models": include_models, "clientEnvironment": _client_environment()}
+        params: dict[str, object] = {"runtime_id": runtime_id, "include_models": include_models,
+                                     "clientEnvironment": _client_environment(client_environment)}
         if cwd is not None:
             params["cwd"] = cwd
         if executable_path is not None:
@@ -984,9 +987,12 @@ class OarSessionClient:
             params["cwd"] = cwd
         return self.call("oar.probe_all_runtimes", params, timeout=timeout)
 
-    def open_session(self, params: dict[str, object], *, timeout: float | None = 65.0) -> dict[str, object]:
+    def open_session(
+        self, params: dict[str, object], *, timeout: float | None = 65.0,
+        client_environment: Mapping[str, str] | None = None,
+    ) -> dict[str, object]:
         if not params.get("workbenchEnvironment") and not params.get("workbench_environment"):
-            params = {**params, "clientEnvironment": _client_environment()}
+            params = {**params, "clientEnvironment": _client_environment(client_environment)}
         return self.call("oar.open_session", params, timeout=timeout)
 
     def prompt(
