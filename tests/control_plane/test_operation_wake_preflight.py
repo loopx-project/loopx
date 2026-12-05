@@ -145,3 +145,34 @@ def test_callback_preflight_refusal_or_late_revocation_has_no_worker(service, mo
     assert submitted == [] and starts.read_text() == "1"
     assert store.load(proposal["proposal_id"]) == original
     assert not list((runner.root / "collaboration").rglob("operation-wake-*.json"))
+
+
+def test_dispatch_confirmed_operation_wake_shares_effect_runtime_request_scope(service, monkeypatch):  # noqa: F811
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import operation_wake
+
+    runner, _store, proposal, wake, _starts = confirmed_callback(service)
+    seen: list[object | None] = []
+    orig_scope = operation_wake.require_current_operation_scope
+    orig_inspect = type(runner).inspect
+
+    def spy_scope(registry_path, parameters):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_scope(registry_path, parameters)
+
+    def spy_inspect(self, binding_id, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_inspect(self, binding_id, **kwargs)
+
+    submitted: list[str] = []
+    monkeypatch.setattr(operation_wake, "require_current_operation_scope", spy_scope)
+    monkeypatch.setattr(type(runner), "inspect", spy_inspect)
+    monkeypatch.setattr(type(runner), "_spawn", lambda self, operation, **kwargs: submitted.append(operation))
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = dispatch_confirmed_operation_wake(proposal, runtime_root=runner.root, configuration=wake)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert result["state"] == "delegation_requested", result
+    assert len(seen) >= 2
+    assert all(token is not None for token in seen)
+    assert len({id(token) for token in seen}) == 1

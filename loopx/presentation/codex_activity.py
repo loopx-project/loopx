@@ -8,8 +8,9 @@ its legacy ``label``:
 ``{"id", "kind", "state", "title", "verb"?, "detail"?, "duration_ms"?,
 "exit_code"?, "count"?}``
 
-Steps never carry command output, tool arguments or results, file diffs, or
-raw item payloads. A step's ``completed`` state means the host item finished,
+Compacted terminal events retain only item IDs, kinds, verified outcomes and
+optional exit codes. Steps never carry command output, tool arguments or
+results, file diffs, or raw item payloads. A step's ``completed`` state means the host item finished,
 not that a check passed or a Goal advanced.
 """
 
@@ -110,6 +111,20 @@ def public_activity_event(event: dict[str, Any]) -> dict[str, Any]:
         return event
     safe = {key: step[key] for key in ("id", "kind", "state", "duration_ms") if key in step}
     return {**event, "payload": {**payload, "step": {**safe, "title": ""}}}
+
+
+def terminal_step_outcome(step: Any) -> dict[str, Any] | None:
+    """Keep item identity and its observed terminal state after presentation text expires."""
+    if not isinstance(step, dict) or step.get("kind") not in STEP_KINDS or step.get("state") not in ("completed", "failed"):
+        return None
+    item_id = step.get("id")
+    if not isinstance(item_id, str) or not _STEP_ID.fullmatch(item_id) or _mask_secrets(item_id) != item_id:
+        return None
+    outcome = {key: step[key] for key in ("id", "kind", "state")}
+    code = step.get("exit_code")
+    if type(code) is int and -(2**31) <= code < 2**31:
+        outcome["exit_code"] = code
+    return outcome
 
 
 class CodexActivitySteps:

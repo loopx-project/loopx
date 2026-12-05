@@ -549,3 +549,69 @@ def test_turn_context_re_reads_when_binding_revision_changes_mid_observation(
     assert turn_view["current"]["observation"]["changed_source_ids"] == ["ops:doc-b-only"]
     assert turn_view["current"]["observation"]["uncovered_p0_source_ids"] == []
     assert turn_view["current"]["observation"]["p0_complete"] is True
+
+
+def test_read_decision_context_turn_context_shares_one_effect_runtime_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    registry_path, runtime_root, profile_path, _doc = _setup_goal_fixture(tmp_path)
+    bind = _run_cli(
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime_root),
+        "decision-context", "hook", "bind",
+        "--goal-id", "ops-goal",
+        "--agent-id", "operations",
+        "--profile", str(profile_path),
+        "--expected-revision", "none",
+        "--operation-id", "bind-scope-test",
+        "--execute",
+        "--format", "json",
+    )
+    assert bind.returncode == 0, bind.stderr
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["ready"] is True
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc: int | None = None
+
+    def spy_fp() -> str:
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp() -> str:
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    turn_view = read_decision_context_turn_context(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id="ops-goal",
+        agent_id="operations",
+    )
+    assert turn_view["ok"] is True
+    assert counts["rpc"] >= 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        read_decision_context_turn_context(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="ops-goal",
+            agent_id="operations",
+        )
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

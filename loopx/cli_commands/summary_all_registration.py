@@ -4,8 +4,11 @@ import argparse
 from collections.abc import Callable
 
 
+GLOBAL_LIFECYCLE_SUBCOMMAND = "global-lifecycle"
+
 GLOBAL_READ_COMMANDS = frozenset({
     "goal-portfolio", "global-summary", "global-gates", "global-todos", "global-risks",
+    GLOBAL_LIFECYCLE_SUBCOMMAND,
 })
 
 
@@ -28,7 +31,11 @@ def register_summary_all_command(
         "goal-portfolio", help="Read scoped Goal evidence with explicit source coverage."
     )
     add_subcommand_format(portfolio)
-    portfolio.add_argument("--manager-view", choices=("portfolio", "todos", "deliveries", "agents"), help="Export an audience-safe manager evidence page from this registry.")
+    portfolio.add_argument(
+        "--manager-view",
+        choices=("portfolio", "todos", "deliveries", "agents"),
+        help="Export an audience-safe manager evidence page. Portfolio, todos, and deliveries require Workspace.",
+    )
     portfolio.add_argument("--query", default="", help="Search Agent identities/responsibilities (agents), or permitted full task text before paging (todos).")
     portfolio.add_argument("--todo-id", dest="context_todo_id", help="Read an exact permitted Todo with --manager-view todos and one --goal-id.")
     portfolio.add_argument("--offset", type=int, default=0)
@@ -113,4 +120,25 @@ def register_summary_all_command(
             "Risk request window for protocol compatibility, e.g. 24h or 7d; "
             "current risks remain visible."
         ),
+    )
+
+    lifecycle_parser = subparsers.add_parser(
+        GLOBAL_LIFECYCLE_SUBCOMMAND,
+        help=(
+            "Read a public-safe cross-Goal lifecycle board (phases, milestones, "
+            "blocking guards, next transition) from existing status projections."
+        ),
+    )
+    add_subcommand_format(lifecycle_parser)
+    _add_current_manager_flags(
+        lifecycle_parser,
+        agent_help="Registered agent id used to narrow the status read.",
+        limit_help="Maximum returned Goal rows; rollups still cover every Goal.",
+    )
+    lifecycle_parser.add_argument(
+        "--phase",
+        action="append",
+        dest="lifecycle_phases",
+        choices=("starting", "qualifying", "waiting_owner", "closing", "closed"),
+        help="Exact lifecycle phase to include; repeat to widen scope.",
     )

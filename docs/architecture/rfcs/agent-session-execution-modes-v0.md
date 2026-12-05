@@ -776,7 +776,7 @@ readback. This limitation must not be generalized to every existing profile.
 
 The explicit [Goal Chat LoopX profile](../../reference/goal-chat-continuation.md)
 already persists accepted-delegation wake intent and routes it through
-[`pump_delegation_wakes`](../../../loopx/chat_loopx_mode.py) and the typed
+[`pump_delegation_wakes`](../../../loopx/chat/loopx_mode.py) and the typed
 collaboration owner. It pins the originating conversation, uses intent-derived
 Turn identity, retains pending work while the lead is active or paused, and
 refuses stopped/rebound/missing owners. Provider-start evidence remains distinct

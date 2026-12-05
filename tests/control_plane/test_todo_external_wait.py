@@ -123,19 +123,23 @@ def _summary_todos(runtime: Path) -> dict[str, dict]:
     }
 
 
+def _link_waiting_successor(registry, *, resume_when):
+    return update_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=WAITING_ID,
+        resume_when=resume_when,
+        successor_todo_ids=[FALLBACK_ID],
+        agent_id=AGENT_ID,
+    )
+
+
 def test_monitor_change_wait_binds_generation_and_resumes_only_after_increment(
     tmp_path: Path,
 ) -> None:
     registry, runtime, state_file = _write_fixture(tmp_path)
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"monitor_changed:{MONITOR_ID}",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}")
 
     waiting = _todos(runtime)[WAITING_ID]
     assert waiting["status"] == "open"
@@ -194,14 +198,7 @@ def test_monitor_change_wait_binds_generation_and_resumes_only_after_increment(
     assert replay["material_change_generation"] == 3
 
     with pytest.raises(ValueError, match="clear the satisfied resume_when"):
-        update_goal_todo(
-            registry_path=registry,
-            goal_id=GOAL_ID,
-            todo_id=WAITING_ID,
-            resume_when=f"monitor_changed:{MONITOR_ID}",
-            successor_todo_ids=[FALLBACK_ID],
-            agent_id=AGENT_ID,
-        )
+        _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}")
 
 
 def test_monitor_wait_diagnoses_status_and_successor_faults_separately(
@@ -244,14 +241,7 @@ def test_monitor_wait_diagnoses_status_and_successor_faults_separately(
         )
     assert successor_error.value.code == "external_wait_successor_required"
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"monitor_changed:{MONITOR_ID}@Case-B/Run-2",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"monitor_changed:{MONITOR_ID}@Case-B/Run-2")
     with pytest.raises(TodoExternalWaitAuthoringError) as persisted_scope_error:
         update_goal_todo(
             registry_path=registry,
@@ -421,14 +411,7 @@ def test_monitor_provider_effect_replay_reuses_material_successor(
 def test_dependency_completion_automatically_resumes_waiting_todo(tmp_path: Path) -> None:
     registry, runtime, _ = _write_fixture(tmp_path, dependency=True)
 
-    update_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=WAITING_ID,
-        resume_when=f"todo_done:{DEPENDENCY_ID}",
-        successor_todo_ids=[FALLBACK_ID],
-        agent_id=AGENT_ID,
-    )
+    _link_waiting_successor(registry, resume_when=f"todo_done:{DEPENDENCY_ID}")
     waiting = _todos(runtime)[WAITING_ID]
     assert waiting["resume_when"] == f"todo_done:{DEPENDENCY_ID}"
     assert waiting["successor_todo_ids"] == [FALLBACK_ID]

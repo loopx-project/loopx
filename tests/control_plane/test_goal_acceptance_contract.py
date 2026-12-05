@@ -452,3 +452,26 @@ def test_observe_canonical_public_and_verify_paths(monkeypatch: pytest.MonkeyPat
         )
     dry = acceptance.verify_goal_acceptance(registry_path=registry, goal_id="g-1", execute=False)
     assert dry["status"] == "planned" and dry["executed"] is False
+
+
+def test_run_goal_acceptance_effects_shares_single_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import loopx.control_plane.effect_runtime as effect_runtime
+
+    scopes: list[object] = []
+
+    def fake_run(**_kwargs: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"exit_code": 0, "passed": True}
+
+    monkeypatch.setattr(acceptance_verification, "run_goal_acceptance_validation_effect", fake_run)
+    results = acceptance_verification.run_goal_acceptance_effects(
+        effects=[{"criterion_id": "c1"}, {"criterion_id": "c2"}],
+        registry_path=tmp_path / "registry.json",
+        goal_id="g-1",
+    )
+    assert [row["criterion_id"] for row in results] == ["c1", "c2"]
+    assert len(scopes) == 2
+    assert all(scope is not None for scope in scopes)
+    assert scopes[0] is scopes[1]

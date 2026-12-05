@@ -140,6 +140,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {"command": "loopx todo --help", "purpose": "Show todo lifecycle commands."},
             {
+                "command": "loopx remote-authority inspect --goal-id <goal-id> --agent-id <agent-id>",
+                "purpose": "Read a configured remote probe Todo and report safe diagnostics; never admit execution.",
+            },
+            {
                 "command": "loopx coordination-shadow --help",
                 "purpose": "Inspect, bootstrap, or revision-fenced rollback the default-off Stage 2C file shadow.",
             },
@@ -237,7 +241,7 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {"command": "loopx upgrade-plan", "purpose": "Plan default heartbeat upgrade propagation."},
             {
-                "command": "loopx update [check|plan|apply] / loopx upgrade",
+                "command": "loopx update check / loopx update plan / loopx update apply / loopx upgrade",
                 "purpose": (
                     "Inspect installation ownership, then explicitly apply archive updates, "
                     "or run one command that upgrades the CLI and the installed macOS App."
@@ -291,6 +295,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             {
                 "command": "loopx resolve-peer-route",
                 "purpose": "Resolve an existing peer to one exact host route before sending work.",
+            },
+            {
+                "command": "loopx lark-bridge",
+                "purpose": "List and manage native Feishu/Lark connections through the running Chat service.",
             },
             {"command": "loopx lark-kanban", "purpose": "Project LoopX state into a Feishu/Lark Base board."},
             {
@@ -383,6 +391,7 @@ MANPAGE_COMMAND_HELP_ONLY = frozenset(
         "demo",
         "dreaming",
         "global-gates",
+        "global-lifecycle",
         "global-risks",
         "global-summary",
         "global-todos",
@@ -489,6 +498,7 @@ def render_concise_help(
             *workspace,
             "  loopx doctor --installation-only",
             "                                Check this installation.",
+            "  loopx update plan              Inspect the installed split runtime and update path.",
             "", "Global options: --registry PATH   --runtime-root PATH   --format markdown|json   --cli-bin PROGRAM",
             "More: loopx commands; loopx <command> --help", "",
         ])
@@ -566,6 +576,9 @@ def build_command_reference_payload(*, available_commands: Collection[str] | Non
         "summary": "Grouped LoopX command reference for operators and contributors.",
         "groups": groups,
         "more": more,
+        "features": {
+            "codex_controller_session_readback": available_commands is None or "turn" in available_commands,
+        },
     }
 
 

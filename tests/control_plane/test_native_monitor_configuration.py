@@ -11,6 +11,7 @@ from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID
 from loopx.cli import main
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
 from loopx.control_plane.testing.canary_harness import run_json_cli
+from loopx.control_plane.todos import provider_create
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.todos import add_goal_todo, list_goal_todos, update_goal_todo
 
@@ -45,7 +46,7 @@ def test_monitor_create_replays_after_the_clock_advances(tmp_path, monkeypatch, 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, _monitor = setup(tmp_path, provider)
     observed_at = OBSERVED_AT
-    monkeypatch.setattr("loopx.state_refresh.now_local_iso", lambda: observed_at)
+    monkeypatch.setattr(provider_create, "now_local", lambda: observed_at)
     args = [
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--text", "Observe a second public target",

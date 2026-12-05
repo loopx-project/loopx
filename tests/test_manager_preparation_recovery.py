@@ -7,11 +7,11 @@ import pytest
 from test_antigravity_steward_adapter import language_server  # noqa: F401
 from test_native_steward_private import steward, finish  # noqa: F401
 from loopx.chat_store import _read_json
-from loopx.chat_manager_context import unavailable_manager_context
+from loopx.chat.manager_context import unavailable_manager_context
 
 
 def prepare_failure(data, monkeypatch, endpoint):
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
     store, runtime, provider, transport, binding, capture, workspace = data
     if endpoint == "antigravity":
         from loopx.capabilities.steward_executor import effective_steward_executor_defaults, STEWARD_EXECUTOR_SCHEMA
@@ -142,6 +142,35 @@ def test_preparation_notice_is_conditional_and_does_not_promise_unknown_replays(
     assert "不会自动重放" in manager_failure_reply(failure)[1]
     assert "核验为模型调用前失败" in manager_failure_reply(failure, preparation_recovery=True)[1]
     assert "不会自动重放" in manager_failure_reply({"error_code": "host_gate"}, preparation_recovery=True)[1]
+
+    # Attachment-bearing failures are ineligible for planRuntimePreparationRecovery/planPreparationRecovery
+    # and must never promise automatic queue replay even when preparation_recovery=True.
+    attachment = [{"id": "lark-image-1", "mime_type": "image/png", "size": 128}]
+    active_events = [{"kind": "agent.phase", "payload": {"phase": "native_conversation_active"}}]
+    text_active = manager_failure_reply(
+        {"error_code": "resume_failed"}, phase_events=active_events, preparation_recovery=True,
+    )[1]
+    assert "原队列会自动按顺序接续回复" in text_active
+
+    image_active = manager_failure_reply(
+        {"error_code": "resume_failed", "attachments": attachment},
+        phase_events=active_events,
+        preparation_recovery=True,
+    )[1]
+    assert "原 Antigravity 会话仍在处理其他任务，本次未能注入" in image_active
+    assert "原队列会自动按顺序接续回复" not in image_active
+
+    for code in (
+        "manager_authorization_unavailable",
+        "model_auth_unavailable",
+        "resume_failed",
+        "execution_worker_exited_before_dispatch",
+    ):
+        notice = manager_failure_reply(
+            {"error_code": code, "attachments": attachment}, preparation_recovery=True,
+        )[1]
+        assert "不会自动重放" in notice
+        assert "原队列" not in notice
 
 
 @pytest.mark.parametrize("case", ["before-dispatch", "after-dispatch", "stop", "revoked", "source-changed"])

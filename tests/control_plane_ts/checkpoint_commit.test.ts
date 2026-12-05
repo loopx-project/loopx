@@ -271,3 +271,41 @@ test("inspectCheckpointReplay rejects an in-directory hard link to an outside fi
   assert.deepEqual(readFileSync(join(runsDir, "index.jsonl")), markdownIndex);
   assertExclusiveHardLink(markdownPath, outsideMarkdown);
 });
+
+test("inspectCheckpointReplay rejects a hard-linked run index", (t) => {
+  const root = runtime(t);
+  const runsDir = join(root, "goals", goalId, "runs");
+  mkdirSync(runsDir, {recursive: true});
+  const jsonPath = join(runsDir, jsonName);
+  const markdownPath = join(runsDir, markdownName);
+  writeJson(jsonPath, "current-runtime");
+  writeFileSync(markdownPath, "current markdown\n");
+  const prior = indexPrior(jsonPath, markdownPath);
+  const outside = join(root, "outside-index.jsonl");
+  writeFileSync(outside, `${JSON.stringify(prior)}\n`);
+  const outsideBytes = readFileSync(outside);
+  linkOrSkip(t, outside, join(runsDir, "index.jsonl"));
+  assertExclusiveHardLink(join(runsDir, "index.jsonl"), outside);
+  assertHardLinkRejected(root, prior, /checkpoint index must not be a hard link/);
+  assert.deepEqual(readFileSync(outside), outsideBytes);
+  assertExclusiveHardLink(join(runsDir, "index.jsonl"), outside);
+});
+
+test("inspectCheckpointReplay rejects a symlinked run index", (t) => {
+  const root = runtime(t);
+  const runsDir = join(root, "goals", goalId, "runs");
+  mkdirSync(runsDir, {recursive: true});
+  const jsonPath = join(runsDir, jsonName);
+  const markdownPath = join(runsDir, markdownName);
+  writeJson(jsonPath, "current-runtime");
+  writeFileSync(markdownPath, "current markdown\n");
+  const prior = indexPrior(jsonPath, markdownPath);
+  const outside = join(root, "outside-index.jsonl");
+  writeFileSync(outside, `${JSON.stringify(prior)}\n`);
+  const outsideBytes = readFileSync(outside);
+  symlinkSync(outside, join(runsDir, "index.jsonl"));
+  assert.equal(lstatSync(join(runsDir, "index.jsonl")).isSymbolicLink(), true);
+  assertHardLinkRejected(root, prior, /checkpoint index must not be a symbolic link/);
+  assert.deepEqual(readFileSync(outside), outsideBytes);
+  assert.equal(lstatSync(join(runsDir, "index.jsonl")).isSymbolicLink(), true);
+});

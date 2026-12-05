@@ -18,7 +18,7 @@ from loopx.contract import check_contract  # noqa: E402
 from loopx.control_plane.testing.canary_harness import import_fixture_authority  # noqa: E402
 from loopx.control_plane.todos.todo_summary import active_state_todo_attention_item  # noqa: E402
 from loopx.quota import build_quota_should_run  # noqa: E402
-from loopx.status import collect_status, parse_active_state_todos  # noqa: E402
+from loopx.status import collect_status  # noqa: E402
 from loopx.todos import (  # noqa: E402
     add_goal_todo, complete_goal_todo, list_goal_todos, update_goal_todo,
 )
@@ -427,11 +427,7 @@ def main() -> int:
         )
         assert approval_completed["unblock_resume"]["state"] == "resumed", approval_completed
         assert approval_completed["unblock_resume"]["target_todo_id"] == blocked_agent_todo["todo_id"], approval_completed
-        resumed = next(
-            item
-            for item in parse_active_state_todos(state.read_text(encoding="utf-8"))["agent_todos"]["items"]
-            if item["todo_id"] == blocked_agent_todo["todo_id"]
-        )
+        resumed = read_todo(registry, blocked_agent_todo["todo_id"])
         assert resumed["status"] == "open", resumed
         assert resumed["claimed_by"] == SIDE_AGENT, resumed
 
@@ -547,8 +543,6 @@ def main() -> int:
         scoped = {**scoped, **read_todo(registry, scoped["todo_id"])}
         assert scoped["blocks_agent"] == SIDE_AGENT, scoped
         assert scoped["bound_agent"] == SIDE_AGENT, scoped
-        assert f"blocks_agent={SIDE_AGENT}" in state.read_text(encoding="utf-8")
-        assert f"bound_agent={SIDE_AGENT}" in state.read_text(encoding="utf-8")
 
         global_gate = add_goal_todo(
             registry_path=registry,
@@ -561,8 +555,6 @@ def main() -> int:
         global_gate = {**global_gate, **read_todo(registry, global_gate["todo_id"])}
         assert global_gate["global_gate"] is True, global_gate
         assert global_gate["goal_bound"] is True, global_gate
-        assert "global_gate=true" in state.read_text(encoding="utf-8")
-        assert "goal_bound=true" in state.read_text(encoding="utf-8")
 
         agent_todo = add_goal_todo(
             registry_path=registry,
@@ -596,10 +588,12 @@ def main() -> int:
             next_user_todo="Approve publishing the release notes.",
             next_user_task_class="user_gate",
         )
-        state_text = state.read_text(encoding="utf-8")
-        assert "Approve publishing the release notes." in state_text, state_text
-        assert f"blocks_agent={PRIMARY_AGENT}" in state_text, state_text
-        assert f"bound_agent={PRIMARY_AGENT}" in state_text, state_text
+        user_todos = list_goal_todos(registry_path=registry, goal_id=GOAL_ID, role="user")
+        assert user_todos["authority_read"]["source_authority"] == "file_v0", user_todos
+        [publishing_gate] = [todo for todo in user_todos["todos"]
+                             if todo["title"] == "Approve publishing the release notes."]
+        assert publishing_gate["blocks_agent"] == PRIMARY_AGENT, publishing_gate
+        assert publishing_gate["bound_agent"] == PRIMARY_AGENT, publishing_gate
 
         goal_bound_action = add_goal_todo(
             registry_path=registry, goal_id=GOAL_ID, role="user",

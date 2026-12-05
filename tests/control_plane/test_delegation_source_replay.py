@@ -464,3 +464,41 @@ print(json.dumps(build_result"""))
     drain(worker.root, worker.registry, store, transport)
     assert sends == [session["session_id"]]
     assert (Path(binding["workspace"]) / "host-invocations").read_text() == "1"
+
+
+def test_source_grant_observation_reuses_effect_runtime_request_scope(saved_handoff, monkeypatch):  # noqa: F811
+    from loopx.control_plane import effect_runtime
+
+    _, worker, binding, (_, session, turn, request, receipt, _), operation = saved_handoff
+    fingerprints: list[str] = []
+    rpc_methods: list[str] = []
+    original_fp = effect_runtime._runtime_fingerprint
+    original_result = effect_runtime.effect_runtime_result
+
+    def counting_fp(*args, **kwargs):
+        value = original_fp(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    def counting_result(method, params, **kwargs):
+        rpc_methods.append(method)
+        return original_result(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fp)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", counting_result)
+    monkeypatch.setattr(
+        "loopx.control_plane.collaboration.source_grant_observation.effect_runtime_result",
+        counting_result,
+    )
+
+    observed = read_delegation_source_execution(
+        worker,
+        binding["id"],
+        operation,
+        source_request_id=receipt["request_id"],
+        brief=request["brief"],
+        conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]},
+    )
+    assert observed["status"] == "prepared"
+    assert len(rpc_methods) >= 4
+    assert len(fingerprints) == 1

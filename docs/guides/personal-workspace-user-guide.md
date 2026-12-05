@@ -269,13 +269,13 @@ Markdown links keep their readable labels instead of unusable local destinations
 status, proposals and gates still redact entire local paths. This changes answer
 presentation, not read or write authority.
 
-管家与 Goal 的前端对话共用运行视图，适用于查询、编码、投研等各种任务：回答下方显示当前正在做的一步，例如「正在读取 notes.md」。使用 Codex 执行器时，展开「执行过程」可逐步查看思考、读取、搜索、运行的命令、调用的工具和修改的文件；同一步的开始与结束合并为一行，失败的步骤标出退出码，点击一行可查看完整命令、改动文件列表或思考内容。思考内容仅在模型向宿主公开时显示（有的模型只给出思考用时）；不显示命令输出、工具参数与结果或文件改动内容，项目内路径显示为相对路径，其余本机路径和疑似凭据会被隐藏。「完成」只表示该步结束。这些步骤只保存在本机、仅所有者可读的会话回放记录中；回合结束超过 24 小时后，下次启动 LoopX Chat 时清理。其他执行器继续显示「最近活动」中的最近六条记录。尚未收到活动时保留等待提示，不根据等待时长推测执行进度。
+管家与 Goal 的前端对话共用运行视图，适用于查询、编码、投研等各种任务：回答下方显示当前正在做的一步，例如「正在读取 notes.md」。使用 Codex 执行器时，展开「执行过程」可逐步查看思考、读取、搜索、运行的命令、调用的工具和修改的文件；同一步的开始与结束合并为一行，失败的步骤标出退出码，点击一行可查看完整命令、改动文件列表或思考内容。思考内容仅在模型向宿主公开时显示（有的模型只给出思考用时）；不显示命令输出、工具参数与结果或文件改动内容，项目内路径显示为相对路径，其余本机路径和疑似凭据会被隐藏。「完成」只表示该步结束。这些步骤只保存在本机、仅所有者可读的会话记录中。回合结束超过 24 小时后，下次启动 LoopX Chat 时会从服务端回放日志清理步骤标题、详情和增量文本。终态记录最多保留最近 80 个已结束步骤的标识、类别、状态及已记录的退出码。等待答复的页面重连时会核对原回合的终态。即使随后写入的诊断记录占用了旧游标的位置，也会显示原答复和已有的步骤结果。最终答复只显示一次。缺少结束证据的步骤显示「结果未确认」。其他执行器继续显示「最近活动」中的最近六条记录。尚未收到活动时保留等待提示，不根据等待时长推测执行进度。
 
 ![运行中的回答显示当前活动、最近活动和中断本轮](../assets/personal-workspace/conversation-activity-desktop.png)
 
 点击回答中的「中断本轮」可以停止该回合。成功后保留已经显示的回答，继续发送消息会沿用当前会话；这不会停止整个 Goal。中断失败时错误留在原回答中，执行状态继续显示；若回合先完成，界面保留完成结果。仅连接到外部宿主、未开放中断的会话会返回宿主限制。
 
-The steward and Goal conversations share the same frontend activity view across task types. The reply shows the step in progress, such as "Reading notes.md". With the Codex executor, expand **Work steps** to follow each thought, read, search, command, tool call and file edit; a step's start and end share one row, failures show their exit code, and clicking a row reveals the full command, the changed files or the thinking text. Thinking text appears only when the model exposes it to the host (some models report only how long they thought). Command output, tool arguments and results, and file diffs are never shown; project paths read as relative paths, other local paths and credential-like values are hidden. A completed step means it ended, not that a check passed. Steps live only in the owner-only local session replay; the next LoopX Chat start after a Turn is more than 24 hours old clears them. Other executors keep **Recent activity** with the latest six observations; missing activity stays an honest waiting state. **Interrupt turn** targets that reply, preserves already visible text, and keeps the conversation available for continuation. A rejected interruption leaves the live reply visible; completion wins a race with interruption. This control does not stop the Goal. Attached hosts that do not expose interruption report that limitation.
+The steward and Goal conversations share the same frontend activity view across task types. The reply shows the step in progress, such as "Reading notes.md". With the Codex executor, expand **Work steps** to follow each thought, read, search, command, tool call and file edit; a step's start and end share one row, failures show their exit code, and clicking a row reveals the full command, the changed files or the thinking text. Thinking text appears only when the model exposes it to the host (some models report only how long they thought). Command output, tool arguments and results, and file diffs are never shown; project paths read as relative paths, other local paths and credential-like values are hidden. A completed step means it ended, not that a check passed. Step details are local to the session owner. On the next LoopX Chat start after a Turn is more than 24 hours old, compaction clears step titles, details, and streamed text deltas from the service replay log. The terminal event can retain the most recent 80 finished items’ IDs, kinds, states, and recorded exit codes. Reconnecting shows the original Turn’s final answer once. An item without an observed ending shows “Outcome unconfirmed.” Other executors keep **Recent activity** with the latest six observations; missing activity stays an honest waiting state. **Interrupt turn** targets that reply, preserves already visible text, and keeps the conversation available for continuation. A rejected interruption leaves the live reply visible; completion wins a race with interruption. This control does not stop the Goal. Attached hosts that do not expose interruption report that limitation.
 
 运行中可点击「调整本轮」，向原任务追加指令。当前支持原生 Codex 执行器；只有收到匹配的执行器回执后才显示已接收。不支持的执行器、过期回合或无法确认的回执会保留草稿，不自动变成新任务。送达状态未知时，重试沿用同一请求编号，防止重复投递；执行器明确拒绝且确认未送达时，条件恢复后可用原文安全地重新发起。回合结束后，未发送的草稿仍可复制到输入框。「调整本轮」和普通会话输入框中的追加指令，在发送前必须将重试信息保存到当前标签页的浏览器存储并读回；刷新后恢复原请求身份，不自动发送。存储不可用时会提示尚未发送，草稿仅保留在当前页面；恢复存储后再重试。
 
@@ -503,6 +503,7 @@ URL 的 `todo` 参数支持刷新与返回恢复检查上下文。来源中已�
 「添加任务」就在当前工作区域：输入一次，检查后确认一次，创建结果通过刷新读回。
 检查或应用失败时保留草稿，可从原有动作流程重新检查和确认；选择视图不会执行任务。
 右侧「全部工作」可按状态筛选并搜索已载入的任务；完成记录沿用既有分页与虚拟化历史。
+完成记录和 Goal 成果按完成时刻从新到旧排序，缺少可读时间的记录排在有时间的记录之后。
 「活动」显示时间线中已结束的执行、已返回成果和已记录决定，覆盖范围取决于来源。
 
 The Overview composes Direction, Needs you, Now and Results. Now groups work by its recorded owner,
@@ -513,6 +514,8 @@ retaining stale action authority. Add task uses one input and the existing previ
 a failed preview or apply retains the draft. All work filters/searches listed tasks and reuses paginated,
 virtualized completed history. Activity shows ended runs, returned results and recorded decisions from
 the available timeline; it makes no complete-history claim.
+Completed history and Goal results show the newest completion first. Records without a readable
+completion time appear after dated records.
 
 工作指标保持明确的覆盖范围：
 工作指标只有在来源提供完成数、且未完成列表覆盖已知时显示“完成 / 总数”。
@@ -617,6 +620,22 @@ The local Chat HTTP read is `GET /api/chat/delivery-review?goal_id=example-goal`
 Lark continues using its existing Goal Channel projection; this slice adds no
 Lark card or notification and does not qualify cross-channel presentation parity.
 
+### 阅读返回的长答复 / Read a completed long answer
+
+当最后一条消息是已完成的长答复时，重新打开对话会从其送达状态和正文开头显示，避开固定的
+「查找对话」工具栏。向上滚动阅读旧内容后，新消息不会强制把你拉回底部；点击
+**回到最新消息**可恢复跟随。答复末尾的 **单独阅读完整答复** 可打开独立阅读页。
+这些阅读操作不会启动新的 Turn，也不会把“已送达”变成结果已通过验收。
+
+English: When the last message is a completed long return, reopening the
+conversation positions its delivery status and opening paragraph below the fixed Find control. Scroll
+up to read older content without new messages pulling you to the bottom; choose
+**Latest message** to follow again. **Read full answer separately** at the end of
+the answer opens its reader. Reading starts no new Turn, and delivery does not
+mean the result passed acceptance.
+
+<img src="../assets/personal-workspace/returned-answer-reading.png" alt="Synthetic completed answer: delivery status and opening paragraph remain visible below Find on a narrow screen" width="390" />
+
 ### 查找先前的要求和答复 / Find earlier instructions and answers
 
 在管家或 Goal 的**对话**中点击 **查找对话 / Find in conversation**，输入原消息中的
@@ -641,6 +660,35 @@ Searching does not send messages, start a Turn or persist the query.
 ![Find an earlier instruction in the desktop conversation](assets/conversation-find/desktop.png)
 
 <img src="assets/conversation-find/mobile.png" alt="Find controls and the selected original message on a narrow screen" width="390" />
+
+### 保存当前对话原文 / Save loaded conversation text
+
+在对话工具栏展开 **保存对话文本 / Save conversation text**，选择 Markdown 或 JSON，
+即可保存当前已加载消息的原文与顺序，用于自己留存或交接。查找条件不会过滤下载；
+折叠的长回复仍保存完整已加载原文。文件可能包含私有内容，请自行决定是否分享。
+
+这不是完整会话归档：附件、工具活动、未读取历史不在文件内。历史未读完或读取失败时，
+面板与文件都会明确标注；可用原有历史入口重试，读完后重新保存。进行中的消息保留
+`pending`、`preparing`、`queued` 标记；排队后取消的指令保留 `queue_input_cancelled`，
+不会与普通已发送文本混淆。来源 Session、消息、Turn 和时间缺失时保持
+`null`，不把临时文字当成完成证据。Markdown 用文本块保留原始标记，JSON 便于后续处理。
+下载失败会显示重试提示；保存不会调用模型、发送消息、读取附件或修改原记录。
+
+English: Open **Save conversation text** and choose Markdown or JSON to keep the
+loaded conversation in its displayed order. Find filters do not narrow the
+download, and folded replies retain their full loaded text. This private local
+snapshot excludes attachments, tool activity and unread history; it is not a
+complete session archive. Incomplete history and in-flight message flags remain
+explicit. Queued inputs cancelled before starting retain `queue_input_cancelled`
+in both formats. Missing source identifiers and timestamps stay null. Retry a failed
+history read before saving a more complete snapshot. A failed download can be
+retried without changing the conversation or invoking a model.
+
+下图使用合成会话展示下载入口及手机上的两种格式选择。
+
+![Save a local text snapshot from the conversation toolbar](assets/conversation-download/desktop.png)
+
+<img src="assets/conversation-download/mobile.png" alt="Markdown and JSON download controls on a narrow screen" width="390" />
 
 ## 💬 5. 悬浮会话托盘（ManagerConversationTray）
 

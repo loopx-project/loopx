@@ -392,6 +392,18 @@ def test_explicit_goal_channel_binding_uses_the_authorized_route(
     assert all("project-reporter" in args for args in calls)
 
 
+def _deliver_fixture_report(registry_path, tmp_path, calls):
+    return deliver_periodic_report_to_goal_channel(
+        _request(),
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id=GOAL_ID,
+        extension_activation=_extension_activation(),
+        execute=True,
+        runner=_runner(calls),
+    )
+
+
 def test_explicit_goal_channel_binding_cannot_redirect_authorized_route(
     tmp_path: Path,
 ) -> None:
@@ -401,15 +413,7 @@ def test_explicit_goal_channel_binding_cannot_redirect_authorized_route(
     calls: list[list[str]] = []
 
     with pytest.raises(ValueError, match="does not match the authorized route"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert calls == []
 
@@ -565,15 +569,7 @@ def test_goal_channel_delivery_uses_only_the_bound_project_bot(
         goal_id=GOAL_ID,
         extension_activation=_extension_activation(),
     )
-    sent = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=_runner(calls),
-    )
+    sent = _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert preview["status"] == "pending_execution"
     assert preview["boundary"]["caller_identity_override_allowed"] is False
@@ -596,6 +592,18 @@ def test_goal_channel_delivery_uses_only_the_bound_project_bot(
     assert sent["boundary"]["rendered_announcement_idempotency_bound"] is True
 
 
+def _deliver_weekly_report(registry_path, tmp_path, runner):
+    return deliver_periodic_report_to_goal_channel(
+        _request(),
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id=GOAL_ID,
+        extension_activation=_extension_activation(),
+        execute=True,
+        runner=runner,
+    )
+
+
 def test_goal_channel_provider_keys_are_bound_to_rendered_announcement(
     tmp_path: Path,
 ) -> None:
@@ -605,15 +613,7 @@ def test_goal_channel_provider_keys_are_bound_to_rendered_announcement(
     calls: list[list[str]] = []
     runner = _runner(calls)
 
-    deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    _deliver_weekly_report(registry_path, tmp_path, runner)
     first_keys = [
         args[args.index("--idempotency-key") + 1]
         for args in calls
@@ -686,15 +686,7 @@ def test_upgraded_retry_does_not_reuse_legacy_key_for_changed_hosted_card(
         provider_messages_by_key={legacy_provider_key: old_hosted_id},
     )
 
-    recovered = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    recovered = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     sends = [args for args in calls if "+messages-send" in args]
     assert len(sends) == 1
@@ -730,25 +722,9 @@ def test_goal_channel_delivery_reuses_exact_messages_after_interrupted_readback(
         return result
 
     with pytest.raises(RuntimeError, match="simulated process interruption"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=runner,
-        )
+        _deliver_weekly_report(registry_path, tmp_path, runner)
 
-    recovered = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    recovered = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     sends = [args for args in calls if "+messages-send" in args]
     assert len(sends) == 2
@@ -768,24 +744,8 @@ def test_goal_channel_delivery_exact_replay_performs_no_external_write(
     calls: list[list[str]] = []
     runner = _runner(calls)
 
-    first = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
-    replay = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    first = _deliver_weekly_report(registry_path, tmp_path, runner)
+    replay = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert first["sink_result"]["external_writes_performed"] is True
     assert replay["sink_result"]["external_writes_performed"] is False
@@ -820,15 +780,7 @@ def test_goal_channel_delivery_fails_closed_when_dedupe_history_is_incomplete(
         return base_runner(args, cwd, timeout)
 
     with pytest.raises(ValueError, match="dedupe history is incomplete"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=runner,
-        )
+        _deliver_weekly_report(registry_path, tmp_path, runner)
     assert not any("+messages-send" in args for args in calls)
 
 
@@ -884,15 +836,7 @@ def test_goal_channel_delivery_rejects_canonical_stop_before_send(
     calls: list[list[str]] = []
 
     with pytest.raises(ValueError, match="subscription is disabled"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert not any("+messages-send" in args for args in calls)
 
@@ -953,15 +897,7 @@ def test_goal_channel_delivery_revalidates_authority_between_message_writes(
         return result
 
     with pytest.raises(ValueError, match="subscription is disabled"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=runner,
-        )
+        _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert len([args for args in calls if "+messages-send" in args]) == 1
 
@@ -995,28 +931,12 @@ def test_goal_channel_delivery_stops_between_writes_then_resumes_without_resend(
         return result
 
     with pytest.raises(ValueError, match="subscription is disabled"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=runner,
-        )
+        _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert len([args for args in calls if "+messages-send" in args]) == 1
 
     _write_registry(registry_path)
-    resumed = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    resumed = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert resumed["status"] == "satisfied"
     assert len([args for args in calls if "+messages-send" in args]) == 2
@@ -1047,15 +967,7 @@ def test_goal_channel_delivery_requires_native_message_sender_readback(
         payload["data"]["items"][0]["sender"]["id"] = "cli_other_fixture"
         return {**result, "stdout": json.dumps(payload)}
 
-    result = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    result = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert result["ok"] is False
     assert result["status"] == "readback_unverified"
@@ -1092,15 +1004,7 @@ def test_goal_channel_delivery_requires_two_distinct_message_receipts(
             return {**result, "stdout": json.dumps(payload)}
         return base_runner(args, cwd, timeout)
 
-    result = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=runner,
-    )
+    result = _deliver_weekly_report(registry_path, tmp_path, runner)
 
     assert result["ok"] is False
     assert result["status"] == "readback_unverified"
@@ -1115,28 +1019,12 @@ def test_goal_channel_delivery_fails_closed_before_send_on_identity_drift(
 
     _write_binding(registry_path, mode="local_user")
     with pytest.raises(ValueError, match="project_bot Goal Channel identity"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
     assert calls == []
 
     _write_binding(registry_path, app_id="cli_different_fixture")
     with pytest.raises(ValueError, match="sender identity could not be verified"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
     assert not any("+messages-send" in args for args in calls)
 
 

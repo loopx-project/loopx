@@ -14,7 +14,7 @@ import pytest
 from test_lark_private_conversations import connect
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService, ProtectedActionGate
-from loopx.chat_manager_context import collect_manager_turn_context, manager_turn_context
+from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -78,7 +78,7 @@ def finish(runtime, row):
 
 def _steward_inspection(steward):
     from loopx.capabilities.manager_context.inspection import ManagerInspection
-    from loopx.chat_manager_context import (
+    from loopx.chat.manager_context import (
         manager_authorization_scope_id_for_registry,
         manager_authorization_scope_is_current,
     )

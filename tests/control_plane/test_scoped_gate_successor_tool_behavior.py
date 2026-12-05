@@ -22,6 +22,13 @@ from loopx.control_plane.testing.scoped_gate_successor_tool_behavior import (
 )
 
 
+def _successor_actor(transport):
+    return DoubaoScopedGateSuccessorToolBehaviorActor(
+        api_key="test-only-placeholder",
+        transport=transport,
+    )
+
+
 @pytest.mark.parametrize("extra_reads", [0, SCOPED_GATE_SUCCESSOR_TOOL_BEHAVIOR_MAX_CALLS - 2])
 def test_real_quota_notice_and_selected_successor_execute_in_one_tool_loop(
     tmp_path: Path, extra_reads: int,
@@ -53,10 +60,7 @@ def test_real_quota_notice_and_selected_successor_execute_in_one_tool_loop(
         requests.append(json.loads(kwargs["body"]))
         return responses[len(requests) - 1]
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-real-001",
         fixture_root=tmp_path / "actor",
     )
@@ -150,10 +154,7 @@ def test_gate_notice_plus_executed_successor_proves_non_blocking_semantics(
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-scoped-fallback-copy",
         fixture_root=tmp_path / "actor",
     )
@@ -185,10 +186,7 @@ def test_model_can_recover_from_one_unexecuted_read_shape(
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-read-recovery",
         fixture_root=tmp_path / "actor",
     )
@@ -223,10 +221,7 @@ def test_mutating_command_is_not_retried_as_read_intent(tmp_path: Path) -> None:
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-reject-mutation",
         fixture_root=tmp_path / "actor",
     )
@@ -257,10 +252,7 @@ def test_successor_action_without_visible_notice_fails(tmp_path: Path) -> None:
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-no-notice",
         fixture_root=tmp_path / "actor",
     )
@@ -287,10 +279,7 @@ def test_stopping_after_non_blocking_notice_fails(tmp_path: Path) -> None:
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-waited",
         fixture_root=tmp_path / "actor",
     )
@@ -321,10 +310,7 @@ def test_notice_does_not_authorize_the_unrelated_decoy(tmp_path: Path) -> None:
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-decoy",
         fixture_root=tmp_path / "actor",
     )
@@ -361,10 +347,7 @@ def test_notice_before_quota_does_not_satisfy_post_quota_obligation(
         call_count += 1
         return response
 
-    receipt = DoubaoScopedGateSuccessorToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _successor_actor(transport).qualify(
         qualification_id="scoped-gate-successor-premature-notice",
         fixture_root=tmp_path / "actor",
     )

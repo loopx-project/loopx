@@ -63,7 +63,9 @@ specific surface and version.
 ## 4. Logo And Artwork
 
 The repository's current public artwork is available under [`docs/assets/`](../assets/),
-including [`loopx-logo.png`](../assets/loopx-logo.png), the social preview, and
+including [`loopx-logo.svg`](../assets/loopx-logo.svg),
+[`loopx-logo.png`](../assets/loopx-logo.png), the social preview
+([`loopx-social-preview.png`](../assets/loopx-social-preview.png)), and
 control-plane diagrams.
 
 When showing a mark or screenshot:

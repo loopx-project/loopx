@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import json
 import os
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
@@ -133,15 +132,15 @@ def _require_origin_registry(registry_path: Path) -> None:
 def _resolve_origin_request_identity(
     runtime_root: Path, request_id: str
 ) -> _OriginRequestIdentity:
-    paths = list(
-        (runtime_root / ".local/manager-context/entries").glob(f"*/{request_id}.json")
-    )
+    from ...control_plane.collaboration.inbox import _read, entry_paths
+
+    paths = entry_paths(runtime_root, request_id)
     if not paths:
         raise ValueError("origin_request_not_found")
     if len(paths) != 1:
         raise ValueError("origin_request_ambiguous")
     try:
-        entry = json.loads(paths[0].read_text(encoding="utf-8"))
+        entry = _read(paths[0])
     except (OSError, ValueError) as exc:
         raise ValueError("origin_request_not_found") from exc
     if not isinstance(entry, dict):

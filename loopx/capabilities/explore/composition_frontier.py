@@ -18,30 +18,12 @@ from ...control_plane.todos.todo_semantics import (
     todo_item_task_class,
 )
 from ...orchestration import compact_orchestration_policy
-from .result_log import (
-    NODE_KIND_EXPERIMENT,
-    NODE_STATUS_DEAD_END,
-    NODE_STATUS_EXPLORING,
-    NODE_STATUS_OPEN,
-    NODE_STATUS_RESOLVED,
-    build_explore_result_projection,
-    explore_result_log_path,
-    load_explore_result_events_strict,
-)
+from ...paths import validate_goal_id_path_segment
 
 COMPOSITION_FRONTIER_SCHEMA_VERSION = "loopx_explore_composition_frontier_v0"
 COMPOSITION_GAP_SCHEMA_VERSION = "loopx_explore_composition_gap_v0"
 COMPOSITION_EDGE_TYPE = "depends_on"
 MAX_PROJECTED_GAPS = 3
-
-_CLOSED_INPUT_STATUSES = {
-    NODE_STATUS_RESOLVED,
-    NODE_STATUS_DEAD_END,
-}
-_OPEN_EXPERIMENT_STATUSES = {
-    NODE_STATUS_OPEN,
-    NODE_STATUS_EXPLORING,
-}
 
 
 def _digest(value: Mapping[str, Any]) -> str:
@@ -124,6 +106,17 @@ def build_explore_composition_frontier(
         base["reason"] = "explore_harness_opt_in_required"
         return base
 
+    from .result_log import (
+        NODE_KIND_EXPERIMENT,
+        NODE_STATUS_DEAD_END,
+        NODE_STATUS_EXPLORING,
+        NODE_STATUS_OPEN,
+        NODE_STATUS_RESOLVED,
+    )
+
+    closed_input_statuses = {NODE_STATUS_RESOLVED, NODE_STATUS_DEAD_END}
+    open_experiment_statuses = {NODE_STATUS_OPEN, NODE_STATUS_EXPLORING}
+
     nodes = [node for node in projection.get("nodes") or [] if isinstance(node, Mapping)]
     edges = [edge for edge in projection.get("edges") or [] if isinstance(edge, Mapping)]
     nodes_by_id = {
@@ -148,13 +141,13 @@ def build_explore_composition_frontier(
             continue
         if str(experiment.get("node_kind") or "") != NODE_KIND_EXPERIMENT:
             continue
-        if str(experiment.get("status") or "") not in _OPEN_EXPERIMENT_STATUSES:
+        if str(experiment.get("status") or "") not in open_experiment_statuses:
             continue
         inputs = [nodes_by_id.get(input_id) for input_id in sorted(input_ids)]
         if len(inputs) < 2 or any(not isinstance(node, Mapping) for node in inputs):
             continue
         validated_inputs = cast(list[Mapping[str, Any]], inputs)
-        if any(str(node.get("status") or "") not in _CLOSED_INPUT_STATUSES for node in validated_inputs):
+        if any(str(node.get("status") or "") not in closed_input_statuses for node in validated_inputs):
             continue
         if any(not _evidence_backed(node) for node in validated_inputs):
             continue
@@ -246,7 +239,7 @@ def project_live_explore_composition_frontier(
         else {}
     )
     enabled = harness.get("enabled") is True
-    log_path = explore_result_log_path(runtime_root, goal_id)
+    validate_goal_id_path_segment(goal_id)
     pinned_research = (capability_guard or {}).get("capability_id") == "explore"
     if pinned_research and (not enabled or harness.get("composition_mode") != "explicit_only"):
         from .research_frontier import build_research_composition_frontier, read_research_todo_history
@@ -255,6 +248,14 @@ def project_live_explore_composition_frontier(
                 runtime_root=runtime_root, goal=dict(goal), state_text=state_text), agent_id=agent_id)
     if not enabled:
         return None
+
+    from .result_log import (
+        build_explore_result_projection,
+        explore_result_log_path,
+        load_explore_result_events_strict,
+    )
+
+    log_path = explore_result_log_path(runtime_root, goal_id)
     try:
         events = load_explore_result_events_strict(log_path, goal_id=goal_id)
     except ValueError:

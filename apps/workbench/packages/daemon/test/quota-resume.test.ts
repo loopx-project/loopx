@@ -185,12 +185,12 @@ test('a park while the global switch is on arms by itself; a handover that moves
   } finally { await h.close(); }
 });
 
-test('a manual takeover drops the watch', async () => {
+test('a manual continuation fork drops the watch', async () => {
   const h = await setup();
   try {
     await h.exhaust();
     await h.arm(h.thread.id);
-    await h.manager.takeOver(h.thread.id, 'agy2', undefined, undefined);
+    await h.manager.forkThread(h.thread.id, { agent: 'agy2', grouped: true, lightweight: true, continueFromSource: true });
     assert.equal(h.manager.quotaResume.view(h.thread.id), null);
   } finally { await h.close(); }
 });

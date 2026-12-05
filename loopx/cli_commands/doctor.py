@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 from pathlib import Path
 
+from ..control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
 from ..doctor import collect_doctor, render_doctor_markdown
 from ..host_loop_activation import SUPPORTED_AGENT_TYPES
 
@@ -72,6 +73,11 @@ def handle_doctor_command(
     }
     if host_options and args.agent_type != "zcode":
         raise ValueError("ZCode path options require doctor --agent-type zcode.")
+    output_format = getattr(args, "subcommand_format", None) or args.format
+    byoc = inspect_byoc_zero_egress()
+    if byoc is not None and not byoc["ready"]:
+        print_payload({"ok": False, "byoc_zero_egress": byoc}, output_format, _render_byoc_doctor)
+        return 1
     restart: dict[str, Any] | None = None
     if bool(getattr(args, "restart_runtime", False)):
         from ..control_plane.effect_runtime import restart_effect_runtime
@@ -87,6 +93,18 @@ def handle_doctor_command(
     )
     if restart is not None:
         payload["effect_runtime_restart"] = restart
-    output_format = getattr(args, "subcommand_format", None) or args.format
-    print_payload(payload, output_format, render_doctor_markdown)
+    if byoc is not None:
+        payload["byoc_zero_egress"] = byoc
+    print_payload(payload, output_format, _render_byoc_doctor if byoc is not None else render_doctor_markdown)
     return 0 if payload.get("ok") else 1
+
+
+def _render_byoc_doctor(payload: dict[str, Any]) -> str:
+    status = payload["byoc_zero_egress"]
+    if not status["ready"]:
+        return (
+            f"LoopX BYOC zero egress: unavailable ({status['reason']}).\n"
+            "Use LOOPX_BYOC_ZERO_EGRESS=1 in a Linux loopback-only namespace with all "
+            "capabilities dropped, no new privileges, and no inherited sockets. Usage statistics are suppressed."
+        )
+    return render_doctor_markdown(payload) + "\n\nBYOC zero egress: loopback only. Usage statistics are suppressed."

@@ -110,6 +110,7 @@ def project_replan_settlement_contract(
     *,
     selected_todo_id: str | None,
     semantic_replan_obligation_id: str,
+    turn_observation: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Return the one causal binding for a semantic replan writeback."""
 
@@ -120,6 +121,7 @@ def project_replan_settlement_contract(
                 "schema_version": REPLAN_SETTLEMENT_REQUEST_SCHEMA,
                 "selected_todo_id": selected_todo_id,
                 "semantic_replan_obligation_id": semantic_replan_obligation_id,
+                **({"turn_observation": dict(turn_observation)} if turn_observation is not None else {}),
             },
         )
     except EffectRuntimeRejected as exc:

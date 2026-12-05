@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -283,8 +283,8 @@ def record_codex_input_source(
 
 
 @contextmanager
-def capture_codex_input_source(project: Path, text: str, goal_id: str,
-                               session_ids: list[str]) -> Iterator[None]:
+def capture_codex_input_source(project: Path, text: str | Callable[[], str | None], goal_id: str,
+                               session_ids: list[str], *, resume_session_id: str | None = None) -> Iterator[None]:
     trace_value = os.environ.get("CODEX_ROLLOUT_TRACE_ROOT")
     try:
         root = (project / Path(trace_value).expanduser()).resolve() if trace_value else None
@@ -292,10 +292,13 @@ def capture_codex_input_source(project: Path, text: str, goal_id: str,
     except (OSError, ValueError, RuntimeError):
         root, prior = None, set()
     yield
-    if root is not None and len(session_ids) == 1:
+    if (root is not None and len(session_ids) == 1
+            and (resume_session_id is None or session_ids[0] == resume_session_id)):
         try:
-            record_codex_input_source(root, session_id=session_ids[0], goal_id=goal_id,
-                                      text=text, prior_bundles=prior)
+            delivered_text = text() if callable(text) else text
+            if delivered_text is not None:
+                record_codex_input_source(root, session_id=session_ids[0], goal_id=goal_id,
+                                          text=delivered_text, prior_bundles=prior)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             # Optional diagnostics must not alter native execution or settlement.
             pass

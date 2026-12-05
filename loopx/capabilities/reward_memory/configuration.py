@@ -16,6 +16,7 @@ from ...control_plane.reward_memory import (
 )
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ...agent_registry import normalize_registered_agents
+from . import reward_memory_automatic_ingest_for_agent as reward_memory_automatic_ingest_for_agent
 from .experiment import (
     load_reward_memory_experiment_config,
     preflight_reward_memory_experiment_config,
@@ -136,35 +137,6 @@ def _project_agent_bindings(
     summary.update(effect_runtime_result("reward_memory.binding.project", {
         "summary": summary, "observations": observations,
     }))
-
-
-def reward_memory_automatic_ingest_for_agent(
-    goal: Mapping[str, Any], agent_id: str | None
-) -> bool:
-    """Return whether one Agent may receive automatic-ingest prompt guidance.
-
-    Desired policy is a cheap off switch. Active admission reuses the runtime
-    resolver so the prompt requires this exact Agent's current config binding
-    and verified enablement receipt. The resolver is read-only and never calls
-    the configured provider.
-    """
-
-    policy = reward_memory_goal_policy(goal, agent_id=agent_id)
-    if (
-        not policy["enabled"]
-        or policy["automation"].get("automatic_ingest") is not True
-        or not isinstance(agent_id, str)
-        or not agent_id.strip()
-    ):
-        return False
-    try:
-        status, _ = resolve_goal_reward_memory_experiment(
-            goal=goal, agent_id=agent_id
-        )
-    except ValueError:
-        # Legacy alias-only registrations and malformed identities fail closed.
-        return False
-    return status.get("available") is True and status.get("automatic_ingest") is True
 
 
 def reward_memory_configuration_readback_matches(

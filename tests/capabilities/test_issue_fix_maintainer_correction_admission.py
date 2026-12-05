@@ -1,12 +1,16 @@
 """Maintainer-correction admission through the real ``pr-lifecycle`` CLI.
 
-Each case runs ``loopx issue-fix pr-lifecycle --execute-transition`` as a
-subprocess against a disposable File or SQLite registry, then reads the
-canonical Todo projection and the ``pr-lifecycle.jsonl`` ledger directly.
+Cases run ``loopx issue-fix pr-lifecycle --execute-transition`` in-process via
+``loopx.entrypoint.main`` against a disposable File or SQLite registry, with
+representative ``via_subprocess=True`` coverage on both backends and subprocess
+isolation for fault-injection environment overrides, then read the canonical
+Todo projection and the ``pr-lifecycle.jsonl`` ledger directly.
 """
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import subprocess
@@ -124,6 +128,38 @@ def _correction_v0(**overrides: object) -> dict[str, object]:
     return payload
 
 
+def _invoke_loopx_entrypoint(
+    argv: list[str], *, cwd: Path
+) -> subprocess.CompletedProcess[str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+            try:
+                raw_code: object = entrypoint_main(argv)
+            except SystemExit as exc:
+                raw_code = exc.code
+    finally:
+        os.chdir(previous_cwd)
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return subprocess.CompletedProcess(
+        [sys.executable, "-m", "loopx.cli", *argv],
+        returncode,
+        stdout_buffer.getvalue(),
+        stderr_buffer.getvalue(),
+    )
+
+
 class Harness:
     def __init__(self, root: Path, provider: str, *, goal_overrides: dict | None = None):
         self.root = root
@@ -167,9 +203,9 @@ class Harness:
         correction: dict[str, object] | None,
         env: dict[str, str] | None = None,
         check: bool = True,
+        via_subprocess: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        args = [
-            sys.executable, "-m", "loopx.cli",
+        cli_args = [
             "--registry", str(self.registry), "--format", "json",
             "issue-fix", "pr-lifecycle",
             "--url", PR_URL,
@@ -180,11 +216,15 @@ class Harness:
             "--execute-transition",
         ]
         if correction is not None:
-            args += ["--maintainer-correction-json", str(self._write_json("correction", correction))]
-        result = subprocess.run(
-            args, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, **(env or {})},
-        )
+            cli_args += ["--maintainer-correction-json", str(self._write_json("correction", correction))]
+        if via_subprocess or env is not None:
+            result = subprocess.run(
+                [sys.executable, "-m", "loopx.cli", *cli_args],
+                cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={**os.environ, **(env or {})},
+            )
+        else:
+            result = _invoke_loopx_entrypoint(cli_args, cwd=ROOT)
         if check:
             assert result.returncode == 0, result.stderr
         return result
@@ -252,7 +292,7 @@ def _assert_no_correction_todo(payload: dict[str, object], h: Harness, reason: s
 def test_t01_same_event_replayed_yields_one_todo_even_after_done(harness: Harness) -> None:
     event = _event("1001")
     metadata = _metadata([event])
-    first = harness.run_json(metadata=metadata, correction=_correction_v1(event))
+    first = harness.run_json(metadata=metadata, correction=_correction_v1(event), via_subprocess=True)
     assert first["maintainer_correction_admission"]["disposition"] == "accepted"
     assert first["maintainer_correction_admission"]["admission_basis"] == "provider_verified"
     assert _correction_write(first)["write_performed"] is True, _correction_write(first)
@@ -280,7 +320,7 @@ def test_t01_same_event_replayed_yields_one_todo_even_after_done(harness: Harnes
     assert entries[0]["source_event"]["id"] == "1001"
 
     harness.mark_done(todo_id)
-    after_done = harness.run_json(metadata=metadata, correction=_correction_v1(event))
+    after_done = harness.run_json(metadata=metadata, correction=_correction_v1(event), via_subprocess=True)
     assert _correction_write(after_done)["write_performed"] is False, _correction_write(after_done)
     assert _correction_write(after_done)["already_exists"] is True
     todos = harness.correction_todos()
@@ -703,7 +743,9 @@ def test_pending_correction_requires_current_event_verification(harness: Harness
         ([], "source_event_not_observed"),
         ([_event("3502", updated_at="2026-06-20T12:00:00Z")], "source_event_revision_mismatch"),
     ):
-        packet = harness.run_json(metadata=_metadata(events), correction=None)
+        packet = harness.run_json(
+            metadata=_metadata(events), correction=None, via_subprocess=True,
+        )
         refusal = next(item for item in packet["maintainer_correction_settlement"]["settlements"]
             if item["operation_id"] == harness.entries()[0]["operation_id"])
         assert refusal == {
@@ -715,14 +757,18 @@ def test_pending_correction_requires_current_event_verification(harness: Harness
         pending = harness.entries()[0]
         assert pending["disposition"] == "accepted" and pending["todo_id"] is None
     different = _event("3599")
-    packet = harness.run_json(metadata=_metadata([]), correction=_correction_v1(different))
+    packet = harness.run_json(
+        metadata=_metadata([]), correction=_correction_v1(different), via_subprocess=True,
+    )
     original_operation = harness.entries()[0]["operation_id"]
     assert next(item for item in packet["maintainer_correction_settlement"]["settlements"]
         if item["operation_id"] == original_operation)["status"] == "refused"
     assert harness.entries()[0]["todo_id"] is None
-    recovered = harness.run_json(metadata=_metadata([event]), correction=None)
+    recovered = harness.run_json(
+        metadata=_metadata([event]), correction=None, via_subprocess=True,
+    )
     original_settlement = next(item for item in recovered["maintainer_correction_settlement"]["settlements"]
         if item["operation_id"] == harness.entries()[0]["operation_id"])
     assert original_settlement["status"] == "written"
-    harness.run_json(metadata=_metadata([event]), correction=None)
+    harness.run_json(metadata=_metadata([event]), correction=None, via_subprocess=True)
     assert len(harness.correction_todos()) == 1

@@ -373,6 +373,7 @@ def test_native_heartbeat_retry_uses_real_session_owner(tmp_path, monkeypatch, c
 
     env = _sqlite_heartbeat_env(tmp_path, monkeypatch)
     env["LOOPX_ITERATION_CONTEXT"] = context
+    env["LOOPX_HOST_ATTEMPT_ID"] = "a" * 32
     # This fake executable models session retries, not native hook discovery.
     env["LOOPX_CONTEXT_DELIVERY"] = "off"
     monkeypatch.setattr(worker, "heartbeat_body", lambda *a, **kw: "synthetic work")
@@ -389,9 +390,12 @@ sys.stdin.read()
 sys.exit(0 if resuming else 1)
 """)
     first = run_once(env)
+    assert first["host_attempt_id"] == env["LOOPX_HOST_ATTEMPT_ID"]
     assert first["host_failure"]["kind"] == "provider_capacity"
     assert first["session"]["session_id"] == "original-native"
-    second = run_once({**env, "LOOPX_HOST_RETRY_SESSION_ID": "original-native"})
+    retry_env = {**env, "LOOPX_HOST_RETRY_SESSION_ID": "original-native", "LOOPX_HOST_ATTEMPT_ID": "b" * 32}
+    second = run_once(retry_env)
+    assert second["host_attempt_id"] == retry_env["LOOPX_HOST_ATTEMPT_ID"]
     assert second["ok"] and second["session"]["action"] == "resume"
     calls = [json.loads(line) for line in arguments.read_text().splitlines()]
     assert "resume" not in calls[0]
@@ -598,6 +602,7 @@ def test_turn_uses_public_cli_and_core_session_policy(tmp_path):
     assert parsed.session_scope == "agent"
     assert parsed.validation_command_json == '["python", "trusted-validator.py"]'
     assert parsed.codex_sandbox == "danger-full-access"
+    assert parsed.codex_controller_worker_preview is None
 
 
 def test_turn_defaults_and_retired_context_rejection():
@@ -611,7 +616,8 @@ def test_turn_defaults_and_retired_context_rejection():
         parser.parse_args([*argv, "--iteration-context", "resume-if-available"])
 
 
-def test_failed_turn_restarts_same_transaction_until_core_recovers(tmp_path):
+@pytest.mark.parametrize("preview", [None, "work"])
+def test_failed_turn_restarts_same_transaction_until_core_recovers(tmp_path, preview):
     env = worker_env(tmp_path)
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -639,7 +645,11 @@ sys.exit(1 if first else 0)
         LOOPX_AGENT_ID="fixture-agent",
         LOOPX_VALIDATION_COMMAND_JSON='["trusted-validator"]',
     )
-    assert not run_once(env)["ok"]
+    options = {"codex_controller_worker_preview": preview}
+    if preview is not None:
+        env.update(LOOPX_ITERATION_CONTEXT="fresh", LOOPX_CODEX_SANDBOX="workspace-write",
+            LOOPX_CODEX_TURN_TIMEOUT_SEC="60")
+    assert not run_once(env, **options)["ok"]
     pending = tmp_path / "runtime/benchmark-pending-turn.json"
     assert pending.exists()
     original = pending.read_bytes()
@@ -648,20 +658,25 @@ sys.exit(1 if first else 0)
     with try_exclusive_file_lock(pending) as lock:
         assert lock is not None
         with pytest.raises(RuntimeError, match="Another benchmark wake"):
-            run_once(env)
+            run_once(env, **options)
     assert pending.read_bytes() == original
     # Old unbound markers cannot establish which validator checked the work.
     unbound = json.loads(original)
     del unbound["validation_argv_sha256"]
     pending.write_text(json.dumps(unbound))
     with pytest.raises(ValueError, match="original validation command"):
-        run_once(env)
+        run_once(env, **options)
     assert json.loads(pending.read_text()) == unbound
     assert len((tmp_path / "calls.jsonl").read_text().splitlines()) == 1
     pending.write_bytes(original)
-    assert run_once(env)["ok"]
+    if preview is not None:
+        with pytest.raises(ValueError, match="original Controller/Worker selection"):
+            run_once(env)
+        assert pending.read_bytes() == original
+        env["LOOPX_CODEX_TURN_TIMEOUT_SEC"] = "15"
+    assert run_once(env, **options)["ok"]
     assert not pending.exists()
-    assert run_once(env)["ok"]
+    assert run_once(env, **options)["ok"]
     calls = [
         json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()
     ]
@@ -670,6 +685,11 @@ sys.exit(1 if first else 0)
     assert "--turn-instance-id" not in recovery
     assert "--retry-failed-turn" in recovery
     assert recovery[recovery.index("--resume-turn-key") + 1] == "sha256:" + "a" * 64
+    if preview is not None:
+        for command in (first, recovery, successor):
+            assert command[command.index("--codex-controller-worker-preview") + 1] == "work"
+        assert float(recovery[recovery.index("--timeout-seconds") + 1]) == 60
+        assert float(successor[successor.index("--timeout-seconds") + 1]) == 15
     assert (
         successor[successor.index("--turn-instance-id") + 1]
         != first[first.index("--turn-instance-id") + 1]

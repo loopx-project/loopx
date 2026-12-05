@@ -319,8 +319,9 @@ def attach_active_state_project_asset_fields(
     replan_obligation: dict[str, object] | None = raw_replan if isinstance(raw_replan, dict) else None
     if replan_obligation is None and autonomous_replan_obligation_from_runs is not None:
         shared_todos = item.get("agent_todos")
-        monitor_todos: dict[str, object] = {
-            "monitor_open_items": shared_todos.get("monitor_open_items", []) if isinstance(shared_todos, dict) else [],
+        history_todos = {
+            key: shared_todos.get(key, []) if isinstance(shared_todos, dict) else []
+            for key in ("monitor_open_items", "backlog_items", "resume_blocked_items")
         }
         # Status retains shared Goal history for ownership and health checks.
         # A lane caller only needs that Agent's semantic review obligations;
@@ -343,10 +344,9 @@ def attach_active_state_project_asset_fields(
             if (
                 obligation := autonomous_replan_obligation_from_runs(
                     latest_runs or [],
-                    # The TS history owner matches monitor intent by Todo,
-                    # target and lane. Share those facts without importing
-                    # goal-scoped advancement/resume decisions into this lane.
-                    agent_todos=monitor_todos,
+                    # History checks current schedules against this lane's
+                    # poll identity. Guidance still needs lane-owned work.
+                    agent_todos=history_todos,
                     agent_id=agent_id,
                 )
             )

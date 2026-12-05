@@ -432,3 +432,72 @@ def test_gate_codec_preserves_native_amendment_admission(source_goal, tmp_path, 
     else:
         assert after["provider_revision"] == before["provider_revision"]
         assert after["intent"] is None
+
+
+def test_execute_goal_amendment_shares_effect_runtime_request_scope_and_unwind(
+    source_goal, tmp_path, capsys, monkeypatch,
+):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import goal_amendment_runtime
+
+    f = source_goal
+    view = _call(f, tmp_path, capsys, "inspect")[1]
+    _call(f, tmp_path, capsys, "configure", _root(view), agent=None, operation_id="root", execute=True)
+    view = _call(f, tmp_path, capsys, "inspect")[1]
+    _call(f, tmp_path, capsys, "adopt", _basis(view), operation_id="adopt", execute=True)
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_rpc = goal_amendment_runtime.effect_runtime_result
+
+    def counting_rpc(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(goal_amendment_runtime, "effect_runtime_result", counting_rpc)
+
+    proposal = {
+        **_basis(view),
+        "operation_id": "proposal-scoped",
+        "proposal_id": "proposal-scoped",
+        "template_id": "check",
+        "evidence_refs": ["evidence:contract-gap"],
+        "replan_obligation_id": f["obligation"],
+    }
+    admission = goal_amendment_runtime.execute_goal_amendment(
+        registry_path=f["registry"],
+        goal_id=f["ref"]["goal_id"],
+        goal_instance_id=f["ref"]["goal_instance_id"],
+        operation="propose",
+        actor_agent_id="agent-a",
+        parameters=proposal,
+        execute=True,
+    )
+    assert admission["canonical_effect"] == "none"
+    assert rpc_calls == 3
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_rpc(*_args, **_kwargs):
+        raise RuntimeError("synthetic amendment failure")
+
+    monkeypatch.setattr(goal_amendment_runtime, "effect_runtime_result", failing_rpc)
+    with pytest.raises(RuntimeError, match="synthetic amendment failure"):
+        goal_amendment_runtime.execute_goal_amendment(
+            registry_path=f["registry"],
+            goal_id=f["ref"]["goal_id"],
+            goal_instance_id=f["ref"]["goal_instance_id"],
+            operation="inspect",
+            actor_agent_id="agent-a",
+        )
+    assert fingerprint_calls == 2
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -563,7 +563,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   };
 
   /** Ends the open turn's items. A turn that ended gets its duration; one that was cut off keeps its last sign of life. */
-  const closeTurn = (endedAt?: string) => {
+  const closeTurn = (endedAt?: string, keepNotes = false) => {
     const { answer, plan } = open;
     // A card that asked the user something ended the block above it, so a turn can hold several
     // work blocks. All of them are finished here; only the last can hand its closing remark over
@@ -579,7 +579,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       if (endedAt) work.endedAt = endedAt;
     }
     const last = works.at(-1);
-    if (last && !answer && !last.stopped) {
+    if (last && !answer && !last.stopped && !keepNotes) {
       // A turn whose last act was a tool call still said something: its last remark is the answer.
       const noteAt = last.entries.map((e) => e.kind).lastIndexOf('note');
       if (noteAt >= 0) {
@@ -908,11 +908,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       case 'turn.done':
         if (ev.data.stopReason === 'cancelled') {
           stopped.add(turn);
-          if (open.answer?.text.trim()) {
-            // A stopped turn has no final answer. Text produced before the stop is process
-            // output, so keep it under the stopped work disclosure instead of a copyable answer.
-            workBlock(key, ev.ts).stopped = true;
-          } else if (open.work) open.work.stopped = true;
+          if (open.work) open.work.stopped = true;
           else {
             const line: Item = { kind: 'stopped', key, turnId: turn, startedAt: open.startedAt || ev.ts, endedAt: ev.ts, timed: !imported.has(turn) };
             // Above whatever the agent had said, where a work block would stand.
@@ -921,7 +917,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
             else items.push(line);
           }
         }
-        closeTurn(ev.ts);
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
         finished.set(turn, ev.data.imported || ev.data.fromTerminal ? undefined : ev.ts);
         running = false;
         break;
@@ -931,7 +927,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         break;
 
       case 'turn.error':
-        closeTurn(ev.ts);
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
         items.push({ kind: 'error', key, turnId: turn, message: errorText(ev.data), summary: errorSummary(ev.data), detail: String(ev.data.message ?? ''), ...(ev.data.code === 'plan_exhausted' ? { planExhausted: true } : {}) });
         running = false;
         break;
@@ -1220,6 +1216,24 @@ export function workSections(entries: WorkEntry[]): WorkSection[] {
     }
     run.entries.push(entry);
     if (entry.kind === 'step') run.steps.push(entry.step);
+  }
+  return out;
+}
+
+const entryIdentity = (entry: WorkEntry): string =>
+  entry.kind === 'step' ? `s:${entry.step.id}` : entry.kind === 'thought' ? `t:${entry.thought.key}` : `${entry.kind}:${entry.key}`;
+
+/** Keep any local note folded from a pre-snapshot answer that a stale work snapshot omitted. */
+export function mergeWorkEntries(loaded: WorkEntry[], local: WorkEntry[]): WorkEntry[] {
+  const missing = local.filter((e) => e.kind === 'note' && !loaded.some((x) => x.kind === 'note' && x.key === e.key));
+  if (!missing.length) return loaded;
+  const out = [...loaded];
+  for (const note of missing) {
+    const next = local.slice(local.indexOf(note) + 1).find((e) => e.kind !== 'note');
+    const nextId = next ? entryIdentity(next) : null;
+    const at = nextId ? out.findIndex((x) => entryIdentity(x) === nextId) : -1;
+    if (at >= 0) out.splice(at, 0, note);
+    else out.push(note);
   }
   return out;
 }

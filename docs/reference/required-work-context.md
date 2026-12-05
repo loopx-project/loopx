@@ -295,6 +295,14 @@ evidence and the complete operation/settlement contract before depending on them
 The original SHA-bound full recovery remains available; a selected page's EOF
 does not prove complete source delivery, model retention or fresh authority.
 
+If the local Effect runtime is unavailable during selection, the verified
+capture remains readable in full. The error returns a `recovery_command` that
+retries the original capture, selection and cursor after the runtime is
+restored. A native session can advance without changing the retry's source.
+
+选读时若本地 Effect 运行时不可用，仍可按原摘要读取完整捕获。运行时恢复后，使用返回的
+`recovery_command` 从原捕获、原选读范围和游标重试。原生会话推进后，重试仍读取原捕获。
+
 For an exact complete Turn bound to a Todo whose dated resume condition has
 fired, the starting selection puts the existing reopen and same-Turn guard
 commands and the current plan's obligations before the longer work context.
@@ -305,20 +313,20 @@ read the complete original plan at `/interaction_contract/cli_channel/settlement
 from the original recovery reference before acting. Delivery and spend require
 their existing separate authorization.
 
-The generated `first_read_command` and its paging cursor default to a 12,000-byte
+The generated `first_read_command` and its paging cursor default to a 10,000-byte
 serialized UTF-8 output limit when the caller supplied no tool budget. This
 applies after explicit Todo selection as well. An explicit output limit still
 controls the opening, and the ordinary bulk and recovery commands keep their
 existing budgets.
 
 中文：调用方未指定工具预算时，生成的 `first_read_command` 与续页默认每次最多
-返回 12,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
+返回 10,000 个序列化 UTF-8 字节。显式选择 Todo 后的首读也适用。调用方可以显式
 指定首读预算，完整读取与恢复命令继续使用原有预算。
 
 For a saved benchmark preflight, the ordinary wake prompt carries the command for
 the first page: native JSON `quota context-project --initial-read` publishes the
 saved decision and reads it in one call. Replace `--initial-read` with repeated
-`--select` for known fields. The opening defaults to 12,000 serialized UTF-8
+`--select` for known fields. The opening defaults to 10,000 serialized UTF-8
 bytes including navigation. With a known tool and retained-history budget,
 set `--max-page-output-bytes` to a compatible byte limit, up to 64,000. A byte
 limit is not a model-token or retention guarantee. An optional `--page-bytes`
@@ -366,7 +374,7 @@ and read its complete current scopes before editing. This presentation changes
 neither admission nor the explicit off view.
 
 中文：对于已保存的 benchmark 准入结果，唤醒正文直接给出首读命令。一次调用即可
-取得首屏，已知字段可改用多个 `--select`。首读默认最多 12,000 个 UTF-8 字节，含导航。
+取得首屏，已知字段可改用多个 `--select`。首读默认最多 10,000 个 UTF-8 字节，含导航。
 已知工具直出与历史保留上限时，可用 `--max-page-output-bytes` 指定匹配的字节预算，最高
 64,000。字节数不能保证模型实际收到的 token 数或历史保留。附带页及续读也可用
 `--page-bytes` 限制正文的 UTF-8 字节数，沿用 `context-read` 的窗口规则。
@@ -489,8 +497,10 @@ These reads do not enter the guard, update authority, or spend quota.
 For supporting fields folded by the existing native Progressive owner,
 `context_details.unread_context_index` contains the current complete
 `projection.json` source path/digest and exact `pointers`. The initial reader
-shows that index; a file-backed warm delta repeats it in full even when its
-pointers are unchanged. Each pointer uses the ordinary `context-read`
+and file-backed warm delta show the current source and read obligations.
+The delta encodes the pointer list using the same lossless rules as other fields.
+Use this capture's `recovery.command` with `--select /context_details/unread_context_index`
+to discover the exact current list without the baseline. Each pointer uses the ordinary `context-read`
 `--capture-file`, `--capture-sha256` and `--select` route, independently of any
 previous packet, retained model input or patch chain. These addresses belong to
 the complete source, not the derived `required-context.json` recovery view.
@@ -509,7 +519,9 @@ cross-host rollout and trusted coverage observation remain C1/C2 work.
 
 中文：现有原生 Progressive owner 折叠的支持字段，在
 `context_details.unread_context_index` 中列出当前完整 `projection.json` 的路径、
-摘要和精确 `pointers`。首读呈现该索引；文件 warm delta 即使指针未变也完整重发。
+摘要和精确 `pointers`。首读和基于文件的暖差分都显示当前完整源地址及读取义务。
+差分中的地址清单沿用其他字段的无损编码。无需基线，可在本次捕获的
+`recovery.command` 加 `--select /context_details/unread_context_index` 读回当前清单。
 各指针通过普通 `context-read --capture-file ... --capture-sha256 ... --select ...`
 独立读取，不依赖旧包、模型保留或补丁链；它们属于完整源，不属于派生 required view。
 `coverage_confirmed=false` 表示没有可信模型可见覆盖见证，选读、EOF或文件回执不会
@@ -961,6 +973,33 @@ Explicit selection and stateless readers keep the literal body.
 `vision_authoring`。本轮前提、命令和结算身份仍读取当前值。如果无法使用完整
 说明，在编写 Vision 前从本次捕获取回该字段。显式选择和无会话读取保留原文。
 
+A ready progressive view can keep the Vision rules and settlement commands
+inline and give the complete authoring instructions a `supporting_material_pointer`.
+Use `context_details.command_template` with that pointer before composing a
+Vision or using a deferred optional Explore attachment. The pointer addresses the
+complete instructions in this Turn's immutable capture. This deferral applies only
+when the native reader can reduce its initial selection, including navigation and
+any opening plus remainder. Ordinary selection still works with the original
+authoring fields when their deferred view offers no measured reduction.
+`quota should-run --include-detail vision` and saved-capture initial reads
+(`quota context-project --initial-read` after an explicit Vision guard or with
+`--include-detail vision`) deliver the complete Vision and settlement
+attachments through their initial read and page continuations, falling back to
+bounded digest-verified full-capture pages when a selection sidecar cannot be
+written. Existing Explore guidance references keep their target in the same view.
+
+`quota should-run --include-detail vision` 以及保存捕获的初读（显式请求 Vision 的
+guard 延后呈现后执行 `quota context-project --initial-read`，或在恢复时传入
+`--include-detail vision`）均在首读和后续分页中交付完整的 Vision 编写说明及结算
+附件；若无法写入选择游标附页，则沿既有摘要校验回退为有界完整捕获分页。已有 Explore
+指引引用仍可在同一视图中解析。
+
+就绪的渐进视图可以内联 Vision 规则与结算命令，并通过
+`supporting_material_pointer` 指向完整编写说明。在编写 Vision 或使用按需
+读取的可选 Explore 附件前，将该指针填入 `context_details.command_template`，
+从本轮不可变捕获中读取完整说明。原生读者的实际选择视图（含导航和可能的开场、剩余页）
+能缩小时才启用按需读取。没有节省时，原有编写字段仍可通过普通选读取得。
+
 Each progressive `context_details.source_path` names this Turn's complete immutable
 `projection.json`, including when a warm wire omits unchanged material. The current
 `unread_context_index` preserves unobserved or changed supporting pointers and
@@ -1074,8 +1113,8 @@ first reader and every observed reader output,
 including complete byte coverage of the pinned capture, with
 matching session, workspace, model and permission mode, and no intervening
 compaction, rollback, replacement or unknown replay record. This bounded IO
-profile is qualified on Codex 0.162.1, 0.167.0-alpha.3.2 and 0.169.0-alpha.11.1
-paginated rollouts. It streams only the
+profile is qualified on paginated rollouts from Codex 0.162.1, 0.167.0-alpha.3.2,
+0.169.0-alpha.11.1 and 0.171.0-alpha.13. It streams only the
 baseline's reader interval and subsequent records; unrelated earlier history is
 neither hashed nor decoded, and total file size does not decide reuse. The
 session metadata's creator version is not the running host version. Code-mode
@@ -1381,8 +1420,8 @@ context journal。当前工作到达正常安全边界后，沿宿主正常启�
 共享 Codex adapter 可核对完整读取时的原生重放检查点：原生实际选择的物理历史文件，
 须保留从当前基线首次 reader 开始的摘要固定区间，以及每份精确 reader 输出，完整覆盖固定捕获的全部字节；
 会话、工作区、模型和权限模式相同，
-中间没有压缩、回滚、替换或未知重放记录。此 IO profile 在 Codex 0.162.1、0.167.0-alpha.3.2
-和 0.169.0-alpha.11.1 的分页
+中间没有压缩、回滚、替换或未知重放记录。此 IO profile 在 Codex 0.162.1、0.167.0-alpha.3.2、
+0.169.0-alpha.11.1 和 0.171.0-alpha.13 的分页
 rollout 上验证；流式读取当前基线对应区间及后续记录，不哈希或解码无关旧历史，
 文件总大小不决定是否差分。session metadata 的创建版本不等于当前宿主版本。
 code-mode 父调用的保留输出须包含嵌套 reader hook 观察到的全部精确页字节。

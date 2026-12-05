@@ -10,8 +10,12 @@ export function returnedAnswerStart(scroller: HTMLElement): {key: string; top: n
   const row = Array.from(scroller.querySelectorAll<HTMLElement>(".personal-message")).at(-1);
   if (row?.dataset.returnedAnswer !== "true" || !row.dataset.messageSession || !row.dataset.messageId
       || row.getBoundingClientRect().height <= scroller.clientHeight) return null;
+  const viewport = scroller.getBoundingClientRect();
+  const toolbar = scroller.querySelector<HTMLElement>(".personal-conversation-find")?.getBoundingClientRect();
+  // The sticky Find control must not cover the return status or first answer.
+  const readingTop = Math.max(viewport.top, toolbar?.bottom ?? viewport.top);
   return {key: JSON.stringify([row.dataset.messageSession, row.dataset.messageId]),
-    top: Math.max(0, scroller.scrollTop + row.getBoundingClientRect().top - scroller.getBoundingClientRect().top)};
+    top: Math.max(0, scroller.scrollTop + row.getBoundingClientRect().top - readingTop)};
 }
 
 /** Folding is an explicit reading choice after the initial historical snapshot. */

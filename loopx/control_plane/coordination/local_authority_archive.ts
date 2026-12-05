@@ -15,6 +15,7 @@ import {auditAuthorityArchive} from "./authority_archive_audit.ts";
 import {AUTHORITY_ARCHIVE_SCHEMA, archiveCursor, archiveHash} from "./authority_archive_read.ts";
 import {FileAuthorityStore} from "./file_authority_store.ts";
 import {SqliteAuthorityStore} from "./sqlite_authority_store.ts";
+import {closeSqliteAuthorityHandles} from "./sqlite_authority_pool.ts";
 import {openRuntimeAuthorityStore, requireLocalAuthorityRuntimeRoot,
   type LocalAuthorityProviderDependencies} from "./local_authority_provider.ts";
 
@@ -148,6 +149,7 @@ export async function manageLocalAuthorityArchive(value: unknown,
     const actual = JSON.parse(await readFile(join(destination, "restore-binding.json"), "utf8")) as unknown;
     if (canonicalAuthoritySha256(actual) !== canonicalAuthoritySha256(binding)) throw new Error("restore destination belongs to a different archive or provider");
     return await withFileMutationLock(join(destination, "restore"), async () => {
+      closeSqliteAuthorityHandles(join(destination, "store"));
       const store = request.provider === "file" ? new FileAuthorityStore(join(destination, "store"), goalId)
         : new SqliteAuthorityStore(join(destination, "store"), goalId);
       const restored = await restoreAuthorityArchive(archive, store, inspected.archive_sha256);

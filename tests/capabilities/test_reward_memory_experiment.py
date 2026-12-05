@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +89,21 @@ class _RecallProvider:
             items=items,
             requested_limit=int(kwargs["max_results"]),
         )
+
+
+def _preview_ingest(capsys, registry_path: Path, event_path: Path) -> tuple[int, dict[str, object]]:
+    return _run(
+        capsys,
+        registry_path,
+        "reward-memory",
+        "ingest-event",
+        "--goal-id",
+        "reward-memory-goal",
+        "--agent-id",
+        "pilot",
+        "--input",
+        str(event_path),
+    )
 
 
 def _experiment(
@@ -620,6 +637,30 @@ def test_configure_goal_requires_write_preflight_and_persists_receipt(
     assert resolved is not None
 
 
+def test_disabled_experiment_status_leaves_active_config_owners_unloaded(
+    tmp_path: Path,
+) -> None:
+    registry, _, _ = _experiment(tmp_path)
+    configuration = json.loads(registry.read_text(encoding="utf-8"))
+    configuration["goals"][0]["control_plane"]["reward_memory"]["enabled"] = False
+    registry.write_text(json.dumps(configuration), encoding="utf-8")
+    probe = """
+from pathlib import Path
+import sys
+
+from loopx.capabilities.reward_memory.experiment import resolve_reward_memory_experiment
+
+status, configuration = resolve_reward_memory_experiment(
+    registry_path=Path(sys.argv[1]), goal_id="reward-memory-goal", agent_id="pilot",
+)
+assert status["status"] == "disabled" and configuration is None
+package = "loopx.capabilities.reward_memory."
+config_owners = ("application", "ingestion", "registry", "scoped_feedback")
+assert not any(package + name in sys.modules for name in config_owners)
+"""
+    subprocess.run([sys.executable, "-c", probe, str(registry)], cwd=REPO_ROOT, check=True)
+
+
 def test_status_is_agent_scoped_and_public_safe(tmp_path: Path) -> None:
     registry_path, _, _ = _experiment(tmp_path)
 
@@ -808,18 +849,7 @@ def test_configured_ingest_accepts_only_compact_event_and_stays_dry_run(
 ) -> None:
     registry_path, event_path, _ = _experiment(tmp_path)
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["status"] != "planned"
@@ -873,18 +903,7 @@ def test_scoped_feedback_uses_the_shared_ingest_core(tmp_path: Path, capsys) -> 
         goal_id="reward-memory-goal",
         agent_id="pilot",
     )
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert status["status"] == "available"
     assert status["adapter"] == "scoped_feedback"
@@ -906,18 +925,7 @@ def test_configured_route_rejects_adapter_override(tmp_path: Path, capsys) -> No
     source["adapter"] = "issue_fix_maintainer_feedback"
     event_path.write_text(json.dumps(source), encoding="utf-8")
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 2
     assert receipt["status"] == "invalid_request"
@@ -932,18 +940,7 @@ def test_scoped_feedback_rejects_unmodelled_event_fields(
     source["event"]["raw_comment"] = "not accepted"
     event_path.write_text(json.dumps(source), encoding="utf-8")
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 2
     assert receipt["status"] == "invalid_request"
@@ -986,18 +983,7 @@ def test_v1_configured_ingest_selects_the_event_surface(tmp_path: Path, capsys) 
     registry_path, event_path, _ = _experiment(tmp_path, SCOPED_PUBLIC_FIXTURE)
     _write_v1_config(registry_path, _v1_config())
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["status"] != "planned"
@@ -1017,18 +1003,7 @@ def test_v1_configured_ingest_preserves_explicit_automatic_recall_disable(
     config["automation"]["automatic_recall"] = False
     _write_v1_config(registry_path, config)
 
-    result, receipt = _run(
-        capsys,
-        registry_path,
-        "reward-memory",
-        "ingest-event",
-        "--goal-id",
-        "reward-memory-goal",
-        "--agent-id",
-        "pilot",
-        "--input",
-        str(event_path),
-    )
+    result, receipt = _preview_ingest(capsys, registry_path, event_path)
 
     assert result == 0
     assert receipt["experiment"]["automatic_recall"] is False
