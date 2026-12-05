@@ -45,7 +45,7 @@ def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
     from loopx.cli import build_parser
     from loopx.cli_runtime import _build_selected_parser
     for action, flags in (
-        ("start", ["--autostart", "--with-core", "--core-port", "8767"]),
+        ("start", ["--autostart", "--with-core", "--core-port", "8767", "--workdir", ".", "--workdir", "..", "--registry", "goals.json"]),
         ("status", []),
         ("stop", ["--disable-autostart", "--force"]),
     ):
@@ -54,7 +54,7 @@ def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
         selected = _build_selected_parser("workbench").parse_args(argv)
         assert (full.workbench_action, full.state_dir, full.subcommand_format) == (
             selected.workbench_action, selected.state_dir, selected.subcommand_format)
-        for name in ("autostart", "with_core", "core_port", "disable_autostart", "force"):
+        for name in ("autostart", "with_core", "core_port", "workdir", "workbench_registry", "disable_autostart", "force"):
             assert getattr(full, name, None) == getattr(selected, name, None)
 
 
