@@ -1488,7 +1488,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
   const unreadPointers = at(details, ["unread_context_index", "pointers"]);
-  const deferred = supportingSource && details?.path === supportingSource.path
+  const deferred = details && supportingSource && details.path === supportingSource.path
     && details.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
     ? new Set(unreadPointers) : undefined;
   const sourceRows = Array.isArray(sources) ? sources.map((source, index) => {
