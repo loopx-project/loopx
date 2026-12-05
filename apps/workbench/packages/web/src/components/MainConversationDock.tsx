@@ -19,9 +19,8 @@ import {
   type LoopMatterState,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
-import { Popover } from './Popover';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconCheck, IconClose, IconPlus, IconShield, IconSliders } from './icons';
+import { IconCheck, IconClose, IconPlus, IconShield } from './icons';
 
 export { filterMainDockApprovalCards };
 
@@ -795,7 +794,7 @@ export function MainConversationDock({
       }
       if (
         document.querySelector(
-          '[role="dialog"], .menu-float, .pop-panel, .wb-right-drawer, .dock-panel, .files-panel, .terminal-panel, .git-panel, .trace-panel',
+          '[role="dialog"], .menu-float, .pop-panel, .dock-panel, .files-panel, .terminal-panel, .git-panel, .trace-panel, .trace-side',
         )
       ) {
         return;
@@ -1789,203 +1788,6 @@ export function MainConversationDock({
         </div>
       )}
     </section>
-  );
-}
-
-export interface ComposerOptionRow {
-  key: string;
-  label: string;
-  control: ReactNode;
-}
-
-export interface ComposerOptionsPopoverProps {
-  label?: string;
-  openSignal?: number;
-  hasRows: boolean;
-  rows: (ctx: { close: () => void; openedBySignal: boolean }) => Array<ComposerOptionRow | false | null | undefined>;
-}
-
-function ComposerOptionsBody({
-  rows,
-  close,
-  openedBySignal,
-  onUnmount,
-}: {
-  rows: ComposerOptionsPopoverProps['rows'];
-  close: () => void;
-  openedBySignal: boolean;
-  onUnmount: () => void;
-}) {
-  useEffect(() => onUnmount, [onUnmount]);
-  const visibleRows = rows({ close, openedBySignal }).filter(
-    (row): row is ComposerOptionRow => Boolean(row),
-  );
-  if (visibleRows.length === 0) return null;
-  return (
-    <div className="wb-options-list" data-testid="composer-options-panel">
-      {visibleRows.map((row) => (
-        <div key={row.key} className="wb-option-row" data-option-key={row.key}>
-          <span className="wb-option-label">{row.label}</span>
-          <span className="wb-option-control">{row.control}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** Quiet 12px sliders button beneath the composer holding low-frequency controls inside one pure-white 1px popover. */
-export function ComposerOptionsPopover({
-  label,
-  openSignal,
-  hasRows,
-  rows,
-}: ComposerOptionsPopoverProps) {
-  const [internalSignal, setInternalSignal] = useState(0);
-  const [openedBySignal, setOpenedBySignal] = useState(false);
-  const lastSignalRef = useRef(openSignal ?? 0);
-
-  useEffect(() => {
-    const next = openSignal ?? 0;
-    if (next > lastSignalRef.current) {
-      lastSignalRef.current = next;
-      setOpenedBySignal(true);
-      setInternalSignal((n) => n + 1);
-    }
-  }, [openSignal]);
-
-  const resetSignal = useCallback(() => setOpenedBySignal(false), []);
-
-  if (!hasRows) return null;
-  const triggerText = label ?? t('mainConv.footer.options');
-
-  return (
-    <span className="wb-foot-options" data-testid="composer-options-trigger">
-      <Popover
-        label={triggerText}
-        align="start"
-        placement="above"
-        openSignal={internalSignal}
-        panelClassName="wb-options-panel"
-        triggerClassName="wb-foot-btn wb-foot-options-btn"
-        triggerLabel={triggerText}
-        triggerTitle={triggerText}
-        trigger={<IconSliders size={12} />}
-      >
-        {(close) => (
-          <ComposerOptionsBody
-            rows={rows}
-            close={close}
-            openedBySignal={openedBySignal}
-            onUnmount={resetSignal}
-          />
-        )}
-      </Popover>
-    </span>
-  );
-}
-
-export interface LoopComposerFooterProps {
-  state: LoopMatterState;
-  attention: LoopxAttention | undefined;
-  agentSlot?: ReactNode;
-  modelSlot?: ReactNode;
-  usageSlot?: ReactNode;
-  workspaceLabel?: string;
-  onOpenSupervision: () => void;
-  onOpenSubtasks: () => void;
-  onOpenTodos: () => void;
-}
-
-/** Quiet 11.5px single-line status strip beneath the composer; low-frequency controls fold into the sliders popover. */
-export function LoopComposerFooter({
-  state,
-  attention,
-  agentSlot,
-  modelSlot,
-  usageSlot,
-  workspaceLabel,
-  onOpenSupervision,
-  onOpenSubtasks,
-  onOpenTodos,
-}: LoopComposerFooterProps) {
-  const pendingCount = state.approvalCards.length;
-  const activeGrantCount = state.activeGrantsByTaskId.size;
-  const isSupervising =
-    state.globalSupervisionEnabled && (activeGrantCount > 0 || Boolean(state.standingIntent)) && pendingCount === 0;
-  const supLabel =
-    pendingCount > 0
-      ? t('mainConv.decision.supervisionPaused')
-      : isSupervising
-        ? t('mainConv.decision.supervisionOn')
-        : t('mainConv.decision.supervisionOff');
-  const openTodos = attention ? attention.userTodos.open + attention.agentTodos.open : 0;
-  const totalTodos = attention ? attention.userTodos.total + attention.agentTodos.total : 0;
-  const doneTodos = Math.max(0, totalTodos - openTodos);
-  const subtaskCount = state.classifiedTasks.length;
-
-  const todoControl = totalTodos > 0 ? (
-    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
-      <span>{t('mainConv.decision.footerTodosFraction', doneTodos, totalTodos)}</span>
-    </button>
-  ) : openTodos > 0 ? (
-    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
-      <span>{t('mainConv.decision.footerTodos', openTodos)}</span>
-    </button>
-  ) : null;
-
-  const visibleItems = [
-    agentSlot ? <span key="agent" className="wb-foot-item wb-foot-agent">{agentSlot}</span> : null,
-    modelSlot ? <span key="model" className="wb-foot-item">{modelSlot}</span> : null,
-    workspaceLabel ? <span key="ws" className="wb-foot-item"><span className="wb-foot-ws">{workspaceLabel}</span></span> : null,
-    todoControl ? <span key="todos" className="wb-foot-item">{todoControl}</span> : null,
-  ].filter(Boolean);
-
-  return (
-    <div className="wb-composer-foot" data-testid="wb-composer-foot">
-      <div className="wb-foot-items">{visibleItems}</div>
-      <ComposerOptionsPopover
-        hasRows
-        rows={({ close }) => [
-          {
-            key: 'supervision',
-            label: t('mainConv.footer.supervision'),
-            control: (
-              <button
-                type="button"
-                className="wb-option-action"
-                onClick={() => {
-                  close();
-                  onOpenSupervision();
-                }}
-              >
-                {supLabel}
-              </button>
-            ),
-          },
-          subtaskCount > 0 && {
-            key: 'subtasks',
-            label: t('mainConv.footer.subtasks'),
-            control: (
-              <button
-                type="button"
-                className="wb-option-action"
-                onClick={() => {
-                  close();
-                  onOpenSubtasks();
-                }}
-              >
-                {t('mainConv.decision.footerTasks', subtaskCount)}
-              </button>
-            ),
-          },
-          Boolean(usageSlot) && {
-            key: 'usage',
-            label: t('pickers.contextUsage'),
-            control: <span className="wb-foot-usage">{usageSlot}</span>,
-          },
-        ]}
-      />
-    </div>
   );
 }
 

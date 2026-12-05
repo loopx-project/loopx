@@ -279,17 +279,29 @@
   }
 }
 
-/* Kill permanent 364px right-column squeeze: reading column stays centered and airy */
+/* The reading column stays centred while no panel stands beside it. The overview only takes the
+   room it needs once it is open (overview-room), as it always did; with the rail on the right
+   edge the panel stands 44px further in, and the column clears both. */
 @media (min-width: 641px) {
-  .main.lean,
-  .main.lean.overview-room,
-  .app.sidebar-hidden .main.lean.overview-room {
+  .main.lean {
     --column-shift: 0px;
     --lean-shift: 0px;
   }
+  /* The panel stands 44px further in than it did (the rail has the edge), so the room it needs
+     is 408px. The column moves left by as much of that as its own centring does not already
+     free, up to the 218px that leaves 12px between text and panel at the narrowest window that
+     offers the dock. With the list put away the column is centred and simply clears half the
+     column plus the panel. */
+  .main.lean.overview-room {
+    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc((1544px - var(--main-w, 0px)) / 2), 218px));
+    --column-extra: 0px;
+  }
+  .app.sidebar-hidden .main.lean.overview-room {
+    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 408px - var(--main-w, 0px) / 2));
+  }
   .main.overview-room .steward-page.is-chat {
-    width: 100%;
-    margin: 0;
+    width: calc(100% - 408px);
+    margin: 0 408px 0 0;
   }
 }
 
@@ -939,7 +951,7 @@
 }
 
 /* ==========================================================================
-   4. 36px Floating Right-Edge Icon Rail + Slide-out Overlay Drawer
+   4. Right-Edge Vertical Tool Rail (the thread's own tools, one narrow strip)
    ========================================================================== */
 .wb-right-rail {
   position: absolute;
@@ -983,9 +995,25 @@
   color: var(--text);
 }
 
+.wb-rail-btn.attention {
+  color: var(--text);
+}
+
 .wb-rail-btn:focus-visible {
   outline: 2px solid var(--wb-accent);
   outline-offset: 1px;
+}
+
+/* What waits on the person, as one red dot on the tool that shows it. */
+.wb-rail-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--surface-2);
 }
 
 .wb-rail-sep {
@@ -996,130 +1024,40 @@
   flex: none;
 }
 
-.wb-drawer-scrim {
+/* The standing overview panel is the top bar's, 340px wide off the window's right edge; with the
+   rail there it stands 44px further in, so the two never sit on top of each other. */
+.app:has(.wb-right-rail) > .pop-panel.overview-dock {
+  right: 64px;
+}
+
+/* The side panels are the thread's own, laid out beside the reading column; with the rail on the
+   right edge they stop 46px short of it, and the rail sits in that strip. */
+@media (min-width: 641px) {
+  .main:has(> .wb-right-rail) > .files-panel,
+  .main:has(> .wb-right-rail) > .git-panel,
+  .main:has(> .wb-right-rail) > .trace-side {
+    margin-right: 56px;
+  }
+  /* The docked terminal fills the main; its head keeps clear of the rail. */
+  .main:has(> .wb-right-rail) > .term-panel.docked .panel-head {
+    padding-right: 48px;
+  }
+}
+
+/* The list bell's red dot: what waits on the person. */
+.activity-btn {
+  position: relative;
+}
+
+.activity-btn .bell-dot {
   position: absolute;
-  inset: 0;
-  z-index: 31;
-  background: rgba(28, 28, 33, 0.08);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .wb-drawer-scrim {
-    background: rgba(12, 11, 16, 0.44);
-  }
-}
-
-:root[data-theme='dark'] .wb-drawer-scrim,
-[data-theme='dark'] .wb-drawer-scrim {
-  background: rgba(12, 11, 16, 0.44);
-}
-
-.wb-right-drawer {
-  position: absolute;
-  top: 14px;
-  right: 58px;
-  bottom: 14px;
-  width: min(368px, calc(100% - 76px));
-  z-index: 33;
-  background: var(--surface);
-  border: 1px solid var(--wb-border-card);
-  border-radius: 14px;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  animation: wb-drawer-in 0.14s ease-out;
-}
-
-@keyframes wb-drawer-in {
-  from {
-    opacity: 0;
-    transform: translateX(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-.wb-right-drawer-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
-}
-
-.wb-right-drawer-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wb-rail-close {
-  width: 26px;
-  height: 26px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.wb-rail-close:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.wb-right-drawer-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-/* Ensure drawer content inside right drawer sits cleanly without extra nested frame */
-.wb-right-drawer-body .loop-supervise-wrap {
-  margin: 0;
-  padding: 0;
-  max-width: none;
-  width: 100%;
-}
-
-.wb-right-drawer-body .loop-supervise-bar,
-.wb-right-drawer-body .loop-supervise-panel {
-  border-color: var(--border);
-  background: var(--surface-2);
-  box-shadow: none;
-}
-
-.wb-drawer-subtasks-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.wb-drawer-subtask-item {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  background: var(--surface);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  top: 4px;
+  right: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--bg);
 }
 
 /* ==========================================================================
@@ -1146,50 +1084,6 @@
 
 .work-toggle:hover {
   color: var(--text) !important;
-}
-
-/* AI message actions: zero visual footprint at rest, light hover reveal of Copy + More */
-.row.message-actions {
-  height: 0 !important;
-  min-height: 0 !important;
-  margin: -12px 0 0 -4px !important;
-  padding: 0 !important;
-  overflow: visible !important;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s ease;
-}
-
-.row.message-actions .quiet-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  color: var(--faint);
-}
-
-.row.message-actions .quiet-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.row.assistant:hover + .row.message-actions,
-.row.message-actions:hover,
-.row.message-actions:focus-within {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* Touch devices have no hover: keep AI message copy/more actions quietly accessible */
-@media (hover: none) {
-  .row.message-actions {
-    height: auto !important;
-    margin: 2px 0 0 -4px !important;
-    opacity: 0.72;
-    pointer-events: auto;
-  }
-  .user-message-actions > .pop {
-    opacity: 0;
-  }
 }
 
 /* Single-line compact subtask trace matching "Worked for 4m 00s >" */
@@ -1344,8 +1238,13 @@
 .composer-box {
   background: var(--surface) !important;
   border: 1px solid var(--wb-border-card) !important;
-  border-radius: 13px !important;
   transition: border-color 0.14s ease;
+}
+
+/* Open (focused or with content): a quiet rounded box; the phone's unfocused pill keeps its own
+   radius from the rule above, so the two states never fight over one corner. */
+.composer-box:not(.collapsed) {
+  border-radius: 16px !important;
 }
 
 .composer-box:focus-within {
@@ -1359,18 +1258,18 @@
   border-bottom: none !important;
   border-radius: 0 !important;
   background: transparent !important;
-  min-height: 28px;
-  padding: 8px 12px 0;
-  gap: 2px;
-  font-size: 12px;
+  min-height: 38px;
+  padding: 6px 12px 0;
+  gap: 4px;
+  font-size: 13px;
   color: var(--muted);
 }
 
 .composer-box .composer-context .context-btn {
-  min-height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  font-size: 12px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 13px;
   color: var(--muted);
 }
 
@@ -2118,349 +2017,72 @@
   text-align: center;
 }
 
-/* Quiet 11.5px Composer Footer Status Strip (below composer) */
-.wb-composer-foot {
-  width: min(100%, calc(var(--content-w, 760px) + 32px));
-  margin: 0 auto;
-  padding: 0 20px 12px;
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 6px;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--faint);
-  font-variant-numeric: tabular-nums;
+/* The composer's own controls live inside the box again: the agent, folder, machine and worktree
+   on top before a thread exists; the usage meter and the model picker at the box's bottom right,
+   which changes the model in place. Nothing sits under the box, so nothing there can be missed by
+   a thumb, cut by the home indicator or hidden behind the keyboard. */
+
+/* A phone that has not focused the box shows it as one pill: the paperclip, the hint and the
+   send button centred on one line, the pill's own radius kept, nothing of the button clipped. */
+.composer-box.collapsed {
+  border-radius: var(--radius-pill) !important;
+  min-height: 48px;
 }
 
-/* Pull composer bottom padding tighter when followed by the compact footer strip */
-.composer-slot:has(> .wb-composer-foot) > .composer {
-  padding-bottom: 6px;
-}
-
-.wb-foot-items {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.wb-foot-item {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-/* Pure CSS sibling dots: impossible to render leading, double, or trailing dangling dots */
-.wb-foot-item:not(:empty) + .wb-foot-item:not(:empty)::before {
-  content: '·';
-  margin: 0 6px;
-  color: var(--faint);
-  opacity: 0.5;
+.composer-box.collapsed .composer-add,
+.composer-box.collapsed .composer-send {
+  align-self: center;
   flex: none;
 }
 
-.wb-composer-foot .pop {
-  display: inline-flex;
-  align-items: center;
+.composer-box.collapsed textarea {
+  align-self: center;
 }
 
-.wb-foot-btn {
-  border: none;
-  background: transparent;
-  padding: 1px 4px;
-  border-radius: 5px;
-  font: inherit;
-  color: var(--faint);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+/* The old glass layers under the slot only smeared the solid chrome; the slot paints its own
+   background now, so on a phone neither gradient is drawn. */
+.composer-slot::after {
+  display: none !important;
 }
 
-.wb-foot-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.wb-foot-model {
-  color: var(--muted);
-  font-weight: 450;
-}
-
-.wb-foot-ws {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wb-foot-options {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-
-.wb-foot-options-btn {
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  justify-content: center;
-  border-radius: 6px;
-  color: var(--faint);
-  opacity: 0.78;
-}
-
-.wb-foot-options-btn:hover,
-.wb-foot-options-btn[aria-expanded='true'] {
-  opacity: 1;
-  background: var(--hover);
-  color: var(--text);
-}
-
-/* Pure-white 1px options popover holding low-frequency controls */
-.pop-panel.anchored-pop.wb-options-panel {
-  min-width: 244px;
-  max-width: 316px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--wb-border-card);
-  background: var(--surface);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  box-shadow: none;
-}
-
-.pop-panel.anchored-pop.wb-options-panel::before,
-.pop-panel.anchored-pop.wb-options-panel::after {
-  display: none;
-}
-
-.wb-options-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.wb-option-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  min-height: 30px;
-  padding: 2px 2px;
-}
-
-.wb-option-label {
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-  flex: none;
-}
-
-.wb-option-control {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  min-width: 0;
-}
-
-.wb-option-action,
-.wb-option-control .context-btn,
-.wb-option-control .composer-permission,
-.wb-option-control .member-model {
-  border: none;
-  background: transparent;
-  padding: 3px 6px;
-  min-height: 26px;
-  height: auto;
-  width: auto;
-  border-radius: 6px;
-  font: inherit;
-  font-size: 12px;
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.wb-option-action:hover,
-.wb-option-control .context-btn:hover,
-.wb-option-control .composer-permission:hover,
-.wb-option-control .member-model:hover,
-.wb-option-control [aria-expanded='true'] {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.wb-option-control .agent-btn.has-mark > span,
-.wb-option-control .workspace-btn > span,
-.wb-option-control .machine-trigger > span,
-.wb-option-control .composer-goal-permission .composer-goal-permission-name {
-  display: inline !important;
-  font-size: 12px;
-}
-
-.wb-option-control .composer-permission svg,
-.wb-option-control .member-model svg,
-.wb-option-control .context-btn svg {
-  width: 14px;
-  height: 14px;
-}
-
-.wb-foot-usage {
-  display: inline-flex;
-  align-items: center;
-}
-
-.wb-foot-usage .usage {
-  min-height: 24px;
-  height: 24px;
-  padding: 0 5px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-}
-
-.wb-foot-usage .usage:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.wb-foot-usage .usage svg {
-  width: 16px;
-  height: 16px;
-}
-
-/* First-layer branded AgentPicker dropdown: [BrandMark + Name v] on desktop, [BrandMark v] on mobile */
-.wb-composer-foot .wb-foot-agent .agent-btn {
-  border: none;
-  background: transparent;
-  padding: 2px 5px;
-  min-height: 0;
-  height: auto;
-  border-radius: 6px;
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 450;
-  color: var(--muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.wb-composer-foot .wb-foot-agent .agent-btn:hover,
-.wb-composer-foot .wb-foot-agent .agent-btn[aria-expanded='true'] {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.wb-composer-foot .wb-foot-agent .agent-btn > svg:first-child {
-  width: 13px;
-  height: 13px;
-  flex: none;
-  color: var(--text);
-  opacity: 0.86;
-}
-
-.wb-composer-foot .wb-foot-agent .agent-btn > svg:last-child {
-  width: 11px;
-  height: 11px;
-  flex: none;
-  opacity: 0.52;
-}
-
-.wb-foot-agent-static {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 1px 4px;
-  font-size: 11.5px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.wb-foot-agent-static > svg {
-  width: 13px;
-  height: 13px;
-  flex: none;
-  color: var(--text);
-  opacity: 0.82;
-}
-
-@media (max-width: 640px) {
-  .wb-composer-foot .wb-foot-agent .agent-btn.has-mark > span,
-  .wb-foot-agent-static:has(> svg) .wb-foot-agent-label {
-    display: none;
+/* A short viewport, as with a phone keyboard up: the new-loop page gives its room to the
+   composer, so the title and both rows of starters stay above the box, whole, or scroll to it. */
+@media (max-height: 580px) {
+  .scroller:has(> .empty.empty-loop-start) {
+    padding-top: 4px;
+    padding-bottom: 8px;
   }
-  .wb-composer-foot .wb-foot-agent .agent-btn.has-mark {
-    gap: 3px;
-    padding: 2px 4px;
+
+  .empty.empty-loop-start {
+    margin-block: 0 auto;
+    padding: 4px 0 8px;
   }
-}
 
-/* Quiet draft-loop project & model triggers (folder label stays clean mono text) */
-.wb-composer-foot.is-draft-loop .wb-foot-project {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-}
+  .empty-main-mark {
+    margin-bottom: 2px;
+  }
 
-.wb-composer-foot.is-draft-loop .wb-foot-project .context-btn {
-  border: none;
-  background: transparent;
-  padding: 1px 4px;
-  min-height: 0;
-  height: auto;
-  border-radius: 5px;
-  font: inherit;
-  font-size: 11.5px;
-  color: var(--faint);
-  gap: 3px;
-}
+  .empty-main-mark svg {
+    width: 28px;
+    height: 28px;
+  }
 
-.wb-composer-foot.is-draft-loop .wb-foot-project .context-btn:hover,
-.wb-composer-foot.is-draft-loop .wb-foot-project .context-btn[aria-expanded='true'] {
-  background: var(--hover);
-  color: var(--text);
-}
+  .empty.empty-loop-start h2 {
+    font-size: 17px;
+  }
 
-.wb-composer-foot.is-draft-loop .wb-foot-project .context-btn > svg {
-  display: none;
-}
+  .loop-starters {
+    margin-top: 8px;
+  }
 
-.wb-composer-foot.is-draft-loop .wb-foot-project .context-btn span {
-  font-family: var(--mono);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+  .loop-starter-grid {
+    gap: 6px;
+  }
 
-.wb-composer-foot.is-draft-loop .model-control-trigger {
-  border: none;
-  background: transparent;
-  padding: 1px 4px;
-  min-height: 0;
-  height: auto;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.wb-composer-foot.is-draft-loop .model-control-trigger svg {
-  display: none;
+  .loop-starter-card {
+    height: 36px;
+    min-height: 36px;
+  }
 }
 
 /* Align inline decision card width pixel-for-pixel with composer-box (760px) */
@@ -2818,15 +2440,9 @@
    8. Mobile 390x844 Responsive Polish (Zero horizontal overflow, 2x2 pills!)
    ========================================================================== */
 @media (max-width: 640px) {
+  /* No rail on a phone: the top bar keeps every one of the thread's buttons. */
   .wb-right-rail {
     display: none;
-  }
-  .wb-right-drawer {
-    left: 10px;
-    right: 10px;
-    top: 56px;
-    bottom: 10px;
-    width: auto;
   }
   .topbar {
     padding: 0 12px;
@@ -2856,10 +2472,50 @@
     min-height: 44px;
     padding: 8px 10px;
   }
-  .wb-composer-foot {
-    padding: 0 12px 10px;
-  }
   .loop-inline-tasks {
     padding: 0 12px;
   }
+}
+
+/* ==========================================================================
+   8. Sidebar by time (the default list): one quiet line per row, day labels only
+   ========================================================================== */
+/* Out of its folder, a row carries the folder as a faint word after the title; the row stays
+   one line like the rest, never the two-line preview the older activity list allowed. */
+.thread-groups.activity .thread-item {
+  align-items: center;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
+.thread-groups.activity .thread-preview {
+  display: none;
+}
+
+.thread-groups.activity .thread-meta {
+  height: auto;
+}
+
+.thread-groups.activity .thread-dir {
+  flex: 0 100 auto;
+  min-width: 0;
+  max-width: 38%;
+  font-size: 11.5px;
+  color: var(--faint);
+  opacity: 0.85;
+}
+
+.thread-groups.activity .thread-group + .thread-group {
+  margin-top: 6px;
+}
+
+.thread-groups.activity .group-label {
+  margin: 10px 10px 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--faint);
+}
+
+.compact .thread-groups.activity .thread-dir {
+  font-size: 11.5px;
 }

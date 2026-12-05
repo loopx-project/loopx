@@ -26,16 +26,23 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
     }));
     assert.match(html, /Plain conversation/, 'a saved old filter does not hide ordinary conversations');
     assert.match(html, /Goal conversation/);
-    assert.doesNotMatch(html, /thread-groups activity/, 'a saved legacy activity flag does not trap users out of the unified sidebar');
+    // The list is by time by default: day labels, no folder headings, both conversations in it.
+    assert.match(html, /<nav class="thread-groups activity"/, 'the default list is by time, not by folder');
+    assert.doesNotMatch(html, /group-name/, 'the time list has no folder or section headings');
+    assert.match(html, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/, 'the order button sits beside search, pressed in while the list is by time');
+    // The switch is the bell it always was, in both orders; its red dot is for the Goal that waits on the person.
+    assert.match(html, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6a5\.5 5\.5 0 0111 0v5\.6/, 'the order button is the bell, as it always was');
+    assert.match(html, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell shows its dot while something waits on the person');
+    assert.doesNotMatch(html, /data-testid="sidebar-order-btn"[\s\S]{0,600}?M12 3\.5l1\.6 2\.3/, 'the order button is not a folder or a clock');
     assert.match(html, /data-testid="sidebar-segment"/);
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders Mobius icon only once in the top-left brand');
     assert.match(html, /brand-mobius[\s\S]*data-loop-cycle-state="idle"/);
     assert.match(html, /class="thread-row-dot is-waiting"/);
     assert.match(html, /class="thread-row-dot is-idle"/);
     assert.match(html, new RegExp(t('sidebar.search')));
-    assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?<line x1="4" y1="8\.5"/, 'sidebar footer renders fine sliders icon for settings');
-    assert.doesNotMatch(html, /M12 3\.5l1\.6 2\.3/, 'sidebar footer does not render the heavy multi-tooth gear icon');
-    assert.doesNotMatch(html, /thread-sub|activity-btn|bell-dot|sidebar-filter-wrap|handover-group/);
+    assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?M12 3\.5l1\.6 2\.3/, 'sidebar footer renders the gear icon for settings, as it always did');
+    assert.doesNotMatch(html, /<line x1="4" y1="8\.5"/, 'sidebar footer does not render the sliders icon');
+    assert.doesNotMatch(html, /thread-sub|sidebar-filter-wrap|handover-group/);
     assert.doesNotMatch(html, /sidebar-goals|sidebar-goal-tasks|loopx-btn|loopx-count/);
     assert.doesNotMatch(html, new RegExp(t('goals.allGoals')));
 
@@ -97,5 +104,34 @@ test('the workspace strip stays one row: All, a few real projects, one overflow 
     assert.equal((strip.match(/sidebar-ws-dot/g) ?? []).length, 1, 'idle chips show no dot at all');
     assert.equal((strip.match(/aria-pressed="true"/g) ?? []).length, 1, 'only All is active');
     for (const noise of ['task-todo', '.claude', 'tmp', 'probe', '6ee4a469']) assert.doesNotMatch(strip, new RegExp(noise), `${noise} stays out of the row`);
+  } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('the list is by time until the order button asks for folders; both show the same strip and one line per row', () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const byTime = { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; } };
+  const byFolder = { getItem(key: string) { return key.endsWith('.activity') ? '0' : null; } };
+  const thread = (id: string, cwd: string, at: string) => ({ id, title: id, agent: 'codex', cwd, cwdReal: cwd, status: 'idle', queued: [], createdAt: at, updatedAt: at } as Partial<Thread>) as Thread;
+  const threads = [thread('alpha', '/code/api-service', '2026-03-02T10:00:00'), thread('beta', '/code/web-app', '2026-03-01T10:00:00'), thread('gamma', '/code/api-service', '2026-02-20T10:00:00')];
+  const props = { threads, agents: [], sections: [], selectedId: null, needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {} };
+  const titles = (html: string) => [...html.matchAll(/<span class="thread-title">([^<]+)<\/span>/g)].map((m) => m[1]);
+  try {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: byTime });
+    const time = renderToStaticMarkup(createElement(Sidebar, props));
+    assert.deepEqual(titles(time), ['alpha', 'beta', 'gamma'], 'by time the newest conversation comes first, whatever folder it is in');
+    assert.doesNotMatch(time, /group-name/, 'no folder headings break the time list apart');
+    assert.match(time, /<span class="thread-dir">api-service<\/span>/, 'out of its folder a row still names the folder, faintly');
+    assert.doesNotMatch(time, /thread-preview/, 'every row stays one line');
+    assert.match(time, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/);
+    assert.doesNotMatch(time, /<span class="bell-dot"/, 'nothing waiting on the person, so the bell keeps its dot hidden');
+    assert.match(time, /data-testid="sidebar-ws-strip"/, 'the workspace strip is there in the time view');
+
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: byFolder });
+    const folder = renderToStaticMarkup(createElement(Sidebar, props));
+    assert.match(folder, /data-testid="sidebar-order-btn"[^>]*aria-pressed="false"/);
+    assert.match(folder, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6/, 'switched to folders, the button is still the bell: the icon never changes');
+    assert.match(folder, /<span class="group-name" title="\/code\/api-service">/, 'the folder view groups the conversations under their folder');
+    assert.deepEqual(titles(folder), ['alpha', 'gamma', 'beta'], 'folders follow their newest conversation; inside a folder the newest comes first');
+    assert.match(folder, /data-testid="sidebar-ws-strip"/, 'the same workspace strip is there in the folder view');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
