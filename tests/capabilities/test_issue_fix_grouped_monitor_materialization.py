@@ -593,3 +593,40 @@ def test_pr_lifecycle_execute_fetches_public_metadata_by_default(
     assert payload["ok"] is True
     assert payload["external_reads_performed"] is True
     assert state.read_text(encoding="utf-8").count("task_class=continuous_monitor") == 1
+
+
+def test_materialize_issue_fix_grouped_monitors_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    project, state, registry = _fixture(tmp_path)
+    _use_provider(state, registry, "sqlite", monkeypatch)
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("", encoding="utf-8")
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = materialize_issue_fix_grouped_monitors(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        project=project,
+        ledger_path=ledger,
+        claimed_by=AGENT_ID,
+        cadence="30m",
+        generated_at="2026-08-01T16:00:00Z",
+    )
+
+    assert result["active_bucket_count"] == 0
+    assert "capabilities.issue_fix.monitor_reconciliation.plan" in [m for m, _ in seen]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

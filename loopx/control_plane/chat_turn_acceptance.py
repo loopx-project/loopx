@@ -8,7 +8,7 @@ import hashlib
 import json
 from typing import TypedDict
 
-from .effect_runtime import effect_runtime_result
+from .effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 CHAT_TURN_ACCEPTANCE_REQUEST_SCHEMA = "loopx_chat_turn_acceptance_request_v0"
@@ -328,11 +328,13 @@ def plan_queued_chat_mutation(
     return plan
 
 
+@effect_runtime_request_scope()
 def managed_turn_execution_allowed(session: Mapping[str, object] | None, turn: Mapping[str, object] | None) -> bool:
     """Ask the existing typed Turn owner about the current durable claim."""
     return _required_bool(effect_runtime_result("chat.turn.execution_allowed", {"session": _session_projection(session), "turn": _turn_status_projection(turn)}), "allowed")
 
 
+@effect_runtime_request_scope()
 def managed_turn_recovery_allowed(
     session: Mapping[str, object] | None, turn: Mapping[str, object] | None, *, managed: bool, owner_dead: bool
 ) -> bool:
@@ -398,6 +400,7 @@ def _decode_plan(value: object) -> ManagedTurnAcceptancePlan:
     )
 
 
+@effect_runtime_request_scope()
 def plan_managed_turn_acceptance(
     *, session_id: str, client_turn_id: str, message: str, display_message: str,
     attachments: Sequence[Mapping[str, object]] | None, origin: str, loopx_execution: bool,
