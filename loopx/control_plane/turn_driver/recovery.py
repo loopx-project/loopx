@@ -13,7 +13,12 @@ from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liv
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
-from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
+from .journal_store import (
+    load_turn_journal,
+    project_host_attempt_runtime,
+    project_host_attempt_usage,
+    turn_journal_path,
+)
 from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
@@ -234,6 +239,9 @@ def inspect_loopx_turn_journal(
             host_usage = project_host_attempt_usage(journal)
             if host_usage is not None:
                 inspected["host_attempt_usage"] = host_usage
+            host_runtime = project_host_attempt_runtime(journal)
+            if host_runtime is not None:
+                inspected["host_attempt_runtime"] = host_runtime
         return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
@@ -296,7 +304,9 @@ def host_result_contract_retry_remediation(
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
                 "Set result_kind='replan_required' and supply a valid replan_successor_json "
                 "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
-                "with agent_vision.state='no_followup' and path_delta.outcome='stop')."
+                "with agent_vision.state='no_followup' and path_delta.outcome='stop'; when supplying "
+                "agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields, or leave agent_vision_json='' and set vision_unchanged_reason)."
             )
         return (
             f"Prior host_result_contract failed{detail}. "

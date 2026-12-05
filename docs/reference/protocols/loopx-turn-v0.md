@@ -783,6 +783,20 @@ unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeba
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
 
+`host_attempt_runtime` reports the LoopX release identity captured with each
+Host reservation. Join its `identities` to `host_attempt_usage` using the attempt
+number from the same Turn. A verified installed snapshot can have an identity
+before launch and even when usage is unavailable. Earlier or unqualified
+reservations count as `unidentified_attempts` when the section is present. The
+section is absent when no identities were captured. Inspection and replay use
+only the saved identities. A retry records its own runtime release.
+
+`host_attempt_runtime` 随 Host 尝试预留记录当时运行的 LoopX 发布标识。通过同一 Turn
+的尝试编号，可将 `identities` 与 `host_attempt_usage` 关联。来自已核验安装快照的标识
+可先于启动落盘，也可在用量缺失时回读。该字段出现时，旧尝试或来源无法核验的尝试计入
+`unidentified_attempts`。没有采集到发布标识时省略该字段。检查和回放使用已保存的标识，
+重试记录自己的运行版本。
+
 `host_attempt_usage` reports the numbered Host attempts with observed token
 counts. The Codex CLI path requires an explicit model and one complete Turn with
 valid counters. Input includes cached input. A fresh session uses its completion
@@ -1338,6 +1352,14 @@ writeback ordering.
 
 ## Cross-Iteration Context Policy
 
+For a ready Codex CLI Turn, `turn plan --include-transaction-detail` observes
+the same scoped native binding as `turn run-once`. Planning is read-only.
+Execution rechecks the Goal lifetime and binding before dispatch.
+
+对已就绪的 Codex CLI Turn，`turn plan --include-transaction-detail` 和
+`turn run-once` 查询同一范围内的原生会话绑定。计划查询只读。执行在启动宿主前
+复核 Goal 实例和会话绑定。
+
 Each `turn plan` or `turn run-once` invocation declares an iteration context
 policy independently from the Todo and Goal lifecycle:
 
@@ -1450,6 +1472,17 @@ if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
 that candidate. The backup belongs to the Turn that staged it and is retired
 after rollback. A later explicit `fresh` Turn owns its observed native binding.
+
+Context-strategy telemetry reports the last cumulative provider token snapshot
+from the same complete rollout capture used to measure source size. A matching
+native session header and a unique source file establish the binding. Duplicate
+requests or repeated equal snapshots do not add usage. Missing or inconsistent
+counters remain unknown. A changed, ambiguous or unreadable source invalidates
+a staged handoff when the native source is checked before dispatch.
+
+上下文策略从同一份完整的原生 rollout 读取体积和最后一条累计 token 快照。文件需唯一，
+且会话头与已绑定的原生会话一致。重复的请求记录和同值快照不会重复计入用量。用量缺失
+或计数不一致时保留未知。投递前发现原生来源已变更、不唯一或不可读时，暂存交接失效。
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
