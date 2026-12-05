@@ -298,6 +298,11 @@ export function projectReceiptBoundWait(value: unknown): JsonObject {
   const completedSettlement = todo.status === "done" && todo.task_class === "advancement_task" &&
       request.replay_phase === "settlement_pending" &&
       progress?.schema_version === "quota_settlement_progress_v0";
+  if (request.replay_phase === "settlement_pending" && progress?.state === "settled" &&
+      progress.schema_version === "quota_settlement_progress_v0" && progress.checkpoint_recovery_required === true) {
+    return boundRecovery(request, "durable_writeback",
+      "This Turn already committed its work and debit. Read checkpoint-context and supplement only its missing checkpoint using the original identity and delivery fields.");
+  }
   if (request.replay_phase === "settlement_pending" && writebackRequired &&
       progress.state === "writeback_receipt_required") {
     return boundRecovery(request, "durable_writeback",

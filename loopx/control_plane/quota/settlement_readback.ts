@@ -48,6 +48,7 @@ import {
   isAcceptedProgressWriteback,
   isAcceptedReplanWriteback,
   isCapabilityRetirementWriteback,
+  needsCheckpointSupplement,
   receiptBoundMonitorPhase,
   receiptBoundReplayPhase,
   type ReceiptBoundReplayPhase,
@@ -1639,14 +1640,14 @@ function readQuotaSettlementFromRequest(
   const spendPendingAfterWriteback = writeback.failure === null && spend.failure !== null;
   const receiptProgress = settlementProgress(identityResult, writeback, spend, writebackRun, spendRun,
     receiptDetails.quota_spend_source ?? spendRun?.source, noSpendKind);
-  const progress = missingBlockedReplanQualification
+  const replanProgress = missingBlockedReplanQualification
     ? {...receiptProgress, state: "writeback_required", next_step: "durable_writeback",
       checkpoint_recovery_required: true}
     : receiptProgress;
   // The Run can commit before the CLI records its refresh event. Its original
   // Todo still owes receipt repair even when the Todo itself remains open.
-  const pendingTodoReceipt = identity.binding_kind === "todo" && progress.state === "writeback_receipt_required";
-  const replayPhase = monitorPhase === "settled" ? "settled"
+  const pendingTodoReceipt = identity.binding_kind === "todo" && receiptProgress.state === "writeback_receipt_required";
+  const receiptPhase = monitorPhase === "settled" ? "settled"
     : pendingTodoReceipt ? "settlement_pending" : receiptBoundReplayPhase({
     binding_kind: identity.binding_kind,
     writeback_completes_binding: todoBoundReplan || noSpendKind !== null || progressWriteback ||
@@ -1659,17 +1660,26 @@ function readQuotaSettlementFromRequest(
     no_spend_closeout_present: noSpendKind !== null,
   });
 
+  // Accounting may be complete while the exact open Todo Turn still owes its
+  // explicitly required semantic checkpoint. Never reopen work or debit again.
+  const paidMissingCheckpoint = identity.binding_kind === "todo" && receiptPhase === "open" &&
+    writeback.failure === null && spend.failure === null && writebackRun?.delivery_outcome === "outcome_progress" &&
+    needsCheckpointSupplement(writebackRun.vision_checkpoint);
+  // Reuse the refresh owner's supersession fence. Once a later judgment exists
+  // the paid original can neither overwrite it nor run its business work again.
+  const laterAgentVision = (paidMissingCheckpoint || request.refresh_retry !== null) && writebackRun !== null &&
+    snapshot.runs.slice((snapshot.runPositions.get(writebackRun) ?? -1) + 1).some(run =>
+      quotaOwnerOwnsProjection(request.owner, run.goal_ref) &&
+      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
+      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true));
+  const progress = paidMissingCheckpoint && !laterAgentVision
+    ? {...receiptProgress, checkpoint_recovery_required: true} : replanProgress;
+  let replayPhase = receiptPhase;
+  if (paidMissingCheckpoint) replayPhase = laterAgentVision ? "settled" : "settlement_pending";
+
   const refreshDecision = request.refresh_retry === null ? null : refreshRecovery(
     request.refresh_retry, writebackRun, writeback.failure === null,
-    workspaceCausality?.requirement,
-    writebackRun !== null && snapshot.runs.slice(
-      (snapshot.runPositions.get(writebackRun) ?? -1) + 1,
-    ).filter((run) =>
-      quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-    ).some((run) =>
-      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
-      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true)
-    ),
+    workspaceCausality?.requirement, laterAgentVision,
     missingBlockedReplanQualification,
   );
   // A non-material poll need not appear as findWriteback's advancement run.
@@ -1922,7 +1932,7 @@ function originalSpendRejection(
   ledger: SpendTerms, receipt: SpendTerms,
 ): SettlementResult<JsonObject> | null {
   const progress = requireJsonObject(readback.progress, "quota settlement progress");
-  if (progress.checkpoint_recovery_required === true) {
+  if (progress.checkpoint_recovery_required === true && progress.state !== "settled") {
     return rejectedSpend("the original blocked writeback requires replan qualification; run checkpoint-context for this same Turn");
   }
   const guard = jsonObject(readback.heartbeat_receipt);

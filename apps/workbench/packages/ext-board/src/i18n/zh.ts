@@ -1,5 +1,6 @@
 export const zh = {
   goalOnly: '仅长程目标',
+  goalActive: '进行中',
   goalPaused: '暂停',
   goalReady: '已关联',
   goalWork: '有待办',

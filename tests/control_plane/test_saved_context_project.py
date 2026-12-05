@@ -1533,7 +1533,7 @@ def test_saved_initial_page_is_primary_and_its_recovery_replays_the_same_selecti
     budget = int(words[words.index("--max-page-output-bytes") + 1]) if "--max-page-output-bytes" in words else None
     assert budget == (limit if limit is not None else saved_limit)
     recovery_limit = limit if limit is not None else 64000
-    limit = limit if limit is not None else 12000
+    limit = limit if limit is not None else 10000
     assert len(json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= limit
 
     def finish(page, *, limit=None, content_limit=None):

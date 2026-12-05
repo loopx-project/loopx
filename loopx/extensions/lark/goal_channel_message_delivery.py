@@ -47,53 +47,60 @@ class GoalChannelDeliveryStageError(ValueError):
         blocker: str,
         failure_stage: str,
         external_write_performed: bool | None = False,
+        no_write_evidence: str | None = None,
     ) -> None:
         super().__init__(summary)
         self.blocker = blocker
         self.failure_stage = failure_stage
         self.external_write_performed = external_write_performed
+        self.no_write_evidence = no_write_evidence
 
 
-def _has_provider_response_body(result: Mapping[str, Any]) -> bool:
-    """Whether the provider answered at all, rejection text included."""
-
-    return any(str(result.get(key) or "").strip() for key in ("stdout", "stderr"))
+# These create-message errors reject the request at input or audience validation.
+_MESSAGE_CREATE_REJECTIONS = frozenset({230001, 230002, 230013})
 
 
 def delivery_send_failure(
     result: Mapping[str, Any],
 ) -> GoalChannelDeliveryStageError:
-    """Classify a send result that produced no usable message id.
-
-    Only a provider response body is a verdict, and only a non-zero exit with
-    that body is a rejection. A send that timed out, never started, or answered
-    without a body leaves the outcome unknown, and the card may already be live
-    in the chat: reporting a clean no-write there would be the misprojection
-    this stage's contract forbids. A zero exit without a readable message id is
-    the same unknown, because the provider accepted a write we cannot name.
-    """
-
-    if result.get("spawn_failed") is True:
+    """Classify a failed send without inferring zero effect from an exit code."""
+    response = json_payload(result)
+    error_response = json_payload({"stdout": result.get("stderr")})
+    message_id = find_first_string(response, {"message_id"}, MESSAGE_ID_PATTERN) or find_first_string(
+        error_response, {"message_id"}, MESSAGE_ID_PATTERN,
+    )
+    if (
+        result.get("spawn_failed") is True and result.get("timed_out") is not True
+        and message_id is None and response.get("ok") is not True
+    ):
         return GoalChannelDeliveryStageError(
             "Goal Channel delivery could not start the Lark CLI",
             blocker="provider_unavailable",
             failure_stage="send_operation_card",
+            no_write_evidence="lark-cli-not-started",
         )
+    error = error_response.get("error")
+    code = error.get("code") if isinstance(error, Mapping) else None
+    returncode = result.get("returncode")
     if (
-        result.get("timed_out") is True
-        or result.get("returncode") == 0
-        or not _has_provider_response_body(result)
+        result.get("timed_out") is not True and message_id is None
+        and type(returncode) is int and returncode > 0
+        and response.get("ok") is not True
+        and error_response.get("ok") is False and error_response.get("identity") == "bot"
+        and isinstance(error, Mapping) and error.get("type") == "api" and error.get("retryable") is not True
+        and type(code) is int and code in _MESSAGE_CREATE_REJECTIONS
     ):
         return GoalChannelDeliveryStageError(
-            "Goal Channel delivery send outcome is unknown",
-            blocker="delivery_outcome_unknown",
+            "Lark rejected the Goal Channel message before delivery",
+            blocker="provider_send_rejected",
             failure_stage="send_operation_card",
-            external_write_performed=None,
+            no_write_evidence=f"lark-message-create-{code}",
         )
     return GoalChannelDeliveryStageError(
-        "Goal Channel delivery send failed",
-        blocker="provider_send_rejected",
+        "Goal Channel delivery send outcome is unknown",
+        blocker="delivery_outcome_unknown",
         failure_stage="send_operation_card",
+        external_write_performed=None,
     )
 
 
@@ -407,6 +414,7 @@ class GoalChannelMessageDeliverySession:
         history_start_at: str,
         resolve_current_binding: Callable[[], Mapping[str, Any]],
         runner: CommandRunner,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         self.goal_id = goal_id
         self.binding = dict(binding)
@@ -415,6 +423,7 @@ class GoalChannelMessageDeliverySession:
         self.history_start_at = history_start_at
         self.resolve_current_binding = resolve_current_binding
         self.runner = runner
+        self.before_send = before_send
         self.route: dict[str, Any] = {}
         self.expected_cards: dict[str, list[dict[str, Any]]] = {}
 
@@ -453,6 +462,15 @@ class GoalChannelMessageDeliverySession:
                 blocker="dedupe_history_read_failed",
                 failure_stage="read_dedupe_history",
             )
+        if not _history_is_complete(payload):
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel delivery dedupe history is incomplete",
+                blocker="dedupe_history_incomplete",
+                failure_stage="read_dedupe_history",
+            )
+        # Provider-normalized history omits the callback values on actionable cards.
+        allow_normalized = not _has_callback_behavior(card)
+        matching_message_ids: set[str] = set()
         for message in _message_rows(payload):
             sender_type, sender_app_id = _message_sender(message)
             if (
@@ -463,20 +481,17 @@ class GoalChannelMessageDeliverySession:
                 and message_card_matches(
                     message,
                     card,
-                    # Provider-normalized Card 2.0 history omits callback
-                    # values. Visible equality therefore cannot prove that an
-                    # old actionable message carries this operation id/digest.
-                    allow_normalized=not _has_callback_behavior(card),
+                    allow_normalized=allow_normalized,
                 )
             ):
-                return str(message["message_id"])
-        if not _history_is_complete(payload):
+                matching_message_ids.add(str(message["message_id"]))
+        if len(matching_message_ids) > 1:
             raise GoalChannelDeliveryStageError(
-                "Goal Channel delivery dedupe history is incomplete",
-                blocker="dedupe_history_incomplete",
+                "Goal Channel delivery history contains multiple matching messages",
+                blocker="dedupe_history_conflicting_messages",
                 failure_stage="read_dedupe_history",
             )
-        return None
+        return next(iter(matching_message_ids), None)
 
     def resolve(self, requested_goal_id: str) -> Mapping[str, Any]:
         if requested_goal_id != self.goal_id:
@@ -520,7 +535,8 @@ class GoalChannelMessageDeliverySession:
         return verified
 
     def send(
-        self, card: Mapping[str, Any], key: str, route: Mapping[str, Any]
+        self, card: Mapping[str, Any], key: str, route: Mapping[str, Any],
+        *, receipt_message_id: str | None = None,
     ) -> Mapping[str, Any]:
         with ExitStack() as locks:
             # Match the writer order used by Goal Topic connect: the binding
@@ -542,7 +558,7 @@ class GoalChannelMessageDeliverySession:
                     blocker="binding_drifted",
                     failure_stage="prepare_delivery_transaction",
                 )
-            existing_message_id = self._existing_message(card, route)
+            existing_message_id = receipt_message_id or self._existing_message(card, route)
             # The history lookup is a provider round trip. Recheck under the same
             # lock used by binding writers immediately before either accepting
             # the dedupe result or performing the external write.
@@ -561,6 +577,8 @@ class GoalChannelMessageDeliverySession:
                     "semantic_dedupe_status": "existing_exact_message",
                     "external_write_performed": False,
                 }
+            if self.before_send is not None:
+                self.before_send()
             result = call(
                 self.runner,
                 lark_args(
@@ -623,6 +641,7 @@ class GoalChannelMessageDeliverySession:
         exact = bool(
             result.get("returncode") == 0
             and message is not None
+            and message.get("deleted") is not True
             and contains_exact_field(message, "chat_id", str(self.route["chat_id"]))
             and message_card_matches(message, expected_card)
             and sender_type == "app"

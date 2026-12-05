@@ -13,6 +13,9 @@ from typing import Any, ClassVar, Self
 
 from ..chat_action_store import ActionConflictError, ChatActionStore
 from ..chat_actions import ChatActionService
+from ..control_plane.collaboration.operation_delivery_journal import (
+    OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
+)
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
@@ -376,6 +379,10 @@ def run_goal_channel_operation(
             blocker="operation_handoff_conflict",
             summary=str(exc),
         )
+    except OperationDeliveryJournalRouteConflict as exc:
+        return _operation_error_packet(request=request, blocker=exc.blocker, summary=str(exc))
+    except OperationDeliveryJournalUnavailable as exc:
+        return _operation_error_packet(request=request, blocker="invalid_configuration", summary=str(exc))
     except ValueError as exc:
         # Keep the compatibility blocker, but never discard the real reason the
         # typed-operation owner rejected this request.
@@ -418,9 +425,9 @@ def _prepare_goal_channel_operation(
             parameters, runtime_root, executor_binding_resolver
         )
 
-    def preview(store_root: Path) -> dict[str, Any]:
+    def preview(store: ChatActionStore) -> dict[str, Any]:
         return ChatActionService(
-            store=ChatActionStore(store_root),
+            store=store,
             registry_path=registry_path,
         ).preview(
             {
@@ -432,12 +439,10 @@ def _prepare_goal_channel_operation(
             }
         )
 
-    durable_store_root = runtime_root / "chat" / "actions"
     if execute:
-        proposal = preview(durable_store_root)
-        readback = ChatActionStore(durable_store_root).load(
-            str(proposal["proposal_id"])
-        )
+        store = ChatActionStore.for_runtime(runtime_root)
+        proposal = preview(store)
+        readback = store.load(str(proposal["proposal_id"]))
         readback_verified = bool(
             readback is not None
             and readback.get("request_digest") == proposal.get("request_digest")
@@ -446,8 +451,9 @@ def _prepare_goal_channel_operation(
         if not readback_verified:
             raise ValueError("operation proposal durable readback did not match")
     else:
+        OperationDeliveryJournal(runtime_root).preflight()
         with tempfile.TemporaryDirectory(prefix="loopx-operation-preview-") as root:
-            proposal = preview(Path(root) / "actions")
+            proposal = preview(ChatActionStore(Path(root) / "actions"))
         readback_verified = False
     operation = proposal.get("operation")
     if not isinstance(operation, Mapping):

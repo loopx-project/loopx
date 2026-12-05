@@ -69,7 +69,7 @@ from .turn_settlement_probes import (
 )
 from .turn_todo_writeback import (
     build_replan_task_validator,
-    defer_staged_replan_successor,
+    cleanup_staged_replan_successor_on_abort,
     materialize_replan_successor_before_refresh,
     publish_settled_replan_successor,
     refresh_turn_candidate,
@@ -122,6 +122,7 @@ def execute_turn_run_once(
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
     prior_launch_decision: Mapping[str, Any] | None = None
+    writeback_abort_metadata: dict[str, object] = {}
     try:
         if args.execute and goal_admission is None:
             # Cached-result recovery still requires the current Goal lifetime.
@@ -386,6 +387,17 @@ def execute_turn_run_once(
                 refresh_candidate=refresh_candidate,
             )
 
+        def _record_abort_metadata(payload_map: Mapping[str, object]) -> None:
+            reason_code = payload_map.get("reason_code")
+            if isinstance(reason_code, str) and reason_code:
+                writeback_abort_metadata["reason_code"] = reason_code
+            staged_val = payload_map.get("staged_replan_successor")
+            if isinstance(staged_val, Mapping):
+                writeback_abort_metadata["staged_replan_successor"] = dict(staged_val)
+            cleanup_val = payload_map.get("cleanup_diagnostics")
+            if isinstance(cleanup_val, Mapping):
+                writeback_abort_metadata["cleanup_diagnostics"] = dict(cleanup_val)
+
         def writeback(
             result: dict[str, object],
             *,
@@ -393,6 +405,7 @@ def execute_turn_run_once(
             completion_turn_key: str | None = None,
             effect_ref: str,
         ) -> dict[str, object]:
+            writeback_abort_metadata.clear()
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
@@ -405,13 +418,16 @@ def execute_turn_run_once(
                     runtime_root_arg=runtime_root_arg,
                     settlement_identity=settlement_identity,
                     selected_todo=selected_todo,
+                    abort_metadata_sink=writeback_abort_metadata,
                 )
                 if completion_todo_id is None
                 else (None, None)
             )
             if materialization_failure is not None:
+                _record_abort_metadata(materialization_failure)
                 return materialization_failure
             committed = False
+            cleanup_done = False
             try:
                 refresh = refresh_candidate(
                     result,
@@ -450,14 +466,32 @@ def execute_turn_run_once(
                         # the original primary record returned on receipt repair.
                         return {**refresh, "appended": True}
                 if staged_successor is not None:
-                    return {**refresh, "staged_replan_successor": {**staged_successor, "status": "deferred"}}
+                    staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
+                        registry_path=registry_path,
+                        runtime_root_arg=runtime_root_arg,
+                        settlement_identity=settlement_identity,
+                        staged_successor=staged_successor,
+                    )
+                    cleanup_done = True
+                    aborted = {
+                        **refresh,
+                        "staged_replan_successor": staged_info,
+                        **({"cleanup_diagnostics": cleanup_diag} if cleanup_diag is not None else {}),
+                    }
+                    _record_abort_metadata(aborted)
+                    return aborted
+                _record_abort_metadata(refresh)
                 return refresh
             finally:
-                if not committed and staged_successor is not None:
-                    defer_staged_replan_successor(
+                if not committed and not cleanup_done and staged_successor is not None:
+                    staged_info_exc, cleanup_diag_exc = cleanup_staged_replan_successor_on_abort(
                         registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                        settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+                        settlement_identity=settlement_identity, staged_successor=staged_successor,
                     )
+                    _record_abort_metadata({
+                        "staged_replan_successor": staged_info_exc,
+                        **({"cleanup_diagnostics": cleanup_diag_exc} if cleanup_diag_exc is not None else {}),
+                    })
 
         def completion_intent(_result: dict[str, object]) -> dict[str, object]:
             todo_id = str(selected_todo.get("todo_id") or "")
@@ -866,10 +900,8 @@ def execute_turn_run_once(
             if isinstance(planned_session_info.get("context_policy"), Mapping)
             else {}
         )
-        planned_binding_scope = str(
-            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
-        )
-        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        planned_binding_scope = str(planned_context_policy.get("binding_scope") or "todo")
+        planned_turn_key = str(transaction.get("turn_key") or "")
         on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
         if args.execute and strategy_config.get("mode") == "auto":
             def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
@@ -1115,17 +1147,25 @@ def execute_turn_run_once(
                 session_scope=planned_binding_scope,
                 strategy_config=strategy_config,
                 turn_result=result,
+                todo_id=settlement_identity.todo_id,
                 candidate_turn_key=planned_turn_key,
             )
         if args.execute:
             if result.get("status") == "committed":
-                publish_settled_replan_successor(
+                pub_receipt = publish_settled_replan_successor(
                     registry_path=registry_path, runtime_root=runtime_root,
                     runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity,
                     selected_todo=selected_todo,
-                    turn_key=str(result.get("turn_key") or result.get("resume_turn_key") or transaction.get("turn_key") or ""),
+                    turn_key=str(
+                        result.get("turn_key")
+                        or result.get("resume_turn_key")
+                        or (transaction.get("turn_key") if isinstance(transaction, Mapping) else "")
+                        or ""
+                    ),
                     goal_ref=goal_ref,
                 )
+                if isinstance(pub_receipt, Mapping):
+                    result["replan_successor_publication"] = dict(pub_receipt)
             result.update(drain_committed_turn_post_writeback_hooks(
                 registry_path=registry_path, runtime_root=runtime_root,
                 identity=settlement_identity, goal_ref=goal_ref,
@@ -1134,11 +1174,22 @@ def execute_turn_run_once(
         if (
             result.get("ok") is False
             and result.get("result_kind") == "writeback_failed"
-            and isinstance(result.get("reason"), str)
-            and result["reason"]
-            and "error" not in result
         ):
-            result["error"] = result["reason"]
+            if (
+                isinstance(result.get("reason"), str)
+                and result["reason"]
+                and "error" not in result
+            ):
+                result["error"] = result["reason"]
+            if (
+                isinstance(writeback_abort_metadata.get("reason_code"), str)
+                and "error_code" not in result
+            ):
+                result["error_code"] = writeback_abort_metadata["reason_code"]
+            if "staged_replan_successor" in writeback_abort_metadata:
+                result["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]
+            if "cleanup_diagnostics" in writeback_abort_metadata:
+                result["cleanup_diagnostics"] = writeback_abort_metadata["cleanup_diagnostics"]
         return result
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         if (isinstance(exc, FirstPartyHostRuntimeRejected) and exc.code == "goal_launch_not_allowed"
@@ -1163,13 +1214,18 @@ def execute_turn_run_once(
                 )
             except Exception:  # noqa: BLE001 - retain original error and unknown effects
                 pass
-        return build_turn_error_payload(
+        err_payload = build_turn_error_payload(
             payload,
             exc,
             turn_command="run-once",
             execution_started=execution_started,
             journal_readback=journal_readback,
         )
+        if "staged_replan_successor" in writeback_abort_metadata:
+            err_payload["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]
+        if "cleanup_diagnostics" in writeback_abort_metadata:
+            err_payload["cleanup_diagnostics"] = writeback_abort_metadata["cleanup_diagnostics"]
+        return err_payload
 
 
 __all__ = [name for name in globals() if not name.startswith("_")] + list(_DSH_HOST_EXPORTS)

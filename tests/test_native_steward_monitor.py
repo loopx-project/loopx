@@ -1750,3 +1750,327 @@ def test_configure_rejects_malformed_plan_todo_and_preserves_due_open_watch(
     assert local_watch_row(runtime, actor, todo_id)["status"] == "blocked"
     assert StewardMonitor(runtime).current(actor)["status"] == "blocked"
     assert StewardMonitor(runtime).due_monitors(actor) == []
+
+
+def test_readonly_steward_admit_timeout_recovers_after_manager_context_with_cooldown(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
+    from loopx.control_plane.runtime.effect_client_errors import (
+        EffectRuntimeResponseAmbiguous,
+        EffectRuntimeStartupError,
+    )
+
+    store, runtime, *_ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
+    todo_id = monitor.current(actor)["todo_id"]
+    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
+
+    orig_admit = StewardTurnHost._admit
+    failures_remaining = {"count": 2}
+
+    def flaky_admit(self, request, *args, turn=None, **kwargs):
+        post_context = turn is not None and any(
+            ev.get("kind") == "manager.context"
+            for ev in store.events_after(str(turn["session_id"]), str(turn["turn_id"]), None)
+        )
+        if post_context and failures_remaining["count"] == 2:
+            failures_remaining["count"] -= 1
+            raise EffectRuntimeResponseAmbiguous("collaboration.steward.managed_turn.admit", timeout=10.0)
+        if post_context and failures_remaining["count"] == 1:
+            failures_remaining["count"] -= 1
+            raise EffectRuntimeStartupError(
+                "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
+                diagnostic_code="runtime_request_timeout",
+            )
+        return orig_admit(self, request, *args, turn=turn, **kwargs)
+
+    monkeypatch.setattr(StewardTurnHost, "_admit", flaky_admit)
+
+    # First monitor attempt hits read-only admit EffectRuntimeResponseAmbiguous after manager.context.
+    runtime._steward_monitor_next_check.clear()
+    initial = pump_steward_monitors(runtime)[0]
+    failed = finish(runtime, initial)
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "runtime_error"
+    assert "collaboration.steward.managed_turn.admit" in failed["error"]
+
+    # Mutating core command timeouts stay excluded from zero-side-effect recovery.
+    mutating_turn = {
+        **failed,
+        "error": (
+            "TypeScript Effect runtime returned no verifiable response for "
+            "collaboration.steward.monitor.plan (request budget 10s); the operation may have committed. "
+            "Read its exact durable receipt before any retry"
+        ),
+        "loopx_request": {**failed["loopx_request"], "monitor_restart_recovery": {"original_turn_id": "0" * 32}},
+    }
+    assert StewardTurnHost.monitor_restart_request(mutating_turn) is None
+
+    # Immediate bounded recovery hits "did not connect" startup error for read-only admit.
+    runtime._steward_monitor_next_check.clear()
+    carrier = pump_steward_monitors(runtime)[0]
+    assert carrier["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == failed["turn_id"]
+    carrier_failed = finish(runtime, carrier)
+    assert carrier_failed["status"] == "failed"
+    assert "did not connect for collaboration.steward.managed_turn.admit" in carrier_failed["error"]
+
+    # Chained retry respects the 300s cooldown before recovering once runtime clears.
+    runtime._steward_monitor_next_check.clear()
+    assert pump_steward_monitors(runtime) == []
+    aged = (datetime.now(timezone.utc) - timedelta(seconds=MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS + 5)).isoformat().replace("+00:00", "Z")
+    store.update_turn(carrier_failed["session_id"], carrier_failed["turn_id"], completed_at=aged)
+    runtime._steward_monitor_next_check.clear()
+    recovered = pump_steward_monitors(runtime)
+    assert len(recovered) == 1
+    assert recovered[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == carrier_failed["turn_id"]
+    done = finish(runtime, recovered[0])
+    assert done["status"] == "completed", done
+    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
+
+
+def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archived(
+    steward, tmp_path, monkeypatch,
+):
+    import json
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
+    from loopx.chat.coordination import apply_context_handoff
+    from loopx.chat.manager_context import manager_authorization_scope_id_for_registry
+    from loopx.control_plane.projects.registry_codec import load_registry, mutate_project_registry
+
+    from loopx.bootstrap import build_goal_entry
+
+    store, runtime, _, transport, binding, _, workspace = steward
+    binding = transport.bindings.configure(
+        transport_ref=binding["transport_ref"],
+        project_ref=binding["project_ref"],
+        executor_endpoint_id=binding["executor_endpoint_id"],
+        context_kind="steward",
+        goal_scope="all_registered",
+    )
+    target_goal_id = "target-goal-handoff"
+    target_state_file = workspace / ".loopx" / "goals" / target_goal_id / "ACTIVE_GOAL_STATE.md"
+    target_state_file.parent.mkdir(parents=True, exist_ok=True)
+    target_state_file.write_text("# Active Goal State\n", encoding="utf-8")
+    target_entry = build_goal_entry(
+        project=workspace,
+        goal_id=target_goal_id,
+        domain="engineering",
+        role="primary",
+        parent_goal_id=None,
+        state_file=target_state_file,
+        goal_doc=None,
+        adapter_kind="generic_project_goal_v0",
+        adapter_status="connected",
+        next_probe=None,
+        spawn_allowed=False,
+        max_children=0,
+        allowed_domains=[],
+        write_scope=[],
+        execution_profile=None,
+        display_name="Target Goal",
+    )
+    target_entry.setdefault("coordination", {})["registered_agents"] = ["agent-a"]
+    assert mutate_project_registry(
+        runtime.registry_path,
+        operation="test_add_target_goal",
+        reducer=lambda payload: payload.setdefault("goals", []).append(target_entry) or True,
+    )
+    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
+    goal_id = actor["goal_id"]
+    coord_root = runtime.coordination_runtime_root
+
+    # Seed an authored periodic-report cadence file & an initial goal entry in registry to compare after healing.
+    cadence_path = coord_root / "goals" / goal_id / "periodic_reports" / "cadence.json"
+    cadence_path.parent.mkdir(parents=True, exist_ok=True)
+    cadence_path.write_text(json.dumps({
+        "window": {"schedule": {"schedule_id": "steward-daily-0900", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "timezone": "UTC", "start_date": "2026-11-20"}}
+    }), encoding="utf-8")
+
+    # Configure a real target goal for manager scope + handoff testing, and compute expected without-actor scope.
+    before_goal = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert before_goal is not None
+    session = store.load_session(sid)
+    assert session is not None
+    all_before = runtime.manager_scope_resolver(session)
+    assert goal_id in all_before and target_goal_id in all_before, all_before
+    without_actor_scope = manager_authorization_scope_id_for_registry(
+        runtime.registry_path,
+        [gid for gid in all_before if gid != goal_id],
+        runtime_root=coord_root,
+        channel_id=session.get("channel_id"),
+    )
+
+    # Disconnect steward-agent-* from registry (simulating stale snapshot overwrite).
+    def _drop_steward_goal(payload):
+        goals = payload.get("goals", [])
+        remaining = [row for row in goals if not (isinstance(row, dict) and row.get("id") == goal_id)]
+        if len(remaining) == len(goals):
+            return False
+        payload["goals"] = remaining
+        return True
+
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_steward_goal", reducer=_drop_steward_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+    # Archived Goal marker strictly blocks automatic registry self-healing.
+    archived_dir = coord_root / "archived-goals" / goal_id
+    archived_dir.mkdir(parents=True, exist_ok=True)
+    managed = StewardManagedMode(runtime, runtime.project_contexts.conversation_bindings)
+    assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+    # Removing the archive marker allows idle pump to heal steward-agent-* cleanly.
+    archived_dir.rmdir()
+    # Watch is not yet due so pump only self-heals without dispatching a turn.
+    runtime._steward_monitor_next_check = {}
+    pump_steward_monitors(runtime)
+    healed_goal = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert healed_goal is not None
+    assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
+    assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
+    assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
+    assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
+    health = managed.health(binding["binding_id"])
+    assert health["available"] is True and health["prepared"] is True, health
+
+    # Authorized bound-steward handoff with pre-recovery without_actor scope succeeds after healing,
+    # whereas an unrelated expected_scope_id or disabled/selected binding still fails closed.
+    from loopx.capabilities.manager_context import POLICY_SCHEMA, _root as _mc_root, _write as _mc_write, register_ingress
+    from loopx.chat.coordination import _recovered_steward_actor_scope_is_current
+
+    target_turn, _ = store.create_turn(sid, client_turn_id="handoff-after-heal", message="Forward note.", origin="web")
+    target_goal_id = next(gid for gid in all_before if gid != goal_id)
+    reg_payload = load_registry(runtime.registry_path)
+    target_agent = next(
+        g["coordination"]["registered_agents"][0]
+        for g in reg_payload["goals"]
+        if g["id"] == target_goal_id and g.get("coordination", {}).get("registered_agents")
+    )
+    _mc_write(_mc_root(coord_root) / "policy.json", {
+        "schema_version": POLICY_SCHEMA,
+        "sources": {session["channel_id"]: {
+            "local_delivery_scope": "selected",
+            "sender_ids": [binding["operator_ref"]],
+            "targets": [{"goal_id": target_goal_id, "agent_id": target_agent}],
+        }},
+    })
+    register_ingress(
+        coord_root,
+        session_id=sid,
+        client_turn_id="handoff-after-heal",
+        channel=session["channel_id"],
+        sender_id=binding["operator_ref"],
+        message="Forward note.",
+        source_id="steward:fixture",
+        origin="web",
+    )
+    assert _recovered_steward_actor_scope_is_current(runtime, session, without_actor_scope) is True
+    assert _recovered_steward_actor_scope_is_current(runtime, session, "stale-unrelated-scope") is False
+    ok_res = apply_context_handoff(
+        runtime,
+        {"kind": "external_audience"},
+        session,
+        target_turn,
+        {"context_handoff": {"goal_id": target_goal_id, "agent_id": target_agent}},
+        {"authorization_scope_id": without_actor_scope},
+        execution_allowed=lambda: True,
+    )
+    assert ok_res.get("context_handoff_receipt", {}).get("goal_id") == target_goal_id, ok_res
+
+    bad_res = apply_context_handoff(
+        runtime,
+        {"kind": "external_audience"},
+        session,
+        target_turn,
+        {"context_handoff": {"goal_id": target_goal_id, "agent_id": target_agent}},
+        {"authorization_scope_id": "stale-unrelated-scope"},
+        execution_allowed=lambda: True,
+    )
+    assert bad_res.get("context_handoff_receipt") is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifecycle_boundaries(
+    steward, tmp_path, monkeypatch, provider,
+):
+    import json
+    from pathlib import Path
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
+    from loopx.control_plane.projects.registry_codec import mutate_project_registry
+    from loopx.runtime import archive_runtime_goal
+
+    _, runtime, _, _, binding, _, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    goal_id = actor["goal_id"]
+    coord_root = runtime.coordination_runtime_root
+    managed = StewardManagedMode(runtime, runtime.project_contexts.conversation_bindings)
+
+    future_due = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    for watch in monitor.todos(actor):
+        edit_local_watch(runtime, actor, watch["todo_id"], "--next-due-at", future_due)
+
+    goal_dir = coord_root / "goals" / goal_id
+    goal_dir.mkdir(parents=True, exist_ok=True)
+    (goal_dir / "rollout-event-log.jsonl").write_text(
+        json.dumps({"goal_id": goal_id, "event_kind": "test_seed"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _drop_goal(payload):
+        goals = payload.get("goals", [])
+        remaining = [row for row in goals if not (isinstance(row, dict) and row.get("id") == goal_id)]
+        if len(remaining) == len(goals):
+            return False
+        payload["goals"] = remaining
+        return True
+
+    # 1. Decoy archives for same-prefix other goals and different lifecycles do NOT block genuine disconnect healing.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_for_decoy_heal", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archived_root = coord_root / "archived-goals"
+    same_prefix_other = archived_root / f"{goal_id}-other-20261205T010203Z"
+    same_prefix_other.mkdir(parents=True, exist_ok=True)
+    different_lifecycle = archived_root / f"{goal_id}-20261204T010203Z"
+    different_lifecycle.mkdir(parents=True, exist_ok=True)
+    (different_lifecycle / "manifest.json").write_text(
+        json.dumps({
+            "goal_id": goal_id,
+            "creation_operation_id": f"{actor['creation_operation_id']}-prior-lifecycle",
+        }),
+        encoding="utf-8",
+    )
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    healed = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert healed is not None
+    assert healed["creation_operation_id"] == actor["creation_operation_id"]
+    health = managed.health(binding["binding_id"])
+    assert health["available"] is True and health["prepared"] is True, health
+
+    # 2. Removing the Goal from registry and archiving via archive_runtime_goal (unique_archive_path) blocks re-registration.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_before_real_archive", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archive_res = archive_runtime_goal(
+        registry_path=runtime.registry_path,
+        runtime_root_override=str(coord_root),
+        goal_id=goal_id,
+        archive_root=None,
+        allow_registered=False,
+        execute=True,
+    )
+    assert archive_res["archived"] is True
+    archive_path = Path(archive_res["archive_path"])
+    assert archive_path.is_dir() and archive_path.name.startswith(f"{goal_id}-")
+    assert not goal_dir.exists()
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None

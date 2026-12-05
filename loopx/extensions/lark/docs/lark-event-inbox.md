@@ -457,7 +457,10 @@ realtime collection and bounded history sync both compare a provider-typed
 `app` sender with the exact app identity verified for the configured profile.
 An exact self match is counted and skipped; other apps and unresolved
 identities remain visible so an identity lookup failure cannot silently lose a
-message. When the Bot list-messages history path reports provider error `230027`,
+message. On list-messages error `230002`, history catch-up reports
+`group_history_bot_membership_required`. Add the bot for the configured
+collector profile to the route's chat and retry with the same cursor.
+When the Bot list-messages history path reports provider error `230027`,
 LoopX must surface both scopes
 and an official API page bound to the selected App id. The operator enables
 the application scopes and publishes a new App
@@ -609,6 +612,22 @@ top-level chat response, while an event already inside a topic receives a reply
 inside that source topic. Existing configs without the field retain the legacy
 `source_thread` policy. `reply.editorial_style=bullet_points_preferred` projects
 an operator hint for structured replies; the command preserves line breaks.
+
+In an ordinary group, a top-level human message can mention both the manager
+Bot and a worker Bot in the same chat. When the provider identifies both Bots
+and the worker has an executable managed Session route, the worker handles the
+request and replies once in place while the manager retains the message as
+context (`worker_co_addressed`). Shared source-handling state under the runtime
+root converges both listeners onto the first verified reply across binding
+changes: disabling the worker after it has replied does not start a manager Turn
+on late manager delivery or replay, and enabling the worker after the manager
+has already answered while the worker was unavailable does not emit a second
+worker reply. If neither listener has produced a verified completion receipt and
+the initially expected handler becomes unavailable, redelivery recovers through
+the active route; fresh source message IDs reselect from current bindings.
+Display names alone do not select a worker, an explicit thread keeps its
+existing routing, and the binding's pinned topic can identify the Goal without
+making a top-level provider message a thread reply.
 
 Manager answers and delegated conclusions use a rich `post` with one Markdown
 node, preserving paragraphs, lists and code indentation. The extension supplies

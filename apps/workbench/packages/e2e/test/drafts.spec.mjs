@@ -2,7 +2,7 @@
 // brings it back, and other threads start with their own.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, api, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -61,7 +61,7 @@ test('each thread keeps its own draft', async () => {
 });
 
 test('a sent first message does not linger in the next new thread', async () => {
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();
   await box().fill('third thread');
@@ -69,6 +69,6 @@ test('a sent first message does not linger in the next new thread', async () => 
   await page.locator('.topbar-title', { hasText: 'third thread' }).waitFor({ timeout: 10_000 });
   assert.equal(await box().inputValue(), '');
 
-  await page.locator('.sidebar').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   assert.equal(await box().inputValue(), '');
 });
