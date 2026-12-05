@@ -2417,6 +2417,44 @@ test('files: files outside the thread are readable once this thread’s complete
   }
 });
 
+test('paths: what the paths a message names are, in one batch: a picture, a file, a folder, missing, or one the thread may not read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-paths-'));
+  const thread = await newThread({ agent: 'claude' });
+  mkdirSync(join(workdir, 'out'), { recursive: true });
+  writeFileSync(join(workdir, 'out', 'kinds.png'), Buffer.from(PNG, 'base64'));
+  writeFileSync(join(workdir, 'out', 'kinds.txt'), 'notes\n');
+  writeFileSync(join(dir, 'report.md'), '# Report\n');
+  const report = `file://${dir}/report.md`;
+  const ask = async (id: string, paths: unknown) => {
+    const res = await api(`/api/threads/${id}/paths`, { method: 'POST', body: JSON.stringify({ paths }) });
+    return { status: res.status, body: await res.json() as { paths?: Array<{ path: string; kind: string }>; error?: string } };
+  };
+  try {
+    const before = await ask(thread.id, ['out/kinds.png', 'out', 'src/missing.ts', report, 'out/kinds.txt']);
+    assert.equal(before.status, 200);
+    assert.deepEqual(before.body, { paths: [
+      { path: 'out/kinds.png', kind: 'image' }, { path: 'out', kind: 'directory' }, { path: 'src/missing.ts', kind: 'missing' },
+      { path: report, kind: 'denied' }, { path: 'out/kinds.txt', kind: 'file' },
+    ] });
+    // Once this thread's completed answer names the report it is readable, as the file routes say too.
+    store.appendEvent(thread.id, 'named', 'turn.started', { text: 'report' });
+    store.appendEvent(thread.id, 'named', 'message.delta', { text: `[报告](file://${dir}/report.md)` });
+    store.appendEvent(thread.id, 'named', 'turn.done', {});
+    assert.deepEqual((await ask(thread.id, [report])).body, { paths: [{ path: report, kind: 'file' }] });
+    // A folder outside the roots is never granted: named or not, it is not linkable.
+    assert.equal((await ask(thread.id, [dir])).body?.paths?.[0]?.kind, 'missing');
+    // Anything that is not a short list of paths is refused whole, and only with the token.
+    for (const paths of ['out/kinds.png', [''], [42], Array.from({ length: 51 }, (_, i) => `out/${i}.ts`)]) assert.equal((await ask(thread.id, paths)).status, 400, JSON.stringify(paths));
+    const res = await api(`/api/threads/${thread.id}/paths`, { method: 'POST', body: JSON.stringify({ paths: ['out/kinds.png'] }) }, false);
+    assert.equal(res.status, 401);
+    assert.equal((await ask('nope', ['out/kinds.png'])).status, 404);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(join(workdir, 'out', 'kinds.png'), { force: true });
+    rmSync(join(workdir, 'out', 'kinds.txt'), { force: true });
+  }
+});
+
 test("files: an agent's own folder for the session is served too, and only that session's", async () => {
   const brain = join(process.env.LOOCHAT_AGY_HOME!, 'brain');
   mkdirSync(join(brain, 'abcdef12-0001'), { recursive: true });

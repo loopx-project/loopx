@@ -38,6 +38,7 @@ test('a Goal started with a picture and a file is created at once: the picture r
         await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
         await page.getByRole('menuitem', { name: '新 loop', exact: true }).click();
         await page.locator('.wb-composer-foot').waitFor();
+        const answer = () => page.locator('.row.assistant').last();
         const picker = page.locator('.composer input[type=file]');
         await picker.setInputFiles(picture);
         await page.locator('.composer .attachments .attachment img').waitFor();
@@ -62,6 +63,11 @@ test('a Goal started with a picture and a file is created at once: the picture r
         assert.equal(followUp.videos.length, 1);
         assert.equal(followUp.queue, true);
         assert.match(followUp.text, /附上这个 loop 相关的文件/);
+        // The path the agent is given for the stored file is a link in its answer, not cut short by the
+        // conversation id in it.
+        const named = answer().locator('a.file-link');
+        await named.first().waitFor({ timeout: 5_000 });
+        assert.match(await named.first().innerText(), /\.mp4$/);
         const threads = await (await api(daemon, '/api/threads')).json();
         assert.equal(threads.length, goals + 1, 'one Goal, one conversation: the file is a message in it, not another Goal');
         goals = threads.length;
