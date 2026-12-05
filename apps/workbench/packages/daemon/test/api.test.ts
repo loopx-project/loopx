@@ -1,19 +1,23 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { get, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { AgentRegistry, defaultInstances } from '../src/agents.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
+import { RpcError } from '../src/adapters/jsonrpc.js';
 import { AttachmentStore, sniffImageType, sniffSvg } from '../src/attachments.js';
 import { createHttpServer, tokenMatches } from '../src/http.js';
 import { LocalSessions } from '../src/local-sessions.js';
@@ -1046,6 +1050,76 @@ test('import: Codex reads just the chosen session and rechecks its directory and
     srv.close();
     await m.shutdown();
     rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('Workbench admits ordinary sends while keeping original C1 Controller sends on the Core entrypoint', async () => {
+  const fixture = mkdtempSync(join(tmpdir(), 'loochat-test-c1-entry-'));
+  const profile = join(fixture, 'native');
+  const transportLog = join(fixture, 'rpc.jsonl');
+  const sessions = join(fixture, 'sessions.json');
+  writeFileSync(sessions, JSON.stringify([
+    { id: 'hist-controller', cwd: workdir, name: 'Original Controller' },
+    { id: 'hist-ordinary', cwd: workdir, name: 'Ordinary session' },
+  ]));
+  const locatorDir = join(profile, 'loopx', 'controller-sessions');
+  mkdirSync(locatorDir, { recursive: true });
+  writeFileSync(join(locatorDir, `${createHash('sha256').update('hist-controller').digest('hex')}.json`),
+    JSON.stringify({ goal_id: 'fixture-goal', agent_id: 'codex', turn_key: 'sha256:' + 'a'.repeat(64) }));
+
+  const adapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures', 'fake-codex.mjs')], {
+    CODEX_HOME: profile, FAKE_CODEX_SESSIONS_FILE: sessions, FAKE_CODEX_RPC_LOG: transportLog,
+  });
+  const adapters = new Map([['codex', adapter]]);
+  const localStore = new Store(fixture);
+  const dirs = new Workdirs([workdir], join(fixture, 'workdirs.json'));
+  const m = new ThreadManager(localStore, adapters, dirs, new AttachmentStore(fixture));
+  // The ordinary entrypoint has to distinguish the native session even without a running Core.
+  const loopx = new LoopxService({
+    dataDir: fixture, adapters, dirs,
+    cli: { command: [join(fixture, 'missing-loopx')], registry: join(fixture, 'unavailable.json') },
+  });
+  loopx.attach(m);
+  m.loopx = loopx;
+  const srv = createHttpServer({ manager: m, loopx, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const send = (id: string, queue: boolean) => fetch(`${endpoint}/api/threads/${id}/turns`, {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Fixture follow-up', queue }),
+  });
+  const readController = (id: string) => fetch(`${endpoint}/api/loopx/controller-turn/${id}`, { headers: auth });
+  const starts = () => readFileSync(transportLog, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(call => call.method === 'turn/start');
+  try {
+    const controller = await m.importSession({ agent: 'codex', sessionId: 'hist-controller' });
+    const ordinary = await m.importSession({ agent: 'codex', sessionId: 'hist-ordinary' });
+    const ordinaryRead = await readController(ordinary.id);
+    assert.equal(ordinaryRead.status, 200);
+    assert.equal(await ordinaryRead.json(), null);
+    const unavailable = await readController(controller.id);
+    assert.equal(unavailable.status, 409);
+    assert.equal((await unavailable.json()).code, 'original_turn_unavailable');
+    const originalEvents = m.listEventsSince(controller.id, 0);
+    for (const queue of [false, true]) {
+      const rejected = await send(controller.id, queue);
+      assert.equal(rejected.status, 409);
+      assert.equal((await rejected.json()).code, 'controller_input_required');
+    }
+    assert.deepEqual(m.listEventsSince(controller.id, 0), originalEvents);
+    assert.equal(starts().length, 0);
+
+    const accepted = await send(ordinary.id, false);
+    assert.equal(accepted.status, 202);
+    const { turnId } = await accepted.json();
+    await waitFor(async () => m.listEventsSince(ordinary.id, 0)
+      .find(event => event.turnId === turnId && event.type === 'turn.done'));
+    assert.equal(starts().length, 1);
+  } finally {
+    srv.close();
+    await m.shutdown();
+    localStore.close();
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
 
@@ -2771,6 +2845,78 @@ test('sync: threads without a session, or with an agent that cannot read history
   assert.equal((await api(`/api/threads/${agy.id}/sync`, { method: 'POST' })).status, 400);
 });
 
+test('sync: unknown upstream Codex thread (-32602 and real app-server -32600) returns 200 added=0 while persisted-rollout and RPC failures stay 500', async () => {
+  // Fake Codex returns RpcError(-32602, "unknown thread"); real codex app-server returns -32600
+  // "thread not loaded: <uuid>" when no rollout exists and "invalid thread id: ..." for synthetic ids.
+  const codexHome = mkdtempSync(join(tmpdir(), 'codex-sync-home-'));
+  const adapter = new CodexAppServerAdapter(
+    [process.execPath, join(here, 'fixtures', 'fake-codex.mjs')],
+    { CODEX_HOME: codexHome },
+  );
+  const m = new ThreadManager(store, new Map([['codex', adapter]]), [workdir], new AttachmentStore(dataDir));
+  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const root = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const created = await fetch(`${root}/api/threads`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'codex', cwd: workdir }),
+    });
+    assert.equal(created.status, 201);
+    const thread = await created.json() as { id: string };
+    store.updateThread(thread.id, { agentSessionId: 'goal-synthetic-thread-1' });
+
+    const res = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { added: 0, terminalActivity: false });
+
+    const origLoadHistory = adapter.loadHistory.bind(adapter);
+    try {
+      // 1. Real app-server -32600 "invalid thread id: ..." -> HTTP 200 added=0.
+      adapter.loadHistory = async () => { throw new RpcError('invalid thread id: goal-synthetic-thread-1', -32600); };
+      const invalidIdRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(invalidIdRes.status, 200);
+      assert.deepEqual(await invalidIdRes.json(), { added: 0, terminalActivity: false });
+
+      // 2. Real app-server -32600 "thread not loaded: <uuid>" with NO persisted rollout on disk -> HTTP 200 added=0.
+      const missingUuid = '0195f000-0000-7000-8000-000000000001';
+      store.updateThread(thread.id, { agentSessionId: missingUuid });
+      adapter.loadHistory = async () => { throw new RpcError(`thread not loaded: ${missingUuid}`, -32600); };
+      const missingUuidRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(missingUuidRes.status, 200);
+      assert.deepEqual(await missingUuidRes.json(), { added: 0, terminalActivity: false });
+
+      // 3. Same -32600 "thread not loaded: <uuid>" when a persisted rollout DOES exist on disk -> HTTP 500 (never swallowed).
+      const persistedUuid = '0195f000-0000-7000-8000-000000000002';
+      const sessionsDir = join(codexHome, 'sessions', '2026', '12', '05');
+      mkdirSync(sessionsDir, { recursive: true });
+      writeFileSync(join(sessionsDir, `rollout-2026-12-05T00-00-00-${persistedUuid}.jsonl`), '{}\n');
+      store.updateThread(thread.id, { agentSessionId: persistedUuid });
+      adapter.loadHistory = async () => { throw new RpcError(`thread not loaded: ${persistedUuid}`, -32600); };
+      const corruptedRolloutRes = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(corruptedRolloutRes.status, 500);
+
+      // 4. Persisted history readback appends fresh terminal turns cleanly (HTTP 200 added=1).
+      store.updateThread(thread.id, { agentSessionId: 'hist-sync-persisted' });
+      adapter.loadHistory = origLoadHistory;
+      const synced = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(synced.status, 200);
+      assert.deepEqual(await synced.json(), { added: 2, terminalActivity: true });
+
+      // 5. Internal RPC failure (-32603) stays HTTP 500.
+      adapter.loadHistory = async () => { throw new RpcError('upstream internal error', -32603); };
+      const failed = await fetch(`${root}/api/threads/${thread.id}/sync`, { method: 'POST', headers: auth });
+      assert.equal(failed.status, 500);
+    } finally {
+      adapter.loadHistory = origLoadHistory;
+    }
+  } finally {
+    await m.shutdown();
+    srv.close();
+    rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
 test('agents: instances beyond the built-ins are listed, and PATH discovery offers extras', async () => {
   const registry = new AgentRegistry(
     [
@@ -2939,11 +3085,16 @@ test('agents: rename, hide, restore and removal leave a used instance in place',
   }
 });
 
-/** Appends events straight to the log, the way a turn would have, without running an agent. */
-function writeLog(threadId: string, turnId: string | null, entries: Array<[type: Parameters<Store['appendEvent']>[2], data: Record<string, unknown>]>) {
-  store.transaction(() => {
-    for (const [type, data] of entries) store.appendEvent(threadId, turnId, type, data);
-  });
+/** Seeds the stored log without monopolizing the event loop shared with the HTTP fixture. */
+async function writeLog(threadId: string, turnId: string | null, entries: Array<[type: Parameters<Store['appendEvent']>[2], data: Record<string, unknown>]>) {
+  const batchSize = 500;
+  for (let offset = 0; offset < entries.length; offset += batchSize) {
+    const batch = entries.slice(offset, offset + batchSize);
+    store.transaction(() => {
+      for (const [type, data] of batch) store.appendEvent(threadId, turnId, type, data);
+    });
+    await setImmediate();
+  }
 }
 
 type Logged = { seq: number; type: string; turnId: string | null; data: Record<string, any> };
@@ -2953,7 +3104,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
   const page = async (query: string) => (await (await api(`/api/threads/${thread.id}/events?${query}`)).json()) as Logged[];
 
   // A short turn, then one far longer than a page reaches back.
-  writeLog(thread.id, 'a', [
+  await writeLog(thread.id, 'a', [
     ['turn.started', { text: 'first' }],
     ['reasoning.delta', { text: 'th' }],
     ['reasoning.delta', { text: 'ink' }],
@@ -2964,7 +3115,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
     ['message.delta', { text: 'two' }],
     ['turn.done', { stopReason: 'end_turn' }],
   ]);
-  writeLog(thread.id, 'b', [
+  await writeLog(thread.id, 'b', [
     ['turn.started', { text: 'second' }],
     ...Array.from({ length: 21_000 }, (_, i): ['reasoning.delta', { text: string }] => ['reasoning.delta', { text: i % 2 ? 'b' : 'a' }]),
   ]);
@@ -2979,8 +3130,8 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
   assert.equal(running[1].seq, all[0].seq, 'the first fragment keeps its own seq and time');
   assert.equal(running.at(-1)!.seq, running[0].seq + 21_000, 'the merged rest carries the last seq, so a stream can resume after it');
 
-  writeLog(thread.id, 'b', [['turn.done', { stopReason: 'end_turn' }]]);
-  writeLog(thread.id, 'c', [
+  await writeLog(thread.id, 'b', [['turn.done', { stopReason: 'end_turn' }]]);
+  await writeLog(thread.id, 'c', [
     ['turn.started', { text: 'third' }],
     ['message.delta', { text: 'short' }],
     ['turn.done', { stopReason: 'end_turn' }],
@@ -3024,7 +3175,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
 test('history pages limit short turns too, and paging back preserves every event needed for replay', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   for (let i = 0; i < 8; i++) {
-    writeLog(thread.id, `turn-${i}`, [
+    await writeLog(thread.id, `turn-${i}`, [
       ['turn.started', { text: `question ${i}` }],
       ['tool.start', { id: `tool-${i}`, kind: 'execute', title: 'check', status: 'in_progress' }],
       ...Array.from({ length: 30 }, (_, n): ['tool.update', Record<string, unknown>] => ['tool.update', { id: `tool-${i}`, output: `snapshot ${n}\n${'output\n'.repeat(1000)}` }]),
@@ -3059,7 +3210,7 @@ test('history pages limit short turns too, and paging back preserves every event
 test('SSE stream replays everything after the cursor, however long, before going live', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   // More than one page of the stored log, none of it mergeable.
-  writeLog(thread.id, 'a', [
+  await writeLog(thread.id, 'a', [
     ['turn.started', { text: 'long' }],
     ...Array.from({ length: 6000 }, (_, i): ['tool.update', { id: string }] => ['tool.update', { id: `u${i}` }]),
     ['turn.done', { stopReason: 'end_turn' }],
@@ -3087,7 +3238,7 @@ test('sync: a hub turn deep in a long log is still known, and is not appended ag
     await post(`/api/threads/${thread.id}/turns`, { text: 'hello' });
     await untilIdle(thread.id);
     // A long stretch of output, then a second turn far past the first page of the log.
-    writeLog(thread.id, null, Array.from({ length: 6000 }, (): ['thread.updated', {}] => ['thread.updated', {}]));
+    await writeLog(thread.id, null, Array.from({ length: 6000 }, (): ['thread.updated', {}] => ['thread.updated', {}]));
     await post(`/api/threads/${thread.id}/turns`, { text: 'much later' });
     await untilIdle(thread.id);
     const sessionId = (await viewOf(thread.id)).agentSessionId!;
@@ -3113,14 +3264,14 @@ test('sync: a hub turn deep in a long log is still known, and is not appended ag
 
 test('restart: a turn the last daemon left running is ended as interrupted', async () => {
   const cut = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(cut.id, 'open', [
+  await writeLog(cut.id, 'open', [
     ['turn.started', { text: 'never finished' }],
     ['message.delta', { text: 'half an ans' }],
   ]);
   store.updateThread(cut.id, { status: 'running' });
   // Marked running, but its turn did end: only the mark is stale.
   const stale = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(stale.id, 'closed', [
+  await writeLog(stale.id, 'closed', [
     ['turn.started', { text: 'finished' }],
     ['turn.done', { stopReason: 'end_turn' }],
   ]);
@@ -3143,7 +3294,7 @@ test('restart: a turn the last daemon left running is ended as interrupted', asy
 
 test('a page of history collapses a tool call\'s update burst, and the payload travels gzipped', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(thread.id, 'a1', [
+  await writeLog(thread.id, 'a1', [
     ['turn.started', { text: 'edit it' }],
     ['tool.start', { id: 'c1', kind: 'edit', title: 'Edit a.ts', status: 'in_progress' }],
     ...Array.from({ length: 40 }, (_, i) => [

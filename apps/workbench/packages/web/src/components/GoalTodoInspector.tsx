@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import {
   applyTodoMutation,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   fetchGoalTodoDetail,
   isUserGateTask,
@@ -15,6 +16,25 @@ import {
   type TodoDetail,
   type TodoMutationKind,
 } from '../loopx/tasks';
+
+/** Map raw Core Todo scope/owner rejections into actionable localized guidance naming valid actors. */
+export function localizeTodoMutationError(
+  message: string | null,
+  context: { availableAgents: readonly string[]; boundAgent?: string | null; owner?: string | null },
+): string | null {
+  if (!message) return null;
+  const kind = classifyTodoScopeError(message);
+  if (kind === 'actor_scope') {
+    return t('loopx.tasks.error.actorScope', context.availableAgents.join(', '), context.boundAgent ?? undefined);
+  }
+  if (kind === 'owner_mismatch') {
+    return t('loopx.tasks.error.ownerMismatch', context.owner ?? undefined);
+  }
+  if (kind === 'lease_required') {
+    return t('loopx.tasks.validation.leaseRequired');
+  }
+  return message;
+}
 
 interface PendingActionState {
   kind: TodoMutationKind;
@@ -40,6 +60,7 @@ export function GoalTodoInspector({
   role,
   readOnly = false,
   availableAgents,
+  hasExplicitRegisteredAgents = false,
   knownTaskIds,
   onClose,
   onMutated,
@@ -51,6 +72,7 @@ export function GoalTodoInspector({
   role?: TaskRole;
   readOnly?: boolean;
   availableAgents: string[];
+  hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
   onClose: () => void;
   onMutated: () => void;
@@ -91,7 +113,7 @@ export function GoalTodoInspector({
     setPending({
       kind,
       decision,
-      agentId: defaultTodoActorAgent(detail, availableAgents),
+      agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
       note: '',
       resumeWhen: kind === 'defer' && !detail.resumeWhen && detail.role === 'user' ? nextMorningResumeWhen() : (detail.resumeWhen ?? ''),
       proposal: null,
@@ -101,14 +123,20 @@ export function GoalTodoInspector({
     });
   };
 
+  const noRegisteredAgents = hasExplicitRegisteredAgents && availableAgents.length === 0;
+
   const runPreview = async () => {
     if (!detail || !pending) return;
+    if (pending.kind === 'claim' && noRegisteredAgents && !pending.agentId.trim()) {
+      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+      return;
+    }
     if (pending.kind === 'claim' && !pending.agentId.trim()) {
       setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
       return;
     }
     if (detail.role === 'user' && pending.kind !== 'archive' && !pending.agentId.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+      setPending(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
       return;
     }
     if (pending.kind === 'block' && !pending.note.trim()) {
@@ -120,6 +148,7 @@ export function GoalTodoInspector({
       return;
     }
     setPending(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    const errorCtx = { availableAgents, boundAgent: detail.boundAgent, owner: detail.owner };
     try {
       const proposal = await previewTodoMutation(token, {
         goalId,
@@ -133,11 +162,18 @@ export function GoalTodoInspector({
         note: pending.note.trim() || undefined,
         resumeWhen: pending.resumeWhen.trim() || undefined,
       });
-      setPending(prev => (prev ? { ...prev, proposal, busy: false, error: proposal.error, gate: null } : prev));
+      const failed = Boolean(proposal.error) || proposal.status === 'failed';
+      setPending(prev => (prev ? {
+        ...prev,
+        proposal: failed ? null : proposal,
+        busy: false,
+        error: localizeTodoMutationError(proposal.error, errorCtx),
+        gate: null,
+      } : prev));
     } catch (cause) {
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
-      setPending(prev => (prev ? { ...prev, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
+      setPending(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
     }
   };
 
@@ -210,6 +246,34 @@ export function GoalTodoInspector({
             {detail.updatedAt ? <div><dt>{t('loopx.tasks.updated')}</dt><dd>{detail.updatedAt}</dd></div> : null}
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
+
+          {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
+            <section className="goal-todo-inspector-section" data-inspector-section="monitor">
+              <h5>{t('loopx.monitors.lane')}</h5>
+              {detail.cadence ? <p><strong>{t('loopx.monitors.cadence')}:</strong> <code>{detail.cadence}</code></p> : null}
+              <p>
+                <strong>{t('loopx.monitors.nextWakeup')}:</strong>{' '}
+                {detail.nextDueAt && Number.isFinite(Date.parse(detail.nextDueAt))
+                  ? (Date.parse(detail.nextDueAt) <= Date.now()
+                      ? `${t('loopx.monitors.dueNow')} · ${formatDateTime(detail.nextDueAt)}`
+                      : formatDateTime(detail.nextDueAt))
+                  : t('loopx.monitors.unscheduled')}
+              </p>
+              {detail.lastCheckedAt && Number.isFinite(Date.parse(detail.lastCheckedAt)) ? (
+                <p><strong>{t('loopx.monitors.lastChecked')}:</strong> {formatDateTime(detail.lastCheckedAt)}</p>
+              ) : null}
+              {detail.expiresAt && Number.isFinite(Date.parse(detail.expiresAt)) ? (
+                <p><strong>{t('loopx.monitors.expiresAt')}:</strong> {formatDateTime(detail.expiresAt)}</p>
+              ) : null}
+              {detail.targetKey ? <p><strong>{t('loopx.monitors.targetKey')}:</strong> <code>{detail.targetKey}</code></p> : null}
+              {detail.watchOnly !== null && detail.watchOnly !== undefined ? (
+                <p><strong>{t('loopx.monitors.watchOnly')}:</strong> {detail.watchOnly ? t('loopx.tasks.yes') : t('loopx.tasks.no')}</p>
+              ) : null}
+              {detail.consecutiveNoChange !== null && detail.consecutiveNoChange !== undefined ? (
+                <p><strong>{t('loopx.monitors.noChangeCount')}:</strong> {detail.consecutiveNoChange}</p>
+              ) : null}
+            </section>
+          ) : null}
 
           {(detail.dependsOn.length > 0 || detail.blocks.length > 0 || detail.supersededBy) ? (
             <section className="goal-todo-inspector-section">

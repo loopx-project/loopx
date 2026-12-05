@@ -1,0 +1,638 @@
+{
+  "schema_version": "benchmark_golden_cases_catalog_v0",
+  "catalog_id": "loopx-cross-benchmark-golden-cases",
+  "version": 1,
+  "updated_at": "2026-12-05T06:55:00Z",
+  "title": "LoopX Cross-Benchmark Golden Cases Portfolio",
+  "selection_policy": "Stratify candidate waves across multiple benchmarks, domains, and budget tiers while pairing uplift_discriminator and capability_probe tasks with regression_sentinel tasks so overhead tax, premature stopping, and idle churn remain jointly audited.",
+  "privacy_classification": "public_safe",
+  "producer_redaction_attested": true,
+  "cases": [
+    {
+      "benchmark_id": "deepswe",
+      "case_id": "long-duration-quartile-probe",
+      "domain_axis": "multi_file_bugfix",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "failing_probe_recovery",
+        "large_repo_navigation",
+        "requirement_retention"
+      ],
+      "primary_metric": {
+        "name": "feature_pass_rate",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Probes whether multi-turn requirement retention and targeted validation overturn flawed implementation assumptions on complex repository tasks.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 29,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Post-hoc 29-task high-duration slice from the 113-task DeepSWE behavior-discovery cohort examining feature coverage and wall-clock tradeoffs.",
+        "limitations": "Feature coverage is a process signal rather than full hidden test pass; post-hoc duration quartile selection is descriptive.",
+        "evidence_refs": [
+          "doc:benchmark/deepswe/behavior-discovery/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "ffmpeg_swscale_reimplementation",
+      "domain_axis": "systems_optimization",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "short",
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "cold_to_warm_persistence",
+        "context_compaction",
+        "stride_replanning"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "speedup_x",
+        "higher_is_better": true
+      },
+      "rationale": "Tests sustained C/SIMD throughput optimization under strict bit-exactness gates and heavy multi-turn compiler/profiler output pressure.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 47,
+        "matched_pair_count": 3,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Observed wide dynamic range (1.03x to 15.81x across cold/warm budgets) and strong sensitivity to autonomous epoch reset versus raw history accumulation.",
+        "limitations": "High over-concentration risk when used alone; pair with non-systems benchmarks and regression sentinels.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "graph_node_classification",
+      "domain_axis": "ml_graph_learning",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "feature_ablation_discipline",
+        "statistical_generalization"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "accuracy",
+        "higher_is_better": true
+      },
+      "rationale": "Probes iterative GNN and tabular-graph feature engineering where unsystematic hyperparameter sweeps waste budget compared with hypothesis-driven ablations.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 61,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Observed wide accuracy spread (0.295 to 0.850 across 30 scored runs), distinguishing structured feature-ablation pipelines from ad-hoc model swaps.",
+        "limitations": "Needs matched baseline-treatment pairs under current Turn protocol.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "grid_turing_robot",
+      "domain_axis": "discrete_planning",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "short",
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "context_compaction",
+        "hypothesis_pruning",
+        "stride_replanning"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "steps",
+        "higher_is_better": false
+      },
+      "rationale": "Sensitive sentinel for context-folding fidelity: premature folding that drops active local-search invariants degrades 3h scores even when 18h warm-start ceilings are high.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 118,
+        "matched_pair_count": 6,
+        "observed_outcome_pattern": "regression_or_churn",
+        "summary": "Countable 3h matched pairs observed 3 regressions versus 1 improvement when aggressive folding discarded live search-state invariants (spanning 1691 to 2881 overall).",
+        "limitations": "Already heavily sampled in prior waves; down-weight via prefer_underexplored except when qualifying context-folding changes.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "integer_compression_codec",
+      "domain_axis": "codec_pareto",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "pareto_tradeoff_search",
+        "zero_overhead_tax"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "score",
+        "higher_is_better": true
+      },
+      "rationale": "Tests coupled compression-ratio and decode-speed Pareto optimization with exact round-trip lossless invariants.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 13,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Historical runs span 46.76 to 75.02 with clear separation between naive bitpacking and multi-stream entropy/delta codecs.",
+        "limitations": "Needs matched baseline-treatment pairs under current Turn protocol.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "lean_analysis_proofs",
+      "domain_axis": "formal_verification",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "dead_end_pruning",
+        "formal_proof_search"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "pass_ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Measures formal theorem-proving progress where tactic dead-ends bloat context unless failed lemma branches are cleanly summarized.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 42,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Observed wide spread from 0.040 to 0.881 across proof obligations, providing non-imperative formal reasoning coverage.",
+        "limitations": "Countable matched pairs under autonomous context folding are still pending.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "openttd_transport_ai",
+      "domain_axis": "stateful_simulation",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "long_horizon_feedback_alignment",
+        "stride_replanning"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "profit",
+        "higher_is_better": true
+      },
+      "rationale": "Tests delayed-reward simulation policy engineering where noisy short-horizon rollouts must be separated from structural network throughput.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 16,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Observed 3.2x spread (22.8M to 74.5M) across transport policy architectures.",
+        "limitations": "Evaluator simulation latency requires medium or long_horizon budgets.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "portfolio_risk_calibration",
+      "domain_axis": "quantitative_modeling",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "overfit_guard",
+        "statistical_generalization"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "calibration_score",
+        "higher_is_better": true
+      },
+      "rationale": "Probes quantitative modeling discipline where hill-climbing on in-sample windows causes severe out-of-sample collapse without structured validation guards.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 107,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Scores range from 0.0 (collapsed calibration) to 84.66, strongly penalizing unguarded heuristic tuning.",
+        "limitations": "Historical runs span multiple protocol iterations; run matched same-commit pairs for causal claims.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "rust_multicrate_reconstruction",
+      "domain_axis": "multi_crate_architecture",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "cross_module_planning",
+        "type_system_convergence"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "score",
+        "higher_is_better": true
+      },
+      "rationale": "Evaluates workspace-wide Rust trait, lifetime, and crate-boundary reconstruction where partial edits leave the workspace uncompilable across turns.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 20,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Tests whether turn boundaries and context handoffs preserve cross-crate type invariants during multi-file reconstruction.",
+        "limitations": "Narrower numeric score band among completed runs (26.60 to 27.18); inspect compile convergence rate alongside best_score.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "schemathesis_config_modernization",
+      "domain_axis": "software_refactoring",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "incremental_verification",
+        "large_repo_navigation"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "pass_ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Tests backward-compatible configuration migration and test-suite modernization across a real-world Python codebase.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 48,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Scores span 0.724 to 0.817 across 15 scored runs, highlighting incremental regression discipline during broad refactors.",
+        "limitations": "Requires clean matched baseline-treatment pairs on current Turn runtime.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
+      "case_id": "vliw_kernel_optimization",
+      "domain_axis": "compiler_scheduling",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "tight_loop_iteration",
+        "zero_overhead_tax"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "cycles",
+        "higher_is_better": false
+      },
+      "rationale": "Guards against control-plane ceremony interrupting tight cycle-accurate instruction-packing loops where baseline solvers already iterate rapidly.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 25,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Scores cluster tightly (1097 to 1159), making any control-plane token or latency tax immediately visible.",
+        "limitations": "Use primarily as a no-regression latency/token-tax sentinel alongside wider-headroom discriminators.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "frontiercs2",
+      "case_id": "batch_local_counting",
+      "domain_axis": "algorithmic_systems",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "deep_iteration_continuity",
+        "zero_overhead_tax"
+      ],
+      "primary_metric": {
+        "name": "score",
+        "unit": "points",
+        "higher_is_better": true
+      },
+      "rationale": "Critical cross-benchmark anti-regression sentinel: deep C++ memory-hierarchy tuning regresses sharply if turn boundaries or replans disrupt cache-layout experiments.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 42,
+        "matched_pair_count": 2,
+        "observed_outcome_pattern": "regression_or_churn",
+        "summary": "Historical countable runs showed strong baseline performance (68.36) versus degraded early treatment runs (53.43 and 21.16) when control overhead interrupted deep kernel iteration.",
+        "limitations": "x86-64 hardware timing sensitivity requires matched host hardware when comparing absolute throughput.",
+        "evidence_refs": [
+          "doc:benchmark/frontiercs2/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "frontiercs2",
+      "case_id": "binary_fuse_filter",
+      "domain_axis": "probabilistic_data_structures",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "mathematical_precision",
+        "zero_overhead_tax"
+      ],
+      "primary_metric": {
+        "name": "score",
+        "unit": "points",
+        "higher_is_better": true
+      },
+      "rationale": "Probes succinct probabilistic filter construction balancing bits-per-key, false-positive rate, and construction throughput.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 2,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "mixed_or_neutral",
+        "summary": "Initial pilot reached 53.58 points with substantial algorithmic headroom remaining.",
+        "limitations": "Low sample count; prioritize for under-explored FrontierCS-2 expansion.",
+        "evidence_refs": [
+          "doc:benchmark/frontiercs2/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "lhtb",
+      "case_id": "duckdb-optimizer-closure",
+      "domain_axis": "database_internals",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "large_cpp_build_discipline",
+        "zero_overhead_tax"
+      ],
+      "primary_metric": {
+        "name": "reward",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Guards against wake/reset loss of build state and diagnostic momentum on heavy C++ query-optimizer debugging where LHTB Heartbeat trailed Native Goal.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 5,
+        "matched_pair_count": 1,
+        "observed_outcome_pattern": "regression_or_churn",
+        "summary": "In the 46-task LHTB five-arm study, removing DuckDB flips the Systems group delta against Native Goal from -0.1450 to +0.0111.",
+        "limitations": "Single effective trial per arm in the published exploratory study; re-verify under matched multi-seed budgets.",
+        "evidence_refs": [
+          "doc:benchmark/LHTB/studies/five-arm-gpt56sol-max/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "lhtb",
+      "case_id": "rush-hour-campaign",
+      "domain_axis": "constraint_planning",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "anti_premature_stop",
+        "search_tool_construction"
+      ],
+      "primary_metric": {
+        "name": "reward",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Discriminates multi-stage solver verification and campaign completion across sequential constraint instances in terminal environments.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 5,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Logic and spatial puzzles group showed consistent positive deltas (+0.2739 vs Plain, +0.1374 vs Native Goal) in the LHTB five-arm study.",
+        "limitations": "Exploratory unequal-budget study across historical arms; run equal-budget matched pairs for efficiency claims.",
+        "evidence_refs": [
+          "doc:benchmark/LHTB/studies/five-arm-gpt56sol-max/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "lhtb",
+      "case_id": "tabular-data-feature-covshift",
+      "domain_axis": "terminal_research",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "anti_premature_stop",
+        "research_replanning",
+        "statistical_generalization"
+      ],
+      "primary_metric": {
+        "name": "reward",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Tests iterative covariate-shift diagnosis and validation pipeline refinement in an open-ended terminal ML/research workflow.",
+      "historical_basis": {
+        "status": "exploratory",
+        "run_count": 5,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Strongest contributor in the LHTB Research and modeling group (+0.2802 group delta vs Plain, 4/0/0 W/T/L).",
+        "limitations": "Single-trial exploratory LHTB observation; pair with DuckDB sentinel to avoid selection bias.",
+        "evidence_refs": [
+          "doc:benchmark/LHTB/studies/five-arm-gpt56sol-max/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "microbench",
+      "case_id": "m1_m2_m3_behavior_efficiency_gate",
+      "domain_axis": "harness_invariants",
+      "selection_role": "fast_gate",
+      "budget_tiers": [
+        "smoke"
+      ],
+      "harness_signal_axes": [
+        "context_compaction",
+        "lease_settlement",
+        "scoped_recovery"
+      ],
+      "primary_metric": {
+        "name": "behavior_preserved_rate",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Sub-3-minute dual-model pre-flight gate verifying scoped envelope recovery (M1), Stage-then-Swap folding (M2), and claim/block/settle invariants (M3) before spending multi-hour budgets.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 6,
+        "matched_pair_count": 2,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Deterministic Tier-0 (<15s) and live Tier-1 (<=180s) checks verify prompt-token and peak-window reductions while enforcing zero behavioral constraint regressions.",
+        "limitations": "Synthetic harness conformance gate; never substitutes for long-horizon task benchmarks (M4/M5).",
+        "evidence_refs": [
+          "doc:benchmark/microbench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "swe-marathon",
+      "case_id": "excel-clone",
+      "domain_axis": "interactive_application",
+      "selection_role": "regression_sentinel",
+      "budget_tiers": [
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "idle_churn_guard",
+        "progress_vs_unlock_discrimination"
+      ],
+      "primary_metric": {
+        "name": "partial_score",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Canonical sentinel for unattended continuation idle churn: detects when repeated continuation wakes unlock without producing net feature progress.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 3,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "regression_or_churn",
+        "summary": "Documented SWE-Marathon case where unattended continuation exhibited repeated unlock churn (unblock=8, cont=9) while stalling at partial=0.5.",
+        "limitations": "Draft case-insight observation; requires matched multi-run confirmation when testing anti-churn policies.",
+        "evidence_refs": [
+          "doc:benchmark/swe-marathon/case_insights.json"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "swe-marathon",
+      "case_id": "zstd-decoder",
+      "domain_axis": "protocol_implementation",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "anti_premature_stop",
+        "hidden_edge_case_audit"
+      ],
+      "primary_metric": {
+        "name": "partial_score",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Canonical discriminator for overcoming premature stopping after green public fixtures by driving specification-derived edge-case and memory-safety audits.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 3,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Plain baseline stopped at step 52 after 6 visible fixtures (partial=0.721, hidden 25/37), whereas governed continuation built a 156-check RFC 8878 audit and reached 1.000 (37/37 hidden).",
+        "limitations": "Single-trial observation; uplift applies specifically when baseline stops early with uncovered specification tail.",
+        "evidence_refs": [
+          "doc:benchmark/swe-marathon/case_insights.json"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "widesearch",
+      "case_id": "ws_en_001",
+      "domain_axis": "multi_source_synthesis",
+      "selection_role": "capability_probe",
+      "budget_tiers": [
+        "short",
+        "medium"
+      ],
+      "harness_signal_axes": [
+        "entity_coverage_completeness",
+        "structured_table_verification"
+      ],
+      "primary_metric": {
+        "name": "item_f1",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Extends benchmark coverage beyond code execution to broad web retrieval, entity deduplication, and schema-checked table completion.",
+      "historical_basis": {
+        "status": "seeded",
+        "run_count": 0,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "untested_probe",
+        "summary": "Seeded entry point from the local isolated WideSearch runner (200-task pool) to diversify Golden Cases into non-coding information synthesis.",
+        "limitations": "Requires Linux user-namespace isolation or Pier/Colima sandbox plus web-search gateway configuration.",
+        "evidence_refs": [
+          "doc:benchmark/widesearch/README.md"
+        ]
+      }
+    }
+  ]
+}

@@ -414,7 +414,7 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
     try:
         reviews = fetch_complete_pr_reviews(repository=repository, number=number,
                                             cwd=cwd, run_gh_json=run_gh_json)
-        normalized = []
+        normalized: list[dict[str, Any]] = []
         for review in reviews:
             user = review.get("user") or {}
             if (not isinstance(user, dict) or not isinstance(user.get("login"), str)
@@ -427,8 +427,33 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
                 "authorAssociation": review.get("author_association"), "state": review.get("state"),
                 "submittedAt": review.get("submitted_at"), "commit": {"oid": review.get("commit_id")},
                 "body": review.get("body")})
+        head_oid = row.get("headRefOid")
+        commits = details.get("commits")
+        if not isinstance(commits, list):
+            commits = []
+        listed_oids = {
+            commit["oid"] for commit in commits
+            if isinstance(commit, dict) and isinstance(commit.get("oid"), str)
+        }
+        # gh can truncate the commit inventory before the PR head. A reassociated
+        # independent review still needs the exact head's committed timestamp.
+        if listed_oids and head_oid not in listed_oids and any(
+            review["commit"]["oid"] == head_oid
+            and review["author"]["login"].casefold() != author.casefold()
+            for review in normalized
+        ):
+            if not isinstance(head_oid, str) or not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", head_oid):
+                raise ValueError("review head is not a full commit ID")
+            head_commit = run_gh_json(["api", f"repos/{repository}/git/commits/{head_oid}"], cwd=cwd)
+            if not isinstance(head_commit, dict) or head_commit.get("sha") != head_oid:
+                raise ValueError("head commit readback does not match the review head")
+            committer = head_commit.get("committer")
+            committed_at = committer.get("date") if isinstance(committer, dict) else None
+            if _parse_review_epoch_ms(committed_at) is None:
+                raise ValueError("review head commit timestamp is unavailable")
+            details["commits"] = [*commits, {"oid": head_oid, "committedDate": committed_at}]
         provenance_by_id = _empty_commented_review_provenance(
-            reviews, author=author, head_oid=row.get("headRefOid"),
+            reviews, author=author, head_oid=head_oid,
             repository=repository, number=number, cwd=cwd, run_gh_json=run_gh_json,
         )
         for item, review in zip(normalized, reviews, strict=True):

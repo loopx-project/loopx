@@ -3,13 +3,24 @@
  * (`/api/loopx/status.json?goal_id=...`). The scoped answer carries the todo rows themselves,
  * not only the counts the sidebar's global read has, so the work page can list them.
  */
-import { LoopxStatusError, type LoopxTodoCounts } from './status';
+import { LoopxStatusError, parseHostTurns, type HostTurnObservation, type LoopxTodoCounts } from './status';
 
 /** One todo row with its own identity, as the attention queue lists it. */
 export interface LoopxTodoItem {
   id: string;
   text: string;
   status: string;
+}
+
+export interface GoalMonitorItem {
+  todoId: string;
+  title: string;
+  status: string;
+  owner: string | null;
+  cadence: string | null;
+  nextDueAt: string | null;
+  lastCheckedAt: string | null;
+  watchOnly: boolean;
 }
 
 /** A role's todos: the counts plus as many rows as the core listed this time. */
@@ -19,7 +30,16 @@ export interface LoopxTodoGroup extends LoopxTodoCounts {
   complete: boolean;
 }
 
+export interface GoalChannelSummary {
+  configured: boolean;
+  enabled: boolean;
+  targetRef: string | null;
+}
+
 export interface LoopxGoalDetail {
+  hostTurns: HostTurnObservation | null;
+  monitors: GoalMonitorItem[];
+  channel: GoalChannelSummary | null;
   goalId: string;
   title: string;
   activationState: string;
@@ -33,7 +53,15 @@ export interface LoopxGoalDetail {
 interface RawItem {
   todo_id?: string;
   text?: string;
+  title?: string;
   status?: string;
+  done?: boolean;
+  task_class?: string;
+  claimed_by?: string;
+  cadence?: string;
+  next_due_at?: string;
+  last_checked_at?: string;
+  watch_only?: boolean | string;
 }
 
 interface RawGroup {
@@ -41,6 +69,46 @@ interface RawGroup {
   done_count?: number;
   total_count?: number;
   items?: RawItem[];
+}
+
+function readHostTurns(history: unknown, goalId: string): HostTurnObservation | null {
+  if (!history || typeof history !== 'object' || !('goals' in history) || !Array.isArray(history.goals)) return null;
+  const goal = history.goals.find(item => item?.id === goalId);
+  return parseHostTurns(goal?.host_thread_activity);
+}
+
+function readMonitors(raw: unknown): GoalMonitorItem[] {
+  const value = (typeof raw === 'object' && raw !== null ? raw : {}) as RawGroup;
+  const rows = Array.isArray(value.items) ? value.items : [];
+  return rows
+    .filter(item => item?.task_class === 'continuous_monitor' && item.done !== true && item.status !== 'done' && typeof item.todo_id === 'string' && item.todo_id)
+    .map(item => ({
+      todoId: item.todo_id!,
+      title: (typeof item.title === 'string' && item.title.trim()) ? item.title.trim() : String(item.text ?? item.todo_id),
+      status: typeof item.status === 'string' ? item.status : 'open',
+      owner: typeof item.claimed_by === 'string' && item.claimed_by.trim() ? item.claimed_by.trim() : null,
+      cadence: typeof item.cadence === 'string' && item.cadence.trim() ? item.cadence.trim() : null,
+      nextDueAt: typeof item.next_due_at === 'string' && Number.isFinite(Date.parse(item.next_due_at)) ? item.next_due_at : null,
+      lastCheckedAt: typeof item.last_checked_at === 'string' && Number.isFinite(Date.parse(item.last_checked_at)) ? item.last_checked_at : null,
+      watchOnly: item.watch_only === true || item.watch_only === 'true',
+    }))
+    .sort((a, b) => {
+      const aMs = a.nextDueAt ? Date.parse(a.nextDueAt) : Infinity;
+      const bMs = b.nextDueAt ? Date.parse(b.nextDueAt) : Infinity;
+      return aMs - bMs || a.title.localeCompare(b.title);
+    });
+}
+
+function readGoalChannel(payload: Record<string, unknown>, goalId: string): GoalChannelSummary | null {
+  const proj = payload.goal_channel_notification_projection as { goals?: Array<Record<string, unknown>> } | undefined;
+  const rows = Array.isArray(proj?.goals) ? proj.goals : [];
+  const row = rows.find(item => item?.goal_id === goalId);
+  if (!row) return null;
+  return {
+    configured: row.configured === true,
+    enabled: row.enabled === true,
+    targetRef: typeof row.target_ref === 'string' && row.target_ref.trim() ? row.target_ref.trim() : null,
+  };
 }
 
 /** Parse the scoped attention row; a foreign or missing row is an error, not a guess. */
@@ -55,6 +123,9 @@ export function parseGoalDetail(payload: unknown, goalId: string): LoopxGoalDeta
   const channel = (row.goal_channel_projection ?? {}) as Record<string, unknown>;
   return {
     goalId,
+    hostTurns: readHostTurns(record.run_history, goalId),
+    monitors: readMonitors(row.agent_todos),
+    channel: readGoalChannel(record, goalId),
     title: typeof channel.display_name === 'string' && channel.display_name.trim() ? channel.display_name : goalId,
     activationState: typeof row.activation_state === 'string' ? row.activation_state : 'unknown',
     status: typeof row.status === 'string' ? row.status : null,

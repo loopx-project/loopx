@@ -27,6 +27,8 @@ const WORKER_EXITED_ERROR =
   "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
 const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
+const READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN =
+  /^TypeScript Effect runtime (?:returned no verifiable response for collaboration\.steward\.managed_turn\.admit \(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. Read its exact durable receipt before any retry|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s)$/;
 const MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS = 300_000_000n;
 const REPORT_VALIDATOR_PREFIX =
   "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -131,7 +133,10 @@ function admitMonitorRestartRecovery(
       || original.error === "the portfolio scope changed after observation"
       || original.error === "disk I/O error"
       || original.error === WORKER_EXITED_ERROR
-      || (typeof original.error === "string" && FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error))
+      || (typeof original.error === "string" && (
+        FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error)
+        || READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_PATTERN.test(original.error)
+      ))
     )
   );
   const completedAt = typeof original.completed_at === "string"
@@ -894,11 +899,14 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       // external-conversation isolation boundary.
       const knownSelfRegistration = current.binding.goal_scope === "all_registered"
         && scope.without_actor && current.session.manager_authorization_scope_id === scope.without_actor;
-      // A due report may enter only the existing context-preparation owner.
-      // It must discard old model context before strict execution admission;
-      // this phase never updates the saved scope hash or permits a model call.
+      // A due report or steward native follow-up may enter only the existing
+      // context-preparation owner. It must discard old model context before
+      // strict execution admission; this phase never updates the saved scope
+      // hash or permits a model call.
+      const supportsContextRebind = request.work_kind === "report"
+        || request.work_kind === "native_turn" || request.work_kind === undefined;
       rebindContext = !knownSelfRegistration && current.binding.goal_scope === "all_registered"
-        && request.work_kind === "report" && params.preparing_model_context === true;
+        && supportsContextRebind && params.preparing_model_context === true;
       if (!knownSelfRegistration && !observationOnly && !rebindContext) {
         throw new EffectRuntimeRequestError("the original portfolio changed beyond the prepared steward creation");
       }

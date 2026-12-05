@@ -13,7 +13,10 @@ from ...hosts.codex_rollout_file import read_completed_exec_turn_message
 from ...registry import find_registry_goal
 from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_result
-from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..goals.first_party_host_admission import (
+    FirstPartyHostGoalAdmission,
+    capture_first_party_host_goal_ref,
+)
 from ..projects.registry_codec import project_registry_transaction
 from .driver import session_identity_fields, turn_host_lineage
 from .journal_store import load_turn_journal, turn_journal_path
@@ -25,19 +28,28 @@ def role_creation_binding(runtime_root: Path, admission: FirstPartyHostGoalAdmis
     source = admission.legacy_source_admission or admission
     if source.source_profile or source.legacy_registry_witness is None:
         return None
-    with project_registry_transaction(source.registry_path, operation="codex_role_creation_read") as transaction:
-        if transaction.source_read_witness() != source.legacy_registry_witness:
+    return _current_role_creation_binding(
+        runtime_root, source.registry_path, source.goal_id, witness=source.legacy_registry_witness,
+    )
+
+
+def _current_role_creation_binding(
+    runtime_root: Path, registry_path: Path, goal_id: str, *, witness: Mapping[str, str] | None = None,
+) -> str | None:
+    with project_registry_transaction(registry_path, operation="codex_role_creation_read") as transaction:
+        observed_witness = transaction.source_read_witness()
+        if witness is not None and observed_witness != witness:
             raise ValueError("Goal registration changed before binding native roles")
-        goal = find_registry_goal(transaction.payload_copy(), source.goal_id)
+        goal = find_registry_goal(transaction.payload_copy(), goal_id)
     operation = (goal or {}).get("creation_operation_id")
     if not isinstance(operation, str) or not operation:
         return None
     result = effect_runtime_result("coordination.local_authority.operation_receipt", {
         "schema_version": "loopx_local_coordination_operation_receipt_request_v0",
-        "goal_id": source.goal_id, "runtime_root": str(runtime_root), "operation_id": operation,
+        "goal_id": goal_id, "runtime_root": str(runtime_root), "operation_id": operation,
     })
     if (not isinstance(result, Mapping) or result.get("status") != "found" or result.get("cursor") != "1"
-            or result.get("goal_id") != source.goal_id or result.get("operation_id") != operation):
+            or result.get("goal_id") != goal_id or result.get("operation_id") != operation):
         return None
     receipts = result.get("receipts")
     if not isinstance(receipts, list) or len(receipts) != 1 or not isinstance(receipts[0], Mapping):
@@ -46,16 +58,47 @@ def role_creation_binding(runtime_root: Path, admission: FirstPartyHostGoalAdmis
     digest = receipt.get("creation_identity_sha256")
     revision = result.get("provider_revision")
     if (receipt.get("schema_version") != "loopx_new_goal_authority_creation_receipt_v0"
-            or receipt.get("goal_id") != source.goal_id or receipt.get("operation_id") != operation
+            or receipt.get("goal_id") != goal_id or receipt.get("operation_id") != operation
             or not isinstance(digest, str) or BARE_SHA256_PATTERN.fullmatch(digest) is None
             or not isinstance(revision, str) or not revision):
         return None
-    identity = [str(source.registry_path), source.goal_id, operation, digest, revision]
+    if witness is None:
+        with project_registry_transaction(registry_path, operation="codex_role_creation_readback") as transaction:
+            if transaction.source_read_witness() != observed_witness:
+                raise ValueError("Goal registration changed while reading the original Turn")
+    identity = [str(registry_path), goal_id, operation, digest, revision]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def require_original_controller_attachment(
+    journal: Mapping[str, Any], *, runtime_root: Path, registry_path: Path, goal_id: str, session_id: str,
+) -> None:
+    """Verify a native session against the same journal snapshot being projected."""
+    observation = journal.get("codex_role_observation") or {}
+    if observation.get("sessions", {}).get("controller") != session_id:
+        raise ValueError("Turn does not belong to the original native Controller session")
+    plan = journal["plan"]
+    registry_path = registry_path.expanduser().resolve()
+    current_goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)
+    if plan.get("goal_ref") is not None or current_goal_ref is not None:
+        if plan.get("goal_ref") == current_goal_ref:
+            return
+    else:
+        recorded = plan["host"].get("codex_role_creation_binding")
+        if recorded and recorded == _current_role_creation_binding(runtime_root, registry_path, goal_id):
+            return
+    raise ValueError("The original native role Goal creation no longer matches")
 
 
 def _scope(source: Mapping[str, Any]) -> str:
     return str(source["session"]["context_policy"]["binding_scope"])
+
+
+def native_role_input_sha256(observation: Mapping[str, Any], role: str) -> str | None:
+    calls = observation.get("native_calls")
+    call = calls.get(role) if isinstance(calls, Mapping) else None
+    digest = call.get("input_sha256") if isinstance(call, Mapping) else observation.get(f"{role}_input_sha256")
+    return digest if isinstance(digest, str) else None
 
 
 def resolve_role_predecessor(
@@ -88,7 +131,7 @@ def resolve_role_predecessor(
     if set(sessions) != {"controller", "worker"}:
         raise ValueError("Native role predecessor has no complete session pair")
     for role, session in sessions.items():
-        digest = observation.get(f"{role}_input_sha256")
+        digest = native_role_input_sha256(observation, role)
         rollout = indexed_active_codex_rollout(home, session)
         try:
             matching = isinstance(digest, str) and rollout is not None and read_completed_exec_turn_message(

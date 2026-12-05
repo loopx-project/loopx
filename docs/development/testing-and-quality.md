@@ -1830,6 +1830,19 @@ matched recovery output is 9,085 characters against the 9,336 ceiling.
 后续基线的两种后端均输出 9,466 字符。辅助轮询提交后，恢复指令引导原推进轮结算，
 轮询指令由普通路径提供。同条件下恢复输出为 9,085 字符，上限为 9,336。
 
+The auxiliary Monitor recovery projection is built beside the existing
+settlement readback. A committed poll keeps the short guidance that names the
+original advancement Todo and confirms that neither refresh nor spend is
+required; a plain advancement plan omits the unrelated Monitor clauses, while
+ordinary Monitor plans retain them. The File and SQLite fixtures remain below
+the 9,336-character recovery ceiling, preserve the original identity, commands
+and Vision authoring, and replay one settlement.
+
+辅助 Monitor 的恢复投影与既有结算读回放在一起。已提交的巡检保留短指引，明确指出
+原推进 Todo 且无需刷新或扣额；普通推进计划省去无关的 Monitor 条件，普通 Monitor
+计划仍保留这些条件。File 和 SQLite 夹具都低于 9,336 字符恢复上限，并保留原身份、
+命令、Vision 编写约束及一次结算重放。
+
 Native progressive-context qualification found an existing default-output
 budget failure: immutable base `fb331f45c` and candidate `edbd56b14` both emit
 25,836 JSON characters for `quota_should_run/multi_agent` with the unchanged

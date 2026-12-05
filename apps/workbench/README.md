@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loochat-icon.png" alt="LooChat：浅蓝背景上举着一大一小双钳的蓝色螃蟹" width="160" />
+  <img src="packages/web/public/loochat-icon.png" alt="LoopX：浅色圆角底上的蓝紫渐变无限循环轨道标志" width="160" />
 </p>
 
 <h1 align="center">LooChat</h1>
@@ -17,7 +17,7 @@ LooChat 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zco
 - 用实时语音和 agent 边聊边做：说出任务交给后台，接着聊别的，结果回来再念给你听
 - 按需安装线程看板、Memory 记忆看板，或连接 LoopX 查看目标进度
 
-LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 是自创品牌名，呼应随时叫上 AI 伙伴的感觉；图标采用一只举着大小双钳的蓝色小螃蟹，配浅蓝背景，保持简单、亲切的形象。
+LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标统一使用 LoopX 的蓝紫渐变无限循环（`∞`）轨道标志，象征长程任务的持续推进与状态闭环。
 
 ## 使用方式
 
@@ -82,6 +82,8 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。LooChat 
 模型和强度通过 ACP 在当前会话内切换；调整后继续发送即可。旧的 `模型-high` 等选择在目录可识别时转换为模型与强度，当前会话、归档会话和该账号的已保存偏好保留原强度。明确设置的强度优先，目录读取失败不会重置选择。
 
 Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。旧的原生会话 ID 通过 `session/resume` 恢复。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
+
+审批卡对应当前会话中的一次工具请求。等待期间，如果工具结束、请求被撤回或替换、目标或输入改变，工作台会关闭旧卡，并向 Agent 返回取消。结束当前轮次或切换权限策略也会取消待处理的审批。对话历史记录审批已取消。继续执行需要 Agent 为仍然有效的调用发起新请求。
 
 下图使用隔离测试目录与假 Agent，展示实际构建页面中的模型分组和强度选择：
 
@@ -164,6 +166,16 @@ curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/work
 它会先预览、再安装、确认服务在运行，最后告诉你地址和 token；装 Node.js、编译工具这类改系统的事会先问你。
 
 各家 agent CLI 要自己装好并登录，LooChat 只调用这台机器上现有的。
+
+### 查看 Goal 的宿主轮次
+
+在「LoopX 管家 → 概况」展开一个目标，打开「概览 → 宿主轮次」。列表显示 Core 最近一次观测到的 Agent、宿主、状态和最近事件时间。「未结束」表示宿主记录了轮次开始，尚未观测到结束事件。点击「刷新」可重新读取。
+
+![从管家概况进入目标的宿主轮次](docs/images/goal-host-turns.png)
+
+在手机上，展开后可逐行查看。图中的 editor 有一个未结束轮次，reviewer 空闲，coordinator 状态未知，所以摘要同时显示「1个未结束」和「观测不完整」。所有绑定的状态均已知且都已结束时显示零；缺少观测时显示「暂无宿主轮次观测」。
+
+<img src="docs/images/goal-host-turns-phone.png" alt="手机上的宿主轮次明细，含最近事件时间和未知状态" width="390" />
 
 ### 统一启动命令
 

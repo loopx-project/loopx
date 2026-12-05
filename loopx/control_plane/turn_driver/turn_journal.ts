@@ -600,6 +600,26 @@ function validCodexRoleTokenUsage(value: unknown, sessions: JsonObject): boolean
   });
 }
 
+function validCodexNativeCalls(value: unknown, sessions: JsonObject): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const calls = asObject(value);
+  const controller = asObject(calls.controller), worker = asObject(calls.worker);
+  const validOrder = !Object.hasOwn(calls, "worker") ? controller.sequence === 1
+    : typeof worker.sequence === "number" && (
+      (controller.sequence === worker.sequence && controller.returned === true)
+      || (controller.sequence === worker.sequence + 1 && worker.returned === true)
+    );
+  return validOrder && Object.entries(calls).every(([role, raw]) => {
+    const call = asObject(raw);
+    return (role === "controller" || role === "worker")
+      && Object.keys(call).length === 3
+      && typeof call.sequence === "number" && Number.isSafeInteger(call.sequence) && call.sequence > 0
+      && typeof call.input_sha256 === "string" && BARE_SHA256_PATTERN.test(call.input_sha256)
+      && typeof call.returned === "boolean" && (!call.returned || Object.hasOwn(sessions, role));
+  }) && (!Object.hasOwn(calls, "worker") || Object.hasOwn(sessions, "controller"))
+    && Object.keys(sessions).every(role => Object.hasOwn(calls, role));
+}
+
 function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boolean {
   const host = asObject(plan.host);
   if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
@@ -608,6 +628,8 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   const profile = host.codex_role_native_profile;
   const predecessor = host.codex_role_predecessor;
   const creation = host.codex_role_creation_binding;
+  if (host.codex_role_operator_input !== undefined && (host.codex_role_operator_input !== true
+      || (creation === undefined && plan.goal_ref === undefined))) return false;
   if (profile !== undefined && (typeof profile !== "string" || !BARE_SHA256_PATTERN.test(profile))) return false;
   if (creation !== undefined && (typeof profile !== "string" || typeof creation !== "string"
       || !BARE_SHA256_PATTERN.test(creation) || plan.goal_ref !== undefined)) return false;
@@ -621,8 +643,13 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   const hasControllerInput = Object.hasOwn(observation, "controller_input_sha256");
   const hasWorkerInput = Object.hasOwn(observation, "worker_input_sha256");
   const hasUsage = Object.hasOwn(observation, "token_usage");
-  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasWorkerInput) + Number(hasUsage)
+  const hasCalls = Object.hasOwn(observation, "native_calls");
+  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasWorkerInput) + Number(hasUsage) + Number(hasCalls)
+    && observation.sessions !== null && typeof observation.sessions === "object" && !Array.isArray(observation.sessions)
+    && (hasCalls ? (!hasControllerInput && !hasWorkerInput && validCodexNativeCalls(observation.native_calls, sessions))
+      : Object.hasOwn(sessions, "controller"))
     && (!hasUsage || validCodexRoleTokenUsage(observation.token_usage, sessions))
+    && (!hasCalls || !hasUsage || Object.values(asObject(observation.native_calls)).every(call => asObject(call).returned === true))
     && (!hasWorkerInput || (hasControllerInput
       && typeof observation.worker_input_sha256 === "string" && BARE_SHA256_PATTERN.test(observation.worker_input_sha256)))
     && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
@@ -630,10 +657,9 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
       && BARE_SHA256_PATTERN.test(observation.controller_input_sha256)))
     && Number.isSafeInteger(observation.attempt) && observation.attempt === 1
     && observation.attempt === journal.host_attempt_count
-    && Object.hasOwn(sessions, "controller")
     && keys.every(role => (role === "controller" || role === "worker")
       && typeof sessions[role] === "string" && /^[^\x00\r\n]{1,256}$/.test(sessions[role]))
-    && sessions.controller !== sessions.worker;
+    && (!Object.hasOwn(sessions, "worker") || sessions.controller !== sessions.worker);
 }
 
 export function interpretTurnJournalEffect(
