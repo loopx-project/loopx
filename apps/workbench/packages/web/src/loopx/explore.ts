@@ -622,7 +622,7 @@ export function projectExploreComparison(
       };
     });
 
-    const leaderCount = scoredArms.filter(arm => arm.isLeader).length;
+    const leaderCount = new Set(scoredArms.filter(arm => arm.isLeader).map(arm => arm.candidateRef)).size;
     const hasTie = leaderCount > 1;
     const finalizedArms = scoredArms
       .map(arm => ({

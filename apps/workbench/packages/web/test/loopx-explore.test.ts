@@ -309,3 +309,52 @@ test('parseExploreHistoryPage and projectExploreComparison enforce canonical mea
   assert.equal(pilotArm.isLeader, false);
   assert.equal(activeArm.isLeader, true);
 });
+
+test('projectExploreComparison computes leaderCount and tie status by distinct candidateRef across duplicate-best observations', () => {
+  const repeatedSameCandidate: ExploreHistoryEvent[] = [
+    makeEvent({
+      event_id: 'evt-a1',
+      result_id: 'res-a1',
+      title: 'Run 1 of A',
+      measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 9, evidence_ref: 'ev://a1' })],
+    }),
+    makeEvent({
+      event_id: 'evt-a2',
+      result_id: 'res-a2',
+      title: 'Run 2 of A',
+      measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 9, evidence_ref: 'ev://a2' })],
+    }),
+    makeEvent({
+      event_id: 'evt-c',
+      result_id: 'res-c',
+      title: 'Run of C',
+      measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-C', value: 7, evidence_ref: 'ev://c' })],
+    }),
+  ];
+
+  const aac = projectExploreComparison(repeatedSameCandidate, 'goal-1');
+  assert.equal(aac.comparisonGroups.length, 1);
+  const aacGroup = aac.comparisonGroups[0];
+  assert.equal(aacGroup.arms.length, 3, 'both A observations and C stay visible');
+  assert.deepEqual(aacGroup.arms.filter(a => a.candidateRef === 'cand-A').map(a => a.evidenceRef).sort(), ['ev://a1', 'ev://a2']);
+  assert.equal(aacGroup.leaderCount, 1, 'same candidate repeating top score counts as 1 leader');
+  assert.equal(aacGroup.hasTie, false);
+  assert.ok(aacGroup.arms.filter(a => a.candidateRef === 'cand-A').every(a => a.isLeader && !a.isTiedLeader));
+
+  const distinctTie: ExploreHistoryEvent[] = [
+    repeatedSameCandidate[0],
+    makeEvent({
+      event_id: 'evt-b',
+      result_id: 'res-b',
+      title: 'Run of B',
+      measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-B', value: 9, evidence_ref: 'ev://b' })],
+    }),
+    repeatedSameCandidate[2],
+  ];
+
+  const abc = projectExploreComparison(distinctTie, 'goal-1');
+  const abcGroup = abc.comparisonGroups[0];
+  assert.equal(abcGroup.leaderCount, 2, 'two distinct candidates with best score tie');
+  assert.equal(abcGroup.hasTie, true);
+  assert.ok(abcGroup.arms.filter(a => a.isLeader).every(a => a.isTiedLeader));
+});

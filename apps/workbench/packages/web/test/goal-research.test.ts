@@ -469,3 +469,73 @@ test('GoalResearch keeps loadMore & retry visible on edge-only page 1 with next_
     globalThis.fetch = saved;
   }
 });
+
+test('GoalResearch renders sole leader instead of tied leader when same candidate wins twice (A/A/C vs A/B/C)', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let scenario: 'aac' | 'abc' = 'aac';
+
+  const makeArmEvent = (eventId: string, resultId: string, title: string, candidateRef: string, value: number, evidenceRef: string) => makeFinding({
+    event_id: eventId,
+    result_id: resultId,
+    title,
+    measurements: [{
+      metric: 'score',
+      value,
+      unit: 'pts',
+      higher_is_better: true,
+      comparison_scope: 'bench:dedup',
+      input_revision: 'rev-1',
+      evaluation_ref: 'eval://tie-check',
+      candidate_ref: candidateRef,
+      evidence_ref: evidenceRef,
+    }],
+  });
+
+  globalThis.fetch = async () => {
+    const items = scenario === 'aac'
+      ? [
+        makeArmEvent('e-a1', 'r-a1', 'Obs A-1', 'cand-A', 9, 'ev://a1'),
+        makeArmEvent('e-a2', 'r-a2', 'Obs A-2', 'cand-A', 9, 'ev://a2'),
+        makeArmEvent('e-c', 'r-c', 'Obs C', 'cand-C', 7, 'ev://c'),
+      ]
+      : [
+        makeArmEvent('e-a1', 'r-a1', 'Obs A-1', 'cand-A', 9, 'ev://a1'),
+        makeArmEvent('e-b', 'r-b', 'Obs B', 'cand-B', 9, 'ev://b'),
+        makeArmEvent('e-c', 'r-c', 'Obs C', 'cand-C', 7, 'ev://c'),
+      ];
+    return Response.json({ ok: true, goal_id: 'g-res', items, total: 3, next_cursor: null });
+  };
+
+  try {
+    // 1. A/A/C: both A observations visible with their titles/evidence, marked sole leader, NOT tied.
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const aacRows = renderer!.root.findAll(n => n.type === 'tr').slice(1);
+    assert.equal(aacRows.length, 3);
+    const aacText = JSON.stringify(renderer!.toJSON());
+    assert.match(aacText, /Obs A-1/);
+    assert.match(aacText, /Obs A-2/);
+    assert.match(aacText, /ev:\/\/a1/);
+    assert.match(aacText, /ev:\/\/a2/);
+    assert.match(aacText, new RegExp(t('loopx.research.leader')));
+    assert.doesNotMatch(aacText, new RegExp(t('loopx.research.tiedLeader')));
+    assert.doesNotMatch(aacText, new RegExp(t('loopx.research.tieBadge')));
+    await act(async () => renderer!.unmount());
+
+    // 2. A/B/C: two distinct candidates tie at 9 -> tiedLeader & tieBadge shown.
+    scenario = 'abc';
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    const abcText = JSON.stringify(renderer!.toJSON());
+    assert.match(abcText, new RegExp(t('loopx.research.tiedLeader')));
+    assert.match(abcText, new RegExp(t('loopx.research.tieBadge')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
