@@ -19,6 +19,9 @@ def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output
         "name": "fixture", "private": True, "workspaces": ["packages/*"],
         "scripts": {"build": "node build.mjs"},
     }))
+    web = source / "packages/web"
+    web.mkdir()
+    (web / "package.json").write_text('{"name":"fixture-web","version":"1.0.0"}')
     (daemon / "package.json").write_text('{"name":"fixture-daemon","version":"1.0.0"}')
     (source / "build.mjs").write_text("""
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -43,6 +46,9 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js'
             args.extend(["--previous", str(previous)])
         message = subprocess.check_output(args, text=True)
         assert (dest / "node_modules/fixture-daemon").resolve() == dest / "packages/daemon"
+        assert not (dest / "node_modules/fixture-web").exists()
+        for name in ("package.json", "package-lock.json"):
+            assert (dest / name).read_bytes() == (source / name).read_bytes()
         return dest, message
 
     first, output = stage("first")

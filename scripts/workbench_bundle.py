@@ -12,6 +12,9 @@ import stat
 import subprocess
 
 RECEIPT = ".loopx-workbench-build.json"
+# The browser runs bundled assets. Only the daemon and its shipped extensions load npm
+# packages at run time; npm resolves their complete production dependency graph.
+RUNTIME_WORKSPACES = ["packages/daemon", "packages/ext-*", "packages/extension-api"]
 REQUIRED = ("node_modules", "packages/daemon/dist/index.js",
             "packages/daemon/dist/workbench-lifecycle.js", "packages/web/dist/index.html")
 
@@ -126,6 +129,24 @@ def reuse(app: Path, previous: Path, inputs: dict) -> bool:
     return True
 
 
+def prune_build_dependencies(app: Path) -> None:
+    # Use npm's workspace resolver on the already installed tree, including native modules.
+    # This is private staging. Keep the source manifest for future builds and diagnostics.
+    manifest = app / "package.json"
+    original = manifest.read_bytes()
+    package = json.loads(original)
+    package["workspaces"] = RUNTIME_WORKSPACES
+    try:
+        manifest.write_text(json.dumps(package))
+        subprocess.run(
+            ["npm", "prune", "--omit=dev", "--offline", "--ignore-scripts", "--no-save",
+             "--no-audit", "--no-fund"],
+            cwd=app, check=True,
+        )
+    finally:
+        manifest.write_bytes(original)
+
+
 def prepare(app: Path, previous: Path | None) -> None:
     if app.is_symlink() or app.parent.is_symlink():
         raise ValueError("Workbench build requires a local staging directory")
@@ -136,6 +157,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     (app / RECEIPT).unlink(missing_ok=True)  # Do not follow a receipt copied from the checkout.
     inputs = {
         "source": digest(app, [app], source=True),
+        "runtime_workspaces": RUNTIME_WORKSPACES,
         "node": subprocess.check_output(
             ["node", "-p", "JSON.stringify([process.version,process.platform,process.arch])"], text=True,
         ).strip(),
@@ -149,6 +171,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     subprocess.run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], cwd=app, check=True)
     subprocess.run(["npm", "run", "build"], cwd=app, check=True,
                    env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
+    prune_build_dependencies(app)
     if not all((app / name).exists() for name in REQUIRED):
         raise ValueError("Incomplete Workbench runtime after build")
     receipt = {
