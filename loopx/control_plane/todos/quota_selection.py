@@ -33,12 +33,14 @@ from .handoff_gate import todo_summary_handoff_gates
 class StaleCanonicalQuotaSourceError(ValueError):
     """Canonical Todo or rollout-log snapshot changed after initial collection."""
 
+    code = "quota_canonical_source_changed"
+
 
 def raise_quota_runtime_rejection(
     exc: EffectRuntimeRejected, *, cause: BaseException | None = None,
 ) -> NoReturn:
     """Preserve typed stale-source rejections without substring classification."""
-    if exc.diagnostic_code == "quota_canonical_source_changed":
+    if exc.diagnostic_code == StaleCanonicalQuotaSourceError.code:
         raise StaleCanonicalQuotaSourceError(str(exc)) from cause
     raise ValueError(str(exc)) from cause
 
