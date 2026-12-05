@@ -1,6 +1,8 @@
 """Real provider CLI recovery: diagnostic rejection never grants or changes a lease."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -10,6 +12,8 @@ from pathlib import Path
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, promoted_create_fixture
+from loopx.cli import main as cli_main
+from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.markdown import render_todo_markdown
@@ -17,9 +21,67 @@ from loopx.control_plane.todos.completion_validation_store import read_completio
 from loopx.todos import add_goal_todo
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monkeypatch, provider):
+def _isolate_provider_runtime(
+    provider: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    if provider != "sqlite":
+        return
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    def _cleanup() -> None:
+        scoped_dir = effect_runtime._runtime_dir()
+        if any(scoped_dir.glob("runtime-*.json")):
+            effect_runtime.restart_effect_runtime(wait_for_exit=True)
+        effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
+
+    request.addfinalizer(_cleanup)
+
+
+def _invoke_todo_cli(
+    registry: Path,
+    runtime: Path,
+    goal_id: str,
+    todo_id: str,
+    *args: str,
+    ok: bool = True,
+    via_subprocess: bool = False,
+) -> dict:
+    argv = [
+        "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+        *(str(arg) for arg in args), "--goal-id", goal_id, "--todo-id", todo_id,
+    ]
+    if via_subprocess:
+        process = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *argv],
+            capture_output=True, text=True, timeout=45,
+        )
+        assert (process.returncode == 0) is ok, process.stdout + process.stderr
+        return json.loads(process.stdout)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        try:
+            code = cli_main(argv)
+        except SystemExit as exc:
+            if exc.code is None:
+                code = 0
+            elif isinstance(exc.code, int):
+                code = exc.code
+            else:
+                stderr_buf.write(str(exc.code))
+                code = 1
+    assert (code == 0) is ok, stdout_buf.getvalue() + stderr_buf.getvalue()
+    return json.loads(stdout_buf.getvalue())
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_validator_revision_uses_current_claim_through_public_cli(
+    tmp_path, monkeypatch, provider, request,
+):
+    _isolate_provider_runtime(provider, tmp_path, monkeypatch, request)
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         registered_agents=["agent-a", "agent-b"],
@@ -32,14 +94,10 @@ def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monk
     todo_id = created["todo_id"]
     state.unlink()  # The canonical provider must own revision and claim decisions.
 
-    def cli(*args, ok=True):
-        process = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
-             "--runtime-root", str(runtime), *args, "--goal-id", "goal-a", "--todo-id", todo_id],
-            capture_output=True, text=True, timeout=45,
+    def cli(*args, ok=True, via_subprocess=False):
+        return _invoke_todo_cli(
+            registry, runtime, "goal-a", todo_id, *args, ok=ok, via_subprocess=via_subprocess,
         )
-        assert (process.returncode == 0) is ok, process.stdout + process.stderr
-        return json.loads(process.stdout)
 
     def snapshot():
         return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a", include_leases=True)
@@ -96,7 +154,7 @@ def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monk
     assert failed["validation_failure"]["validation_receipt"]["validation_declaration_sha256"] == todo["completion_validation_sha256"]
     assert marker.exists() and snapshot()["todos"][0]["status"] == "open"
 
-    lease = cli("task-lease", "inspect")["lease"]
+    lease = cli("task-lease", "inspect", via_subprocess=True)["lease"]
     cli("task-lease", "release", "--owner", "agent-a", "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"]))
     retired = snapshot()
@@ -107,7 +165,7 @@ def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monk
     assert revision("old-generation", current["provider_revision"], extra=proof, ok=False)["error_code"] == "claim_execution_unavailable"
     assert snapshot() == current
     # Existing explicit proof remains a legitimate transport for the same fence.
-    lease = cli("task-lease", "inspect")["lease"]
+    lease = cli("task-lease", "inspect", via_subprocess=True)["lease"]
     explicit = ("--task-lease-idempotency-key", lease["idempotency_key"], "--task-lease-expected-version", str(lease["version"]))
     argv = [sys.executable, "-c", "raise SystemExit(0)"]
     assert revision("explicit-proof", current["provider_revision"], extra=explicit)["status"] == "applied"
@@ -120,9 +178,11 @@ def test_validator_revision_uses_current_claim_through_public_cli(tmp_path, monk
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("initial_state", ["active", "released"])
-def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, monkeypatch, provider: str, initial_state: str) -> None:
+def test_execution_scoped_planning_recovery_through_public_cli(
+    tmp_path: Path, monkeypatch, provider: str, initial_state: str, request: pytest.FixtureRequest,
+) -> None:
     mode = "hard_lease"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _isolate_provider_runtime(provider, tmp_path, monkeypatch, request)
     runtime = tmp_path / "runtime"
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Synthetic display\n", encoding="utf-8")
@@ -141,13 +201,7 @@ def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, m
     registry_bytes = registry.read_bytes()
 
     def cli(*args: str, ok: bool = True) -> dict:
-        completed = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *args,
-            "--goal-id", "goal-recovery", "--todo-id", "todo_recovery"],
-            capture_output=True, text=True, timeout=45)
-        payload = json.loads(completed.stdout)
-        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
-        return payload
+        return _invoke_todo_cli(registry, runtime, "goal-recovery", "todo_recovery", *args, ok=ok)
 
     def snapshot() -> dict:
         result = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-recovery")
@@ -199,8 +253,10 @@ def test_execution_scoped_planning_recovery_through_public_cli(tmp_path: Path, m
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_legacy_history_remains_readable_and_releasable_without_execution(
+    tmp_path, monkeypatch, provider, request,
+):
+    _isolate_provider_runtime(provider, tmp_path, monkeypatch, request)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Retained legacy display\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -223,12 +279,7 @@ def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_pa
     registry_bytes, display_bytes = registry.read_bytes(), state.read_bytes()
 
     def cli(*args, ok=True):
-        child = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *args,
-            "--goal-id", "legacy-history", "--todo-id", "todo_history"],
-            capture_output=True, text=True, timeout=45)
-        assert (child.returncode == 0) is ok, child.stdout + child.stderr
-        return json.loads(child.stdout)
+        return _invoke_todo_cli(registry, runtime, "legacy-history", "todo_history", *args, ok=ok)
 
     def snapshot():
         return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="legacy-history", include_leases=True)
@@ -260,8 +311,9 @@ def test_legacy_history_remains_readable_and_releasable_without_execution(tmp_pa
 @pytest.mark.parametrize("claimed,lease_state", [(False, None), (True, None), (True, "expired"), (True, "released"), (True, "active")])
 def test_blocked_edit_recovers_by_separate_lifecycle_before_execution(
     tmp_path: Path, monkeypatch, provider: str, claimed: bool, lease_state: str | None,
+    request: pytest.FixtureRequest,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _isolate_provider_runtime(provider, tmp_path, monkeypatch, request)
     runtime = tmp_path / "runtime"
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Synthetic display\n", encoding="utf-8")
@@ -291,13 +343,7 @@ def test_blocked_edit_recovers_by_separate_lifecycle_before_execution(
     state.unlink()
 
     def cli(*args: str, ok: bool = True) -> dict:
-        completed = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *args,
-            "--goal-id", "goal-recovery", "--todo-id", "todo_recovery"],
-            capture_output=True, text=True, timeout=45)
-        payload = json.loads(completed.stdout)
-        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
-        return payload
+        return _invoke_todo_cli(registry, runtime, "goal-recovery", "todo_recovery", *args, ok=ok)
 
     def snapshot() -> dict:
         result = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-recovery")

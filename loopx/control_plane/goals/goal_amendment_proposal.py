@@ -66,7 +66,11 @@ from ..runtime.time import now_utc_iso
 from ...file_lock import exclusive_file_lock
 from ...history import load_index, load_registry
 from ...runtime import validate_goal_id_path_segment
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.time import chronology_key
 from ..status.autonomous_replan_projection import (
     autonomous_replan_obligation_from_runs,
@@ -144,6 +148,7 @@ def read_goal_amendment_proposal_journal(
     )
 
 
+@effect_runtime_request_scope()
 def admit_goal_amendment_proposal(
     *,
     proposal: Mapping[str, Any],

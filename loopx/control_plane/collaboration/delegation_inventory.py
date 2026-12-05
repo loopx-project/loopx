@@ -4,7 +4,11 @@ from __future__ import annotations
 import heapq
 from typing import TYPE_CHECKING
 
-from ..effect_runtime import EffectRuntimeRemoteError, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .inbox import _read
 from .peers import _goal, require_operation_id
 from ..content_digest import BARE_SHA256_PATTERN
@@ -20,6 +24,7 @@ DELEGATION_HOST_PROCESS_SUFFIX = ".host.json"
 DELEGATION_RECORD_SIDECAR_SUFFIXES = (DELEGATION_STOP_RECEIPT_SUFFIX, DELEGATION_HOST_PROCESS_SUFFIX)
 
 
+@effect_runtime_request_scope()
 def read_delegation_inventory(service: Delegations, *, limit: int = 20,
                               cursor: str | None = None) -> dict:
     query = effect_runtime_result("collaboration.delegation.inventory_query",
