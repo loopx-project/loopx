@@ -596,9 +596,10 @@ export async function runOarGoalWorker(
 
   const lease = await store.acquireLease(options.goalId, ownerId);
   if (!lease.acquired) {
+    const saved = await store.read(options.goalId);
     return {
       kind: "lease_held",
-      runtimeId: resolvedRuntime,
+      runtimeId: saved?.runtimeId ?? resolvedRuntime,
       goalId: options.goalId,
       sessionId: null,
       turns: 0,

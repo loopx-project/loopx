@@ -35,7 +35,7 @@ def _materialized_worker_path() -> Path:
 
 
 def register_opencode2_goal_worker_command(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "opencode2-goal-worker",
@@ -118,8 +118,8 @@ def handle_opencode2_goal_worker_command(
             "--directory",
             args.directory,
         ]
-        if args.runtime:
-            node_args += ["--runtime", args.runtime]
+        if runtime := getattr(args, "runtime", None):
+            node_args += ["--runtime", runtime]
         model = getattr(args, "model", None)
         if model:
             node_args += ["--model", str(model)]
@@ -163,7 +163,7 @@ def handle_opencode2_goal_worker_command(
             text=True, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError:
-        payload = {
+        payload: dict[str, object] = {
             "ok": False,
             "schema_version": "loopx_opencode2_worker_error_v0",
             "error_kind": "node_unavailable",
@@ -213,7 +213,7 @@ def handle_opencode2_goal_worker_command(
     except json.JSONDecodeError:
         parsed = None
     if not isinstance(parsed, dict) or parsed.get("operation") != "opencode2_goal_worker":
-        payload: dict[str, object] = {
+        payload = {
             "ok": False,
             "schema_version": "loopx_opencode2_worker_result_v0",
             "operation": "opencode2_goal_worker",
@@ -232,7 +232,7 @@ def handle_opencode2_goal_worker_command(
         print_payload(payload, args.format, _render_worker_markdown)
         return 1
     ok = process.returncode == 0 and parsed.get("ok", True) is not False
-    payload: dict[str, object] = {
+    payload = {
         "schema_version": "loopx_opencode2_worker_result_v0",
         "operation": "opencode2_goal_worker",
     }
@@ -247,8 +247,8 @@ def handle_opencode2_goal_worker_command(
 
 
 def _render_worker_markdown(payload: dict[str, object]) -> str:
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    kind = result.get("kind", "error")
+    result = payload.get("result")
+    kind = result.get("kind", "error") if isinstance(result, dict) else "error"
     lines = [
         "# LoopX OpenCode 2 goal worker",
         "",

@@ -430,8 +430,13 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
         "        result = {}\n"
         "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
         "    if method == 'turn/start':\n"
-        "        for method, params in [('item/agentMessage/delta', {'delta': 'Ready.'}),\n"
-        "                               ('turn/completed', {'turn': {'status': 'completed'}})]:\n"
+        "        turn = {'id': 'direct-turn-1', 'status': 'inProgress', 'items': []}\n"
+        "        item = {'id': 'reply', 'type': 'agentMessage', 'text': 'Ready.'}\n"
+        "        for method, params in [('turn/started', {'turn': turn}),\n"
+        "                               ('item/agentMessage/delta', {'itemId': 'reply', 'delta': 'Ready.'}),\n"
+        "                               ('item/completed', {'item': item}),\n"
+        "                               ('turn/completed', {'turn': {**turn, 'status': 'completed', 'items': [item]}})]:\n"
+        "            params.update(threadId='direct-thread-1', turnId='direct-turn-1')\n"
         "            print(json.dumps({'method': method, 'params': params}))\n"
         "    sys.stdout.flush()\n",
         encoding="utf-8",
@@ -464,7 +469,11 @@ def test_default_oar_goal_worker_dispatches_a_workspace_scoped_turn(tmp_path, mo
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert [row["method"] for row in records].count("turn/start") == 1
     result = json.loads(run.stdout)["result"]
-    assert (result["runtimeId"], result["turns"]) == ("codex", 1)
+    assert (result["runtimeId"], result["turns"], result["sessionId"], result["lastText"]) == (
+        "codex", 1, "direct-thread-1", "Ready.",
+    )
+    first_turn, = [row for row in records if row["method"] == "turn/start"]
+    assert "Read the task" in str(first_turn["params"])
     launch_args = next(row["params"] for row in records if row["method"] == "launch")
     assert 'sandbox_mode="workspace-write"' in launch_args
     assert 'approval_policy="never"' in launch_args

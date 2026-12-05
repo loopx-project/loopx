@@ -248,6 +248,13 @@ test("runOarGoalWorker retains unstarted taskBody across pause and enforces turn
     assert.equal(resumed.kind, "budget_exhausted");
     assert.equal(resumed.turns, 1);
     assert.equal(resumed.lastText, "Executed original task.");
+
+    // A second CLI process reports the runtime that owns this Goal's lease.
+    assert.equal((await store.acquireLease("goal-pause-resume", "active-owner")).acquired, true);
+    const busy = await runOarGoalWorker({ hub, goalId: "goal-pause-resume", directory: dir, stateDir });
+    assert.equal(busy.kind, "lease_held");
+    assert.equal(busy.runtimeId, "scripted");
+    await store.releaseLease("goal-pause-resume", "active-owner");
   } finally {
     if (prevAllow === undefined) {
       delete process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
