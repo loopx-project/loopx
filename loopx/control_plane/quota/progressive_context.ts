@@ -237,7 +237,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const route = [context.goal_id, context.registry, context.runtime_root];
       if (selectedSources !== 1 || work?.selected_todo_text_verified !== true ||
           typeof selectedId !== "string" || !selectedId ||
-          typeof todo?.note !== "string" || authority?.decision_read_from_provider !== true ||
+          !todo || authority?.decision_read_from_provider !== true ||
           authority.legacy_fallback_used !== false || typeof authority.source_authority !== "string" ||
           !authority.source_authority || !route.every((part): part is string => typeof part === "string" && !!part)) return [];
       const full = content.ok === true && content.matched === true && content.ambiguous === false &&
@@ -247,8 +247,22 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const compact = work.selected_todo_ref === "selected_todo" &&
         known(content, ["todo", "authority_read"]) && (todo.todo_id === undefined || todo.todo_id === selectedId);
       if (!full && !compact) return [];
-      return [{path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
-        sourceIdentity: [...route, authority.source_authority, selectedId], appendText: true}];
+      const sourceIdentity = [...route, authority.source_authority, selectedId];
+      const bodies: ReusableReadField[] = [];
+      if (typeof todo.note === "string") {
+        bodies.push({path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+          sourceIdentity, appendText: true});
+      }
+      const interaction = jsonObject(context.interaction_contract);
+      const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+      // Reuse only the previously read requirements, never the current Todo's
+      // readiness, source revision, lane decision or settlement route.
+      if (typeof todo.text === "string" && interaction?.schema_version === "loopx_interaction_contract_v0"
+          && orderedSettlementSteps(plan) && readySettlementIdentity(context, interaction, plan)) {
+        bodies.push({path: [...path, "todo", "text"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+          sourceIdentity});
+      }
+      return bodies;
     }
     if (source?.kind === "agent_preferences")
       return [{path, freshKeys: ["ok", "revision", "instruction"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
