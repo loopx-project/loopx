@@ -10,9 +10,9 @@ NATIVE_CONTEXT_PAGE_OUTPUT_BYTES = 64000
 # The Antigravity CLI's command results can truncate a bulk JSON page before
 # it reaches inference. This default includes the JSON framing and cursor.
 ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES = 10000
-# Native openings cross a tool boundary, whether attached or linked. When
-# that tool's cap is unknown, avoid the bulk-reader profile.
-NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES = 12000
+# Native openings cross a tool boundary, whether attached or linked. Reserve
+# room for the host's output wrapper when its limit is unspecified.
+NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES = 10000
 # A Markdown Inbox capture must remain readable in shells that do not
 # declare the larger native profile, including with multilingual briefs.
 NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES = 5000
