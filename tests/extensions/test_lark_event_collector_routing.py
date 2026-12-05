@@ -1259,9 +1259,15 @@ def test_read_material_disposition_fails_closed_when_enabled_route_unreadable(
     assert lookup("om_dir_only", route_key="requirements-alpha")["status"] == "not_captured"
     assert lookup("om_dir_only", route_key="requirements-beta")["status"] == "readback_unavailable"
 
-    # Symlink occupying a message path in beta also fails closed on automatic lookup.
+    # Symlink occupying a message path in beta also fails closed on automatic and explicit lookup.
     (beta_inbox / "om_symlink_only.json").symlink_to(beta_inbox / "missing_target.json")
     assert lookup("om_symlink_only") == {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_symlink_only", route_key="requirements-beta") == {
         "ok": False,
         "schema_version": "lark_material_review_readback_v0",
         "status": "readback_unavailable",
@@ -1313,3 +1319,102 @@ def test_read_material_disposition_fails_closed_when_enabled_route_unreadable(
         "status": "ambiguous_route",
         "write_performed": False,
     }
+
+
+def test_read_material_disposition_explicit_route_rejects_dangling_symlink_and_recovers(
+    tmp_path: Path,
+) -> None:
+    import os
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.routed_inbox import (
+        read_routed_material_review,
+        settle_routed_lark_event_inbox_material_review,
+    )
+
+    project, config, _alpha, beta = _two_route_config(tmp_path)
+    beta_cfg_path = project / ".loopx/config/lark/requirements-beta.json"
+    for path in (
+        project / ".loopx/config/lark/requirements-alpha.json",
+        beta_cfg_path,
+    ):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["material_review"] = {"enabled": True}
+        path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    beta_inbox = load_lark_event_inbox_config(project=project, config_path=beta_cfg_path)["inbox_path"]
+    assert beta_inbox is not None
+
+    def lookup(message_id: str, route_key: str | None = None) -> dict[str, Any]:
+        return read_routed_material_review(
+            project=project, config_path=config, message_id=message_id, route_key=route_key
+        )
+
+    # Genuine missing remains not_captured.
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "not_captured",
+        "write_performed": False,
+    }
+
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "message_id": "om_pending_symlink",
+                "content": "Material: symlink parity",
+                "chat_id": beta,
+                "sender_type": "user",
+            }
+        ],
+        execute=True,
+    )
+    event_file = beta_inbox / "om_pending_symlink.json"
+    saved_bytes = event_file.read_bytes()
+
+    # Replace with dangling symlink -> both automatic and explicit route_key fail closed.
+    event_file.unlink()
+    event_file.symlink_to(beta_inbox / "does_not_exist.json")
+    expected_unavailable = {
+        "ok": False,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "readback_unavailable",
+        "write_performed": False,
+    }
+    assert lookup("om_pending_symlink") == expected_unavailable
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_unavailable
+    assert lookup("om_pending_symlink", route_key="requirements-alpha")["status"] == "not_captured"
+
+    # Unreadable regular file (chmod 000) also returns readback_unavailable when enforced by OS.
+    if os.name != "nt" and os.geteuid() != 0:
+        event_file.unlink()
+        event_file.write_bytes(saved_bytes)
+        event_file.chmod(0)
+        try:
+            assert lookup("om_pending_symlink") == expected_unavailable
+            assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_unavailable
+        finally:
+            event_file.chmod(0o600)
+
+    # Restore regular file -> both automatic and explicit lookups return pending, then committed.
+    if event_file.is_symlink():
+        event_file.unlink()
+    event_file.write_bytes(saved_bytes)
+    expected_pending = {
+        "ok": True,
+        "schema_version": "lark_material_review_readback_v0",
+        "status": "pending",
+        "write_performed": False,
+    }
+    assert lookup("om_pending_symlink") == expected_pending
+    assert lookup("om_pending_symlink", route_key="requirements-beta") == expected_pending
+
+    settle_routed_lark_event_inbox_material_review(
+        project=project,
+        config_path=config,
+        message_id="om_pending_symlink",
+        no_follow_up_reason="Settled after restore.",
+        execute=True,
+    )
+    assert lookup("om_pending_symlink", route_key="requirements-beta")["status"] == "committed"

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,6 +17,7 @@ from .event_inbox import (
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
+    inspect_material_review_capture_path,
     load_lark_event_inbox_config,
     project_lark_event_inbox_urgency,
     read_material_review,
@@ -288,24 +287,11 @@ def _scan_routed_inbox_matches(
             # instead of raising on a None path.
             continue
         available += 1
-        candidate = inbox_path / f"{message_id}.json"
-        try:
-            st = os.lstat(candidate)
-        except FileNotFoundError:
-            continue
-        except OSError:
+        state = inspect_material_review_capture_path(inbox_path / f"{message_id}.json")
+        if state == "unavailable":
             unreadable += 1
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            unreadable += 1
-            continue
-        try:
-            with candidate.open("rb"):
-                pass
-        except OSError:
-            unreadable += 1
-            continue
-        matches.append(str(route["event_inbox_config_ref"]))
+        elif state == "readable":
+            matches.append(str(route["event_inbox_config_ref"]))
     return matches, available, unreadable
 
 

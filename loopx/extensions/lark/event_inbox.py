@@ -5,12 +5,13 @@ import heapq
 import json
 import os
 import re
+import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from time import time_ns
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ...control_plane.work_items.operator_inbox import (
     CAPTURE_SCOPES,
@@ -896,6 +897,27 @@ def _material_review_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
+def inspect_material_review_capture_path(
+    path: Path,
+) -> Literal["readable", "missing", "unavailable"]:
+    """Inspect a captured Lark event path without following symlinks."""
+
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unavailable"
+    if not stat.S_ISREG(st.st_mode):
+        return "unavailable"
+    try:
+        with path.open("rb"):
+            pass
+    except OSError:
+        return "unavailable"
+    return "readable"
+
+
 def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
@@ -908,11 +930,14 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
     if not config["enabled"]:
         return {**result, "ok": False, "status": "inbox_unavailable"}
     inbox = config["inbox_path"]
+    capture_file = inbox / f"{message}.json"
+    capture_state = inspect_material_review_capture_path(capture_file)
+    if capture_state == "missing":
+        return {**result, "status": "not_captured"}
+    if capture_state == "unavailable":
+        return {**result, "ok": False, "status": "readback_unavailable"}
     try:
-        try:
-            raw = json.loads((inbox / f"{message}.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {**result, "status": "not_captured"}
+        raw = json.loads(capture_file.read_text(encoding="utf-8"))
         event = _event_from_payload(raw)
         if event is None or event["message_id"] != message:
             raise ValueError("captured event identity unavailable")
