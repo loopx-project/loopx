@@ -76,6 +76,7 @@ __all__ = [
     "ANTIGRAVITY_DEFAULT_MODEL",
     "ANTIGRAVITY_DEFAULT_REASONING_EFFORT",
     "ANTIGRAVITY_IDLE_TIMEOUT_SEC",
+    "ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC",
     "ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD",
     "ANTIGRAVITY_MAX_CASCADE_STEPS",
     "ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES",
@@ -95,6 +96,8 @@ __all__ = [
     "probe_cascade_running",
     "resolve_antigravity_model_placeholder",
 ]
+
+ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC = 15.0
 
 
 def _current_uid() -> int | None:
@@ -602,6 +605,7 @@ class AntigravityAdapter:
         last_progress_at = time.monotonic()
         idle_status_since: float | None = None
         transport_error_since: float | None = None
+        reconnected_at: float | None = None
         idle_grace = (
             effective_idle_timeout
             if effective_idle_timeout is not None
@@ -657,7 +661,7 @@ class AntigravityAdapter:
             method: str, args: JsonMap, final_read_deadline: float | None,
             *, include_cascade_id: bool = True,
         ) -> JsonMap | None:
-            nonlocal transport_error_since
+            nonlocal transport_error_since, reconnected_at
             remaining = _observe_budget(final_read_deadline)
             payload: JsonDict = (
                 {"cascadeId": target_cascade_id, **args} if include_cascade_id else dict(args)
@@ -677,6 +681,7 @@ class AntigravityAdapter:
                         failure_exc = retry_exc
                     else:
                         transport_error_since = None
+                        reconnected_at = time.monotonic()
                         if deadline is not None and time.monotonic() >= deadline:
                             timeout("hard")
                         return result
@@ -699,6 +704,8 @@ class AntigravityAdapter:
                 )
                 return None
             else:
+                if transport_error_since is not None:
+                    reconnected_at = time.monotonic()
                 transport_error_since = None
                 if deadline is not None and time.monotonic() >= deadline:
                     timeout("hard")
@@ -751,6 +758,7 @@ class AntigravityAdapter:
                     now = time.monotonic()
                     if s_status == "CASCADE_RUN_STATUS_RUNNING":
                         idle_status_since = None
+                        reconnected_at = None
                         if (
                             last_summary_key == mod_key
                             and saw_running_or_new_step
@@ -845,6 +853,8 @@ class AntigravityAdapter:
                     idle_status_since = now
             else:
                 idle_status_since = None
+                if status == "CASCADE_RUN_STATUS_RUNNING":
+                    reconnected_at = None
             self._check_interrupted()
             if deadline is not None and now >= deadline:
                 timeout("hard")
@@ -867,9 +877,14 @@ class AntigravityAdapter:
                         emitted_text_by_step.clear()
                     idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
                     continue
+                cancel_grace_active = (
+                    reconnected_at is not None
+                    and (now - reconnected_at) < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC
+                )
                 if _cascade._verify_idle_terminal(
                     current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
                     idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
+                    cancel_grace_active=cancel_grace_active,
                 ):
                     break
             elif idle_expired:
