@@ -1373,7 +1373,7 @@ class CodexChatAgentSession:
 
     def compact_history(self, *, check: Callable[[], None] | None = None) -> int | None:
         self._primed_turn_prompt_mode = None
-        if self._oar_session_key is not None:
+        if self._oar_client is not None:
             from .chat.oar_codex_chat import compact_oar_codex_chat
 
             return compact_oar_codex_chat(self, check=check)

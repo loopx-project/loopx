@@ -609,9 +609,11 @@ def healthcheck_oar_codex_chat(session: Any) -> bool:
 
 
 def compact_oar_codex_chat(session: Any, *, check: Callable[[], None] | None = None) -> int | None:
+    session_key = session._oar_session_key
     if check is not None:
         check()
-    session_key = session._oar_session_key
+    if session_key is None or session._oar_session_key != session_key:
+        raise session._runtime_error("OAR Codex Chat history compaction requires an open session.")
     try:
         result = session._oar_client.compact(
             session_key, timeout_ms=int(max(5.0, session.response_timeout_sec) * 1000),
@@ -621,7 +623,8 @@ def compact_oar_codex_chat(session: Any, *, check: Callable[[], None] | None = N
     if check is not None:
         check()
     outcome = result.get("outcome")
-    if (result.get("session_key") != session_key or not isinstance(outcome, dict)
+    if (session._oar_session_key != session_key or result.get("session_key") != session_key
+            or not isinstance(outcome, dict)
             or outcome.get("kind") != "completed"):
         raise session._runtime_error("OAR Codex Chat did not confirm history compaction.")
     # The OAR completion frame does not measure token headroom.

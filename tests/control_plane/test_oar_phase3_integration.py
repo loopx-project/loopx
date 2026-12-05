@@ -313,6 +313,27 @@ def test_oar_codex_compaction_requires_native_completion(tmp_path, kind):
     assert checks == ["checked", "checked"]
 
 
+@pytest.mark.parametrize("close_at", ["before_dispatch", "awaiting_response"])
+def test_oar_codex_compaction_does_not_acknowledge_a_closed_session(tmp_path, close_at):
+    dispatched = []
+
+    def compact(key, **kwargs):
+        dispatched.append(key)
+        if close_at == "awaiting_response":
+            session.close()
+        return {"session_key": key, "outcome": {"kind": "completed"}}
+
+    session = CodexChatAgentSession(
+        process=None, messages=queue.Queue(), thread_id="native-thread", work_dir=tmp_path,
+        _oar_client=SimpleNamespace(compact=compact, close_session=lambda *args, **kwargs: None),
+        _oar_session_key="bound-key",
+    )
+    check = session.close if close_at == "before_dispatch" else None
+    with pytest.raises(CodexChatAgentError, match="compaction"):
+        session.compact_history(check=check)
+    assert dispatched == ([] if close_at == "before_dispatch" else ["bound-key"])
+
+
 def test_oar_codex_chat_reports_only_current_turn_envelope_intents(tmp_path: Path) -> None:
     client = _scripted_client(tmp_path)
     packet = {"message": "Understood.", "context_handoff": {"agent_id": "test-agent"}}
