@@ -8,7 +8,10 @@ import json
 
 from ..agents.profile import AGENT_PROFILE_ACTION_PATTERN, agent_profile_candidate_rank
 from ..effect_runtime import (
-    MAX_LOCAL_SNAPSHOT_BYTES, EffectRuntimeRejected, effect_runtime_result,
+    MAX_LOCAL_SNAPSHOT_BYTES,
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
 )
 from ..runtime.time import now_utc, parse_timestamp
 from .contract import (
@@ -243,7 +246,8 @@ def project_quota_planning(
             from .goal_todo_projection import project_todo_read
             wire = project_todo_read({"kind": "quota_projection", "requests": [request]})["quota_wires"][0]
         else:
-            wire = effect_runtime_result("todo.quota_planning.project", request, large_local_snapshot=True)
+            with effect_runtime_request_scope():
+                wire = effect_runtime_result("todo.quota_planning.project", request, large_local_snapshot=True)
     except EffectRuntimeRejected as exc:
         raise_quota_runtime_rejection(exc)
     if summary_kind:
@@ -349,15 +353,16 @@ def project_quota_wires_with_head_checks(
     from ..coordination.local_authority import validate_canonical_todo_read
 
     try:
-        result = effect_runtime_result(
-            "todo.quota_planning.project",
-            {
-                "schema_version": "todo_quota_planning_batch_v0",
-                "authority_checks": authority_checks,
-                "requests": requests,
-            },
-            large_local_snapshot=True,
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "todo.quota_planning.project",
+                {
+                    "schema_version": "todo_quota_planning_batch_v0",
+                    "authority_checks": authority_checks,
+                    "requests": requests,
+                },
+                large_local_snapshot=True,
+            )
     except EffectRuntimeRejected as exc:
         raise_quota_runtime_rejection(exc, cause=exc)
     if isinstance(result, dict) and result.get("canonical") is not None:
