@@ -1843,6 +1843,7 @@ def _write_live_fixture(
     root: Path,
     *,
     todo_metadata_extra: str = "",
+    todo_id: str = "todo_fixture0001",
     extra_agent_todo_lines: tuple[str, ...] = (),
     provider: str = "file",
     handoff_mode: str = "soft_claim",
@@ -1854,7 +1855,7 @@ def _write_live_fixture(
     state.parent.mkdir(parents=True)
     agent_todo_lines = [
         "- [ ] [P0] Advance one public fixture.",
-        "  <!-- loopx:todo todo_id=todo_fixture0001 status=open "
+        f"  <!-- loopx:todo todo_id={todo_id} status=open "
         "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture "
         "priority=P0"
         + (f" {todo_metadata_extra}" if todo_metadata_extra else "")
@@ -5665,10 +5666,10 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
     monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(Path(__file__).resolve().parents[1]))
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
 
-    def invoke(arguments):
+    def invoke(arguments, *, location=prefix):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = cli_main([*prefix, *arguments])
+            code = cli_main([*location, *arguments])
         return code, json.loads(output.getvalue())
 
     command = ["turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture", "--host", "codex-cli",
@@ -5691,7 +5692,8 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
     for channel in (guard, guard["interaction_contract"]["agent_channel"], guard["interaction_contract"]["cli_channel"]):
         assert "execution_preparation" not in channel
     code, refused = invoke(command)
-    assert code == 1 and "--resume-turn-instance-id" in refused["error"], refused
+    assert code == 1 and f"--resume-turn-key {first['resume_turn_key']}" in refused["error"], refused
+    assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(refused)
     assert refused["resume_turn_instance_id"] == "settled-preparation"
     assert refused["resume_turn_key"] == first["resume_turn_key"]
     assert refused["unsettled_host_turn_recovery"]["repair"] == "durable_writeback"
@@ -5721,6 +5723,41 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
         assert code == 1 and held["next_cli_actions"] == refused["next_cli_actions"]
         assert "resume_turn_key" not in held and "resume_turn_instance_id" not in held
         assert all(value is False for value in held["effects"].values())
+    # A restored archive can contain one valid journal for another Todo at
+    # this same wake while the original quota receipt survives.
+    other_project, other_runtime, other_registry = _write_live_fixture(
+        tmp_path / "other", provider=provider, todo_id="todo_fixture0002", handoff_mode="hard_lease",
+    )
+    other_command = [str(other_project) if value == str(project) else value for value in command]
+    with monkeypatch.context() as patch:
+        patch.setenv("FAKE_CODEX_LOG", str(tmp_path / "other-host.log"))
+        code, other = invoke(other_command, location=["--registry", str(other_registry),
+                            "--runtime-root", str(other_runtime), "--format", "json"])
+    assert code == 0 and other["status"] == "committed", other
+    journal_dir = Path("goals/loopx-turn-fixture/turns")
+    original_journal, = (runtime / journal_dir).glob("*.json")
+    other_journal, = (other_runtime / journal_dir).glob("*.json")
+    alternate = json.loads(other_journal.read_bytes())
+    assert alternate["plan"]["transaction"]["settlement_plan"]["identity"]["todo_id"] == "todo_fixture0002"
+    original_bytes = original_journal.read_bytes()
+    original_journal.unlink()
+    restored = original_journal.with_name(other_journal.name)
+    restored.write_bytes(other_journal.read_bytes())
+    # The command printed before the archive changed must never resolve to B.
+    code, stale = invoke([*resume, "--resume-turn-key", refused["resume_turn_key"]])
+    assert code == 1 and not stale.get("replayed"), stale
+    code, mismatched = invoke(command)
+    assert code == 1 and mismatched["unsettled_host_turn_recovery"]["binding_id"] == "todo_fixture0001"
+    assert "resume_turn_key" not in mismatched and "resume_turn_instance_id" not in mismatched
+    assert mismatched["next_cli_actions"] == refused["next_cli_actions"]
+    assert all(value is False for value in mismatched["effects"].values())
+    restored.unlink()
+    original_journal.write_bytes(original_bytes)
+    code, recovered = invoke([*resume, "--resume-turn-key", refused["resume_turn_key"]])
+    assert code == 0 and recovered["resume_turn_key"] == first["resume_turn_key"] and recovered["replayed"]
+    assert all(value is False for value in recovered["effects"].values())
+    _, final_lease = invoke(inspection)
+    assert final_lease["active"] is False and final_lease["lease"] == before["lease"]
     rows = load_rollout_events(rollout_event_log_path(runtime, "loopx-turn-fixture"))
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
     assert len(log.read_text().splitlines()) == 1
