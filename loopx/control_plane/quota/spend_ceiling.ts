@@ -1,9 +1,9 @@
-/** Owner spend-ceiling policy and the M0 preview/readback seam.
+/** Owner spend-ceiling policy and reservation lifecycle.
  *
  * The policy record is additive: without it nothing here runs against a real
- * goal, and admission is unchanged. The pure decision below is the same one the
- * RFC requires for M1; M0 exposes preview only, so a caller can compare observed
- * spend and a launch bound before any enforcement exists.
+ * goal, and existing quota admission is unchanged. M0 exposes preview and
+ * readback; M1 adds the durable admit/settle/release seam. Wiring this seam into
+ * the managed turn remains a separate caller-side integration.
  */
 import {readFile} from "node:fs/promises";
 import type {JsonObject} from "../effect_program.ts";
@@ -81,14 +81,19 @@ function nonNegative(value: unknown, name: string): number {
   if (!Number.isSafeInteger(n) || n < 0) fail(`${name} must be a non-negative safe integer`);
   return n;
 }
-function positiveAmount(value: unknown, unit: SpendUnit): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    fail("amount must be a positive finite number");
+function nonNegativeSpend(value: unknown, unitValue: SpendUnit, name: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    fail(`${name} must be a non-negative finite number`);
   }
-  if (unit === "tokens" && !Number.isSafeInteger(value)) {
-    fail("token amount must be a safe integer");
+  if (unitValue === "tokens" && !Number.isSafeInteger(value)) {
+    fail(`${name} must be a non-negative safe integer for tokens`);
   }
   return value;
+}
+function positiveAmount(value: unknown, unit: SpendUnit): number {
+  const amount = nonNegativeSpend(value, unit, "amount");
+  if (amount <= 0) fail("amount must be a positive finite number");
+  return amount;
 }
 function unit(value: unknown): SpendUnit {
   return requireStringLiteral(value, ["tokens", "usd"] as const, "unit");
@@ -153,7 +158,7 @@ function decode(value: unknown, goal: string): Store {
     seenRequests.add(requestId);
     const agentId = r.agent_id == null ? null : text(r.agent_id, "agent_id");
     const u = unit(r.unit);
-    const amount = positiveAmount(r.amount, u);
+    const amount = nonNegativeSpend(r.amount, u, "reservation amount");
     const state = requireStringLiteral(r.state,
       ["reserved", "settled", "released", "breached"] as const, "reservation state");
     return {
@@ -165,7 +170,7 @@ function decode(value: unknown, goal: string): Store {
       state,
       created_at: text(r.created_at, "created_at"),
       terminal_evidence: r.terminal_evidence == null ? null : text(r.terminal_evidence, "terminal_evidence"),
-      actual: r.actual == null ? null : nonNegative(r.actual, "actual"),
+      actual: r.actual == null ? null : nonNegativeSpend(r.actual, u, "actual"),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations};
@@ -185,6 +190,13 @@ export function outstandingReservation(s: Store, unitValue: SpendUnit, agentId: 
   return s.reservations
     .filter(r => r.state === "reserved" && r.unit === unitValue
       && (r.agent_id === null || r.agent_id === agentId))
+    .reduce((sum, r) => sum + r.amount, 0);
+}
+
+function outstandingForRule(reservations: Reservation[], rule: Rule): number {
+  return reservations
+    .filter(r => r.state === "reserved" && r.unit === rule.unit
+      && (rule.agent_id === null || r.agent_id === rule.agent_id))
     .reduce((sum, r) => sum + r.amount, 0);
 }
 
@@ -235,7 +247,8 @@ export type SpendDecision = {
 
 /** Evaluate one rule. Every decision must admit before admission is possible. */
 function evaluateRule(rule: Rule, observation: SpendObservation | null,
-  launchBound: SpendLaunchBound | null, goalId: string, agentId: string | null): SpendDecision {
+  launchBound: SpendLaunchBound | null, held: number, goalId: string,
+  agentId: string | null): SpendDecision {
   const base: SpendDecision = {
     schema_version: SPEND_CEILING_DECISION_SCHEMA,
     goal_id: goalId,
@@ -249,7 +262,9 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     observed: observation?.observed ?? null,
     coverage: observation?.coverage ?? "unknown",
     launch_bound: null,
-    headroom_before: observation ? Math.max(0, rule.amount - observation.observed) : null,
+    headroom_before: observation
+      ? Math.max(0, rule.amount - observation.observed - held)
+      : null,
     warning: null,
   };
   if (!observation || observation.coverage === "unreadable") {
@@ -272,7 +287,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     }
     base.warning = "spend_measurement_incomplete";
   }
-  if (observation.observed >= rule.amount) {
+  if (observation.observed + held >= rule.amount) {
     return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
       headroom_before: 0};
   }
@@ -280,7 +295,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
   if (!launchBound || launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
   }
-  if (observation.observed + launchBound.amount > rule.amount) {
+  if (observation.observed + held + launchBound.amount > rule.amount) {
     return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded"};
   }
   return {...base, launch_bound: launchBound.amount};
@@ -301,6 +316,7 @@ export function evaluateSpendDecision(input: {
   rules: Rule[];
   observation: SpendObservation | null;
   launchBound: SpendLaunchBound | null;
+  reservations?: Reservation[];
 }): SpendDecision {
   const rules = input.rules;
   if (rules.length === 0) {
@@ -321,16 +337,19 @@ export function evaluateSpendDecision(input: {
       warning: null,
     };
   }
+  const reservations = input.reservations ?? [];
   const decisions = rules.map(rule => evaluateRule(
-    rule, input.observation, input.launchBound, input.goalId, input.agentId));
+    rule, input.observation, input.launchBound, outstandingForRule(reservations, rule),
+    input.goalId, input.agentId));
   const denied = decisions.filter(d => d.decision === "deny");
   if (denied.length > 0) {
     return [...denied].sort((a, b) =>
       REASON_PRECEDENCE.indexOf(a.reason_code) - REASON_PRECEDENCE.indexOf(b.reason_code))[0];
   }
   // Report the tightest admitting rule, keeping any warning raised by a parent.
-  return [...decisions].sort((a, b) => (a.ceiling ?? 0) - (b.ceiling ?? 0))
-    .reduce((tightest, d) => ({...tightest, ...d, warning: tightest.warning ?? d.warning}));
+  const tightest = [...decisions].sort((a, b) =>
+    (a.ceiling ?? 0) - (b.ceiling ?? 0))[0];
+  return {...tightest, warning: decisions.find(d => d.warning !== null)?.warning ?? null};
 }
 
 function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservation | null {
@@ -340,10 +359,7 @@ function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservati
   if (ruleUnit && u !== ruleUnit) fail("observed unit does not match the ceiling unit");
   const coverage = requireStringLiteral(p.coverage, ["complete", "partial", "unreadable"] as const,
     "observation coverage");
-  const observed = p.observed;
-  if (typeof observed !== "number" || !Number.isFinite(observed) || observed < 0) {
-    fail("observed spend must be a non-negative finite number");
-  }
+  const observed = nonNegativeSpend(p.observed, u, "observed spend");
   return {unit: u, observed, coverage};
 }
 
@@ -352,10 +368,7 @@ function launchBound(value: unknown, ruleUnit: SpendUnit | null): SpendLaunchBou
   const p = requireJsonObject(value, "launch bound");
   const u = unit(p.unit);
   if (ruleUnit && u !== ruleUnit) fail("launch bound unit does not match the ceiling unit");
-  const amount = p.amount;
-  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-    fail("launch bound amount must be positive");
-  }
+  const amount = positiveAmount(p.amount, u);
   return {
     unit: u,
     amount,
@@ -434,6 +447,17 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
   const act = async (): Promise<JsonObject> => {
     const store = await load(path, goal);
     if (operation === "read") return projection(store, s);
+    let requestId: string | null = null;
+    if (operation === "admit") {
+      requestId = text(p.request_id, "request_id");
+      const replay = store.reservations.find(r => r.request_id === requestId);
+      if (replay) {
+        if (replay.goal_id !== goal || replay.agent_id !== s.agent_id) {
+          conflict("request_id already belongs to a different scope");
+        }
+        return {...projection(store, s), decision: replayDecision(replay), replay: true};
+      }
+    }
     const current = applicableSpendRule(store.rules, s.agent_id);
     const existing = store.rules.find(r => r.agent_id === s.agent_id) ?? null;
     if (operation === "preview" || operation === "admit") {
@@ -444,29 +468,14 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       const decision = evaluateSpendDecision({
         goalId: goal, agentId: s.agent_id, rules,
         observation: observed, launchBound: bound,
+        reservations: store.reservations,
       });
       if (operation === "preview") return {...projection(store, s), decision};
       if (!current) return {...projection(store, s), decision};
-      const requestId = text(p.request_id, "request_id");
-      const replay = store.reservations.find(r => r.request_id === requestId);
-      if (replay) {
-        if (replay.goal_id !== goal || replay.agent_id !== s.agent_id) {
-          conflict("request_id already belongs to a different scope");
-        }
-        return {...projection(store, s), decision: replayDecision(replay), replay: true};
-      }
       if (decision.decision !== "admit") return {...projection(store, s), decision};
-      // Observed spend plus every outstanding reservation must still fit.
-      const held = outstandingReservation(store, current.unit, s.agent_id);
-      const observedAmount = observed?.observed ?? 0;
       const boundAmount = bound?.amount ?? 0;
-      const committed = observedAmount + held + boundAmount;
-      if (current.mode === "hard" && committed > current.amount) {
-        return {...projection(store, s),
-          decision: {...decision, decision: "deny", reason_code: "spend_ceiling_exceeded"}};
-      }
       const reservation: Reservation = {
-        request_id: requestId, goal_id: goal, agent_id: s.agent_id,
+        request_id: requestId as string, goal_id: goal, agent_id: s.agent_id,
         unit: current.unit, amount: boundAmount, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
       };
@@ -488,7 +497,8 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         reservation.state = "released";
         reservation.terminal_evidence = text(p.terminal_evidence, "terminal_evidence");
       } else {
-        const actual = nonNegative(p.actual_amount, "actual_amount");
+        const actual = nonNegativeSpend(
+          p.actual_amount, reservation.unit, "actual_amount");
         const evidence = text(p.terminal_evidence, "terminal_evidence");
         reservation.actual = actual;
         reservation.terminal_evidence = evidence;
@@ -539,7 +549,9 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     if (p.execute === true) await atomicWriteJson(path, store);
     return {...projection(store, s), written: p.execute === true, preview: p.execute !== true};
   };
-  return operation === "read" || p.execute !== true ? act() : withFileMutationLock(path, act);
+  const mutating = (operation === "configure" && p.execute === true)
+    || operation === "admit" || operation === "settle" || operation === "release";
+  return mutating ? withFileMutationLock(path, act) : act();
 }
 
 export const __test = {decode, evaluateSpendDecision};

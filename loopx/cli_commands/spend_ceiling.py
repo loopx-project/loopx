@@ -1,4 +1,4 @@
-"""Owner spend-ceiling policy readback and preview (M0)."""
+"""Owner spend-ceiling policy readback, preview and reservation lifecycle."""
 
 from __future__ import annotations
 
@@ -265,6 +265,7 @@ def handle_spend_ceiling_command(
                 }
             )
         elif operation in {"preview", "admit"}:
+            rule_unit: str | None = None
             if args.observed_amount is not None:
                 payload["observed"] = {
                     "unit": args.observed_unit,
@@ -280,12 +281,13 @@ def handle_spend_ceiling_command(
                 )
                 rule = readback.get("rule") or {}
                 if rule:
+                    rule_unit = str(rule.get("unit"))
                     payload["observed"] = _observed_spend(
-                        root, args.goal_id, str(rule.get("unit")), str(rule.get("window"))
+                        root, args.goal_id, rule_unit, str(rule.get("window"))
                     )
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
-                    "unit": args.observed_unit,
+                    "unit": args.observed_unit or rule_unit,
                     "amount": args.launch_bound_amount,
                     "source": args.launch_bound_source,
                     "readback_id": args.launch_bound_readback_id,
