@@ -406,7 +406,11 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
             outcomes: [
               makeOutcome("first", "Retain complete requirement A. ".repeat(260)),
               {...makeOutcome("second", "Retain complete requirement B. ".repeat(260)), declaration_owner_agent_id: "original-agent"},
-              makeOutcome("third", "Keep unrelated criterion separate."),
+              ...Array.from({length: 6}, (_, index) => ({
+                ...makeOutcome(`history-${index}`, "Keep historical criteria available."),
+                owner_agent_id: "peer",
+                todo_ids: [],
+              })),
             ],
           }},
           outcome_context: {
@@ -458,12 +462,12 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
   assert.ok(pointers.includes(prefix + "/1/id") && pointers.includes(prefix + "/1/objective") && pointers.includes(prefix + "/1/revision"));
   assert.deepEqual(initialPlan.deferred_suggested_outcomes, [prefix + "/0", prefix + "/1"]);
   assert.ok(typeof initialPlan.opening_context_instruction === "string");
-  assert.ok(!initialPlan.opening_context_instruction.includes("This view retains complete requirements"));
+  assert.ok(!initialPlan.opening_context_instruction.includes("retain complete requirements"));
   assert.ok(initialPlan.opening_context_instruction.includes("Before dependent work"));
-  assert.ok(initialPlan.opening_context_instruction.includes(prefix + "/0"));
-  assert.ok(initialPlan.opening_context_instruction.includes(prefix + "/1"));
+  assert.ok(!initialPlan.opening_context_instruction.includes(prefix));
   assert.ok(initialPlan.opening_context_instruction.includes("recovery.command"));
   assert.ok(initialPlan.opening_context_instruction.includes("remove /id"));
+  assert.ok(initialPlan.opening_context_instruction.includes("Historical non-selected outcome requirements remain in this capture"));
 
   const largerPlan = readInitialPlan(64000, "cap-2");
   const largerPointers = largerPlan.plan.selections.map(row => row.pointer);
@@ -543,8 +547,8 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   const reasonUpdate = plan.instructions.find(inst => inst.path.at(-1) === "reason");
   assert.ok(typeof reasonUpdate?.value === "string");
   assert.ok(!reasonUpdate.value.includes("cumulative outcome requirements"));
-  assert.ok(reasonUpdate.value.includes("Active/suggested outcomes retain complete requirements here"));
-  assert.ok(reasonUpdate.value.includes("historical non-selected outcome requirements remain in context_details"));
+  assert.ok(reasonUpdate.value.includes("Read any applicable requirements absent from the opening at their original capture addresses"));
+  assert.ok(reasonUpdate.value.includes("Historical non-selected outcome requirements remain in context_details"));
 
   // Autonomous replan obligation carriers retain full requirements inline for all outcomes.
   const replanPlan = progressiveContextPlan({

@@ -35,7 +35,7 @@ const MAX_INLINE_WORK_FACTS_BYTES = 2048;
 const MAX_INLINE_WORK_OPENING_BYTES = 7000;
 const SETTLEMENT_PLAN_PATH = ["interaction_contract", "cli_channel", "settlement_plan"];
 const REPLAN_CONTEXT_PATH = ["autonomous_replan_obligation", "replan_context"];
-const COMPLETE_REQUIREMENTS_CLAUSE = "This view retains complete requirements and current review/check states. ";
+const COMPLETE_REQUIREMENTS_CLAUSE = "Read complete applicable requirements and current review/check states before dependent work. ";
 const PROGRESSIVE_COMPLETE_REQUIREMENTS_CLAUSE =
   "Read the complete acceptance basis, cumulative outcome requirements, work links and current review/check states. ";
 const EXPLORE_GRAPH_BOILERPLATE_KEYS = [
@@ -810,7 +810,9 @@ export function progressiveContextPlan(request: JsonObject,
   const progressiveOutcomeGuidance = deferredHistoricalRequirements
     ? PROGRESSIVE_OUTCOME_READ_GUIDANCE.replace(
         PROGRESSIVE_COMPLETE_REQUIREMENTS_CLAUSE,
-        "Read the complete acceptance basis, work links and current review/check states. Active/suggested outcomes retain complete requirements here; historical non-selected outcome requirements remain in context_details (read via supporting_material_pointer before dependent work). ",
+        "Read the complete acceptance basis, work links and current review/check states before dependent work. "
+        + "Read any applicable requirements absent from the opening at their original capture addresses. "
+        + "Historical non-selected outcome requirements remain in context_details (read via supporting_material_pointer before dependent work). ",
       )
     : PROGRESSIVE_OUTCOME_READ_GUIDANCE;
   // Replace only the exact source-owned obligation. Other merged obligations,
@@ -945,9 +947,9 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
       const hasDeferredOutcomeRequirements = deferred.some(
         edit => Array.isArray(edit.path) && edit.path.at(-1) === "requirements",
       );
-      const requirementsClause = hasDeferredOutcomeRequirements
-        ? "Active/suggested outcomes retain complete requirements and current review/check states here; historical non-selected outcome requirements are supporting material in this same capture (append /requirements alongside supporting_material_pointer or use unread_context_index.pointers). "
-        : COMPLETE_REQUIREMENTS_CLAUSE;
+      const historicalRequirements = hasDeferredOutcomeRequirements
+        ? "Historical non-selected outcome requirements remain in this capture. Append /requirements to their supporting_material_pointer or use unread_context_index.pointers. "
+        : "";
       required.context_details = {path: details.path, sha256: details.sha256,
         ...(typeof details.command_template === "string" ? {command_template: details.command_template} : {}),
         source_path: details.path,
@@ -963,7 +965,7 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
         }) : [],
       },
       instruction: deferred.map(edit => typeof edit.read_instruction === "string" ? edit.read_instruction : "").join("")
-        + requirementsClause
+        + COMPLETE_REQUIREMENTS_CLAUSE + historicalRequirements
         + "Source history, review reasoning and evidence references are supporting material. "
         + "Read them from this same immutable capture when a decision, verification or review depends on them. "
         + "Use the outcome's supporting_material_pointer when shown, or remove /id from its selected JSON pointer. "
@@ -1202,20 +1204,15 @@ function prepareInitialOpening(context: JsonObject, groups: ReturnType<typeof in
   return {controls, details, linkedDetail};
 }
 
-function deferredOutcomesInstruction(context: JsonObject, deferredOutcomes: readonly string[]): string | undefined {
-  if (!deferredOutcomes.length) return undefined;
+function deferredOutcomesInstruction(context: JsonObject): string | undefined {
   const details = jsonObject(context.context_details);
   const instruction = typeof details?.instruction === "string" ? details.instruction : undefined;
   if (!instruction) return undefined;
-  const notice =
-    "This opening omits full requirement bodies for large suggested outcomes, delivering only their id, objective and revision. "
-    + "Before dependent work, read each applicable complete outcome. Select its parent from recovery.command for requirements and current checks, "
-    + "or select the same parent once with context_details.command_template for the requirements, current checks and their original supporting material together. "
-    + `Outcome parents (--select <pointer>): ${deferredOutcomes.join(", ")}. `
-    + "Supporting material below still comes from the original capture in context_details. ";
-  return instruction.includes(COMPLETE_REQUIREMENTS_CLAUSE)
-    ? instruction.replace(COMPLETE_REQUIREMENTS_CLAUSE, notice)
-    : notice + instruction;
+  return "Some suggested outcomes are shown only by id, objective and revision. "
+    + "Before dependent work, remove /id from each applicable outcome's selected pointer. "
+    + "Pass that parent to --select on recovery.command for its requirements and current checks, "
+    + "or on context_details.command_template to include its original supporting material. "
+    + instruction;
 }
 
 /** Invocation-local navigation, not captured input or a read/retention receipt.
@@ -1240,7 +1237,7 @@ function nativeContextReadPlan(context: JsonObject, pointers: string[],
       ? index + 1 : end, 0) : undefined;
   const deferredOutcomes = groups.deferredSuggestedOutcomes ?? [];
   const openingInstruction = deferredOutcomes.length && pointers.includes("/context_details/instruction")
-    ? deferredOutcomesInstruction(context, deferredOutcomes) : undefined;
+    ? deferredOutcomesInstruction(context) : undefined;
   // Keep the ordinary fallback in the same order as the observed selection.
   return {initial: true, plan, ...(opening.length && remaining.length
     ? {opening: select(opening), remaining: select(remaining)} : {}),
