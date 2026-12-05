@@ -297,10 +297,8 @@ def host_result_contract_retry_remediation(
                 "Set result_kind='replan_required' and supply a valid replan_successor_json "
                 "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
                 "with agent_vision.state='no_followup' and path_delta.outcome='stop'; when supplying "
-                "agent_vision_json leave vision_unchanged_reason='' and follow the available stride_control "
-                "review fields, or leave agent_vision_json='' and set vision_unchanged_reason). "
-                "Omit previous_review when previous_decision_ref is null. With no Explore basis, omit "
-                "explore_review or report the absence of evidence with a null revision and no references."
+                "agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
+                "fields, or leave agent_vision_json='' and set vision_unchanged_reason)."
             )
         return (
             f"Prior host_result_contract failed{detail}. "
