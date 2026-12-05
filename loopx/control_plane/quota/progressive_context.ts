@@ -126,8 +126,17 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
   const writeback = writebacks?.[0];
   if (writebacks?.length !== 1 || writeback?.owner !== "agent" ||
       typeof writeback.semantic_closeout_command_template !== "string") return undefined;
+  const lane = jsonObject(context.agent_lane_next_action);
+  // A scoped recommendation can change while the Todo declaration stays fixed.
+  // On ambiguous inputs keep the full reader and its original context.
+  if (lane?.next_step != null && (lane.todo_id !== identity.todo_id || typeof lane.agent_id !== "string" ||
+      !lane.agent_id || lane.agent_id !== identity.agent_id ||
+      typeof lane.next_step !== "string" || !lane.next_step ||
+      typeof lane.next_action_basis !== "string" || !lane.next_action_basis)) return undefined;
   const workOpening = {effective_action: context.effective_action, reason: context.reason,
-    selected_todo: context.selected_todo, settlement_identity: identity,
+    selected_todo: context.selected_todo,
+    ...(lane?.next_step != null ? {next_step: lane.next_step, next_action_basis: lane.next_action_basis} : {}),
+    settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
   const opening = {work_opening: workOpening, before_work: {
