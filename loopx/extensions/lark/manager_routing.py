@@ -23,7 +23,8 @@ from .goal_channel_transport import (
     lark_provider_mention_identities,
 )
 from .goal_topic_routing import (
-    _normalize_mention_name,
+    CaptureScope,
+    IngressMode,
     decide_worker_topic_event,
     is_event_addressed_to_bot,
     topic_roots_for_target,
@@ -126,30 +127,17 @@ def _is_provider_mention_for_identity(
     event: Mapping[str, Any],
     identity: Mapping[str, Any],
 ) -> bool:
-    """Match a peer worker mention using provider-verified mentions[] only."""
+    """Match a peer worker mention using provider-verified mention IDs only."""
 
     mentions = event.get("mentions")
-    if not isinstance(mentions, list) or not mentions:
-        return False
     expected_ids = _identity_tokens(identity)
-    normalized_display = _normalize_mention_name(
-        str(identity.get("bot_display_name") or identity.get("bot_name") or "")
+    if not expected_ids or not isinstance(mentions, list) or not mentions:
+        return False
+    return any(
+        isinstance(item, Mapping)
+        and bool(lark_provider_mention_identities(item).intersection(expected_ids))
+        for item in mentions
     )
-    normalized_profile = _normalize_mention_name(str(identity.get("sender_profile") or ""))
-    for item in mentions:
-        if not isinstance(item, Mapping):
-            continue
-        candidate_ids = lark_provider_mention_identities(item)
-        if expected_ids:
-            if candidate_ids.intersection(expected_ids):
-                return True
-            continue
-        item_name = _normalize_mention_name(str(item.get("name") or ""))
-        if normalized_display and item_name == normalized_display:
-            return True
-        if normalized_profile and item_name == normalized_profile:
-            return True
-    return False
 
 
 def _scoped_target_bindings(
@@ -239,6 +227,8 @@ def _executable_group_worker_identities(
             candidate_targets.append((target_ref, identity))
 
     root_id = str(event.get("root_id") or "")
+    parent_id = str(event.get("parent_id") or "")
+    thread_id = str(event.get("thread_id") or "").strip()
     for target_ref, identity in candidate_targets:
         if has_manager_binding(binding_payloads, target_ref):
             continue
@@ -247,17 +237,36 @@ def _executable_group_worker_identities(
             continue
         worker_event = dict(event)
         if not MESSAGE_ID_PATTERN.fullmatch(root_id):
-            candidate_roots = topic_roots_for_target(worker_bindings, target_ref=target_ref)
-            if len(candidate_roots) != 1:
+            if MESSAGE_ID_PATTERN.fullmatch(parent_id):
+                worker_event["root_id"] = parent_id
+            elif thread_id and not any(
+                (conn.get("routing") or {}).get("capture_scope") == CaptureScope.CONFIGURED_CHAT_ALL.value
+                or (conn.get("routing") or {}).get("incoming_mode") == "all"
+                for goal_id_key, payload_val in worker_bindings.items()
+                for conn in bindings_for_goal(payload_val, goal_id_key)
+            ):
                 continue
-            worker_event["root_id"] = candidate_roots[0]
+            else:
+                candidate_roots = topic_roots_for_target(worker_bindings, target_ref=target_ref)
+                if len(candidate_roots) != 1:
+                    continue
+                worker_event["root_id"] = candidate_roots[0]
         decision = decide_worker_topic_event(
             target_payload=target_payload,
             binding_payloads=worker_bindings,
             event=worker_event,
             require_enabled_target=True,
         )
-        if decision.get("matched") is True:
+        route = decision.get("route")
+        if (
+            decision.get("matched") is True
+            and isinstance(route, Mapping)
+            and route.get("ingress_mode") != IngressMode.ASYNC_INBOX.value
+            and (
+                route.get("ingress_mode") == IngressMode.DIRECT_SESSION.value
+                or bool(str(route.get("session_id") or "").strip())
+            )
+        ):
             workers.append(identity)
     return workers
 
