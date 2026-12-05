@@ -29,6 +29,7 @@ from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
 from .turn_registration import turn_cli_execution_mode
 from .turn_rendering import (
+    attach_bound_turn_recovery_locator,
     build_turn_error_payload,
     project_turn_plan_inspection,
     render_loopx_turn_execution_markdown as _render_loopx_turn_execution_markdown,
@@ -464,10 +465,23 @@ def _handle_turn_command_scoped(
                     and isinstance(progress, Mapping)
                     and progress.get("state") == "settled"
                 ):
-                    raise ValueError(
-                        "This Turn is already settled; use --resume-turn-instance-id "
-                        f"{exact_instance_id} to read its confirmed journal before new work"
+                    # Refuse before building a fresh execution plan. Keep the
+                    # canonical receipt recovery action and only advertise a
+                    # replay key after checking the original Todo/Goal binding.
+                    payload = build_turn_error_payload(
+                        payload, ValueError("This Turn is already settled; recover its original receipt before new work"),
+                        turn_command="run-once", prior_decision=decision,
                     )
+                    attach_bound_turn_recovery_locator(
+                        payload, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+                        turn_instance_id=exact_instance_id, goal_ref=goal_ref,
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(payload, output_format(args), _render_loopx_turn_execution_markdown)
+                    return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             session_scope = resolve_turn_session_scope(

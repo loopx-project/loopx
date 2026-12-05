@@ -5722,6 +5722,7 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
         code, held = invoke(command)
         assert code == 1 and held["next_cli_actions"] == refused["next_cli_actions"]
         assert "resume_turn_key" not in held and "resume_turn_instance_id" not in held
+        assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(held)
         assert all(value is False for value in held["effects"].values())
     # A restored archive can contain one valid journal for another Todo at
     # this same wake while the original quota receipt survives.
@@ -5749,6 +5750,7 @@ def test_settled_turn_does_not_reclaim_a_released_todo(tmp_path, monkeypatch, pr
     code, mismatched = invoke(command)
     assert code == 1 and mismatched["unsettled_host_turn_recovery"]["binding_id"] == "todo_fixture0001"
     assert "resume_turn_key" not in mismatched and "resume_turn_instance_id" not in mismatched
+    assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(mismatched)
     assert mismatched["next_cli_actions"] == refused["next_cli_actions"]
     assert all(value is False for value in mismatched["effects"].values())
     restored.unlink()
