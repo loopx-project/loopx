@@ -100,6 +100,16 @@ def test_more_than_twenty_changes_stop_at_the_limit(tmp_path: Path) -> None:
     assert files == sorted(names)[:20]
 
 
+def _create_validated_issue_branch(repo):
+    return build_issue_fix_caller_repo_branch_packet(
+        repo_path=str(repo),
+        base_branch="main",
+        issue_branch="issue",
+        validation_command=shlex.join([sys.executable, "-c", "print(1)"]),
+        execute=True,
+    )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="special names are POSIX-only")
 def test_the_caller_branch_packet_records_the_exact_names(tmp_path: Path) -> None:
     repo = _repository(tmp_path)
@@ -107,13 +117,7 @@ def test_the_caller_branch_packet_records_the_exact_names(tmp_path: Path) -> Non
     for name in names:
         (repo / name).write_text("content\n", encoding="utf-8")
 
-    packet = build_issue_fix_caller_repo_branch_packet(
-        repo_path=str(repo),
-        base_branch="main",
-        issue_branch="issue",
-        validation_command=shlex.join([sys.executable, "-c", "print(1)"]),
-        execute=True,
-    )
+    packet = _create_validated_issue_branch(repo)
 
     branch = packet["caller_repo_branch"]
     assert branch["branch_ready"] is True
@@ -162,13 +166,7 @@ def test_the_packet_counts_lf_cr_and_crlf_names_separately(tmp_path: Path) -> No
     for name in names:
         (repo / name).write_text("content\n", encoding="utf-8")
 
-    packet = build_issue_fix_caller_repo_branch_packet(
-        repo_path=str(repo),
-        base_branch="main",
-        issue_branch="issue",
-        validation_command=shlex.join([sys.executable, "-c", "print(1)"]),
-        execute=True,
-    )
+    packet = _create_validated_issue_branch(repo)
 
     branch = packet["caller_repo_branch"]
     assert branch["changed_file_count"] == 3
@@ -209,13 +207,7 @@ def test_packet_keeps_every_line_ending_variant_from_four_sources(
         (repo / name).write_text("untracked\n", encoding="utf-8")
     names.extend(untracked)
 
-    packet = build_issue_fix_caller_repo_branch_packet(
-        repo_path=str(repo),
-        base_branch="main",
-        issue_branch="issue",
-        validation_command=shlex.join([sys.executable, "-c", "print(1)"]),
-        execute=True,
-    )
+    packet = _create_validated_issue_branch(repo)
 
     branch = packet["caller_repo_branch"]
     assert branch["branch_ready"] is True
@@ -258,13 +250,7 @@ def test_packet_keeps_literal_prefix_and_refuses_byte_paths(
         ["git", "-C", str(repo), "diff", "--cached", "--name-only", "-z"],
         stdout=subprocess.PIPE, check=True,
     ).stdout
-    packet = build_issue_fix_caller_repo_branch_packet(
-        repo_path=str(repo),
-        base_branch="main",
-        issue_branch="issue",
-        validation_command=shlex.join([sys.executable, "-c", "print(1)"]),
-        execute=True,
-    )
+    packet = _create_validated_issue_branch(repo)
     branch = packet["caller_repo_branch"]
     review = packet["review_packet"]
     expected = [

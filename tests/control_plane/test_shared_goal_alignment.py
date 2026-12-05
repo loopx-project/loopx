@@ -269,19 +269,27 @@ def _default_todo_specs() -> list[dict[str, str]]:
 
 
 
-def test_projects_basis_binding_and_unclaimed_work(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
-
-    projection = project_shared_goal_alignment(
+def _project_agent_alignment(paths):
+    return project_shared_goal_alignment(
         goal_id=GOAL_ID,
         agent_id="agent-a",
         project=paths["project"],
     )
+
+
+def _write_default_todos(tmp_path):
+    return _write_fixture(
+        tmp_path,
+        todo_specs=_default_todo_specs(),
+    )
+
+
+def test_projects_basis_binding_and_unclaimed_work(
+    tmp_path: Path,
+) -> None:
+    paths = _write_default_todos(tmp_path)
+
+    projection = _project_agent_alignment(paths)
 
     assert projection["schema_version"] == "shared_goal_alignment_v0"
     assert projection["goal_id"] == GOAL_ID
@@ -343,16 +351,9 @@ def test_a_goal_id_without_the_goal_prefix_projects(
 def test_without_an_event_log_the_basis_is_unverifiable_not_behind(
     tmp_path: Path,
 ) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert projection["source_basis"]["revision_basis"] == (
         "canonical_todo_snapshot"
@@ -370,16 +371,9 @@ def test_without_an_event_log_the_basis_is_unverifiable_not_behind(
 def test_next_action_prose_never_changes_the_source_basis_digest(
     tmp_path: Path,
 ) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
-    first = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    first = _project_agent_alignment(paths)
     state_text = paths["state_file"].read_text(encoding="utf-8")
     paths["state_file"].write_text(
         state_text.replace(
@@ -388,11 +382,7 @@ def test_next_action_prose_never_changes_the_source_basis_digest(
         ),
         encoding="utf-8",
     )
-    second = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    second = _project_agent_alignment(paths)
 
     assert first["source_basis"]["source_basis_digest"] == (
         second["source_basis"]["source_basis_digest"]
@@ -457,16 +447,9 @@ def test_canonical_basis_ignores_display_order_of_identical_work(tmp_path):
 def test_blocked_and_monitor_todos_stay_out_of_unclaimed_work(
     tmp_path: Path,
 ) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     unclaimed_ids = [
         item["todo_id"] for item in projection["unclaimed_eligible_work"]
@@ -496,11 +479,7 @@ def test_lease_owner_mismatch_projects_a_conflict_fact(
         },
     )
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert projection["conflict_facts"] == ["frontier_basis_unverifiable", "lease_owner_mismatch"]
     assert projection["drift_facts"] == []
@@ -526,17 +505,14 @@ def test_matching_lease_owner_is_not_a_conflict(
         },
     )
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert "lease_owner_mismatch" not in projection["conflict_facts"]
 
 
+@pytest.mark.parametrize("epoch", [0, "two"])
 def test_corrupt_lease_epoch_fails_closed(
-    tmp_path: Path,
+    tmp_path: Path, epoch: int | str,
 ) -> None:
     paths = _write_fixture(
         tmp_path,
@@ -547,27 +523,20 @@ def test_corrupt_lease_epoch_fails_closed(
                 "status": "active",
                 "expires_at": "2099-01-01T00:00:00Z",
                 "owner": "agent-a",
-                "lease_epoch": 0,
+                "lease_epoch": epoch,
                 "version": 1,
             },
         },
     )
 
     with pytest.raises(ValueError, match="lease epoch"):
-        project_shared_goal_alignment(
-            goal_id=GOAL_ID,
-            agent_id="agent-a",
-            project=paths["project"],
-        )
+        _project_agent_alignment(paths)
 
 
 def test_open_lane_replan_obligation_projects_a_conflict_fact(
     tmp_path: Path,
 ) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
     projection = project_shared_goal_alignment(
         goal_id=GOAL_ID,
@@ -607,20 +576,13 @@ def test_peer_claimed_bound_todo_projects_a_conflict_fact(
         todo_specs=specs,
     )
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert "peer_claimed_lane_conflict" in projection["conflict_facts"]
 
 
 def test_unregistered_agent_fails_closed(tmp_path: Path) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
     with pytest.raises(ValueError, match="not registered"):
         project_shared_goal_alignment(
@@ -631,10 +593,7 @@ def test_unregistered_agent_fails_closed(tmp_path: Path) -> None:
 
 
 def test_unknown_goal_fails_closed(tmp_path: Path) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
     with pytest.raises(ValueError, match="not registered"):
         project_shared_goal_alignment(
@@ -648,34 +607,17 @@ def test_unknown_goal_fails_closed(tmp_path: Path) -> None:
 
 
 
-def test_non_numeric_lease_epoch_fails_closed(
+@pytest.mark.parametrize(
+    ("status", "expires_at"),
+    [
+        pytest.param("released", "2099-01-01T00:00:00Z", id="released"),
+        pytest.param("active", "2020-01-01T00:00:00Z", id="expired"),
+    ],
+)
+def test_inactive_lease_does_not_project_ownership_conflict(
     tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "status": "active",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "owner": "agent-a",
-                "lease_epoch": "two",
-                "version": 1,
-            },
-        },
-    )
-
-    with pytest.raises(ValueError, match="lease epoch"):
-        project_shared_goal_alignment(
-            goal_id=GOAL_ID,
-            agent_id="agent-a",
-            project=paths["project"],
-        )
-
-
-def test_released_lease_record_does_not_project_ownership_conflict(
-    tmp_path: Path,
+    status: str,
+    expires_at: str,
 ) -> None:
     paths = _write_fixture(
         tmp_path,
@@ -685,8 +627,8 @@ def test_released_lease_record_does_not_project_ownership_conflict(
                 "schema_version": "task_lease_v0",
                 "goal_id": GOAL_ID,
                 "todo_id": "todo_lane_a",
-                "status": "released",
-                "expires_at": "2099-01-01T00:00:00Z",
+                "status": status,
+                "expires_at": expires_at,
                 "owner": "agent-b",
                 "lease_epoch": 2,
                 "version": 1,
@@ -694,73 +636,10 @@ def test_released_lease_record_does_not_project_ownership_conflict(
         },
     )
 
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert "lease_owner_mismatch" not in projection["conflict_facts"]
     assert projection["conflict_facts"] == ["frontier_basis_unverifiable"]
-
-
-def test_expired_lease_record_does_not_project_ownership_conflict(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "goal_id": GOAL_ID,
-                "todo_id": "todo_lane_a",
-                "status": "active",
-                "expires_at": "2020-01-01T00:00:00Z",
-                "owner": "agent-b",
-                "lease_epoch": 2,
-                "version": 1,
-            },
-        },
-    )
-
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
-
-    assert "lease_owner_mismatch" not in projection["conflict_facts"]
-    assert projection["conflict_facts"] == ["frontier_basis_unverifiable"]
-
-
-def test_active_lease_owner_mismatch_projects_conflict_fact(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "goal_id": GOAL_ID,
-                "todo_id": "todo_lane_a",
-                "status": "active",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "owner": "agent-b",
-                "lease_epoch": 2,
-                "version": 1,
-            },
-        },
-    )
-
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
-
-    assert projection["conflict_facts"] == ["frontier_basis_unverifiable", "lease_owner_mismatch"]
 
 
 @pytest.mark.parametrize(
@@ -796,31 +675,16 @@ def test_active_lease_without_a_valid_owner_fails_closed(
     )
 
     with pytest.raises(ValueError, match="no valid owner"):
-        project_shared_goal_alignment(
-            goal_id=GOAL_ID,
-            agent_id="agent-a",
-            project=paths["project"],
-        )
+        _project_agent_alignment(paths)
 
 
 def test_projection_is_deterministic_across_repeated_calls(
     tmp_path: Path,
 ) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
 
-    first = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
-    second = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    first = _project_agent_alignment(paths)
+    second = _project_agent_alignment(paths)
 
     assert json.dumps(first, sort_keys=True) == json.dumps(
         second, sort_keys=True
@@ -833,10 +697,7 @@ def test_projection_is_deterministic_across_repeated_calls(
 
 
 def test_adapter_sends_typed_facts_only(monkeypatch, tmp_path: Path) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-    )
+    paths = _write_default_todos(tmp_path)
     captured: dict[str, object] = {}
 
     def call(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -845,11 +706,7 @@ def test_adapter_sends_typed_facts_only(monkeypatch, tmp_path: Path) -> None:
         return effect_runtime_result(method, params)
 
     monkeypatch.setattr(shared_goal_alignment, "effect_runtime_result", call)
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
+    projection = _project_agent_alignment(paths)
 
     assert captured["method"] == "goal.shared_goal_alignment.project"
     request = captured["params"]

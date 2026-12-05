@@ -19,6 +19,7 @@ from ..capabilities.benchmark_toolkit import (
 from ..capabilities.benchmark_toolkit.behavior_finding import (
     build_benchmark_behavior_report,
 )
+from ..capabilities.benchmark_toolkit.study_upload_validation import BenchmarkStudyArmRoleMismatch
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]], None
@@ -210,6 +211,8 @@ def handle_benchmark_study_command(
                 records,
                 four_arm_contract=four_arm_contract,
             )
+    except BenchmarkStudyArmRoleMismatch as exc:
+        args.benchmark_study_parser.error(str(exc))
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         args.benchmark_study_parser.error("invalid public-safe benchmark study input")
     print_payload(payload, output_format(args), _render)

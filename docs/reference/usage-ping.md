@@ -198,6 +198,14 @@ Additional payload fields and invalid enum combinations are rejected.
 
 ## Disclosure and precedence
 
+Self-hosted deployments can suspend usage reporting with
+`LOOPX_BYOC_ZERO_EGRESS=1`. The BYOC runtime requires a verified Linux
+loopback-only network boundary. Usage status reports `byoc_zero_egress`
+when that deployment setting suppresses sending. The saved device consent
+and buffers retain their normal retention policy. See
+[the BYOC deployment example](../../examples/byoc-domain-operator-template/README.md)
+for activation, Doctor readback, and rollback.
+
 Interactive CLI, unattended scripts/agents and the App use the same
 **first disclosure → automatic activation → subsequent measurement** policy.
 The first ordinary CLI command prints the recipient, fields, purpose, CLI delivery

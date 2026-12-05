@@ -1,6 +1,8 @@
 """One machine opt-in reaches existing native callers without new authority."""
 from __future__ import annotations
 
+import contextlib
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
@@ -8,7 +10,6 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-from contextlib import redirect_stdout
 
 import pytest
 
@@ -19,8 +20,59 @@ from loopx.control_plane.turn_driver.decision_capture import read_context_read_r
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
-    _run_cli, _spend_run_count, _write_fixture,
+    _spend_run_count, _write_fixture,
 )
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        from tests.control_plane import test_quota_settlement_cli as quota_cli
+
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    code, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return code, json.loads(stdout)
 
 
 @pytest.mark.parametrize("unsafe", [None, "symlink", "public"])
@@ -59,18 +111,18 @@ def test_rejected_context_snapshot_uses_private_generic_transport_without_native
         assert read_context_capture_file(result["path"], result["sha256"], private=True)[2] == value
         assert sorted(p.name for p in root.iterdir()) == sorted([path.parent.name, Path(other["path"]).parent.name])
 
-def configure(registry, runtime, root, mode, *, delta=None):
+def configure(registry, runtime, root, mode, *, delta=None, via_subprocess=False):
     config = root / "context-setting.json"
     value = {"schema_version": CONTEXT_DELIVERY_MACHINE_SCHEMA, "mode": mode}
     if delta is not None:
         value.update(schema_version=INDEPENDENT_CONTEXT_SCHEMA, delta_delivery=delta)
     config.write_text(json.dumps(value))
     args = ["--namespace", "context_delivery", "--config-json", str(config)]
-    code, preview = _run_cli(registry, runtime, "machine-config", "preview", *args)
+    code, preview = _run_cli(registry, runtime, "machine-config", "preview", *args, via_subprocess=via_subprocess)
     if code:
         return code, preview
     return _run_cli(registry, runtime, "machine-config", "apply", *args,
-        "--expected-plan-revision", preview["plan_revision"], "--execute")
+        "--expected-plan-revision", preview["plan_revision"], "--execute", via_subprocess=via_subprocess)
 
 
 def test_machine_catalog_discovers_context_delivery_without_activation(tmp_path):
@@ -291,12 +343,13 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
     _initialize_fixture_authority(project, runtime, provider=provider)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     original_state = state.read_bytes()
+    use_subprocess = stored_mode == "on"
     if stored_mode is not None:
-        assert configure(registry, runtime, tmp_path, stored_mode)[0] == 0
+        assert configure(registry, runtime, tmp_path, stored_mode, via_subprocess=use_subprocess)[0] == 0
     else:
         assert not (runtime / "machine/configuration.json").exists()
     code, setup = _run_cli(registry, runtime, "quota", "context-config", "--codex-app",
-        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=project)
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, cwd=project, via_subprocess=use_subprocess)
     assert code == 0, setup
     hook = setup["native_config"]["hooks"]["SessionStart"][0]["hooks"][0]["command"]
     event = {"session_id": "machine-context-session", "cwd": str(project), "hook_event_name": "SessionStart", "source": "startup"}
@@ -304,7 +357,7 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
         capture_output=True, check=True)
     args = ["quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", "machine-original-turn"]
-    code, wire = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False)
+    code, wire = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False, via_subprocess=use_subprocess)
     assert code == 0 and wire["mode"] == "full", wire
     recovery = read_context_read_reference(wire["recovery"]["reference_file"])[1]
     raw = Path(recovery["path"]).read_bytes()
@@ -318,7 +371,8 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
         while True:
             code, page = _run_cli(registry, runtime, "quota", "context-read",
                 "--capture-file", view["path"], "--capture-sha256", view["sha256"],
-                "--offset", str(len(observed)), "--page-bytes", "3072", cwd=project)
+                "--offset", str(len(observed)), "--page-bytes", "3072", cwd=project,
+                via_subprocess=use_subprocess)
             assert code == 0 and page["ok"], page
             assert page["offset"] == len(observed)
             observed.extend(page["content"].encode())
@@ -331,7 +385,7 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
         assert hashlib.sha256(observed).hexdigest() == view["sha256"]
 
     complete_reader(wire)
-    code, warm = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False)
+    code, warm = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False, via_subprocess=use_subprocess)
     assert code == 0 and warm["mode"] == "delta", warm
     complete_reader(warm)
     old_generation = read_context_read_reference(
@@ -341,18 +395,18 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
     old_configuration = configuration_file.read_bytes() if configuration_file.exists() else None
     assert (old_generation is None) is (stored_mode is None)
     assert (old_configuration is None) is (stored_mode is None)
-    assert configure(registry, runtime, tmp_path, "off")[0] == 0
-    assert configure(registry, runtime, tmp_path, "on")[0] == 0
+    assert configure(registry, runtime, tmp_path, "off", via_subprocess=use_subprocess)[0] == 0
+    assert configure(registry, runtime, tmp_path, "on", via_subprocess=use_subprocess)[0] == 0
     if old_configuration is not None:
         assert configuration_file.read_bytes() == old_configuration
     else:
         assert json.loads(configuration_file.read_text())["namespaces"]["context_delivery"]["mode"] == "on"
-    code, fresh = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False)
+    code, fresh = _run_cli(registry, runtime, *args, cwd=project, raw_guard=False, via_subprocess=use_subprocess)
     assert code == 0 and fresh["mode"] == "full", fresh
     fresh = read_context_read_reference(fresh["reference_file"])[1]["navigation"]
     assert fresh["target"]["continuity_generation"] != old_generation
     code, page = _run_cli(registry, runtime, "quota", "context-read", "--goal-id", GOAL_ID,
-        "--agent-id", AGENT_ID, cwd=project)
+        "--agent-id", AGENT_ID, cwd=project, via_subprocess=use_subprocess)
     latest_raw = Path(fresh["recovery"]["path"]).read_bytes()
     assert code == 0 and page["sha256"] == fresh["recovery"]["sha256"], page
     assert page["content"].encode() == latest_raw[:page.get("next_offset") or len(latest_raw)]
@@ -360,15 +414,17 @@ def test_machine_on_reaches_real_guard_and_same_capture_readback_without_readmis
     assert _heartbeat_receipt_count(runtime, "machine-original-turn") == 1
     assert _spend_run_count(runtime) == 0 and state.read_bytes() == original_state
     # Explicit off wins over machine on, including old ordinary full output.
-    code, full = _run_cli(registry, runtime, *args, "--context-delivery", "off", cwd=project)
+    code, full = _run_cli(registry, runtime, *args, "--context-delivery", "off", cwd=project,
+        via_subprocess=use_subprocess)
     assert code == 0 and full["ok"] and full.get("schema_version") != "context_delivery_v1"
     assert _heartbeat_receipt_count(runtime, "machine-original-turn") == 1
     # Digest-bound recovery remains usable even with broken device configuration.
     (runtime / "machine/configuration.json").write_text("{broken")
     code, page = _run_cli(registry, runtime, "quota", "context-read", "--capture-file", recovery["path"],
-        "--capture-sha256", recovery["sha256"], cwd=project)
+        "--capture-sha256", recovery["sha256"], cwd=project, via_subprocess=use_subprocess)
     assert code == 0 and page["sha256"] == recovery["sha256"]
-    code, full = _run_cli(registry, runtime, *args, "--context-delivery", "off", cwd=project)
+    code, full = _run_cli(registry, runtime, *args, "--context-delivery", "off", cwd=project,
+        via_subprocess=use_subprocess)
     # Off bypasses this transport setting, not other owners' validation of a
     # broken whole-machine document. Recovery remains independent above.
     assert code != 0 and not full["ok"], full
@@ -447,16 +503,17 @@ def test_default_guard_without_native_session_delivers_current_source_once(tmp_p
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     original = state.read_bytes()
     turn = "sessionless-original-turn"
+    use_subprocess = native_id is None
     code, wire = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
-        "--turn-instance-id", turn, cwd=project, raw_guard=False)
+        "--turn-instance-id", turn, cwd=project, raw_guard=False, via_subprocess=use_subprocess)
     assert code == 0 and wire["mode"] == "full", wire
     assert "baseline_reference" not in wire
     code, page = _run_cli(registry, runtime, "quota", "context-read",
         "--reference-file", wire["recovery"]["reference_file"],
         "--select", "/goal_id", "--select", "/heartbeat_receipt",
         "--select", "/interaction_contract/cli_channel", "--page-bytes", "64000",
-        "--max-page-output-bytes", "64000", cwd=project)
+        "--max-page-output-bytes", "64000", cwd=project, via_subprocess=use_subprocess)
     assert code == 0 and page["ok"] and page["eof"], page
     values = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
     assert values["/goal_id"] == GOAL_ID

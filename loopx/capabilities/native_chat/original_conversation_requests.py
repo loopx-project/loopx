@@ -275,11 +275,11 @@ class OriginalConversationRequests:
             _hash,
             _now,
             _read,
-            _request_lock,
             _root,
             _write,
         )
-        from ...control_plane.collaboration.peers import _operation_address
+        from ...control_plane.collaboration import peer_mailbox
+        from ...control_plane.collaboration.peers import _operation_address, _publication_lock
 
         recipient = body["recipient"]
         requester = body["requester"]
@@ -294,9 +294,6 @@ class OriginalConversationRequests:
             source_id, op_path = _operation_address(
                 self.root, scope, str(requester["agent_id"]), str(body["operation_id"])
             )
-            # Native planning owns identity and replay. The old operation is
-            # consulted before any queue input or return route can be written.
-            prior = _read(op_path) if op_path.exists() else None
             preview = self._core(
                 "collaboration.project.request",
                 {
@@ -315,8 +312,8 @@ class OriginalConversationRequests:
                 / _hash({"recipient": recipient})
                 / (request_id + ".json")
             )
-            with _request_lock(self.root, request_id, None, op_path, force_exact=True):
-                prior = _read(op_path) if op_path.exists() else prior
+            with _publication_lock(self.root, request_id, None, op_path, force_exact=True):
+                prior = _read(op_path) if op_path.exists() else peer_mailbox.operation(op_path)
                 plan = self._core(
                     "collaboration.project.request",
                     {

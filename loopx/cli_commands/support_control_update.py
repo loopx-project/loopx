@@ -27,6 +27,7 @@ from functools import partial
 
 from ..history import load_registry
 from ..paths import resolve_runtime_root
+from ..python_install_owner import SPLIT_UPDATE_GUIDANCE
 
 from ..self_update import (
     UpdateAction,
@@ -65,12 +66,17 @@ def _selected_runtime_route(
 def register_update_command(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: AddFormat,
+    *,
+    standalone_core: bool = False,
 ) -> None:
     update_parser = subparsers.add_parser(
         "update",
         aliases=["upgrade"],
         help="Inspect or apply an update using the active installation owner.",
         description=(
+            "Use `update check` or `update plan` to inspect the installed split runtime "
+            "and its update path."
+            if standalone_core else
             "Use `update check` for a read-only freshness probe, `update plan` for the "
             "full no-write plan, or `update apply` for an explicit archive-snapshot "
             "mutation. Bare `update` remains a read-only plan. `upgrade` applies "
@@ -149,6 +155,7 @@ def handle_update_command(
     registry_was_supplied: bool,
     print_payload: PrintPayload,
     output_format: FormatSelector,
+    standalone_core: bool = False,
 ) -> int | None:
     if args.command not in UPDATE_CONTROL_COMMANDS:
         return None
@@ -159,6 +166,8 @@ def handle_update_command(
 
     progress = UpdateProgress(json_output=output_format(args) == "json", pending=os.environ.get("LOOPX_UPDATE_WORKER") != "1")
     try:
+        if standalone_core and (args.rollback or args.update_action == "activate"):
+            raise ValueError(SPLIT_UPDATE_GUIDANCE)
         if args.update_action == "activate":
             if upgrade or any((args.check, args.dry_run, args.execute, args.rollback,
                     args.repo, args.ref, args.archive_url, args.installed_doctor_json,
@@ -213,7 +222,10 @@ def handle_update_command(
         # guard and let pip uninstall the observer's locked launcher.
         windows_console = sys.platform == "win32" and isinstance(
             getattr(sys.modules["__main__"], "__loader__", None), zipimport.zipimporter)
-        if update_action is UpdateAction.APPLY and not args.rollback and os.environ.get("LOOPX_UPDATE_WORKER") != "1" and not windows_console:
+        if (
+            update_action is UpdateAction.APPLY and not standalone_core and not args.rollback
+            and os.environ.get("LOOPX_UPDATE_WORKER") != "1" and not windows_console
+        ):
             from .update_operation import start_or_observe, observe
             progress.report("Starting or reconnecting to update")
             operation = start_or_observe(args, registry_path, registry_was_supplied=registry_was_supplied)
@@ -275,6 +287,8 @@ def handle_update_command(
                     build_from_source=getattr(args, "source", False),
                     allow_downgrade=getattr(args, "allow_downgrade", False),
                 )
+            if standalone_core and update_action is UpdateAction.APPLY and payload.get("plan", {}).get("apply_supported"):
+                raise ValueError(SPLIT_UPDATE_GUIDANCE)
             payload["installed_doctor_source"] = (
                 "explicit_json" if doctor_payload is not None else "current_runtime"
             )

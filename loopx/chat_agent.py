@@ -449,6 +449,19 @@ def _agent_item_text(message: dict[str, Any]) -> str:
     return str(item.get("text") or "")
 
 
+def materialize_codex_thread(
+    session: CodexChatAgentSession,
+    *,
+    name: str,
+    write_guard: Callable[[], AbstractContextManager[None]] | None = None,
+) -> None:
+    """Persist an empty native thread without sending a model Turn."""
+    session._request(
+        "thread/name/set", {"threadId": session.thread_id, "name": name},
+        **({"write_guard": write_guard} if write_guard is not None else {}),
+    )
+
+
 @dataclass
 class CodexChatAgentSession:
     process: subprocess.Popen[str]
@@ -508,6 +521,8 @@ class CodexChatAgentSession:
     )
     _native_task_policy_used: bool = field(default=False, repr=False)
     _managed_goal_read_default: bool = field(default=False, repr=False)
+    workspace_instructions_loaded: bool = False
+    _primed_turn_prompt_mode: tuple[bool, str, bool] | None = field(default=None, repr=False)
 
     @classmethod
     def start(
@@ -542,6 +557,7 @@ class CodexChatAgentSession:
         account_consumer: str = "worker",
         worker_identity: CodexWorkerIdentity | None = None,
         _compatibility_catalog_path: Path | None = None,
+        workspace_instructions_loaded: bool = False,
     ) -> "CodexChatAgentSession":
         resolved = shutil.which(codex_bin)
         if not resolved:
@@ -673,12 +689,17 @@ class CodexChatAgentSession:
             target=_reader, args=(process.stdout, messages), daemon=True
         )
         reader.start()
+        summary_text = (
+            objective.strip()
+            if workspace_instructions_loaded
+            else (f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip())
+        )
         session = cls(
             process=process,
             messages=messages,
             thread_id="",
             work_dir=root,
-            context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+            context_summary=summary_text,
             response_timeout_sec=response_timeout_sec,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
@@ -695,6 +716,7 @@ class CodexChatAgentSession:
             reasoning_effort=reasoning_effort,
             model_catalog_compatibility_applied=_compatibility_catalog_path is not None,
             _launch_guard=launch_guard,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
         try:
             session._request(
@@ -1265,6 +1287,7 @@ class CodexChatAgentSession:
 
     def compact_history(self, *, check: Callable[[], None] | None = None) -> int | None:
         from .capabilities.native_chat.codex_adapter import compact_native_history
+        self._primed_turn_prompt_mode = None
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,
@@ -1536,16 +1559,27 @@ class CodexChatAgentSession:
             from .capabilities.native_chat.file_discovery import reply_image_directory
 
             image_dir = self.work_dir.resolve() / reply_image_directory(reply_image_turn_id)
+        effective_execution = self.execution_mode or _native_task
+        effective_project_work = self.project_context is not None and self.sandbox == "workspace-write"
+        prompt_mode = (effective_execution, self.runtime_profile, effective_project_work)
+        is_primed = (
+            output_schema is None
+            and not self.read_only_review
+            and not _native_task
+            and self._primed_turn_prompt_mode == prompt_mode
+        )
         if output_schema is None:
             text = _turn_prompt(
                 text,
-                context_summary=self.context_summary,
-                execution_mode=self.execution_mode or _native_task,
+                context_summary="" if is_primed else self.context_summary,
+                execution_mode=effective_execution,
                 runtime_profile=self.runtime_profile,
-                project_work=self.project_context is not None and self.sandbox == "workspace-write",
+                project_work=effective_project_work,
                 public_source_read_context=self._public_source_read_context,
                 reply_image_directory=image_dir,
                 reply_documents=reply_documents,
+                workspace_instructions_loaded=self.workspace_instructions_loaded and not self.read_only_review,
+                session_primed=is_primed,
             )
         turn_input: list[dict[str, Any]] = [{"type": "text", "text": text}]
         from .chat.attachments import native_attachment_inputs
@@ -1597,6 +1631,7 @@ class CodexChatAgentSession:
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         steps = CodexActivitySteps(protected_paths=[self.work_dir])
         visible_delta_count = 0
+        saw_context_compaction = False
 
         def emit_visible(chunk: str) -> None:
             nonlocal visible_delta_count
@@ -1685,6 +1720,8 @@ class CodexChatAgentSession:
                         "webSearch": "Agent 正在检索",
                         "fileChange": "Agent 正在修改文件",
                     }.get(item_type, "Agent 正在处理")
+                    if item_type == "contextCompaction":
+                        saw_context_compaction = True
                 if phase:
                     on_event("agent.phase", {"label": phase, "method": method, **({"step": step} if step else {})})
             if method == "item/agentMessage/delta" and isinstance(params, dict):
@@ -1757,6 +1794,10 @@ class CodexChatAgentSession:
             if visible_delta_count == 0:
                 on_event("answer.delta", {"text": str(response.get("message") or "")})
             on_event("answer.final", {"response": response})
+        if saw_context_compaction:
+            self._primed_turn_prompt_mode = None
+        elif output_schema is None and not _native_task and not self.read_only_review:
+            self._primed_turn_prompt_mode = prompt_mode
         self.current_turn_id = ""
         return response
 

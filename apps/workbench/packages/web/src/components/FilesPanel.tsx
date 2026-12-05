@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import type { Api, FolderEntry, FolderListing, TextFile, WritingStage } from '../api';
 import { countWords, highlightWritingSource, isArticleFile, rehypeArticleMarks } from '../article';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkLatexMath } from '../markdown-math';
 import { copyText } from '../clipboard';
 import { collapseCrumbs, crumbsOf, escapeHtml, foldersTo, languageOf, parentDir, resolveRelative, sizeLabel, splitHighlighted } from '../files';
 import { pictureUrl, saveAs } from '../images';
@@ -16,7 +17,7 @@ import { Popover } from './Popover';
 import { IconChevron, IconClose, IconCopy, IconDownload, IconFile, IconFolder, IconFolders, IconMore, IconSearch, IconSidebar, IconWrap } from './icons';
 import { t } from '../i18n';
 
-const FILES_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
+const FILES_REMARK_PLUGINS = [remarkGfm, remarkLatexMath, preserveNonHtmlTags];
 const ARTICLE_REHYPE_PLUGINS = [...MARKDOWN_REHYPE_PLUGINS, rehypeArticleMarks];
 
 /** What the panel is asked to show: a file (at a line), a folder in the tree, or with no path, the thread's folder. */

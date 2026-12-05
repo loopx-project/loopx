@@ -11,7 +11,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-import loopx
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
@@ -25,7 +24,17 @@ from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 
 
 TURN = "turn-periodic-successor-review"
-ROOT = Path(loopx.__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cli_subprocess_env() -> dict[str, str]:
+    """Pin subprocess imports to this checkout ahead of any caller PYTHONPATH."""
+    env = dict(os.environ)
+    existing = [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    root_str = str(ROOT)
+    ordered = [root_str, *(entry for entry in existing if entry != root_str)]
+    env["PYTHONPATH"] = os.pathsep.join(ordered)
+    return env
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
@@ -78,12 +87,12 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         # This fixture inspects the authority decision; checkpoint tests cover
         # presentation and follow its captured reader to the delivered policy.
         if args[:2] == ("quota", "should-run") and not any(
-            arg == "--context-delivery" or arg.startswith("--context-delivery=") for arg in args
+            arg in {"--context-delivery", "--scheduler-observation"} or arg.startswith("--context-delivery=") for arg in args
         ):
             args = (*args, "--context-delivery", "off")
         result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
             "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
+            env=_cli_subprocess_env(), capture_output=True, text=True, timeout=60)
         payload = json.loads(result.stdout)
         assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
         return payload
@@ -108,6 +117,35 @@ def _add(call, obligation_id: str):
         "--text", "Independently verify the source artifact", "--task-class", "advancement_task",
         "--action-kind", "validate", "--target-key", "independent-source-artifact",
         "--operation-id", "periodic-source-successor", "--replan-obligation-id", obligation_id)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_replan_successor_uses_the_original_turn(tmp_path, monkeypatch, provider):
+    from loopx.global_registry import sync_project_registry_to_global
+
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    guard = _guard(call)
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    projection = sync_project_registry_to_global(
+        registry_path=tmp_path / "registry.json", runtime_root_override=str(tmp_path / "shared-runtime"),
+        goal_id=GOAL,
+    )
+    assert projection["ok"], projection
+    command = [str(Path(sys.executable).parent / "loopx"), "--registry", projection["global_registry"],
+               "--format", "json", "todo", "add", "--goal-id", GOAL, "--role", "agent",
+               "--claimed-by", AGENT, "--text", "Independently verify the source artifact",
+               "--task-class", "advancement_task", "--action-kind", "validate", "--target-key",
+               "independent-source-artifact", "--operation-id", "linked-source-successor",
+               "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", TURN]
+    first = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert first.returncode == 0, first.stdout + first.stderr
+    accepted = json.loads(first.stdout)
+    assert accepted["settlement_identity"] == identity
+    assert accepted["replan_transition"]["turn_boundary"] == "settle_original_turn_before_end"
+    second = subprocess.run(command, cwd=tmp_path / "project", capture_output=True, text=True, timeout=60)
+    assert second.returncode == 1 and "no open replan obligation" in json.loads(second.stdout)["error"]
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", accepted["todo_id"])
+    assert saved["todo"]["replan_obligation_id"] == identity["replan_obligation_id"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

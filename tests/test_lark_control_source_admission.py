@@ -1,5 +1,5 @@
 """Admitted-topic control IO retains fresh, fenced source authority."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import time
 
@@ -13,7 +13,7 @@ from loopx.extensions.lark.conversation_identity import identity_ref
 @pytest.fixture
 def active_topic(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("admitted-root", "wait for interrupt")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         native = transport.core.pending()[0]
@@ -23,8 +23,6 @@ def active_topic(ordinary):  # noqa: F811
             time.sleep(.01)
         provider.calls.clear()
         yield store, runtime, provider, transport, root, native
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["status", "help", "new", "stop"])
@@ -161,7 +159,7 @@ def test_exact_control_replay_reverifies_provider_even_after_completion(active_t
 
 def test_unknown_topic_keeps_original_source_first_route(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("unknown-root", "not locally admitted")
         event = provider.topic("unknown-control", "/help", root=root["message_id"])
         provider.calls.clear()
@@ -171,8 +169,6 @@ def test_unknown_topic_keeps_original_source_first_route(ordinary):  # noqa: F81
             f"/open-apis/im/v1/messages/{event['message_id']}",
             f"/open-apis/im/v1/messages/{root['message_id']}"]
         assert sum("auth" in args for args in provider.calls) == 2
-    finally:
-        runtime.close()
 
 
 def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(ordinary, monkeypatch):  # noqa: F811
@@ -209,7 +205,7 @@ def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(ordi
 
     monkeypatch.setattr(external_conversations, "exclusive_file_lock", tracked_lock)
     transport.bindings.observe = observed
-    try:
+    with closing(runtime):
         path = transport.core.root / f"{args['request_ref']}.json"
         def denied(selected):
             verified(selected)
@@ -225,8 +221,6 @@ def test_core_source_preflight_is_fenced_fresh_and_precedes_write_or_replay(ordi
             transport.core.admit(**args, source_preflight=denied)
         assert path.read_bytes() == before
         assert trace == ["fresh identity", "verified source"] * 4
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("verifier", [False, lambda _: True])
@@ -234,10 +228,8 @@ def test_core_invalid_preflight_cannot_create_canonical_request(ordinary, verifi
     _, runtime, _, transport = connect(ordinary)
     binding = transport._binding("notes-app")
     source = {"source_ref": "a" * 24, "sender_ref": binding["operator_ref"], "private_human_message": True}
-    try:
+    with closing(runtime):
         with pytest.raises(ValueError, match="source preflight"):
             transport.core.admit(binding_id=binding["binding_id"], source=source,
                 request_ref="b" * 24, message="/help", command="help", source_preflight=verifier)
         assert not (transport.core.root / f"{'b' * 24}.json").exists()
-    finally:
-        runtime.close()

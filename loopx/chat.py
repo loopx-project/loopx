@@ -1079,6 +1079,8 @@ def _todo_revision(payload: dict[str, Any]) -> str | None:
 def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str, Any]:
     canonical = payload.get("todo")
     record = canonical if isinstance(canonical, dict) else {}
+    role = str(record.get("role") or payload.get("role") or "agent")
+    default_task_class = "user_action" if role == "user" else "advancement_task"
     todo = {
         "goal_id": str(payload.get("goal_id") or ""),
         "todo_id": str(payload.get("todo_id") or ""),
@@ -1087,7 +1089,7 @@ def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str
             record.get("status") if record else payload.get("status") or "open"
         ),
         "task_class": str(
-            record.get("task_class") or payload.get("task_class") or "advancement_task"
+            record.get("task_class") or payload.get("task_class") or default_task_class
         ),
         "action_kind": str(
             record.get("action_kind")
@@ -1095,6 +1097,12 @@ def _compact_todo_payload(payload: dict[str, Any], *, applied: bool) -> dict[str
             or CHAT_TODO_ACTION_KIND
         ),
     }
+    if role != "agent":
+        todo["role"] = role
+    for optional_key in ("priority", "claimed_by", "resume_when", "unblocks_todo_id"):
+        optional_value = record.get(optional_key) if record else payload.get(optional_key)
+        if isinstance(optional_value, str) and optional_value.strip():
+            todo[optional_key] = optional_value.strip()
     return {
         "ok": bool(payload.get("ok")),
         "schema_version": CHAT_TODO_PREVIEW_SCHEMA_VERSION,
@@ -1124,15 +1132,23 @@ def _todo_preview_fingerprint(payload: dict[str, Any], *, source_identity: str |
     )
 
 
+def todo_create_was_duplicate(payload: Mapping[str, Any]) -> bool:
+    """Classify the original create, even when this call only read its receipt."""
+    if payload.get("decision_read_from_provider") is True:
+        return payload.get("status") == "no_change"
+    return bool(payload.get("already_exists"))
+
+
 def _todo_write_receipt(
     *,
     preview_id: str,
-    preview_payload: dict[str, Any],
+    preview_revision: str | None,
     applied_payload: dict[str, Any],
 ) -> dict[str, Any]:
     compact = _compact_todo_payload(applied_payload, applied=True)
     todo = compact["todo"]
-    outcome = "todo_already_exists" if compact["already_exists"] else "todo_added"
+    already_exists = todo_create_was_duplicate(applied_payload)
+    outcome = "todo_already_exists" if already_exists else "todo_added"
     receipt = {
         "schema_version": CHAT_TODO_RECEIPT_SCHEMA_VERSION,
         "preview_id": preview_id,
@@ -1140,8 +1156,8 @@ def _todo_write_receipt(
         "todo_id": todo["todo_id"],
         "status": "applied",
         "outcome": outcome,
-        "already_exists": compact["already_exists"],
-        "preview_revision": _todo_revision(preview_payload),
+        "already_exists": already_exists,
+        "preview_revision": preview_revision,
     }
     receipt["receipt_id"] = _stable_digest(receipt)
     return receipt
@@ -1178,22 +1194,34 @@ def _add_review_todo(
     goal_id: str,
     runtime_root_arg: str | None,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     dry_run: bool,
     expected_provider_revision: str | None = None,
     operation_id: str | None = None,
     expected_registry_sha256: str | None = None,
     routing_registry_witness: dict[str, str] | None = None,
+    expected_store_identity: str | None = None,
 ) -> dict[str, Any]:
+    normalized_role = role if role in {"agent", "user"} else ""
+    if not normalized_role:
+        raise ValueError("todo role must be one of: user, agent")
     return add_goal_todo(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
-        role="agent",
+        role=normalized_role,
         text=_normalize_todo_text(text),
         priority=priority,
-        task_class="advancement_task",
-        action_kind=CHAT_TODO_ACTION_KIND,
+        task_class="user_action" if normalized_role == "user" else "advancement_task",
+        action_kind=None if normalized_role == "user" else CHAT_TODO_ACTION_KIND,
+        claimed_by=claimed_by if normalized_role == "agent" else None,
+        goal_bound=normalized_role == "user",
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id if normalized_role == "user" else None,
         dry_run=dry_run,
         **({"operation_id": operation_id} if operation_id is not None else {}),
         **(
@@ -1201,11 +1229,48 @@ def _add_review_todo(
             if expected_provider_revision is not None
             else {}
         ),
+        **({"expected_store_identity": expected_store_identity} if expected_store_identity is not None else {}),
         **({"expected_registry_sha256": expected_registry_sha256}
            if expected_registry_sha256 is not None else {}),
         **({"routing_registry_witness": routing_registry_witness}
            if routing_registry_witness is not None else {}),
     )
+
+
+def plan_reviewed_todo_create(
+    *, registry_path: Path, goal_id: str, runtime_root_arg: str, text: str,
+    priority: str | None, source_identity: str,
+) -> tuple[str, str]:
+    preview = _add_review_todo(registry_path=registry_path, goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg, text=text, priority=priority, dry_run=True)
+    revision = _todo_revision(preview)
+    if preview.get("decision_read_from_provider") is not True or not revision:
+        raise ValueError("Todo confirmation requires a canonical preview")
+    return _todo_preview_fingerprint(preview, source_identity=source_identity), revision
+
+
+def apply_prepared_todo_review(
+    *, registry_path: Path, goal_id: str, runtime_root_arg: str, text: str,
+    priority: str | None, preview_id: str, operation_id: str,
+    expected_provider_revision: str, expected_registry_sha256: str, expected_store_identity: str,
+    routing_registry_witness: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Send the original reviewed request so the provider can recover it."""
+    applied = _add_review_todo(registry_path=registry_path, goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg, text=text, priority=priority, dry_run=False,
+        operation_id=operation_id, expected_provider_revision=expected_provider_revision,
+        expected_registry_sha256=expected_registry_sha256, expected_store_identity=expected_store_identity,
+        routing_registry_witness=routing_registry_witness)
+    return {
+        "receipt": _todo_write_receipt(preview_id=preview_id,
+            preview_revision=expected_provider_revision, applied_payload=applied),
+        "authority_write": _todo_authority_write(applied),
+        "projection_delivery": applied["projection_delivery"],
+    }
+
+
+def _todo_authority_write(applied: dict[str, Any]) -> dict[str, Any]:
+    return {key: applied[key] for key in ("provider_revision", "source_authority", "operation_id")}
 
 
 def _bound_todo_review_preview(
@@ -1214,7 +1279,11 @@ def _bound_todo_review_preview(
     goal_id: str,
     runtime_root_arg: str | None,
     text: str,
+    role: str = "agent",
     priority: str | None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     source_identity: str | None,
 ) -> dict[str, Any]:
     payload = _add_review_todo(
@@ -1222,7 +1291,11 @@ def _bound_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         dry_run=True,
     )
     if payload.get("decision_read_from_provider") is not True:
@@ -1236,7 +1309,11 @@ def _bound_todo_review_preview(
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
             text=text,
+            role=role,
             priority=priority,
+            claimed_by=claimed_by,
+            resume_when=resume_when,
+            unblocks_todo_id=unblocks_todo_id,
             dry_run=True,
             operation_id="chat-todo:" + _todo_preview_fingerprint(payload, source_identity=source_identity),
             expected_provider_revision=_todo_revision(payload),
@@ -1259,7 +1336,11 @@ def build_todo_review_preview(
     registry_path: Path,
     goal_id: str,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     runtime_root_arg: str | None = None,
     source_identity: str | None = None,
 ) -> dict[str, Any]:
@@ -1268,7 +1349,11 @@ def build_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         source_identity=source_identity,
     )
     compact = _compact_todo_payload(payload, applied=False)
@@ -1281,7 +1366,11 @@ def apply_todo_review_preview(
     registry_path: Path,
     goal_id: str,
     text: str,
+    role: str = "agent",
     priority: str | None = None,
+    claimed_by: str | None = None,
+    resume_when: str | None = None,
+    unblocks_todo_id: str | None = None,
     preview_id: str,
     runtime_root_arg: str | None = None,
     expected_registry_sha256: str | None = None,
@@ -1294,7 +1383,11 @@ def apply_todo_review_preview(
         goal_id=goal_id,
         runtime_root_arg=runtime_root_arg,
         text=text,
+        role=role,
         priority=priority,
+        claimed_by=claimed_by,
+        resume_when=resume_when,
+        unblocks_todo_id=unblocks_todo_id,
         source_identity=source_identity,
     )
     if not preview_id or preview_id != _todo_preview_fingerprint(current_preview, source_identity=source_identity):
@@ -1312,7 +1405,11 @@ def apply_todo_review_preview(
             goal_id=goal_id,
             runtime_root_arg=runtime_root_arg,
             text=text,
+            role=role,
             priority=priority,
+            claimed_by=claimed_by,
+            resume_when=resume_when,
+            unblocks_todo_id=unblocks_todo_id,
             dry_run=False,
             **({"expected_registry_sha256": expected_registry_sha256}
                if expected_registry_sha256 is not None else {}),
@@ -1345,15 +1442,11 @@ def apply_todo_review_preview(
     compact = _compact_todo_payload(applied, applied=True)
     compact["receipt"] = _todo_write_receipt(
         preview_id=preview_id,
-        preview_payload=current_preview,
+        preview_revision=_todo_revision(current_preview),
         applied_payload=applied,
     )
     if return_authority_write and applied.get("decision_read_from_provider") is True:
-        compact["authority_write"] = {
-            "provider_revision": applied["provider_revision"],
-            "source_authority": applied["source_authority"],
-            "operation_id": applied["operation_id"],
-        }
+        compact["authority_write"] = _todo_authority_write(applied)
     return compact
 
 
@@ -1415,6 +1508,8 @@ def _turn_prompt(
     public_source_read_context: str = "",
     reply_image_directory: Path | None = None,
     reply_documents: bool = False,
+    workspace_instructions_loaded: bool = False,
+    session_primed: bool = False,
 ) -> str:
     direct_work = runtime_profile == "trusted_owner" and not execution_mode and not project_work
     try:
@@ -1427,6 +1522,38 @@ def _turn_prompt(
         "Only select an explicitly cataloged binding that covers this request; registration and context delivery do not authorize execution. For a handoff array, select execution_binding_id only on the entry whose own binding covers its requested work. For consultation or unrelated/missing task bindings omit execution_binding_id. Never create a hidden Todo, change host settings or reuse a completed/stopped task to obtain launch. "
         if isinstance(choices, dict) and choices.get("bindings") else ""
     )
+    documents_guidance = (
+        "For a requested downloadable .md or .txt file, include its actual UTF-8 bytes in the final "
+        "review JSON attachments array. Each entry has name (basename), mime_type (text/markdown or "
+        "text/plain), size (byte count), and data_url (matching base64 data URL). Keep the combined "
+        "envelope under 64 KB. Preserve original bytes. If unavailable, explain in the answer. "
+        if reply_documents else ""
+    )
+    image_guidance = (
+        "If the requested reply includes images you create or capture for this Turn, "
+        f"save only those images in the existing workspace under {reply_image_directory} "
+        "and reference them in the final Markdown answer using their absolute paths. "
+        "Use PNG, JPEG, GIF or WebP, up to four images, 5 MiB each and 12 MiB combined. "
+        "Keep captions and order, and explain if an image could not be captured. "
+        if reply_image_directory is not None else ""
+    )
+    if session_primed:
+        return (
+            "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session. "
+            "Answer the current operator message directly in Markdown (Chinese unless another language is requested), "
+            "and append the hidden protocol envelope with message=\"\". "
+            + documents_guidance
+            + public_source_read_context
+            + image_guidance
+            + execution_guidance
+            + (
+                f"LoopX context (supporting context only):\n{context_summary.strip()}\n\n"
+                if context_summary.strip()
+                else ""
+            )
+            + f"Operator user message:\n{user_message}"
+            + CHAT_RESPONSE_EXAMPLE_SUFFIX
+        )
     role = (
         "You are the execution agent for a confirmed LoopX Task. Work only from the project root. "
         "Execute the operator task now. Inspect the repository, edit files, and run focused validation as needed. "
@@ -1442,7 +1569,7 @@ def _turn_prompt(
     trusted_manager_limits = (
         "The effective runtime profile is trusted_owner. Use normal permitted host tools and skills when they materially help answer or complete the request. "
         "Ordinary reversible work may proceed within the current request and standing grants. Durable LoopX state changes still use typed owners, and protected operations still use protected_action. "
-        if not execution_mode and runtime_profile == "trusted_owner"
+        if not execution_mode and runtime_profile == "trusted_owner" and not workspace_instructions_loaded
         else ""
     )
     planning_limits = (
@@ -1473,22 +1600,11 @@ def _turn_prompt(
         role
         + "The operator message below is the current task. Answer it directly and do not replace it "
         + "with an autonomous project task. "
-        + ("For a requested downloadable .md or .txt file, include its actual UTF-8 bytes in the final "
-           "review JSON attachments array. Each entry has name (basename), mime_type (text/markdown or "
-           "text/plain), size (byte count), and data_url (matching base64 data URL). Keep the combined "
-           "envelope under 64 KB. Preserve original bytes. If unavailable, explain in the answer. "
-           if reply_documents else "")
+        + documents_guidance
         + planning_limits
         + trusted_manager_limits
         + public_source_read_context
-        + (
-            "If the requested reply includes images you create or capture for this Turn, "
-            f"save only those images in the existing workspace under {reply_image_directory} "
-            "and reference them in the final Markdown answer using their absolute paths. "
-            "Use PNG, JPEG, GIF or WebP, up to four images, 5 MiB each and 12 MiB combined. "
-            "Keep captions and order, and explain if an image could not be captured. "
-            if reply_image_directory is not None else ""
-        )
+        + image_guidance
         + (
             "For explanation-only repository questions, batch independent initial reads of applicable project instructions with focused searches of current documentation and the owning code. "
             "When the project root and search terms are already supplied, avoid a separate working-directory check or broad file inventory. Use an output budget that retains complete applicable instructions, then fetch only relevant documentation and source sections. "
@@ -1506,8 +1622,12 @@ def _turn_prompt(
             "Do not shorten required source coverage, omit permission or privacy negative cases, or widen the write scope to save diagnostic artifacts. "
             if execution_mode or project_work or direct_work else ""
         )
-        + (CONVERSATION_INTENT_RESOLUTION_INSTRUCTION if not execution_mode and not project_work else "")
-        + (TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION if direct_work else "")
+        + (
+            CONVERSATION_INTENT_RESOLUTION_INSTRUCTION
+            if not execution_mode and not project_work and not workspace_instructions_loaded
+            else ""
+        )
+        + (TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION if direct_work and not workspace_instructions_loaded else "")
         + (
             "When the operator explicitly requests a control-plane configuration or record edit (rather than asking its owner to do or correct work), "
             "describe the bounded proposal clearly so LoopX can route it through typed preview and explicit apply. "
@@ -1563,8 +1683,13 @@ def _turn_prompt(
         "Use goal_draft=null for ordinary questions, quotations, existing-work follow-ups and execution turns. Never create or start work merely by emitting a draft. "
         "A complete draft goes directly to the existing typed creation preview with one explicit apply. Do not ask the user to confirm the same intent in prose first; optional edits remain available. No new authorization or second executor follows from a draft. "
         )
-        + (WORK_RESULT_VERIFICATION_INSTRUCTION
-           if execution_mode or project_work or direct_work else "Never claim the change has been written without a verified control-plane receipt. ")
+        + (
+            ""
+            if workspace_instructions_loaded and direct_work
+            else WORK_RESULT_VERIFICATION_INSTRUCTION
+            if execution_mode or project_work or direct_work
+            else "Never claim the change has been written without a verified control-plane receipt. "
+        )
         +
         "For an identity, approval, or host-tool gate, stop only actions that depend on the missing authority or tool and describe the unresolved gate in gate. "
         "Continue independent authorized work while honoring explicit user and host stops. End the request only when no independent authorized work remains or such a stop applies; never claim the gated action completed. "

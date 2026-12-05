@@ -1,5 +1,7 @@
 """Inert checkpoint capture reuses the real settled-Turn source owner."""
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import io
 import json
 import hashlib
 import os
@@ -13,7 +15,66 @@ from canonical_authority_fixture import (
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 from benchmark.runtime.checkpoint import capture_after_wake, capture_before_replan
-from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
+from loopx.entrypoint import main as loopx_cli_main
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("research-checkpoint-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+def _run_cli_inprocess(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = cli.REPO_ROOT if cwd is None else cwd
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
 
 
 def test_feature_off_and_failed_wakes_do_not_read_request_or_settlement(monkeypatch):
@@ -38,7 +99,6 @@ def test_native_preflight_uses_the_committed_capture(tmp_path, monkeypatch, chan
     import subprocess
     import sys
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path)
     if replan:
         cli._configure_autonomous_replan_fixture(project, runtime, registry)
@@ -118,7 +178,6 @@ def test_off_preflight_pages_the_complete_saved_view(tmp_path, monkeypatch, prov
     import subprocess
     import sys
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path)
     state = project / f".codex/goals/{cli.GOAL_ID}/ACTIVE_GOAL_STATE.md"
     cli._initialize_fixture_authority(project, runtime, provider=provider)
@@ -213,7 +272,6 @@ def test_worker_keeps_work_running_when_staged_capture_declaration_fails(
     import sys
     from benchmark.runtime.worker import run_once
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path)
     if trigger:
         cli._configure_autonomous_replan_fixture(project, runtime, registry)
@@ -223,6 +281,7 @@ def test_worker_keeps_work_running_when_staged_capture_declaration_fails(
     binary = tmp_path / "codex"
     binary.write_text(f"#!{sys.executable}\n" +
         "import json,pathlib,sys\n"
+        "if 'app-server' in sys.argv: raise SystemExit(1)\n"
         "body=sys.stdin.read()\n"
         "pathlib.Path('host-input.txt').write_text(body)\n"
         "pathlib.Path('solution.py').write_text('after_decision = 11\\n')\n"
@@ -303,14 +362,13 @@ def test_worker_keeps_work_running_when_staged_capture_declaration_fails(
 ])
 def test_real_cli_settlement_capture_verification_and_inert_materialization(
         tmp_path, monkeypatch, opportunity, corrupt, collisions):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path, provider="sqlite")
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 4
     registry.write_text(json.dumps(config))
     binding = ("--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID)
     def run(*args):
-        code, result = cli._run_cli(registry, runtime, *args)
+        code, result = _run_cli_inprocess(registry, runtime, *args)
         assert code == 0, result
         return result
     run("quota", "should-run", "--goal-id", cli.GOAL_ID, "--codex-app", *binding)
@@ -438,14 +496,13 @@ def test_real_native_cursor_must_match_sealed_store_basis(tmp_path, monkeypatch,
     from benchmark.runtime.sessions import BenchmarkSessionWake
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path, provider="sqlite")
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 4
     registry.write_text(json.dumps(config))
     binding = ("--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID)
     def run(*args):
-        code, result = cli._run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_inprocess(registry, runtime, *args, cwd=project)
         assert code == 0, result
     run("quota", "should-run", "--goal-id", cli.GOAL_ID, "--codex-app", *binding)
     vision = tmp_path / "vision.json"
@@ -593,7 +650,6 @@ def test_real_pre_replan_capture_is_before_decision_and_same_node_is_not_recaptu
     import os
     import sys
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path, provider="sqlite")
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 4
@@ -602,7 +658,7 @@ def test_real_pre_replan_capture_is_before_decision_and_same_node_is_not_recaptu
     binding = ("--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", source_turn_id)
 
     def run(*args):
-        code, result = cli._run_cli(registry, runtime, *args)
+        code, result = _run_cli_inprocess(registry, runtime, *args)
         assert code == 0, result
         return result
 
@@ -724,7 +780,6 @@ def test_controller_participant_keeps_canonical_state_and_journals_inert(tmp_pat
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path)
     source_ref = capture_first_party_host_goal_ref(registry_path=registry, goal_id=cli.GOAL_ID)
     state = project / f'.codex/goals/{cli.GOAL_ID}/ACTIVE_GOAL_STATE.md'
@@ -734,7 +789,7 @@ def test_controller_participant_keeps_canonical_state_and_journals_inert(tmp_pat
                                             handoff_mode='hard_lease', leases=[]),
         state_path=state, provider=provider)
     def run(*args):
-        code, result = cli._run_cli(registry, runtime, *args)
+        code, result = _run_cli_inprocess(registry, runtime, *args)
         assert code == 0 and result['ok'] is True, result
         return result
     lease = run('task-lease', 'acquire', '--goal-id', cli.GOAL_ID, '--todo-id', cli.TODO_ID,
@@ -829,7 +884,7 @@ def test_controller_participant_keeps_canonical_state_and_journals_inert(tmp_pat
         'expected_sha256':receipt['checkpoint']['sha256'],'destination':str(materialized)})
     copied_runtime = materialized/'components'/covered[str(runtime)]
     assert authority_head(copied_runtime) == original_head
-    copied_code, copied_todos = cli._run_cli(registry, copied_runtime, 'todo', 'list',
+    copied_code, copied_todos = _run_cli_inprocess(registry, copied_runtime, 'todo', 'list',
         '--goal-id', cli.GOAL_ID, '--todo-id', cli.TODO_ID)
     assert copied_code == 0, copied_todos
     assert copied_todos['todo'] == before['todo']
@@ -912,7 +967,6 @@ def test_failed_replan_index_cannot_relabel_later_work_after_permissions_recover
 
     if os.geteuid() == 0:
         pytest.skip("Real POSIX permission denial requires an unprivileged test user")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = cli._write_fixture(tmp_path, provider="sqlite")
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 4
@@ -922,6 +976,7 @@ def test_failed_replan_index_cannot_relabel_later_work_after_permissions_recover
     binary = tmp_path / "codex"
     binary.write_text(f"#!{sys.executable}\n" +
         "import json,pathlib,sys\n"
+        "if 'app-server' in sys.argv: raise SystemExit(1)\n"
         "pathlib.Path('host-input.txt').write_text(sys.stdin.read())\n"
         "pathlib.Path('solution.py').write_text('after_strategy_decision = 999\\n')\n"
         "print(json.dumps({'type':'thread.started','thread_id':'synthetic-index-session'}))\n")
@@ -938,7 +993,7 @@ def test_failed_replan_index_cannot_relabel_later_work_after_permissions_recover
     assert prior["ok"]
 
     def run(*args):
-        code, packet = cli._run_cli(registry, runtime, *args)
+        code, packet = _run_cli_inprocess(registry, runtime, *args)
         assert code == 0, packet
         return packet
 

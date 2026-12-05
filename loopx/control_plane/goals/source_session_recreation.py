@@ -13,6 +13,7 @@ from ...paths import resolve_runtime_root
 from ..coordination.shadow_management import shadow_maintenance_lock_target
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..projects.registry_codec import (
@@ -326,6 +327,7 @@ def _drain_required_result(
     }
 
 
+@effect_runtime_request_scope()
 def recreate_goal_instance(request: RecreateGoalRequest) -> dict[str, Any]:
     """Close A's effect gate, drain admitted work, then publish reserved B."""
 

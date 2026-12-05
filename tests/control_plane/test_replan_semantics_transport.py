@@ -99,3 +99,72 @@ def test_lifecycle_dependency_reuses_the_canonical_successor_receipt(isolated_ru
         guard_recorded_at="2026-08-01T00:00:01.500Z", agent_id="fixture-agent",
         items=[original, {**successor, "updated_at": "2026-08-01T00:00:00Z"}], derive=derive)
     assert earlier is None
+
+
+def test_receipt_bound_lifecycle_candidate_shares_one_effect_runtime_scope(
+    isolated_runtime: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    original = {
+        "todo_id": "todo_completed", "status": "done", "done": True,
+        "task_class": "advancement_task", "claimed_by": "fixture-agent",
+        "last_actor_agent_id": "fixture-agent", "completed_at": "2026-08-01T00:00:00Z",
+        "updated_at": "2026-08-01T00:00:00Z", "completion_turn_key": "original-completion",
+    }
+
+    def derive(summary):
+        return derive_goal_frontier_replan_obligation_from_summaries(
+            user_todo_summary=None, agent_todo_summary=summary, work_lane_contract=None,
+            agent_id="fixture-agent", existing_replan_obligation=None)
+
+    admitted = derive({"completed_without_successor_items": [original],
+                       "completed_without_successor_count": 1})
+    successor = {
+        "todo_id": "todo_successor", "status": "open", "done": False,
+        "task_class": "advancement_task", "claimed_by": "fixture-agent",
+        "last_actor_agent_id": "fixture-agent", "updated_at": "2026-08-01T00:00:02Z",
+        "replan_obligation_id": admitted["obligation_id"], "action_kind": "validate",
+        "target_key": "snapshot-continuity", "resume_when": "todo_done:todo_completed",
+    }
+    condition = evaluate_todo_resume_conditions([successor], source_items=[original, successor])[
+        successor["todo_id"]]
+    successor = {**successor, "resume_condition": condition, "resume_ready": condition["satisfied"]}
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["ready"] is True
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+
+    def spy_fp():
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp():
+        counts["rpc"] += 1
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    candidate = receipt_bound_lifecycle_candidate(
+        selected_obligation_id=admitted["obligation_id"],
+        guard_recorded_at="2026-08-01T00:00:01.500Z", agent_id="fixture-agent",
+        items=[original, successor], derive=derive)
+    assert candidate is not None
+    assert counts["rpc"] >= 3
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+
+    def failing_derive(_summary):
+        raise RuntimeError("injected derive failure")
+
+    with pytest.raises(RuntimeError, match="injected derive failure"):
+        receipt_bound_lifecycle_candidate(
+            selected_obligation_id=admitted["obligation_id"],
+            guard_recorded_at="2026-08-01T00:00:01.500Z", agent_id="fixture-agent",
+            items=[original, successor], derive=failing_derive)
+    assert counts["rpc"] >= 1
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

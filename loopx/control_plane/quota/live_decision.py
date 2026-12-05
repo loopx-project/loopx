@@ -64,6 +64,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
+    manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
 )
@@ -170,7 +171,7 @@ def _project_turn_start_required_reads(
 ) -> Mapping[str, object] | None:
     """Order evidence after selection and retain its source dispatch."""
 
-    if context_projector is not None:
+    if context_projector is not None and payload.get("status") != "goal_not_found":
         dispatch = context_projector(payload, dispatch)
     if dispatch:
         payload["turn_start_capability_hook_dispatch"] = {
@@ -327,6 +328,7 @@ def build_live_quota_should_run_decision(
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
+    inspect_bound_todo_as_prior: bool = False,
     interaction_projection_hooks: Sequence[InteractionProjectionHookRegistration]
     | None = None,
     turn_start_hook_dispatch: Mapping[str, object] | None = None,
@@ -336,6 +338,7 @@ def build_live_quota_should_run_decision(
     goal_ref: Mapping[str, object] | None = None,
     inline_goal_source: bool = False,
     tolerate_malformed_settlement_history: bool = False,
+    reuse_fresh_canonical_snapshot: bool = False,
 ) -> dict[str, object]:
     """Build one live CLI decision while keeping host observation injectable."""
 
@@ -404,6 +407,9 @@ def build_live_quota_should_run_decision(
             progress_review_context_reader=progress_review_context_reader,
         )
     )
+    planning_request = manager_planning_request(turn_start_hook_dispatch, agent_id)
+    if planning_request:
+        decision_status_payload["delegation_planning_request"] = planning_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:
@@ -437,6 +443,7 @@ def build_live_quota_should_run_decision(
         app_scheduler_state_observer=observe_app_scheduler_state,
         workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
+        reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
     )
     _project_receipt_replan_settlement(
         payload, settlement_readback,
@@ -497,6 +504,7 @@ def build_live_quota_should_run_decision(
         receipt_bound_todo_id=receipt_bound_todo_id,
         registry_path=registry_path, runtime_root=runtime_root,
         goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_instance_id,
+        inspect_bound_todo_as_prior=inspect_bound_todo_as_prior,
         available_capabilities=available_capabilities,
         include_scheduler_detail=include_scheduler_detail,
         resolved_context=resolved_context,

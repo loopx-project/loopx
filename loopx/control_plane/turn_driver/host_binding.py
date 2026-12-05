@@ -30,10 +30,22 @@ reject.
 
 from __future__ import annotations
 
-import importlib.util
-from collections.abc import Mapping, Sequence
-from typing import Any, Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
+from ...hosts.dsh_capabilities import DSH_HOST_CAPABILITIES
+from ...hosts.dsh_executor import (
+    DEFAULT_DSH_OUTPUT_TOKEN_LIMIT as DEFAULT_DSH_OUTPUT_TOKEN_LIMIT,
+    DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION as DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
+    DSH_RUNTIME_MODULE as DSH_RUNTIME_MODULE,
+    DSH_RUNTIME_UNAVAILABLE as DSH_RUNTIME_UNAVAILABLE,
+    INVALID_OUTPUT_TOKEN_LIMIT as INVALID_OUTPUT_TOKEN_LIMIT,
+    OUTPUT_TOKEN_LIMIT_SCOPE as OUTPUT_TOKEN_LIMIT_SCOPE,
+    REMEDY_CONFIGURE_DSH_RUNTIME as REMEDY_CONFIGURE_DSH_RUNTIME,
+    dsh_output_token_budget as dsh_output_token_budget,
+    dsh_runtime_importable as dsh_runtime_importable,
+)
 from ..operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
     OPERATOR_ENDPOINT_ENV_VAR,
@@ -45,12 +57,41 @@ from .execution_profile import (
     managed_execution_profile_line,
     managed_profile_unavailable_reason,
 )
+from .turn_contract_generated import LoopXTurnResultKind
+
+
+class HostResultWithSessionCandidate(dict[str, Any]):
+    """Carry local transport evidence outside the model's result object."""
+
+    def __init__(self, result: dict[str, Any], candidate: dict[str, Any]) -> None:
+        super().__init__(result)
+        self.candidate = candidate
+
+
+def settle_validated_session_candidate(
+    journal: dict[str, Any],
+    result_kind: str,
+    adopt: Callable[[Mapping[str, Any]], bool] | None,
+) -> None:
+    """Record native adoption only after the typed settlement has succeeded."""
+    candidate = journal.get("host_session_candidate")
+    if (
+        adopt is not None
+        and isinstance(candidate, Mapping)
+        and "session_binding_updated" not in journal
+        and journal["task_validation"].get("status") == "passed"
+        and result_kind in (
+            LoopXTurnResultKind.VALIDATED_PROGRESS,
+            LoopXTurnResultKind.VALIDATED_COMPLETION,
+        )
+    ):
+        journal["session_binding_updated"] = adopt(candidate)
 
 # The shipped default is resolved from one fact: whether the operator configured
 # a credential for the managed endpoint. An explicit selection always wins over
 # this default, and nothing else in this module reads the environment to decide
 # *which* host runs.
-MANAGED_TURN_HOST = "dsh"
+MANAGED_TURN_HOST = DSH_HOST_CAPABILITIES.host_id
 INDIVIDUAL_TURN_HOST = "codex-cli"
 TURN_HOST_ENV_VAR = "LOOPX_TURN_HOST"
 TURN_HOST_SOURCE_EXPLICIT_CONFIG = "explicit_config"
@@ -58,10 +99,6 @@ TURN_HOST_SOURCE_OPERATOR_CREDENTIAL = "operator_credential"
 TURN_HOST_SOURCE_NO_OPERATOR_CREDENTIAL = "no_operator_credential"
 
 MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION = "managed_executor_binding_v0"
-DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
-DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
-OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
-INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
 # Executor kinds name where a Turn's model work is billed and bounded rather
 # than which adapter is launched: a managed executor runs on an
 # operator-supplied credential, an individual executor on one person's own CLI
@@ -72,11 +109,6 @@ EXECUTOR_KIND_GENERIC = "generic"
 INDIVIDUAL_CLI_HOSTS = frozenset({INDIVIDUAL_TURN_HOST, "claude-code"})
 MANAGED_HOST = MANAGED_TURN_HOST
 
-# The built-in dsh host launches the DeepSeek Harness runtime unless the caller
-# supplies the explicit runner hook, so that module being importable is the
-# launchability fact this projection checks without side effects.
-DSH_RUNTIME_MODULE = "deepseek_harness"
-DSH_RUNTIME_UNAVAILABLE = "dsh_runtime_unavailable"
 # Module availability is scoped to this interpreter, not the whole machine.
 MANAGED_RUNTIME_PROBE_SCHEMA_VERSION = "managed_runtime_probe_v0"
 RUNTIME_PROBE_SCOPE_INTERPRETER = "probing_interpreter"
@@ -90,7 +122,6 @@ OPERATOR_CREDENTIAL_UNCONFIGURED = "operator_credential_unconfigured"
 # same typed readback names the exits as codes. These describe what the operator
 # can change here; they never select a host, endpoint, or model themselves.
 REMEDY_CONFIGURE_OPERATOR_CREDENTIAL = "configure_operator_credential"
-REMEDY_CONFIGURE_DSH_RUNTIME = "configure_dsh_runtime"
 REMEDY_CORRECT_EXECUTION_PROFILE = "correct_execution_profile"
 REMEDY_SELECT_INDIVIDUAL_HOST = "select_individual_host"
 
@@ -127,19 +158,6 @@ def _configured_env_name(name: str, environ: Mapping[str, str] | None) -> str | 
     return env_text(name, environ) and name
 
 
-def dsh_runtime_importable(
-    module_probe: Callable[[str], bool] | None = None,
-) -> bool:
-    """Whether the DeepSeek Harness runtime the built-in dsh host launches exists."""
-
-    if module_probe is not None:
-        return bool(module_probe(DSH_RUNTIME_MODULE))
-    try:
-        return importlib.util.find_spec(DSH_RUNTIME_MODULE) is not None
-    except (ImportError, ValueError):
-        return False
-
-
 def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     """Name the operator-reachable exits from one managed refusal.
 
@@ -161,40 +179,35 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     ]
 
 
-def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
-    """Resolve the per-request limit shared by execution and its readback."""
-    limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
-    valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
-    return {
-        "schema_version": DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
-        "scope": OUTPUT_TOKEN_LIMIT_SCOPE,
-        "max_tokens": limit if valid else None,
-        "valid": valid,
-        "source": "product_default" if max_tokens is None else "explicit_argument",
-        # DeepSeek Harness 0.1.5rc1 exposes neither of these controls.
-        "final_response_reserve_supported": False,
-        "hard_tool_budget_supported": False,
-    }
-
-
 def _with_operation_transport(
     binding: dict[str, Any],
     *,
-    enabled: bool,
+    codex_operation_tools: bool,
     host: str,
     sandbox: str,
     model: str | None,
     reasoning_effort: str | None,
-    dsh_operation_module_configured: bool = False,
+    dsh_operation_module_configured: bool,
+    dsh_operation_module_path: str | None,
+    dsh_runner_configured: bool,
 ) -> dict[str, Any]:
-    if enabled:
+    if codex_operation_tools or dsh_operation_module_configured or dsh_operation_module_path:
         from ..effect_runtime import effect_runtime_result
 
         observed = effect_runtime_result(
             "operation.managed_transport.project",
-            {"host": host, "sandbox": sandbox,
-             "dsh_operation_module_configured": dsh_operation_module_configured,
-             "model": model, "reasoning_effort": reasoning_effort},
+            {
+                "host": host,
+                "sandbox": sandbox,
+                "codex_operation_tools": codex_operation_tools,
+                "dsh_operation_module_configured": dsh_operation_module_configured or bool(dsh_operation_module_path),
+                "dsh_operation_module_absolute": (
+                    Path(dsh_operation_module_path).is_absolute() if dsh_operation_module_path else None
+                ),
+                "dsh_runner_configured": dsh_runner_configured,
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            },
         )
         binding["operation_transport"] = observed["transport"]
         if observed["reason"]:
@@ -216,6 +229,7 @@ def managed_executor_binding(
     max_tokens: int | None = None,
     codex_operation_tools: bool = False,
     dsh_operation_module_configured: bool = False,
+    dsh_operation_module_path: str | None = None,
     codex_sandbox: str = "read-only",
 ) -> dict[str, Any]:
     """Project the executor one planned Turn would run on.
@@ -249,7 +263,9 @@ def managed_executor_binding(
             reasoning_effort=reasoning_effort,
         )
         profile_reason = managed_profile_unavailable_reason(profile)
-        output_token_budget = dsh_output_token_budget(max_tokens)
+        output_token_budget = dsh_output_token_budget(
+            max_tokens, operation=bool(dsh_operation_module_configured or dsh_operation_module_path),
+        )
         if not runtime_available:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
@@ -283,9 +299,10 @@ def managed_executor_binding(
             },
         }
         return _with_operation_transport(
-            binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+            binding, codex_operation_tools=codex_operation_tools, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
+            dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
         )
     individual_profile: str | None = None
     if host == INDIVIDUAL_TURN_HOST and (model or reasoning_effort):
@@ -312,32 +329,75 @@ def managed_executor_binding(
         "runtime_probe": None,
     }
     return _with_operation_transport(
-        binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+        binding, codex_operation_tools=codex_operation_tools, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
+        dsh_operation_module_path=dsh_operation_module_path, dsh_runner_configured=dsh_runner_configured,
     )
 
 
-def turn_host_arg_option(host_args: Sequence[str], name: str) -> str | None:
-    """Return the value the Turn CLI will use for one repeatable argv option."""
+def _turn_host_option_values(host_args: Sequence[str], name: str, *, strip: bool = True) -> Iterator[str | None]:
     args = [str(value) for value in host_args]
-    selected: str | None = None
-    for index, value in enumerate(args):
-        if value.startswith(f"{name}="):
-            candidate = value.partition("=")[2].strip()
-            if not candidate:
-                return None
-            selected = candidate
-        if value == name:
+    for index, arg in enumerate(args):
+        if arg == name:
             if index + 1 >= len(args):
-                return None
-            candidate = args[index + 1].strip()
-            # argparse treats another option token as a missing value for this
-            # option. Keep the read model fail-closed in the same case.
-            if not candidate or candidate.startswith("--"):
-                return None
-            selected = candidate
+                yield None
+                return
+            raw = args[index + 1]
+        elif arg.startswith(f"{name}="):
+            raw = arg.partition("=")[2]
+        else:
+            continue
+        value = raw.strip() if strip else raw
+        if (strip and not value) or (arg == name and value.startswith("--")):
+            yield None
+            return
+        yield value
+
+
+def turn_host_arg_option(host_args: Sequence[str], name: str, *, strip: bool = True) -> str | None:
+    """Return the value the Turn CLI will use for one repeatable argv option."""
+    selected = None
+    for value in _turn_host_option_values(host_args, name, strip=strip):
+        selected = value or None
     return selected
+
+
+def _turn_host_max_tokens(host_args: Sequence[str]) -> int | None:
+    # Argparse converts each occurrence before selecting the final value.
+    selected = None
+    for value in _turn_host_option_values(host_args, "--dsh-max-tokens"):
+        try:
+            selected = int(value or "")
+        except ValueError:
+            return 0  # Preserve the binding's typed invalid-limit refusal.
+    return selected
+
+
+def managed_executor_binding_from_options(
+    host: str,
+    option: Callable[[str], Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    module_probe: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Use the same host and option mapping for Turn CLI and delegation readback."""
+
+    profile_prefix = {MANAGED_HOST: "dsh", INDIVIDUAL_TURN_HOST: "codex"}.get(host)
+    is_managed = host == MANAGED_HOST
+    return managed_executor_binding(
+        host,
+        environ=environ,
+        module_probe=module_probe,
+        dsh_runner_configured=bool(option("dsh_runner")),
+        provider=option("dsh_provider") if is_managed else None,
+        model=option(f"{profile_prefix}_model") if profile_prefix else None,
+        reasoning_effort=option(f"{profile_prefix}_reasoning_effort") if profile_prefix else None,
+        max_tokens=option("dsh_max_tokens") if is_managed else None,
+        codex_operation_tools=bool(option("codex_operation_tools")),
+        dsh_operation_module_path=option("dsh_operation_module"),
+        codex_sandbox=option("codex_sandbox") or "read-only",
+    )
 
 
 def managed_executor_binding_from_host_args(
@@ -346,41 +406,26 @@ def managed_executor_binding_from_host_args(
     environ: Mapping[str, str] | None = None,
     module_probe: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Project one trusted Turn argv binding through the existing host owner.
+    """Read a trusted Turn argv without claiming to have loaded its runner."""
 
-    This is deliberately a read model: it selects no host, executes no probe
-    command and returns none of the raw argv. Optional host-specific profile
-    flags are interpreted here, beside their owning Turn host, so coordinator
-    capabilities can consume one provider-neutral executor projection.
-    """
+    def option(name: str) -> Any:
+        flag = "--" + name.replace("_", "-")
+        if name == "codex_operation_tools":
+            return flag in host_args
+        if name == "dsh_max_tokens":
+            return _turn_host_max_tokens(host_args)
+        if name == "dsh_runner":
+            # A declared runner conflicts with a native operation module. Its
+            # path alone does not establish ordinary delegation readiness.
+            return (turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
+                    and turn_host_arg_option(host_args, flag, strip=False))
+        return turn_host_arg_option(host_args, flag, strip=name != "dsh_operation_module")
 
-    host = turn_host_arg_option(host_args, "--host") or "unknown"
-    return managed_executor_binding(
-        host,
+    return managed_executor_binding_from_options(
+        turn_host_arg_option(host_args, "--host") or "unknown",
+        option,
         environ=environ,
         module_probe=module_probe,
-        provider=(
-            turn_host_arg_option(host_args, "--dsh-provider")
-            if host == MANAGED_HOST
-            else None
-        ),
-        model=(
-            turn_host_arg_option(host_args, "--dsh-model")
-            if host == MANAGED_HOST
-            else turn_host_arg_option(host_args, "--codex-model")
-            if host == INDIVIDUAL_TURN_HOST
-            else None
-        ),
-        reasoning_effort=(
-            turn_host_arg_option(host_args, "--dsh-reasoning-effort")
-            if host == MANAGED_HOST
-            else turn_host_arg_option(host_args, "--codex-reasoning-effort")
-            if host == INDIVIDUAL_TURN_HOST
-            else None
-        ),
-        codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_configured=bool(turn_host_arg_option(host_args, "--dsh-operation-module")),
-        codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )
 
 

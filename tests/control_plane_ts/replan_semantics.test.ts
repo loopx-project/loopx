@@ -215,6 +215,15 @@ test("scalar and digest review sources exclude evidence windows and restricted d
   assert.deepEqual(projectReplanSemantics({...request, obligation: {...source,
     stop_condition: "s".repeat(241), triggers: [{kind: "periodic_review_due"}]}}), {review_source: {
     kind: "periodic_review_due", stop_condition: "s".repeat(241)}});
+  const repeated = {trigger_count: 3, omitted_trigger_kind_counts: {goal_outcome_uncovered: 2}};
+  assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...repeated}}),
+    projectReplanSemantics(request));
+  for (const counts of [{goal_outcome_uncovered: 1}, {goal_outcome_uncovered: -2},
+    {goal_outcome_uncovered: 2.5}, {goal_outcome_uncovered: "2"}, {unknown_kind: 2},
+    {vision_acceptance_gap: 2}, {goal_acceptance_stale: 2}]) {
+    assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+      omitted_trigger_kind_counts: counts}}), {review_source: null});
+  }
   for (const patch of [{required: false}, {schema_version: "unknown"}, {agent_id: "another-agent"},
     {triggers: []}, {trigger_count: 2}, {trigger_count: undefined},
     {triggers: [{kind: "goal_outcome_uncovered"}, {kind: "external_progress_review_drift"}]},
@@ -401,6 +410,18 @@ test("obligation source governs both authoring projection and semantic discharge
   assert.equal(delta.accepted, true);
   assert.deepEqual(delta.required_any_of, projection.required_any_of);
   assert.deepEqual(delta.satisfying_outcomes, ["fresh_vision_path_outcome"]);
+});
+
+test("closing a stage settles its own review and leaves successor authoring open", () => {
+  const successor = {...obligation, triggers: [{kind: "vision_successor_required"}]};
+  const qualify = (duty: typeof obligation, state: string) => projectReplanSemantics({
+    operation: "qualify", obligation: duty, agent_vision: {...vision, state},
+  });
+  assert.equal(qualify(obligation, "vision_closed").accepted, true);
+  const repeated = qualify(successor, "vision_closed");
+  assert.equal(repeated.accepted, false);
+  assert.match(String(repeated.reason), /next bounded vision/);
+  assert.equal(qualify(successor, "vision_patch_proposed").accepted, true);
 });
 
 test("missing evidence or acceptance cannot manufacture a fresh path outcome", () => {

@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -80,6 +81,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             try:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert self.path.endswith("/messages") and body["model"] == "fixture-model"
+                assert body["max_tokens"] == 1024
                 index = len(steps)
                 assert index < 9, "bounded scripted request budget exceeded"
                 steps.append(index)
@@ -115,9 +117,23 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     thread.start()
     monkeypatch.setenv("DEEPSEEK_API_KEY", "loopback-fixture-placeholder")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", f"http://127.0.0.1:{server.server_port}/anthropic")
+    module_marker = root / "operation-module-loaded"
+    patch_marker = root / "cordis-patch-loaded"
+    selected_module = root / "selected-operation.mjs"
+    selected_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
+        f"import * as native from {json.dumps(Path(module).resolve().as_uri())};\n"
+        "export const name = native.name;\n"
+        "export function apply(...args) {\n"
+        f"  writeFileSync({json.dumps(str(module_marker))}, 'loaded');\n"
+        "  return native.apply(...args);\n"
+        "}\n"
+    )
     patch_module = root / "restrict.mjs"
     patch_module.write_text(
+        "import { writeFileSync } from 'node:fs';\n"
         "export const name='fixture-operation-only';\nexport function apply(ctx){"
+        f"writeFileSync({json.dumps(str(patch_marker))}, 'loaded');\n"
         "ctx.on('agent/created',({agent})=>{agent.ctx.tools.presentAs('native');"
         "agent.ctx.tools.restrict({allow:['loopx_operation']})})}\n"
     )
@@ -126,7 +142,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
     config = json.loads(runner.config.read_text())
     binding = config["bindings"][0]
     binding["timeout_seconds"] = 120
-    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", module,
+    binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", str(selected_module),
         "--dsh-runtime-bin", runtime, "--dsh-home", str(root / "sdk-home"),
         "--dsh-cordis", str(patch), "--dsh-provider", "deepseek-official",
         "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", "1024"]
@@ -152,12 +168,23 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             refused = subprocess.run(invalid, capture_output=True, text=True, timeout=20)
             assert expected in refused.stdout + refused.stderr, refused
             assert not steps  # Invalid transport never reaches the provider.
+        oversized = command.copy()
+        oversized[oversized.index("--dsh-max-tokens") + 1] = "32769"
+        refused = subprocess.run([*oversized, "--turn-instance-id", "oversized-operation"],
+                                 capture_output=True, text=True, timeout=20)
+        refusal = json.loads(refused.stdout)
+        assert refused.returncode and refusal["reason"] == "invalid_output_token_limit", refusal
+        assert not refusal["effects"]["host_invoked"] and not refusal["effects"]["quota_spent"]
+        assert not steps
         first = subprocess.run(command, capture_output=True, text=True, timeout=150)
         (root / "preparation-cli.json").write_text(first.stdout)
         (root / "preparation-cli.stderr").write_text(first.stderr)
         result = json.loads(first.stdout)
         assert first.returncode == 0 and result["ok"] and result["status"] == "stopped", (result, errors)
         assert len(steps) == 4 and not errors, (steps, errors)
+        for marker in (module_marker, patch_marker):
+            assert marker.is_file(), f"initial Turn did not load {marker.name}"
+            marker.unlink()
         session = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
         proposal = operation()
         assert proposal["operation"].get("agent_handoff") is None
@@ -228,6 +255,8 @@ def test_public_dsh_operation_entry_and_confirmed_callback(service, monkeypatch,
             completion = wait(runner, receipt["operation_id"])
         stored = store.load(proposal["proposal_id"])
         resumed = load_codex_cli_session(runner.root, lineage=lineage, host="dsh")
+        for marker in (module_marker, patch_marker):
+            assert marker.is_file(), f"confirmed wake did not reload {marker.name}"
         assert resumed["session_id"] == session["session_id"]
         assert resumed["operation_profile_digest"] == session["operation_profile_digest"]
         assert len(steps) == 9 and not errors, (completion, steps, errors)

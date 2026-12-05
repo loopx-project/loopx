@@ -1,8 +1,10 @@
 import type { Content, Root } from 'mdast';
 import type { Options } from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { IMAGE_STRIP_CLASS } from './image-places';
+import { KATEX_OPTIONS } from './markdown-math';
 
 type RehypePlugins = NonNullable<Options['rehypePlugins']>;
 type Schema = NonNullable<Parameters<typeof rehypeSanitize>[0]>;
@@ -21,6 +23,7 @@ export const MARKDOWN_HTML_SCHEMA: Schema = {
   tagNames: [...(defaultSchema.tagNames ?? []), 'mark', 'u'],
   attributes: {
     ...defaultSchema.attributes,
+    code: [['className', /^language-./, 'math-inline', 'math-display']],
     div: [...(defaultSchema.attributes?.div ?? []), ['className', IMAGE_STRIP_CLASS], 'dataPaths'],
   },
   protocols: {
@@ -84,8 +87,17 @@ function walk(node: Content | Root) {
   }
 }
 
-/** Shared rehype pipeline: parse inline/block HTML, then sanitize with the GFM allowlist. */
-export const MARKDOWN_REHYPE_PLUGINS: RehypePlugins = [
+/** Sanitized HTML pipeline without KaTeX DOM (used when copying quotes to external editors). */
+export const MARKDOWN_SANITIZE_PLUGINS: RehypePlugins = [
   rehypeRaw,
   [rehypeSanitize, MARKDOWN_HTML_SCHEMA],
+];
+
+/**
+ * Shared rehype pipeline: parse inline/block HTML, sanitize with the GFM allowlist, then render
+ * math nodes with KaTeX after sanitization so untrusted HTML is stripped while KaTeX markup stays intact.
+ */
+export const MARKDOWN_REHYPE_PLUGINS: RehypePlugins = [
+  ...MARKDOWN_SANITIZE_PLUGINS,
+  [rehypeKatex, KATEX_OPTIONS],
 ];

@@ -93,6 +93,16 @@ def read_native_quota(packet: dict, cli_bin: str, *, cwd: Path, env: dict[str, s
     return json.loads(raw)
 
 
+def _onboard_codex_agent(project, cli_bin, *, agent_type):
+    return build_agent_onboarding_packet(
+        project=project,
+        agent_type=agent_type,
+        goal_id="multi-agent-goal",
+        agent_id="codex-product-capability",
+        cli_bin=cli_bin,
+    )
+
+
 def main() -> int:
     catalog = build_agent_type_catalog()
     agent_types = {item["agent_type"] for item in catalog["canonical_agent_types"]}
@@ -465,25 +475,13 @@ def main() -> int:
                 selected_pack["commands"],
             )
 
-        ide_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="codex-ide-plugin",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        ide_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="codex-ide-plugin")
         ide_bootstrap = ide_onboarding["commands"]["bootstrap_command_pack"]
         assert "--host-surface codex-ide-plugin" in ide_bootstrap, ide_onboarding
         assert "worker-bridge" not in ide_bootstrap, ide_onboarding
         assert "visible IDE plugin" in ide_onboarding["recommended_start"], ide_onboarding
 
-        app_ssh_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="codex-app-ssh",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        app_ssh_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="codex-app-ssh")
         app_ssh_activation = app_ssh_onboarding["host_loop_activation"]
         assert app_ssh_activation["activation_method"] == "set_visible_goal"
         assert app_ssh_activation["host_surface"] == "codex_app_ssh_visible_goal_mode"
@@ -567,13 +565,7 @@ def main() -> int:
             app_ssh_quota["scheduler_hint"]["unchanged_poll"]["limits"]
         ), app_ssh_quota
 
-        cli_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="codex-cli",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        cli_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="codex-cli")
         cli_prompt_run = subprocess.run(
             shlex.split(
                 cli_onboarding["host_loop_activation"]["activation_input_command"]
@@ -591,13 +583,7 @@ def main() -> int:
         assert "--turn-instance-id" not in cli_prompt["quota_guard_command"], cli_prompt
         assert "--source visible-goal" in cli_prompt["quota_spend_command"], cli_prompt
 
-        opencode_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="opencode",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        opencode_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="opencode")
         assert "--host-surface opencode" in opencode_onboarding["commands"]["bootstrap_command_pack"]
         assert opencode_onboarding["commands"]["install_command_facade"].endswith(
             "--surface opencode --with-goal-bridge"
@@ -606,13 +592,7 @@ def main() -> int:
             "loopx_goal_activate"
         )
 
-        pi_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="pi",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        pi_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="pi")
         pi_facade = pi_onboarding["commands"]["install_command_facade"]
         assert "--surface pi" in pi_facade, pi_facade
         # The Pi install command must use the CLI's public --pi-project flag
@@ -638,13 +618,7 @@ def main() -> int:
             "loopx_goal_activate"
         )
 
-        other_agent_onboarding = build_agent_onboarding_packet(
-            project=project,
-            agent_type="other-agent",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        other_agent_onboarding = _onboard_codex_agent(project, cli_bin, agent_type="other-agent")
         other_commands = other_agent_onboarding["commands"]
         assert "install_command_facade" not in other_commands
         assert "doctor --agent-type other-agent" in other_commands["doctor_or_install"]
@@ -700,25 +674,13 @@ def main() -> int:
         serialized_registry = json.dumps(registry)
         project_registry.write_text(serialized_registry, encoding="utf-8")
         global_registry.write_text(serialized_registry, encoding="utf-8")
-        quality_other_agent = build_agent_onboarding_packet(
-            project=project,
-            agent_type="other-agent",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        quality_other_agent = _onboard_codex_agent(project, cli_bin, agent_type="other-agent")
         quality_delivery = quality_other_agent["skill_delivery"]
         assert "loopx-change-quality" in quality_delivery["active_project_skill_ids"]
         assert "loopx-change-quality" in quality_delivery["required_skill_ids"]
         assert "skills/loopx-change-quality" in quality_delivery["source_directories"]
 
-        quality_codex = build_agent_onboarding_packet(
-            project=project,
-            agent_type="codex-cli",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        quality_codex = _onboard_codex_agent(project, cli_bin, agent_type="codex-cli")
         quality_commands = quality_codex["skill_delivery"][
             "project_skill_commands"
         ]
@@ -727,13 +689,7 @@ def main() -> int:
         assert "project-skill install" in quality_commands[0]["apply_install"]
         assert quality_commands[0]["apply_install"].endswith("--execute")
 
-        quality_pi = build_agent_onboarding_packet(
-            project=project,
-            agent_type="pi",
-            goal_id="multi-agent-goal",
-            agent_id="codex-product-capability",
-            cli_bin=cli_bin,
-        )
+        quality_pi = _onboard_codex_agent(project, cli_bin, agent_type="pi")
         pi_quality_commands = quality_pi["skill_delivery"]["project_skill_commands"]
         assert len(pi_quality_commands) == 1, quality_pi
         assert pi_quality_commands[0]["surface"] == "pi", quality_pi

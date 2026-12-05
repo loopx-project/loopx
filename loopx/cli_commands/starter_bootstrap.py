@@ -138,12 +138,17 @@ def handle_codex_cli_bootstrap_message_command(
     args: argparse.Namespace,
     print_payload: PrintPayload,
 ) -> int:
-    payload = build_codex_cli_bootstrap_message(
-        project=Path(args.project),
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
-        cli_bin=args.cli_bin,
-    )
+    try:
+        payload = build_codex_cli_bootstrap_message(
+            project=Path(args.project),
+            goal_id=args.goal_id,
+            agent_id=args.agent_id,
+            cli_bin=args.cli_bin,
+        )
+    except ValueError as exc:
+        # The rendered commands name the selected default registry; report a route
+        # that cannot be selected the same way registry resolution does.
+        raise SystemExit(str(exc)) from exc
     if bool(getattr(args, "message_only", False)):
         print(str(payload.get("message") or ""))
         return 0

@@ -121,14 +121,12 @@ def append_status_overview_markdown(
         f"- runs: `{payload.get('run_count')}`",
         *render_projection_envelope_markdown(payload.get("projection_envelope")),
     ])
+    _append_scalar_fields(lines, payload, "- ", ("diagnostic_code", "recommended_action"))
     status_contract = _map(payload.get("status_contract"))
     if status_contract:
-        lines.append(
-            "- status_contract: "
-            f"schema_version={status_contract.get('schema_version')}, "
-            f"minimum_dashboard_schema_version={status_contract.get('minimum_dashboard_schema_version')}, "
-            f"producer={status_contract.get('producer')}"
-        )
+        fields = ("schema_version", "minimum_dashboard_schema_version", "producer")
+        details = ", ".join(f"{field}={status_contract.get(field)}" for field in fields)
+        lines.append(f"- status_contract: {details}")
     if payload.get("goal_filter"):
         lines.append(f"- goal_filter: `{payload.get('goal_filter')}`")
     projection_scope = _map(payload.get("goal_projection")).get("scope")

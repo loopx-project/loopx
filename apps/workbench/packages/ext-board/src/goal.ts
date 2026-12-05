@@ -5,6 +5,7 @@ import { t } from './i18n';
 /** Goal state is stored work state, never evidence of a running agent. */
 export function goalStatus(status: string | null, locale: Locale): string | null {
   return status === 'stopped' || status === 'paused' ? t(locale, 'goalPaused')
+    : status === 'active' ? t(locale, 'goalActive')
     : status === 'active_state_user_gate' || status === 'active_state_user_todo' ? t(locale, 'waiting')
     : status === 'connected_without_run' ? t(locale, 'goalReady')
     : status === 'active_state_agent_todo' ? t(locale, 'goalWork')

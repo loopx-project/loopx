@@ -151,6 +151,8 @@ print(json.dumps({
     "raw_trajectory": "must-not-persist",
     "private_material": "must-not-persist"
 }), flush=True)
+for event in json.loads(os.environ.get("FAKE_CODEX_TURN_EVENTS", "[]")):
+    print(json.dumps(event), flush=True)
 if os.environ.get("FAKE_CODEX_FAIL") == "1":
     failure_event = os.environ.get("FAKE_CODEX_FAILURE_EVENT")
     failure_stderr = os.environ.get("FAKE_CODEX_FAILURE_STDERR")
@@ -225,6 +227,16 @@ output_path.write_text(json.dumps(result), encoding="utf-8")
     return executable, log_path
 
 
+def _run_fixture_codex(request, runtime_root, project, executable):
+    return run_codex_cli_host(
+        request,
+        runtime_root=runtime_root,
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=5,
+    )
+
+
 def _capture_fake_codex_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -251,13 +263,7 @@ def _capture_fake_codex_failure(
     request = _request()
 
     with pytest.raises(BuiltInHostError) as exc_info:
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
     return exc_info.value, runtime_root
 
 
@@ -780,6 +786,8 @@ def test_write_resume_rejects_unapproved_or_other_profile_changes(tmp_path, monk
 
 
 def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch):
+    from loopx.control_plane.goals import first_party_host_admission
+
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     admission = _source_admission(tmp_path)
@@ -788,6 +796,17 @@ def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch)
     request["session"]["context_policy"] = {"mode": "resume", "binding_scope": "agent"}
     run_codex_cli_host(request, runtime_root=tmp_path / "runtime", project=tmp_path,
                        codex_bin=str(executable), goal_admission=admission)
+
+    def unexpected_writer_lock(*args, **kwargs):
+        pytest.fail("read-only session inspection took the writer lock")
+
+    with monkeypatch.context() as inspection:
+        inspection.setattr(first_party_host_admission, "exclusive_cross_runtime_file_lock", unexpected_writer_lock)
+        assert codex_cli_session_binding(
+            tmp_path / "runtime", request["turn_envelope"],
+            session_scope="agent", goal_admission=admission, read_only=True,
+        )["agent_id"] == "codex-fixture"
+
     with source_session_registry_transaction(admission.registry_path, operation="fixture_new_lifetime") as transaction:
         registry = transaction.payload_copy()
         registry["goals"][0]["goal_instance_id"] = "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -795,6 +814,9 @@ def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
         codex_cli_session_binding(tmp_path / "runtime", request["turn_envelope"],
                                   session_scope="agent", goal_admission=admission)
+    with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
+        codex_cli_session_binding(tmp_path / "runtime", request["turn_envelope"],
+                                  session_scope="agent", goal_admission=admission, read_only=True)
     request["session"]["context_policy"]["mode"] = "fresh"
     with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
         run_codex_cli_host(request, runtime_root=tmp_path / "runtime", project=tmp_path,
@@ -1048,6 +1070,101 @@ def test_source_goal_change_after_session_selection_prevents_host_launch(
     assert binding.read_bytes() == original_binding
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "binding_moved", "writeback_failed"])
+def test_epoch_candidate_adopts_only_after_validation_and_preserves_newer_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, outcome: str,
+) -> None:
+    import io
+    from contextlib import redirect_stdout
+
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture"}
+    _store_codex_cli_session(
+        runtime, lineage=lineage, session_scope="agent", session_id="original-native-session",
+    )
+    binding = _session_files(runtime)[0]
+    previous = binding.read_bytes()
+    source = tmp_path / "history.json"
+    digest = write_decision_capture(source, {
+        "continuation": "Verified prior fixture observation",
+        "history": ["Previous validated historical observation for this isolated fixture."] * 1600,
+    })
+    config = {
+        "enabled": True, "initiator": "turn_driver", "context_epoch": "candidate-fixture",
+        "prefetch_command": [
+            sys.executable, "-m", "loopx.cli", "--format", "json", "quota", "context-read",
+            "--capture-file", str(source), "--capture-sha256", digest, "--select", "/continuation",
+        ],
+        "reclaimed_turns": 1,
+        "source_ref": {"path": str(source), "sha256": digest},
+    }
+    checked = tmp_path / "validator-ran"
+    validator = tmp_path / "validate.py"
+    validator.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        f"binding = Path({str(binding)!r})\n"
+        f"assert binding.read_bytes() == {previous!r}\n"
+        f"Path({str(checked)!r}).touch()\n"
+        f"case = {outcome!r}\n"
+        "if case == 'binding_moved':\n"
+        "    newer = json.loads(binding.read_bytes())\n"
+        "    newer['session_id'] = 'newer-native-session'\n"
+        "    binding.write_text(json.dumps(newer))\n"
+        "sys.exit(9 if case == 'rejected' else 0)\n",
+        encoding="utf-8",
+    )
+    args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+        "--host", "codex-cli", "--project", str(project), "--codex-bin", str(executable),
+        "--codex-sandbox", "read-only", "--no-global-sync", "--iteration-context", "fresh",
+        "--epoch-prefetch-json", json.dumps(config),
+        "--validation-command-json", json.dumps([sys.executable, str(validator)]), "--execute",
+    ]
+    if outcome == "writeback_failed":
+        monkeypatch.setattr(
+            "loopx.cli_commands.turn_run_once.refresh_state_run",
+            lambda *args, **kwargs: {"ok": False, "appended": False, "reason": "fixture writeback refused"},
+        )
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = cli_main([*args, "--turn-instance-id", "stage-session-candidate"])
+    result = json.loads(output.getvalue())
+    assert checked.exists(), (result.get("reason"), result.get("epoch_prefetch"))
+    assert result["epoch_prefetch"]["operator"] == "EpochReset"
+    current = load_codex_cli_session(runtime, lineage=lineage, session_scope="agent")
+    assert current is not None
+    if outcome in {"rejected", "writeback_failed"}:
+        assert code == 1
+        assert result["validation"]["status"] == ("failed" if outcome == "rejected" else "passed")
+        assert binding.read_bytes() == previous
+        assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+    else:
+        assert code == 0 and result["status"] == "committed"
+        expected_id = "newer-native-session" if outcome == "binding_moved" else "session-fixture-0001"
+        assert current["session_id"] == expected_id
+        assert result["session_binding_updated"] is (outcome == "accepted")
+        accepted_binding = binding.read_bytes()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            assert cli_main([*args, "--resume-turn-key", result["resume_turn_key"]]) == 0
+        replay = json.loads(output.getvalue())
+        assert replay["replayed"] and not any(replay["effects"].values())
+        assert binding.read_bytes() == accepted_binding
+    assert len(host_log.read_text().splitlines()) == 1
+
+
 def test_codex_source_session_descriptor_persists_exact_goal_ref(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1100,13 +1217,7 @@ def test_codex_source_session_rejects_alias_only_descriptor(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     descriptor_path = next(
         (runtime_root / "goals" / "fixture-goal" / "turn-sessions").glob("*.json")
     )
@@ -1311,13 +1422,7 @@ def test_codex_cli_host_ignores_legacy_session_eligibility(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     session_path = _session_files(runtime_root)[0]
     legacy = json.loads(session_path.read_text(encoding="utf-8"))
     legacy["schema_version"] = "loopx_codex_cli_session_v0"
@@ -1341,13 +1446,7 @@ def test_codex_cli_host_preserves_session_after_failed_turn(
     request = _request()
 
     with pytest.raises(RuntimeError, match="codex_cli_exit_nonzero"):
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
 
     envelope = request["turn_envelope"]
     assert isinstance(envelope, dict)
@@ -1705,6 +1804,34 @@ def test_codex_cli_host_discards_missing_resume_session(
     assert codex_cli_session_binding(runtime_root, envelope) is None
 
 
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("session_missing", [False, True])
+def test_codex_return_cannot_replace_or_discard_a_newer_binding(tmp_path, monkeypatch, fresh, session_missing):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    runtime = tmp_path / "runtime"
+    options = dict(runtime_root=runtime, project=tmp_path, codex_bin=str(executable), timeout_seconds=5)
+    run_codex_cli_host(_request(), **options)
+    [path] = _session_files(runtime)
+    replacement = {**json.loads(path.read_bytes()), "session_id": "session-fixture-0002"}
+
+    def replace_after_selection(request):
+        path.write_text(json.dumps(replacement), encoding="utf-8")
+        return request
+
+    if session_missing:
+        monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+        monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "session")
+    error, reason = ((BuiltInHostError, "codex_cli_session_missing") if session_missing
+                     else (ValueError, "session binding changed"))
+    request = _request(session_action="start_new" if fresh else "resume")
+    if fresh:
+        request["session"]["context_policy"] = {"mode": "fresh"}
+    with pytest.raises(error, match=reason):
+        run_codex_cli_host(request, finalize_request=replace_after_selection, **options)
+    assert json.loads(path.read_bytes()) == replacement
+
+
 def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver import codex_input_trace as trajectory_input_capture
 
@@ -1734,6 +1861,95 @@ def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_
     fields = observed[0][1]
     assert fields["text"] == _prompt(request) and fields["goal_id"] == "fixture-goal"
     assert fields["prior_bundles"] == {"trace-old"}
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launch(
+    tmp_path, monkeypatch, capsys, provider,
+):
+    from contextlib import contextmanager
+
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, host_calls = _fake_codex(tmp_path)
+    prompt_path = tmp_path / "prompt.txt"
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_calls))
+    monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt_path))
+    monkeypatch.setenv("CODEX_ROLLOUT_TRACE_ROOT", str(tmp_path / "trace"))
+    trace_inputs: list[str] = []
+    monkeypatch.setattr(codex_input_trace, "record_codex_input_source",
+                        lambda _root, **fields: trace_inputs.append(fields["text"]))
+
+    raw_history = [{"log": f"original exploration event and result {i} " * 6} for i in range(90)]
+    staged_marker = "staged content from the removed capture"
+    capture = tmp_path / "prefetch-source.json"
+    digest = write_decision_capture(capture, {"summary": staged_marker, "history": raw_history})
+    build_request = executor._build_staged_dispatch_request
+
+    def request_with_raw_context(plan):
+        return {**build_request(plan), "exploratory_context": raw_history}
+
+    original_transport = codex_cli.run_host_process
+
+    def remove_source_at_launch(*args, launch_guard, **kwargs):
+        @contextmanager
+        def remove_before_delivery():
+            with launch_guard():
+                capture.unlink()
+                yield
+
+        return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
+
+    monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
+    monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
+    prefetch = {
+        "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
+        "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
+            "quota", "context-read", "--capture-file", str(capture),
+            "--capture-sha256", digest, "--select", "/summary"],
+        "timeout_ms": 10000, "max_output_bytes": 4096,
+        "reclaimed_turns": 18, "dropped_failures": 1,
+        "failure_facts": ["previous fixture failed"], "open_obligations": ["check the original work"],
+        "source_ref": {"path": str(capture), "sha256": digest},
+        "baseline_bytes": capture.stat().st_size, "replace_exploratory_context": True,
+    }
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--execution-mode", "isolated-headless", "--project", str(project),
+        "--codex-bin", str(executable), "--no-global-sync", "--execute"]
+    code = cli_main([
+        *route, "--turn-instance-id", "native-epoch-launch", "--epoch-prefetch-json", json.dumps(prefetch),
+        "--validation-command-json", json.dumps([sys.executable, "-c", "import sys; sys.stdin.read()"]),
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result["status"] == "committed", result
+    prompt = prompt_path.read_text(encoding="utf-8")
+    delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
+    assert delivered["exploratory_context"] == raw_history
+    assert delivered["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert staged_marker not in prompt
+    assert trace_inputs == [prompt]
+    receipt = result["epoch_prefetch"]
+    assert receipt["fallback_reason"] == "source_digest_mismatch"
+    assert receipt["net_savings_bytes"] == receipt["round_trips_saved"] == 0
+    journal = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=result["resume_turn_key"])
+    original_journal = journal.read_bytes()
+    assert json.loads(original_journal)["epoch_prefetch"] == receipt
+
+    code = cli_main([*route, "--resume-turn-instance-id", "native-epoch-launch"])
+    replay = json.loads(capsys.readouterr().out)
+    assert code == 0 and replay["replayed"], replay
+    assert replay["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert len(host_calls.read_text(encoding="utf-8").splitlines()) == 1
+    assert trace_inputs == [prompt] and journal.read_bytes() == original_journal
 
 
 def test_public_e2e_smoke_runs_n_transactions_on_one_session() -> None:
@@ -1912,3 +2128,38 @@ def test_codex_host_rejects_unknown_contract_version_before_process(tmp_path, mo
                            codex_bin=str(executable), timeout_seconds=5)
     assert not log.exists()
     assert not _session_files(tmp_path / "runtime")
+
+
+def test_turn_prompt_prohibits_absolute_local_paths_and_renders_retry_remediation() -> None:
+    from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
+    from loopx.control_plane.turn_driver.host_candidate import (
+        _canonical_hash,
+        extract_turn_authority,
+        render_prompt,
+    )
+
+    request = _request()
+    request["retry_remediation"] = "Retry remediation: use workspace-relative paths for artifacts."
+    prompt = _prompt(request)
+    assert "private network addresses" in prompt
+    assert "raw SSH targets" in prompt
+    assert "file:// URLs" in prompt
+    assert "Verified ordinary public URLs required by the task" in prompt
+    assert "work_evidence" in prompt
+    assert "validation_evidence" in prompt
+    assert "workspace-relative paths" in prompt
+    assert request["retry_remediation"] in prompt
+
+    envelope = dict(request["turn_envelope"])
+    envelope["action"]["primary_action"] = "Advance one public fixture"
+    sig_hash = _canonical_hash(turn_envelope_action_signature_document(envelope))
+    envelope["action_signature"] = {
+        "matches": True,
+        "source_hash": sig_hash,
+        "envelope_hash": sig_hash,
+    }
+    generic_prompt = render_prompt(
+        extract_turn_authority({**request, "turn_envelope": envelope})
+    )
+    assert "Verified ordinary public URLs required by the task" in generic_prompt
+    assert request["retry_remediation"] in generic_prompt

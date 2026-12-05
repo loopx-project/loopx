@@ -12,7 +12,6 @@ from arkruntime.types.agent import ModelConfig
 from arkruntime.types.session import ManagedAgentsUserMessageEventParams, ManagedAgentsUserCustomToolResultEventParams
 
 from loopx.file_lock import exclusive_file_lock, LockAcquisitionPolicy
-from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt, parse_model_json, build_result
 
 from .config import AdapterError, Config, digest, require_request
 from .mcp_tools import Tools, connect
@@ -169,6 +168,8 @@ async def _observe(client: AsyncArk, receipt: Receipt, tools: Tools) -> str:
 
 
 async def _execute(client: AsyncArk, config: Config, request: Mapping[str, Any], receipt: Receipt, tools: Tools) -> dict[str, Any]:
+    from loopx.extensions.turn_host import extract_turn_authority, render_prompt
+
     label = "loopx-turn-" + digest(request["turn_key"])[:24]
     receipt.update(stage=Stage.CREATING_AGENT, resource_label=label)
     agent = await client.agents.create(
@@ -210,6 +211,8 @@ async def _execute(client: AsyncArk, config: Config, request: Mapping[str, Any],
 
 async def _finish(client: AsyncArk, request: Mapping[str, Any], receipt: Receipt, tools: Tools) -> dict[str, Any]:
     """Observe the original input, replaying only reads and confirmed tool ACKs."""
+    from loopx.extensions.turn_host import build_result, parse_model_json
+
     text = receipt.data.get("terminal_text") or await _observe(client, receipt, tools)
     candidate = parse_model_json(text)
     if candidate is None:

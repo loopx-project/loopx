@@ -14,6 +14,10 @@ dependencies = ["tzdata; sys_platform == 'win32'"]
 
 [project.scripts]
 loopx = "loopx.entrypoint:main"
+loopx-kunluncode = "loopx.kunluncode_goal_mode.cli:main"
+loopx-lark-provider = "loopx.extensions.lark.provider:main"
+loopx-openviking-history-export = "loopx.extensions.openviking_semantic_preference.history_export:main"
+loopx-openviking-semantic-preference = "loopx.extensions.openviking_semantic_preference.provider:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "loopx.__version__"}

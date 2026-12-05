@@ -33,6 +33,21 @@ def statuses_for(payload: dict, path: Path) -> list[str]:
     ]
 
 
+def _install_slash_commands_json(codex_home, claude_home):
+    return json.loads(
+        run_cli(
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--codex-home",
+            str(codex_home),
+            "--claude-home",
+            str(claude_home),
+        ).stdout
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="loopx-slash-install-smoke-") as tmp:
         root = Path(tmp)
@@ -63,18 +78,7 @@ def main() -> int:
         assert not opencode_home.exists(), dry
         assert dry["summary"]["codex_prompt_dir"] is None, dry
 
-        payload = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "slash-commands",
-                "--install",
-                "--codex-home",
-                str(codex_home),
-                "--claude-home",
-                str(claude_home),
-            ).stdout
-        )
+        payload = _install_slash_commands_json(codex_home, claude_home)
         assert payload["execute"] is True, payload
         assert payload["operation"] == "install", payload
         assert payload["summary"]["codex_prompt_dir"] is None, payload
@@ -167,35 +171,13 @@ def main() -> int:
         user_alias = claude_home / "skills" / "loop-global-risks" / "SKILL.md"
         user_alias.parent.mkdir(parents=True)
         user_alias.write_text("# user-owned alias skill\n", encoding="utf-8")
-        alias_retire = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "slash-commands",
-                "--install",
-                "--codex-home",
-                str(codex_home),
-                "--claude-home",
-                str(claude_home),
-            ).stdout
-        )
+        alias_retire = _install_slash_commands_json(codex_home, claude_home)
         assert statuses_for(alias_retire, managed_alias) == ["retired_managed_file"], alias_retire
         assert not managed_alias.exists()
         assert statuses_for(alias_retire, user_alias) == ["skipped_user_file"], alias_retire
         assert user_alias.read_text(encoding="utf-8") == "# user-owned alias skill\n"
 
-        rerun = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "slash-commands",
-                "--install",
-                "--codex-home",
-                str(codex_home),
-                "--claude-home",
-                str(claude_home),
-            ).stdout
-        )
+        rerun = _install_slash_commands_json(codex_home, claude_home)
         assert rerun["summary"]["status_counts"]["unchanged"] >= 20, rerun
 
         prompt_dir = codex_home / "prompts"
@@ -214,18 +196,7 @@ def main() -> int:
         )
         capability_metadata = codex_home / "skills" / "loopx-pr-review" / "agents" / "openai.yaml"
         assert capability_metadata.exists(), capability_metadata
-        mixed = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "slash-commands",
-                "--install",
-                "--codex-home",
-                str(codex_home),
-                "--claude-home",
-                str(claude_home),
-            ).stdout
-        )
+        mixed = _install_slash_commands_json(codex_home, claude_home)
         assert statuses_for(mixed, user_owned) == ["skipped_user_file"], mixed
         assert user_owned.read_text(encoding="utf-8") == "# user-owned command\n"
         assert statuses_for(mixed, managed_prompt) == ["retired_managed_file"], mixed
