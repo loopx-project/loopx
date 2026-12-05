@@ -69,7 +69,9 @@ from .host_process_transport import (
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
 from .host_binding import (
+    HostResultWithSessionCandidate,
     managed_executor_unavailable_payload,
+    settle_validated_session_candidate,
 )
 from .host_failure import BuiltInHostError, record_host_failure
 from .journal_store import (
@@ -86,6 +88,7 @@ from .lane_fence import single_executor_per_turn_lane
 from .recovery import (
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
+    host_attempt_requirements,
     inspect_loopx_turn_journal as inspect_loopx_turn_journal,
     require_turn_recovery_continuation,
 )
@@ -95,7 +98,6 @@ from .replan_successor import (
     has_nonempty_replan_successor,
     parse_host_replan_successor,
     validate_autonomous_replan_host_contract,
-    validation_retry_reinvokes_host,
 )
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
@@ -963,7 +965,9 @@ def _host_result_stage(
         if isinstance(journal.get("host_result"), dict)
         else None
     )
+    candidate = None
     if "typed_result" not in completed_phases:
+        journal.pop("host_session_candidate", None)
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
         record_host_attempt_runtime(journal)
         if host_usage_readback is not None:
@@ -1058,7 +1062,9 @@ def _host_result_stage(
             if rejected_launch is not None:
                 terminal["error_code"] = rejected_launch
             return None, [], terminal
-        result = dict(host_observation["value"])
+        value = host_observation["value"]
+        candidate = value.candidate if isinstance(value, HostResultWithSessionCandidate) else None
+        result = dict(value)
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
@@ -1107,6 +1113,8 @@ def _host_result_stage(
         result_kind=normalized.get("result_kind"),
         completed_phases=completed_phases,
     )
+    if candidate is not None:
+        journal["host_session_candidate"] = candidate
     persist_journal(journal)
     return normalized, completed_phases, None
 
@@ -1264,6 +1272,7 @@ def _typed_settlement_stage(
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver],
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
+    adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
     source_effects: TurnSettlementEffectAdmission | None,
     persist_source_journal: SourceJournalPersist | None,
 ) -> dict[str, Any]:
@@ -1444,6 +1453,7 @@ def _typed_settlement_stage(
         else:
             journal_adapter.hold_tail(tail_effect[0], tail_effect[1])
 
+    settle_validated_session_candidate(journal, outcome["result_kind"], adopt_session_candidate)
     scheduler_payload = scheduler(spend_payload)
     journal["scheduler"] = scheduler_payload
     run_post_settlement_callback(
@@ -1498,26 +1508,6 @@ def _prepare_host_invocation(
         return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
     planned_host = plan.get("host") if isinstance(plan.get("host"), dict) else {}
     return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
-
-
-def _host_attempt_requirements(
-    journal: Mapping[str, Any] | None,
-) -> tuple[bool, bool, Mapping[str, Any] | None]:
-    """Choose the Host attempt, result retry and recorded complete input."""
-    if journal is None:
-        return True, False, None
-    receipt = journal.get("receipt")
-    retry_validation = (
-        journal.get("status") == "failed"
-        and isinstance(receipt, Mapping)
-        and receipt.get("failed_phase") == "validation"
-        and validation_retry_reinvokes_host(journal)
-    )
-    needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
-    recorded = journal.get("plan")
-    if isinstance(recorded, Mapping) and recorded.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-        return needs_host, retry_validation, recorded
-    return needs_host, retry_validation, None
 
 
 def _turn_transport_refusal(
@@ -1643,6 +1633,7 @@ def run_loopx_turn_once(
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
+    adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None = None,
     settlement_admission: Callable[[], AbstractContextManager] | None = None,
     defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
@@ -1747,7 +1738,7 @@ def run_loopx_turn_once(
         # Settlement recovery uses its cached host result and must not reserve
         # another interval. A new host attempt, including failed-result retry,
         # goes through admission before any host or journal attempt mutation.
-        needs_host, validation_reinvokes_host, recorded_plan = _host_attempt_requirements(journal)
+        needs_host, validation_reinvokes_host, recorded_plan = host_attempt_requirements(journal)
         recovery_decision: dict[str, Any] | None = None
         if journal is not None:
             if goal_admission is not None:
@@ -1976,6 +1967,7 @@ def run_loopx_turn_once(
                 ),
                 scheduler=scheduler,
                 post_settlement=post_settlement,
+                adopt_session_candidate=adopt_session_candidate,
                 source_effects=(
                     goal_admission.turn_effect_admission(
                         turn_key=turn_key,

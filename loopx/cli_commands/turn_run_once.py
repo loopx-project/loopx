@@ -53,6 +53,7 @@ from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
+from ..control_plane.turn_driver.codex_sessions import adopt_codex_session_candidate
 from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
 from .turn_host_request import (
     bind_codex_role_preview, build_codex_cli_host_runner, build_codex_role_host_runner, prepare_turn_host_request,
@@ -1134,6 +1135,9 @@ def execute_turn_run_once(
                 goal_admission.with_launch_decision(current_launch_decision).launch_lifetime,
                 operation="turn_external_host_launch",
             ) if raw_argv is not None and goal_admission is not None else None),
+            adopt_session_candidate=(partial(
+                adopt_codex_session_candidate, runtime_root, goal_admission=goal_admission,
+            ) if args.host == "codex-cli" else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),

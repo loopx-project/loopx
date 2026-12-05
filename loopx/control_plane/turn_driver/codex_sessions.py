@@ -34,6 +34,10 @@ MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
 SESSION_ID_MAX_CHARS = 256
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
+
+
+class _SessionBindingChanged(ValueError):
+    """The selected native binding was superseded by another writer."""
 _ABSENT_EXECUTOR_ADAPTER = object()
 
 
@@ -279,7 +283,7 @@ def _store_codex_cli_session(
             runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
         )
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT and current != expected_document:
-            raise ValueError("session binding changed during native execution")
+            raise _SessionBindingChanged("session binding changed during native execution")
         # Provenance survives ordinary observations of this exact conversation,
         # but cannot migrate to a replacement session, profile or Goal lifetime.
         prior = _session_document_value(current, lineage=lineage, session_scope=session_scope, host=host)
@@ -330,6 +334,43 @@ def _store_codex_cli_session(
             checkpoint_context_refresh=refresh_value,
             checkpoint_model_transition=transition,
         )
+
+
+def adopt_codex_session_candidate(
+    runtime_root: Path,
+    candidate: Mapping[str, Any],
+    goal_admission: FirstPartyHostGoalAdmission | None,
+) -> bool:
+    """Adopt a validated candidate if the original binding is still current."""
+    lineage = candidate["lineage"]
+    scope = candidate["session_scope"]
+    previous = candidate["previous_binding"]
+    identity = (
+        candidate["session_id"],
+        candidate["goal_ref"],
+        candidate["session_profile_digest"],
+    )
+
+    def commit() -> bool:
+        try:
+            _store_codex_cli_session(
+                runtime_root, lineage=lineage, session_scope=scope,
+                session_id=identity[0], goal_ref=identity[1],
+                session_profile_digest=identity[2], expected_document=previous,
+            )
+        except _SessionBindingChanged:
+            current = _read_codex_cli_session_document(
+                runtime_root, lineage=lineage, session_scope=scope,
+            )
+            # A lost reply after successful adoption is safe to read back.
+            # A different writer wins without letting this Turn overwrite it.
+            binding = _session_document_value(current, lineage=lineage, session_scope=scope)
+            return binding is not None and (
+                binding["session_id"], binding.get("goal_ref"), binding.get("session_profile_digest"),
+            ) == identity
+        return True
+
+    return goal_admission.accept_result(commit) if goal_admission is not None else commit()
 
 
 def restore_codex_cli_session_if_current(

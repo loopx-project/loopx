@@ -13,13 +13,14 @@ from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liv
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
+from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
 from .journal_store import (
     load_turn_journal,
     project_host_attempt_runtime,
     project_host_attempt_usage,
     turn_journal_path,
 )
-from .replan_successor import is_todoless_autonomous_replan_plan
+from .replan_successor import is_todoless_autonomous_replan_plan, validation_retry_reinvokes_host
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
@@ -46,6 +47,26 @@ class TurnRecoveryAssessment:
     decision: dict[str, Any]
     request: dict[str, Any]
     error: ValueError | None
+
+
+def host_attempt_requirements(
+    journal: Mapping[str, Any] | None,
+) -> tuple[bool, bool, Mapping[str, Any] | None]:
+    """Choose the Host attempt, result retry and recorded complete input."""
+    if journal is None:
+        return True, False, None
+    receipt = journal.get("receipt")
+    retry_validation = (
+        journal.get("status") == "failed"
+        and isinstance(receipt, Mapping)
+        and receipt.get("failed_phase") == "validation"
+        and validation_retry_reinvokes_host(journal)
+    )
+    needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
+    recorded = journal.get("plan")
+    if isinstance(recorded, Mapping) and recorded.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        return needs_host, retry_validation, recorded
+    return needs_host, retry_validation, None
 
 
 def assess_existing_turn_recovery(
