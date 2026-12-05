@@ -673,7 +673,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onChanged }: {
+export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onOpenReport, onChanged }: {
   token: string | undefined;
   goalId: string;
   /** Bump to reload the rows after a write. */
@@ -682,6 +682,8 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   readOnly?: boolean;
   /** Optional extra per-card action buttons. */
   renderActions?: (task: Task) => ReactNode;
+  /** Open a periodic report review inside GoalReports. */
+  onOpenReport?: (todoId: string) => void;
   /** Called after any todo creation or mutation succeeds so parent summaries refresh. */
   onChanged?: () => void;
 }) {
@@ -690,6 +692,23 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   const { data, failure, loading } = useGoalTasks(token, goalId, effectiveRefresh);
   const [browse, setBrowse] = useState<Browse>(() => ({ ...DEFAULT_BROWSE, view: 'list' }));
   const [mode, setMode] = useState<DisplayMode>('list');
+  const laneRenderActions = (onOpenReport || renderActions)
+    ? (task: Task): ReactNode => (
+      <>
+        {task.role === 'user' && task.actionKind === 'review_periodic_report' && onOpenReport ? (
+          <button
+            type="button"
+            className="goal-task-btn"
+            data-open-report={task.id}
+            onClick={() => onOpenReport(task.id)}
+          >
+            {t('loopx.reports.openHtml')}
+          </button>
+        ) : null}
+        {renderActions ? renderActions(task) : null}
+      </>
+    )
+    : undefined;
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
@@ -898,7 +917,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.needsYou')}
             />
           ) : null}
@@ -920,7 +939,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.todo')}
             />
           ) : null}
@@ -942,7 +961,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onPreviewMutation={() => void previewCardMutation()}
               onApplyMutation={() => void applyCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
-              renderActions={renderActions}
+              renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.done')}
               footer={
                 <CompletedHistoryPanel
