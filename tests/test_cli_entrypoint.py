@@ -200,25 +200,96 @@ def test_mistyped_choice_names_the_closest_match_without_listing_every_command(
 
 @pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "suffix"),
     [
-        ["stauts"],
-        ["todo", "lst", "--goal-id", "example-goal"],
-        ["quota", "--goal-id", "example-goal", "--runtime-profile", "codex"],
+        (["stauts"], "commands --registered"),
+        (["todo", "lst", "--goal-id", "example-goal"], "--help"),
+        (["quota", "--goal-id", "example-goal", "--runtime-profile", "codex"], "--help"),
     ],
 )
-def test_module_launch_help_hint_runs(tmp_path: Path, module: str, argv: list[str]) -> None:
+def test_module_launch_help_hint_runs(
+    tmp_path: Path, module: str, argv: list[str], suffix: str,
+) -> None:
     # Before Python 3.14 argparse names a module launch after its file
     # (`cli.py`). The hint printed in the error must be a command that runs.
+    # This is the Python 3.11 regression for both public module entries,
+    # across a root command, a subcommand, and an enum value.
     environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
     rejected = subprocess.run([sys.executable, "-m", module, *argv], cwd=tmp_path,
                               env=environment, capture_output=True, text=True, timeout=120)
     assert rejected.returncode == 2, rejected.stderr
-    hint = re.search(r"see: (.+?) --help\)", rejected.stderr)
+    hint = re.search(r"see: (.+?)\)", rejected.stderr)
     assert hint is not None, rejected.stderr
+    assert hint.group(1).endswith(suffix), rejected.stderr
     assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
-    shown = subprocess.run([*shlex.split(hint.group(1)), "--help"], cwd=tmp_path,
-                           env=environment, capture_output=True, text=True, timeout=120)
+    shown = subprocess.run(shlex.split(hint.group(1)), cwd=tmp_path,
+                           env=environment, capture_output=True, text=True, timeout=180)
+    assert shown.returncode == 0, (hint.group(1), shown.stderr)
+    assert shown.stdout.strip()
+
+
+@pytest.mark.parametrize("module", ["loopx.entrypoint", "loopx.cli"])
+def test_registered_command_list_includes_command_absent_from_home_page(
+    tmp_path: Path, module: str,
+) -> None:
+    environment = {**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(REPO_ROOT)}
+    rejected = subprocess.run(
+        [sys.executable, "-m", module, "zzzzzzzzzz"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    hint = re.search(r"see: (.+ commands --registered)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    listed = subprocess.run(
+        shlex.split(hint.group(1)), cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=180,
+    )
+    assert listed.returncode == 0, listed.stderr
+    home = subprocess.run(
+        [sys.executable, "-m", module, "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert home.returncode == 0, home.stderr
+    assert "pr-review" not in home.stdout
+    assert re.search(r"(?m)^- pr-review$", listed.stdout), listed.stdout
+    direct = subprocess.run(
+        [sys.executable, "-m", module, "pr-review", "--help"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert direct.stdout.strip()
+
+
+def test_console_script_help_hint_stays_runnable(tmp_path: Path) -> None:
+    script = tmp_path / "loopx"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from loopx.entrypoint import main\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    environment = {
+        **os.environ,
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": str(REPO_ROOT),
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    rejected = subprocess.run(
+        ["loopx", "todo", "lst", "--goal-id", "example-goal"], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    assert not re.search(r"\b(cli|entrypoint)\.py\b", rejected.stderr), rejected.stderr
+    hint = re.search(r"see: (.+ --help)\)", rejected.stderr)
+    assert hint is not None, rejected.stderr
+    assert shlex.split(hint.group(1))[0] == "loopx"
+    shown = subprocess.run(
+        shlex.split(hint.group(1)), cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=120,
+    )
     assert shown.returncode == 0, (hint.group(1), shown.stderr)
     assert shown.stdout.strip()
 
