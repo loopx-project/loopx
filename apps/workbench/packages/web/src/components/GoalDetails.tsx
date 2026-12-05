@@ -9,6 +9,7 @@ import { GoalTasks } from './GoalTasks';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
+import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { IconChevron } from './icons';
 
@@ -114,6 +115,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
     </GoalDetailSection>
     <GoalDetailSection label={t('loopx.tabFiles')} initiallyOpen={section === 'files'}><GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.accept.title')} initiallyOpen={section === 'acceptance'}>{goal ? <GoalAcceptance token={token} goal={goal} readOnly={!bound} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>}</GoalDetailSection>
+    <GoalDetailSection label={t('loopx.tabResearch')} initiallyOpen={section === 'research'}><GoalResearch token={token} goalId={goalId} /></GoalDetailSection>
     <GoalDetailSection label={t('loopx.tabReports')} initiallyOpen={reportsFocused} forceOpenSignal={reportOpenNonce}>
       <GoalReports
         token={token}
