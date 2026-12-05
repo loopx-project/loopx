@@ -10,6 +10,7 @@ from typing import Any
 
 from ..control_plane.effect_runtime import (
     CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..control_plane.quota.settlement import SettlementIdentity, read_heartbeat_settlement
@@ -43,6 +44,7 @@ def _report_export(name: str) -> Any:
     return getattr(sys.modules[__name__], name)
 
 
+@effect_runtime_request_scope()
 def drain_committed_turn_post_writeback_hooks(
     *,
     registry_path: Path,

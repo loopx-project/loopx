@@ -1,7 +1,7 @@
 """Inspect and correct host-local runtime observations without editing Goal policy."""
 from ..agent_registry import load_goal_from_registry
 from ..control_plane.agents.capability_memory import agent_capability_memory, resolve_agent_capabilities
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+from ..control_plane.effect_runtime import EffectRuntimeRemoteError, effect_runtime_request_scope
 
 
 def register_agent_capabilities(subparsers, add_format):
@@ -18,6 +18,7 @@ def register_agent_capabilities(subparsers, add_format):
     parser.add_argument("--execute", action="store_true", help="Apply the observation changes; otherwise preview.")
 
 
+@effect_runtime_request_scope()
 def handle_agent_capabilities(args, registry_path, runtime_root, print_payload, output_format):
     try:
         state = agent_capability_memory(
