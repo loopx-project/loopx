@@ -1524,3 +1524,177 @@ def test_history_equivalent_duplicate_rows_complete_and_replay_idempotently(tmp_
     assert replayed["ok"] is True
     assert replayed["cursor_transition"] == "replayed"
     assert replayed["cursor_state_mutated"] is False
+
+
+def test_history_cross_page_conflicting_timestamps_hold_previous_cursor_until_corrected(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    page1_msg = {
+        **_message("om_cross_ts", "Cross-page timestamp consistency", create_time="2026-08-20T01:00:00Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    page2_conflict = {
+        **_message("om_cross_ts", "Cross-page timestamp consistency", create_time="2026-08-20T01:00:10Z"),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+
+    page1_runner = PageRunner(
+        [{"messages": [page1_msg], "has_more": True, "page_token": "page_2"}]
+    )
+    page1 = _catch_up(project, config, page1_runner, execute=True)
+    assert page1["ok"] is True
+    assert page1["status"] == "page_captured"
+    assert page1["history_complete"] is False
+    assert page1["cursor_state_mutated"] is True
+    assert "--page-token" not in page1_runner.calls[0]
+
+    preview_runner = PageRunner([{"messages": [page2_conflict], "has_more": False}])
+    preview = _catch_up(project, config, preview_runner, execute=False)
+    assert preview["ok"] is False
+    assert preview["status"] == "group_history_inbox_readback_failed"
+    assert preview["cursor_state_mutated"] is False
+    assert preview_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    page2_runner = PageRunner([{"messages": [page2_conflict], "has_more": False}])
+    failed = _catch_up(project, config, page2_runner, execute=True)
+    assert failed["ok"] is False
+    assert failed["status"] == "group_history_inbox_readback_failed"
+    assert failed["cursor_state_mutated"] is False
+    assert page2_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    # Retry does not falsely replay completion; it refetches page_2 cleanly.
+    retry_runner = PageRunner([{"messages": [page2_conflict], "has_more": False}])
+    retried = _catch_up(project, config, retry_runner, execute=True)
+    assert retried["ok"] is False
+    assert retried["status"] == "group_history_inbox_readback_failed"
+    assert retried["external_read_performed"] is True
+    assert retried["cursor_state_mutated"] is False
+    assert retry_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    # Corrected page 2 with matching timestamp completes and subsequently replays.
+    fixed_runner = PageRunner([{"messages": [page1_msg], "has_more": False}])
+    completed = _catch_up(project, config, fixed_runner, execute=True)
+    assert completed["ok"] is True
+    assert completed["status"] == "history_complete"
+    assert completed["readback"]["verified"] is True
+    assert completed["cursor_state_mutated"] is True
+    assert fixed_runner.calls[0][-2:] == ["--page-token", "page_2"]
+
+    replay_runner = PageRunner([])
+    replayed = _catch_up(project, config, replay_runner, execute=True)
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"
+    assert replayed["external_read_performed"] is False
+    assert replay_runner.calls == []
+
+
+@pytest.mark.parametrize(
+    ("page1_time", "page2_time"),
+    [
+        ("2026-08-20T01:00:10Z", "2026-08-20T01:00Z"),
+        ("2026-08-20T01:00Z", "2026-08-20T01:00:10Z"),
+    ],
+)
+def test_history_cross_page_compatible_precision_duplicates_complete_and_replay(
+    tmp_path: Path, page1_time: str, page2_time: str
+) -> None:
+    project, config = _project(tmp_path)
+    page1_msg = {
+        **_message("om_cross_compat", "Cross-page precision duplicate", create_time=page1_time),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+    page2_msg = {
+        **_message("om_cross_compat", "Cross-page precision duplicate", create_time=page2_time),
+        "chat_id": "oc_fixture_a",
+        "reply_to": "om_parent_b",
+    }
+
+    page1 = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page1_msg], "has_more": True, "page_token": "page_2"}]),
+        execute=True,
+    )
+    assert page1["ok"] is True
+    assert page1["status"] == "page_captured"
+    assert page1["history_complete"] is False
+
+    preview = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page2_msg], "has_more": False}]),
+        execute=False,
+    )
+    assert preview["ok"] is True
+    assert preview["status"] == "preview_ready"
+
+    completed = _catch_up(
+        project,
+        config,
+        PageRunner([{"messages": [page2_msg], "has_more": False}]),
+        execute=True,
+    )
+    assert completed["ok"] is True
+    assert completed["status"] == "history_complete"
+    assert completed["readback"]["verified"] is True
+    assert completed["readback"]["inbox_event_count_verified"] == 1
+    assert completed["cursor_state_mutated"] is True
+
+    replay_runner = PageRunner([])
+    replayed = _catch_up(project, config, replay_runner, execute=True)
+    assert replayed["ok"] is True
+    assert replayed["cursor_transition"] == "replayed"
+    assert replayed["history_complete"] is True
+    assert replayed["external_read_performed"] is False
+    assert replay_runner.calls == []
+
+
+def test_verify_inbox_events_checks_create_time_consistency(tmp_path: Path) -> None:
+    from loopx.extensions.lark.event_collector import load_lark_event_collector_config
+    from loopx.extensions.lark.group_history import _verify_inbox_events
+
+    project, config = _project(tmp_path)
+    ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=config,
+        events=[
+            {
+                **_message("om_verify_ts", "Direct readback timestamp", create_time="2026-08-20T01:00:00Z"),
+                "schema_version": "lark_event_inbox_event_v0",
+                "chat_id": "oc_fixture_a",
+                "parent_id": "om_parent_b",
+            }
+        ],
+        execute=True,
+    )
+    route = load_lark_event_collector_config(project=project, config_path=config)["routes"][0]
+    assert (
+        _verify_inbox_events(
+            route,
+            [
+                {
+                    "message_id": "om_verify_ts",
+                    "content": "Direct readback timestamp",
+                    "parent_id": "om_parent_b",
+                    "create_time": "2026-08-20T01:00Z",
+                }
+            ],
+        )
+        == 1
+    )
+    with pytest.raises(ValueError, match="readback mismatch"):
+        _verify_inbox_events(
+            route,
+            [
+                {
+                    "message_id": "om_verify_ts",
+                    "content": "Direct readback timestamp",
+                    "parent_id": "om_parent_b",
+                    "create_time": "2026-08-20T01:00:10Z",
+                }
+            ],
+        )

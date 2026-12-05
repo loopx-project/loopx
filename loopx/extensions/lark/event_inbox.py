@@ -828,7 +828,7 @@ def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> date
     return dt.replace(microsecond=(dt.microsecond // 1000) * 1000)
 
 
-def _equivalent_create_time(saved_value: object, event_value: object) -> bool:
+def equivalent_create_time(saved_value: object, event_value: object) -> bool:
     """Compare timestamps at their shared precision while rejecting genuine mismatches."""
     if saved_value == event_value:
         return True
@@ -840,6 +840,9 @@ def _equivalent_create_time(saved_value: object, event_value: object) -> bool:
     dt_event, prec_event = parsed_event
     shared_precision = prec_saved if _TIME_PRECISION_RANK[prec_saved] <= _TIME_PRECISION_RANK[prec_event] else prec_event
     return _truncate_create_time(dt_saved, shared_precision) == _truncate_create_time(dt_event, shared_precision)
+
+
+_equivalent_create_time = equivalent_create_time
 
 
 def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
@@ -909,13 +912,14 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
-    existing_message_ids = {
-        event["message_id"]
-        for path in sorted(inbox.glob("*.json"))
-        if inbox.is_dir()
-        if path.name != "processed.json"
-        if (event := _event_from_file(path)) is not None
-    }
+    existing_events: dict[str, dict[str, Any]] = {}
+    if inbox.is_dir():
+        for path in sorted(inbox.glob("*.json")):
+            if path.name == "processed.json":
+                continue
+            existing = _event_from_file(path)
+            if existing is not None:
+                existing_events.setdefault(existing["message_id"], existing)
     seen_in_batch: dict[str, dict[str, Any]] = {}
     conflicting_message_ids: set[str] = set()
     accepted: dict[str, dict[str, Any]] = {}
@@ -935,7 +939,7 @@ def ingest_lark_event_inbox(
             continue
         message_id = event["message_id"]
         if not recover_history_parent:
-            if message_id in existing_message_ids or message_id in accepted:
+            if message_id in existing_events or message_id in accepted:
                 duplicate_count += 1
                 continue
             accepted[message_id] = event
@@ -943,8 +947,11 @@ def ingest_lark_event_inbox(
         if message_id in conflicting_message_ids:
             invalid_count += 1
             continue
-        if message_id in seen_in_batch:
-            merged = _reconcile_same_batch_event(seen_in_batch[message_id], event)
+        prior = seen_in_batch.get(message_id)
+        if prior is None:
+            prior = existing_events.get(message_id)
+        if prior is not None:
+            merged = _reconcile_same_batch_event(prior, event)
             if merged is None:
                 conflicting_message_ids.add(message_id)
                 accepted.pop(message_id, None)
@@ -954,16 +961,16 @@ def ingest_lark_event_inbox(
             seen_in_batch[message_id] = merged
             if message_id in accepted:
                 accepted[message_id] = merged
-            if merged.get("parent_id"):
+            existing_on_disk = existing_events.get(message_id)
+            if merged.get("parent_id") and (
+                existing_on_disk is None or "parent_id" not in existing_on_disk
+            ):
                 parent_candidates[message_id] = merged
             duplicate_count += 1
             continue
         seen_in_batch[message_id] = event
         if event.get("parent_id"):
             parent_candidates[message_id] = event
-        if message_id in existing_message_ids:
-            duplicate_count += 1
-            continue
         accepted[message_id] = event
 
     recovered = False

@@ -23,7 +23,11 @@ from .event_collector_runtime import (
     _profile_app_id,
     _sender_identity,
 )
-from .event_inbox import EVENT_SCHEMA_VERSION, MESSAGE_ID_PATTERN
+from .event_inbox import (
+    EVENT_SCHEMA_VERSION,
+    MESSAGE_ID_PATTERN,
+    equivalent_create_time,
+)
 from .group_history_cursor import (
     group_history_cursor_digest,
     group_history_cursor_path,
@@ -391,6 +395,13 @@ def _verify_inbox_events(
             or payload.get("route_key") != route["route_key"]
             or payload.get("content") != expected_content
             or (event.get("parent_id") and payload.get("parent_id") != event["parent_id"])
+            or (
+                payload.get("create_time")
+                and event.get("create_time")
+                and not equivalent_create_time(
+                    payload["create_time"], event["create_time"]
+                )
+            )
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
         verified += 1
