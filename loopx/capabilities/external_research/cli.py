@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..connector_registry.core import load_connector_registry
 from ...extensions.public_github_research import execute_public_github, inspect_provider
 from .projection import readback, render_readback, validate_receipt
@@ -227,6 +227,7 @@ def register_external_evidence_commands(
     add_subcommand_format(retire)
 
 
+@effect_runtime_request_scope()
 def handle_external_evidence_command(
     args: argparse.Namespace,
     *,

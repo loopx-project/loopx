@@ -1114,3 +1114,54 @@ def test_failed_replan_index_cannot_relabel_later_work_after_permissions_recover
     point = Path(fresh["checkpoint"]["destination"])
     assert point.name != old_obligation
     assert (point / "components/code").read_text() == "after_strategy_decision = 999\n"
+
+
+def test_fork_native_checkpoint_shares_request_scope(tmp_path, monkeypatch):
+    import hashlib
+    from loopx.control_plane import effect_runtime
+    from loopx.hosts import codex_checkpoint
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    unit = tmp_path / "unit"
+    (unit / "components").mkdir(parents=True)
+    raw = b'{"quota":1}'
+    (unit / "components" / "held").write_bytes(raw)
+    (unit / "checkpoint.json").write_text(json.dumps({
+        "components": [{"id": "held"}],
+        "point_metadata": {
+            "held_decision_component_id": "held",
+            "replan": {"capture": True, "other": True},
+            "native_session": {
+                "interrupted_guard": {
+                    "decision_sha256": hashlib.sha256(raw).hexdigest(),
+                    "goal_id": "g1",
+                    "agent_id": "a1",
+                    "turn_instance_id": "t1",
+                }
+            },
+        },
+    }), encoding="utf-8")
+
+    def fake_effect(method, payload, **_kw):
+        assert method == "runtime.checkpoint_artifacts"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if payload["action"] == "verify":
+            return {"ok": True}
+        return {"capture": False}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect)
+    home = tmp_path / "codex_home"
+    home.mkdir()
+    with pytest.raises(ValueError, match="original replan binding differs"):
+        codex_checkpoint.fork_native_checkpoint(
+            {"CODEX_HOME": str(home)},
+            unit,
+            "0" * 64,
+            tmp_path / "config.toml",
+            timeout=10.0,
+        )
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

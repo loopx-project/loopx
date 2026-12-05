@@ -13,7 +13,7 @@ from ...file_lock import (
     exclusive_file_lock,
 )
 from ..effect_program import TurnProviderStepKind
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
@@ -268,6 +268,7 @@ def release_source_turn_effect(
         _remove_admission(admission_path)
 
 
+@effect_runtime_request_scope()
 def source_turn_effect_allows_absent_reexecute(
     *,
     registry_path: Path,
@@ -437,6 +438,7 @@ def _pending_projection(
     }
 
 
+@effect_runtime_request_scope()
 def drain_releasable_source_turn_effects(
     *,
     registry_path: Path,
