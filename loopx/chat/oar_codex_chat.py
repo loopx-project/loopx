@@ -38,6 +38,7 @@ from .attachments import (
     text_document_content,
 )
 from ..control_plane.turn_driver.codex_cli import _codex_binary_supports_oar
+from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
@@ -283,6 +284,7 @@ def send_oar_codex_chat_turn(
 
     client: OarSessionClient = session._oar_client
     session_key: str = session._oar_session_key
+    deadline = OarTurnDeadline(session.hard_timeout_sec)
     text, output_schema = prepare_native_turn_text(
         session,
         user_message,
@@ -387,19 +389,14 @@ def send_oar_codex_chat_turn(
             }
             if image_inputs:
                 prompt_payload["images"] = image_inputs
-            if session.hard_timeout_sec is not None:
-                prompt_payload["timeoutMs"] = int(max(1.0, session.hard_timeout_sec) * 1000)
-                stream_timeout: float | None = session.hard_timeout_sec + 15.0
-            else:
-                stream_timeout = None
-
             prompt_result = client.prompt_stream(
-                prompt_payload,
+                (lambda: deadline.prompt_params(prompt_payload)) if session.hard_timeout_sec is not None else prompt_payload,
                 on_event=handle_stream_event,
-                timeout=stream_timeout,
+                timeout=deadline.remaining(),
                 idle_timeout=session.idle_timeout_sec,
                 launch_guard=turn_start_guard,
             )
+            deadline.remaining()
     except OarHostError as exc:
         if admission_error:
             raise admission_error[0] from exc

@@ -17,6 +17,7 @@ from ...extensions.codex_native_child import native_child_observer
 from ...hosts.codex_capabilities import (
     CODEX_CLI_HOST_CAPABILITIES as CODEX_CLI_HOST_CAPABILITIES,
 )
+from ...hosts.oar_deadline import OarTurnDeadline
 from ...hosts.oar_client import (
     OarHostError,
     OarSessionClient,
@@ -838,7 +839,7 @@ def _run_codex_via_oar(
     write_context: Mapping[str, Any],
     lineage: Mapping[str, str],
     result_schema: Mapping[str, Any],
-    timeout_seconds: float | None,
+    deadline: OarTurnDeadline,
     launch_guard: Callable[[], AbstractContextManager[None]],
     check_running: Callable[[], None] | None,
     store_session: Callable[[str], str | None],
@@ -881,8 +882,10 @@ def _run_codex_via_oar(
     ):
         try:
             with launch_guard():
-                opened = oar_client.open_session(open_params)
+                opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
+            if exc.failure_kind == "executor_timeout":
+                raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
             if exc.code == "oar_session_not_found":
                 if session_scope == "todo":
                     discard_session()
@@ -931,9 +934,7 @@ def _run_codex_via_oar(
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input, _ = prepare_codex_cli_input(source, **write_context)
             payload: dict[str, object] = {"sessionKey": session_key, "input": prepared_input}
-            if timeout_seconds is not None:
-                payload["timeoutMs"] = int(max(1.0, timeout_seconds) * 1000)
-            return payload
+            return deadline.prompt_params(payload)
 
         observed_child_count = 0
 
@@ -959,9 +960,10 @@ def _run_codex_via_oar(
             prompt_result = oar_client.prompt_stream(
                 _prepare_prompt_payload,
                 on_event=_on_oar_event if child_observer is not None else None,
-                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else None,
+                timeout=deadline.remaining(),
                 launch_guard=launch_guard,
             )
+            deadline.remaining()
             if child_observer is not None and observed_child_count == 0:
                 raw_children = prompt_result.get("native_child_items")
                 if isinstance(raw_children, list):
@@ -1160,6 +1162,7 @@ def run_codex_cli_host(
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
+    deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
         raise ValueError(f"Codex CLI sandbox must be one of {CODEX_CLI_SANDBOXES}")
@@ -1329,7 +1332,7 @@ def run_codex_cli_host(
             write_context=write_context,
             lineage=lineage,
             result_schema=oar_result_schema,
-            timeout_seconds=timeout_seconds,
+            deadline=deadline,
             launch_guard=launch_guard_cb,
             check_running=check_running_cb,
             store_session=store_session,

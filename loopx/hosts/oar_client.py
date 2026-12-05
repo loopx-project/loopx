@@ -688,6 +688,11 @@ class OarSessionClient:
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         req_timeout = self._timeout if timeout is None else timeout
+        opening_deadline = (
+            time.monotonic() + req_timeout
+            if method == "oar.open_session" and params and params.get("cancelOpenOnDisconnect") is True
+            else None
+        )
         keep_alive = method != "oar.shutdown"
         lock = self._control_lock if control_channel else self._lock
         if existing_host_only:
@@ -733,6 +738,11 @@ class OarSessionClient:
             wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             try:
                 with launch_guard() if launch_guard is not None else nullcontext():
+                    if opening_deadline is not None:
+                        remaining = opening_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("OAR session deadline expired before native open")
+                        sock.settimeout(remaining)
                     sock.sendall(wire)
                 line = self._read_line_from(sock, buf)
             except Exception:
@@ -864,7 +874,7 @@ class OarSessionClient:
                     if idle_deadline is not None and now >= idle_deadline:
                         if session_key:
                             try:
-                                self.abort(session_key)
+                                self.abort(session_key, expected_turn_id=expected_turn_id)
                             except Exception:
                                 pass
                         raise OarHostError(

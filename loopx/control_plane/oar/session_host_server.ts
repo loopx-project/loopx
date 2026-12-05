@@ -178,7 +178,21 @@ async function handleMethod(
       });
     case "oar.open_session": {
       const options = decodeOpenSessionParams(params);
-      if (!options.workbenchEnvironment) return hub.openSession(options);
+      if (!options.workbenchEnvironment) {
+        if (params.cancelOpenOnDisconnect !== true) return hub.openSession(options);
+        // A bounded Turn can abandon a slow handshake before it receives a handle.
+        // Once acknowledged, ordinary Core sessions remain independently resumable.
+        const pending = new AbortController();
+        const abandon = () => pending.abort();
+        socket.once("end", abandon).once("close", abandon);
+        if (socket.destroyed || socket.readableEnded) abandon();
+        else socket.resume();
+        try {
+          return await hub.openSession(options, pending.signal);
+        } finally {
+          socket.off("end", abandon).off("close", abandon);
+        }
+      }
       if (!keepAlive || workbenchOwners.has(socket)) {
         throw new EffectRuntimeRequestError("Workbench requires a dedicated session owner socket", "invalid_request");
       }

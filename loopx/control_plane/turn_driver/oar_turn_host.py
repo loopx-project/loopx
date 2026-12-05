@@ -20,6 +20,7 @@ import threading
 from typing import Any
 
 from ...hosts.capabilities import NativeSessionFile
+from ...hosts.oar_deadline import OarTurnDeadline
 from ...hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
 from ..quota.turn_envelope import turn_host_lineage
 from ..goals.first_party_host_admission import (
@@ -144,6 +145,7 @@ def run_oar_turn_host(
     assert_turn_host_request_version(request)
     if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
         raise ValueError("OAR Turn execution deadline must be finite and positive")
+    deadline = OarTurnDeadline(timeout_seconds)
     resolved_runtime = normalize_oar_turn_runtime_id(
         runtime_id,
         allow_scripted=(oar_client is not None),
@@ -213,8 +215,7 @@ def run_oar_turn_host(
 
     try:
         with launch_ctx():
-            startup_timeout = 120.0 if timeout_seconds is None else max(30.0, min(timeout_seconds, 120.0))
-            opened = client.open_session(open_params, timeout=startup_timeout)
+            opened = deadline.open(client, open_params, startup_timeout=120.0)
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -276,13 +277,12 @@ def run_oar_turn_host(
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
         store_session(native_session_id)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
-        if timeout_seconds is not None:
-            prompt["timeoutMs"] = max(1, math.ceil(timeout_seconds * 1000))
         prompt_result = client.prompt_stream(
-            prompt,
-            timeout=timeout_seconds + 15.0 if timeout_seconds is not None else None,
+            (lambda: deadline.prompt_params(prompt)) if timeout_seconds is not None else prompt,
+            timeout=deadline.remaining(),
             launch_guard=launch_ctx if goal_admission is not None else None,
         )
+        deadline.remaining()
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:

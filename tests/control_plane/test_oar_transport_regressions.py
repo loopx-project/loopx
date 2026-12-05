@@ -274,14 +274,17 @@ def test_bounded_codex_never_accepts_partial_json_from_noncompleted_turn(tmp_pat
     assert client.closed == ["fixture-handle"]
 
 
-@pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (2.0, 17.0)])
-def test_codex_oar_stream_respects_the_requested_turn_deadline(tmp_path, timeout, read_timeout):
+@pytest.mark.parametrize("timeout", [None, 2.0])
+def test_codex_oar_stream_respects_the_requested_turn_deadline(tmp_path, timeout):
     client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
     codex_cli.run_codex_cli_host(
         _request(), runtime_root=tmp_path / "runtime", project=tmp_path,
         oar_client=client, timeout_seconds=timeout,
     )
-    assert client.read_timeout == read_timeout
+    if timeout is None:
+        assert client.read_timeout is None
+    else:
+        assert 0 < client.read_timeout <= timeout
 
 
 def test_bounded_codex_native_timeout_retains_the_recoverable_session(tmp_path):
@@ -450,7 +453,7 @@ def test_oar_codex_timeout_preserves_native_session_sha256_and_blocks_replaced_b
     )
 
     class TimeoutClient(ResultClient):
-        def open_session(self, _params):
+        def open_session(self, _params, *, timeout=None):
             return {"session_key": "sk-timeout", "native_session_id": "native-codex-123"}
 
         def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None):
@@ -525,7 +528,7 @@ def test_oar_codex_defers_finalize_request_until_prompt_send_and_reports_usage(t
     observed_usage: list[dict[str, object]] = []
 
     class RecordingClient(ResultClient):
-        def open_session(self, _params):
+        def open_session(self, _params, *, timeout=None):
             events.append("open_session")
             return {"session_key": "sk-usage", "native_session_id": "native-usage-1"}
 
@@ -722,3 +725,49 @@ def test_claude_chat_does_not_replay_a_possibly_dispatched_prompt(tmp_path, code
     assert client.prompts == 1
     assert len(client.opens) == 1
     assert not adapter.healthcheck()
+
+
+def test_bounded_codex_does_not_dispatch_after_open_consumes_its_deadline(tmp_path, monkeypatch):
+    from loopx.hosts import oar_deadline
+
+    now = [100.0]
+    monkeypatch.setattr(oar_deadline, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class SlowOpen(ResultClient):
+        def open_session(self, params, **kwargs):
+            # The handshake won the race to acknowledge, but its receipt reached
+            # the caller after the Turn budget. It must still release the handle.
+            now[0] += 1.4
+            return super().open_session(params, **kwargs)
+
+        def prompt_stream(self, *args, **kwargs):
+            pytest.fail("prompt dispatched after the execution deadline")
+
+    client = SlowOpen({})
+    with pytest.raises(BuiltInHostError) as exc:
+        codex_cli.run_codex_cli_host(_request(), runtime_root=tmp_path / "runtime",
+                                     project=tmp_path, timeout_seconds=1.0, oar_client=client)
+    assert exc.value.failure_kind == "executor_timeout"
+    assert client.closed == ["fixture-handle"]
+
+
+def test_codex_chat_enforces_subsecond_deadline_on_native_stream(tmp_path):
+    from loopx.hosts.oar_client import OarSessionClient
+    from loopx.chat_agent import CodexChatAgentSession
+
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    session = CodexChatAgentSession.start(
+        codex_bin="codex", work_dir=tmp_path, goal_id="bounded-chat", objective="Respect deadline",
+        hard_timeout_sec=0.05, oar_client=client, oar_runtime_id="scripted",
+        oar_scripted_turns=[{"delayMs": 450, "text": "after deadline"}],
+    )
+    events = []
+    try:
+        with pytest.raises(CodexChatTimeoutError) as exc:
+            session.send("Brief turn", on_event=lambda kind, payload: events.append(kind))
+        assert exc.value.error_code == "hard_timeout"
+        assert "answer.final" not in events
+    finally:
+        session.close()
+        client.shutdown()
+        client.close_transport()
