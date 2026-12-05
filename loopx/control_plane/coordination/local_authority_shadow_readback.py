@@ -13,7 +13,7 @@ from typing import Any
 from ..projects.registry_codec import load_registry
 from ...paths import resolve_runtime_root
 from ...registry import find_registry_goal
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from . import local_authority_shadow_history as outbox
 from .coordination_state_contract_generated import (
     COORDINATION_RUNTIME_SHADOW_INSPECT_REQUEST_SCHEMA as RUNTIME_SHADOW_INSPECT_REQUEST_SCHEMA_VERSION,
@@ -45,20 +45,21 @@ def read_local_authority_shadow(
 ) -> dict[str, Any]:
     """Read-only candidate view through the TypeScript store boundary."""
 
-    result = effect_runtime_result(
-        "coordination.runtime_shadow.outbox_read",
-        {
-            "schema_version": LOCAL_AUTHORITY_SHADOW_READ_REQUEST_SCHEMA,
-            "runtime_root": str(runtime_root),
-            "goal_id": goal_id,
-            "store_kind": store_kind,
-            "scan_after_cursor": scan_after_cursor,
-            "scan_limit": scan_limit,
-            "receipt_operation_id": receipt_operation_id,
-            "read_model": read_model,
-        },
-        timeout=15.0,
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "coordination.runtime_shadow.outbox_read",
+            {
+                "schema_version": LOCAL_AUTHORITY_SHADOW_READ_REQUEST_SCHEMA,
+                "runtime_root": str(runtime_root),
+                "goal_id": goal_id,
+                "store_kind": store_kind,
+                "scan_after_cursor": scan_after_cursor,
+                "scan_limit": scan_limit,
+                "receipt_operation_id": receipt_operation_id,
+                "read_model": read_model,
+            },
+            timeout=15.0,
+        )
     if (
         not isinstance(result, dict)
         or result.get("schema_version") != LOCAL_AUTHORITY_SHADOW_READ_RESULT_SCHEMA

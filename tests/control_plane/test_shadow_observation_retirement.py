@@ -213,3 +213,30 @@ def test_historical_observation_imports_share_the_retained_owner():
     for name in ("inspect_coordination_runtime_shadow", "qualify_coordination_runtime_shadow",
                  "read_coordination_runtime_shadow_todo_candidate"):
         assert getattr(old, name) is getattr(reader, name)
+
+
+def test_read_local_authority_shadow_pins_request_runtime_revision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.coordination import local_authority_shadow_readback as reader
+
+    revisions = []
+
+    def spy_effect_runtime_result(_method, _payload, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": reader.LOCAL_AUTHORITY_SHADOW_READ_RESULT_SCHEMA,
+            "goal_id": "goal_1",
+            "exists": False,
+        }
+
+    monkeypatch.setattr(reader, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = reader.read_local_authority_shadow(
+        runtime_root=tmp_path / "runtime",
+        goal_id="goal_1",
+    )
+    assert result["exists"] is False
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -400,3 +400,28 @@ def test_python_facade_rejects_malformed_runtime_result(monkeypatch) -> None:
             applied_interval_elapsed=False,
             has_host_update_failures=False,
         )
+
+
+def test_scheduler_state_transition_pins_request_runtime_revision(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = state_transition_rules.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        state_transition_rules, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    projected = state_transition_rules.project_monitor_todo_schedule(
+        generated_at="2026-12-02T00:00:00Z",
+        cadence="30m",
+    )
+    assert projected.cadence_seconds == 1800
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
