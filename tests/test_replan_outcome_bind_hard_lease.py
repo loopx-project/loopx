@@ -1586,3 +1586,153 @@ def test_writeback_abort_read_failure_omits_unknown_status_instead_of_reporting_
     ])
     succ_after = next(t for t in def_after["todos"] if t["todo_id"] == recorded["succ_id"])
     assert succ_after["status"] == "deferred"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("failure_mode", ["one_shot_lookup", "lookup_and_defer_fail_then_read_open", "persistent_outage"])
+def test_retry_existing_reopened_successor_status_read_failure_preserves_identity_and_cleanup_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, failure_mode: str,
+) -> None:
+    """Retrying the original Turn after reopening its staged successor must retain todo_id and cleanup state if status lookup raises OSError."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    real_list_todos = getattr(writeback_mod, "list_goal_todos")
+    state: dict[str, Any] = {"fail_first_commit": True, "remaining_read_failures": 0}
+
+    def fail_first_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run") and state["fail_first_commit"]:
+            state["fail_first_commit"] = False
+            raise OSError("first attempt durable writeback failed")
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", fail_first_commit)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across retry status read failure",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": f"retry-status-read-{failure_mode}",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    turn_id = f"retry-status-read-{failure_mode}-{provider}"
+    rc_first, out_first = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", turn_id, "--no-global-sync", "--execute",
+    ])
+    assert rc_first == 1 and out_first.get("ok") is False, out_first
+    succ_id = str(out_first["staged_replan_successor"]["todo_id"])
+
+    # Reopen the existing successor before retrying the original Turn.
+    _, deferred_before = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+    ])
+    prev_rev = str(deferred_before["authority_read"]["provider_revision"])
+    rc_open, open_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+        "--role", "agent", "--agent-id", "codex-fixture",
+        "--status", "open", "--clear-resume-when",
+        "--reason", "Reopened before retrying original Turn.",
+        "--update-operation-id", f"reopen-retry-{failure_mode}-{provider}",
+        "--update-expected-provider-revision", prev_rev,
+    ])
+    assert rc_open == 0 and open_out.get("ok") is True, open_out
+
+    real_add = getattr(writeback_mod, "_run_successor_add")
+
+    def arm_read_failure_after_reacquiring_existing_id(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        created = cast(dict[str, Any], real_add(*args, **kwargs))
+        if not kwargs.get("dry_run") and (created.get("already_exists") or created.get("status") in {"recovered", "replayed"}):
+            state["remaining_read_failures"] = (
+                1 if failure_mode == "one_shot_lookup"
+                else 2 if failure_mode == "lookup_and_defer_fail_then_read_open"
+                else 10
+            )
+        return created
+
+    def flaky_retry_reads(**kwargs: Any) -> dict[str, Any]:
+        if state["remaining_read_failures"] > 0:
+            state["remaining_read_failures"] -= 1
+            raise OSError("simulated retry status read I/O error")
+        return cast(dict[str, Any], real_list_todos(**kwargs))
+
+    monkeypatch.setattr(writeback_mod, "_run_successor_add", arm_read_failure_after_reacquiring_existing_id)
+    monkeypatch.setattr(writeback_mod, "list_goal_todos", flaky_retry_reads)
+
+    rc_retry, out_retry = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-instance-id", turn_id, "--no-global-sync", "--execute",
+    ])
+    state["remaining_read_failures"] = 0
+    assert rc_retry == 1 and out_retry.get("ok") is False, out_retry
+    assert "simulated retry status read I/O error" in str(out_retry.get("error") or ""), out_retry
+
+    staged_meta = out_retry.get("staged_replan_successor")
+    assert isinstance(staged_meta, dict), out_retry
+    assert staged_meta.get("todo_id") == succ_id, staged_meta
+
+    if failure_mode == "one_shot_lookup":
+        assert staged_meta.get("status") == "deferred", staged_meta
+        assert "cleanup_pending" not in staged_meta, staged_meta
+        assert "cleanup_diagnostics" not in out_retry, out_retry
+        _, def_list = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+        ])
+        assert any(t["todo_id"] == succ_id and t["status"] == "deferred" for t in def_list["todos"])
+    elif failure_mode == "lookup_and_defer_fail_then_read_open":
+        assert staged_meta.get("status") == "open", staged_meta
+        assert staged_meta.get("cleanup_pending") is True, staged_meta
+        diag = out_retry.get("cleanup_diagnostics")
+        assert isinstance(diag, dict) and diag.get("todo_id") == succ_id and diag.get("current_status") == "open", diag
+        _, open_list = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "open",
+        ])
+        assert any(t["todo_id"] == succ_id and t["status"] == "open" for t in open_list["todos"])
+    else:
+        assert staged_meta.get("cleanup_pending") is True, staged_meta
+        assert "status" not in staged_meta, staged_meta
+        diag = out_retry.get("cleanup_diagnostics")
+        assert isinstance(diag, dict) and diag.get("todo_id") == succ_id and "current_status" not in diag, diag
+        _, open_list = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "open",
+        ])
+        assert any(t["todo_id"] == succ_id and t["status"] == "open" for t in open_list["todos"])

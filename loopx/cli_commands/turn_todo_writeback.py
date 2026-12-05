@@ -396,16 +396,20 @@ def materialize_replan_successor_before_refresh(
     if not settlement_identity.replan_obligation_id or selected_todo or not isinstance(spec, Mapping):
         return None, None
     staged_successor: dict[str, str] | None = None
+    expected_todo_id = ""
+    expected_outcome_id = ""
     try:
         if spec.get("mode") == "create_successor":
             raw_oid = spec.get("outcome_id")
             outcome_id = str(raw_oid) if isinstance(raw_oid, str) and raw_oid else ""
+            expected_outcome_id = outcome_id
             _validate_requested_outcome_id(
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 settlement_identity=settlement_identity,
                 requested_outcome_id=outcome_id or None,
             )
+            expected_todo_id = _staged_successor_todo_id(settlement_identity)
             raw_tx = plan.get("transaction")
             tx = raw_tx if isinstance(raw_tx, Mapping) else {}
             turn_key = str(tx.get("turn_key") or "")
@@ -415,7 +419,7 @@ def materialize_replan_successor_before_refresh(
                     runtime_root=runtime_root,
                     runtime_root_arg=runtime_root_arg,
                     settlement_identity=settlement_identity,
-                    todo_id=_staged_successor_todo_id(settlement_identity),
+                    todo_id=expected_todo_id,
                     turn_key=turn_key,
                     requested_outcome_id=outcome_id or None,
                 )
@@ -424,6 +428,7 @@ def materialize_replan_successor_before_refresh(
             todo_id = str(created.get("todo_id") or "")
             if not todo_id:
                 return None, {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
+            staged_successor = {"todo_id": todo_id, **({"outcome_id": outcome_id} if outcome_id else {})}
             if created.get("already_exists") or created.get("status") in {"recovered", "replayed"}:
                 if _lookup_todo_status(
                     registry_path=registry_path, runtime_root_arg=runtime_root_arg,
@@ -433,7 +438,6 @@ def materialize_replan_successor_before_refresh(
                         registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                         settlement_identity=settlement_identity, todo_id=todo_id,
                     )
-            staged_successor = {"todo_id": todo_id, **({"outcome_id": outcome_id} if outcome_id else {})}
             return staged_successor, None
         if spec.get("mode") == "settle_no_followup":
             prior_id = _staged_successor_todo_id(settlement_identity)
@@ -458,6 +462,11 @@ def materialize_replan_successor_before_refresh(
                                   runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=False)
         return None, None
     except RefreshTaskLeaseUnavailable:
+        if staged_successor is None and expected_todo_id and _safe_lookup_todo_status(
+            registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id, todo_id=expected_todo_id,
+        ):
+            staged_successor = {"todo_id": expected_todo_id, **({"outcome_id": expected_outcome_id} if expected_outcome_id else {})}
         if staged_successor is not None:
             staged_info_lease, cleanup_diag_lease = cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
@@ -469,6 +478,11 @@ def materialize_replan_successor_before_refresh(
                     abort_metadata_sink["cleanup_diagnostics"] = cleanup_diag_lease
         raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
+        if staged_successor is None and expected_todo_id and _safe_lookup_todo_status(
+            registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id, todo_id=expected_todo_id,
+        ):
+            staged_successor = {"todo_id": expected_todo_id, **({"outcome_id": expected_outcome_id} if expected_outcome_id else {})}
         if staged_successor is not None:
             staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
@@ -481,6 +495,11 @@ def materialize_replan_successor_before_refresh(
             )
         return None, _rejection_payload(exc)
     except EffectRuntimeRemoteError as exc:
+        if staged_successor is None and expected_todo_id and _safe_lookup_todo_status(
+            registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id, todo_id=expected_todo_id,
+        ):
+            staged_successor = {"todo_id": expected_todo_id, **({"outcome_id": expected_outcome_id} if expected_outcome_id else {})}
         staged_info_opt: dict[str, Any] | None = None
         cleanup_diag_opt: dict[str, Any] | None = None
         if staged_successor is not None:
@@ -501,6 +520,22 @@ def materialize_replan_successor_before_refresh(
         if cleanup_diag_opt is not None:
             extra["cleanup_diagnostics"] = cleanup_diag_opt
         return None, _rejection_payload(exc, **extra)
+    except Exception:
+        if staged_successor is None and expected_todo_id and _safe_lookup_todo_status(
+            registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            goal_id=settlement_identity.goal_id, todo_id=expected_todo_id,
+        ):
+            staged_successor = {"todo_id": expected_todo_id, **({"outcome_id": expected_outcome_id} if expected_outcome_id else {})}
+        if staged_successor is not None:
+            staged_info_unhandled, cleanup_diag_unhandled = cleanup_staged_replan_successor_on_abort(
+                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity, staged_successor=staged_successor,
+            )
+            if abort_metadata_sink is not None:
+                abort_metadata_sink["staged_replan_successor"] = staged_info_unhandled
+                if cleanup_diag_unhandled is not None:
+                    abort_metadata_sink["cleanup_diagnostics"] = cleanup_diag_unhandled
+        raise
 
 
 def _safe_validation_summary(prefix: str, detail: object = "") -> str:
