@@ -138,19 +138,8 @@ async function coreSummary(state: string, options: Options, reported?: { url?: u
   return { url, reachable, managed };
 }
 
-function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbackRoot: string): string[] {
-  const raw: string[] = workdirs.split(',').map(item => item.trim()).filter(Boolean);
-  if (dataDir) {
-    const extraFile = join(dataDir, 'workdirs.json');
-    if (existsSync(extraFile)) {
-      try {
-        const parsed = JSON.parse(readFileSync(extraFile, 'utf8')) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) if (typeof item === 'string' && item.trim()) raw.push(item.trim());
-        }
-      } catch { /* ignore unreadable workdirs.json */ }
-    }
-  }
+function configuredScanRoots(workdirs: string): string[] {
+  const raw = workdirs.split(',').map(item => item.trim()).filter(Boolean);
   const seen = new Set<string>();
   const resolved: string[] = [];
   for (const item of raw) {
@@ -162,12 +151,11 @@ function collectScanRoots(workdirs: string, dataDir: string | undefined, fallbac
       }
     } catch { /* ignore missing or non-directory roots */ }
   }
-  if (resolved.length) return resolved;
-  try { return [realpathSync(fallbackRoot)]; } catch { return [fallbackRoot]; }
+  return resolved;
 }
 
 async function ensureManagedCore(
-  state: string, app: string, workdirs: string, options: Options, dataDir?: string, registry?: string,
+  state: string, app: string, configuredRoots: string[], options: Options, dataDir: string, registry?: string,
 ): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
   if (options.corePort != null && (!Number.isInteger(options.corePort) || options.corePort < 1 || options.corePort > 65535)) {
     throw new Error('Core port must be between 1 and 65535.');
@@ -195,14 +183,17 @@ async function ensureManagedCore(
   const corePort = options.corePort ?? DEFAULT_CORE_PORT;
   const url = `http://127.0.0.1:${corePort}`;
   if (await probeCoreHealth(url)) return { url, createdRecord: false };
-  // Keep --scan-path strictly to static LOOCHAT_WORKDIRS and let --scan-roots-file track dynamic
-  // Workbench workdirs.json additions and revocations without requiring a Core restart.
-  const scanRoots = collectScanRoots(workdirs, undefined, options.sourceRoot);
+  // Core defaults to its own scan root when no path is passed. Use a private
+  // scratch directory when the user hasn't selected a static project.
+  const scanRoots = [...configuredRoots];
+  if (!scanRoots.length) {
+    const scratch = join(dataDir, 'scratch');
+    mkdirSync(scratch, { recursive: true, mode: 0o700 });
+    scanRoots.push(scratch);
+  }
   const args = ['-m', CORE_CLI_MODULE, 'chat', ...(registry ? [] : ['--global-registry']), '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
   for (const dir of scanRoots) args.push('--scan-path', dir);
-  if (dataDir) {
-    args.push('--scan-roots-file', join(dataDir, 'workdirs.json'));
-  }
+  args.push('--scan-roots-file', join(dataDir, 'workdirs.json'));
   const explicitAssets = process.env.LOOPX_CHAT_ASSETS;
   if (explicitAssets) {
     args.push('--assets-dir', explicitAssets);
@@ -419,10 +410,13 @@ export async function prepareLaunch(state: string, options: Options, initialize 
     if (!dirs.length) mkdirSync(scratch, { recursive: true, mode: 0o700 });
     env.LOOCHAT_WORKDIRS = dirs.length ? dirs.join(',') : scratch;
   }
+  // Auto-discovery consumes Core grants. Only explicitly configured directories
+  // can independently grant a managed Core a static scan path.
+  const coreScanRoots = configuredScanRoots(workdirs?.length ? env.LOOCHAT_WORKDIRS! : config.LOOCHAT_WORKDIRS || '');
   const preferences = { registry, defaultRegistry, workdirs, discoveryCwd };
   env.LOOCHAT_PORT = String(port);
   env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
-  return { app, entry, envFile, port, env, preferences };
+  return { app, entry, envFile, port, env, preferences, coreScanRoots };
 }
 
 export async function workbench(options: Options): Promise<Report> {
@@ -528,7 +522,7 @@ export async function workbench(options: Options): Promise<Report> {
       if (options.withCore) {
         const launch = await prepareLaunch(state, { ...options, appDir: current.app_dir || options.appDir }, false);
         const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || DEFAULT_CORE_PORT) : DEFAULT_CORE_PORT);
-        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort }, launch.env.LOOCHAT_DATA_DIR, launch.env.LOOCHAT_LOOPX_REGISTRY);
+        const managedCore = await ensureManagedCore(state, launch.app, launch.coreScanRoots, { ...options, corePort: targetPort }, launch.env.LOOCHAT_DATA_DIR!, launch.env.LOOCHAT_LOOPX_REGISTRY);
         managedCore.spawned?.unref();
         const refreshed = await observed();
         return access(refreshed ?? current);
@@ -578,7 +572,7 @@ export async function workbench(options: Options): Promise<Report> {
       rmSync(socket);
     }
     if (options.withCore) {
-      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options, env.LOOCHAT_DATA_DIR, env.LOOCHAT_LOOPX_REGISTRY);
+      const managedCore = await ensureManagedCore(state, app, launch.coreScanRoots, options, env.LOOCHAT_DATA_DIR!, env.LOOCHAT_LOOPX_REGISTRY);
       coreChild = managedCore.spawned;
       createdCoreRecord = managedCore.createdRecord;
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
