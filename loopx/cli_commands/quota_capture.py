@@ -73,7 +73,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                                 include_work_opening: bool = False,
                                 include_vision_detail: bool = False,
                                 reader_argv: list[str] | None = None,
-                                initial_read_plan: dict[str, Any] | None = None) -> dict[str, Any]:
+                                initial_read_plan: dict[str, Any] | None = None,
+                                navigation_plan: dict[str, Any] | None = None) -> dict[str, Any]:
     """Publish the cheaper readable native transport for an already-decided view.
 
     TS owns valid deltas and their bindings. This IO adapter can only fall back
@@ -160,7 +161,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     )
     if stateless_navigation:
         try:
-            navigation_plan = _turn_envelope_result("context_select", context=current_document,
+            navigation_plan = navigation_plan if navigation_plan is not None else _turn_envelope_result(
+                "context_select", context=current_document,
                 select=[""], list_fields=True, include_initial_read_plan=True, normal_work_initial_read=True,
                 **({"include_vision_detail": True} if include_vision_detail else {}))
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
@@ -496,10 +498,11 @@ def _progressive_context_capture_view_with_initial_reference(
         surface = "complete_turn"
     max_output_bytes = getattr(args, "max_page_output_bytes", None)
     transport = _capture_selection_transport_template(payload, args, capture_root=directory.parent)
-    required, reference = capture_progressive_context(payload, directory=directory, surface=surface,
+    required, reference, navigation_plan = capture_progressive_context(payload, directory=directory, surface=surface,
         selection_command_args_template=transport, captured_decision=captured_decision,
         replan_reader_argv=reader_argv if stage_from_projection else None,
         max_page_output_bytes=max_output_bytes,
+        include_initial_read_plan=not page_attached or include_vision_detail,
         include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
@@ -526,7 +529,7 @@ def _progressive_context_capture_view_with_initial_reference(
             **({"capture_sha256": args.capture_sha256} if getattr(args, "capture_sha256", None) else {})},
         max_page_output_bytes=max_output_bytes,
         first_read_page_bytes=getattr(args, "page_bytes", None) if getattr(args, "initial_read", False) else None,
-        page_attached=page_attached,
+        page_attached=page_attached, navigation_plan=navigation_plan,
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
         include_vision_detail=include_vision_detail, reader_argv=reader_argv)
     initial_reference = view.get("first_read_reference")

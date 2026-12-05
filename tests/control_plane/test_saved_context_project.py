@@ -70,6 +70,7 @@ def _run_cli(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_path, monkeypatch, provider):
+    from loopx.control_plane.quota import turn_envelope
     from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
@@ -99,6 +100,14 @@ def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_pa
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     original_state = state.read_bytes()
     original_receipts = _heartbeat_receipt_count(runtime, turn)
+    operations = []
+    call_owner = turn_envelope._turn_envelope_result
+
+    def trace_owner(operation, **kwargs):
+        operations.append(operation)
+        return call_owner(operation, **kwargs)
+
+    monkeypatch.setattr(turn_envelope, "_turn_envelope_result", trace_owner)
     for path in captures:
         raw = path.read_bytes()
         original = json.loads(raw)
@@ -106,7 +115,10 @@ def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_pa
         args = ["quota", "context-project", "--capture-file", str(path), "--capture-sha256", digest,
             "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn,
             "--context-delivery", "auto", "--delta-delivery", "off"]
+        operations.clear()
         code, view = _run_cli(registry, runtime, *args, cwd=project)
+        assert operations.count("progressive_context_delivery") == 1
+        assert "context_select" not in operations
         assert code == 0 and view["ok"], view
         presented = read_cli_policy_payload(json.dumps(view), returncode=code)
         assert presented["goal_id"] == GOAL_ID
