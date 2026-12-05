@@ -8,9 +8,9 @@ from typing import Any
 
 
 _MIN_TIMESTAMP = datetime.min.replace(tzinfo=timezone.utc)
+_ISO_DATE = r"\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|\d{4}-\d{2}-\d{2}|\d{8}"
 _ISO_DATE_WITH_SEPARATOR = re.compile(
-    r"^(?P<date>\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|"
-    r"\d{4}-\d{2}-\d{2}|\d{8})(?P<separator>[^Zz])(?P<clock>.+)$"
+    rf"^(?P<date>{_ISO_DATE})(?P<separator>[\s\S])(?P<clock>.*)$"
 )
 _ISO_CLOCK = re.compile(r"^(\d{2})(?:(:?)(\d{2})(?:\2(\d{2}))?)?([.,]\d+)?$")
 
@@ -27,11 +27,15 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
     match = _ISO_DATE_WITH_SEPARATOR.fullmatch(text)
     if match is None:
         return text
+    if match.group("separator") in ("Z", "z"):
+        return None
 
     clock = match.group("clock")
+    if not clock:
+        return text
     zone_suffix = ""
     if clock.endswith(("Z", "z")):
-        clock, zone_suffix = clock[:-1], clock[-1:]
+        clock, zone_suffix = clock[:-1], "+00:00"
     else:
         zone_index = next((i for i, char in enumerate(clock) if i and char in "+-"), None)
         if zone_index is not None:
@@ -77,9 +81,7 @@ def parse_timestamp(value: Any) -> datetime | None:
     if stable_text is None:
         return None
     try:
-        parsed = datetime.fromisoformat(
-            stable_text.replace("Z", "+00:00").replace("z", "+00:00")
-        )
+        parsed = datetime.fromisoformat(stable_text)
         if parsed.tzinfo is None:
             return parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)

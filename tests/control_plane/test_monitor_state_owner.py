@@ -83,6 +83,11 @@ def test_monitor_effect_replay_and_generation_are_locked_public_writer_semantics
     "1970-02-30", "2021-W53", "1970-01-01T24:00:00", "1970-01-01T01:00+24:00",
     "9999-12-31T24:00:00", "9999-12-31T24:00:00Z", "9999-12-31T24:00:00.000000",
     "1970-01-01T00:0000", "1970-01-01T0000:00", "tomorrow", "2030",
+    "1970-01-01Z", "1970-01-01z", "19700101Z", "19700101z",
+    "1970-W01-4Z", "1970W014z", "1970-W01Z", "1970W01z",
+    # Misplaced Z/z must not be rescued by a global Z replacement downstream.
+    "1970-01-01ZZ", "1970-01-01Z+08:00", "1970-01-01z-05:00", "1970-W01Z+08:00",
+    "1970W014ZZ", "1970-01-01T00:00:00Z:30", "1970-01-01T00:00:00z:00.1",
 ])
 def test_monitor_timestamp_input_matches_retained_python_iso_codec(value):
     request = {
