@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TypeVar, cast, overload
 
+from ..effect_runtime import effect_runtime_request_scope
+
 
 _DefaultT = TypeVar("_DefaultT")
 
@@ -278,15 +280,17 @@ def load_scoped_registry(
 
 @contextmanager
 def capability_hook_request_scope() -> Iterator[CapabilityHookRequestScope]:
-    """Scope registry snapshot reuse to a single hook dispatch pass."""
+    """Scope registry snapshot reuse and managed runtime revision to one hook pass."""
 
     existing = _ACTIVE_HOOK_REQUEST_SCOPE.get()
     if existing is not None:
-        yield existing
+        with effect_runtime_request_scope():
+            yield existing
         return
     scope = CapabilityHookRequestScope()
     token = _ACTIVE_HOOK_REQUEST_SCOPE.set(scope)
     try:
-        yield scope
+        with effect_runtime_request_scope():
+            yield scope
     finally:
         _ACTIVE_HOOK_REQUEST_SCOPE.reset(token)
