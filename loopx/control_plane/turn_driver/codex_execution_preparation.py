@@ -608,6 +608,37 @@ def guard_native_recovery_publication(
         yield
 
 
+def native_preparation_turn_is_settled(request: Mapping[str, Any]) -> bool:
+    """Read the original bound settlement before offering preparation recovery."""
+    from ..quota.effect_program import ReceiptBoundReplayPhase
+    from ..quota.settlement import read_heartbeat_settlement
+
+    goal, agent, todo, turn = (_exact_identity(request.get(key)) for key in
+                               ("goal_id", "agent_id", "todo_id", "turn_instance_id"))
+    route = request.get("authority_route")
+    if not goal or not agent or not todo or not turn or not isinstance(route, Mapping):
+        return False
+    root = _exact_identity(route.get("runtime_root"))
+    registry = _exact_identity(route.get("registry_path"))
+    goal_ref = request.get("goal_ref")
+    if (normalize_turn_instance_id(turn) != turn or not root or not registry
+            or not Path(root).is_absolute() or not Path(registry).is_absolute()
+            or (goal_ref is not None and not isinstance(goal_ref, Mapping))):
+        return False
+    try:
+        original = read_heartbeat_settlement(
+            Path(root), goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
+            registry_path=Path(registry), goal_ref=goal_ref, include_record_bodies=False,
+        )
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False  # An unavailable settlement keeps the exact recovery route.
+    if original is None or original.replay_phase is not ReceiptBoundReplayPhase.SETTLED:
+        return False
+    identity = original.identity.value
+    return (identity is not None and (identity.goal_id, identity.agent_id, identity.todo_id,
+            identity.turn_instance_id) == (goal, agent, todo, turn))
+
+
 def codex_execution_preparation_readback_context(
     request: Mapping[str, Any], *, scenario: str, context_directory: str | None, progressive_enabled: bool,
 ) -> str | None:

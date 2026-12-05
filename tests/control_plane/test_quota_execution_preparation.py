@@ -685,10 +685,12 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interrupted_claim", [False, True])
 @pytest.mark.parametrize("spend_committed", [False, True])
 def test_restored_native_capture_does_not_claim_after_manual_writeback(
-    tmp_path, monkeypatch, provider, spend_committed,
+    tmp_path, monkeypatch, provider, spend_committed, interrupted_claim,
 ):
+    from loopx.control_plane.turn_driver.codex_context import native_execution_preparation_request
     from test_quota_settlement_cli import _initialize_git_checkout, _spend_run_count
 
     project = tmp_path / "project"
@@ -739,7 +741,16 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
     digest = hashlib.sha256(original).hexdigest()
     assert first["execution_preparation"]["state"] == "claim_required"
     assert hook("PostToolUse") == {}  # Missing native journal uses ordinary preparation.
-    claim = invoke(*first["execution_preparation"]["claim"]["cli_args"], "--thin")
+    claim_args = first["execution_preparation"]["claim"]["cli_args"]
+    if interrupted_claim:
+        assert hook("SessionStart") == {}
+        assert _present_saved_guard(project, native, capture, scenario, turn) == digest
+        event = {"session_id": "manual-recovery-session", "cwd": str(project), "hook_event_name": "PostToolUse"}
+        # The Hook can exit after reserving its attempt but before invoking the claim.
+        reserved = native_execution_preparation_request(str(native), event)
+        assert reserved is not None and reserved.get("readback_only") is not True
+        claim_args = reserved["claim_args"]
+    claim = invoke(*claim_args, "--thin")
     ready = invoke("quota", "should-run", *scope, "--runtime-profile", scenario, "--context-delivery", "off")
     assert ready["execution_preparation"]["state"] == "ready"
     proof = ready["execution_preparation"]["lease_proof"]
@@ -765,11 +776,20 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
     manual_receipts = invoke(*receipt_args)["receipts"]
     events = runtime / "goals" / GOAL / "rollout-event-log.jsonl"
     old_events = events.read_bytes()
-    assert hook("SessionStart") == {}
-    assert _present_saved_guard(project, native, capture, scenario, turn) == digest
-    refused = hook("PostToolUse")["hookSpecificOutput"]["additionalContext"]
-    assert "already settling or settled" in refused
-    assert hook("PostToolUse") == {}
+    if interrupted_claim:
+        if not spend_committed:
+            pending = hook("PostToolUse")["hookSpecificOutput"]["additionalContext"]
+            assert "host_execution_preparation_readback_required" in pending
+        else:
+            assert hook("PostToolUse") == {}
+            assert _present_saved_guard(project, native, capture, scenario, turn) == digest
+            assert hook("PostToolUse") == {}
+    else:
+        assert hook("SessionStart") == {}
+        assert _present_saved_guard(project, native, capture, scenario, turn) == digest
+        refused = hook("PostToolUse")["hookSpecificOutput"]["additionalContext"]
+        assert "already settling or settled" in refused
+        assert hook("PostToolUse") == {}
     assert invoke(*inspect)["lease"] == released
     assert invoke(*receipt_args)["receipts"] == manual_receipts
     assert source.read_bytes() == original and events.read_bytes() == old_events
@@ -777,6 +797,12 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
     assert invoke(*spend, cwd=delivery_worktree).get("idempotent_replay", False) is spend_committed
     assert invoke(*spend, cwd=delivery_worktree)["idempotent_replay"]
     assert _spend_run_count(runtime, goal_id=GOAL) == 1
+    if interrupted_claim:
+        after_spend = events.read_bytes()
+        assert hook("PostToolUse") == {}
+        assert _present_saved_guard(project, native, capture, scenario, turn) == digest
+        assert hook("PostToolUse") == {}
+        assert events.read_bytes() == after_spend
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
