@@ -22,6 +22,7 @@ import {
   clearPiDurableRuntime,
   listOarRuntimeCatalog,
   loadOarRuntime,
+  loadWorkbenchCursorRuntime,
   OAR_BUILTIN_RUNTIME_IDS,
   probeOarRuntime,
   registerPiDurableRuntime,
@@ -383,6 +384,51 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
   }
 });
 
+test("Workbench owner loss disposes a pending native open and status reads avoid native discovery", async (t) => {
+  let markStarted!: () => void;
+  let finishOpen!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const finish = new Promise<void>(resolve => { finishOpen = resolve; });
+  const runtime = scriptedRuntime({ id: "scripted", turn: turn => { turn.say("fixture"); } });
+  let disposed = 0;
+  let resourceReads = 0;
+  const hub = new OarSessionHub({ runtimeResolver: async () => ({
+    ...runtime,
+    session: async (...args: Parameters<typeof runtime.session>) => {
+      markStarted();
+      await finish;
+      const session = await runtime.session(...args);
+      return new Proxy(session, { get(target, key) {
+        if (key === "dispose") return async () => { disposed++; await target.dispose(); };
+        if (key === "resources" || key === "nativeSessionFile") resourceReads++;
+        return Reflect.get(target, key, target);
+      } });
+    },
+  }) });
+  t.after(() => hub.disposeAll());
+  const options = { runtimeId: "scripted", cwd: "/tmp" };
+  const lost = new AbortController();
+  const opening = hub.openSession(options, lost.signal);
+  await started;
+  lost.abort();
+  finishOpen();
+  await assert.rejects(opening);
+  assert.equal(disposed, 1);
+  assert.equal(hub.activeSessionCount, 0);
+
+  const owner = new AbortController();
+  const opened = await hub.openSession(options, owner.signal);
+  const key = String(opened.session_key);
+  const status = await hub.sessionTelemetry(key, true);
+  assert.deepEqual(Object.keys(status).sort(), ["context_usage", "effort", "model", "session_key", "status"]);
+  assert.equal(resourceReads, 0);
+  await hub.sessionTelemetry(key);
+  assert.ok(resourceReads > 0);
+  owner.abort();
+  assert.equal(disposed, 2);
+  assert.equal(hub.activeSessionCount, 0);
+});
+
 test("OarSessionHub runs persistent multi-turn scripted session with live streaming, steering, abort, and telemetry", async () => {
   let turnIndex = 0;
   let releaseSecondTurn!: () => void;
@@ -574,6 +620,9 @@ test("OAR RPC decoders translate snake_case payloads and validate answer_questio
   assert.equal(opened.retainedBytes, 2048);
   assert.equal(opened.userQuestions, "host");
   assert.equal(opened.endTurnProcessesOnAbort, true);
+
+  assert.equal(decodeSendPromptParams({session_key: "with-image", input: "", images: [{ path: "/test/image.png" }]}).input, "");
+  assert.throws(() => decodeSendPromptParams({session_key: "without-image", input: "", images: []}), /non-empty string/);
 
   const prompt = decodeSendPromptParams({
     session_key: "sess-snake",
@@ -1107,6 +1156,15 @@ test("runtime_loader covers all 16 OAR built-in runtimes including cursor and pi
   const cursorProbe = await probeOarRuntime("cursor");
   assert.equal(cursorProbe.probe.runtime_id, "cursor");
   assert.equal(typeof cursorProbe.probe.available, "boolean");
+
+  await assert.rejects(loadWorkbenchCursorRuntime("file:///foreign_node_modules/@cursor/sdk/dist/esm/index.js"), /Invalid Workbench/);
+  // Discovery checks the selected module exists, without importing it or starting an SDK session.
+  if (["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"].includes(process.platform + "-" + process.arch)) {
+    const custom = await probeOarRuntime("cursor", { clientEnvironment: { LOOPX_OAR_CURSOR_SDK_MODULE: import.meta.url } });
+    const missing = await probeOarRuntime("cursor", { clientEnvironment: { LOOPX_OAR_CURSOR_SDK_MODULE: "file:///absent-sdk-entry.mjs" } });
+    assert.equal(custom.probe.available, true);
+    assert.equal(missing.probe.available, false);
+  }
 
   // Registering a host-owned pi-durable Harness binds cleanly (and fails closed if optional peers are absent).
   const fakeHarness = {

@@ -20,20 +20,6 @@ export const AGENT_FAMILY_ROOTS = [
   "coco",
   "openai",
   "anthropic",
-  "dsh",
-  "pi",
-  "opencode",
-  "antigravity",
-  "agy",
-  "kimi",
-  "qwen",
-  "devin",
-  "factory",
-  "grok",
-  "codebuddy",
-  "qoder",
-  "cursor",
-  "bottega",
 ] as const;
 
 export type AgentFamilyRoot = (typeof AGENT_FAMILY_ROOTS)[number];

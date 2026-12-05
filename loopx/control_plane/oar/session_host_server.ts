@@ -23,6 +23,7 @@ import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   OarSessionHub,
   decodeAnswerQuestionParams,
+  decodeOarEnvironment,
   decodeOpenSessionParams,
   decodeSendPromptParams,
   type DeliverPromptParams,
@@ -91,6 +92,8 @@ const publicationReady = new Promise<void>((resolve) => {
 
 const sockets = new Set<Socket>();
 const activeSockets = new Set<Socket>();
+// A managed Workbench bridge owns its native session for the lifetime of its open socket.
+const workbenchOwners = new WeakMap<Socket, AbortController>();
 
 function resetIdleTimer(server: ReturnType<typeof createServer>): void {
   clearTimeout(idleTimer);
@@ -116,6 +119,8 @@ function resetIdleTimer(server: ReturnType<typeof createServer>): void {
 async function handleMethod(
   method: string,
   params: JsonObject,
+  socket: Socket,
+  keepAlive: boolean,
   streamSink?: StreamEventSink,
 ): Promise<Record<string, unknown>> {
   switch (method) {
@@ -157,20 +162,37 @@ async function handleMethod(
       );
     case "oar.probe_runtime":
       return hub.probeRuntime(requireNonEmptyString(params.runtime_id, "runtime_id"), {
+        clientEnvironment: decodeOarEnvironment(params.clientEnvironment),
         ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
         ...(params.include_models === true ? { includeModels: true } : {}),
         ...(typeof params.executable_path === "string" ? { executablePath: params.executable_path } : {}),
       });
     case "oar.probe_all_runtimes":
       return hub.probeAllRuntimes({
+        clientEnvironment: decodeOarEnvironment(params.clientEnvironment),
         ...(Array.isArray(params.runtime_ids)
           ? { runtimeIds: params.runtime_ids.filter((v): v is string => typeof v === "string") }
           : {}),
         ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
         ...(params.include_models === true ? { includeModels: true } : {}),
       });
-    case "oar.open_session":
-      return hub.openSession(decodeOpenSessionParams(params));
+    case "oar.open_session": {
+      const options = decodeOpenSessionParams(params);
+      if (!options.workbenchEnvironment) return hub.openSession(options);
+      if (!keepAlive || workbenchOwners.has(socket)) {
+        throw new EffectRuntimeRequestError("Workbench requires a dedicated session owner socket", "invalid_request");
+      }
+      const owner = new AbortController();
+      workbenchOwners.set(socket, owner);
+      if (socket.destroyed || socket.readableEnded) owner.abort();
+      else socket.resume(); // Observe EOF while the native handshake is still pending.
+      try {
+        return await hub.openSession(options, owner.signal);
+      } catch (error) {
+        workbenchOwners.delete(socket);
+        throw error;
+      }
+    }
     case "oar.prompt":
       return hub.sendPrompt(decodeSendPromptParams(params));
     case "oar.prompt_stream":
@@ -234,7 +256,7 @@ async function handleMethod(
         ...((params.include_tasks ?? params.includeTasks) === true ? { includeTasks: true } : {}),
       });
     case "oar.session_telemetry":
-      return hub.sessionTelemetry(requireNonEmptyString(params.session_key, "session_key"));
+      return hub.sessionTelemetry(requireNonEmptyString(params.session_key, "session_key"), params.status_only === true);
     case "oar.sync_goal":
       return hub.syncGoal({
         sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),
@@ -298,7 +320,7 @@ async function processLine(
             }
           }
         : undefined;
-    const result = await handleMethod(method, params, streamSink);
+    const result = await handleMethod(method, params, socket, keepAlive, streamSink);
     return {
       frame: `${JSON.stringify({ ok: true, request_id: requestId, result }, encodeOarCollection)}\n`,
       keepAlive: keepAlive && !shutdownRequested,
@@ -388,7 +410,7 @@ const server = createServer((socket) => {
         return;
       }
       inFlight = false;
-      socket.setTimeout(idleMs);
+      socket.setTimeout(workbenchOwners.has(socket) ? 0 : idleMs);
       if (raw.includes("\n")) consumeNext();
       else socket.resume();
     });
@@ -401,11 +423,14 @@ const server = createServer((socket) => {
   socket.on("error", () => socket.destroy());
   socket.on("end", () => {
     closedByPeer = true;
+    workbenchOwners.get(socket)?.abort();
     if (!inFlight) socket.end();
   });
   socket.on("close", () => {
+    workbenchOwners.get(socket)?.abort();
     sockets.delete(socket);
     activeSockets.delete(socket);
+    resetIdleTimer(server);
   });
   socket.on("data", (chunk: string) => {
     receivedBytes += Buffer.byteLength(chunk, "utf8");

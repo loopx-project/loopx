@@ -1,8 +1,6 @@
 import { ChevronDown, Clock3 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ChatApiError, discoverAgentModelOptions, type AgentModelDiscovery, type ChatSessionSummary } from "../../data/chat";
-import { getOarRuntimeConfigForm } from "../../data/oar-observe";
-import { OarSessionStatus } from "./oar-session-status";
 import { ContextHelp } from "./context-help";
 import { chatModelControls } from "./chat-model-controls";
 import { useWorkspaceI18n } from "./i18n";
@@ -10,8 +8,8 @@ import { WorkspaceSelect } from "./workspace-select";
 import { useComposerMenuSpace } from "./use-composer-menu-space";
 
 /** Reported models stay visible; missing observations belong in the settings disclosure. */
-export function ChatModelMenu({ agentId, goalId, projectRef, sessionId, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
-  agentId: string; goalId?: string; projectRef?: string; sessionId?: string; ordinary: boolean; model?: string; effort?: string;
+export function ChatModelMenu({ agentId, goalId, projectRef, ordinary, model = "", effort, readback, onModel, onEffort, onOpenDefaults }: {
+  agentId: string; goalId?: string; projectRef?: string; ordinary: boolean; model?: string; effort?: string;
   readback?: ChatSessionSummary; onModel?: (value: string) => void | Promise<void>; onEffort?: (value: string) => void | Promise<void>;
   onOpenDefaults?: () => void;
 }) {
@@ -44,7 +42,7 @@ export function ChatModelMenu({ agentId, goalId, projectRef, sessionId, ordinary
     if (!open || !editable) return;
     const controller = new AbortController();
     setDiscovery(null); setLoading(true); setError(null);
-    void discoverAgentModelOptions(agentId, controller.signal, {goalId, projectRef, modelId: model})
+    void discoverAgentModelOptions(agentId, controller.signal, goalId, model, projectRef)
       .then(result => { if (!controller.signal.aborted) { setDiscovery(result); setLoading(false); } })
       .catch(cause => { if (!controller.signal.aborted) {
         setError(cause instanceof Error ? cause.message : (zh ? "配置读取失败" : "Settings unavailable")); setLoading(false);
@@ -66,9 +64,6 @@ export function ChatModelMenu({ agentId, goalId, projectRef, sessionId, ordinary
   }, []);
   const activeDiscovery = discovery?.agent_id === agentId ? discovery : null;
   const controls = chatModelControls(activeDiscovery, model, effort, readback);
-  const runtimeForm = getOarRuntimeConfigForm(activeDiscovery?.oar_runtime_id ?? "");
-  const modelField = runtimeForm?.fields.find(field => field.kind === "model");
-  const effortField = runtimeForm?.fields.find(field => field.kind === "effort");
   const observed = controls.observedModel ?? (zh ? "模型设置" : "Model settings");
   const observedSettings = controls.observedModel ? [controls.observedEffort,
     controls.observedTier ? (["priority", "fast"].includes(controls.observedTier) ? "Fast" : controls.observedTier) : null,
@@ -88,23 +83,22 @@ export function ChatModelMenu({ agentId, goalId, projectRef, sessionId, ordinary
         ? [controls.observedModel, controls.observedEffort ? `${zh ? "推理" : "Reasoning"} ${controls.observedEffort}` : null,
           controls.observedTier ? `${zh ? "速度" : "Speed"} ${["priority", "fast"].includes(controls.observedTier) ? "Fast" : controls.observedTier}` : null].filter(Boolean).join(" · ")
         : (zh ? "运行时尚未回传实际模型" : "Runtime has not reported the actual model")}</p>
-      {open && sessionId && readback?.session_id === sessionId && readback.agent_id === agentId ? <OarSessionStatus key={sessionId} sessionId={sessionId} zh={zh} /> : null}
       {ordinary && !editable ? <p>{zh ? "请在此会话的原宿主或专属设置中调整配置。" : "Change this conversation in its owning host or dedicated settings."}</p> : null}
       {editable ? <>
         <div className="personal-model-next-heading"><strong>{zh ? "后续消息" : "Subsequent messages"}</strong>
         <ContextHelp label={zh ? "配置生效范围" : "When settings apply"}><p>{zh ? "保存到当前会话，后续消息采用；当前回合和原历史不变。尚未建立会话时，用于首次发送。" : "Saved to this conversation for subsequent messages; active work and history stay unchanged. Before a conversation exists, used for its first message."}</p></ContextHelp></div>
         <fieldset className="personal-model-options" disabled={saving}>
-        {controls.modelOptions.length && (!runtimeForm || modelField) ? <WorkspaceSelect ariaLabel={zh ? "选择模型" : "Select model"}
+        {controls.modelOptions.length ? <WorkspaceSelect ariaLabel={zh ? "选择模型" : "Select model"}
           className="personal-agent-select personal-model-select" onChange={value => void save(() => onModel?.(value))}
-          prefixLabel={zh ? "模型" : modelField?.label.en ?? "Model"} value={model} options={[
+          prefixLabel={zh ? "模型" : "Model"} value={model} options={[
             ...(!model ? [{ disabled: true, label: zh ? "选择模型" : "Choose model", value: "" }] : []),
             ...(model && !controls.modelOptions.some(option => option.value === model)
               ? [{ disabled: true, label: `${model} · ${zh ? "未列入可选模型" : "Not in catalog"}`, value: model }] : []),
             ...controls.modelOptions.map(option => ({ label: option.value === model ? option.value : option.label, value: option.value })),
           ]}/> : null}
-        {controls.reasoningOptions.length && (!runtimeForm || effortField) && onEffort ? <WorkspaceSelect ariaLabel={zh ? "选择思考深度" : "Select reasoning effort"}
+        {controls.reasoningOptions.length && onEffort ? <WorkspaceSelect ariaLabel={zh ? "选择思考深度" : "Select reasoning effort"}
           className="personal-agent-select personal-model-select" onChange={value => void save(() => onEffort(value))}
-          prefixLabel={zh ? "思考深度" : effortField?.label.en ?? "Reasoning"} value={controls.effort} options={[
+          prefixLabel={zh ? "思考深度" : "Reasoning"} value={controls.effort} options={[
             ...(!readback ? [{ value: "", label: zh ? "沿用默认" : "Use default" }] : []),
             ...(controls.effort && !controls.reasoningOptions.some(option => option.value === controls.effort)
               ? [{ value: controls.effort, label: `${controls.effort} · ${zh ? "当前不可用" : "Unavailable"}`, disabled: true }] : []),

@@ -603,6 +603,9 @@ test("OarSessionHub exposes persistence degradation and failed record seqs when 
   const telemetry = await hub.sessionTelemetry("degraded-sess");
   assert.equal((telemetry.persistence as { degraded: boolean }).degraded, true);
 
+  const status = await hub.sessionTelemetry("degraded-sess", true);
+  assert.deepEqual(status.persistence, { degraded: true, failed_record_count: persistence.failed_record_count });
+
   await hub.closeSession("degraded-sess");
   const replay = hub.readRecords({ sessionKey: "degraded-sess" });
   assert.equal(replay.source, "sqlite");

@@ -56,6 +56,65 @@ def test_prompt_stream_distinguishes_omitted_and_unbounded_deadlines(tmp_path: P
         client.close_transport()
 
 
+@pytest.mark.parametrize("discard_reply", [False, True])
+def test_managed_open_socket_owns_only_its_workbench_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discard_reply: bool,
+) -> None:
+    runtime_dir = tmp_path / "oar"
+    owner = OarSessionClient(runtime_dir=runtime_dir, idle_ms=300, allow_scripted_runtime=True)
+    observer = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    options = {"runtimeId": "scripted", "cwd": str(tmp_path)}
+    try:
+        ordinary = owner.open_session(options)
+        managed_options = {**options, "permissionMode": "unrestricted_explicit", "env": {}, "workbenchEnvironment": True}
+        if discard_reply:
+            read_line = owner._read_line_from
+
+            def lose_acknowledgement(sock: socket.socket, buf: bytearray) -> bytes:
+                read_line(sock, buf)  # The native session exists, but the bridge never gets its key.
+                raise TimeoutError("dropped open acknowledgement")
+
+            monkeypatch.setattr(owner, "_read_line_from", lose_acknowledgement)
+            with pytest.raises(TimeoutError, match="dropped open acknowledgement"):
+                owner.open_session(managed_options)
+        else:
+            managed = owner.open_session(managed_options)
+            # Prompts and status use separate sockets. Silence on the open socket
+            # must therefore never release a healthy Workbench session.
+            time.sleep(0.45)
+            status = owner.session_telemetry(str(managed["session_key"]), status_only=True)
+            assert set(status) == {"session_key", "status", "context_usage", "model", "effort"}
+            assert status["session_key"] == managed["session_key"]
+            owner.close_transport()
+        deadline = time.monotonic() + 3
+        while observer.list_sessions()["active_sessions"] != 1:
+            assert time.monotonic() < deadline, "Workbench session survived loss of its owner"
+            time.sleep(0.02)
+        assert "resources" in observer.session_telemetry(str(ordinary["session_key"]))
+    finally:
+        owner.close_transport()
+        observer.shutdown()
+        observer.close_transport()
+
+
+def test_status_only_never_restarts_a_lost_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime_dir = tmp_path / "oar"
+    client = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    other = OarSessionClient(runtime_dir=runtime_dir, allow_scripted_runtime=True)
+    try:
+        with pytest.raises(OarHostError, match="No OAR host"):
+            client.session_telemetry("unknown", status_only=True)
+        opened = client.open_session({"runtimeId": "scripted", "cwd": str(tmp_path)})
+        other.shutdown()
+        # The read may reconnect to the same endpoint but must never replace it.
+        monkeypatch.setattr(client, "_ensure_daemon", lambda: pytest.fail("status attempted to restart the host"))
+        with pytest.raises((OarHostError, OSError)):
+            client.session_telemetry(str(opened["session_key"]), status_only=True)
+    finally:
+        client.close_transport()
+        other.close_transport()
+
+
 def test_oar_execution_engine_selection_flag() -> None:
     assert oar_execution_engine_selected({}) is True
     assert oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "legacy"}) is False

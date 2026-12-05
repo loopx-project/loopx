@@ -42,13 +42,26 @@ def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch
     try:
         assert observe(detached) == (200, {"ok": True, "session_id": detached, "observation": None})
         assert observe("missing")[0] == 404
-        assert observe(active) == (200, {"ok": True, "session_id": active, "observation": {"kind": "idle"}})
+        assert observe(active) == (200, {"ok": True, "session_id": active, "observation": {"kind": "idle", "model": "scripted-1"}})
         adapter.start_turn("Read status.", lambda *_: None)
         status, result = observe(active)
         assert status == 200
         percent = result["observation"].pop("context_percent")
         assert 0 < percent <= 100
-        assert result == {"ok": True, "session_id": active, "observation": {"kind": "idle", "last_outcome": "completed"}}
+        assert result == {"ok": True, "session_id": active, "observation": {"kind": "idle", "last_outcome": "completed", "model": "scripted-1"}}
+        telemetry = client.session_telemetry
+        with monkeypatch.context() as patch:
+            def with_storage_failure(key, *, status_only):
+                assert status_only
+                return {**telemetry(key, status_only=True), "persistence": {
+                    "degraded": True, "failed_record_count": 2, "failed_record_seqs": [3, 4], "last_error": "private",
+                }}
+
+            patch.setattr(client, "session_telemetry", with_storage_failure)
+            status, degraded = observe(active)
+            assert status == 200
+            assert degraded["observation"] == {**result["observation"], "context_percent": percent,
+                                               "persistence_degraded": True, "failed_record_count": 2}
         client.close_session(adapter._oar_session_key)
         status, error = observe(active)
         assert status == 503

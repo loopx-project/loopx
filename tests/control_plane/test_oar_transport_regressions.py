@@ -672,3 +672,31 @@ def test_builtin_oar_chat_endpoints_do_not_falsely_claim_read_only(monkeypatch):
     for agent_id in ("qwen", "grok", "kimi", "opencode"):
         assert by_id[agent_id]["trust_scope"] == "unrestricted_native"
         assert by_id[agent_id]["read_only_enforced"] is False
+
+
+@pytest.mark.parametrize(("code", "emitted_tool"), [
+    ("transport_lost", False),
+    ("transport_lost", True),
+    ("oar_session_not_found", True),
+])
+def test_claude_chat_does_not_replay_a_possibly_dispatched_prompt(tmp_path, code, emitted_tool):
+    from loopx.chat.providers import ClaudeCodeAdapter
+
+    class DisconnectedClient(ResultClient):
+        prompts = 0
+
+        def prompt_stream(self, _params, *, on_event, timeout):
+            self.prompts += 1
+            if emitted_tool:
+                on_event({"kind": "tool_call_started", "sessionId": "fixture-native", "agentPath": [], "tool": "write"})
+            raise OarHostError(code, "connection lost", failure_kind="transport_lost" if code == "transport_lost" else None)
+
+    client = DisconnectedClient(None)
+    executable = tmp_path / "claude"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    adapter = ClaudeCodeAdapter.start(claude_bin=str(executable), work_dir=tmp_path, oar_client=client)
+    with pytest.raises(CodexChatAgentError):
+        adapter.start_turn("Change the file", lambda *_: None)
+    assert client.prompts == 1
+    assert len(client.opens) == 1
+    assert not adapter.healthcheck()

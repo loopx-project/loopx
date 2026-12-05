@@ -13,7 +13,7 @@ import { isSupportedNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
   envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
-  force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
+  oarHostEnv?: NodeJS.ProcessEnv; force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
 type CoreSummary = { url: string; reachable: boolean; managed: boolean };
 type CoreRecord = { pid: number; url: string; port: number; started_at: string; log: string; managed: true };
 type Report = { ok: boolean; state?: string; service?: string; instance_id?: string; pid?: number;
@@ -324,6 +324,19 @@ function appDirectory(options: Options): string {
   return realpathSync(app);
 }
 
+/** A Workbench account may override HOME, PATH and provider credentials for its own
+ * sessions. Only Core's system paths and storage selection may bootstrap a shared host. */
+export function oarHostEnvironment(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ['HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR', 'TEMP', 'TMP',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+    'LOOPX_OAR_SESSIONS_DB', 'LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR']) {
+    if (parent[key] !== undefined) env[key] = parent[key];
+  }
+  if (parent.LOOPX_OAR_HOST_DIR?.trim()) env.LOOPX_OAR_HOST_DIR = resolve(parent.LOOPX_OAR_HOST_DIR.trim());
+  return env;
+}
+
 /** Keep another Workbench/agent session's runtime wiring out of the new process. */
 export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -373,9 +386,15 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
+  const oarHostEnv = options.pythonExecutable ? oarHostEnvironment(options.oarHostEnv ?? process.env) : undefined;
+  if (options.pythonExecutable) {
+    env.LOOCHAT_OAR_CORE_PYTHON = options.pythonExecutable;
+    env.LOOCHAT_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
+    env.LOOCHAT_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
+  }
   env.LOOCHAT_PORT = String(port);
   env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
-  return { app, entry, envFile, port, env };
+  return { app, entry, envFile, port, env, oarHostEnv };
 }
 
 export async function workbench(options: Options): Promise<Report> {
@@ -534,8 +553,10 @@ export async function workbench(options: Options): Promise<Report> {
       createdCoreRecord = managedCore.createdRecord;
       env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
     }
+    const launchRecord = { appDir: app, envFile, port, sourceRoot: options.sourceRoot,
+      pythonExecutable: options.pythonExecutable, oarHostEnv: launch.oarHostEnv };
     if (managed) {
-      privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
+      privateWrite(savedPath, JSON.stringify(launchRecord) + '\n');
       if (options.autostart) await native.install(env.LOOCHAT_HOST!);
       await native.start(Boolean(options.autostart));
       for (let i = 0; i < 150; i++) {
@@ -563,7 +584,7 @@ export async function workbench(options: Options): Promise<Report> {
       const ready = await observed();
       if (ready) {
         if (ready.pid !== child.pid) throw new Error('Another process answered startup; no ownership was assumed.');
-        privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
+        privateWrite(savedPath, JSON.stringify(launchRecord) + '\n');
         child.unref();
         child = undefined;
         coreChild?.unref();

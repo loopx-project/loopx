@@ -351,8 +351,11 @@ class ClaudeCodeAdapter:
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
         visible_delta_count = 0
 
+        stream_started = False
+
         def on_stream_event(event: dict[str, object]) -> None:
-            nonlocal visible_delta_count
+            nonlocal visible_delta_count, stream_started
+            stream_started = True
             if not is_oar_root_event(event, self.session_id):
                 return
             kind = str(event.get("kind") or "")
@@ -368,6 +371,9 @@ class ClaudeCodeAdapter:
 
         prompt_text = _turn_prompt(message, context_summary=self.context_summary)
         prompt_result: dict[str, Any] | None = None
+        # The host checks the session key before dispatch. A broken connection or
+        # an exited process may have already run tools without producing any text.
+        missing_session = {"session_not_found", "oar_session_not_found", "session_released", "disposed", "oar_session_archived"}
         for attempt in range(2):
             try:
                 prompt_result = client.prompt_stream(
@@ -382,14 +388,13 @@ class ClaudeCodeAdapter:
                 )
                 if terminal:
                     self._invalidate_oar_session(session_key, mark_unhealthy=False)
-                    if attempt == 0 and visible_delta_count == 0 and not parts:
-                        # Recover transparently by re-opening with the saved native session_id.
+                    if attempt == 0 and not stream_started and exc.code in missing_session and exc.failure_kind != "transport_lost":
                         client, session_key = self._ensure_oar_session()
                         continue
                     self._oar_unhealthy = True
                     raise _provider_error(
                         "Claude Code",
-                        f"Claude Code session was lost ({exc.code}); retry to resume the saved conversation.",
+                        f"Claude Code session was lost ({exc.code}); check the saved conversation before retrying.",
                     ) from exc
                 if exc.failure_kind == "auth_failed":
                     raise _provider_error(
@@ -405,7 +410,7 @@ class ClaudeCodeAdapter:
             ):
                 rej_code = str(prompt_result.get("code") or "session_lost")
                 self._invalidate_oar_session(session_key, mark_unhealthy=False)
-                if attempt == 0 and visible_delta_count == 0 and not parts:
+                if attempt == 0 and not stream_started and rej_code in missing_session:
                     client, session_key = self._ensure_oar_session()
                     continue
                 self._oar_unhealthy = True

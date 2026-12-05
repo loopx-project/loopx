@@ -3443,7 +3443,6 @@ export function PersonalWorkspacePage({
             {loopxMode?.session_id === conversationSessionId && loopxMode?.enabled && loopxMode.active_turn_id ? <label className="goal-loopx-message-mode"><select aria-label={locale === "zh-CN" ? "消息处理方式" : "Message delivery mode"} value={loopxDelivery} onChange={event => setLoopxDelivery(event.target.value as typeof loopxDelivery)}><option value="queue">{locale === "zh-CN" ? "下一轮处理" : "Next turn"}</option><option value="inbox">{locale === "zh-CN" ? "放入收件箱" : "Inbox"}</option><option value="steer">{locale === "zh-CN" ? "立即纠偏" : "Steer now"}</option></select></label> : null}
                 {(selectedGoal || selectedWorkspaceRef || originalConversation) ? <ComposerRuntimeControls
                   key={`${conversationKey}:${selectedAgentId}`} agents={agents} agentId={selectedAgentId}
-                  sessionId={!readOnly && !workspaceConversations?.entryGate ? conversationSessionId : undefined}
                   goalId={selectedWorkspaceRef ? undefined : selectedGoal?.goalId} projectRef={selectedWorkspaceRef ?? undefined}
                   original={Boolean(originalConversation || managedWorkActive)}
                   model={selectedAgentModelId} effort={selectedAgentReasoningEffort} readback={selectedAgentModelReadback}

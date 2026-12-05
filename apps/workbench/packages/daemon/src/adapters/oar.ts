@@ -1,8 +1,12 @@
-import type { AvailableInstallation, Event, Runtime, Session, SessionOptions } from '@botiverse/oar/browser';
+import type { AvailableInstallation, Runtime, Session, SessionOptions } from '@botiverse/oar/browser';
 import { installedSessionCapabilities } from '@botiverse/oar/capabilities';
-import type { AgentAdapter, AgentSession, LoginSession, LoginState, ModelOption, StartOptions, TurnHooks, TurnInput, TurnResult } from './types.js';
+import type { AgentAdapter, AgentSession, LoginSession, LoginState, ModelOption, OarSessionObservation, StartOptions, TurnHooks, TurnInput, TurnResult } from './types.js';
 import { EFFORT_LEVELS, sessionEnvironment } from './types.js';
 import { agentLoginRequired } from './diagnostics.js';
+import { oarSessionObservation } from './oar-status.js';
+import { coreOarBridge, openCoreOarSession } from './oar-core.js';
+import { oarImages, oarTurnResult, projectOarEvent } from './oar-events.js';
+export { projectOarEvent } from './oar-events.js';
 
 const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
 
@@ -46,7 +50,7 @@ export const isOarAgent = (id: string): id is OarAgentId => OAR_AGENTS.some(agen
 /** Import one runtime on demand. In particular, do not load OAR's unused Pi SDK. */
 async function loadRuntime(id: OarAgentId): Promise<Runtime> {
   switch (id) {
-    case 'cursor': return (await import('@botiverse/oar/runtimes/cursor')).createCursorRuntime({ execution: 'subprocess', sdkModule: import.meta.resolve('@cursor/sdk') });
+    case 'cursor': return (await import('@botiverse/oar/runtimes/cursor')).createCursorRuntime({ execution: 'subprocess', sdkModule: import.meta.resolve('@cursor/sdk'), envBase: 'clean' });
     case 'codebuddy': return (await import('@botiverse/oar/runtimes/codebuddy')).codebuddyRuntime;
     case 'devin': return (await import('@botiverse/oar/runtimes/devin')).devinRuntime;
     case 'factory': return (await import('@botiverse/oar/runtimes/factory')).factoryRuntime;
@@ -70,7 +74,7 @@ export class OarAdapter implements AgentAdapter {
   readonly capabilities: AgentAdapter['capabilities'] = {
     resume: true, approvals: false, permissionModes: ['full_access'], defaultPermissionMode: 'full_access',
     effortLevels: [], images: false, deleteSession: false, history: false, quota: false,
-    fork: false, forkAt: false, forkInto: false, multiAccount: false, modelSwitch: true, coordination: true,
+    fork: false, forkAt: false, forkInto: false, multiAccount: false, modelSwitch: true, coordination: true, oarSessionStatus: true,
   };
   private runtime?: Promise<Runtime>;
   private probe?: { at: number; value: Promise<AvailableInstallation | null> };
@@ -190,40 +194,64 @@ export class OarAdapter implements AgentAdapter {
     if (opts.speed) throw new Error('OAR service tiers are not exposed by this adapter.');
     const installed = await this.installation();
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
-    const runtime = await this.engine();
-    const session = await runtime.session(installed, {
+    const options = {
       cwd: opts.cwd, resume: opts.resumeId, model: opts.model, effort: opts.effort,
       env: this.environment(opts.coordinationEnv),
       ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
       retainedBytes: 8 * 1024 * 1024,
-    });
-    this.capabilities.images = session.capabilities.images;
-    opts.onSessionId?.(session.id);
-    return new OarSession(session);
+    };
+    const bridge = coreOarBridge();
+    let session: AgentSession & { readonly agentSessionId: string };
+    if (bridge) {
+      const managed = await openCoreOarSession(bridge, {
+        ...options, runtimeId: this.id, permissionMode: 'unrestricted_explicit',
+        ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
+        ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
+      });
+      this.capabilities.images = managed.images;
+      session = managed;
+    } else {
+      const runtime = await this.engine();
+      const native = await runtime.session(installed, options);
+      this.capabilities.images = native.capabilities.images;
+      session = new OarSession(native);
+    }
+    try {
+      opts.onSessionId?.(session.agentSessionId);
+      return session;
+    } catch (error) {
+      // A failed thread-store write leaves no manager entry to release this session.
+      await session.close();
+      throw error;
+    }
   }
 }
 
 class OarSession implements AgentSession {
   constructor(private readonly session: Session) {}
   get agentSessionId() { return this.session.id; }
+
+  oarStatus(): OarSessionObservation | null {
+    const status = this.session.status().value;
+    if (status.kind === 'idle' && status.released) return null;
+    return oarSessionObservation({
+      kind: status.kind,
+      phase: status.kind === 'running' ? status.phase : undefined,
+      last_outcome: status.kind === 'idle' ? status.lastTurnOutcome?.kind : undefined,
+      context_percent: this.session.contextUsage().value?.percent,
+      model: this.session.model().value,
+      effort: this.session.effort().value,
+    });
+  }
+
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     const { promptAndWait } = await import('@botiverse/oar/observe');
-    if (input.images.some(image => !image.path)) throw new Error('An image attachment is missing its local file.');
+    const images = oarImages(input);
     const toolText = new Map<string, string>();
     const unsubscribe = this.session.events(event => projectOarEvent(event, hooks, this.session.id, toolText), { cursor: { sessionId: this.session.id, afterSeq: this.session.records().at(-1)?.seq ?? -1 } });
     try {
-      const run = await promptAndWait(this.session, input.text, { images: input.images.map(image => ({ path: image.path!, mediaType: image.mimeType })) });
-      if (run.kind === 'rejected') {
-        if (['runtime_exited', 'disposed', 'session_released'].includes(run.code)) throw new Error(run.reason);
-        return { stopReason: 'error', error: run.reason };
-      }
-      if (run.kind === 'handled') return { stopReason: 'error', error: 'The runtime handled this input without reporting a model turn.' };
-      if (run.outcome.kind === 'failed') {
-        // A lost process cannot accept another prompt. Let the manager close it and retain the resume id.
-        if (run.outcome.failure === 'runtime_exited') throw new Error(run.outcome.reason);
-        return { stopReason: 'error', error: run.outcome.reason };
-      }
-      return { stopReason: run.outcome.kind === 'aborted' ? 'cancelled' : 'end_turn' };
+      const run = await promptAndWait(this.session, input.text, { images });
+      return oarTurnResult(run);
     } finally { unsubscribe(); }
   }
   async cancel() {
@@ -231,32 +259,4 @@ class OarSession implements AgentSession {
     if (result.kind === 'rejected' && result.code !== 'no_active_turn') throw new Error(result.reason);
   }
   async close() { await this.session.dispose(); }
-}
-
-function toolInput(text: string | undefined): Record<string, unknown> | undefined {
-  if (!text) return undefined;
-  try { const value: unknown = JSON.parse(text); return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined; }
-  catch { return undefined; } // Partial native JSON is not a complete tool invocation yet.
-}
-
-/** Preserve child identities and only render root text as the assistant's answer. */
-export function projectOarEvent(event: Event, hooks: TurnHooks, rootSessionId: string, toolText = new Map<string, string>()): void {
-  const emit = hooks.emit;
-  const id = 'callId' in event ? JSON.stringify([event.sessionId, event.agentPath, event.callId]) : '';
-  switch (event.kind) {
-    case 'text_delta': if (event.sessionId === rootSessionId && !event.agentPath.length) emit({ type: 'message.delta', data: { text: event.text } }); break;
-    case 'reasoning': if (event.sessionId === rootSessionId && !event.agentPath.length && event.content.kind === 'text') emit({ type: 'reasoning.delta', data: { text: event.content.text } }); break;
-    case 'tool_call_started': toolText.set('input:' + id, event.input ?? ''); emit({ type: 'tool.start', data: { id, title: event.tool, input: toolInput(event.input), status: 'in_progress' } }); break;
-    case 'tool_call_input': toolText.set('input:' + id, event.input); emit({ type: 'tool.update', data: { id, input: toolInput(event.input) } }); break;
-    case 'tool_call_input_delta': {
-      const input = (toolText.get('input:' + id) ?? '') + event.delta;
-      toolText.set('input:' + id, input); emit({ type: 'tool.update', data: { id, input: toolInput(input) } }); break;
-    }
-    case 'tool_call_progress': {
-      const output = (event.output ?? toolText.get('output:' + id) ?? '') + (event.outputDelta ?? '');
-      toolText.set('output:' + id, output); emit({ type: 'tool.update', data: { id, output } }); break;
-    }
-    case 'tool_call_ended': emit({ type: 'tool.end', data: { id, status: event.result === 'failed' ? 'failed' : 'completed', output: event.content?.filter(part => part.type === 'text').map(part => part.text).join('\n') } }); break;
-    case 'usage': if (event.sessionId === rootSessionId && !event.agentPath.length && event.usage.context) emit({ type: 'usage.updated', data: { used: event.usage.context.tokens, size: event.usage.context.contextWindow } }); break;
-  }
 }

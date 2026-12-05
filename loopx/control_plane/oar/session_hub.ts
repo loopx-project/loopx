@@ -62,6 +62,9 @@ import { postLoopbackJson } from "./loopback_http.ts";
 import {
   canAttachHttpMcp,
   listOarRuntimeCatalog,
+  loadWorkbenchCursorRuntime,
+  oarProcessEnvironment,
+  type OarEnvironment,
   loadOarRuntime,
   loadedOarRuntimeIds,
   probeAllOarRuntimes,
@@ -97,6 +100,9 @@ export interface OpenOarSessionParams {
   readonly toolScope?: "read_only" | "disabled" | "default";
   readonly writeDirectory?: string;
   readonly executablePath?: string;
+  readonly workbenchEnvironment?: boolean;
+  readonly clientEnvironment?: OarEnvironment;
+  readonly cursorSdkModule?: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly launchArgs?: readonly string[];
   readonly mcpServers?: readonly McpServer[];
@@ -324,7 +330,7 @@ function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): Eff
   );
 }
 
-export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
+export type RuntimeResolver = (runtimeId: string, clientEnvironment?: OarEnvironment) => Promise<Runtime>;
 export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
@@ -381,6 +387,14 @@ function optionalStringArrayField(
   return value as readonly string[];
 }
 
+export function decodeOarEnvironment(value: unknown): OarEnvironment | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isPlainRecord(value) || Object.values(value).some(v => v !== null && typeof v !== "string")) {
+    throw new EffectRuntimeRequestError("env must be an object of strings or nulls", "invalid_request");
+  }
+  return value as OarEnvironment;
+}
+
 export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSessionParams {
   const runtimeId = requireNonEmptyString(
     raw.runtime_id !== undefined ? raw.runtime_id : raw.runtimeId,
@@ -406,19 +420,13 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
   if (rawOutputSchema !== undefined && rawOutputSchema !== null && !isPlainRecord(rawOutputSchema)) {
     throw new EffectRuntimeRequestError("output_schema must be an object", "invalid_request");
   }
-  const rawEnv = raw.env;
-  let env: Record<string, string | null> | undefined;
-  if (rawEnv !== undefined && rawEnv !== null) {
-    if (!isPlainRecord(rawEnv)) {
-      throw new EffectRuntimeRequestError("env must be an object", "invalid_request");
-    }
-    env = {};
-    for (const [k, v] of Object.entries(rawEnv)) {
-      if (v !== null && typeof v !== "string") {
-        throw new EffectRuntimeRequestError(`env.${k} must be a string or null`, "invalid_request");
-      }
-      env[k] = v;
-    }
+  const env = decodeOarEnvironment(raw.env);
+  const clientEnvironment = decodeOarEnvironment(raw.clientEnvironment);
+  const workbenchEnvironment = optionalBooleanField(raw, "workbench_environment", "workbenchEnvironment");
+  const cursorSdkModule = optionalStringField(raw, "cursor_sdk_module", "cursorSdkModule");
+  if ((workbenchEnvironment && (rawPermissionMode !== "unrestricted_explicit" || !env))
+      || (cursorSdkModule !== undefined && (!workbenchEnvironment || runtimeId !== "cursor"))) {
+    throw new EffectRuntimeRequestError("Invalid Workbench session options", "invalid_request");
   }
   const rawMcpServers = raw.mcp_servers !== undefined ? raw.mcp_servers : raw.mcpServers;
   if (rawMcpServers !== undefined && rawMcpServers !== null && !Array.isArray(rawMcpServers)) {
@@ -498,6 +506,9 @@ export function decodeOpenSessionParams(raw: Record<string, unknown>): OpenOarSe
       ? { executablePath: optionalStringField(raw, "executable_path", "executablePath") }
       : {}),
     ...(env !== undefined ? { env } : {}),
+    ...(workbenchEnvironment ? { workbenchEnvironment } : {}),
+    ...(clientEnvironment ? { clientEnvironment } : {}),
+    ...(cursorSdkModule ? { cursorSdkModule } : {}),
     ...(optionalStringArrayField(raw, "launch_args", "launchArgs") !== undefined
       ? { launchArgs: optionalStringArrayField(raw, "launch_args", "launchArgs") }
       : {}),
@@ -556,7 +567,6 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
     raw.session_key !== undefined ? raw.session_key : raw.sessionKey,
     "session_key",
   );
-  const input = requireNonEmptyString(raw.input, "input");
   const inputId = optionalStringField(raw, "input_id", "inputId");
   const turnId = optionalStringField(raw, "turn_id", "turnId");
   const timeoutMs = optionalNumberField(raw, "timeout_ms", "timeoutMs");
@@ -582,6 +592,7 @@ export function decodeSendPromptParams(raw: Record<string, unknown>): SendPrompt
       });
     }
   }
+  const input = images?.length && typeof raw.input === "string" ? raw.input : requireNonEmptyString(raw.input, "input");
   const grant = raw.grant !== undefined && raw.grant !== null ? decodeTurnGrantInput(raw.grant) : undefined;
   return {
     sessionKey,
@@ -970,7 +981,7 @@ export class OarSessionHub {
     readonly sessionStore?: OarSessionSqliteStore | null;
     readonly legacyChatSessionsDir?: string;
   } = {}) {
-    this.resolveRuntime = options.runtimeResolver ?? (async (rawId: string): Promise<Runtime> => {
+    this.resolveRuntime = options.runtimeResolver ?? (async (rawId: string, env?: OarEnvironment): Promise<Runtime> => {
       const id: OarBuiltinRuntimeId | null = resolveOarRuntimeId(rawId);
       if (!id) {
         throw new EffectRuntimeRequestError(
@@ -978,7 +989,7 @@ export class OarSessionHub {
           "oar_unknown_runtime",
         );
       }
-      return loadOarRuntime(id);
+      return loadOarRuntime(id, env);
     });
     this.maxBufferedRecords = Math.max(64, options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS);
     this.sessionStore = options.sessionStore ?? null;
@@ -1057,10 +1068,11 @@ export class OarSessionHub {
       readonly cwd?: string;
       readonly includeModels?: boolean;
       readonly executablePath?: string;
+      readonly clientEnvironment?: OarEnvironment;
     } = {},
   ): Promise<Record<string, unknown>> {
     try {
-      const runtime = await this.resolveRuntime(runtimeId);
+      const runtime = await this.resolveRuntime(runtimeId, options.clientEnvironment);
       const result = await probeOarRuntime(runtime, options);
       return {
         ...result.probe,
@@ -1073,6 +1085,7 @@ export class OarSessionHub {
 
   async probeAllRuntimes(options: {
     readonly runtimeIds?: readonly string[];
+    readonly clientEnvironment?: OarEnvironment;
     readonly cwd?: string;
     readonly includeModels?: boolean;
   } = {}): Promise<Record<string, unknown>> {
@@ -1081,6 +1094,7 @@ export class OarSessionHub {
       .filter((id): id is OarBuiltinRuntimeId => id !== null);
     const probes = await probeAllOarRuntimes({
       runtimeIds: resolvedIds,
+      clientEnvironment: options.clientEnvironment,
       cwd: options.cwd,
       includeModels: options.includeModels,
     });
@@ -1094,7 +1108,7 @@ export class OarSessionHub {
     };
   }
 
-  async openSession(params: OpenOarSessionParams): Promise<Record<string, unknown>> {
+  async openSession(params: OpenOarSessionParams, owner?: AbortSignal): Promise<Record<string, unknown>> {
     const sessionKey = (params.sessionKey ?? `oar_${randomUUID().replaceAll("-", "")}`).trim();
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
@@ -1144,8 +1158,14 @@ export class OarSessionHub {
 
       const runtime = isScripted
         ? await buildScriptedRuntimeForTest(params.scriptedTurns)
-        : await this.resolveRuntime(params.runtimeId);
-      const installation = await resolveRuntimeInstallation(runtime, params.executablePath);
+        : params.cursorSdkModule
+          ? await loadWorkbenchCursorRuntime(params.cursorSdkModule)
+          : await this.resolveRuntime(params.runtimeId, params.clientEnvironment);
+      const snapshot = params.workbenchEnvironment ? params.env : params.clientEnvironment;
+      const processEnv = runtime.execution === "process" && snapshot
+        ? oarProcessEnvironment(snapshot, params.env) : undefined;
+      const sessionEnv = processEnv ?? params.env;
+      const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
 
       if (installation.kind !== "available") {
         throw new EffectRuntimeRequestError(
@@ -1193,7 +1213,7 @@ export class OarSessionHub {
           disallowedTools: params.disallowedTools,
           toolScope: params.toolScope,
           writeDirectory: params.writeDirectory,
-          env: params.env,
+          env: sessionEnv,
           launchArgs: params.launchArgs,
           mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
           retainedBytes: params.retainedBytes,
@@ -1218,8 +1238,10 @@ export class OarSessionHub {
         effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
       }
 
+      owner?.throwIfAborted();
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
+      owner?.throwIfAborted();
       if (legacySessionId && session.id !== params.resume) {
         throw new EffectRuntimeRequestError("OAR did not resume the archived native session", "oar_session_exists");
       }
@@ -1318,7 +1340,14 @@ export class OarSessionHub {
         },
         { sessionId: session.id, afterSeq: -1 },
       );
-      (entry as { unsubscribe: () => void }).unsubscribe = unsub;
+      const release = () => {
+        if (this.sessions.get(sessionKey) === entry) void this.closeSession(sessionKey).catch(() => {});
+      };
+      owner?.addEventListener("abort", release, { once: true });
+      (entry as { unsubscribe: () => void }).unsubscribe = () => {
+        owner?.removeEventListener("abort", release);
+        unsub();
+      };
       this.sessions.set(sessionKey, entry);
       openedSession = null;
       persistedSessionRow = false;
@@ -1700,8 +1729,21 @@ export class OarSessionHub {
     }
   }
 
-  async sessionTelemetry(sessionKey: string): Promise<Record<string, unknown>> {
+  async sessionTelemetry(sessionKey: string, statusOnly = false): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(sessionKey);
+    if (statusOnly) {
+      return {
+        session_key: entry.sessionKey,
+        status: entry.session.status().value,
+        model: entry.session.model().value,
+        effort: entry.session.effort().value,
+        context_usage: entry.session.contextUsage().value,
+        ...(entry.persistence.degraded ? { persistence: {
+          degraded: true,
+          failed_record_count: entry.persistence.failedRecordCount,
+        } } : {}),
+      };
+    }
     entry.lastActivityMs = Date.now();
     const resources = typeof entry.session.resources === "function"
       ? await entry.session.resources().catch(() => null)

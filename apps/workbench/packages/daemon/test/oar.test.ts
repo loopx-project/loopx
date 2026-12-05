@@ -124,6 +124,9 @@ test('native models keep opaque ids, default and supported efforts; login refusa
 test('OAR environment removes inherited hub authority and retains explicitly scoped tools', () => {
   const env = oarEnvironment({}, { LOOCHAT_TOOLS_KEY: 'scoped-test-key', LOOCHAT_TOOLS_SOCKET: '/tmp/test.sock' });
   assert.equal(env.LOOCHAT_TOKEN, null);
+  assert.equal(env.LOOCHAT_HUB_TOKEN, null);
+  assert.equal(env.CALLI_HUB_TOKEN, null);
+  assert.equal(env.LOOPX_OAR_HOST_TOKEN, null);
   assert.equal(env.LOOCHAT_TEAM_KEY, null);
   assert.equal(env.LOOCHAT_TOOLS_KEY, 'scoped-test-key');
 });

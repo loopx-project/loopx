@@ -33,7 +33,7 @@ import threading
 import time
 from types import EllipsisType
 import uuid
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from ..control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
@@ -103,6 +103,41 @@ def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None
     )
 
 
+def public_oar_status(telemetry: dict[str, object], key: str) -> dict[str, object]:
+    """Return only user-facing status for the currently bound OAR stream."""
+    status = telemetry.get("status")
+    if (telemetry.get("session_key") != key or not isinstance(status, dict)
+            or status.get("kind") not in ("idle", "running")):
+        raise ValueError("OAR session status unavailable")
+    # Native status can include tool arguments, identifiers and failure text.
+    # Publish only typed display values from the current session's projection.
+    result: dict[str, object] = {"kind": status["kind"]}
+    for field in ("model", "effort"):
+        value = telemetry.get(field)
+        if isinstance(value, str) and 0 < len(value) <= 160 and value.strip() and value.isprintable():
+            result[field] = value
+    phase = status.get("phase")
+    if status["kind"] == "running":
+        if phase in ("waiting_model", "thinking", "responding", "compacting"):
+            result["phase"] = phase
+        elif isinstance(phase, dict) and isinstance(phase.get("tool"), str):
+            result["phase"] = "tool"
+    outcome = status.get("lastTurnOutcome")
+    if status["kind"] == "idle" and isinstance(outcome, dict) and outcome.get("kind") in ("completed", "aborted", "failed"):
+        result["last_outcome"] = outcome["kind"]
+    context = telemetry.get("context_usage")
+    percent = context.get("percent") if isinstance(context, dict) else None
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool) and 0 <= percent <= 100:
+        result["context_percent"] = percent
+    persistence = telemetry.get("persistence")
+    if isinstance(persistence, dict) and persistence.get("degraded") is True:
+        result["persistence_degraded"] = True
+        failed_count = persistence.get("failed_record_count")
+        if type(failed_count) is int and failed_count > 0:
+            result["failed_record_count"] = failed_count
+    return result
+
+
 def oar_execution_engine_selected(environ: dict[str, str] | None = None) -> bool:
     """Return True unless explicitly opted out via ``LOOPX_EXECUTION_ENGINE=legacy``."""
     env = os.environ if environ is None else environ
@@ -134,7 +169,7 @@ def _source_fingerprint() -> str:
     digest.update(b"loopx_oar_host_fingerprint_v2\0")
     digest.update(os.fsencode(os.path.normcase(os.fspath(root.resolve()))))
     digest.update(b"\0")
-    sources = []
+    sources: list[Path] = []
     for directory, subdirectories, filenames in os.walk(control_plane_dir):
         subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
         sources.extend(Path(directory) / name for name in filenames if name.endswith(".ts"))
@@ -169,6 +204,13 @@ def _storage_path(override: Path | None, env_key: str) -> Path | None:
         override = _repo_root() / value
     # Leave symlinks visible for the daemon's storage permission checks.
     return Path(os.path.abspath(override))
+
+
+def _client_environment() -> dict[str, str]:
+    # Each process-backed runtime belongs to the caller, independent of which
+    # caller happened to start the shared daemon. Never lend host/hub authority.
+    private = {"LOOPX_OAR_HOST_TOKEN", "LOOCHAT_HUB_TOKEN", "CALLI_HUB_TOKEN", "LOOCHAT_TOKEN", "CALLI_TOKEN"}
+    return {key: value for key, value in os.environ.items() if key not in private and not key.startswith("LOOCHAT_OAR_CORE_")}
 
 
 def _default_runtime_dir() -> Path:
@@ -314,6 +356,11 @@ class _WindowsJobHandle(Protocol):
     def __exit__(self, *exc: object) -> None: ...
 
 
+class _DaemonPopenOptions(TypedDict, total=False):
+    start_new_session: bool
+    creationflags: int
+
+
 class _OarDaemonContainment:
     """Cross-platform process-tree containment for the spawned OarSessionHost daemon.
 
@@ -342,7 +389,7 @@ class _OarDaemonContainment:
     def mode(self) -> str:
         return "windows_job_object" if self._platform_name == "nt" else "posix_process_group"
 
-    def popen_kwargs(self) -> dict[str, object]:
+    def popen_kwargs(self) -> _DaemonPopenOptions:
         if self._platform_name == "nt":
             create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
             create_new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
@@ -354,7 +401,7 @@ class _OarDaemonContainment:
             return self._windows_job_factory()
         from ..control_plane.turn_driver.windows_host_job import WindowsHostJob
 
-        return WindowsHostJob()  # type: ignore[return-value]
+        return WindowsHostJob()  # type: ignore[no-untyped-call]
 
     def attach(self, proc: subprocess.Popen[bytes]) -> None:
         with self._lock:
@@ -634,12 +681,19 @@ class OarSessionClient:
         *,
         timeout: float | None,
         control_channel: bool,
+        existing_host_only: bool = False,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> dict[str, object]:
         req_timeout = self._timeout if timeout is None else timeout
         keep_alive = method != "oar.shutdown"
         lock = self._control_lock if control_channel else self._lock
-        endpoint = self._get_or_start_endpoint()
+        if existing_host_only:
+            with self._endpoint_lock:
+                endpoint = self._endpoint
+            if endpoint is None:
+                raise OarHostError("oar_host_unavailable", "No OAR host is attached to this client")
+        else:
+            endpoint = self._get_or_start_endpoint()
 
         with lock:
             sock = self._control_sock if control_channel else self._sock
@@ -654,6 +708,8 @@ class OarSessionClient:
                 try:
                     sock = socket.create_connection((endpoint.host, endpoint.port), timeout=req_timeout)
                 except OSError:
+                    if existing_host_only:
+                        raise
                     endpoint = self._get_or_start_endpoint(force_refresh=True)
                     sock = socket.create_connection((endpoint.host, endpoint.port), timeout=req_timeout)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -906,7 +962,7 @@ class OarSessionClient:
         include_models: bool = False,
         executable_path: str | None = None,
     ) -> dict[str, object]:
-        params: dict[str, object] = {"runtime_id": runtime_id, "include_models": include_models}
+        params: dict[str, object] = {"runtime_id": runtime_id, "include_models": include_models, "clientEnvironment": _client_environment()}
         if cwd is not None:
             params["cwd"] = cwd
         if executable_path is not None:
@@ -921,7 +977,7 @@ class OarSessionClient:
         include_models: bool = False,
         timeout: float | None = 60.0,
     ) -> dict[str, object]:
-        params: dict[str, object] = {"include_models": include_models}
+        params: dict[str, object] = {"include_models": include_models, "clientEnvironment": _client_environment()}
         if runtime_ids is not None:
             params["runtime_ids"] = runtime_ids
         if cwd is not None:
@@ -929,6 +985,8 @@ class OarSessionClient:
         return self.call("oar.probe_all_runtimes", params, timeout=timeout)
 
     def open_session(self, params: dict[str, object], *, timeout: float | None = 65.0) -> dict[str, object]:
+        if not params.get("workbenchEnvironment") and not params.get("workbench_environment"):
+            params = {**params, "clientEnvironment": _client_environment()}
         return self.call("oar.open_session", params, timeout=timeout)
 
     def prompt(
@@ -1003,8 +1061,9 @@ class OarSessionClient:
             params["timeout_ms"] = timeout_ms
         return self.call("oar.compact", params, timeout=60.0)
 
-    def session_telemetry(self, session_key: str) -> dict[str, object]:
-        return self._call_control("oar.session_telemetry", {"session_key": session_key})
+    def session_telemetry(self, session_key: str, *, status_only: bool = False) -> dict[str, object]:
+        return self._exchange("oar.session_telemetry", {"session_key": session_key, "status_only": status_only},
+                              timeout=None, control_channel=True, existing_host_only=status_only)
 
     def read_records(
         self,

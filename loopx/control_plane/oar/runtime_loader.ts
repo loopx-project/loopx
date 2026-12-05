@@ -8,6 +8,7 @@
  * LoopX control plane.
  */
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { runtimeBrands } from "@botiverse/oar/brands";
 import {
   installedSessionCapabilities,
@@ -226,8 +227,8 @@ function unavailableRuntimeStub(id: OarBuiltinRuntimeId, reason: string): Runtim
   return stub as unknown as Runtime;
 }
 
-function resolveCursorSdkModule(): string | null {
-  const configured = process.env[OAR_CURSOR_SDK_MODULE_ENV]?.trim();
+function resolveCursorSdkModule(env?: OarEnvironment): string | null {
+  const configured = (env ?? process.env)[OAR_CURSOR_SDK_MODULE_ENV]?.trim();
   if (configured) return configured;
   try {
     return import.meta.resolve("@cursor/sdk");
@@ -258,7 +259,7 @@ export function clearPiDurableRuntime(): void {
   runtimeCache.delete("pi-durable");
 }
 
-async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
+async function importBuiltinRuntime(id: OarBuiltinRuntimeId, env?: OarEnvironment): Promise<Runtime> {
   switch (id) {
     case "codex": {
       const mod = await import("@botiverse/oar/runtimes/codex");
@@ -336,7 +337,7 @@ async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
       return enforceIsolatedPlacement(mod.bottegaRuntime);
     }
     case "cursor": {
-      const sdkModule = resolveCursorSdkModule();
+      const sdkModule = resolveCursorSdkModule(env);
       if (!sdkModule) {
         return unavailableRuntimeStub(
           "cursor",
@@ -345,13 +346,27 @@ async function importBuiltinRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
       }
       const mod = await import("@botiverse/oar/runtimes/cursor");
       return enforceIsolatedPlacement(
-        mod.createCursorRuntime({ execution: "subprocess", sdkModule }),
+        mod.createCursorRuntime({ execution: "subprocess", sdkModule, envBase: env ? "clean" : "inherit" }),
       );
     }
   }
 }
 
-export function loadOarRuntime(id: OarBuiltinRuntimeId): Promise<Runtime> {
+/** Cursor's SDK is installed with Workbench. Keep this choice local to its session. */
+export async function loadWorkbenchCursorRuntime(sdkModule: string): Promise<Runtime> {
+  const url = new URL(sdkModule);
+  // Only the ESM package entry of Workbench's locked SDK is supported here.
+  if (url.protocol !== "file:" || url.host || url.search || url.hash ||
+      !fileURLToPath(url).endsWith(path.join(path.sep, "node_modules", "@cursor", "sdk", "dist", "esm", "index.js"))) {
+    throw new EffectRuntimeRequestError("Invalid Workbench Cursor SDK entry", "invalid_request");
+  }
+  const { createCursorRuntime } = await import("@botiverse/oar/runtimes/cursor");
+  return enforceIsolatedPlacement(createCursorRuntime({ execution: "subprocess", sdkModule: url.href, envBase: "clean" }));
+}
+
+export function loadOarRuntime(id: OarBuiltinRuntimeId, clientEnvironment?: OarEnvironment): Promise<Runtime> {
+  // An SDK override belongs to the caller and must never enter the shared runtime cache.
+  if (id === "cursor" && clientEnvironment) return importBuiltinRuntime(id, clientEnvironment);
   const existing = runtimeCache.get(id);
   if (existing) return existing;
   const loaded = importBuiltinRuntime(id).catch((error: unknown) => {
@@ -366,6 +381,20 @@ export function loadedOarRuntimeIds(): readonly OarBuiltinRuntimeId[] {
   return [...runtimeCache.keys()];
 }
 
+export type OarEnvironment = Readonly<Record<string, string | null>>;
+
+/** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot. */
+export function oarProcessEnvironment(snapshot: OarEnvironment, overrides?: OarEnvironment): OarEnvironment {
+  return {
+    ...Object.fromEntries(Object.keys(process.env).map(key => [key, null])),
+    ...snapshot,
+    ...overrides,
+    LOOPX_OAR_HOST_TOKEN: null,
+    LOOCHAT_HUB_TOKEN: null,
+    CALLI_HUB_TOKEN: null,
+  };
+}
+
 /**
  * Resolve an OAR runtime installation, optionally honoring a caller-specified
  * explicit executable path via that runtime's `OAR_*_BIN` environment hook.
@@ -377,6 +406,7 @@ export function loadedOarRuntimeIds(): readonly OarBuiltinRuntimeId[] {
 export async function resolveRuntimeInstallation(
   runtime: Runtime,
   executablePath?: string,
+  env?: OarEnvironment,
 ): Promise<Awaited<ReturnType<NonNullable<Runtime["installation"]>>>> {
   const probe = runtime.installation;
   if (!probe) {
@@ -384,6 +414,10 @@ export async function resolveRuntimeInstallation(
   }
   const trimmed = executablePath?.trim();
   const envVar = OAR_RUNTIME_BIN_ENV[runtime.id as OarBuiltinRuntimeId];
+  if (env !== undefined) {
+    // A managed account must keep its own PATH and use exactly the binary it discovered.
+    return await probe({ env: trimmed && envVar ? { ...env, [envVar]: trimmed } : env });
+  }
   const lockKey = envVar ?? runtime.id;
   return serializeRuntimeInstallation(lockKey, async () => {
     if (!trimmed || !envVar) {
@@ -498,15 +532,18 @@ export async function probeOarRuntime(
     readonly cwd?: string;
     readonly includeModels?: boolean;
     readonly executablePath?: string;
+    readonly clientEnvironment?: OarEnvironment;
   } = {},
 ): Promise<{
   readonly probe: LoopxOarRuntimeCapabilityProjection;
   readonly models?: unknown;
 }> {
   const runtime = typeof runtimeOrId === "string"
-    ? await loadOarRuntime(runtimeOrId)
+    ? await loadOarRuntime(runtimeOrId, options.clientEnvironment)
     : runtimeOrId;
-  const inst = await resolveRuntimeInstallation(runtime, options.executablePath);
+  const env = runtime.execution === "process" && options.clientEnvironment
+    ? oarProcessEnvironment(options.clientEnvironment) : undefined;
+  const inst = await resolveRuntimeInstallation(runtime, options.executablePath, env);
 
   if (inst.kind !== "available") {
     const installedVersion = "version" in inst && typeof inst.version === "string"
@@ -530,7 +567,7 @@ export async function probeOarRuntime(
   const probe = projectOarCapabilities(runtime, inst, inst.kind, installedVersion, null);
 
   if (options.includeModels && typeof runtime.listModels === "function") {
-    const models = await runtime.listModels(inst, options.cwd ? { cwd: options.cwd } : undefined);
+    const models = await runtime.listModels(inst, env || options.cwd ? { cwd: options.cwd, env } : undefined);
     return { probe, models };
   }
   return { probe };
@@ -538,6 +575,7 @@ export async function probeOarRuntime(
 
 export async function probeAllOarRuntimes(options: {
   readonly runtimeIds?: readonly OarBuiltinRuntimeId[];
+  readonly clientEnvironment?: OarEnvironment;
   readonly cwd?: string;
   readonly includeModels?: boolean;
 } = {}): Promise<readonly { readonly probe: LoopxOarRuntimeCapabilityProjection; readonly models?: unknown }[]> {
@@ -549,6 +587,7 @@ export async function probeAllOarRuntimes(options: {
       try {
         return await probeOarRuntime(id, {
           cwd: options.cwd,
+          clientEnvironment: options.clientEnvironment,
           includeModels: options.includeModels,
         });
       } catch (error) {
