@@ -418,6 +418,7 @@ def render_loopx_turn_journal_inspection_markdown(
     completed_phases = payload.get("completed_phases")
     violations = payload.get("violations")
     host_attempt_usage = payload.get("host_attempt_usage")
+    host_attempt_runtime = payload.get("host_attempt_runtime")
     recovery = (
         payload.get("recovery_decision")
         if isinstance(payload.get("recovery_decision"), dict)
@@ -463,6 +464,11 @@ def render_loopx_turn_journal_inspection_markdown(
             *(
                 [f"- host_attempt_usage: {json.dumps(host_attempt_usage, ensure_ascii=False)}"]
                 if isinstance(host_attempt_usage, dict)
+                else []
+            ),
+            *(
+                [f"- host_attempt_runtime: {json.dumps(host_attempt_runtime, ensure_ascii=False)}"]
+                if isinstance(host_attempt_runtime, dict)
                 else []
             ),
             *(

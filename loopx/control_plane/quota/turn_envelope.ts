@@ -449,7 +449,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   const settlementPlan = jsonObject(cliChannel.settlement_plan) ?? {};
   const hasSettlementPlan = Object.keys(settlementPlan).length > 0;
   const recovery = object(payload.unsettled_host_turn_recovery);
-  const receiptBoundSettlementOnly = recovery.scope === "current_turn" && recovery.repair === "quota_spend";
+  const receiptBoundSettlementOnly = recovery.scope === "current_turn" &&
+    (recovery.repair === "quota_spend" || recovery.repair === "durable_writeback");
   let preserveBoundReplanCommands = replanSettlementOnly;
   if (replanPacket && !replanSettlementOnly) {
     const writebackContract = object(object(payload.replan_action_packet).writeback_contract);
@@ -1957,8 +1958,20 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       (selected.selections as {path: (string | number)[]}[]).map(row => row.path),
       readyWriteScope(requireJsonObject(request.context, "read section source")))};
   }
-  if (operation === "progressive_context_delivery")
-    return prepareProgressiveContext(request, checkedContextPresentationPlan(request));
+  if (operation === "progressive_context_delivery") {
+    const plan = checkedContextPresentationPlan(request);
+    const navigate = request.include_initial_read_plan === true ? (context: JsonObject) => {
+      // Attached ordinary pages only need a reusable selection. Other
+      // captures use the reader's existing availability and fallback checks.
+      if (request.initial_read === true && request.include_vision_detail !== true && !normalWorkReadContext(context))
+        return undefined;
+      return capturedDecisionSelection({
+        context, select: [""], list_fields: true, include_initial_read_plan: true, normal_work_initial_read: true,
+        include_vision_detail: request.include_vision_detail === true,
+      });
+    } : undefined;
+    return prepareProgressiveContext(request, plan, navigate);
+  }
   if (operation === "context_delivery") {
     if (request.native_projection === undefined) {
       presentationDetailFlags(request);
