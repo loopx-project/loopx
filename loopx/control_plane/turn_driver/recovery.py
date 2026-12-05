@@ -13,8 +13,14 @@ from ...file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liv
 from ...runtime import validate_goal_id_path_segment
 from .decision_capture import stage_turn_decision_capture
 from .execution_readback import project_codex_role_observation
-from .journal_store import load_turn_journal, project_host_attempt_usage, turn_journal_path
-from .replan_successor import is_todoless_autonomous_replan_plan
+from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
+from .journal_store import (
+    load_turn_journal,
+    project_host_attempt_runtime,
+    project_host_attempt_usage,
+    turn_journal_path,
+)
+from .replan_successor import is_todoless_autonomous_replan_plan, validation_retry_reinvokes_host
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
@@ -41,6 +47,26 @@ class TurnRecoveryAssessment:
     decision: dict[str, Any]
     request: dict[str, Any]
     error: ValueError | None
+
+
+def host_attempt_requirements(
+    journal: Mapping[str, Any] | None,
+) -> tuple[bool, bool, Mapping[str, Any] | None]:
+    """Choose the Host attempt, result retry and recorded complete input."""
+    if journal is None:
+        return True, False, None
+    receipt = journal.get("receipt")
+    retry_validation = (
+        journal.get("status") == "failed"
+        and isinstance(receipt, Mapping)
+        and receipt.get("failed_phase") == "validation"
+        and validation_retry_reinvokes_host(journal)
+    )
+    needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
+    recorded = journal.get("plan")
+    if isinstance(recorded, Mapping) and recorded.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        return needs_host, retry_validation, recorded
+    return needs_host, retry_validation, None
 
 
 def assess_existing_turn_recovery(
@@ -234,6 +260,9 @@ def inspect_loopx_turn_journal(
             host_usage = project_host_attempt_usage(journal)
             if host_usage is not None:
                 inspected["host_attempt_usage"] = host_usage
+            host_runtime = project_host_attempt_runtime(journal)
+            if host_runtime is not None:
+                inspected["host_attempt_runtime"] = host_runtime
         return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
@@ -271,11 +300,14 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
     from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
 
     text = str(raw or "").strip()
     for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
         text = pattern.sub("<local-path-redacted>", text)
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
     return compact_text(text, limit=limit)
 
 
@@ -303,8 +335,8 @@ def host_result_contract_retry_remediation(
         return (
             f"Prior host_result_contract failed{detail}. "
             "Do not replay the rejected JSON unchanged: fix the rejected fields "
-            "(keep summary, work_evidence, and validation_evidence public-safe without "
-            "raw host/temp paths or secrets) before returning the JSON result."
+            "before returning the JSON result. Replace absolute local paths in evidence "
+            "with workspace-relative paths or logical artifact labels."
         )
     receipt = journal.get("receipt")
     failed_phase = receipt.get("failed_phase") if isinstance(receipt, Mapping) else None

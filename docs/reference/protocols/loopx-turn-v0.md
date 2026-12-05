@@ -783,6 +783,20 @@ unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeba
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
 
+`host_attempt_runtime` reports the LoopX release identity captured with each
+Host reservation. Join its `identities` to `host_attempt_usage` using the attempt
+number from the same Turn. A verified installed snapshot can have an identity
+before launch and even when usage is unavailable. Earlier or unqualified
+reservations count as `unidentified_attempts` when the section is present. The
+section is absent when no identities were captured. Inspection and replay use
+only the saved identities. A retry records its own runtime release.
+
+`host_attempt_runtime` 随 Host 尝试预留记录当时运行的 LoopX 发布标识。通过同一 Turn
+的尝试编号，可将 `identities` 与 `host_attempt_usage` 关联。来自已核验安装快照的标识
+可先于启动落盘，也可在用量缺失时回读。该字段出现时，旧尝试或来源无法核验的尝试计入
+`unidentified_attempts`。没有采集到发布标识时省略该字段。检查和回放使用已保存的标识，
+重试记录自己的运行版本。
+
 `host_attempt_usage` reports the numbered Host attempts with observed token
 counts. The Codex CLI path requires an explicit model and one complete Turn with
 valid counters. Input includes cached input. A fresh session uses its completion
@@ -1338,6 +1352,14 @@ writeback ordering.
 
 ## Cross-Iteration Context Policy
 
+For a ready Codex CLI Turn, `turn plan --include-transaction-detail` observes
+the same scoped native binding as `turn run-once`. Planning is read-only.
+Execution rechecks the Goal lifetime and binding before dispatch.
+
+对已就绪的 Codex CLI Turn，`turn plan --include-transaction-detail` 和
+`turn run-once` 查询同一范围内的原生会话绑定。计划查询只读。执行在启动宿主前
+复核 Goal 实例和会话绑定。
+
 Each `turn plan` or `turn run-once` invocation declares an iteration context
 policy independently from the Todo and Goal lifecycle:
 
@@ -1348,8 +1370,18 @@ policy independently from the Todo and Goal lifecycle:
   isolates conversations per Todo. These scopes use separate persistence keys;
   existing Todo-scoped bindings are not automatically adopted into agent scope.
 - `fresh` starts a clean session. After a native ID is observed, that session
-  replaces the binding for the selected scope, including on timeout. It implies
-  no new Todo, successor, retry, progress or Goal.
+  normally replaces the binding for the selected scope, including on timeout.
+  It implies no new Todo, successor, retry, progress or Goal.
+
+When an opt-in `EpochReset` supplies the fresh Codex exec context, the observed
+session remains a candidate until independent validation passes and the original
+Turn settles. A failed Turn keeps the previous binding. The final write compares
+that binding with the original snapshot. If a newer binding exists, it wins.
+`session_binding_updated` reports the result of this adoption when attempted.
+
+显式启用的 `EpochReset` 为新的 Codex exec 会话提供上下文时，独立验收通过并完成
+原 Turn 结算后才采用候选会话。失败时保留原绑定。写入时对比原绑定快照，已有更新
+的绑定优先。`session_binding_updated` 回报实际尝试采用的结果。
 
 The Codex exec binding includes the exact Goal lifetime where available and a
 profile digest for agent scope: workspace, Codex home/settings, executable,

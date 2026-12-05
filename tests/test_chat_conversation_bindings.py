@@ -384,7 +384,17 @@ def recorded_return_continuation(private_return, monkeypatch):  # noqa: F811
             data = {"api": [{"body": {"msg_type": "post", "content": content}}]}
         else:
             replies.append(list(args))
-            provider.messages["om_out_recovered_worker"] = {"message_id": "om_out_recovered_worker", "msg_type": "post", "body": {"content": content}}
+            provider.messages["om_out_recovered_worker"] = {
+                "message_id": "om_out_recovered_worker",
+                "msg_type": "post",
+                "chat_id": event["chat_id"],
+                "body": {"content": content},
+            }
+            if "+messages-reply" in args:
+                provider.messages["om_out_recovered_worker"].update(
+                    parent_id=event["message_id"],
+                    root_id=event.get("root_id") or event["message_id"],
+                )
             data = {"data": {"message_id": "om_out_recovered_worker"}}
         return {"returncode": 0, "stdout": json.dumps(data)}
     transport.runner = runner
@@ -964,6 +974,171 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     transport.reconcile_request(path)
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
+
+
+def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+    from test_chat_manager_model_adoption import configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    event = provider.event("steward-app", "flexible-steward-request", "Read the original conversation")
+    transport.admit("steward-app", event)
+    request_ref = identity_ref(binding["provider_ref"], event["message_id"])
+    request = transport.core.read_request(request_ref)
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    transport.reconcile()
+
+    before = bindings.read()
+    stale = {
+        **before,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in before["bindings"]
+        ],
+    }
+    bindings.path.write_text(json.dumps(stale))
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="xhigh", policy="flexible")
+    defaults = runtime.steward_executor_defaults()
+    assert defaults["selection_policy"] == "flexible"
+    revision = defaults["configuration_revision"]
+    session = store.update_session(sid, agent_model_id="gpt-6.1-sol", agent_reasoning_effort="xhigh")
+    session["manager_executor_allocation"] = {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_primary_available",
+        "executor_endpoint": "codex",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": revision,
+        "available": True,
+        "model": "gpt-6.1-sol",
+        "model_source": "machine_configuration",
+        "reasoning_effort": "xhigh",
+        "configured_model": "gpt-6.1-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+    store._session_path(sid).write_text(json.dumps(session))
+
+    bindings.reconcile_steward_executors()
+    reconciled = bindings.read()
+    reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
+    assert reconciled_binding["executor_endpoint_id"] == "codex"
+    assert reconciled["revision"] == before["revision"] + 1
+
+
+@pytest.mark.parametrize("root_state", ["absent", "busy"])
+def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
+    steward, monkeypatch, root_state,  # noqa: F811
+):
+    from pathlib import Path
+    from test_chat_manager_model_adoption import Adapter, configure
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    bindings = transport.bindings
+    assert binding["executor_endpoint_id"] == "codex"
+    configure(
+        store.root.parent,
+        endpoint="antigravity",
+        model="gemini-4-argon-high",
+        effort="high",
+        policy="flexible",
+    )
+    capabilities = [
+        {"agent_id": "antigravity", "available": True, "adapter_kind": "antigravity_ls"},
+        {"agent_id": "codex", "available": True, "adapter_kind": "codex_app_server"},
+    ]
+    monkeypatch.setattr(runtime, "capabilities", lambda: capabilities)
+    orig_start = runtime._start_adapter
+    started_agents: list[str] = []
+
+    def start_adapter(**kwargs):
+        agent_id = kwargs["agent_id"]
+        started_agents.append(agent_id)
+        if agent_id == "antigravity":
+            adapter = Adapter(len(started_agents))
+            adapter.current_model_id = kwargs["executor_model"]["model"]
+            return adapter
+        return orig_start(**kwargs)
+
+    monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+
+    baseline_codex_starts = 0
+    if root_state == "busy":
+        root_session, _ = runtime.open_session(
+            goal_id=None,
+            agent_id="codex",
+            work_dir=Path("."),
+            objective="",
+            mode="resume_latest",
+            conversation_binding_id=binding["binding_id"],
+            source_context={
+                "source_ref": identity_ref(binding["provider_ref"], "oc_steward_app"),
+                "sender_ref": binding["operator_ref"],
+                "private_human_message": True,
+            },
+        )
+        busy_turn, _ = store.create_turn(root_session["session_id"], client_turn_id="root-busy-turn", message="Busy")
+        store.update_turn(root_session["session_id"], busy_turn["turn_id"], status="running")
+        store.update_session(root_session["session_id"], status="busy", active_turn_id=busy_turn["turn_id"])
+        bindings.reconcile_steward_executors()
+        assert next(row for row in bindings.read()["bindings"] if row["binding_id"] == binding["binding_id"])[
+            "executor_endpoint_id"
+        ] == "codex"
+        baseline_codex_starts = sum(agent == "codex" for agent in started_agents)
+        assert baseline_codex_starts == 1
+
+    root_event = provider.event("steward-app", "fresh-topic-root", "Topic root message")
+
+    def topic_event(name: str, text: str) -> dict[str, object]:
+        ev = {
+            **provider.event("steward-app", name, text),
+            "thread_id": "omt-fresh-topic-1",
+            "root_id": root_event["message_id"],
+            "parent_id": root_event["message_id"],
+        }
+        provider.messages[ev["message_id"]].update(
+            thread_id=ev["thread_id"], root_id=ev["root_id"], parent_id=ev["parent_id"],
+        )
+        return ev
+
+    first_event = topic_event("fresh-topic-turn-1", "First message in a fresh topic")
+    admitted_first = transport.admit("steward-app", first_event)
+    assert admitted_first["status"] == "durably_accepted", admitted_first
+    first_ref = identity_ref(binding["provider_ref"], first_event["message_id"])
+    first_request = transport.core.read_request(first_ref)
+    assert first_request["status"] == "accepted"
+
+    topic_session = store.load_session(first_request["session_id"])
+    assert topic_session["agent_id"] == "antigravity"
+    assert topic_session["executor_endpoint_id"] == "antigravity"
+    allocation = topic_session["manager_executor_allocation"]
+    assert allocation["selection_policy"] == "flexible"
+    assert allocation["allocation_reason"] == "flexible_primary_available"
+    assert allocation["executor_endpoint_source"] == "flexible_pool"
+    assert allocation["executor_endpoint"] == "antigravity"
+    assert not topic_session.get("upstream_context_history")
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
+    codex_thread_starts = (
+        [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line).get("method") == "thread/start"]
+        if capture.exists()
+        else []
+    )
+    assert len(codex_thread_starts) == baseline_codex_starts
+    bindings.session_context(topic_session["steward_context"], session=topic_session)
+
+    second_event = topic_event("fresh-topic-turn-2", "Follow-up in the same topic")
+    admitted_second = transport.admit("steward-app", second_event)
+    assert admitted_second["status"] == "durably_accepted", admitted_second
+    second_ref = identity_ref(binding["provider_ref"], second_event["message_id"])
+    second_request = transport.core.read_request(second_ref)
+    assert second_request["status"] == "accepted"
+    assert second_request["session_id"] == first_request["session_id"]
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
+
 
 
 @pytest.mark.parametrize("change", ["selection", "revocation"])

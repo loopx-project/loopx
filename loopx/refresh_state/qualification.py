@@ -166,6 +166,7 @@ def qualify_vision_replan_and_completion(
         explicit_action=recommended_action,
         next_step=normalized_next_action,
         next_step_basis=next_action_basis,
+        admitted_next_step_basis=(settlement_readback.admission_next_action_basis if settlement_readback else None),
         source_context=recommendation_context,
         runs=newest_first_runs,
         agent_id=normalized_agent_id or None,

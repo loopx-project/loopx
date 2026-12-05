@@ -152,10 +152,13 @@ try {
   await assert.rejects(run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'),
     '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0']), /repository search does not yet select this plugin/u)
   searchObjects.shift()
+  const qualifiedIntegrity = metadata.dist.integrity
   metadata.dist.integrity = 'sha512-unqualified'
   await assert.rejects(run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'),
     '--tarball', tarball, '--registry', registry, '--search-timeout-ms', '0']), /registry integrity differs/u)
-  await runDsh(['plugin', '--profile', 'web', 'remove', manifest.name])
+  metadata.dist.integrity = qualifiedIntegrity
+  // pnpm verifies the original tarball URL against this registry on removal.
+  await runDsh(['plugin', '--profile', 'web', 'remove', manifest.name, `--config.registry=${registry}`])
   const removed = await runDsh(['--profile', 'web', '--dump-config'])
   assert(!removed.includes('name: dsh-loopx-plugin'), 'removal retained a plugin row')
   process.stdout.write('dsh-loopx registry smoke passed (real package-name install, exact bundles, all rows, negative tag/discovery/integrity, removal)\n')

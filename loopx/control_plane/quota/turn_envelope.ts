@@ -1604,8 +1604,7 @@ function turnPlanInspectionPaths(decision: JsonObject, route: "ready_for_host" |
       "action_required", "action_selection_qualification", "execution_profile", "task_scope",
       "handoff_readiness", "planning_horizon"])
       paths.push([field]);
-    for (const field of ["next_step", "next_action_basis"])
-      paths.push(["agent_lane_next_action", field]);
+    paths.push(["agent_lane_next_action", "next_step"]);
     for (const field of ["selected_todo_ref", "selected_todo_authority", "user_todos", "unavailable_context", "failures"])
       paths.push(["interaction_contract", "agent_channel", "work_context", field]);
   }
@@ -1958,8 +1957,20 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       (selected.selections as {path: (string | number)[]}[]).map(row => row.path),
       readyWriteScope(requireJsonObject(request.context, "read section source")))};
   }
-  if (operation === "progressive_context_delivery")
-    return prepareProgressiveContext(request, checkedContextPresentationPlan(request));
+  if (operation === "progressive_context_delivery") {
+    const plan = checkedContextPresentationPlan(request);
+    const navigate = request.include_initial_read_plan === true ? (context: JsonObject) => {
+      // Attached ordinary pages only need a reusable selection. Other
+      // captures use the reader's existing availability and fallback checks.
+      if (request.initial_read === true && request.include_vision_detail !== true && !normalWorkReadContext(context))
+        return undefined;
+      return capturedDecisionSelection({
+        context, select: [""], list_fields: true, include_initial_read_plan: true, normal_work_initial_read: true,
+        include_vision_detail: request.include_vision_detail === true,
+      });
+    } : undefined;
+    return prepareProgressiveContext(request, plan, navigate);
+  }
   if (operation === "context_delivery") {
     if (request.native_projection === undefined) {
       presentationDetailFlags(request);

@@ -294,18 +294,21 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
             context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan))
         first_command = shlex.split(view["first_read_command"])
         opening = command(first_command[first_command.index("context-read"):])
+        assert opening["ok"]
+        delivered_chunks = bytearray(opening["content"].encode("utf-8"))
+        current_page = opening
+        while not current_page["eof"]:
+            next_argv = shlex.split(current_page["next_command"])
+            current_page = command(next_argv[next_argv.index("context-read"):])
+            assert current_page["ok"] and current_page["reference_file"] == opening["reference_file"]
+            assert current_page["total_bytes"] == opening["total_bytes"]
+            assert current_page["offset"] == len(delivered_chunks)
+            delivered_chunks.extend(current_page["content"].encode("utf-8"))
+        assert len(delivered_chunks) == opening["total_bytes"]
+        delivered_text = delivered_chunks.decode("utf-8")
         assert payload["goal_boundary"]["stop_condition"] in opening["content"]
         assert (address in opening.get("previously_delivered_fields", [])) is retained
-        page = opening
-        content = page["content"].encode("utf-8")
-        while not page["eof"]:
-            next_command = shlex.split(page["next_command"])
-            page = command(next_command[next_command.index("context-read"):])
-            assert page["ok"] and page["reference_file"] == opening["reference_file"]
-            assert page["offset"] == len(content)
-            content += page["content"].encode("utf-8")
-        assert len(content) == opening["total_bytes"]
-        assert (narrative in content.decode("utf-8")) is not retained
+        assert (narrative in delivered_text) is not retained
         if retained:
             assert opening["eof"] and opening["total_bytes"] < len(narrative.encode("utf-8"))
         else:

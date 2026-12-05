@@ -440,6 +440,30 @@ def _handle_turn_command_scoped(
                             or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
                             or decision.get("normal_delivery_allowed") is not True):
                         raise ValueError(preparation_error)
+            if (
+                args.turn_command == "run-once"
+                and args.execute
+                and getattr(args, "turn_instance_id", None)
+                and not getattr(args, "resume_turn_key", None)
+                and decision.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
+            ):
+                from ..turn_identity import normalize_turn_instance_id
+
+                exact_instance_id = normalize_turn_instance_id(args.turn_instance_id)
+                recovery = decision.get("unsettled_host_turn_recovery")
+                progress = decision.get("settlement_progress")
+                if (
+                    exact_instance_id is not None
+                    and isinstance(recovery, Mapping)
+                    and recovery.get("scope") == "current_turn"
+                    and recovery.get("turn_instance_id") == exact_instance_id
+                    and isinstance(progress, Mapping)
+                    and progress.get("state") == "settled"
+                ):
+                    raise ValueError(
+                        "This Turn is already settled; use --resume-turn-instance-id "
+                        f"{exact_instance_id} to read its confirmed journal before new work"
+                    )
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             session_scope = resolve_turn_session_scope(
@@ -480,13 +504,23 @@ def _handle_turn_command_scoped(
                 persist_backup=False,
             )
 
+            inspect_codex_binding = (
+                args.turn_command == "plan"
+                and args.include_transaction_detail
+                and args.host == "codex-cli"
+                and decision.get("normal_delivery_allowed") is True
+            )
+
             def _resolve_plan_for_iteration_context(iter_ctx: str) -> dict[str, Any]:
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
                 if (
-                    ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
-                     or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
+                    (
+                        inspect_codex_binding
+                        or (args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
+                        or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent"))
+                    )
                     and not resume_requested
                     and not getattr(args, "resume_turn_key", None)
                     and iter_ctx != "fresh"
@@ -501,6 +535,7 @@ def _handle_turn_command_scoped(
                         session_file=builtin_native_session_file(
                             args.host, managed_operation=bool(dsh_operation_module),
                         ),
+                        read_only=inspect_codex_binding,
                     )
                 return build_loopx_turn_plan(
                     decision,

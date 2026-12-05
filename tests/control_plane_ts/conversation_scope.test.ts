@@ -157,5 +157,29 @@ test("boundConversationExecutorMatches validates bidirectional flexible fallback
       ...primaryMigrated,
       manager_executor_allocation: {...primaryAllocation, selection_policy: "preferred"},
     }), false);
+    const directFresh = {
+      agent_id: migrated,
+      executor_endpoint_id: migrated,
+      manager_executor_allocation: {
+        ...primaryAllocation,
+        available: true,
+        executor_endpoint_source: "flexible_pool",
+      },
+      upstream_context_history: [],
+    };
+    assert.equal(boundConversationExecutorMatches(primaryRow, directFresh), true);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      ...directFresh,
+      manager_executor_allocation: {...directFresh.manager_executor_allocation, available: false},
+    }), false);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      ...directFresh,
+      manager_executor_allocation: {
+        ...directFresh.manager_executor_allocation,
+        configured_endpoint: configured,
+        allocation_reason: "flexible_availability_fallback",
+      },
+    }), false);
+    assert.equal(boundConversationExecutorMatches({...primaryRow, audience: "group"}, directFresh), false);
   }
 });

@@ -29,7 +29,7 @@
       "lines": 1401
     },
     "loopx/capabilities/catalog.py": {
-      "any_count": 8,
+      "any_count": 9,
       "dict_any_count": 0
     },
     "loopx/capabilities/content_ops/surface.py": {
