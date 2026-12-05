@@ -132,6 +132,7 @@ enters an Agent semantic-triage lane rather than being synchronized and ignored:
 
 Each completed poll opens a new forward window from the previous end with a
 small overlap. Inbox `message_id` deduplication makes the overlap replay-safe.
+
 When a page reports `has_more`, later turns resume the same private page token
 before opening a new window. The initial lookback is bounded to seven days,
 the overlap to five minutes, and each route reads at most one 50-message page
@@ -141,6 +142,13 @@ and capture scope. Two Agent-scoped collectors may therefore reuse a semantic
 route key without sharing progress or permanently rejecting each other's
 source binding, while duplicate registrations for the same source still share
 one single-flight boundary.
+
+A fresh history page retains the direct reply parent from either the formatted
+CLI field `reply_to` or the raw field `parent_id`. The topic root can differ
+from the direct parent. On an executed overlapping page, a matching older
+capture can gain its previously missing parent. The original message, review
+receipt, acknowledgment and Bot-addressing flags keep their recorded values.
+Conflicting parent evidence holds the cursor for inspection.
 
 Use `addressed_only` only when direct bot mentions are the entire feedback
 contract. A review or collaboration inbox that accepts non-mention replies to

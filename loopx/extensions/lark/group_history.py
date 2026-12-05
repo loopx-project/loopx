@@ -23,7 +23,11 @@ from .event_collector_runtime import (
     _profile_app_id,
     _sender_identity,
 )
-from .event_inbox import EVENT_SCHEMA_VERSION, MESSAGE_ID_PATTERN
+from .event_inbox import (
+    EVENT_SCHEMA_VERSION,
+    MESSAGE_ID_PATTERN,
+    equivalent_create_time,
+)
 from .group_history_cursor import (
     group_history_cursor_digest,
     group_history_cursor_path,
@@ -33,6 +37,7 @@ from .group_history_cursor import (
     resolve_group_history_window,
     write_group_history_cursor,
 )
+from .identity_shapes import observed_direct_parent, reply_parent_observations
 from .routed_inbox import ingest_routed_lark_event_inbox
 
 EVIDENCE_SCHEMA_VERSION = "lark_group_message_link_evidence_v0"
@@ -190,21 +195,45 @@ def _provider_page(payload: object) -> tuple[list[Mapping[str, Any]], bool, str 
             not isinstance(reply, Mapping) for reply in replies
         ):
             raise ValueError("Lark group-history thread replies are invalid")
-        root_id = str(message.get("root_id") or message.get("message_id") or "")
+        msg_id = str(message.get("message_id") or "").strip()
+        explicit_root = str(message.get("root_id") or "").strip() or None
+        inferred_root: str | None = None
+        if replies:
+            same_id_has_direct_parent = (
+                reply_parent_observations(message) != []
+                or any(
+                    bool(
+                        msg_id
+                        and str(r.get("message_id") or "").strip() == msg_id
+                        and reply_parent_observations(r) != []
+                    )
+                    for r in replies
+                )
+            )
+            inferred_root = explicit_root or (
+                msg_id if msg_id and not same_id_has_direct_parent else None
+            )
         for reply in replies:
-            # The CLI expansion repeats the root as its first row.
-            if reply.get("message_id") == message.get("message_id"):
-                continue
+            # Keep repeated expanded observations in the stream so batch
+            # reconciliation merges complementary fields and rejects conflicts.
+            reply_id = str(reply.get("message_id") or "").strip()
+            same_message = bool(msg_id and reply_id == msg_id)
+            expected_root = explicit_root if same_message else inferred_root
+            reply_root = str(reply.get("root_id") or "").strip() or None
             if any(
                 reply.get(field) and message.get(field)
                 and reply[field] != message[field]
                 for field in ("chat_id", "thread_id")
-            ) or (reply.get("root_id") and reply["root_id"] != root_id):
+            ) or (reply_root and expected_root and reply_root != expected_root):
                 raise ValueError("Lark group-history thread reply source changed")
-            expanded.append({
-                **reply, "root_id": root_id,
+            entry: dict[str, Any] = {
+                **reply,
                 "thread_id": reply.get("thread_id") or message.get("thread_id"),
-            })
+            }
+            resolved_root = reply_root or expected_root
+            if resolved_root is not None:
+                entry["root_id"] = resolved_root
+            expanded.append(entry)
     return expanded, has_more, str(page_token) if page_token else None
 
 
@@ -250,7 +279,10 @@ def _canonical_events(
             event["sender_type"] = sender_type
         if sender_id:
             event["sender_id"] = sender_id
-        for field in ("parent_id", "root_id", "thread_id"):
+        parent_id = observed_direct_parent(message)
+        if parent_id:
+            event["parent_id"] = parent_id
+        for field in ("root_id", "thread_id"):
             if message.get(field) not in (None, ""):
                 event[field] = message[field]
         # Preserve structured positive *and negative* mention evidence.  The
@@ -370,10 +402,16 @@ def _page_digest(events: Sequence[Mapping[str, Any]], page_token: str | None) ->
 
 
 def _verify_inbox_events(
-    route: Mapping[str, Any], events: Sequence[Mapping[str, Any]]
+    route: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> int:
     inbox = route["inbox"]["inbox_path"]
-    verified = 0
+    verified_ids: set[str] = set()
+    prior_times = verified_create_times or {}
+    prior_identities = verified_identities or {}
     for event in events:
         path = inbox / f"{event['message_id']}.json"
         expected_content = " ".join(str(event.get("content") or "").split())[:1200]
@@ -381,15 +419,39 @@ def _verify_inbox_events(
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("Lark group-history inbox readback failed") from exc
+        mid = str(event["message_id"])
+        prior_time = prior_times.get(mid)
+        prior_identity = prior_identities.get(mid) or {}
         if (
             not isinstance(payload, Mapping)
             or payload.get("message_id") != event["message_id"]
             or payload.get("route_key") != route["route_key"]
             or payload.get("content") != expected_content
+            or (event.get("parent_id") and payload.get("parent_id") != event["parent_id"])
+            or any(
+                event.get(field)
+                and (
+                    (payload.get(field) and payload[field] != event[field])
+                    or (prior_identity.get(field) and prior_identity[field] != event[field])
+                )
+                for field in ("root_id", "thread_id")
+            )
+            or (
+                payload.get("create_time")
+                and event.get("create_time")
+                and not equivalent_create_time(
+                    payload["create_time"], event["create_time"]
+                )
+            )
+            or (
+                prior_time
+                and event.get("create_time")
+                and not equivalent_create_time(prior_time, event["create_time"])
+            )
         ):
             raise ValueError("Lark group-history inbox readback mismatch")
-        verified += 1
-    return verified
+        verified_ids.add(mid)
+    return len(verified_ids)
 
 
 def _replayed_receipt(*, route_key: str, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -533,12 +595,28 @@ def catch_up_lark_group_history(
         events,
         route_key=route_key,
     )
+    prior_verified_times = dict(state.get("verified_create_times") or {})
+    prior_verified_identities = {
+        str(k): dict(v)
+        for k, v in (state.get("verified_identities") or {}).items()
+        if isinstance(k, str) and isinstance(v, Mapping)
+    }
     ingest = ingest_routed_lark_event_inbox(
         project=config["project"],
         config_path=config["config_path"],
         events=events,
         execute=execute,
+        recover_history_parent=True,
+        verified_create_times=prior_verified_times,
+        verified_identities=prior_verified_identities,
     )
+    if int(ingest.get("invalid_count") or 0) > 0:
+        return _failed_receipt(
+            route_key=route_key,
+            status="group_history_inbox_readback_failed",
+            external_read_performed=True,
+            inbox_state_mutated=bool(ingest.get("write_performed")),
+        )
     if not execute:
         return {
             "ok": True,
@@ -570,7 +648,12 @@ def catch_up_lark_group_history(
         }
 
     try:
-        verified_count = _verify_inbox_events(route, events)
+        verified_count = _verify_inbox_events(
+            route,
+            events,
+            verified_create_times=prior_verified_times,
+            verified_identities=prior_verified_identities,
+        )
     except ValueError:
         return _failed_receipt(
             route_key=route_key,
@@ -578,6 +661,25 @@ def catch_up_lark_group_history(
             external_read_performed=True,
             inbox_state_mutated=bool(ingest["write_performed"]),
         )
+    merged_verified_times = {
+        **prior_verified_times,
+        **{
+            str(k): str(v)
+            for k, v in (ingest.get("verified_create_times") or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and v
+        },
+    }
+    merged_verified_identities: dict[str, dict[str, str]] = {
+        k: dict(v) for k, v in prior_verified_identities.items()
+    }
+    for mid, raw_fields in (ingest.get("verified_identities") or {}).items():
+        if not isinstance(mid, str) or not isinstance(raw_fields, Mapping):
+            continue
+        bucket = merged_verified_identities.setdefault(mid, {})
+        for field in ("root_id", "thread_id"):
+            val = raw_fields.get(field)
+            if isinstance(val, str) and val:
+                bucket[field] = val
     updated = {
         **state,
         "next_page_token": next_page_token,
@@ -585,6 +687,8 @@ def catch_up_lark_group_history(
         "page_count": int(state["page_count"]) + 1,
         "message_count": int(state["message_count"]) + len(events),
         "last_page_digest": _page_digest(events, next_page_token),
+        **({"verified_create_times": merged_verified_times} if merged_verified_times else {}),
+        **({"verified_identities": merged_verified_identities} if merged_verified_identities else {}),
     }
     if not has_more:
         if updated["window_kind"] == "earlier":

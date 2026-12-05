@@ -7,10 +7,10 @@ import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from time import time_ns
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from ...control_plane.work_items.operator_inbox import (
     CAPTURE_SCOPES,
@@ -749,12 +749,208 @@ class LarkTopicInboxIntake:
             path.unlink(missing_ok=True)
 
 
+_FORMATTED_CREATE_TIME_PATTERN = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"[T ](?P<hour>\d{2}):(?P<minute>\d{2})"
+    r"(?::(?P<second>\d{2})(?:\.(?P<fraction>\d{1,6}))?)?"
+    r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
+)
+_TIME_PRECISION_RANK = {"minute": 0, "second": 1, "millisecond": 2}
+_CreateTimePrecision = Literal["minute", "second", "millisecond"]
+
+
+def _parse_create_time(value: object) -> tuple[datetime, _CreateTimePrecision] | None:
+    """Parse provider epoch or formatted timestamps together with their comparison precision."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        return None
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit():
+        if len(raw) <= 10:
+            seconds, ms = int(raw), 0
+            precision: _CreateTimePrecision = "second"
+        elif len(raw) <= 14:
+            seconds, ms = divmod(int(raw), 1000)
+            precision = "millisecond"
+        else:
+            return None
+        try:
+            parsed = datetime.fromtimestamp(seconds, tz=UTC) + timedelta(milliseconds=ms)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return parsed, precision
+
+    match = _FORMATTED_CREATE_TIME_PATTERN.fullmatch(raw)
+    if match is None:
+        return None
+    tz_raw = match.group("tz")
+    tzinfo: timezone | None = None
+    if tz_raw == "Z":
+        tzinfo = UTC
+    elif tz_raw:
+        sign = 1 if tz_raw[0] == "+" else -1
+        digits = tz_raw[1:].replace(":", "")
+        hours, mins = int(digits[:2]), int(digits[2:4])
+        if hours > 23 or mins > 59:
+            return None
+        tzinfo = timezone(sign * timedelta(hours=hours, minutes=mins))
+    fraction = match.group("fraction")
+    microsecond = int(fraction.ljust(6, "0")) if fraction else 0
+    second = int(match.group("second")) if match.group("second") is not None else 0
+    try:
+        dt = datetime(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            second,
+            microsecond,
+            tzinfo=tzinfo,
+        )
+        utc_dt = dt.astimezone(UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if fraction:
+        return utc_dt, "millisecond"
+    if match.group("second") is not None:
+        return utc_dt, "second"
+    return utc_dt, "minute"
+
+
+def _truncate_create_time(dt: datetime, precision: _CreateTimePrecision) -> datetime:
+    if precision == "minute":
+        return dt.replace(second=0, microsecond=0)
+    if precision == "second":
+        return dt.replace(microsecond=0)
+    return dt.replace(microsecond=(dt.microsecond // 1000) * 1000)
+
+
+def equivalent_create_time(saved_value: object, event_value: object) -> bool:
+    """Compare timestamps at their shared precision while rejecting genuine mismatches."""
+    if saved_value == event_value:
+        return True
+    parsed_saved = _parse_create_time(saved_value)
+    parsed_event = _parse_create_time(event_value)
+    if parsed_saved is None or parsed_event is None:
+        return False
+    dt_saved, prec_saved = parsed_saved
+    dt_event, prec_event = parsed_event
+    shared_precision = prec_saved if _TIME_PRECISION_RANK[prec_saved] <= _TIME_PRECISION_RANK[prec_event] else prec_event
+    return _truncate_create_time(dt_saved, shared_precision) == _truncate_create_time(dt_event, shared_precision)
+
+
+_equivalent_create_time = equivalent_create_time
+
+
+def _recover_history_parent(path: Path, event: Mapping[str, Any]) -> bool:
+    """Fill a missing parent only on a matching route-bound historical capture."""
+    if not path.is_file():
+        return False
+    saved = json.loads(path.read_bytes())
+    # The direct parent belongs to this message. A sender's Open ID is
+    # app-scoped and the first capture's attribution stays exactly as stored.
+    if (not isinstance(saved, dict) or "parent_id" in saved or saved.get("reply_to_bot")
+            or not event.get("route_key")
+            or saved.get("schema_version") != EVENT_SCHEMA_VERSION
+            or any(saved.get(key) != event.get(key) for key in ("message_id", "route_key", "content"))
+            or any(saved.get(key) and event.get(key) and saved[key] != event[key]
+                   for key in ("root_id", "thread_id", "sender_type"))
+            or (saved.get("create_time") and event.get("create_time")
+                and not _equivalent_create_time(saved["create_time"], event["create_time"]))):
+        return False
+    write_private_json_atomic(path, {**saved, "parent_id": event["parent_id"]})
+    return True
+
+
+_RECONCILE_KEYS = (
+    "message_id",
+    "route_key",
+    "content",
+    "parent_id",
+    "root_id",
+    "thread_id",
+    "sender_type",
+    "create_time",
+)
+
+
+def _compact_reconcile_view(event: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: event[key] for key in _RECONCILE_KEYS if key in event}
+
+
+def _reconcile_same_batch_event(
+    existing: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Merge compatible duplicate observations from one page; return None on conflict."""
+    if any(existing.get(key) != candidate.get(key) for key in ("message_id", "route_key", "content")):
+        return None
+    if any(
+        existing.get(key) and candidate.get(key) and existing[key] != candidate[key]
+        for key in ("parent_id", "root_id", "thread_id", "sender_type")
+    ):
+        return None
+    if (
+        existing.get("create_time")
+        and candidate.get("create_time")
+        and not equivalent_create_time(existing["create_time"], candidate["create_time"])
+    ):
+        return None
+    merged = dict(existing)
+    for key in ("parent_id", "root_id", "thread_id", "sender_type", "sender_id", "create_time"):
+        if not merged.get(key) and candidate.get(key):
+            merged[key] = candidate[key]
+    if existing.get("create_time") and candidate.get("create_time"):
+        parsed_merged = _parse_create_time(merged.get("create_time"))
+        parsed_candidate = _parse_create_time(candidate["create_time"])
+        if (
+            parsed_merged is not None
+            and parsed_candidate is not None
+            and _TIME_PRECISION_RANK[parsed_candidate[1]] > _TIME_PRECISION_RANK[parsed_merged[1]]
+        ):
+            merged["create_time"] = candidate["create_time"]
+    return merged
+
+
+def _reconcile_disk_view_with_prior(
+    disk_view: dict[str, Any],
+    prior_verified: Mapping[str, str],
+    prior_identities: Mapping[str, Mapping[str, str]],
+) -> dict[str, Any] | None:
+    mid = disk_view["message_id"]
+    prior_time = prior_verified.get(mid)
+    prior_id_fields = prior_identities.get(mid) or {}
+    seeded_candidate: dict[str, Any] = {
+        "message_id": disk_view["message_id"],
+        "content": disk_view["content"],
+        **({"route_key": disk_view["route_key"]} if "route_key" in disk_view else {}),
+        **({"create_time": prior_time} if prior_time else {}),
+        **{
+            key: str(prior_id_fields[key])
+            for key in ("root_id", "thread_id")
+            if prior_id_fields.get(key)
+        },
+    }
+    if len(seeded_candidate) <= (3 if "route_key" in disk_view else 2):
+        return disk_view
+    return _reconcile_same_batch_event(disk_view, seeded_candidate)
+
+
 def ingest_lark_event_inbox(
     *,
     project: str | Path,
     config_path: str | Path,
     events: Sequence[object],
     execute: bool = False,
+    recover_history_parent: bool = False,
+    verified_create_times: Mapping[str, str] | None = None,
+    verified_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
 
@@ -762,41 +958,190 @@ def ingest_lark_event_inbox(
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
     inbox = config["inbox_path"]
-    existing_message_ids = {
-        event["message_id"]
-        for path in sorted(inbox.glob("*.json"))
-        if inbox.is_dir()
-        if path.name != "processed.json"
-        if (event := _event_from_file(path)) is not None
-    }
+    bot_display_name = str(config["reply"].get("bot_display_name") or "")
+    bot_app_id = str(config["reply"].get("bot_app_id") or "")
+    bot_open_id = str(config["reply"].get("bot_open_id") or "")
+    allow_text_addressing = config["capture_scope"] == "addressed_only"
+
     accepted: dict[str, dict[str, Any]] = {}
+    parent_candidates: dict[str, dict[str, Any]] = {}
     invalid_count = 0
     duplicate_count = 0
-    for payload in events:
-        event = _event_from_payload(
-            payload,
-            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
-            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
-            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
-            allow_text_addressing=config["capture_scope"] == "addressed_only",
-        )
-        if event is None:
-            invalid_count += 1
-            continue
-        message_id = event["message_id"]
-        if message_id in existing_message_ids or message_id in accepted:
-            duplicate_count += 1
-            continue
-        accepted[message_id] = event
+    verified_times_out: dict[str, str] = {}
+    verified_identities_out: dict[str, dict[str, str]] = {}
+    raw_disk_events: dict[str, dict[str, Any]] = {}
+    conflicting_message_ids: set[str] = set()
+    seen_in_batch: dict[str, dict[str, Any]] = {}
+    prior_verified = verified_create_times or {}
+    prior_identities = verified_identities or {}
 
-    if execute and accepted:
+    if not recover_history_parent:
+        # Ordinary ingest only needs existing message IDs in memory so large
+        # inboxes never retain historical bodies across thousands of files.
+        existing_message_ids = {
+            event["message_id"]
+            for path in inbox.glob("*.json")
+            if inbox.is_dir()
+            if path.name != "processed.json"
+            if (event := _event_from_file(path)) is not None
+        }
+        for payload in events:
+            event = _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            if event is None:
+                invalid_count += 1
+                continue
+            message_id = event["message_id"]
+            if message_id in existing_message_ids or message_id in accepted:
+                duplicate_count += 1
+                continue
+            accepted[message_id] = event
+    else:
+        parsed_events = [
+            _event_from_payload(
+                payload,
+                bot_display_name=bot_display_name,
+                bot_app_id=bot_app_id,
+                bot_open_id=bot_open_id,
+                allow_text_addressing=allow_text_addressing,
+            )
+            for payload in events
+        ]
+        incoming_ids = {
+            event["message_id"] for event in parsed_events if event is not None
+        }
+        existing_events: dict[str, dict[str, Any]] = {}
+        if inbox.is_dir() and incoming_ids:
+            for path in inbox.glob("*.json"):
+                if path.name == "processed.json":
+                    continue
+                existing = _event_from_file(path)
+                if existing is not None and existing["message_id"] in incoming_ids:
+                    existing_events.setdefault(
+                        existing["message_id"], _compact_reconcile_view(existing)
+                    )
+        raw_disk_events = dict(existing_events)
+        for mid, existing in list(existing_events.items()):
+            seeded = _reconcile_disk_view_with_prior(
+                existing, prior_verified, prior_identities
+            )
+            if seeded is None:
+                conflicting_message_ids.add(mid)
+            else:
+                existing_events[mid] = seeded
+
+        for event in parsed_events:
+            if event is None:
+                invalid_count += 1
+                continue
+            message_id = event["message_id"]
+            if message_id in conflicting_message_ids:
+                invalid_count += 1
+                continue
+            prior = seen_in_batch.get(message_id)
+            if prior is None:
+                prior = existing_events.get(message_id)
+            if prior is not None:
+                merged = _reconcile_same_batch_event(prior, event)
+                if merged is None:
+                    conflicting_message_ids.add(message_id)
+                    accepted.pop(message_id, None)
+                    parent_candidates.pop(message_id, None)
+                    invalid_count += 1
+                    continue
+                seen_in_batch[message_id] = merged
+                if message_id in accepted:
+                    accepted[message_id] = merged
+                existing_on_disk = existing_events.get(message_id)
+                if merged.get("parent_id") and (
+                    existing_on_disk is None or "parent_id" not in existing_on_disk
+                ):
+                    parent_candidates[message_id] = merged
+                duplicate_count += 1
+                continue
+            seen_in_batch[message_id] = event
+            if event.get("parent_id"):
+                parent_candidates[message_id] = event
+            accepted[message_id] = event
+
+    recovered = False
+    if execute and (accepted or parent_candidates):
         inbox.mkdir(parents=True, exist_ok=True)
         os.chmod(inbox, 0o700)
-        for event in accepted.values():
-            path = inbox / f"{event['message_id']}.json"
-            write_private_json_atomic(
-                path, {"schema_version": EVENT_SCHEMA_VERSION, **event},
-            )
+        # A concurrent first capture must not overwrite an already recovered parent.
+        with exclusive_file_lock(inbox / ".state" / "capture", operation="capture_lark_event_inbox"):
+            for message_id, event in list(accepted.items()):
+                path = inbox / f"{message_id}.json"
+                if path.exists() and (on_disk := _event_from_file(path)) is not None:
+                    del accepted[message_id]
+                    if recover_history_parent:
+                        # Reconcile against the actual winner on disk so supplemental
+                        # cursor evidence and parent recovery never miss a raced capture.
+                        disk_view = _compact_reconcile_view(on_disk)
+                        raw_disk_events[message_id] = disk_view
+                        seeded_disk = _reconcile_disk_view_with_prior(
+                            disk_view, prior_verified, prior_identities
+                        )
+                        merged = (
+                            None
+                            if seeded_disk is None
+                            else _reconcile_same_batch_event(
+                                seeded_disk, seen_in_batch[message_id]
+                            )
+                        )
+                        if merged is None:
+                            conflicting_message_ids.add(message_id)
+                            parent_candidates.pop(message_id, None)
+                            invalid_count += 1
+                            continue
+                        seen_in_batch[message_id] = merged
+                        if merged.get("parent_id") and "parent_id" not in disk_view:
+                            parent_candidates[message_id] = merged
+                        else:
+                            parent_candidates.pop(message_id, None)
+                    duplicate_count += 1
+                    continue
+                write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+            for message_id in parent_candidates.keys() - accepted.keys():
+                path = inbox / f"{message_id}.json"
+                recovered |= _recover_history_parent(path, parent_candidates[message_id])
+
+    if recover_history_parent:
+        for mid, item in seen_in_batch.items():
+            if mid in conflicting_message_ids or mid in accepted:
+                continue
+            disk_item = raw_disk_events.get(mid)
+            if disk_item is None:
+                continue
+            item_time = item.get("create_time")
+            if item_time:
+                disk_time = disk_item.get("create_time")
+                if not disk_time:
+                    verified_times_out[mid] = str(item_time)
+                else:
+                    parsed_item = _parse_create_time(item_time)
+                    parsed_disk = _parse_create_time(disk_time)
+                    if (
+                        parsed_item is not None
+                        and parsed_disk is not None
+                        and _TIME_PRECISION_RANK[parsed_item[1]]
+                        > _TIME_PRECISION_RANK[parsed_disk[1]]
+                    ):
+                        verified_times_out[mid] = str(item_time)
+            id_fields = {
+                key: str(item[key])
+                for key in ("root_id", "thread_id")
+                if isinstance(item.get(key), str)
+                and item[key]
+                and not disk_item.get(key)
+            }
+            if id_fields:
+                verified_identities_out[mid] = id_fields
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_ingest_v0",
@@ -805,7 +1150,15 @@ def ingest_lark_event_inbox(
         "accepted_count": len(accepted),
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
-        "write_performed": bool(execute and accepted),
+        "write_performed": bool(execute and (accepted or recovered)),
+        **(
+            {
+                "verified_create_times": verified_times_out,
+                "verified_identities": verified_identities_out,
+            }
+            if recover_history_parent
+            else {}
+        ),
         "local_private_content_returned": False,
         "external_reads_performed": False,
         "external_writes_performed": False,
