@@ -213,6 +213,56 @@ def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Requires the built Workbench")
+def test_local_agent_catalog_does_not_wait_for_project_discovery(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    home = root / "home"
+    home.mkdir()
+    project_reads = []
+    delay_projects = threading.Event()
+
+    class Core(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/chat/projects":
+                project_reads.append(self.path)
+                if delay_projects.is_set():
+                    time.sleep(1.8)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"projects":[]}')
+
+        def log_message(self, *_):
+            pass
+
+    core = ThreadingHTTPServer(("127.0.0.1", 0), Core)
+    threading.Thread(target=core.serve_forever, daemon=True).start()
+    token = "local-catalog-test"
+    (state / ".env").write_text(
+        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+    )
+    env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx")}
+    try:
+        code, wb = cli(state, "start", "--port", str(free_port()), env=env)
+        assert code == 0, wb
+        # The configuration request proves discovery is active on this instance.
+        assert api(wb["url"], "/api/config", token)[0] == 200
+        assert project_reads
+        before = len(project_reads)
+        delay_projects.set()
+        status, catalog = api(wb["url"], "/api/agents/supported", token)
+        assert status == 200 and json.loads(catalog)
+        assert len(project_reads) == before
+    finally:
+        try:
+            cli(state, "stop", "--force", env=env)
+        finally:
+            core.shutdown()
+            core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Requires the built Workbench")
 def test_workbench_updates_discovered_projects_while_external_core_runs(workbench_tmp_path):
     root = workbench_tmp_path.resolve()
     home, state, fixed, changing, manual = (root / name for name in ("home", "state", "fixed", "changing", "manual"))

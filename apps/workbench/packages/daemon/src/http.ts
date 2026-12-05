@@ -385,6 +385,31 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
 
+    // Local agent discovery uses the daemon registry and needs no Core workspace snapshot.
+    // GET /api/agents
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
+
+    // GET /api/agents/supported: all agent types supported by the hub
+    if (method === 'GET' && path === '/api/agents/supported') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, registry.supported());
+    }
+
+    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
+    if (method === 'GET' && path === '/api/agents/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discover());
+    }
+
+    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
+    if (method === 'GET' && path === '/api/agents/accounts/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discoverAccounts());
+    }
+
     const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
     // Downloads acquire current project roots at the point their signature has been checked.
@@ -773,30 +798,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));
-    }
-
-    // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') {
-      res.setHeader('Cache-Control', 'no-store');
-      return sendJson(res, 200, await manager.listAgents());
-    }
-
-    // GET /api/agents/supported: all agent types supported by the hub
-    if (method === 'GET' && path === '/api/agents/supported') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, registry.supported());
-    }
-
-    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
-    if (method === 'GET' && path === '/api/agents/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discover());
-    }
-
-    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
-    if (method === 'GET' && path === '/api/agents/accounts/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discoverAccounts());
     }
 
     // POST /api/agents: add an instance (another CLI, another account)
