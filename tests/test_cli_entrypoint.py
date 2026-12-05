@@ -127,6 +127,27 @@ def run_isolated_script(
     )
 
 
+def test_full_parser_registers_chat_and_release_routes_before_loading_execution():
+    result = run_isolated_script('''
+import sys
+from loopx.cli import build_parser
+
+parser = build_parser()
+chat = parser.parse_args(["chat"])
+dashboard = parser.parse_args(["dashboard"])
+release = parser.parse_args([
+    "canary", "release-qualification", "--manifest-json", "receipt.json",
+])
+assert (chat.host, chat.port) == ("127.0.0.1", 8767)
+assert (dashboard.host, dashboard.port) == (chat.host, chat.port)
+assert release.canary_command == "release-qualification"
+assert release.manifest_json.name == "receipt.json"
+assert "loopx.chat_server" not in sys.modules
+assert "loopx.control_plane.testing.release_commit_qualification" not in sys.modules
+''')
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
 def run_cli_main(
 	module: str,
 	argv: list[str],
