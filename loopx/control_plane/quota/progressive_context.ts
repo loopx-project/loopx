@@ -82,6 +82,25 @@ function readySettlementIdentity(context: JsonObject, interaction: JsonObject,
     ? identity : undefined;
 }
 
+/** A matching cadence has a receipt-bound acknowledgement, but no host edit.
+ * Keep its original execution route in this capture alongside settlement. */
+function observedScheduleRead(app: JsonObject, identity: JsonObject): JsonObject | undefined {
+  const state = jsonObject(app.stateful_backoff), ack = jsonObject(app.ack_hint);
+  const args = jsonObject(ack?.args), binding = jsonObject(ack?.route_binding);
+  if (app.host_action !== "ack_observed_rrule_without_update" || app.host_surface !== "codex_app" ||
+      app.execution_interval_policy != null || app.failure_hint != null || app.fallback_hint != null ||
+      state?.host_update_failure != null || state?.apply_needed !== false ||
+      state.ack_needed !== true || ack?.after !== "matching_host_rrule_observed" ||
+      ack.execute !== true || ack.no_spend !== true || !Array.isArray(ack.cli_args) || !ack.cli_args.length ||
+      binding?.turn_instance_bound !== true || args?.host_match_observed !== true ||
+      !identity.turn_instance_id || args.turn_instance_id !== identity.turn_instance_id ||
+      args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id) return undefined;
+  return {host_action: app.host_action, no_spend: ack.no_spend,
+    supporting_material_pointer: "/scheduler_hint/app_automation",
+    instruction: "Read this pointer with recovery.command --select before acknowledging the observed schedule. " +
+      "Use its original ack_hint. The same read can select /interaction_contract/cli_channel/settlement_plan."};
+}
+
 /** A normal work decision can be opened inline only when its complete current
  * work sources and exact settlement route are available from the same capture. */
 export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints: JsonObject): JsonObject | undefined {
@@ -96,9 +115,13 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
   if (agent?.must_attempt !== true || !Array.isArray(agent.required_reads) || agent.required_reads.length ||
       agent.next_task_action != null || work?.complete !== true || work.selected_todo_text_verified !== true ||
       work.selected_todo_ref !== "selected_todo" || work.unavailable_context != null || user?.action_required !== false ||
-      scheduler?.action !== "run_now" || jsonObject(scheduler.app_automation)?.host_action !== "none") return undefined;
+      scheduler?.action !== "run_now") return undefined;
   const plan = jsonObject(cli?.settlement_plan), identity = readySettlementIdentity(context, interaction, plan);
   if (!identity || plan?.schema_version !== "quota_settlement_plan_v2") return undefined;
+  const app = jsonObject(scheduler.app_automation);
+  const scheduleRead = app && observedScheduleRead(app, identity);
+  if (app?.host_action !== "none" && (!scheduleRead || typeof agent.primary_action !== "string" ||
+      !agent.primary_action)) return undefined;
   const writebacks = orderedSettlementSteps(plan)?.map(jsonObject).filter(step => step?.kind === "durable_writeback");
   const writeback = writebacks?.[0];
   if (writebacks?.length !== 1 || writeback?.owner !== "agent" ||
@@ -109,6 +132,7 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
   const opening = {work_opening: workOpening, before_work: {
     ...envelopeConstraints,
+    ...(scheduleRead ? {primary_action: agent.primary_action, app_automation: scheduleRead} : {}),
     work_context: work, required_reads: agent.required_reads, user_channel: user,
     execution_preparation: cli?.execution_preparation, delivery_workspace_causality: cli?.delivery_workspace_causality,
   }};
