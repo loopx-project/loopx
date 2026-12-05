@@ -41,6 +41,7 @@ from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .event_inbox import (
     LarkTopicInput,
     acknowledge_lark_event_inbox,
+    existing_lark_event_inbox_bot_loop_guard,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
@@ -1160,7 +1161,21 @@ def _process_lark_goal_topic_event(
 
     recipient_key = _bot_loop_recipient_key(route)
     if manager:
-        if existing_delivery is None:
+        prior_guard_reason = (
+            existing_lark_event_inbox_bot_loop_guard(
+                project=root, config_path=config_path, message_id=source_message_id,
+            )
+            if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED
+            else None
+        )
+        if prior_guard_reason is not None:
+            authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+            trigger_reason = prior_guard_reason
+            canonical["bot_loop_guarded"] = True
+            canonical["bot_loop_guard_reason"] = prior_guard_reason
+        elif existing_delivery is None and not is_lark_event_inbox_processed(
+            project=root, config_path=config_path, message_id=source_message_id,
+        ):
             loop_guard = _evaluate_lark_bot_loop_guard(
                 shared_runtime_root,
                 event=event,

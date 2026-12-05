@@ -306,8 +306,8 @@ test("bot loop guard blocks old/stale human replay, keeps rejection stable after
   assert.equal(freshAfterCooldown.allowed, true);
   assert.equal(freshAfterCooldown.consecutive_bot_hops, 1);
 
-  // Even after 64+ newer rejections evict om_c from decisions, replaying om_c with its original event_at
-  // after cooldown expires STILL stays blocked by evicted_rejected_event_at, while a brand-new message is admitted.
+  // After 64+ rejections on r_steward and cooldown expiry, another binding receiving its first delivery
+  // with an older event_at is NOT falsely rejected by a shared cross-binding watermark.
   let floodState = dBlocked.state;
   for (let idx = 0; idx < 65; idx += 1) {
     const ts = new Date(Date.parse("2026-12-05T10:00:21Z") + idx * 1000).toISOString();
@@ -322,27 +322,16 @@ test("bot loop guard blocks old/stale human replay, keeps rejection stable after
     assert.equal(res.allowed, false);
     floodState = res.state;
   }
-  const evictedReplay = guard({
+  const otherBindingFirstDelivery = guard({
     state: floodState,
     sender_kind: "bot",
-    message_id: "om_c",
-    recipient_key: "r_steward",
+    message_id: "om_other_binding_first_delivery",
+    recipient_key: "r_worker_beta",
     now: "2026-12-05T10:20:00Z",
-    event_at: "2026-12-05T10:00:10Z",
+    event_at: "2026-12-05T10:00:05Z",
   });
-  assert.equal(evictedReplay.allowed, false);
-  assert.equal(evictedReplay.reason, "bot_loop_cooldown");
-
-  const postEvictionFresh = guard({
-    state: floodState,
-    sender_kind: "bot",
-    message_id: "om_post_eviction_fresh",
-    recipient_key: "r_steward",
-    now: "2026-12-05T10:20:05Z",
-    event_at: "2026-12-05T10:20:05Z",
-  });
-  assert.equal(postEvictionFresh.allowed, true);
-  assert.equal(postEvictionFresh.consecutive_bot_hops, 1);
+  assert.equal(otherBindingFirstDelivery.allowed, true);
+  assert.equal(otherBindingFirstDelivery.consecutive_bot_hops, 1);
 });
 
 test("bot loop guard decays stale streaks, handles backward skew monotonically, and validates cross-field invariants", () => {

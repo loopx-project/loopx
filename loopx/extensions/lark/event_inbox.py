@@ -1304,6 +1304,34 @@ def is_lark_event_inbox_processed(
     return message_id in _load_processed(inbox / "processed.json")
 
 
+def existing_lark_event_inbox_bot_loop_guard(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+) -> str | None:
+    """Return the persisted loop-guard reason if ``message_id`` was already downgraded in this inbox."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return None
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return None
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return None
+    event = _event_from_file(inbox / f"{message_id}.json")
+    if event is None or event.get("bot_loop_guarded") is not True:
+        return None
+    reason = str(event.get("bot_loop_guard_reason") or "").strip()
+    return (
+        reason
+        if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
+        else "bot_loop_cooldown"
+    )
+
+
 def acknowledge_lark_event_inbox(
     *,
     project: str | Path,

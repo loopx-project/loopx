@@ -538,6 +538,34 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert "om_worker_to_steward_3" in last_context_ids
     assert "om_human_reset_1" in last_context_ids
 
+    # Even if guard decisions evict om_worker_to_steward_3 AND the replay omits create_time,
+    # durable manager inbox persistence keeps it downgraded without starting a new turn.
+    state_file = bot_loop_state_path(
+        runtime_root,
+        chat_id=CHAT_ID,
+        thread_scope=resolve_bot_loop_thread_scope({"root_id": TOPIC_ROOT_A}),
+    )
+    assert state_file is not None
+    guard_state = json.loads(state_file.read_text(encoding="utf-8"))
+    guard_state["decisions"] = []
+    guard_state["consecutive_bot_hops"] = 0
+    guard_state["cooldown_until"] = None
+    state_file.write_text(json.dumps(guard_state), encoding="utf-8")
+
+    untimed_hop3 = {key: value for key, value in hop3_event.items() if key != "create_time"}
+    evicted_untimed_replay = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=untimed_hop3,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert evicted_untimed_replay["status"] == "context_only_already_captured"
+    assert evicted_untimed_replay["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_HOP_LIMIT.value
+    assert evicted_untimed_replay["turn_authorized"] is False
+    assert len(answers) == 3
+
 
 def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     tmp_path: Path,

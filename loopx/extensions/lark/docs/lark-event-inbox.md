@@ -641,14 +641,16 @@ while eligibility and state transitions live in
 `loopx/control_plane/collaboration/conversation_trigger.ts`. This guard bounds
 rapid consecutive bot-triggered turns within the recency window (default `2`
 hops in `300s`, cooldown `300s`) and does not attempt cross-host causal graph
-tracing. Admission and rejection dispositions are persisted per receiving
-binding (up to a bounded `64`-entry window plus a monotonic evicted-rejection
-`event_at` watermark, backed by durable inbox `processed.json` ACKs on worker
-routes) so retries and post-cooldown redeliveries stay stable; historical
-backfill never mutates live loop state; and live verified human messages are
-deduplicated by `message_id` and provider event-time watermarks (including
-events that tripped or hit cooldown) so replayed or delayed human events
-cannot clear a newer cooldown. After tripping
+tracing. `conversation_trigger.ts` retains a bounded `64`-entry per-recipient decision
+history for fast-burst retries, while durable cross-eviction replay stability
+on Lark routes is enforced by each binding's own inbox persistence (manager
+routes preserve `bot_loop_guarded` on the captured inbox item and skip
+re-evaluating already-processed/guarded message IDs; worker routes record a
+terminal `processed.json` ACK for every ingress mode including `async_inbox`).
+Historical backfill never mutates live loop state; and live verified human
+messages are deduplicated by `message_id` and provider event-time watermarks
+(including events that tripped or hit cooldown) so replayed or delayed human
+events cannot clear a newer cooldown. After tripping
 `bot_loop_hop_limit` / `bot_loop_cooldown`, manager routes persist
 `bot_loop_guarded=true` so the event stays readable in the next authorized
 manager Turn's context without triggering a model call, reply, or reply-due
