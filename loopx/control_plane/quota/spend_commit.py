@@ -14,6 +14,7 @@ from ..effect_program import SettlementIdentity
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -212,6 +213,7 @@ def build_quota_slot_spend_event(
     return dict(record)
 
 
+@effect_runtime_request_scope()
 def record_quota_slot_spend_from_preview(
     preview: dict[str, Any],
     status_payload: dict[str, Any],
@@ -223,6 +225,7 @@ def record_quota_slot_spend_from_preview(
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Commit or preview quota spend from a verified preview inside one request scope."""
     if not preview.get("ok"):
         return preview
     from ...runtime import validate_goal_id_path_segment

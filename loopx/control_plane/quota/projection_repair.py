@@ -7,7 +7,10 @@ from typing import Any
 from ...repository_identity import resolve_project_identity
 from ...state_projection import actions_are_projection_aligned, is_user_wait_text
 from ..effect_runtime import (
-    EffectRuntimeRemoteError, EffectRuntimeStartupError, effect_runtime_result,
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
 )
 from ..todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
@@ -209,6 +212,7 @@ def _goal_boundary_covers_repo_root(
     return False
 
 
+@effect_runtime_request_scope()
 def build_boundary_projection_repair_hint(
     goal_boundary: dict[str, Any] | None,
     agent_todo_summary: dict[str, Any] | None,
@@ -219,6 +223,7 @@ def build_boundary_projection_repair_hint(
     raw_agent_todo_summary: dict[str, Any] | None = None,
     goal_repo: str | Path | None = None,
 ) -> dict[str, Any] | None:
+    """Compute boundary projection repair hint inside one effect-runtime request scope."""
     if not candidate_should_run or not isinstance(agent_todo_summary, dict):
         return None
     candidate_items: list[dict[str, Any]] = []
