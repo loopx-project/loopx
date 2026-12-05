@@ -28,10 +28,13 @@ Decisions:
 1. One policy owner (quota) stores ceilings; one measurement owner (the usage
    read model over run history) supplies observed spend. Admission reads both
    under the same lock it already uses for interval policy and slot accounting.
-2. A ceiling is only claimed as *hard* when the launch carries a bounded
-   per-turn spend. Hosts that can enforce a token bound (provider
-   `tokenBudget` or equivalent) may admit with a reservation equal to that
-   bound. A launch with no bound is denied under a hard ceiling.
+2. A ceiling is only claimed as *hard* when the launch presents an
+   executable, same-unit upper bound for that specific launch: a
+   provider-enforced token budget, or an equivalent host-managed stop that the
+   launcher applies and reads back. A configured number is not a bound. A hard
+   ceiling with no executable bound denies with `spend_launch_bound_unavailable`;
+   the scope may instead be declared soft, where the ceiling stops the next
+   launch but cannot stop the current one.
 3. Unmeasured or corrupt spend is not zero. If a ceiling is configured and
    observed spend cannot be proven, admission denies with
    `spend_measurement_unreadable` unless the scope explicitly records
@@ -39,7 +42,10 @@ Decisions:
 4. USD ceilings require an observed `cost_usd`. Where a provider does not
    report cost, a USD ceiling denies with `spend_price_unknown`; it never
    assumes zero and never substitutes an operator-retrofitted price.
-5. No ceiling configured means byte-identical behavior to today, on File and
+5. An outstanding reservation is not observed spend, but it occupies
+   headroom until authoritative terminal evidence. Window rollover ages out
+   settled spend only; it never frees a reservation that may still spend.
+6. No ceiling configured means byte-identical behavior to today, on File and
    SQLite providers.
 
 This RFC does not approve provider-side hard caps enforced after the model
@@ -151,17 +157,26 @@ Policy record (`spend_ceiling_v0`), additive:
 - `window`: `"24h"` or `"7d"` — the two windows the usage read model already
   aggregates; no new aggregation is introduced
 - `amount`: positive integer for tokens, positive decimal for USD
-- `worst_case_tokens_per_turn`: required when `unit = "tokens"` and the host
-  cannot present a provider-enforced bound; it is the reservation size
+- `mode`: `"hard"` or `"soft"`, required at configure. `"hard"` requires the
+  launch to present a same-unit executable bound; `"soft"` never claims to stop
+  a running launch
+- `worst_case_tokens_per_turn`: soft-mode reservation estimate and reporting
+  input only; it never satisfies the hard-bound requirement
 - `unknown_spend`: `"deny"` (default) or `"admit_with_warning"`
 - `owner_reference`, `created_at`
 
 Admission record:
 
 - `request_id`, `scope`, `decision` (`admit`, `deny`, `replay`), `reason_code`
+- `mode`
 - `observed`: `{tokens?, cost_usd?, coverage}`
-- `ceiling`, `headroom_before`, `reservation`
-- `created_at`, `expires_at` (window rollover or explicit release)
+- `ceiling`, `headroom_before`
+- `launch_bound`: `{unit, amount, source, readback_id}` when admitted in hard
+  mode; `unit` must equal the ceiling unit and `amount` is the executable bound
+  for this one launch
+- `reservation`: `{amount, state}` where state is `reserved`, `settled`,
+  `released` or `breached`
+- `created_at`, `terminal_evidence_at` only when a state change is proven
 
 Absent optional fields mean unknown, never zero. Corrupt records fail closed.
 Reductions are not implicit: raising a ceiling is a normal configure; lowering
@@ -179,24 +194,38 @@ the interval-policy reduction rule.
 4. **Settle** — the usage row is appended (or confirmed absent) and the
    reservation converts to observed spend. Settlement remains the single
    commit point for the measurement.
-5. **Release** — a launch that provably never started releases its reservation;
-   an ambiguous launch keeps it (conservative), and an operator can release a
-   stale reservation explicitly.
+5. **Release** — only authoritative terminal evidence releases a reservation:
+   the host proves the launch never started, or proves it can no longer spend,
+   or settlement books its usage. Time alone is not evidence. An operator
+   release requires an explicit cannot-spend attestation and is recorded in the
+   decision log; an ambiguous launch keeps its reservation indefinitely.
 6. **Replay** — the same `request_id` returns the original decision without
    writing or double-counting.
 
-Window rollover releases headroom for spend that falls out of the window. The
-rolling-window note already documented for slots applies unchanged: visible
-totals may fall without undoing a past settlement.
+Window rollover ages out settled spend only. A reservation attached to an
+in-flight or unknown launch continues to consume headroom across windows until
+terminal evidence arrives; otherwise a launch admitted near a boundary could
+spend in the old window while a fresh launch consumes the same headroom in the
+new one. A late settlement books its usage under the run's own timestamp, so
+already-incurred spend is never double-counted and never silently dropped.
+
+Hard mode is verified, not assumed. At settlement, actual usage above the
+recorded `launch_bound` records `spend_reservation_breach`, recomputes headroom
+from the actual amount, and marks that host profile unqualified for hard mode in
+that unit until requalified. A bound that cannot be checked after the launch is
+not executable and is rejected at admission.
 
 ### Provider or extension contract
 
-A host profile declares whether it can present a provider-enforced per-turn
-token bound and whether it reports `cost_usd`. Hosts that cannot present a
-bound are admissible only when the scope configures
-`worst_case_tokens_per_turn`. Providers that do not report cost are supported
-for token ceilings, not USD ceilings. The declaration is data, not a policy
-exception: a host cannot relax a ceiling by claiming inability.
+A host profile declares its hard-bound capability per unit (`tokens`, `usd`),
+the launcher path that applies the bound, and the readback that proves it was
+applied; it also declares whether it reports `cost_usd`. A host without a
+hard-bound capability in the ceiling's unit is admissible only in soft mode.
+Providers that do not report cost are supported for token ceilings, not USD
+ceilings. Historical cost is not a dollar bound for the next launch: a USD hard
+ceiling requires a host-enforced dollar or token-price bound, otherwise it
+denies. The declaration is data, not a policy exception: a host cannot relax a
+ceiling by claiming inability.
 
 ## 6. Alternatives and design choices
 
@@ -245,6 +274,10 @@ Admission is purely additive: create or delete a scope's ceiling record.
 | Token ceiling stops the next launch | Two readable turns under a 24h token ceiling, then a third preview | Third decision is `deny` with `spend_ceiling_exceeded`, remaining headroom reported | Uses synthetic usage rows |
 | Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
 | Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
+| Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
+| Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
+| In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
+| Late settlement is not double counted | Settle the in-flight launch after the rollover | Usage booked once under the run timestamp; reservation becomes `settled` | — |
 | USD ceiling requires observed cost | Scope with `unit = "usd"` and a provider that omits `cost_usd` | `deny` with `spend_price_unknown` | Codex cost coverage only |
 | Window rollover restores headroom | Advance the clock past `window` | Prior spend stops counting; the launch admits | Clock is trusted |
 | Replay is idempotent | Repeat one admit with the same `request_id` | Same decision, no second reservation, no extra spend event | — |
@@ -258,8 +291,10 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
   observed spend, headroom, window, coverage and the last denial reason.
 - Typed reason codes: `spend_ceiling_exceeded`,
   `spend_measurement_unreadable`, `spend_price_unknown`,
-  `spend_ceiling_conflict`, `spend_reservation_stale`.
-- Operator actions: configure, preview, read, release a stale reservation.
+  `spend_launch_bound_unavailable`, `spend_reservation_breach`,
+  `spend_ceiling_conflict`.
+- Operator actions: configure, preview, read, and release a reservation with a
+  recorded cannot-spend attestation. No action releases a reservation by age.
 - Denials are idempotent and visible in the existing decision projection so
   the next wake does not retry blindly into the same wall.
 
@@ -268,8 +303,8 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 | Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
 | M0 | Policy record, preview and status readback; no admission effect | RFC accepted | Additive schema and CLI readback tests on both providers | Delete record |
-| M1 | Token ceiling admission for the managed turn with a provider-enforced or configured bound | M0 | Rows 1–4, 6–8 | Disable scope |
-| M2 | USD ceiling where cost is observed | M1 | Rows 1, 4, 5 | Disable scope |
+| M1 | Token ceiling admission for the managed turn, hard mode only with a provider-enforced bound and settlement check | M0 | Rows 1–4, 6–12 | Disable scope |
+| M2 | USD ceiling where cost is observed and a USD or token-price bound is enforceable | M1 | Rows 1, 4, 5, 9–12 | Disable scope |
 | M3 | Host profile declarations and stale-reservation recovery | M1 | Concurrency and recovery rows | Delete record |
 
 Promotion beyond M0 requires a default-off parity run and maintainer approval;
@@ -277,10 +312,12 @@ accepting this RFC does not authorize a default.
 
 ## 12. Open decisions
 
-1. **Reservation TTL owner.** Options: window rollover only; a fixed TTL with
-   explicit release; host-provided start proof. Recommendation: window rollover
-   plus explicit release, with host start proof as a later refinement. Needs a
-   real ambiguous-launch incident to settle.
+1. **Reservation release evidence.** Options: host terminal proof; an
+   operator cannot-spend attestation; a bounded TTL with automatic release.
+   Recommendation: host terminal proof plus audited operator attestation, with
+   no time-based release, because a released in-flight reservation can overshoot
+   the ceiling. A TTL could reopen only with evidence that a host cannot ever
+   prove termination.
 2. **Where `worst_case_tokens_per_turn` lives.** Options: per scope, per host
    profile, or both with scope winning. Recommendation: host profile default
    that the scope may lower. Requires the M3 host survey.
