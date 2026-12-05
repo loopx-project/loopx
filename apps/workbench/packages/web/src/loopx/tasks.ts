@@ -6,6 +6,7 @@
 import { LoopxStatusError } from './status';
 import {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -17,6 +18,7 @@ import {
 
 export {
   buildTodoMutationPayload,
+  classifyTodoScopeError,
   defaultTodoActorAgent,
   isUserGateTask,
   nextMorningResumeWhen,
@@ -73,7 +75,14 @@ export interface TaskGroup {
   hiddenDone: number;
 }
 
-export interface GoalTasks { goalId: string; user: TaskGroup; agent: TaskGroup; observedAt: string }
+export interface GoalTasks {
+  goalId: string;
+  user: TaskGroup;
+  agent: TaskGroup;
+  observedAt: string;
+  /** Exact registered agents declared on this Goal when provided by status.json (`run_history.goals`). */
+  registeredAgents?: string[];
+}
 
 export interface TodoActionGate {
   kind: string | null;
@@ -175,6 +184,29 @@ function parseGroup(raw: unknown, role: TaskRole): TaskGroup {
   return { role, tasks, total, open, done, hiddenOpen: Math.max(0, open - (tasks.length - listedDone)), hiddenDone: Math.max(0, done - listedDone) };
 }
 
+function goalRegisteredAgents(sources: readonly (Raw | null | undefined)[]): string[] | undefined {
+  let hasExplicitSurface = false;
+  const collected: string[] = [];
+  for (const src of sources) {
+    if (!src) continue;
+    if (
+      Object.hasOwn(src, 'coordination') ||
+      Object.hasOwn(src, 'registered_agents') ||
+      Object.hasOwn(src, 'spawn_policy')
+    ) {
+      hasExplicitSurface = true;
+    }
+    const coord = rec(src.coordination);
+    const spawn = rec(src.spawn_policy);
+    collected.push(
+      ...strList(coord.registered_agents),
+      ...strList(src.registered_agents),
+      ...strList(spawn.registered_agents),
+    );
+  }
+  return hasExplicitSurface ? uniqueIds(collected) : undefined;
+}
+
 /** A scoped answer for another Goal, or one with no row for this Goal, is an error, never a guess. */
 export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const p = rec(payload);
@@ -182,7 +214,17 @@ export function parseGoalTasks(payload: unknown, goalId: string): GoalTasks {
   const rows = Array.isArray(rec(p.attention_queue).items) ? rec(p.attention_queue).items as unknown[] : [];
   const row = rows.map(rec).find(item => item.goal_id === goalId && item.status !== 'status_collection_failed');
   if (!row) throw new Error('this Goal is not in the attention queue');
-  return { goalId, user: parseGroup(row.user_todos, 'user'), agent: parseGroup(row.agent_todos, 'agent'), observedAt: str(p.served_at) ?? new Date().toISOString() };
+  const rawGoals = Array.isArray(rec(p.run_history).goals) ? rec(p.run_history).goals as unknown[] : [];
+  const rawGoalRow = rawGoals.find(g => rec(g).id === goalId);
+  const goalRow = rawGoalRow ? rec(rawGoalRow) : null;
+  const registeredAgents = goalRegisteredAgents([goalRow, row]);
+  return {
+    goalId,
+    user: parseGroup(row.user_todos, 'user'),
+    agent: parseGroup(row.agent_todos, 'agent'),
+    observedAt: str(p.served_at) ?? new Date().toISOString(),
+    ...(registeredAgents !== undefined ? { registeredAgents } : {}),
+  };
 }
 
 export async function fetchGoalTasks(token: string | undefined, goalId: string, signal?: AbortSignal): Promise<GoalTasks> {
@@ -493,8 +535,9 @@ export async function fetchCompletedGoalTodos(
 
 // ---------------------------------------------------------------- todo mutations
 
-/** All known registered agent ids referenced by this Goal's tasks (claimed, bound or blocked). */
+/** Registered agent actors when provided by Goal status, otherwise inferred from task owners/bindings. */
 export function knownAgents(goal: GoalTasks): string[] {
+  if (goal.registeredAgents !== undefined) return [...goal.registeredAgents];
   const ids = new Set<string>();
   for (const task of [...goal.agent.tasks, ...goal.user.tasks]) {
     if (task.owner) ids.add(task.owner);

@@ -5,6 +5,9 @@
  */
 
 import { ActionError } from './actions';
+import {
+  parseExploreHistoryPage as parseCoreExploreHistoryPage,
+} from '../../../../../../loopx/control_plane/presentation/explore_history.ts';
 
 export const EXPLORE_EVENT_SCHEMA_VERSION = 'loopx_explore_result_event_v0' as const;
 
@@ -159,266 +162,6 @@ export interface ExploreComparisonProjection {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-const asText = (value: unknown): string => (typeof value === 'string' ? value : '');
-
-const asStringArray = (value: unknown, field: string): string[] => {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new ActionError(502, 'bad_explore_event', `Explore event field "${field}" must be a list`);
-  return value.map(item => {
-    if (typeof item !== 'string') throw new ActionError(502, 'bad_explore_event', `Explore event field "${field}" must contain strings`);
-    return item;
-  });
-};
-
-const hasControlChars = (text: string): boolean => {
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) < 0x20) return true;
-  }
-  return false;
-};
-
-const EXPLORE_EXECUTION_OBSERVATION_SCHEMA = 'explore_execution_observation_v0' as const;
-const BARE_SHA256_RE = /^[0-9a-f]{64}$/;
-const METHOD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
-const HOST_ID_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
-const CRITERION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
-const EXECUTION_OBS_REQUIRED_KEYS = [
-  'schema_version',
-  'candidate_sha256',
-  'input_revision',
-  'planned_method_id',
-  'executed_method_id',
-  'change_reason',
-  'elapsed_seconds',
-  'limit_seconds',
-  'search_iterations',
-  'stop_reason',
-  'evidence_refs',
-] as const;
-const EXECUTION_OBS_ALLOWED_KEYS = new Set<string>([
-  ...EXECUTION_OBS_REQUIRED_KEYS,
-  'exit_code',
-  'result_ref',
-  'result_candidate_sha256',
-  'verification_evidence',
-]);
-const VERIFICATION_EVIDENCE_ALLOWED_KEYS = new Set(['baseline', 'environment', 'source', 'host', 'proofs', 'costs']);
-const PROOF_KEYS = new Set(['external_verifier', 'warm_session_cache', 'white_box_hooks', 'receipt_compaction']);
-const COST_KEYS = new Set(['warm_cache_tokens', 'cold_cache_tokens', 'verifier_seconds', 'human_confirmations', 'tool_interceptions']);
-
-const requireSingleLineValue = (raw: unknown, field: string, maxLen: number): string => {
-  if (typeof raw !== 'string' || !raw.trim() || raw.length > maxLen || hasControlChars(raw)) {
-    throw new ActionError(502, 'bad_explore_event', `Explore "${field}" requires bounded single-line text`);
-  }
-  return raw.trim();
-};
-
-const requireSingleLineText = (entry: Record<string, unknown>, key: string, maxLen: number): string => {
-  const raw = entry[key];
-  if (typeof raw !== 'string' || !raw.trim() || raw.length > maxLen || hasControlChars(raw)) {
-    throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires bounded non-empty text`);
-  }
-  return raw.trim();
-};
-
-const isExploreEvidenceRef = (value: string): boolean => /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(value);
-
-const requireOpaqueRef = (entry: Record<string, unknown>, key: string): string => {
-  const value = requireSingleLineText(entry, key, 128);
-  if (!isExploreEvidenceRef(value) || value.toLowerCase().startsWith('file:') || value.split('/').includes('..')) {
-    throw new ActionError(502, 'bad_explore_event', `Explore measurement "${key}" requires an opaque reference`);
-  }
-  return value;
-};
-
-const requireNonNegativeNumberOrNull = (
-  raw: unknown,
-  field: string,
-  integer = false,
-  positive = false,
-): number | null => {
-  if (raw === null) return null;
-  if (
-    typeof raw !== 'number' ||
-    !Number.isFinite(raw) ||
-    raw < 0 ||
-    (positive && raw === 0) ||
-    (integer && !Number.isSafeInteger(raw))
-  ) {
-    throw new ActionError(502, 'bad_explore_event', `Explore "${field}" requires a nonnegative measurement or explicit null`);
-  }
-  return raw;
-};
-
-const normalizeEvidencePair = (raw: unknown, allowedRefs: ReadonlySet<string>): { ref: string; sha256: string } => {
-  if (!isRecord(raw)) {
-    throw new ActionError(502, 'bad_explore_event', 'Verification evidence reference must be an object');
-  }
-  if (
-    Object.keys(raw).length !== 2 ||
-    typeof raw.ref !== 'string' ||
-    !allowedRefs.has(raw.ref) ||
-    typeof raw.sha256 !== 'string' ||
-    !BARE_SHA256_RE.test(raw.sha256)
-  ) {
-    throw new ActionError(502, 'bad_explore_event', 'Verification evidence requires a captured reference and its exact SHA-256');
-  }
-  return { ref: raw.ref, sha256: raw.sha256 };
-};
-
-const normalizeVerificationEvidence = (raw: unknown, evidenceRefs: readonly string[]): Record<string, unknown> => {
-  if (!isRecord(raw)) {
-    throw new ActionError(502, 'bad_explore_event', 'Candidate verification evidence must be an object');
-  }
-  for (const key of Object.keys(raw)) {
-    if (!VERIFICATION_EVIDENCE_ALLOWED_KEYS.has(key)) {
-      throw new ActionError(502, 'bad_explore_event', `Unsupported candidate verification evidence field "${key}"`);
-    }
-  }
-  const allowedRefs = new Set(evidenceRefs);
-  const result: Record<string, unknown> = {};
-  for (const key of ['baseline', 'environment', 'source'] as const) {
-    if (Object.hasOwn(raw, key)) result[key] = normalizeEvidencePair(raw[key], allowedRefs);
-  }
-  if (Object.hasOwn(raw, 'host')) {
-    if (typeof raw.host !== 'string' || !isExploreEvidenceRef(raw.host) || !HOST_ID_RE.test(raw.host)) {
-      throw new ActionError(502, 'bad_explore_event', 'Verification host requires an opaque identifier');
-    }
-    result.host = raw.host;
-  }
-  if (Object.hasOwn(raw, 'proofs')) {
-    if (!isRecord(raw.proofs)) {
-      throw new ActionError(502, 'bad_explore_event', 'Verification proofs must be an object');
-    }
-    const proofs: Record<string, unknown> = {};
-    for (const key of Object.keys(raw.proofs).sort()) {
-      if (!PROOF_KEYS.has(key)) {
-        throw new ActionError(502, 'bad_explore_event', `Unsupported verification proof "${key}"`);
-      }
-      const rawProof = raw.proofs[key];
-      if (!isRecord(rawProof)) {
-        throw new ActionError(502, 'bad_explore_event', 'Verification proof must be an object');
-      }
-      const { criterion_id: criterionId, ...pair } = rawProof;
-      if (typeof criterionId !== 'string' || !CRITERION_ID_RE.test(criterionId)) {
-        throw new ActionError(502, 'bad_explore_event', 'Verification proof requires its owning acceptance criterion');
-      }
-      const normalizedPair = normalizeEvidencePair(pair, allowedRefs);
-      proofs[key] = { ref: normalizedPair.ref, sha256: normalizedPair.sha256, criterion_id: criterionId };
-    }
-    result.proofs = proofs;
-  }
-  if (Object.hasOwn(raw, 'costs')) {
-    if (!isRecord(raw.costs)) {
-      throw new ActionError(502, 'bad_explore_event', 'Verification costs must be an object');
-    }
-    const costs: Record<string, unknown> = {};
-    for (const key of Object.keys(raw.costs).sort()) {
-      if (!COST_KEYS.has(key)) {
-        throw new ActionError(502, 'bad_explore_event', `Unsupported verification cost "${key}"`);
-      }
-      const cost = raw.costs[key];
-      if (
-        !isRecord(cost) ||
-        Object.keys(cost).length !== 2 ||
-        typeof cost.value !== 'number' ||
-        !Number.isFinite(cost.value) ||
-        cost.value < 0 ||
-        (key !== 'verifier_seconds' && !Number.isSafeInteger(cost.value)) ||
-        typeof cost.evidence_ref !== 'string' ||
-        !allowedRefs.has(cost.evidence_ref)
-      ) {
-        throw new ActionError(502, 'bad_explore_event', 'Verification cost requires a nonnegative measurement and a captured reference');
-      }
-      costs[key] = { value: cost.value, evidence_ref: cost.evidence_ref };
-    }
-    result.costs = costs;
-  }
-  return result;
-};
-
-/** Validate and canonically normalize execution_observation matching Core explore_execution_observation_v0. */
-const normalizeExecutionObservation = (raw: unknown): Record<string, unknown> => {
-  if (!isRecord(raw)) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation must be an object');
-  }
-  if (
-    raw.schema_version !== EXPLORE_EXECUTION_OBSERVATION_SCHEMA ||
-    EXECUTION_OBS_REQUIRED_KEYS.some(key => !Object.hasOwn(raw, key)) ||
-    Object.keys(raw).some(key => !EXECUTION_OBS_ALLOWED_KEYS.has(key))
-  ) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation fields are missing or unsupported');
-  }
-  if (typeof raw.candidate_sha256 !== 'string' || !BARE_SHA256_RE.test(raw.candidate_sha256)) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution candidate requires its exact SHA-256');
-  }
-  const planned = requireSingleLineValue(raw.planned_method_id, 'planned_method_id', 128);
-  const executed = requireSingleLineValue(raw.executed_method_id, 'executed_method_id', 128);
-  if (!METHOD_ID_RE.test(planned) || !METHOD_ID_RE.test(executed)) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution method id requires an opaque identifier');
-  }
-  const changeReason = raw.change_reason === null ? null : requireSingleLineValue(raw.change_reason, 'change_reason', 240);
-  if (planned !== executed && changeReason === null) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution requires change_reason when executed method differs');
-  }
-  if (!Array.isArray(raw.evidence_refs) || raw.evidence_refs.length === 0 || raw.evidence_refs.length > 8) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore execution observation requires one to eight evidence references');
-  }
-  const evidenceRefs = Array.from(
-    new Set(
-      raw.evidence_refs.map(ref => {
-        const text = requireSingleLineValue(ref, 'execution evidence_ref', 128);
-        if (!isExploreEvidenceRef(text)) {
-          throw new ActionError(502, 'bad_explore_event', 'Explore execution evidence_ref requires an opaque identifier');
-        }
-        return text;
-      }),
-    ),
-  ).sort();
-
-  const normalized: Record<string, unknown> = {
-    schema_version: EXPLORE_EXECUTION_OBSERVATION_SCHEMA,
-    candidate_sha256: raw.candidate_sha256,
-    input_revision: requireSingleLineValue(raw.input_revision, 'input_revision', 160),
-    planned_method_id: planned,
-    executed_method_id: executed,
-    change_reason: changeReason,
-    elapsed_seconds: requireNonNegativeNumberOrNull(raw.elapsed_seconds, 'elapsed_seconds'),
-    limit_seconds: requireNonNegativeNumberOrNull(raw.limit_seconds, 'limit_seconds', false, true),
-    search_iterations: requireNonNegativeNumberOrNull(raw.search_iterations, 'search_iterations', true),
-    stop_reason: raw.stop_reason === null ? null : requireSingleLineValue(raw.stop_reason, 'stop_reason', 160),
-    evidence_refs: evidenceRefs,
-  };
-  if (Object.hasOwn(raw, 'exit_code')) {
-    if (raw.exit_code !== null && (typeof raw.exit_code !== 'number' || !Number.isSafeInteger(raw.exit_code))) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore exit_code requires an integer process status or null');
-    }
-    normalized.exit_code = raw.exit_code;
-  }
-  if (Object.hasOwn(raw, 'result_ref') || Object.hasOwn(raw, 'result_candidate_sha256')) {
-    const resultRef = requireSingleLineValue(raw.result_ref, 'result_ref', 128);
-    if (!isExploreEvidenceRef(resultRef)) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore result_ref requires an opaque identifier');
-    }
-    if (typeof raw.result_candidate_sha256 !== 'string' || !BARE_SHA256_RE.test(raw.result_candidate_sha256)) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore execution result_candidate_sha256 requires an exact SHA-256');
-    }
-    if (raw.result_candidate_sha256 !== normalized.candidate_sha256 || !evidenceRefs.includes(resultRef)) {
-      throw new ActionError(
-        502,
-        'bad_explore_event',
-        'Explore result evidence must name this executed candidate and an included evidence reference',
-      );
-    }
-    normalized.result_ref = resultRef;
-    normalized.result_candidate_sha256 = raw.result_candidate_sha256;
-  }
-  if (Object.hasOwn(raw, 'verification_evidence')) {
-    normalized.verification_evidence = normalizeVerificationEvidence(raw.verification_evidence, evidenceRefs);
-  }
-  return normalized;
-};
-
 const stableSerialize = (value: unknown): string => {
   if (Array.isArray(value)) {
     return `[${value.map(item => stableSerialize(item === undefined ? null : item)).join(',')}]`;
@@ -432,139 +175,57 @@ const stableSerialize = (value: unknown): string => {
   return JSON.stringify(value);
 };
 
-const MEASUREMENT_FIELDS = new Set([
-  'metric',
-  'value',
-  'unit',
-  'higher_is_better',
-  'comparison_scope',
-  'input_revision',
-  'evaluation_ref',
-  'candidate_ref',
-  'evidence_ref',
-]);
-
-const parseMeasurementList = (value: unknown, field: string): RawExploreMeasurement[] | undefined => {
-  if (value === undefined || value === null) return undefined;
-  if (!Array.isArray(value)) throw new ActionError(502, 'bad_explore_event', `Explore measurement list "${field}" must be an array`);
-  if (value.length === 0 || value.length > 8) {
-    throw new ActionError(502, 'bad_explore_event', `Explore measurement list "${field}" requires one to eight entries`);
+function mapCoreExploreError(cause: unknown, rawPage?: unknown, expectedGoalId?: string): ActionError {
+  if (cause instanceof ActionError) return cause;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (isRecord(rawPage)) {
+    if (rawPage.ok !== true) {
+      return new ActionError(502, 'bad_explore_page', 'Explore results payload did not confirm ok: true');
+    }
+    if (expectedGoalId !== undefined && rawPage.goal_id !== expectedGoalId) {
+      return new ActionError(502, 'goal_mismatch', `Explore response goal_id "${String(rawPage.goal_id ?? '')}" does not match "${expectedGoalId}"`);
+    }
+    if (!Array.isArray(rawPage.items) || typeof rawPage.total !== 'number' || !Number.isSafeInteger(rawPage.total) || rawPage.total < 0
+        || (rawPage.next_cursor !== null && typeof rawPage.next_cursor !== 'string')) {
+      return new ActionError(502, 'bad_explore_page', message);
+    }
   }
-  const seen = new Set<string>();
-  return value.map((entry, index) => {
-    if (!isRecord(entry)) {
-      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" must be an object`);
+  if (message.includes('identity mismatch') && isRecord(rawPage) && Array.isArray(rawPage.items)) {
+    for (const item of rawPage.items) {
+      if (isRecord(item)) {
+        if (item.schema_version !== EXPLORE_EVENT_SCHEMA_VERSION) {
+          return new ActionError(502, 'bad_explore_schema', `Unsupported Explore event schema: ${String(item.schema_version ?? 'missing')}`);
+        }
+        if (expectedGoalId !== undefined && item.goal_id !== expectedGoalId) {
+          return new ActionError(502, 'goal_mismatch', `Explore event goal_id "${String(item.goal_id ?? '')}" does not match "${expectedGoalId}"`);
+        }
+      }
     }
-    if (Object.keys(entry).some(key => !MEASUREMENT_FIELDS.has(key))) {
-      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${field}[${index}]" contains unsupported fields`);
-    }
-    const metric = requireSingleLineText(entry, 'metric', 80);
-    const rawValue = Object.hasOwn(entry, 'value') ? entry.value : undefined;
-    if (rawValue !== null && (typeof rawValue !== 'number' || !Number.isFinite(rawValue))) {
-      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${metric}" has invalid value`);
-    }
-    if (typeof entry.higher_is_better !== 'boolean') {
-      throw new ActionError(502, 'bad_explore_event', `Explore measurement "${metric}" is missing higher_is_better boolean`);
-    }
-    const parsed: RawExploreMeasurement = {
-      metric,
-      value: rawValue,
-      unit: requireSingleLineText(entry, 'unit', 40),
-      higher_is_better: entry.higher_is_better,
-      comparison_scope: requireOpaqueRef(entry, 'comparison_scope'),
-      input_revision: requireSingleLineText(entry, 'input_revision', 160),
-      evaluation_ref: requireOpaqueRef(entry, 'evaluation_ref'),
-      candidate_ref: requireOpaqueRef(entry, 'candidate_ref'),
-      evidence_ref: requireOpaqueRef(entry, 'evidence_ref'),
-    };
-    // Enforce Core normalizeExploreMeasurements per-finding uniqueness without suppressing cross-finding observations.
-    const batchKey = JSON.stringify([measurementComparisonKey(parsed), parsed.candidate_ref]);
-    if (seen.has(batchKey)) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore measurement candidate/metric/scope is duplicated');
-    }
-    seen.add(batchKey);
-    return parsed;
-  });
-};
+  }
+  return new ActionError(502, 'bad_explore_event', message);
+}
 
-/** Validate and normalize a raw Explore history event, failing closed on Goal or schema mismatch. */
+/** Validate and normalize a raw Explore history event using Core's canonical parser. */
 export function parseExploreHistoryEvent(raw: unknown, expectedGoalId: string): ExploreHistoryEvent {
-  if (!isRecord(raw)) throw new ActionError(502, 'bad_explore_event', 'Explore history item must be an object');
-  if (raw.schema_version !== EXPLORE_EVENT_SCHEMA_VERSION) {
-    throw new ActionError(502, 'bad_explore_schema', `Unsupported Explore event schema: ${String(raw.schema_version ?? 'missing')}`);
-  }
-  const eventId = asText(raw.event_id).trim();
-  const goalId = asText(raw.goal_id);
-  const eventKind = asText(raw.event_kind).trim();
-  if (!eventId || !eventKind) {
-    throw new ActionError(502, 'bad_explore_event', 'Explore event is missing event_id or event_kind');
-  }
-  if (goalId !== expectedGoalId) {
-    throw new ActionError(502, 'goal_mismatch', `Explore event goal_id "${goalId}" does not match "${expectedGoalId}"`);
-  }
-  const rawConfidence = raw.confidence;
-  let confidence: number | null = null;
-  if (rawConfidence !== undefined && rawConfidence !== null) {
-    if (typeof rawConfidence !== 'number' || !Number.isFinite(rawConfidence) || rawConfidence < 0 || rawConfidence > 1) {
-      throw new ActionError(502, 'bad_explore_event', 'Explore event confidence must be within [0, 1] or null');
-    }
-    confidence = rawConfidence;
-  }
-  const parsed: ExploreHistoryEvent = {
-    schema_version: EXPLORE_EVENT_SCHEMA_VERSION,
-    event_id: eventId,
-    goal_id: goalId,
-    event_kind: eventKind,
-    result_id: asText(raw.result_id),
-    recorded_at: asText(raw.recorded_at),
-    title: asText(raw.title),
-    summary: asText(raw.summary),
-    status: asText(raw.status),
-    node_kind: asText(raw.node_kind),
-    blocked_reason: asText(raw.blocked_reason),
-    parent_id: asText(raw.parent_id),
-    node_id: asText(raw.node_id),
-    from_node: asText(raw.from_node),
-    to_node: asText(raw.to_node),
-    edge_type: asText(raw.edge_type),
-    agent_id: asText(raw.agent_id),
-    run_id: asText(raw.run_id),
-    evidence_refs: asStringArray(raw.evidence_refs, 'evidence_refs'),
-    supersedes: asText(raw.supersedes),
-    confidence,
-  };
-  if (raw.execution_observation !== undefined) {
-    parsed.execution_observation = normalizeExecutionObservation(raw.execution_observation);
-  }
-  const measurements = parseMeasurementList(raw.measurements, 'measurements');
-  if (measurements !== undefined) parsed.measurements = measurements;
-  const yardstickMeasurements = parseMeasurementList(raw.yardstick_measurements, 'yardstick_measurements');
-  if (yardstickMeasurements !== undefined) parsed.yardstick_measurements = yardstickMeasurements;
-  if (raw.work_yardstick !== undefined) parsed.work_yardstick = raw.work_yardstick;
-  return parsed;
+  return parseExploreHistoryPage(
+    { ok: true, goal_id: expectedGoalId, items: [raw], total: 1, next_cursor: null },
+    expectedGoalId,
+  ).items[0]!;
 }
 
 /** Validate a paginated response from `/api/loopx/api/chat/explore-results?goal_id=...&view=history`. */
 export function parseExploreHistoryPage(raw: unknown, expectedGoalId: string): ExploreHistoryPage {
-  if (!isRecord(raw) || raw.ok !== true) {
-    throw new ActionError(502, 'bad_explore_page', 'Explore results payload did not confirm ok: true');
+  try {
+    const page = parseCoreExploreHistoryPage(raw, expectedGoalId);
+    return {
+      goalId: page.goal_id,
+      items: page.items as ExploreHistoryEvent[],
+      total: page.total,
+      nextCursor: page.next_cursor,
+    };
+  } catch (cause) {
+    throw mapCoreExploreError(cause, raw, expectedGoalId);
   }
-  if (raw.goal_id !== expectedGoalId) {
-    throw new ActionError(502, 'goal_mismatch', `Explore response goal_id "${String(raw.goal_id ?? '')}" does not match "${expectedGoalId}"`);
-  }
-  const { items, total, next_cursor: nextCursor } = raw;
-  if (!Array.isArray(items) || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) {
-    throw new ActionError(502, 'bad_explore_page', 'Explore history page is missing valid items or total');
-  }
-  if (nextCursor !== null && typeof nextCursor !== 'string') {
-    throw new ActionError(502, 'bad_explore_page', 'Explore history page next_cursor must be a string or null');
-  }
-  return {
-    goalId: expectedGoalId,
-    items: items.map(item => parseExploreHistoryEvent(item, expectedGoalId)),
-    total,
-    nextCursor,
-  };
 }
 
 /** Read one page of Explore history for a Goal (read-only GET). */
@@ -593,7 +254,7 @@ export async function fetchExploreHistoryPage(
   return parseExploreHistoryPage(record, goalId);
 }
 
-/** Deduplicate Explore events by `event_id`, rejecting conflicting replay payloads. */
+/** Deduplicate Explore events by `event_id`, rejecting invalid schemas/bindings or conflicting replay payloads. */
 export function mergeExploreHistoryEvents(
   existing: readonly ExploreHistoryEvent[],
   incoming: readonly ExploreHistoryEvent[],
@@ -601,15 +262,8 @@ export function mergeExploreHistoryEvents(
 ): ExploreHistoryEvent[] {
   const merged = new Map<string, ExploreHistoryEvent>();
   for (const rawEvent of [...existing, ...incoming]) {
-    if (expectedGoalId && rawEvent.goal_id !== expectedGoalId) {
-      throw new ActionError(502, 'goal_mismatch', `Explore event goal_id "${rawEvent.goal_id}" does not match "${expectedGoalId}"`);
-    }
-    if (rawEvent.schema_version !== EXPLORE_EVENT_SCHEMA_VERSION) {
-      throw new ActionError(502, 'bad_explore_schema', `Unsupported Explore event schema: ${rawEvent.schema_version}`);
-    }
-    const event = rawEvent.execution_observation !== undefined
-      ? { ...rawEvent, execution_observation: normalizeExecutionObservation(rawEvent.execution_observation) }
-      : rawEvent;
+    const targetGoal = expectedGoalId ?? (isRecord(rawEvent) && typeof rawEvent.goal_id === 'string' ? rawEvent.goal_id : '');
+    const event = parseExploreHistoryEvent(rawEvent, targetGoal);
     const previous = merged.get(event.event_id);
     if (previous && stableSerialize(previous) !== stableSerialize(event)) {
       throw new ActionError(409, 'conflicting_replay', `Conflicting replay for Explore event "${event.event_id}"`);

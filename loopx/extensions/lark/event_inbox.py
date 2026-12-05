@@ -319,6 +319,10 @@ def _event_from_payload(
         event["root_id"] = root_id
     if isinstance(payload.get("thread_id"), str):
         event["thread_id"] = payload["thread_id"][:200]
+    for field_name in ("chat_type", "chat_mode"):
+        raw_field = payload.get(field_name)
+        if isinstance(raw_field, str) and raw_field.strip():
+            event[field_name] = raw_field.strip()[:40].lower()
     thread_context = payload.get("thread_context")
     if isinstance(thread_context, Mapping):
         # Provider adapter bounds the observation; shared TS validates lineage

@@ -235,7 +235,7 @@ test('parseExploreHistoryPage and projectExploreComparison enforce canonical mea
     })],
     total: 1,
     next_cursor: null,
-  }, 'goal-1'), /requires bounded non-empty text/);
+  }, 'goal-1'), /missing or unsupported/);
 
   assert.throws(() => parseExploreHistoryPage({
     ok: true,
@@ -243,7 +243,7 @@ test('parseExploreHistoryPage and projectExploreComparison enforce canonical mea
     items: [makeEvent({ confidence: 1.5 })],
     total: 1,
     next_cursor: null,
-  }, 'goal-1'), /within \[0, 1\]/);
+  }, 'goal-1'), /Invalid Explore history evidence/);
 
   const events: ExploreHistoryEvent[] = [
     // Same result_id revision folding without explicit supersedes + superseded arm has lower latency (50ms) than active (120ms)
@@ -456,7 +456,7 @@ test('parseExploreHistoryPage rejects duplicate candidate/metric/scope inside on
     })],
     total: 1,
     next_cursor: null,
-  }, 'goal-1'), /unsupported fields/);
+  }, 'goal-1'), /missing or unsupported/);
 
   // 3. Repeated declarations across TWO different findings remain valid and readable with 1 unique leader
   const crossFinding = parseExploreHistoryPage({
@@ -587,4 +587,125 @@ test('parseExploreHistoryPage and mergeExploreHistoryEvents enforce canonical ex
     next_cursor: null,
   }, 'goal-1');
   assert.throws(() => mergeExploreHistoryEvents(page1.items, page2ElapsedChanged.items, 'goal-1'), /Conflicting replay/);
+});
+
+test('parseExploreHistoryPage and projectExploreComparison validate work_yardstick binding goal_id and agent_id ownership', () => {
+  const makeYardstick = (bindingPatch: Record<string, unknown> = {}) => ({
+    decision: {
+      schema_version: 'work_yardstick_decision_v0',
+      target: { summary: 'Improve eval score', scope: 'smoke-suite', acceptance_ref: 'eval://v1' },
+      authoritative: {
+        metric: 'score',
+        unit: 'pts',
+        higher_is_better: true,
+        comparison_scope: 'smoke-suite',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://v1',
+      },
+      proxy: null,
+      counterevidence_refs: [],
+      next_action: { method_id: 'bench_eval', reason: 'Run baseline', cost_bound: '120s' },
+      prior_finding_id: null,
+    },
+    binding: {
+      goal_id: 'goal-1',
+      agent_id: 'researcher',
+      todo_id: 'todo_1',
+      turn_instance_id: 'turn_1',
+      ...bindingPatch,
+    },
+  });
+
+  // 1. Matching goal_id + agent_id parses cleanly and ranks candidate score 2 as leader
+  const matchedEvent = makeEvent({
+    event_id: 'evt-yardstick-ok',
+    result_id: 'res-yardstick-ok',
+    agent_id: 'researcher',
+    work_yardstick: makeYardstick(),
+    measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2 })],
+  });
+  const parsedPage = parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [matchedEvent],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1');
+  assert.equal(parsedPage.items.length, 1);
+  const projection = projectExploreComparison(parsedPage.items, 'goal-1');
+  assert.equal(projection.comparisonGroups[0].bestValue, 2);
+  assert.equal(projection.comparisonGroups[0].arms[0].isLeader, true);
+
+  // 2. Different binding.goal_id fails closed in both page parsing and comparison projection
+  const wrongGoalEvent = makeEvent({
+    event_id: 'evt-yardstick-bad-goal',
+    result_id: 'res-yardstick-bad-goal',
+    agent_id: 'researcher',
+    work_yardstick: makeYardstick({ goal_id: 'other-goal' }),
+    measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2 })],
+  });
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [wrongGoalEvent],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /Goal or Agent identity/);
+  assert.throws(() => projectExploreComparison([wrongGoalEvent], 'goal-1'), /Goal or Agent identity/);
+
+  // 3. Different binding.agent_id fails closed in both page parsing and comparison projection
+  const wrongAgentEvent = makeEvent({
+    event_id: 'evt-yardstick-bad-agent',
+    result_id: 'res-yardstick-bad-agent',
+    agent_id: 'researcher',
+    work_yardstick: makeYardstick({ agent_id: 'other-agent' }),
+    measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2 })],
+  });
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [wrongAgentEvent],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /Goal or Agent identity/);
+  assert.throws(() => projectExploreComparison([wrongAgentEvent], 'goal-1'), /Goal or Agent identity/);
+});
+
+test('parseExploreHistoryPage and projectExploreComparison reject missing result_id and invalid required or typed Core event fields', () => {
+  const withoutResultId = { ...makeEvent({ measurements: [makeMeasurement({ metric: 'score', unit: 'pts', candidate_ref: 'cand-A', value: 2 })] }) } as Record<string, unknown>;
+  delete withoutResultId.result_id;
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [withoutResultId],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /identity mismatch/);
+  assert.throws(() => projectExploreComparison([withoutResultId as unknown as ExploreHistoryEvent], 'goal-1'), /identity mismatch/);
+
+  for (const field of ['event_id', 'result_id', 'event_kind', 'recorded_at', 'title'] as const) {
+    assert.throws(() => parseExploreHistoryPage({
+      ok: true,
+      goal_id: 'goal-1',
+      items: [makeEvent({ [field]: '' })],
+      total: 1,
+      next_cursor: null,
+    }, 'goal-1'), /identity mismatch/);
+  }
+
+  // Optional Core string/list fields with wrong types also fail closed instead of coercing to empty
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ summary: 123 as unknown as string })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /Invalid Explore history evidence/);
+  assert.throws(() => parseExploreHistoryPage({
+    ok: true,
+    goal_id: 'goal-1',
+    items: [makeEvent({ evidence_refs: null as unknown as string[] })],
+    total: 1,
+    next_cursor: null,
+  }, 'goal-1'), /Invalid Explore history evidence/);
 });

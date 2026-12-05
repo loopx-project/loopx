@@ -14,6 +14,7 @@ from tests.extensions.conftest import notification_transport_synthesis  # noqa: 
 
 from loopx.cli_commands import goal_channel as goal_channel_cli
 from loopx.cli_commands import goal_channel_operation as goal_channel_operation_cli
+from loopx.extensions.lark.cli_transport import default_subprocess_runner
 from loopx.extensions.lark import goal_channel_contracts
 from loopx.extensions.lark import goal_channel_lifecycle
 from loopx.extensions.lark import goal_channel_runtime
@@ -847,6 +848,8 @@ def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         ("+messages-send", "timeout", "provider_send", "timeout", "unknown"),
         ("+messages-send", "spawn", "provider_send", "runtime_unavailable", "not_performed"),
         ("+messages-send", "reject", "provider_send", "provider_send_rejected", "not_performed"),
+        ("+messages-send", "opaque", "provider_send", "delivery_outcome_unknown", "unknown"),
+        ("+messages-send", "wrapper_error", "provider_send", "delivery_outcome_unknown", "unknown"),
         ("+messages-send", "empty", "provider_send", "delivery_outcome_unknown", "unknown"),
         ("+messages-send", "unexpected", "provider_send", "unexpected_failure", "unknown"),
         ("+messages-mget", "timeout", "provider_readback", "timeout", "performed"),
@@ -870,13 +873,17 @@ def test_refresh_gate_preserves_safe_transport_failure_facts(
         if failure == "timeout":
             raise subprocess.TimeoutExpired(args, timeout, output="private provider details")
         if failure == "spawn":
-            raise FileNotFoundError("private CLI path")
+            return default_subprocess_runner([str(tmp_path / "private CLI path"), *args[1:]], cwd, timeout)
+        if failure == "wrapper_error":
+            raise FileNotFoundError(2, "wrapper error", args[0])
         if failure == "unexpected":
             raise RuntimeError("private channel and provider details")
         return {
-            "returncode": 1 if failure == "reject" else 0,
-            "stdout": "private provider details" if failure == "reject" else "",
-            "stderr": "", "timed_out": False,
+            "returncode": 1 if failure in {"reject", "opaque"} else 0,
+            "stdout": "private provider details" if failure == "opaque" else "",
+            "stderr": json.dumps({"ok": False, "identity": "bot", "error": {"type": "api", "code": 230001}})
+            if failure == "reject" else "",
+            "timed_out": False,
         }
 
     result = run(runner)

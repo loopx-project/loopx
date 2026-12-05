@@ -827,6 +827,14 @@ test('an owner can page unlinked signals and reconcile restored evidence without
     const restored = starts();
     assert.equal(await check(), 'router');
     assert.equal(await count(), 50);
+    h.store.updateSignalDisposition(key, { outcome: 'unconfirmed', reason: 'original-turn-missing',
+      matterIds: ['held'], workerStates: [{ matterId: 'held', state: 'unconfirmed' }] });
+    assert.equal(await count(), 51);
+    const mixed = await (await h.request(path, {})).json();
+    assert.equal(mixed.routerNeedsReview, false);
+    assert.equal(mixed.disposition.outcome, 'unconfirmed');
+    assert.equal(await count(), 50);
+    assert.equal(h.store.unconfirmedWorkerCounts().get('held'), 1);
     assert.equal(starts(), restored);
     assert.equal(h.store.listTodos().length, 0);
   } finally { await h.close(); }

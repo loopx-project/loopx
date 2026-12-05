@@ -70,7 +70,7 @@ test('GoalDetails deep-link section=research opens and reads only Explore histor
       await tick();
     });
     const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true]);
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true, false]);
     assert.equal(requests.length, 1);
     assert.equal(requests[0].method, 'GET');
     assert.ok(requests[0].url.includes('explore-results?goal_id=g-res&view=history'));
@@ -390,7 +390,7 @@ test('GoalResearch keeps loadMore & retry visible on edge-only page 1 with next_
     event_id: 'edge-1',
     event_kind: 'edge',
     result_id: 'edge-1',
-    title: '',
+    title: 'q-1 -supports-> h-1',
     summary: '',
     status: '',
     node_kind: '',
@@ -822,6 +822,100 @@ test('GoalResearch rejects mismatched execution_observation candidate SHA, dedup
     });
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
     assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.research.errorConflict')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalResearch rejects mismatched work_yardstick binding goal/agent and missing result_id without ranking', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let scenario: 'match' | 'wrong-goal' | 'wrong-agent' | 'missing-result-id' = 'match';
+
+  const makeYardstick = (bindingPatch: Record<string, unknown> = {}) => ({
+    decision: {
+      schema_version: 'work_yardstick_decision_v0',
+      target: { summary: 'Improve eval score', scope: 'smoke-suite', acceptance_ref: 'eval://v1' },
+      authoritative: {
+        metric: 'score',
+        unit: 'pts',
+        higher_is_better: true,
+        comparison_scope: 'smoke-suite',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://v1',
+      },
+      proxy: null,
+      counterevidence_refs: [],
+      next_action: { method_id: 'bench_eval', reason: 'Run baseline', cost_bound: '120s' },
+      prior_finding_id: null,
+    },
+    binding: {
+      goal_id: 'g-res',
+      agent_id: 'researcher',
+      todo_id: 'todo_1',
+      turn_instance_id: 'turn_1',
+      ...bindingPatch,
+    },
+  });
+
+  globalThis.fetch = async () => {
+    const baseItem = makeFinding({
+      event_id: 'e-ys',
+      result_id: 'r-ys',
+      title: 'Yardstick Arm',
+      agent_id: 'researcher',
+      measurements: [{
+        metric: 'score',
+        value: 2,
+        unit: 'pts',
+        higher_is_better: true,
+        comparison_scope: 'smoke-suite',
+        input_revision: 'rev-1',
+        evaluation_ref: 'eval://v1',
+        candidate_ref: 'cand-A',
+        evidence_ref: 'ev://1',
+      }],
+    });
+    let item: Record<string, unknown> = { ...baseItem, work_yardstick: makeYardstick() };
+    if (scenario === 'wrong-goal') {
+      item = { ...baseItem, work_yardstick: makeYardstick({ goal_id: 'g-other' }) };
+    } else if (scenario === 'wrong-agent') {
+      item = { ...baseItem, work_yardstick: makeYardstick({ agent_id: 'other-agent' }) };
+    } else if (scenario === 'missing-result-id') {
+      const { result_id: _omitted, ...withoutResultId } = baseItem;
+      item = withoutResultId;
+    }
+    return Response.json({
+      ok: true,
+      goal_id: 'g-res',
+      items: [item],
+      total: 1,
+      next_cursor: null,
+    });
+  };
+
+  try {
+    // 1. Matching yardstick binding renders candidate score 2 as leader
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.match(JSON.stringify(renderer!.toJSON()), /cand-A/);
+    await act(async () => renderer!.unmount());
+
+    // 2. Wrong binding.goal_id, wrong binding.agent_id, and missing result_id all fail closed with 0 ranked rows
+    for (const nextScenario of ['wrong-goal', 'wrong-agent', 'missing-result-id'] as const) {
+      scenario = nextScenario;
+      await act(async () => {
+        renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' }));
+        await tick();
+      });
+      assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1, `${nextScenario} must surface alert`);
+      assert.equal(renderer!.root.findAll(n => n.type === 'tr').length, 0, `${nextScenario} must not rank rows`);
+      await act(async () => renderer!.unmount());
+    }
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
