@@ -204,3 +204,24 @@ def test_public_checkpoint_commit_does_not_truncate_hard_linked_artifacts(
     assert rc == 1 and rejected["ok"] is False, rejected
     assert rejected["error_code"] == "checkpoint_commit_unknown", rejected
     assert "checkpoint artifact is not a regular file" in rejected["error"]
+
+
+def test_handle_checkpoint_context_command_shares_request_scope(tmp_path: Path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry, binding, _delivery, _original = _missing(tmp_path, provider="sqlite")
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc, context = _run_cli_inprocess(registry, runtime, "checkpoint-context", *binding, cwd=project)
+    assert rc == 0 and context.get("ok") is True and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

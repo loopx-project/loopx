@@ -251,3 +251,46 @@ def test_undecodable_run_rows_require_an_explicit_partial_read(tmp_path):
     assert (partial.raw_count, partial.invalid_count) == (2, 1)
     assert partial.digest == f"sha256:{hashlib.sha256(original).hexdigest()}"
     assert index.read_bytes() == original
+
+
+def test_handle_history_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    state.write_text("# History Scope\n\n## Agent Todo\n", encoding="utf-8")
+    write_fixture_registry(
+        project=tmp_path,
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id="history-scope",
+        domain="software",
+        adapter_kind="generic_project_goal_v0",
+        state_file=str(state),
+        registered_agents=["agent-a"],
+        quota_allowed_slots=None,
+    )
+    index = runtime / "goals" / "history-scope" / "runs" / "index.jsonl"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text("", encoding="utf-8")
+
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "history", "--goal-id", "history-scope", "--agent-id", "agent-a", "--evidence-ref", "ev-1",
+    ])
+    capsys.readouterr()
+    scopes = [scope for _, scope in seen]
+    assert seen and all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

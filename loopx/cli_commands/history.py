@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.runtime.trajectory_hygiene import build_trajectory_hygiene_summary
 from ..history import (
     collect_history,
@@ -75,6 +76,7 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
     )
 
 
+@effect_runtime_request_scope()
 def handle_history_command(
     args: argparse.Namespace,
     *,
