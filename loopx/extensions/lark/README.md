@@ -216,8 +216,10 @@ idempotent while the replacement cursor rebuilds coverage.
 Group-history reads use the configured Bot identity and require the Bot to be a
 member of the group, the application to be published, and
 `im:message:readonly` plus `im:chat:read`. Permission error `230027` is returned
-as typed `group_history_permission_required`; it never advances the inbox or
-cursor.
+as `group_history_permission_required`. Error `230002` returns
+`group_history_bot_membership_required`. Add the bot for the configured
+collector profile to the route's chat, then retry the same request. Both
+failures preserve the inbox and cursor.
 
 ### Dynamic collector route reconcile
 
