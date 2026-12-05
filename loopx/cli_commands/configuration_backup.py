@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from ..capabilities.configuration_backup import capture_configuration_backup, compare_configuration_backups, restore_configuration_backup, verify_configuration_backup
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..history import load_registry
 from ..paths import resolve_runtime_root
 
@@ -40,6 +41,7 @@ def render_configuration_backup(payload):
         ("ok", "status", "sha256", "goal_count", "machine_configuration_present", "written", "readback_verified", "activation_performed", "error") if key in payload]) + "\n"
 
 
+@effect_runtime_request_scope()
 def handle_configuration_backup(args, *, registry_path, print_payload, output_format):
     try:
         if args.configuration_backup_command == "export":

@@ -5,7 +5,7 @@ import argparse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..history import load_registry
 from ..paths import resolve_runtime_root
 
@@ -74,6 +74,7 @@ def register_automation_cadence_command(subparsers: Any, add_format: Any) -> Non
     )
 
 
+@effect_runtime_request_scope()
 def handle_automation_cadence_command(
     args: argparse.Namespace,
     *,

@@ -76,3 +76,28 @@ def test_comparison_private_response_failure_is_not_retried_or_returned_partial(
             compare_configuration_backups(before, after)
         assert failure.value.diagnostic_code == 'request_too_large'
     assert source.read_bytes() == original_source
+
+
+def test_handle_configuration_backup_shares_request_scope(environment, tmp_path, monkeypatch, capsys):
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    _source, runtime, registry, _ = environment
+    seen = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, 'effect_runtime_request', spy)
+    rc = main([
+        '--runtime-root', str(runtime), '--registry', str(registry), '--format', 'json',
+        'configuration-backup', 'export', '--output', str(tmp_path / 'out.json'),
+    ])
+    capsys.readouterr()
+    assert rc == 0 and len(seen) >= 2
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
