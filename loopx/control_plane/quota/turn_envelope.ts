@@ -449,7 +449,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   const settlementPlan = jsonObject(cliChannel.settlement_plan) ?? {};
   const hasSettlementPlan = Object.keys(settlementPlan).length > 0;
   const recovery = object(payload.unsettled_host_turn_recovery);
-  const receiptBoundSettlementOnly = recovery.scope === "current_turn" && recovery.repair === "quota_spend";
+  const receiptBoundSettlementOnly = recovery.scope === "current_turn" &&
+    (recovery.repair === "quota_spend" || recovery.repair === "durable_writeback");
   let preserveBoundReplanCommands = replanSettlementOnly;
   if (replanPacket && !replanSettlementOnly) {
     const writebackContract = object(object(payload.replan_action_packet).writeback_contract);
@@ -1624,7 +1625,9 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
   const normalOnly = request.normal_work_initial_read === undefined ? false
     : requireBoolean(request.normal_work_initial_read, "normal_work_initial_read");
   const context = normalOnly ? requireJsonObject(request.context, "captured context") : undefined;
-  const scoped = context && !normalWorkReadContext(context)
+  const explicitVisionReplan = request.include_vision_detail === true
+    && context?.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  const scoped = context && !normalWorkReadContext(context) && !explicitVisionReplan
     ? {...request, include_initial_read_plan: false} : request;
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";

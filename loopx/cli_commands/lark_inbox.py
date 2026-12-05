@@ -25,6 +25,7 @@ from ..extensions.lark import (
     LARK_INBOX_WRITE_PERMISSION,
     LARK_REPLY_PERMISSION,
     LARK_REVIEWER_NOTIFICATION_PERMISSION,
+    goal_inbox_config as _goal_inbox_config,
 )
 from ..file_lock import lock_timeout_error_fields
 
@@ -50,6 +51,7 @@ _LAZY_HOST_EXPORTS = {
     "lark_event_inbox_contains_text": "loopx.extensions.lark.event_inbox",
     "acknowledge_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "ingest_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
+    "read_routed_material_review": "loopx.extensions.lark.routed_inbox",
     "inspect_routed_lark_event_inbox": "loopx.extensions.lark.routed_inbox",
     "project_routed_lark_event_inbox_urgency": "loopx.extensions.lark.routed_inbox",
     "resolve_routed_lark_inbox_config": "loopx.extensions.lark.routed_inbox",
@@ -77,46 +79,41 @@ def _host_export(name: str) -> Callable[..., Any]:
     return getattr(sys.modules[__name__], name)
 
 
-def _goal_inbox_config(
-    goal: dict[str, object], *, agent_id: str | None = None
-) -> str | None:
-    control_plane = (
-        goal.get("control_plane") if isinstance(goal.get("control_plane"), dict) else {}
-    )
-    agent_inboxes = (
-        control_plane.get("lark_event_inboxes")
-        if isinstance(control_plane.get("lark_event_inboxes"), dict)
-        else {}
-    )
-    inbox = (
-        agent_inboxes.get(agent_id)
-        if agent_id and isinstance(agent_inboxes.get(agent_id), dict)
-        else control_plane.get("lark_event_inbox")
-    )
-    inbox = inbox if isinstance(inbox, dict) else {}
-    if inbox.get("enabled") is not True:
-        return None
-    return str(inbox.get("config_path") or "").strip() or None
+def _inbox_context_and_runtime(
+    args: argparse.Namespace, registry_path: Path
+) -> tuple[Path, str | None, str | None]:
+    if getattr(args, "config", None):
+        return (
+            Path(getattr(args, "project", None) or ".").expanduser(),
+            str(args.config),
+            None,
+        )
+    if getattr(args, "goal_id", None):
+        goal, project, route = resolve_goal_project_route(
+            registry_path=registry_path,
+            goal_id=str(args.goal_id),
+            project_override=getattr(args, "project", None),
+        )
+        runtime_root = str(route.get("source_runtime_root") or "").strip() or None
+        return (
+            project,
+            _goal_inbox_config(
+                goal,
+                agent_id=str(getattr(args, "agent_id", None) or "").strip() or None,
+            ),
+            runtime_root,
+        )
+    raise ValueError("lark inbox requires --config or --goal-id")
 
 
 def _inbox_context(
     args: argparse.Namespace, registry_path: Path
 ) -> tuple[Path, str | None]:
-    if getattr(args, "config", None):
-        return Path(getattr(args, "project", None) or ".").expanduser(), str(
-            args.config
-        )
-    if getattr(args, "goal_id", None):
-        goal, project, _ = resolve_goal_project_route(
-            registry_path=registry_path,
-            goal_id=str(args.goal_id),
-            project_override=getattr(args, "project", None),
-        )
-        return project, _goal_inbox_config(
-            goal,
-            agent_id=str(getattr(args, "agent_id", None) or "").strip() or None,
-        )
-    raise ValueError("lark inbox requires --config or --goal-id")
+    project, config_path, _ = _inbox_context_and_runtime(args, registry_path)
+    return project, config_path
+
+
+_DEFAULT_INBOX_CONTEXT = _inbox_context
 
 
 def register_lark_inbox_commands(
@@ -138,6 +135,14 @@ def register_lark_inbox_commands(
     drain.add_argument("--goal-id")
     drain.add_argument("--agent-id")
     drain.add_argument("--limit", type=int, default=20)
+    lookup = sub.add_parser("material-read", help="Read the disposition of one captured message.")
+    add_subcommand_format(lookup)
+    lookup.add_argument("--project")
+    lookup.add_argument("--config")
+    lookup.add_argument("--goal-id")
+    lookup.add_argument("--agent-id")
+    lookup.add_argument("--message-id", required=True)
+    lookup.add_argument("--route-key", help="Limit the lookup to this collector route.")
     ack = sub.add_parser(
         "ack",
         help="Acknowledge events only after their actionable feedback is written back.",
@@ -334,7 +339,7 @@ def _read_stdin_events() -> list[object]:
 
 
 def _required_extension_permissions(command: str) -> tuple[str, ...]:
-    if command == "drain":
+    if command in {"drain", "material-read"}:
         return (LARK_INBOX_READ_PERMISSION,)
     if command in {"ack", "material-review", "ingest"}:
         return (LARK_INBOX_WRITE_PERMISSION,)
@@ -546,11 +551,34 @@ def _disabled_inbox_projection() -> dict[str, object]:
     }
 
 
+def _safe_error_text(value: object) -> str:
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in str(value or ""))
+    return " ".join(cleaned.split()) or "unknown error"
+
+
 def _render(payload: dict[str, object]) -> str:
     if payload.get("schema_version") == "lark_group_history_catch_up_v0" and not payload["ok"]:
         lines = ["# Lark Group History", "", f"- status: {payload['status']}"]
         if action := payload.get("recommended_action"):
             lines.append(f"- {action}")
+        return "\n".join(lines) + "\n"
+    if payload.get("schema_version") == "lark_event_inbox_error_v0":
+        lines = [
+            "# LoopX Lark Event Inbox Error",
+            "",
+            f"- ok: `{payload.get('ok')}`",
+        ]
+        for key in ("status", "error_code"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                lines.append(f"- {key}: `{value}`")
+        lines.append(f"- error: {_safe_error_text(payload.get('error'))}")
+        return "\n".join(lines) + "\n"
+    if payload.get("schema_version") == "lark_material_review_readback_v0":
+        lines = ["# Lark material review", "", str(payload["status"])]
+        receipt = payload.get("receipt")
+        if isinstance(receipt, dict):
+            lines.extend(f"- {key}: {value}" for key, value in receipt.items())
         return "\n".join(lines) + "\n"
     lines = [
         "# Lark Event Inbox",
@@ -612,6 +640,7 @@ def handle_lark_inbox_command(
             "drain",
             "ack",
             "material-review",
+            "material-read",
             "reply",
             "send",
             "processing",
@@ -619,10 +648,16 @@ def handle_lark_inbox_command(
             "ingest",
             "history-catch-up",
         }
+        goal_runtime_root: str | None = None
         project: Path | None = None
         config_path: str | None = None
         if args.lark_inbox_command in inbox_commands:
-            project, config_path = _inbox_context(args, registry_path)
+            if _inbox_context is _DEFAULT_INBOX_CONTEXT:
+                project, config_path, goal_runtime_root = _inbox_context_and_runtime(
+                    args, registry_path
+                )
+            else:
+                project, config_path = _inbox_context(args, registry_path)
             if config_path is None:
                 if args.lark_inbox_command != "drain":
                     raise ValueError("goal does not configure a Lark event inbox")
@@ -632,7 +667,9 @@ def handle_lark_inbox_command(
 
         activation = _resolve_lark_activation(
             args.lark_inbox_command,
-            runtime_root_arg=runtime_root_arg,
+            runtime_root_arg=(
+                runtime_root_arg if runtime_root_arg is not None else goal_runtime_root
+            ),
         )
         if args.lark_inbox_command == "drain":
             payload = _host_export("inspect_routed_lark_event_inbox")(
@@ -655,6 +692,10 @@ def handle_lark_inbox_command(
                 )
                 if hint is not None:
                     payload["reward_memory_feedback_review"] = hint
+        elif args.lark_inbox_command == "material-read":
+            payload = _host_export("read_routed_material_review")(
+                project=project, config_path=config_path, message_id=args.message_id, route_key=args.route_key,
+            )
         elif args.lark_inbox_command == "ack":
             payload = _host_export("acknowledge_routed_lark_event_inbox")(
                 project=project,

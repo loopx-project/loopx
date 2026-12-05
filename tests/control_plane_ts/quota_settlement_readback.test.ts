@@ -2787,7 +2787,7 @@ test("readback exposes matching supersede_event when records are included", asyn
   }
 });
 
-test("default verified writeback without boundary or completion enters settlement_pending until spend settles", async t => {
+test("default writeback keeps accounting and required checkpoint recovery distinct", async t => {
   const missingRequiredCheckpoint = {
     schema_version: "vision_checkpoint_v0",
     agent_id: agentId,
@@ -2802,6 +2802,7 @@ test("default verified writeback without boundary or completion enters settlemen
     removeEvent?: string;
     expectedProgress: string;
     expectedReplayPhase: string;
+    owesCheckpoint?: boolean;
   }[] = [
     {
       name: "default writeback without checkpoint stays settlement_pending",
@@ -2823,8 +2824,15 @@ test("default verified writeback without boundary or completion enters settlemen
       expectedReplayPhase: "settlement_pending",
     },
     {
-      name: "completed spend without completion or accepted checkpoint stays open",
+      name: "completed spend with an explicit missing checkpoint allows only recovery",
       options: {writeback: true, spend: true, visionCheckpoint: missingRequiredCheckpoint},
+      expectedProgress: "settled",
+      expectedReplayPhase: "settlement_pending",
+      owesCheckpoint: true,
+    },
+    {
+      name: "legacy spend without an explicit missing checkpoint retains open replay",
+      options: {writeback: true, spend: true},
       expectedProgress: "settled",
       expectedReplayPhase: "open",
     },
@@ -2850,6 +2858,7 @@ test("default verified writeback without boundary or completion enters settlemen
         const readback = await readQuotaSettlement(request(runtimeRoot));
         assert.equal((readback.progress as any)?.state, entry.expectedProgress);
         assert.equal(readback.replay_phase, entry.expectedReplayPhase);
+        assert.equal((readback.progress as any).checkpoint_recovery_required === true, entry.owesCheckpoint === true);
       } finally {
         await rm(runtimeRoot, {recursive: true, force: true});
       }
