@@ -202,3 +202,294 @@ def test_cli_should_run_reads_disposable_state_and_emits_v1(tmp_path):
     assert guard["agent_scope_frontier"]["schema_version"] == "agent_scope_frontier_v1"
     assert guard["agent_scope_frontier"]["action"] == "reassignment_required"
     assert "effective_action" not in guard["agent_scope_frontier"]
+
+
+def test_agent_scope_reexports_all_frontier_helpers_by_identity():
+    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+
+    moved_symbols = (
+        "AGENT_LANE_FRONTIER_HINT_SCHEMA_VERSION",
+        "AgentLaneFrontierHintDecision",
+        "AgentScopeFrontierAction",
+        "_WAIT_HINT_CANDIDATE_KEYS",
+        "_AgentScopeNoCandidateContext",
+        "_agent_identity_has_scoped_lane",
+        "_agent_scope_deferred_resume_candidates",
+        "_agent_scope_handoff_gates_by_state",
+        "_agent_scope_monitor_blocked_resume_candidates",
+        "_agent_scope_route_continuation_replan_candidates",
+        "_as_dict",
+        "_blocking_handoff_copy",
+        "_build_frontier_hint",
+        "_collect_lane_or_fallback",
+        "_dict_items",
+        "_first_compact_todo_id",
+        "_first_dict",
+        "_int_value",
+        "_select_and_compact_candidates",
+        "_selectable_unclaimed_advancement_count",
+        "_successor_replan_frontier_hint",
+        "_todo_identity",
+        "_wait_frontier_hint",
+        "agent_scope_blocking_handoff_gates",
+        "agent_scope_count_advancement_items",
+        "agent_scope_item_claimed_by",
+        "agent_scope_item_claimed_by_agent_or_unclaimed",
+        "agent_scope_item_excluded_agents",
+        "agent_scope_item_matches_agent_or_unclaimed",
+    )
+    for name in moved_symbols:
+        assert getattr(agent_scope, name) is getattr(agent_scope_frontier, name)
+
+
+def test_frontier_item_scope_and_advancement_counting_parity():
+    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+
+    items = [
+        {
+            "todo_id": "todo_own_open",
+            "status": "open",
+            "done": False,
+            "task_class": "advancement_task",
+            "claimed_by": "peer-a",
+            "text": "Advance own item.",
+        },
+        {
+            "todo_id": "todo_unclaimed_open",
+            "status": "open",
+            "done": False,
+            "task_class": "advancement_task",
+            "text": "Advance unclaimed item.",
+        },
+        {
+            "todo_id": "todo_excluded",
+            "status": "open",
+            "done": False,
+            "task_class": "advancement_task",
+            "excluded_agents": ["peer-a"],
+            "text": "Handoff excluding peer-a.",
+        },
+        {
+            "todo_id": "todo_monitor",
+            "status": "open",
+            "done": False,
+            "task_class": "continuous_monitor",
+            "text": "Monitor PR status.",
+        },
+        {
+            "todo_id": "todo_done",
+            "status": "done",
+            "done": True,
+            "task_class": "advancement_task",
+            "claimed_by": "peer-a",
+            "text": "Finished item.",
+        },
+    ]
+    for module in (agent_scope_frontier, agent_scope):
+        assert module.agent_scope_count_advancement_items(None) == 0
+        assert module.agent_scope_count_advancement_items(items, claimed_by="peer-a") == 1
+        assert module.agent_scope_count_advancement_items(items, claimed_by="__unclaimed__") == 2
+        assert module.agent_scope_item_matches_agent_or_unclaimed(items[0], agent_id="peer-a") is True
+        assert module.agent_scope_item_matches_agent_or_unclaimed(items[2], agent_id="peer-a") is False
+        assert module.agent_scope_item_matches_agent_or_unclaimed(items[2], agent_id=None) is True
+        assert module._selectable_unclaimed_advancement_count(
+            {"executable_backlog_items": items}
+        ) == 2
+        assert module._selectable_unclaimed_advancement_count(
+            {"unclaimed_priority_open_items": [items[1]]}
+        ) == 1
+
+
+def test_frontier_hint_precedence_and_negative_cases():
+    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+
+    identity = {"agent_id": "peer-a", "agent_model": "peer_v1"}
+    for module in (agent_scope_frontier, agent_scope):
+        assert module._successor_replan_frontier_hint(
+            {"dependency_cycle_candidates": [{"todo_id": "todo_cycle1"}]},
+            goal_id="g1",
+            agent_id="peer-a",
+        ) is None
+
+        cleared_hint = module._successor_replan_frontier_hint(
+            {
+                "cleared_without_successor_handoff_gates": [{"todo_id": "todo_cleared1"}],
+                "deferred_resume_candidates": [{"todo_id": "todo_deferred1"}],
+            },
+            goal_id="g1",
+            agent_id="peer-a",
+        )
+        assert cleared_hint is not None
+        assert cleared_hint["decision"] == "record_no_followup"
+        assert cleared_hint["target_todo_id"] == "todo_cleared1"
+
+        wait_hint = module._wait_frontier_hint(
+            {
+                "blocked_todo_wait_candidates": [{"todo_id": "todo_blocked1"}],
+                "other_agent_claimed_items": [{"todo_id": "todo_other1"}],
+            },
+            agent_id="peer-a",
+        )
+        assert wait_hint["decision"] == "quiet_noop_blocker"
+        assert wait_hint["reason_code"] == "current_agent_blocker"
+        assert wait_hint["target_todo_id"] == "todo_blocked1"
+
+        empty_wait_hint = module._wait_frontier_hint({}, agent_id="peer-a")
+        assert empty_wait_hint["decision"] == "add_next_advancement"
+        assert empty_wait_hint["reason_code"] == "no_current_agent_advancement_todo"
+
+    assert agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=None,
+        agent_todo_summary={},
+        agent_lane_next_action=None,
+        agent_scope_frontier=None,
+        work_lane_contract=None,
+    ) is None
+
+    claim_hint = agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={},
+        agent_lane_next_action={
+            "todo_id": "todo_unowned1",
+            "selected_by": "unclaimed_todo",
+        },
+        agent_scope_frontier=None,
+        work_lane_contract=None,
+    )
+    assert claim_hint is not None
+    assert claim_hint["decision"] == "claim_unowned_in_scope"
+    assert claim_hint["target_todo_id"] == "todo_unowned1"
+    assert "todo claim --goal-id g1 --todo-id todo_unowned1" in str(claim_hint["next_cli_action"])
+
+    monitor_only_hint = agent_scope._agent_lane_frontier_hint(
+        goal_id="g1",
+        agent_identity=identity,
+        agent_todo_summary={
+            "current_agent_claimed_advancement_count": 0,
+            "current_agent_claimed_monitor_count": 1,
+            "executable_backlog_items": [],
+        },
+        agent_lane_next_action=None,
+        agent_scope_frontier=None,
+        work_lane_contract={"lane": "continuous_monitor"},
+    )
+    assert monitor_only_hint is not None
+    assert monitor_only_hint["reason_code"] == "only_current_agent_monitor_work_remains"
+    assert monitor_only_hint["quiet_noop_allowed"] is True
+
+
+def test_frontier_candidate_selectors_and_handoff_gates_parity():
+    from loopx.control_plane.agents import agent_scope, agent_scope_frontier
+
+    summary = {
+        "deferred_resume_candidates": [
+            {
+                "todo_id": "todo_ready_1",
+                "index": 2,
+                "status": "deferred",
+                "done": False,
+                "resume_ready": True,
+                "claimed_by": "peer-a",
+                "text": "  [P0] Ready deferred item  ",
+            },
+            {
+                "todo_id": "todo_ready_1",
+                "index": 2,
+                "status": "deferred",
+                "done": False,
+                "resume_ready": True,
+                "claimed_by": "peer-a",
+                "text": "  [P0] Ready deferred item  ",
+            },
+            {
+                "todo_id": "todo_excluded_deferred",
+                "index": 1,
+                "status": "deferred",
+                "done": False,
+                "resume_ready": True,
+                "excluded_agents": ["peer-a"],
+                "text": "[P0] Excluded deferred item",
+            },
+        ],
+        "current_agent_monitor_blocked_resume_candidates": [
+            {
+                "todo_id": "todo_mon_blocked",
+                "index": 1,
+                "status": "deferred",
+                "done": False,
+                "task_class": "advancement_task",
+                "resume_ready": False,
+                "blocking_monitor_todo_id": "todo_mon_1",
+                "text": "Blocked by monitor",
+            },
+        ],
+        "handoff_gates": [
+            {
+                "todo_id": "todo_gate_1",
+                "index": 1,
+                "gate_state": "blocking",
+                "excluded_agents": ["peer-a"],
+                "claimed_by": "peer-b",
+                "text": "  Peer B gate  ",
+            },
+            {
+                "todo_id": "todo_gate_cleared",
+                "index": 2,
+                "gate_state": "cleared_without_successor",
+                "excluded_agents": ["peer-a"],
+                "text": "Cleared gate",
+            },
+        ],
+        "route_continuation_replan_candidates": [
+            {
+                "todo_id": "todo_route_1",
+                "index": 1,
+                "route_id": "route-a",
+                "route_continuation_reason": "stale_handoff",
+                "text": "Continue route A",
+            },
+            {
+                "todo_id": "todo_route_ignored",
+                "index": 2,
+                "route_continuation_replan_required": False,
+                "text": "Not required",
+            },
+        ],
+    }
+
+    for module in (agent_scope_frontier, agent_scope):
+        deferred = module._agent_scope_deferred_resume_candidates(summary, agent_id="peer-a")
+        assert [item["todo_id"] for item in deferred] == ["todo_ready_1"]
+
+        mon_blocked = module._agent_scope_monitor_blocked_resume_candidates(summary, agent_id="peer-a")
+        assert [item["todo_id"] for item in mon_blocked] == ["todo_mon_blocked"]
+        assert mon_blocked[0]["blocking_monitor_todo_id"] == "todo_mon_1"
+        assert module._agent_scope_monitor_blocked_resume_candidates(None, agent_id="peer-a") == []
+
+        blocking_gates = module.agent_scope_blocking_handoff_gates(summary, agent_id="peer-a")
+        assert [item["todo_id"] for item in blocking_gates] == ["todo_gate_1"]
+        assert blocking_gates[0]["text"] == "Peer B gate"
+        assert module.agent_scope_blocking_handoff_gates(summary, agent_id=None) == []
+
+        route_candidates = module._agent_scope_route_continuation_replan_candidates(summary, agent_id="peer-a")
+        assert [item["todo_id"] for item in route_candidates] == ["todo_route_1"]
+        assert route_candidates[0]["route_continuation_replan_required"] is True
+        assert route_candidates[0]["route_id"] == "route-a"
+
+        ctx = module._AgentScopeNoCandidateContext(
+            agent_id="peer-a",
+            summary=summary,
+            current_agent_count=0,
+            unclaimed_count=0,
+            has_advancement_contract=True,
+        )
+        assert ctx.counts(blocking_handoff_gate_count=1) == {
+            "current_agent_claimed_advancement_count": 0,
+            "unclaimed_advancement_count": 0,
+            "blocking_handoff_gate_count": 1,
+        }
+        reason, action = module._blocking_handoff_copy("peer-a", "peer-b")
+        assert "peer-a" in reason and "peer-b" in reason
+        assert "peer-a" in action and "peer-b" in action
