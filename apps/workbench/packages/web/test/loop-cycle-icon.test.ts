@@ -8,7 +8,12 @@ import type { AgentInfo, Api, StewardInlineCard, Thread } from '../src/api';
 import { LoopCycleIcon, type LoopCycleState } from '../src/components/LoopCycleIcon';
 import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
 import { LoopRightRail } from '../src/components/LoopRightRail';
-import { ComposerOptionsPopover, LoopComposerFooter, MainConversationDock } from '../src/components/MainConversationDock';
+import {
+  ComposerOptionsPopover,
+  LoopComposerFooter,
+  LoopPatrolCard,
+  MainConversationDock,
+} from '../src/components/MainConversationDock';
 import type { LoopMatterState } from '../src/loopx/supervision';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -150,7 +155,7 @@ test('LoopRightRail renders monochrome drawer and utility actions without badge 
   assert.match(openHtml, /Drawer details/);
 });
 
-test('MainConversationDock inlineDecision renders one numbered 1/2/3 decision card without floating capsule pills and invokes real callbacks', async () => {
+test('MainConversationDock inlineDecision renders multi-option list and drills into numbered 1/2/3 detail actions', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const decideCalls: Array<{ approvalId: string; optionId: string }> = [];
   const superviseCalls: Array<{ mode: string; source: string }> = [];
@@ -235,19 +240,32 @@ test('MainConversationDock inlineDecision renders one numbered 1/2/3 decision ca
     await tick();
   });
 
-  // One pure-white 1px decision card replaces the 4 floating capsule pills and legacy alert bar.
-  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' }));
+  // Starts on the multi-option list with dual supervision pills and no legacy alert/tab bar.
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-approvals-card' }));
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-pills' }));
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-approval-banner' }).length, 0);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-tab-approvals' }).length, 0);
 
-  // Option 1: allow once
+  const openDetail = async () => {
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-sup-row' }).props.onClick();
+      await tick();
+    });
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' }));
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-back' }));
+  };
+
+  // Option 1: allow once (returns to list after completion)
+  await openDetail();
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'wb-decision-opt-1' }).props.onClick();
     await tick();
   });
   assert.deepEqual(decideCalls[0], { approvalId: 'apr-1', optionId: 'opt-once' });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-approvals-card' }));
 
   // Option 2: allow + enable auto-supervision for this loop
+  await openDetail();
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'wb-decision-opt-2' }).props.onClick();
     await tick();
@@ -256,11 +274,260 @@ test('MainConversationDock inlineDecision renders one numbered 1/2/3 decision ca
   assert.deepEqual(superviseCalls[0], { mode: 'supervise', source: 'top_bar' });
 
   // Option 3: reject (esc)
+  await openDetail();
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'wb-decision-opt-3' }).props.onClick();
     await tick();
   });
   assert.deepEqual(decideCalls[2], { approvalId: 'apr-1', optionId: 'opt-reject' });
+
+  renderer.unmount();
+});
+
+test('MainConversationDock inlineDecision supports multi-option list, dismiss memory, in-progress supervision toggle, and idle hiding', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const superviseCalls: Array<{ mode: string; source: string }> = [];
+
+  const card1: Extract<StewardInlineCard, { kind: 'review_escalated' }> = {
+    kind: 'review_escalated',
+    id: 'rev-1',
+    taskId: 't-rev-1',
+    threadId: 'ch-1',
+    title: 'Verify dependency lockfile',
+    reworkCount: 1,
+    maxReworkRounds: 2,
+    summary: '14/14 tests passed, minor dep bump needs review',
+    findings: [],
+    doneWhen: [],
+    updatedAt: '2026-12-05T10:00:00Z',
+  };
+  const card2: Extract<StewardInlineCard, { kind: 'review_escalated' }> = {
+    kind: 'review_escalated',
+    id: 'rev-2',
+    taskId: 't-rev-2',
+    threadId: 'ch-2',
+    title: 'Backoff stress regression',
+    reworkCount: 1,
+    maxReworkRounds: 2,
+    summary: 'All disconnect retries passed cleanly',
+    findings: [],
+    doneWhen: [],
+    updatedAt: '2026-12-05T10:00:00Z',
+  };
+  const card3: StewardInlineCard = {
+    kind: 'thread_approval',
+    id: 'apr-3',
+    approvalId: 'apr-3',
+    threadId: 'ch-3',
+    threadTitle: 'Rule migration',
+    title: 'Apply risk rule migration',
+    options: [
+      { optionId: 'yes', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+    ],
+  };
+
+  const makeState = (cards: StewardInlineCard[], withGrant = false): LoopMatterState => ({
+    scopeKey: 'main-multi:goal-multi',
+    surface: null,
+    tasks: [],
+    supervisionStatus: null,
+    globalSupervisionEnabled: true,
+    approvalCards: cards,
+    approvalThreadIds: new Set(['ch-3']),
+    classifiedTasks: [
+      {
+        task: { id: 't-run-1', title: 'Sample 24h false-positive logs', agent: 'claude', status: 'running', threadId: 'ch-run-1' } as never,
+        bucket: 'in_progress',
+        stateKey: 'running',
+        tone: 'running',
+        isWaiting: false,
+        isReviewing: false,
+        activeGrant: withGrant ? ({ taskId: 't-run-1', revokedAt: null } as never) : null,
+        supervisable: true,
+      },
+      {
+        task: { id: 't-run-2', title: 'Monitor canary P99 latency', agent: 'codex', status: 'running', threadId: 'ch-run-2' } as never,
+        bucket: 'in_progress',
+        stateKey: 'running',
+        tone: 'running',
+        isWaiting: false,
+        isReviewing: false,
+        activeGrant: null,
+        supervisable: true,
+      },
+      {
+        task: { id: 't-done-1', title: 'Root cause reconnect fix', agent: 'claude', status: 'completed', threadId: 'ch-done-1' } as never,
+        bucket: 'done',
+        stateKey: 'completed',
+        tone: 'done',
+        isWaiting: false,
+        isReviewing: false,
+        activeGrant: null,
+        supervisable: false,
+      },
+    ],
+    activeGrantsByTaskId: withGrant ? new Map([['t-run-1', { taskId: 't-run-1', revokedAt: null } as never]]) : new Map(),
+    hasAnyLoopGrant: withGrant,
+    standingIntent: null,
+    eligibleTaskCount: 2,
+    loopRecentEvents: [],
+    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
+    setSupervisionPanelOpen: () => undefined,
+    runSupervision: async (mode, source) => {
+      superviseCalls.push({ mode, source });
+      return null;
+    },
+    reloadNow: () => undefined,
+  });
+
+  const fakeApi = { decide: async () => ({}), stewardReviewTask: async () => ({}) } as unknown as Api;
+  const thread = {
+    id: 'main-multi',
+    title: 'Payment risk',
+    agent: 'claude',
+    cwd: '/work/risk-api',
+    cwdReal: '/work/risk-api',
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-12-05T00:00:00Z',
+    updatedAt: '2026-12-05T00:00:00Z',
+  } as unknown as Thread;
+
+  const renderProps = (sharedState: LoopMatterState) => ({
+    api: fakeApi,
+    token: 'tok',
+    thread,
+    goalId: 'goal-multi',
+    agents: [
+      { id: 'claude', label: 'Claude Code', available: true } as AgentInfo,
+      { id: 'codex', label: 'Codex', available: true } as AgentInfo,
+    ],
+    threads: [thread],
+    goal: undefined,
+    attention: undefined,
+    refreshTick: 0,
+    sharedState,
+    inlineDecision: true,
+    onOpenThread: () => undefined,
+    onChanged: () => undefined,
+  });
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(MainConversationDock, renderProps(makeState([card1, card2, card3]))));
+    await tick();
+  });
+
+  // Renders all 3 rows simultaneously in vertical list without pagination.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' }).length, 3);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' }).props['aria-selected'], true);
+
+  // Clicking X collapses card down to dual pills only and remembers dismissed IDs.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-sup-close' }).props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' }).props['aria-selected'], false);
+
+  // Re-rendering with the exact same card IDs keeps the card collapsed.
+  await act(async () => {
+    renderer.update(createElement(MainConversationDock, renderProps(makeState([card1, card2, card3]))));
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+
+  // A genuinely new card ID auto-reopens the list.
+  const card4: StewardInlineCard = { ...card2, id: 'rev-4', taskId: 't-rev-4', title: 'New check' };
+  await act(async () => {
+    renderer.update(createElement(MainConversationDock, renderProps(makeState([card1, card2, card3, card4]))));
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' }).length, 4);
+
+  // Switching to "In progress" pill renders running subtasks, auto-supervision button, and collapsible done list.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-pill-in-progress' }).props.onClick();
+    await tick();
+  });
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-progress-card' }));
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-task-row' }).length, 2);
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-sup-toggle-btn' }).props.onClick();
+    await tick();
+  });
+  assert.deepEqual(superviseCalls, [{ mode: 'supervise', source: 'top_bar' }]);
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-sup-done-toggle' }).props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'wb-sup-done-toggle' }).props['aria-expanded'], true);
+
+  renderer.unmount();
+
+  // Brand-new / completely idle loop hides the entire supervision dock cleanly.
+  const idleState: LoopMatterState = {
+    ...makeState([]),
+    classifiedTasks: [],
+    eligibleTaskCount: 0,
+  };
+  const idleHtml = renderToStaticMarkup(createElement(MainConversationDock, renderProps(idleState)));
+  assert.equal(idleHtml, '');
+});
+
+test('LoopPatrolCard renders collapsible patrol summary in conversation stream', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const baseState: LoopMatterState = {
+    scopeKey: 'main-p:goal-p',
+    surface: null,
+    tasks: [],
+    supervisionStatus: null,
+    globalSupervisionEnabled: true,
+    approvalCards: [],
+    approvalThreadIds: new Set(),
+    classifiedTasks: [],
+    activeGrantsByTaskId: new Map([['t1', { taskId: 't1', revokedAt: null } as never]]),
+    hasAnyLoopGrant: true,
+    standingIntent: null,
+    eligibleTaskCount: 2,
+    loopRecentEvents: [],
+    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
+    setSupervisionPanelOpen: () => undefined,
+    runSupervision: async () => null,
+    reloadNow: () => undefined,
+  };
+
+  assert.equal(renderToStaticMarkup(createElement(LoopPatrolCard, { state: baseState })), '');
+
+  const populatedState: LoopMatterState = {
+    ...baseState,
+    loopRecentEvents: [
+      { id: 1, kind: 'review_escalated', taskId: 't1', threadId: 'ch1', turnId: null, detail: 'Dependency test suite passed 14/14, waiting for review', createdAt: '2026-12-05T10:00:00Z' },
+      { id: 2, kind: 'retry', taskId: 't2', threadId: 'ch2', turnId: null, detail: 'Auto-continued backoff stress verification', createdAt: '2026-12-05T09:58:00Z' },
+      { id: 3, kind: 'review', taskId: 't3', threadId: 'ch3', turnId: null, detail: 'Confirmed reconnect jitter stays within 30s cap', createdAt: '2026-12-05T09:55:00Z' },
+    ],
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(LoopPatrolCard, { state: populatedState }));
+    await tick();
+  });
+
+  assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-patrol-card' }));
+  assert.equal(renderer.root.findAllByProps({ className: 'wb-patrol-line' }).length, 2);
+  const toggle = renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' });
+  assert.equal(toggle.props['aria-expanded'], false);
+
+  await act(async () => {
+    toggle.props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ className: 'wb-patrol-line' }).length, 3);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props['aria-expanded'], true);
 
   renderer.unmount();
 });
@@ -344,6 +611,13 @@ test('MainConversationDock inlineDecision suppresses 1/2/3/Esc shortcuts while p
       );
       await tick();
     });
+
+    // Open detail view for the pending card before testing keyboard shortcuts.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'wb-sup-row' }).props.onClick();
+      await tick();
+    });
+    assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-inline-decision-card' }));
 
     const fire = (key: string) => {
       const ev = { key, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false, preventDefault() {}, stopPropagation() {} } as unknown as KeyboardEvent;

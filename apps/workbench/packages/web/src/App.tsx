@@ -123,9 +123,8 @@ import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
 import type { CreatedLoop } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
-import { ComposerOptionsPopover, LoopComposerFooter, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { ComposerOptionsPopover, LoopComposerFooter, LoopPatrolCard, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { LoopSupervisionBar } from './components/LoopSupervisionBar';
-import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail, type RightRailTab } from './components/LoopRightRail';
 import { GoalTasks } from './components/GoalTasks';
@@ -3989,33 +3988,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
-          {selected && selectedMainGoalId && !controllerSuppressed && (() => {
-            const excludeTaskIds = new Set<string>();
-            const excludeThreadIds = new Set<string>();
-            for (const card of loopMatter.approvalCards) {
-              if (card.kind === 'review_escalated') {
-                excludeTaskIds.add(card.taskId);
-                if (card.threadId) excludeThreadIds.add(card.threadId);
-              } else if (
-                card.kind === 'thread_approval' ||
-                card.kind === 'thread_input' ||
-                card.kind === 'free_text_question' ||
-                card.kind === 'supervision_alert'
-              ) {
-                excludeThreadIds.add(card.threadId);
-              }
-            }
-            return (
-              <LoopInlineTaskCards
-                tasks={loopMatter.classifiedTasks}
-                agents={agents}
-                excludeTaskIds={excludeTaskIds}
-                excludeThreadIds={excludeThreadIds}
-                onOpenThread={pick}
-                onOpenApprovals={() => setMainDockTab('approvals')}
-              />
-            );
-          })()}
+          {selected && selectedMainGoalId && !controllerSuppressed && (
+            <LoopPatrolCard key={`patrol:${selected.id}:${selectedMainGoalId}`} state={loopMatter} />
+          )}
           {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
@@ -4045,6 +4020,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
+            onOpenOverview={() => openRightRailDrawer('overview')}
+            onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={pick}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}
