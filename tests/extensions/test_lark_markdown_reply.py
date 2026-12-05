@@ -164,7 +164,12 @@ def test_reply_transport_verifies_post_and_reuses_exact_idempotent_request(tmp_p
             result = {"api": [{"body": {"msg_type": "post", "content": content}}]} if "--dry-run" in args else {"message_id": "om_reply_fixture"}
             return {"returncode": 0, "stdout": json.dumps(result)}
         if "+messages-mget" in args:
-            return {"returncode": 0, "stdout": json.dumps({"items": [{"message_id": "om_reply_fixture", "msg_type": "post", "content": TEXT}]})}
+            return {"returncode": 0, "stdout": json.dumps({"items": [{
+                "message_id": "om_reply_fixture",
+                "chat_id": "oc_project_review",
+                "msg_type": "post",
+                "content": TEXT,
+            }]})}
         return fallback(args)
     receipts = [reply_lark_event_inbox(project=project, config_path=config,
         message_id="om_reaction_fixture", text=TEXT, content_format="markdown",
@@ -249,7 +254,10 @@ def test_reply_transport_uses_the_provider_repair_and_checks_normalized_readback
             return {"returncode": 0, "stdout": json.dumps(result)}
         if "+messages-mget" in args:
             return {"returncode": 0, "stdout": json.dumps({"items": [{
-                "message_id": "om_reply_fixture", "msg_type": "post", "content": expected,
+                "message_id": "om_reply_fixture",
+                "chat_id": "oc_project_review",
+                "msg_type": "post",
+                "content": expected,
             }]})}
         return fallback(args)
     result = reply_lark_event_inbox(project=project, config_path=config,

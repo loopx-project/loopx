@@ -40,6 +40,7 @@ from ..control_plane.todos.durable_completion import read_durable_completion_evi
 from ..control_plane.turn_driver import (
     build_loopx_turn_command_validator,
     codex_cli_session_binding as codex_cli_session_binding,
+    inspect_loopx_turn_journal as inspect_loopx_turn_journal,
     run_codex_cli_host as run_codex_cli_host,
     run_loopx_turn_once,
 )
@@ -974,6 +975,7 @@ def execute_turn_run_once(
             execution_started=execution_started,
             prior_launch_decision=prior_launch_decision,
             writeback_abort_metadata=writeback_abort_metadata,
+            run_once_module=_sys.modules[__name__],
         )
 
 

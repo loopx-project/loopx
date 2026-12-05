@@ -85,17 +85,20 @@ def read_turn_journal_readback(
     agent_id: str,
     turn_key: str,
     inspect_journal: Callable[..., Mapping[str, Any] | None],
+    retry_failed: bool = False,
 ) -> Mapping[str, Any] | None:
     """Safely inspect an original Turn journal, returning None when unavailable."""
     if not turn_key:
         return None
     try:
-        return inspect_journal(
-            runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-        )
+        kwargs: dict[str, Any] = {
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "turn_key": turn_key,
+        }
+        if retry_failed:
+            kwargs["retry_failed"] = True
+        return inspect_journal(runtime_root, **kwargs)
     except Exception:  # noqa: BLE001 - retain original error and unknown effects
         return None
 
@@ -108,6 +111,7 @@ def attach_failed_turn_journal_observation(
     goal_id: str,
     agent_id: str,
     inspect_journal: Callable[..., Mapping[str, Any] | None],
+    retry_failed: bool = False,
 ) -> None:
     """Ensure normal failed Turn execution payloads carry canonical `journal_observation`."""
     if result.get("ok") is False and "journal_observation" not in result:
@@ -120,6 +124,7 @@ def attach_failed_turn_journal_observation(
             agent_id=agent_id,
             turn_key=turn_key,
             inspect_journal=inspect_journal,
+            retry_failed=retry_failed,
         )
         result["journal_observation"] = format_turn_journal_observation(readback)
 

@@ -431,7 +431,8 @@ def finalize_turn_run_once_result(
         attach_failed_turn_journal_observation(
             result, payload=payload, runtime_root=runtime_root,
             goal_id=args.goal_id, agent_id=args.agent_id,
-            inspect_journal=inspect_loopx_turn_journal,
+            inspect_journal=run_once_module.inspect_loopx_turn_journal,
+            retry_failed=bool(getattr(args, "retry_failed_turn", False)),
         )
     if args.execute and wiring.strategy_config.get("mode") == "auto":
         restore_session_binding_on_unsettled_epoch_reset(
@@ -496,6 +497,7 @@ def build_turn_run_once_exception_payload(
     execution_started: bool,
     prior_launch_decision: Mapping[str, Any] | None,
     writeback_abort_metadata: Mapping[str, object],
+    run_once_module: Any = None,
 ) -> dict[str, Any]:
     """Render an unexpected exception into a typed turn run-once error packet."""
     if (isinstance(exc, FirstPartyHostRuntimeRejected) and exc.code == "goal_launch_not_allowed"
@@ -509,10 +511,16 @@ def build_turn_run_once_exception_payload(
     journal_readback = None
     if execution_started:
         transaction = payload.get("transaction") or {}
+        inspect_journal = (
+            run_once_module.inspect_loopx_turn_journal
+            if run_once_module is not None
+            else inspect_loopx_turn_journal
+        )
         journal_readback = read_turn_journal_readback(
             runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             turn_key=str(transaction.get("turn_key") or ""),
-            inspect_journal=inspect_loopx_turn_journal,
+            inspect_journal=inspect_journal,
+            retry_failed=bool(getattr(args, "retry_failed_turn", False)),
         )
     err_payload = build_turn_error_payload(
         payload,
