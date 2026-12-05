@@ -963,8 +963,9 @@ class OarSessionClient:
     ) -> dict[str, object]:
         """Read SQLite events and the first page of legacy messages.
 
-        Pass next_legacy_offset back as legacy_offset until it is null. These
-        continuation pages contain only legacy messages; after_seq pages native events.
+        Follow next_legacy_offset as legacy_offset for JSONL messages, or
+        next_after_seq as after_seq for native events. Each continuation returns
+        only its own history. A null cursor marks the end of that history.
         """
         params: dict[str, object] = {
             "session_key": session_key,

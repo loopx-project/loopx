@@ -1,0 +1,72 @@
+"""Read a legacy conversation whose resumed native event stream exceeds one RPC frame."""
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from loopx.chat_store import ChatSessionStore
+from loopx.hosts.oar_client import OarHostError, OarSessionClient
+
+
+def test_imported_archive_pages_both_histories_independently(tmp_path: Path) -> None:
+    chat = ChatSessionStore(tmp_path / "chat")
+    key = "imported"
+    chat.create_session(session_id=key, goal_id="history", agent_id="codex",
+                        adapter_kind="codex", upstream_thread_id="native")
+    transcript = chat.sessions_root / key / "messages.jsonl"
+    transcript.write_text('\ufeff{"text":"first"}\n{"text":"second"}', encoding="utf-8")
+    db = tmp_path / "state" / "sessions.sqlite"
+    client = OarSessionClient(runtime_dir=tmp_path / "host", sessions_db_path=db,
+                              legacy_chat_sessions_dir=chat.sessions_root, allow_scripted_runtime=True)
+    try:
+        client.open_session({"sessionKey": key, "runtimeId": "scripted", "resume": "native",
+                             "cwd": str(tmp_path), "permissionMode": "read_only",
+                             "scriptedTurns": [{"text": "reply"}] * 17})
+        for index in range(17):
+            client.prompt({"session_key": key, "input": f"{index} " + "x" * (1024 * 1024)})
+        client.close_session(key)
+
+        first = client.read_persisted_session(key, limit=1)
+        assert first["legacy_messages"] == [{"text": "first"}]
+        assert first["next_legacy_offset"] is not None
+        legacy = client.read_persisted_session(key, legacy_offset=first["next_legacy_offset"])
+        assert legacy["legacy_messages"] == [{"text": "second"}]
+        assert legacy["records"] == [] and legacy["next_legacy_offset"] is None
+
+        # All records fit the requested row count, but their bytes exceed the RPC frame.
+        with sqlite3.connect(db) as saved:
+            bounds = saved.execute(
+                "SELECT count(*), sum(length(CAST(record_json AS BLOB))) FROM oar_records WHERE session_key = ?", (key,)
+            ).fetchone()
+            assert bounds[0] < 2_000 and bounds[1] > 16 * 1024 * 1024
+            persisted = iter(saved.execute(
+                "SELECT record_json FROM oar_records WHERE session_key = ? ORDER BY seq", (key,)
+            ))
+            native = client.read_persisted_session(key, limit=2_000)
+            assert native["next_after_seq"] is not None
+            while True:
+                for record in native["records"]:
+                    assert record == json.loads(next(persisted)[0])
+                cursor = native["next_after_seq"]
+                if cursor is None:
+                    break
+                assert cursor == native["records"][-1]["seq"]
+                native = client.read_persisted_session(key, after_seq=cursor, limit=2_000)
+                assert native["legacy_messages"] == [] and native["next_legacy_offset"] is None
+            assert next(persisted, None) is None
+
+        # An unreadable legacy row must not prevent readback of the native records.
+        with transcript.open("wb") as out:
+            out.write(b'{"text":"')
+            for _ in range(16):
+                out.write(b"x" * (1024 * 1024))
+            out.write(b'"}\n')
+        partial = client.read_persisted_session(key, limit=1)
+        assert partial["records"] and partial["legacy_messages"] == []
+        assert partial["next_legacy_offset"] == 0
+        with pytest.raises(OarHostError) as oversized:
+            client.read_persisted_session(key, legacy_offset=0)
+        assert oversized.value.code == "oar_legacy_message_too_large"
+    finally:
+        client.shutdown()

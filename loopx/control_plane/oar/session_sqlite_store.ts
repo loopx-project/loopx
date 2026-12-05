@@ -52,13 +52,14 @@ export interface DualReadSessionResult {
   readonly resumable_thread_id: string | null;
   readonly session: Record<string, unknown>;
   readonly records: readonly RawEvent[];
+  readonly next_after_seq: number | null;
   readonly legacy_messages: readonly Record<string, unknown>[];
   readonly next_legacy_offset: number | null;
 }
 
 export interface PersistenceHealth {
-  degraded: boolean;
-  failedRecordCount: number;
+  degraded: boolean | null;
+  failedRecordCount: number | null;
   failedRecordSeqs: number[];
   lastError: string | null;
 }
@@ -142,7 +143,7 @@ function safeOpaqueSessionId(sessionKey: string): boolean {
 }
 
 // Leave envelope space below the Python client's 16 MiB NDJSON frame limit.
-const LEGACY_RESPONSE_BUDGET = 16 * 1024 * 1024 - 1024;
+const ARCHIVE_RESPONSE_BUDGET = 16 * 1024 * 1024 - 1024;
 const LEGACY_PAGE_BYTES = 1024 * 1024;
 type LegacyPage = Pick<DualReadSessionResult, "legacy_messages" | "next_legacy_offset">;
 
@@ -175,8 +176,8 @@ function readLegacyPage(filePath: string, offset: number, limit: number, respons
         const newline = buffer.subarray(start, count).indexOf(0x0a);
         const stop = newline < 0 ? count : start + newline;
         const next = position + stop + (newline < 0 ? 0 : 1);
-        if (next - rowStart > LEGACY_RESPONSE_BUDGET) {
-          if (rows.length) return page(rowStart);
+        if (next - rowStart > ARCHIVE_RESPONSE_BUDGET) {
+          if (rows.length || hasRecords) return page(rowStart);
           throw new EffectRuntimeRequestError("One legacy JSONL message exceeds the history response limit", "oar_legacy_message_too_large");
         }
         const part = buffer.subarray(start, stop);
@@ -187,7 +188,7 @@ function readLegacyPage(filePath: string, offset: number, limit: number, respons
         const text = (fragments.length ? Buffer.concat([...fragments, part]) : part).toString("utf8");
         fragments.length = 0;
         let value: unknown;
-        try { value = JSON.parse(text); } catch { /* Preserve the legacy reader's tolerance for incomplete rows. */ }
+        try { value = JSON.parse(text.trim()); } catch { /* Preserve the legacy reader's tolerance for incomplete rows. */ }
         if (value && typeof value === "object" && !Array.isArray(value)) {
           const size = Buffer.byteLength(JSON.stringify(value)) + 1;
           if ((rows.length && usedBytes + size > LEGACY_PAGE_BYTES) || usedBytes + size > responseBudget) {
@@ -499,7 +500,7 @@ export class OarSessionSqliteStore {
 
   readRecords(
     sessionKey: string,
-    options: { readonly afterSeq?: number; readonly limit?: number } = {},
+    options: { readonly afterSeq?: number; readonly limit?: number; readonly maxBytes?: number } = {},
   ): { readonly records: readonly RawEvent[]; readonly lastSeq: number } {
     const db = this.ensureOpen();
     const afterSeq = options.afterSeq ?? -1;
@@ -512,13 +513,23 @@ export class OarSessionSqliteStore {
          ORDER BY seq ASC
          LIMIT ?`,
       )
-      .all(sessionKey, afterSeq, bounded) as unknown as { readonly seq: number; readonly record_json: string }[];
+      .iterate(sessionKey, afterSeq, bounded);
     const lastRow = db
       .prepare(`SELECT MAX(seq) AS max_seq FROM oar_records WHERE session_key = ?`)
       .get(sessionKey) as { readonly max_seq?: number | null } | undefined;
     const records: RawEvent[] = [];
+    let bytesLeft = options.maxBytes ?? Infinity;
     for (const row of rows) {
-      records.push(JSON.parse(row.record_json) as RawEvent);
+      const json = row.record_json as string;
+      if (options.maxBytes !== undefined) {
+        const size = Buffer.byteLength(json) + 1;
+        if (bytesLeft < size) {
+          if (records.length) break;
+          throw new EffectRuntimeRequestError("One archived record exceeds the OAR response limit", "response_too_large");
+        }
+        bytesLeft -= size;
+      }
+      records.push(JSON.parse(json) as RawEvent);
     }
     return {
       records,
@@ -578,21 +589,28 @@ export class OarSessionSqliteStore {
     const old = !sqlite && legacyRoot ? this.readLegacySessionMetadata(sessionKey, legacyRoot) : null;
     if (!sqlite && !old) return null;
     const legacyId = sqlite ? sqlite.legacy_session_id : sessionKey;
-    const records = sqlite && legacyOffset === undefined ? this.readRecords(sessionKey, options).records : [];
     const base = {
       schema_version: OAR_SESSIONS_SQLITE_SCHEMA,
       source: sqlite ? "sqlite" : "legacy_jsonl",
       session_key: sessionKey,
       resumable_thread_id: sqlite ? sqlite.native_session_id : old!.upstreamThreadId,
       session: sqlite ? { ...sqlite } : old!.session,
-      records,
     } as const;
-    const legacy = legacyRoot && legacyId && safeOpaqueSessionId(legacyId)
+    const budget = ARCHIVE_RESPONSE_BUDGET - Buffer.byteLength(JSON.stringify(base));
+    if (budget <= 0) throw new EffectRuntimeRequestError("Archived session metadata exceeds the OAR response limit", "response_too_large");
+    const { records, lastSeq } = sqlite && legacyOffset === undefined
+      ? this.readRecords(sessionKey, { ...options, maxBytes: budget }) : { records: [], lastSeq: -1 };
+    const lastReturned = records.at(-1);
+    const next_after_seq = lastReturned && lastReturned.seq < lastSeq ? lastReturned.seq : null;
+    // Only the initial mixed page carries both histories. Each cursor then
+    // advances its own stream without replaying the other stream's first page.
+    const includeLegacy = !sqlite || legacyOffset !== undefined || (options.afterSeq ?? -1) < 0;
+    const legacy = includeLegacy && legacyRoot && legacyId && safeOpaqueSessionId(legacyId)
       ? readLegacyPage(path.join(legacyRoot, legacyId, "messages.jsonl"), offset,
         Math.max(1, Math.min(2000, options.limit ?? 500)),
-        LEGACY_RESPONSE_BUDGET - Buffer.byteLength(JSON.stringify(base)), records.length > 0)
+        budget - Buffer.byteLength(JSON.stringify(records)), records.length > 0)
       : { legacy_messages: [], next_legacy_offset: null };
-    return { ...base, ...legacy };
+    return { ...base, records, next_after_seq, ...legacy };
   }
 
   /**
