@@ -45,7 +45,8 @@ from .file_discovery import (
     _iso_datetime, _preparation_image_identity, _project_source_request_digest, _project_user_message_hint,
     _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
     later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
-    observed_turn_event_summary, recovery_journal_fields, selection_rows_from_discovery, source_control_fields,
+    observed_turn_event_summary, recovery_journal_fields, resolve_fresh_steward_flexible_allocation,
+    selection_rows_from_discovery, source_control_fields,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -1735,9 +1736,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             # Opening uses the shared route fence, canonical grant and native
             # adapter. It never creates a Goal or waits for a terminal answer.
             if current is None:
+                open_agent_id, fresh_allocation = resolve_fresh_steward_flexible_allocation(
+                    controller, binding, row["source"],
+                )
                 current, _ = controller.open_session(goal_id=None,
-                    agent_id=binding["executor_endpoint_id"], work_dir=Path("."), objective="",
-                    mode="resume_latest", conversation_binding_id=row["binding_id"], source_context=row["source"])
+                    agent_id=open_agent_id, work_dir=Path("."), objective="",
+                    mode="resume_latest", conversation_binding_id=row["binding_id"], source_context=row["source"],
+                    **({"manager_executor_allocation": fresh_allocation} if fresh_allocation is not None else {}))
             row["session_id"] = current["session_id"]
             _atomic_write_json(path, row)
             if row.get("native_mention"):

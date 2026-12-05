@@ -543,6 +543,8 @@ class ChatSessionLifecycleMixin:
                 raise ValueError("bound conversation authority is unavailable")
             context = self.project_contexts.open_bound(
                 conversation_binding_id, source_context, executor=agent_id, channel_id=channel_id,
+                **({"manager_executor_allocation": manager_executor_allocation}
+                   if manager_executor_allocation is not None else {}),
             )
             goal_id, selected_channel = context["goal_id"], context["channel_id"]
             project_context, steward_context = context["project_context"], context["steward_context"]

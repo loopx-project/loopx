@@ -385,7 +385,8 @@ def cached_external_conversations(cls: type[Any], controller: Any) -> Any:
     expected_bindings = controller.project_contexts.conversation_bindings
     cached = getattr(controller, "_cached_external_conversations", None)
     if (
-        type(cached) is cls
+        cached is not None
+        and type(cached) is cls
         and cached.controller is controller
         and cached.root == expected_root
         and cached.bindings is expected_bindings
@@ -397,3 +398,52 @@ def cached_external_conversations(cls: type[Any], controller: Any) -> Any:
     except (AttributeError, TypeError):
         pass
     return instance
+
+
+def resolve_fresh_steward_flexible_allocation(
+    controller: Any, binding: Mapping[str, Any], source: Mapping[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Select the flexible primary endpoint before opening a brand-new owner Steward Session."""
+    fallback = str(binding["executor_endpoint_id"])
+    if (
+        binding.get("context_kind") != "steward"
+        or binding.get("audience", "owner") == "group"
+        or source.get("private_human_message") is not True
+        or fallback not in {"antigravity", "codex"}
+    ):
+        return fallback, None
+    from ...chat_manager import (
+        manager_executor_allocation,
+        operator_credential_resolution,
+        steward_machine_defaults,
+    )
+
+    defaults = steward_machine_defaults(controller)
+    primary = str((defaults or {}).get("executor_endpoint") or "")
+    eligible = (defaults or {}).get("eligible_endpoints")
+    if (
+        not defaults
+        or defaults.get("status") != "ready"
+        or defaults.get("source") != "machine_configuration"
+        or defaults.get("selection_policy") != "flexible"
+        or primary not in {"antigravity", "codex"}
+        or primary == fallback
+        or not isinstance(eligible, list)
+        or set(eligible) != {"antigravity", "codex"}
+    ):
+        return fallback, None
+    allocation = manager_executor_allocation(
+        controller,
+        machine_defaults=defaults,
+        environ=operator_credential_resolution(controller)["environ"],
+    )
+    if (
+        allocation.get("available") is True
+        and allocation.get("selection_policy") == "flexible"
+        and allocation.get("allocation_reason") == "flexible_primary_available"
+        and allocation.get("executor_endpoint_source") == "flexible_pool"
+        and allocation.get("configured_endpoint") == primary
+        and allocation.get("executor_endpoint") == primary
+    ):
+        return primary, dict(allocation)
+    return fallback, None
