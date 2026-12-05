@@ -116,7 +116,7 @@ test("bot loop guard admits bounded hops, trips cooldown, replays idempotently, 
   assert.equal(hop3.mutated, true);
   assert.equal((hop3.state as {cooldown_until: string}).cooldown_until, "2026-12-05T10:05:20.000Z");
 
-  // Hop 4 during active cooldown fails closed with bot_loop_cooldown.
+  // Hop 4 during active cooldown fails closed with bot_loop_cooldown and records stable disposition.
   const hop4 = guard({
     state: hop3.state,
     sender_kind: "bot",
@@ -126,7 +126,18 @@ test("bot loop guard admits bounded hops, trips cooldown, replays idempotently, 
   assert.equal(hop4.allowed, false);
   assert.equal(hop4.reason, "bot_loop_cooldown");
   assert.equal(hop4.bot_loop_cooldown_active, true);
-  assert.equal(hop4.mutated, false);
+  assert.equal(hop4.mutated, true);
+
+  // Replaying hop 4 returns the exact same rejected disposition without mutating state again.
+  const hop4Replay = guard({
+    state: hop4.state,
+    sender_kind: "bot",
+    message_id: "om_hop_4",
+    now: "2026-12-05T10:01:02Z",
+  });
+  assert.equal(hop4Replay.allowed, false);
+  assert.equal(hop4Replay.reason, "bot_loop_cooldown");
+  assert.equal(hop4Replay.mutated, false);
 
   // Retrying an already-admitted in-flight message still succeeds during cooldown.
   const inflightReplay = guard({
@@ -164,7 +175,18 @@ test("bot loop guard admits bounded hops, trips cooldown, replays idempotently, 
   assert.equal(humanReset.mutated, true);
   assert.equal((humanReset.state as {cooldown_until: string | null}).cooldown_until, null);
 
-  // Next worker->steward bot mention is admitted immediately after human reset.
+  // Previously rejected om_hop_3 retains its rejected disposition even after human reset.
+  const hop3ReplayAfterHuman = guard({
+    state: humanReset.state,
+    sender_kind: "bot",
+    message_id: "om_hop_3",
+    now: "2026-12-05T10:01:18Z",
+  });
+  assert.equal(hop3ReplayAfterHuman.allowed, false);
+  assert.equal(hop3ReplayAfterHuman.reason, "bot_loop_hop_limit");
+  assert.equal(hop3ReplayAfterHuman.mutated, false);
+
+  // Next fresh worker->steward bot mention is admitted immediately after human reset.
   const afterHuman = guard({
     state: humanReset.state,
     sender_kind: "bot",
@@ -175,16 +197,113 @@ test("bot loop guard admits bounded hops, trips cooldown, replays idempotently, 
   assert.equal(afterHuman.consecutive_bot_hops, 1);
 });
 
-test("bot loop guard decays stale streaks, expires cooldown, handles backward skew, and validates inputs", () => {
-  // Pure human chat with absent state causes zero mutations.
-  const pureHuman = guard({
+test("bot loop guard blocks old/stale human replay, keeps rejection stable after cooldown, and scopes by recipient_key", () => {
+  // H -> A -> B -> C rejected -> replay H -> D must remain blocked.
+  const h0 = guard({
+    state: null,
+    sender_kind: "human",
+    message_id: "om_h0",
+    now: "2026-12-05T10:00:00Z",
+    event_at: "2026-12-05T10:00:00Z",
+  });
+  assert.equal(h0.mutated, true);
+  const a = guard({
+    state: h0.state,
+    sender_kind: "bot",
+    message_id: "om_a",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:00:05Z",
+    event_at: "2026-12-05T10:00:05Z",
+  });
+  // Same message_id delivered to a second distinct receiving binding counts as its own hop.
+  const aOtherBinding = guard({
+    state: a.state,
+    sender_kind: "bot",
+    message_id: "om_a",
+    recipient_key: "r_worker",
+    now: "2026-12-05T10:00:06Z",
+    event_at: "2026-12-05T10:00:05Z",
+  });
+  assert.equal(aOtherBinding.allowed, true);
+  assert.equal(aOtherBinding.reason, "bot_hop_admitted");
+  assert.equal(aOtherBinding.consecutive_bot_hops, 2);
+
+  const cRejected = guard({
+    state: aOtherBinding.state,
+    sender_kind: "bot",
+    message_id: "om_c",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:00:10Z",
+    event_at: "2026-12-05T10:00:10Z",
+  });
+  assert.equal(cRejected.allowed, false);
+  assert.equal(cRejected.reason, "bot_loop_hop_limit");
+
+  // Replaying H0 must NOT clear the active cooldown.
+  const h0Replay = guard({
+    state: cRejected.state,
+    sender_kind: "human",
+    message_id: "om_h0",
+    now: "2026-12-05T10:00:15Z",
+    event_at: "2026-12-05T10:00:00Z",
+  });
+  assert.equal(h0Replay.reason, "human_reset_replayed");
+  assert.equal(h0Replay.mutated, false);
+
+  // Even a never-seen-before stale human event older than latest bot event_at must NOT clear cooldown.
+  const staleHuman = guard({
+    state: h0Replay.state,
+    sender_kind: "human",
+    message_id: "om_h_older",
+    now: "2026-12-05T10:00:16Z",
+    event_at: "2026-12-05T09:59:50Z",
+  });
+  assert.equal(staleHuman.reason, "stale_human_event");
+  assert.equal(staleHuman.mutated, false);
+
+  const dBlocked = guard({
+    state: staleHuman.state,
+    sender_kind: "bot",
+    message_id: "om_d",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:00:20Z",
+    event_at: "2026-12-05T10:00:20Z",
+  });
+  assert.equal(dBlocked.allowed, false);
+  assert.equal(dBlocked.reason, "bot_loop_cooldown");
+
+  // After cooldown expires, replaying rejected om_c STILL stays rejected, while a new message is admitted.
+  const cAfterCooldown = guard({
+    state: dBlocked.state,
+    sender_kind: "bot",
+    message_id: "om_c",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:10:00Z",
+  });
+  assert.equal(cAfterCooldown.allowed, false);
+  assert.equal(cAfterCooldown.reason, "bot_loop_hop_limit");
+
+  const freshAfterCooldown = guard({
+    state: dBlocked.state,
+    sender_kind: "bot",
+    message_id: "om_fresh_after_cooldown",
+    recipient_key: "r_steward",
+    now: "2026-12-05T10:10:01Z",
+  });
+  assert.equal(freshAfterCooldown.allowed, true);
+  assert.equal(freshAfterCooldown.consecutive_bot_hops, 1);
+});
+
+test("bot loop guard decays stale streaks, handles backward skew monotonically, and validates cross-field invariants", () => {
+  // First human message records durable dedup state.
+  const firstHuman = guard({
     state: null,
     sender_kind: "human",
     message_id: "om_human_only",
     now: "2026-12-05T10:00:00Z",
   });
-  assert.equal(pureHuman.allowed, true);
-  assert.equal(pureHuman.mutated, false);
+  assert.equal(firstHuman.allowed, true);
+  assert.equal(firstHuman.mutated, true);
 
   // Periodic unattended worker->steward notices spaced beyond hop_window_seconds decay cleanly.
   const first = guard({
@@ -207,7 +326,7 @@ test("bot loop guard decays stale streaks, expires cooldown, handles backward sk
   assert.equal(periodicSecond.allowed, true);
   assert.equal(periodicSecond.consecutive_bot_hops, 1);
 
-  // Backward clock skew keeps the active streak instead of bypassing the hop limit.
+  // Backward clock skew clamps monotonically and keeps the active streak instead of bypassing.
   const backwardSkew = guard({
     state: first.state,
     sender_kind: "bot",
@@ -217,6 +336,7 @@ test("bot loop guard decays stale streaks, expires cooldown, handles backward sk
   });
   assert.equal(backwardSkew.allowed, false);
   assert.equal(backwardSkew.reason, "bot_loop_hop_limit");
+  assert.equal((backwardSkew.state as {last_observed_at: string}).last_observed_at, "2026-12-05T10:00:00.000Z");
 
   // Expired cooldown admits fresh bot mention again.
   const afterCooldown = guard({
@@ -229,7 +349,7 @@ test("bot loop guard decays stale streaks, expires cooldown, handles backward sk
   assert.equal(afterCooldown.allowed, true);
   assert.equal(afterCooldown.consecutive_bot_hops, 1);
 
-  // Malformed timestamps, policy bounds, or persisted state fail closed.
+  // Malformed timestamps, policy bounds, or inconsistent persisted state fail closed.
   for (const bad of [
     {state: null, sender_kind: "bot", message_id: "om_1", now: "2026-12-05"},
     {state: null, sender_kind: "bot", message_id: "om_1", now: "2026-12-05T24:00:00Z"},
@@ -238,6 +358,19 @@ test("bot loop guard decays stale streaks, expires cooldown, handles backward sk
     {state: null, sender_kind: "bot", message_id: "", now: "2026-12-05T10:00:00Z"},
     {state: null, sender_kind: "bot", message_id: "om_1", now: "2026-12-05T10:00:00Z", max_bot_hops: 0},
     {state: {schema_version: "wrong"}, sender_kind: "bot", message_id: "om_1", now: "2026-12-05T10:00:00Z"},
+    {
+      state: {
+        schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
+        consecutive_bot_hops: 2,
+        last_bot_hop_at: null,
+        cooldown_until: null,
+        counted_message_ids: [],
+        last_human_at: null,
+      },
+      sender_kind: "bot",
+      message_id: "om_1",
+      now: "2026-12-05T10:00:00Z",
+    },
     {
       state: {
         schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,

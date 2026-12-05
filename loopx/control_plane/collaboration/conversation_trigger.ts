@@ -1,6 +1,6 @@
 /** Admission from provider-verified addressing evidence. Capture alone never
  * grants a turn; cross-bot loop bounds preserve single-hop worker→steward
- * mentions while breaking unbounded bot-to-bot ping-pong loops. */
+ * mentions while breaking rapid multi-hop bot-to-bot ping-pong bursts. */
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -12,16 +12,40 @@ export const DEFAULT_BOT_COOLDOWN_SECONDS = 300;
 const MAX_BOT_HOPS_LIMIT = 10;
 const MAX_WINDOW_OR_COOLDOWN_SECONDS = 3600;
 const MAX_COUNTED_MESSAGE_IDS = 16;
+const MAX_DECISION_HISTORY = 64;
+const MAX_HUMAN_RESET_IDS = 64;
 const EXPLICIT_ISO_TIME_AND_OFFSET =
   /[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|z|[+-]\d{2}(?::?\d{2})?)$/u;
+
+type BotLoopDisposition = "admitted" | "bot_loop_hop_limit" | "bot_loop_cooldown";
+
+type BotLoopDecisionEntry = {
+  key: string;
+  disposition: BotLoopDisposition;
+  decided_at: string;
+};
 
 type BotLoopGuardState = {
   schema_version: string;
   consecutive_bot_hops: number;
   last_bot_hop_at: string | null;
+  last_bot_hop_event_at: string | null;
   cooldown_until: string | null;
   counted_message_ids: string[];
+  decisions: BotLoopDecisionEntry[];
+  processed_human_reset_ids: string[];
   last_human_at: string | null;
+  last_human_event_at: string | null;
+  last_observed_at: string | null;
+};
+
+type NormalizedState = {
+  state: BotLoopGuardState;
+  lastBotHopMs: number | null;
+  lastBotHopEventMs: number | null;
+  cooldownUntilMs: number | null;
+  lastHumanEventMs: number | null;
+  lastObservedMs: number | null;
 };
 
 function requireIsoTimestampMs(value: unknown, label: string): {iso: string; ms: number} {
@@ -54,23 +78,74 @@ function requireBoundedInt(
   return value;
 }
 
-function normalizeBotLoopGuardState(raw: unknown): {
-  state: BotLoopGuardState;
-  lastBotHopMs: number | null;
-  cooldownUntilMs: number | null;
-} {
+function normalizeIdList(raw: unknown, maxLen: number, label: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > maxLen) {
+    throw new EffectRuntimeRequestError(`bot loop guard ${label} is invalid`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim() || item.length > 260) {
+      throw new EffectRuntimeRequestError(`bot loop guard ${label} entry is invalid`);
+    }
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+function normalizeDecisions(raw: unknown): BotLoopDecisionEntry[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_DECISION_HISTORY) {
+    throw new EffectRuntimeRequestError("bot loop guard decisions is invalid");
+  }
+  const out: BotLoopDecisionEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new EffectRuntimeRequestError("bot loop guard decisions entry must be an object");
+    }
+    const row = item as JsonObject;
+    const key = typeof row.key === "string" ? row.key.trim() : "";
+    const disposition = row.disposition;
+    if (
+      !key
+      || key.length > 260
+      || (disposition !== "admitted"
+        && disposition !== "bot_loop_hop_limit"
+        && disposition !== "bot_loop_cooldown")
+    ) {
+      throw new EffectRuntimeRequestError("bot loop guard decisions entry is invalid");
+    }
+    const decidedAt = requireIsoTimestampMs(row.decided_at, "decisions.decided_at");
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({key, disposition, decided_at: decidedAt.iso});
+    }
+  }
+  return out;
+}
+
+function normalizeBotLoopGuardState(raw: unknown): NormalizedState {
   if (raw === null || raw === undefined) {
     return {
       state: {
         schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
         consecutive_bot_hops: 0,
         last_bot_hop_at: null,
+        last_bot_hop_event_at: null,
         cooldown_until: null,
         counted_message_ids: [],
+        decisions: [],
+        processed_human_reset_ids: [],
         last_human_at: null,
+        last_human_event_at: null,
+        last_observed_at: null,
       },
       lastBotHopMs: null,
+      lastBotHopEventMs: null,
       cooldownUntilMs: null,
+      lastHumanEventMs: null,
+      lastObservedMs: null,
     };
   }
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -85,31 +160,62 @@ function normalizeBotLoopGuardState(raw: unknown): {
     throw new EffectRuntimeRequestError("bot loop guard consecutive_bot_hops is invalid");
   }
   const lastBotHop = optionalIsoTimestampMs(obj.last_bot_hop_at, "last_bot_hop_at");
+  if (hops > 0 && lastBotHop === null) {
+    throw new EffectRuntimeRequestError("bot loop guard consecutive_bot_hops requires last_bot_hop_at");
+  }
+  const lastBotHopEvent = optionalIsoTimestampMs(obj.last_bot_hop_event_at, "last_bot_hop_event_at");
   const cooldownUntil = optionalIsoTimestampMs(obj.cooldown_until, "cooldown_until");
   const lastHuman = optionalIsoTimestampMs(obj.last_human_at, "last_human_at");
-  const rawIds = obj.counted_message_ids;
-  if (!Array.isArray(rawIds) || rawIds.length > MAX_COUNTED_MESSAGE_IDS) {
+  const lastHumanEvent = optionalIsoTimestampMs(obj.last_human_event_at, "last_human_event_at");
+  const lastObserved = optionalIsoTimestampMs(obj.last_observed_at, "last_observed_at");
+  if (!Array.isArray(obj.counted_message_ids)) {
     throw new EffectRuntimeRequestError("bot loop guard counted_message_ids is invalid");
   }
-  const countedIds: string[] = [];
-  for (const item of rawIds) {
-    if (typeof item !== "string" || !item.trim() || item.length > 200) {
-      throw new EffectRuntimeRequestError("bot loop guard counted_message_ids entry is invalid");
-    }
-    if (!countedIds.includes(item)) countedIds.push(item);
-  }
+  const countedIds = normalizeIdList(
+    obj.counted_message_ids, MAX_COUNTED_MESSAGE_IDS, "counted_message_ids",
+  );
+  const decisions = normalizeDecisions(obj.decisions);
+  const humanResetIds = normalizeIdList(
+    obj.processed_human_reset_ids, MAX_HUMAN_RESET_IDS, "processed_human_reset_ids",
+  );
   return {
     state: {
       schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
       consecutive_bot_hops: hops,
       last_bot_hop_at: lastBotHop?.iso ?? null,
+      last_bot_hop_event_at: lastBotHopEvent?.iso ?? null,
       cooldown_until: cooldownUntil?.iso ?? null,
       counted_message_ids: countedIds,
+      decisions,
+      processed_human_reset_ids: humanResetIds,
       last_human_at: lastHuman?.iso ?? null,
+      last_human_event_at: lastHumanEvent?.iso ?? null,
+      last_observed_at: lastObserved?.iso ?? null,
     },
     lastBotHopMs: lastBotHop?.ms ?? null,
+    lastBotHopEventMs: lastBotHopEvent?.ms ?? null,
     cooldownUntilMs: cooldownUntil?.ms ?? null,
+    lastHumanEventMs: lastHumanEvent?.ms ?? null,
+    lastObservedMs: lastObserved?.ms ?? null,
   };
+}
+
+function appendDecision(
+  decisions: BotLoopDecisionEntry[],
+  entry: BotLoopDecisionEntry,
+): BotLoopDecisionEntry[] {
+  const filtered = decisions.filter(item => item.key !== entry.key);
+  return [...filtered, entry].slice(-MAX_DECISION_HISTORY);
+}
+
+function maxTimestampIso(
+  existingIso: string | null,
+  existingMs: number | null,
+  candidate: {iso: string; ms: number} | null,
+): string | null {
+  if (candidate === null) return existingIso;
+  if (existingMs === null || candidate.ms >= existingMs) return candidate.iso;
+  return existingIso;
 }
 
 export function resolveConversationTrigger(input: JsonObject): JsonObject {
@@ -146,11 +252,13 @@ export function resolveConversationTrigger(input: JsonObject): JsonObject {
   return {mode, authorized, reason};
 }
 
-/** Pure state transition for per-conversation cross-bot hop and cooldown guards.
+/** Pure state transition for per-conversation fast-burst cross-bot hop and
+ * cooldown guards.
  *
  * Provider adapters own private state persistence and locking; this function
- * owns eligibility, idempotent replay, window decay, cooldown activation, and
- * verified human reset rules.
+ * owns eligibility, durable per-recipient admission/rejection replay stability,
+ * window decay, cooldown activation, monotonic time watermarks, and
+ * deduplicated verified human reset rules.
  */
 export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject {
   const senderKind = input.sender_kind;
@@ -161,7 +269,20 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
   if (!messageId || messageId.length > 200) {
     throw new EffectRuntimeRequestError("bot loop guard message_id must be a bounded non-empty string");
   }
+  const recipientKey =
+    input.recipient_key === undefined || input.recipient_key === null
+      ? ""
+      : typeof input.recipient_key === "string"
+        ? input.recipient_key.trim()
+        : (() => {
+            throw new EffectRuntimeRequestError("bot loop guard recipient_key must be a string");
+          })();
+  if (recipientKey.length > 50) {
+    throw new EffectRuntimeRequestError("bot loop guard recipient_key exceeds length limit");
+  }
+  const decisionKey = recipientKey ? `${recipientKey}:${messageId}` : messageId;
   const now = requireIsoTimestampMs(input.now, "now");
+  const eventAt = optionalIsoTimestampMs(input.event_at, "event_at");
   const maxBotHops = requireBoundedInt(
     input.max_bot_hops, DEFAULT_MAX_BOT_HOPS, 1, MAX_BOT_HOPS_LIMIT, "max_bot_hops",
   );
@@ -179,7 +300,14 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
     MAX_WINDOW_OR_COOLDOWN_SECONDS,
     "cooldown_seconds",
   );
-  const {state, lastBotHopMs, cooldownUntilMs} = normalizeBotLoopGuardState(input.state);
+  const {
+    state,
+    lastBotHopMs,
+    lastBotHopEventMs,
+    cooldownUntilMs,
+    lastHumanEventMs,
+    lastObservedMs,
+  } = normalizeBotLoopGuardState(input.state);
 
   if (input.historical === true) {
     return {
@@ -193,18 +321,54 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
     };
   }
 
+  // Never let a slightly skewed clock move persisted timestamps backward.
+  const effectiveNowMs = lastObservedMs !== null ? Math.max(now.ms, lastObservedMs) : now.ms;
+  const effectiveNowIso = new Date(effectiveNowMs).toISOString();
+
   if (senderKind === "human") {
-    const hadActivity =
-      state.consecutive_bot_hops > 0
-      || state.cooldown_until !== null
-      || state.counted_message_ids.length > 0;
+    if (state.processed_human_reset_ids.includes(messageId)) {
+      return {
+        allowed: true,
+        reason: "human_reset_replayed",
+        bot_loop_hop_limit_reached: false,
+        bot_loop_cooldown_active: false,
+        consecutive_bot_hops: state.consecutive_bot_hops,
+        mutated: false,
+        state,
+      };
+    }
+    const olderThanLatestBotEvent =
+      eventAt !== null && lastBotHopEventMs !== null && eventAt.ms < lastBotHopEventMs;
+    const olderThanLatestHumanEvent =
+      eventAt !== null && lastHumanEventMs !== null && eventAt.ms < lastHumanEventMs;
+    if (olderThanLatestBotEvent || olderThanLatestHumanEvent) {
+      return {
+        allowed: true,
+        reason: "stale_human_event",
+        bot_loop_hop_limit_reached: false,
+        bot_loop_cooldown_active: false,
+        consecutive_bot_hops: state.consecutive_bot_hops,
+        mutated: false,
+        state,
+      };
+    }
+    const nextResetIds = [...state.processed_human_reset_ids, messageId].slice(
+      -MAX_HUMAN_RESET_IDS,
+    );
     const nextState: BotLoopGuardState = {
       schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
       consecutive_bot_hops: 0,
       last_bot_hop_at: state.last_bot_hop_at,
+      last_bot_hop_event_at: state.last_bot_hop_event_at,
       cooldown_until: null,
-      counted_message_ids: [],
-      last_human_at: now.iso,
+      // Keep durable per-recipient bot decisions so previously rejected/admitted
+      // bot messages keep stable dispositions even after a human reset.
+      counted_message_ids: state.counted_message_ids,
+      decisions: state.decisions,
+      processed_human_reset_ids: nextResetIds,
+      last_human_at: effectiveNowIso,
+      last_human_event_at: maxTimestampIso(state.last_human_event_at, lastHumanEventMs, eventAt),
+      last_observed_at: effectiveNowIso,
     };
     return {
       allowed: true,
@@ -212,7 +376,7 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
       bot_loop_hop_limit_reached: false,
       bot_loop_cooldown_active: false,
       consecutive_bot_hops: 0,
-      mutated: input.state !== null && input.state !== undefined && hadActivity,
+      mutated: true,
       state: nextState,
     };
   }
@@ -229,8 +393,32 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
     };
   }
 
-  // senderKind === "bot": replay of an already-admitted message is idempotent.
-  if (state.counted_message_ids.includes(messageId)) {
+  // senderKind === "bot": replay of any previously decided message for this
+  // receiving binding is strictly stable (both admissions and rejections).
+  const priorDecision = state.decisions.find(item => item.key === decisionKey);
+  if (priorDecision !== undefined) {
+    if (priorDecision.disposition === "admitted") {
+      return {
+        allowed: true,
+        reason: "replayed_admitted_hop",
+        bot_loop_hop_limit_reached: false,
+        bot_loop_cooldown_active: false,
+        consecutive_bot_hops: state.consecutive_bot_hops,
+        mutated: false,
+        state,
+      };
+    }
+    return {
+      allowed: false,
+      reason: priorDecision.disposition,
+      bot_loop_hop_limit_reached: priorDecision.disposition === "bot_loop_hop_limit",
+      bot_loop_cooldown_active: priorDecision.disposition === "bot_loop_cooldown",
+      consecutive_bot_hops: state.consecutive_bot_hops,
+      mutated: false,
+      state,
+    };
+  }
+  if (state.decisions.length === 0 && state.counted_message_ids.includes(decisionKey)) {
     return {
       allowed: true,
       reason: "replayed_admitted_hop",
@@ -242,32 +430,44 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
     };
   }
 
-  if (cooldownUntilMs !== null && now.ms < cooldownUntilMs) {
+  if (cooldownUntilMs !== null && effectiveNowMs < cooldownUntilMs) {
+    const nextState: BotLoopGuardState = {
+      ...state,
+      decisions: appendDecision(state.decisions, {
+        key: decisionKey,
+        disposition: "bot_loop_cooldown",
+        decided_at: effectiveNowIso,
+      }),
+      last_observed_at: effectiveNowIso,
+    };
     return {
       allowed: false,
       reason: "bot_loop_cooldown",
       bot_loop_hop_limit_reached: false,
       bot_loop_cooldown_active: true,
       consecutive_bot_hops: state.consecutive_bot_hops,
-      mutated: false,
-      state,
+      mutated: true,
+      state: nextState,
     };
   }
 
-  const cooldownExpired = cooldownUntilMs !== null && now.ms >= cooldownUntilMs;
+  const cooldownExpired = cooldownUntilMs !== null && effectiveNowMs >= cooldownUntilMs;
   const windowExpired =
-    lastBotHopMs === null || (now.ms - lastBotHopMs) > hopWindowSeconds * 1000;
+    lastBotHopMs === null || (effectiveNowMs - lastBotHopMs) > hopWindowSeconds * 1000;
   const effectiveHops = cooldownExpired || windowExpired ? 0 : state.consecutive_bot_hops;
 
   if (effectiveHops >= maxBotHops) {
-    const cooldownUntil = new Date(now.ms + cooldownSeconds * 1000).toISOString();
+    const cooldownUntil = new Date(effectiveNowMs + cooldownSeconds * 1000).toISOString();
     const nextState: BotLoopGuardState = {
-      schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
+      ...state,
       consecutive_bot_hops: effectiveHops,
-      last_bot_hop_at: state.last_bot_hop_at,
       cooldown_until: cooldownUntil,
-      counted_message_ids: state.counted_message_ids,
-      last_human_at: state.last_human_at,
+      decisions: appendDecision(state.decisions, {
+        key: decisionKey,
+        disposition: "bot_loop_hop_limit",
+        decided_at: effectiveNowIso,
+      }),
+      last_observed_at: effectiveNowIso,
     };
     return {
       allowed: false,
@@ -281,14 +481,24 @@ export function evaluateConversationBotLoopGuard(input: JsonObject): JsonObject 
   }
 
   const nextHops = effectiveHops + 1;
-  const nextIds = [...state.counted_message_ids, messageId].slice(-MAX_COUNTED_MESSAGE_IDS);
+  const nextIds = [...state.counted_message_ids.filter(id => id !== decisionKey), decisionKey]
+    .slice(-MAX_COUNTED_MESSAGE_IDS);
   const nextState: BotLoopGuardState = {
     schema_version: BOT_LOOP_GUARD_SCHEMA_VERSION,
     consecutive_bot_hops: nextHops,
-    last_bot_hop_at: now.iso,
+    last_bot_hop_at: effectiveNowIso,
+    last_bot_hop_event_at: maxTimestampIso(state.last_bot_hop_event_at, lastBotHopEventMs, eventAt),
     cooldown_until: null,
     counted_message_ids: nextIds,
+    decisions: appendDecision(state.decisions, {
+      key: decisionKey,
+      disposition: "admitted",
+      decided_at: effectiveNowIso,
+    }),
+    processed_human_reset_ids: state.processed_human_reset_ids,
     last_human_at: state.last_human_at,
+    last_human_event_at: state.last_human_event_at,
+    last_observed_at: effectiveNowIso,
   };
   return {
     allowed: true,

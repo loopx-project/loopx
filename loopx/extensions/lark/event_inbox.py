@@ -478,6 +478,15 @@ def _event_from_payload(
         # unless recovery promotes it before any completion receipt exists.
         event["worker_co_addressed"] = True
         event["addressed_to_bot"] = False
+    if payload.get("bot_loop_guarded") is True:
+        # Keep provider mention counts for provenance, while recording that the
+        # cross-bot loop guard downgraded this manager item to non-authoritative
+        # context so subsequent authorized Turns can read it without reply urgency.
+        event["bot_loop_guarded"] = True
+        guard_reason = str(payload.get("bot_loop_guard_reason") or "").strip()
+        if guard_reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}:
+            event["bot_loop_guard_reason"] = guard_reason
+        event["addressed_to_bot"] = False
     return event
 
 
@@ -536,6 +545,7 @@ def _event_attention_kind(
     if (
         event.get("historical_context_only") is True
         or event.get("worker_co_addressed") is True
+        or event.get("bot_loop_guarded") is True
     ):
         return None
     normalized = dict(event)
@@ -1272,6 +1282,26 @@ def lark_event_inbox_contains_text(
         if path.name != "processed.json"
         if (event := _event_from_file(path)) is not None
     )
+
+
+def is_lark_event_inbox_processed(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+) -> bool:
+    """Return True when ``message_id`` already has a processed ACK receipt."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return False
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return False
+    return message_id in _load_processed(inbox / "processed.json")
 
 
 def acknowledge_lark_event_inbox(

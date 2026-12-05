@@ -13,9 +13,13 @@ import pytest
 
 from loopx.extensions.lark import goal_topic_runtime as runtime
 from loopx.extensions.lark.bot_loop_guard import (
-    BOT_LOOP_STATE_DIR,
     bot_loop_state_path,
     evaluate_lark_bot_loop_guard,
+    resolve_bot_loop_thread_scope,
+)
+from loopx.extensions.lark.event_inbox import (
+    is_lark_event_inbox_processed,
+    project_lark_event_inbox_urgency,
 )
 from loopx.extensions.lark.goal_channel_contracts import (
     LarkTopicEventDecisionReason,
@@ -221,6 +225,8 @@ def _event(
     mentions: list[dict[str, str]],
     content: str,
     root_id: str = "",
+    thread_id: str = "",
+    create_time: str | None = None,
     historical: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -230,11 +236,13 @@ def _event(
         "sender_type": sender_type,
         "sender_id": sender_id,
         "mentions": mentions,
-        "create_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "create_time": create_time or datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "content": content,
     }
     if root_id:
         payload["root_id"] = root_id
+    if thread_id:
+        payload["thread_id"] = thread_id
     if historical:
         payload["historical_context_only"] = True
     return payload
@@ -250,16 +258,40 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     monkeypatch.setattr(runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True})
 
     answers: list[str] = []
+    observed_context_materials: list[list[dict[str, Any]]] = []
     replies: dict[str, Any] = {}
 
     def answer(route: dict[str, Any], text: str) -> dict[str, Any]:
         answers.append(f"{route.get('conversation_kind', 'worker')}:{text}")
+        observed_context_materials.append(list(route.get("context_materials") or []))
         return {
             "response_text": f"Ack turn {len(answers)}",
             "effect_receipt": runtime._session_turn_effect(route),
         }
 
     runner = _reply_runner(replies)
+    t_base = datetime.now(UTC) - timedelta(seconds=30)
+
+    # Initial human message H0 before bot hops (later replayed to verify old human
+    # redelivery cannot clear a newer cooldown).
+    h0_event = _event(
+        message_id="om_human_initial_0",
+        sender_type="user",
+        sender_id="ou_owner_human",
+        mentions=[],
+        content="Kick off the review workflow.",
+        root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+    )
+    h0_res = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=h0_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert h0_res["status"] == "context_only_captured"
 
     # Hop 1: Worker Bot mentions Steward (intended worker -> steward entry point).
     hop1_event = _event(
@@ -269,6 +301,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
         content="@LoopX Steward gate ready for owner review",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
     )
     hop1 = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -289,6 +322,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[{"id": WORKER_APP_ID, "name": "LoopX Worker"}],
         content="@LoopX Worker please verify artifact hash",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
     )
     hop2 = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -302,7 +336,8 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert len(answers) == 2
 
     # Hop 3: Worker Bot bounces back to Steward -> trips bot_loop_hop_limit!
-    # Manager safely captures context_only with ZERO model invocation and ZERO reply.
+    # Manager persists bot_loop_guarded=True so the event stays readable in the
+    # next authorized Turn's context_materials without reply-due urgency.
     hop3_event = _event(
         message_id="om_worker_to_steward_3",
         sender_type="app",
@@ -310,6 +345,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
         content="@LoopX Steward ping pong 3",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=15)).isoformat().replace("+00:00", "Z"),
     )
     hop3 = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -326,7 +362,25 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert hop3["external_write_performed"] is False
     assert len(answers) == 2
 
-    # Hop 4 (Manager side): Subsequent bot mention during cooldown -> bot_loop_cooldown.
+    # Manager urgency projector must NOT treat loop-guarded hop3 as reply_due.
+    manager_urgency = project_lark_event_inbox_urgency(
+        project=runtime_root, config_path=Path(str(hop3["inbox_config_ref"]))
+    )
+    assert manager_urgency["reply_due"] is False
+    assert manager_urgency["attention_required_count"] == 0
+
+    # Replaying old human message H0 must NOT clear the active cooldown!
+    h0_replay = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=h0_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert h0_replay["status"] == "context_only_already_captured"
+
+    # Hop 4 (Manager side): Subsequent bot mention during cooldown -> STILL bot_loop_cooldown.
     hop4_event = _event(
         message_id="om_worker_to_steward_4",
         sender_type="app",
@@ -334,6 +388,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
         content="@LoopX Steward ping pong 4",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=20)).isoformat().replace("+00:00", "Z"),
     )
     hop4 = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -348,7 +403,8 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert hop4["model_invoked"] is False
     assert len(answers) == 2
 
-    # Hop 4b (Worker side): Steward mentioning Worker during cooldown -> ignored.
+    # Hop 4b (Worker side): Steward mentioning Worker during cooldown -> ignored AND
+    # durably acknowledged in processed.json so ProfileTopicIntake.finish() unlinks it.
     hop4_worker_event = _event(
         message_id="om_steward_to_worker_4b",
         sender_type="app",
@@ -356,6 +412,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[{"id": WORKER_APP_ID, "name": "LoopX Worker"}],
         content="@LoopX Worker still bouncing",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=21)).isoformat().replace("+00:00", "Z"),
     )
     hop4_worker = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -369,6 +426,11 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert hop4_worker["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
     assert hop4_worker["model_invoked"] is False
     assert len(answers) == 2
+    assert is_lark_event_inbox_processed(
+        project=runtime_root,
+        config_path=Path(str(hop2["inbox_config_ref"])),
+        message_id="om_steward_to_worker_4b",
+    )
 
     # Public return packets must never leak raw chat, message, or sender identifiers.
     serialized_public = json.dumps([hop3, hop4, hop4_worker])
@@ -389,6 +451,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[],
         content="old message from backfill",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=22)).isoformat().replace("+00:00", "Z"),
         historical=True,
     )
     hist_res = runtime.process_lark_goal_topic_event(
@@ -410,6 +473,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
             mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
             content="@LoopX Steward still in cooldown",
             root_id=TOPIC_ROOT_A,
+            create_time=(t_base + timedelta(seconds=23)).isoformat().replace("+00:00", "Z"),
         ),
         runtime_root=runtime_root,
         answer=answer,
@@ -417,7 +481,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     )
     assert still_blocked["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
 
-    # Live verified human message in the same thread (even unaddressed context_only) resets the guard!
+    # New live verified human message H1 resets the guard!
     human_event = _event(
         message_id="om_human_reset_1",
         sender_type="user",
@@ -425,6 +489,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
         mentions=[],
         content="Okay I reviewed both outputs, proceed with step 2.",
         root_id=TOPIC_ROOT_A,
+        create_time=(t_base + timedelta(seconds=25)).isoformat().replace("+00:00", "Z"),
     )
     human_res = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
@@ -436,7 +501,21 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     )
     assert human_res["status"] == "context_only_captured"
 
-    # Fresh worker -> steward mention after human reset is admitted immediately!
+    # Replaying previously rejected hop3 after human reset STILL keeps hop3 rejected!
+    hop3_replay = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=hop3_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop3_replay["status"] == "context_only_already_captured"
+    assert hop3_replay["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_HOP_LIMIT.value
+    assert len(answers) == 2
+
+    # Fresh worker -> steward mention after human reset is admitted immediately AND
+    # receives the loop-guarded hop3 message in its manager context_materials!
     after_reset = runtime.process_lark_goal_topic_event(
         target_payload=fixture["targets"],
         binding_payloads=fixture["manager_bindings"],
@@ -447,6 +526,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
             mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
             content="@LoopX Steward step 2 completed",
             root_id=TOPIC_ROOT_A,
+            create_time=(t_base + timedelta(seconds=28)).isoformat().replace("+00:00", "Z"),
         ),
         runtime_root=runtime_root,
         answer=answer,
@@ -454,101 +534,92 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     )
     assert after_reset["status"] == "replied_and_acknowledged", after_reset
     assert len(answers) == 3
+    last_context_ids = {item["message_id"] for item in observed_context_materials[-1]}
+    assert "om_worker_to_steward_3" in last_context_ids
+    assert "om_human_reset_1" in last_context_ids
 
 
-def test_bot_loop_guard_thread_isolation_corrupt_fail_closed_and_pure_human_zero_io(
+def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     tmp_path: Path,
 ) -> None:
-    """Separate threads stay isolated, corrupt state fails closed for bots, pure humans write nothing."""
+    """thread_id scopes stay isolated, non-UTF-8 corrupt state fails closed for bots and heals on human."""
 
     runtime_root = tmp_path / "runtime"
     t0 = datetime(2026, 12, 5, 10, 0, 0, tzinfo=UTC)
 
-    # 1. Pure human conversation creates zero state files on disk.
-    human_only = evaluate_lark_bot_loop_guard(
-        runtime_root,
-        event=_event(
-            message_id="om_human_only_1",
-            sender_type="user",
-            sender_id="ou_owner_human",
-            mentions=[],
-            content="hello",
-        ),
-        message_id="om_human_only_1",
-        turn_authorized=True,
-        now=t0,
-    )
-    assert human_only["allowed"] is True
-    assert not (runtime_root / BOT_LOOP_STATE_DIR).exists()
+    # 1. Separate thread_id values without root_id resolve to distinct scopes.
+    scope_alpha = resolve_bot_loop_thread_scope({"thread_id": "omt_alpha"})
+    scope_beta = resolve_bot_loop_thread_scope({"thread_id": "omt_beta"})
+    assert scope_alpha == "thread:omt_alpha"
+    assert scope_beta == "thread:omt_beta"
 
-    # 2. Trip cooldown in Topic A; Topic B remains unaffected.
     for idx in range(1, 3):
         res = evaluate_lark_bot_loop_guard(
             runtime_root,
             event=_event(
-                message_id=f"om_a_{idx}",
+                message_id=f"om_ta_{idx}",
                 sender_type="app",
                 sender_id=WORKER_APP_ID,
                 mentions=[],
                 content="hop",
-                root_id=TOPIC_ROOT_A,
+                thread_id="omt_alpha",
             ),
-            message_id=f"om_a_{idx}",
+            message_id=f"om_ta_{idx}",
             turn_authorized=True,
             now=t0 + timedelta(seconds=idx * 5),
         )
         assert res["allowed"] is True
 
-    tripped_a = evaluate_lark_bot_loop_guard(
+    tripped_alpha = evaluate_lark_bot_loop_guard(
         runtime_root,
         event=_event(
-            message_id="om_a_3",
+            message_id="om_ta_3",
             sender_type="app",
             sender_id=WORKER_APP_ID,
             mentions=[],
             content="hop 3",
-            root_id=TOPIC_ROOT_A,
+            thread_id="omt_alpha",
         ),
-        message_id="om_a_3",
+        message_id="om_ta_3",
         turn_authorized=True,
         now=t0 + timedelta(seconds=15),
     )
-    assert tripped_a["allowed"] is False
-    assert tripped_a["reason"] == "bot_loop_hop_limit"
+    assert tripped_alpha["allowed"] is False
+    assert tripped_alpha["reason"] == "bot_loop_hop_limit"
 
-    admitted_b = evaluate_lark_bot_loop_guard(
+    admitted_beta = evaluate_lark_bot_loop_guard(
         runtime_root,
         event=_event(
-            message_id="om_b_1",
+            message_id="om_tb_1",
             sender_type="app",
             sender_id=WORKER_APP_ID,
             mentions=[],
-            content="independent topic",
-            root_id=TOPIC_ROOT_B,
+            content="independent thread",
+            thread_id="omt_beta",
         ),
-        message_id="om_b_1",
+        message_id="om_tb_1",
         turn_authorized=True,
         now=t0 + timedelta(seconds=16),
     )
-    assert admitted_b["allowed"] is True
-    assert admitted_b["consecutive_bot_hops"] == 1
+    assert admitted_beta["allowed"] is True
+    assert admitted_beta["consecutive_bot_hops"] == 1
 
-    # 3. Corrupted private state fails closed for bots, but verified human resets cleanly.
-    path_b = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope=TOPIC_ROOT_B)
-    assert path_b is not None
-    path_b.write_text("{corrupt json", encoding="utf-8")
+    # 2. Non-UTF-8 binary corruption fails closed for bots (no UnicodeDecodeError) and heals on human.
+    path_beta = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope=scope_beta)
+    assert path_beta is not None
+    path_beta.write_bytes(b"\xff\xfe\x00invalid")
 
     corrupt_bot = evaluate_lark_bot_loop_guard(
         runtime_root,
         event=_event(
-            message_id="om_b_corrupt_bot",
+            message_id="om_tb_corrupt_bot",
             sender_type="app",
             sender_id=WORKER_APP_ID,
             mentions=[],
-            content="bot on corrupt state",
-            root_id=TOPIC_ROOT_B,
+            content="bot on binary corrupt state",
+            thread_id="omt_beta",
         ),
-        message_id="om_b_corrupt_bot",
+        message_id="om_tb_corrupt_bot",
         turn_authorized=True,
         now=t0 + timedelta(seconds=20),
     )
@@ -558,19 +629,20 @@ def test_bot_loop_guard_thread_isolation_corrupt_fail_closed_and_pure_human_zero
     recover_human = evaluate_lark_bot_loop_guard(
         runtime_root,
         event=_event(
-            message_id="om_b_human_recover",
+            message_id="om_tb_human_recover",
             sender_type="user",
             sender_id="ou_owner_human",
             mentions=[],
             content="human reset",
-            root_id=TOPIC_ROOT_B,
+            thread_id="omt_beta",
         ),
-        message_id="om_b_human_recover",
+        message_id="om_tb_human_recover",
         turn_authorized=True,
         now=t0 + timedelta(seconds=25),
     )
     assert recover_human["allowed"] is True
-    repaired = json.loads(path_b.read_text(encoding="utf-8"))
+    repaired = json.loads(path_beta.read_text(encoding="utf-8"))
     assert repaired["consecutive_bot_hops"] == 0
     assert repaired["cooldown_until"] is None
-    assert os.path.isfile(path_b)
+    assert "om_tb_human_recover" in repaired["processed_human_reset_ids"]
+    assert os.path.isfile(path_beta)

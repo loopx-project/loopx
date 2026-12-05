@@ -33,13 +33,17 @@ from ..external_connector_runtime import (
     build_external_event_response_receipt,
     decide_external_event_ack,
 )
-from .bot_loop_guard import evaluate_lark_bot_loop_guard as _evaluate_lark_bot_loop_guard
+from .bot_loop_guard import (
+    bot_loop_recipient_key as _bot_loop_recipient_key,
+    evaluate_lark_bot_loop_guard as _evaluate_lark_bot_loop_guard,
+)
 from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .event_inbox import (
     LarkTopicInput,
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
+    is_lark_event_inbox_processed,
     promote_lark_event_inbox_co_addressed_item,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN
@@ -1154,6 +1158,7 @@ def _process_lark_goal_topic_event(
         acknowledge_lark_event_inbox(project=root, config_path=config_path, message_ids=[source_message_id], execute=True)
         return {"ok": True, "status": "already_acknowledged", "goal_id": goal_id, "inbox_config_ref": config_ref}
 
+    recipient_key = _bot_loop_recipient_key(route)
     if manager:
         if existing_delivery is None:
             loop_guard = _evaluate_lark_bot_loop_guard(
@@ -1162,18 +1167,40 @@ def _process_lark_goal_topic_event(
                 message_id=source_message_id,
                 turn_authorized=authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED,
                 turn_trigger=_str_field(route, "turn_trigger", "addressed"),
+                recipient_key=recipient_key,
             )
             if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED and not loop_guard["allowed"]:
                 authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
                 trigger_reason = str(loop_guard["reason"])
+                canonical["bot_loop_guarded"] = True
+                canonical["bot_loop_guard_reason"] = trigger_reason
     else:
+        if is_lark_event_inbox_processed(
+            project=root, config_path=config_path, message_id=source_message_id
+        ):
+            return {
+                "ok": True,
+                "status": "already_acknowledged",
+                "goal_id": goal_id,
+                "inbox_config_ref": config_ref,
+            }
         loop_guard = _evaluate_lark_bot_loop_guard(
             shared_runtime_root,
             event=event,
             message_id=source_message_id,
             turn_authorized=True,
+            recipient_key=recipient_key,
         )
         if not loop_guard["allowed"]:
+            if ingress_mode != "async_inbox":
+                # Record terminal processed ACK so durable ProfileTopicIntake
+                # unlinks its started input file instead of stalling recovery.
+                acknowledge_lark_event_inbox(
+                    project=root,
+                    config_path=config_path,
+                    message_ids=[source_message_id],
+                    execute=True,
+                )
             return {
                 "ok": True,
                 "status": "ignored",

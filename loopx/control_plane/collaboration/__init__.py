@@ -22,6 +22,8 @@ def conversation_bot_loop_guard(
     sender_kind: str,
     message_id: str,
     now: str,
+    recipient_key: str | None = None,
+    event_at: str | None = None,
     historical: bool = False,
     max_bot_hops: int | None = None,
     hop_window_seconds: int | None = None,
@@ -34,6 +36,10 @@ def conversation_bot_loop_guard(
         "now": now,
         "historical": historical,
     }
+    if recipient_key is not None:
+        payload["recipient_key"] = recipient_key
+    if event_at is not None:
+        payload["event_at"] = event_at
     if max_bot_hops is not None:
         payload["max_bot_hops"] = max_bot_hops
     if hop_window_seconds is not None:
