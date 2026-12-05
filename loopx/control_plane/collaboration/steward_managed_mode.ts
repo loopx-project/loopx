@@ -899,11 +899,14 @@ export function admitStewardManagedTurn(params: JsonObject): JsonObject {
       // external-conversation isolation boundary.
       const knownSelfRegistration = current.binding.goal_scope === "all_registered"
         && scope.without_actor && current.session.manager_authorization_scope_id === scope.without_actor;
-      // A due report may enter only the existing context-preparation owner.
-      // It must discard old model context before strict execution admission;
-      // this phase never updates the saved scope hash or permits a model call.
+      // A due report or steward native follow-up may enter only the existing
+      // context-preparation owner. It must discard old model context before
+      // strict execution admission; this phase never updates the saved scope
+      // hash or permits a model call.
+      const supportsContextRebind = request.work_kind === "report"
+        || request.work_kind === "native_turn" || request.work_kind === undefined;
       rebindContext = !knownSelfRegistration && current.binding.goal_scope === "all_registered"
-        && request.work_kind === "report" && params.preparing_model_context === true;
+        && supportsContextRebind && params.preparing_model_context === true;
       if (!knownSelfRegistration && !observationOnly && !rebindContext) {
         throw new EffectRuntimeRequestError("the original portfolio changed beyond the prepared steward creation");
       }
