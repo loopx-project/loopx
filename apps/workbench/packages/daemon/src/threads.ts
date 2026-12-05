@@ -335,6 +335,7 @@ function isDirectory(path: string): boolean {
 export class ThreadManager {
   coordination?: CoordinationManager;
   borrowing?: import('./borrowing.js').BorrowingService;
+  mainConversationEnv?: (threadId: string) => Record<string, string> | undefined;
 
   /** Drop an idle process so runtime-only connection context takes effect on resume. */
   async refreshRuntime(id: string): Promise<void> {
@@ -3777,7 +3778,7 @@ export class ThreadManager {
     const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
-      coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id) },
+      coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id), ...this.mainConversationEnv?.(thread.id) },
       cwd: thread.cwd,
       resumeId: thread.agentSessionId ?? undefined,
       onSessionId: (id) => {

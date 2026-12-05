@@ -725,3 +725,9 @@ export const IconChevronRight = (p: { size?: number }) => (
     <path d="M9.5 6l6 6-6 6" />
   </Svg>
 );
+
+export const IconFilter = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M4 6h16M7 12h10M10 18h4" />
+  </Svg>
+);
