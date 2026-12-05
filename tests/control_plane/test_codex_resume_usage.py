@@ -220,15 +220,22 @@ def test_compaction_turn_and_subsequent_resumed_turns_preserve_billed_usage_and_
 
 @pytest.mark.parametrize("tamper", [
     None,
+    "embedded_full_record_consistent",
     "missing_last_ordinary_request",
     "missing_first_ordinary_request",
     "missing_compaction_request",
     "mismatched_compaction_response_id",
+    "embedded_latest_record_wrong_response_id",
+    "embedded_latest_record_wrong_session_id",
+    "embedded_latest_record_wrong_turn_id",
+    "embedded_latest_record_wrong_root_turn_id",
+    "embedded_latest_record_wrong_turn_usage",
+    "embedded_latest_record_wrong_thread_usage",
 ])
 def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
     tmp_path, indexed_rollout, tamper,
 ):
-    """A large compaction request must never mask a missing post-compaction ordinary token_usage_record."""
+    """A large compaction request must never mask a missing request or conflicting embedded compaction snapshot."""
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION)
     assert capture is not None
 
@@ -236,11 +243,27 @@ def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
     tc1 = _token_count_event((1800, 600, 115), (600, 300, 35))
     # Compaction request (500, 200, 30) is strictly larger than last ordinary request (120, 80, 10).
     r_comp = _request("m_compact", (500, 200, 30), (1100, 500, 65), (2300, 800, 145))
-    comp = _row("compacted", {
+    comp_payload = {
         "compaction_response_id": "m_wrong" if tamper == "mismatched_compaction_response_id" else "m_compact",
         "message": "",
         "replacement_history": [],
-    })
+    }
+    if tamper and tamper.startswith("embedded_"):
+        embedded = dict(r_comp["payload"])
+        if tamper == "embedded_latest_record_wrong_response_id":
+            embedded["response_id"] = "m_other"
+        elif tamper == "embedded_latest_record_wrong_session_id":
+            embedded["session_id"] = "other-session"
+        elif tamper == "embedded_latest_record_wrong_turn_id":
+            embedded["turn_id"] = "other-turn"
+        elif tamper == "embedded_latest_record_wrong_root_turn_id":
+            embedded["root_turn_id"] = "other-root-turn"
+        elif tamper == "embedded_latest_record_wrong_turn_usage":
+            embedded["turn_token_usage"] = _tokens(1101, 500, 65)
+        elif tamper == "embedded_latest_record_wrong_thread_usage":
+            embedded["thread_token_usage"] = _tokens(2301, 800, 145)
+        comp_payload["latest_token_usage_record"] = embedded
+    comp = _row("compacted", comp_payload)
     tc_comp = _token_count_event((1800, 600, 115), (0, 0, 0))
     r2 = _request("m2", (120, 80, 10), (1220, 580, 75), (2420, 880, 155))
     tc2 = _token_count_event((1920, 680, 125), (120, 80, 10))
@@ -270,7 +293,7 @@ def test_compaction_surplus_cannot_mask_missing_ordinary_or_compaction_request(
 
     terminal = {"input_tokens": 1920, "cache_tokens": 680, "output_tokens": 125, "model": "fixture-model"}
     observed = capture.read_attempt(PROMPT, terminal)
-    if tamper is None:
+    if tamper in (None, "embedded_full_record_consistent"):
         assert observed == {
             "input_tokens": 1220,
             "cache_tokens": 580,

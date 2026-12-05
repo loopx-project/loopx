@@ -166,12 +166,37 @@ def _reconcile_token_counts(
     return before if prev_total == terminal else None
 
 
+def _latest_record_matches_request(
+    latest_rec: object,
+    request_row: Mapping[str, Any],
+    *,
+    own: dict[str, int],
+    cumulative: dict[str, int],
+    observed_thread: dict[str, int],
+) -> bool:
+    if not isinstance(latest_rec, Mapping):
+        return False
+    for id_field in ("response_id", "session_id", "thread_id", "turn_id", "root_turn_id"):
+        if id_field in latest_rec and latest_rec[id_field] != request_row.get(id_field):
+            return False
+    for counter_field, expected in (
+        ("usage", own),
+        ("turn_token_usage", cumulative),
+        ("thread_token_usage", observed_thread),
+    ):
+        if counter_field in latest_rec:
+            observed = codex_usage_counts(latest_rec[counter_field])
+            if observed is None or "cache_tokens" not in observed or observed != expected:
+                return False
+    return True
+
+
 def _reconcile_stream_attribution(
     stream_events: list[tuple[str, Any]],
 ) -> dict[str, int] | None:
     """Pair every unique request 1-to-1 with either an ordinary token_count delta or a compacted record."""
     seen_responses: set[str] = set()
-    pending_request: tuple[str, dict[str, int]] | None = None
+    pending_request: tuple[str, dict[str, int], dict[str, int], dict[str, int], Mapping[str, Any]] | None = None
     prev_tc: tuple[dict[str, int], dict[str, int]] | None = None
     compaction_total = dict.fromkeys(_COUNTER_FIELDS, 0)
     for kind, value in stream_events:
@@ -183,26 +208,34 @@ def _reconcile_stream_attribution(
             if pending_request is not None:
                 return None
             own = codex_usage_counts(value.get("usage"))
-            if own is None or "cache_tokens" not in own or not (own["input_tokens"] or own["output_tokens"]):
+            cumulative = codex_usage_counts(value.get("turn_token_usage"))
+            observed_thread = codex_usage_counts(value.get("thread_token_usage"))
+            if (
+                own is None
+                or cumulative is None
+                or observed_thread is None
+                or any("cache_tokens" not in c for c in (own, cumulative, observed_thread))
+                or not (own["input_tokens"] or own["output_tokens"])
+            ):
                 return None
-            pending_request = (response_id, own)
+            pending_request = (response_id, own, cumulative, observed_thread, value)
         elif kind == "compacted":
             if pending_request is None or not isinstance(value, Mapping):
                 return None
+            req_id, req_own, req_cum, req_thread, req_row = pending_request
             comp_response_id = value.get("compaction_response_id")
             if comp_response_id is not None and (
                 not isinstance(comp_response_id, str)
                 or not comp_response_id
-                or comp_response_id != pending_request[0]
+                or comp_response_id != req_id
             ):
                 return None
             latest_rec = value.get("latest_token_usage_record")
-            if latest_rec is not None:
-                if not isinstance(latest_rec, Mapping) or latest_rec.get("response_id") not in (None, pending_request[0]):
-                    return None
-                if "usage" in latest_rec and codex_usage_counts(latest_rec.get("usage")) != pending_request[1]:
-                    return None
-            compaction_total = {key: compaction_total[key] + pending_request[1][key] for key in _COUNTER_FIELDS}
+            if latest_rec is not None and not _latest_record_matches_request(
+                latest_rec, req_row, own=req_own, cumulative=req_cum, observed_thread=req_thread
+            ):
+                return None
+            compaction_total = {key: compaction_total[key] + req_own[key] for key in _COUNTER_FIELDS}
             pending_request = None
         elif kind == "token_count":
             tot, last = value
