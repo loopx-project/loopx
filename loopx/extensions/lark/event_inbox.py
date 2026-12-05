@@ -897,17 +897,20 @@ def _material_review_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
-def inspect_material_review_capture_path(
+def _inspect_state_path(
     path: Path,
+    *,
+    directory: bool = False,
 ) -> Literal["readable", "missing", "unavailable"]:
-    """Inspect a captured Lark event path without following symlinks."""
-
+    """Inspect a local inbox state file or directory without following symlinks."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return "missing"
     except OSError:
         return "unavailable"
+    if directory:
+        return "readable" if stat.S_ISDIR(st.st_mode) else "unavailable"
     if not stat.S_ISREG(st.st_mode):
         return "unavailable"
     try:
@@ -916,6 +919,13 @@ def inspect_material_review_capture_path(
     except OSError:
         return "unavailable"
     return "readable"
+
+
+def inspect_material_review_capture_path(
+    path: Path,
+) -> Literal["readable", "missing", "unavailable"]:
+    """Inspect a captured Lark event path without following symlinks."""
+    return _inspect_state_path(path, directory=False)
 
 
 def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
@@ -943,8 +953,31 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
             raise ValueError("captured event identity unavailable")
         # The writer saves the decision before the ACK. Read the ACK first to avoid
         # treating a concurrent successful settlement as an ACK without a receipt.
-        processed = message in _load_processed(inbox / "processed.json", strict=True)
-        _, ledger = _material_review_ledger(inbox)
+        processed_path = inbox / "processed.json"
+        processed_state = _inspect_state_path(processed_path)
+        if processed_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        processed = (
+            False
+            if processed_state == "missing"
+            else message in _load_processed(processed_path, strict=True)
+        )
+        ledger_path = inbox / "material-review" / "receipts.json"
+        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
+        if ledger_dir_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        ledger_state = (
+            "missing"
+            if ledger_dir_state == "missing"
+            else _inspect_state_path(ledger_path)
+        )
+        if ledger_state == "unavailable":
+            return {**result, "ok": False, "status": "readback_unavailable"}
+        ledger: dict[str, Any] = (
+            {"schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION, "receipts": {}}
+            if ledger_state == "missing"
+            else _material_review_ledger(inbox)[1]
+        )
         if message in ledger["receipts"]:
             receipt = ledger["receipts"][message]
             if not isinstance(receipt, dict):

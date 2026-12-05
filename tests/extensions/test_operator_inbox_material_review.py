@@ -612,3 +612,70 @@ def test_read_material_disposition_tracks_event_and_never_acknowledges(tmp_path:
     assert lookup("om_material_text")["status"] == "processed_without_receipt"
     (inbox / "om_material_text.json").write_text("[]")
     assert lookup("om_material_text")["status"] == "readback_unavailable"
+
+
+def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.routed_inbox import read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    inbox = tmp_path / ".loopx/inbox/lark/material-review"
+
+    def lookup(message: str) -> dict:
+        return read_routed_material_review(
+            project=tmp_path, config_path=config, message_id=message
+        )
+
+    assert lookup("om_material_text")["status"] == "pending"
+
+    settled = _settle_informational_message(tmp_path, config, no_follow_up_reason="Recorded.")
+    receipt_path = inbox / "material-review/receipts.json"
+    processed_path = inbox / "processed.json"
+    receipt_bytes = receipt_path.read_bytes()
+    processed_bytes = processed_path.read_bytes()
+
+    # Stage ACK removal (ledger committed before ACK written): still reads original receipt.
+    processed_path.unlink()
+    committed = lookup("om_material_text")
+    assert committed["status"] == "committed"
+    assert committed["receipt"]["event_ref"] == settled["event_ref"]
+    assert committed["receipt"]["effect_kind"] == "no_follow_up"
+
+    # Point ledger at dangling target while ACK is staged: must fail closed (never pending).
+    receipt_path.unlink()
+    receipt_path.symlink_to(tmp_path / "missing-receipts-target.json")
+    dangling_ledger = lookup("om_material_text")
+    assert dangling_ledger["ok"] is False
+    assert dangling_ledger["status"] == "readback_unavailable"
+    assert "receipt" not in dangling_ledger
+
+    # Restore ACK while ledger remains dangling: must still report readback_unavailable
+    # (never processed_without_receipt).
+    processed_path.write_bytes(processed_bytes)
+    dangling_with_ack = lookup("om_material_text")
+    assert dangling_with_ack["ok"] is False
+    assert dangling_with_ack["status"] == "readback_unavailable"
+
+    # Non-regular ledger directory also fails closed.
+    receipt_path.unlink()
+    receipt_path.mkdir()
+    assert lookup("om_material_text")["status"] == "readback_unavailable"
+    receipt_path.rmdir()
+
+    # Restore original ledger: committed receipt summary is read back intact.
+    receipt_path.write_bytes(receipt_bytes)
+    assert lookup("om_material_text") == committed
+
+    # Dangling ACK file also fails closed instead of ignoring processed state.
+    processed_path.unlink()
+    processed_path.symlink_to(tmp_path / "missing-processed-target.json")
+    dangling_ack = lookup("om_material_text")
+    assert dangling_ack["ok"] is False
+    assert dangling_ack["status"] == "readback_unavailable"
+
+    # Restoring ACK brings back committed summary.
+    processed_path.unlink()
+    processed_path.write_bytes(processed_bytes)
+    assert lookup("om_material_text") == committed
