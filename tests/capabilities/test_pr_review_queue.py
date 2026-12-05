@@ -47,17 +47,22 @@ def _action_kind(item: dict[str, object]) -> str | None:
 
 
 @pytest.mark.parametrize("signal", [{"mergeability": "CONFLICTING"}, {"merge_state": "DIRTY"}])
-def test_conflict_waits_for_resolution_unless_exact_head_requested(signal):
-    item = _concluded_item(conclusion={"valid": False}) | signal
-    deferred = materialize_review_execution(item, fresh_audit_exact_heads=set())
-    assert deferred["review_plan"] is None and deferred["evidence_commands"] == []
-    assert "conflict" in deferred["review_goal"]
-    target = f"{item['number']}@{item['head_oid']}"
-    explicit = materialize_review_execution(item, fresh_audit_exact_heads={target})
-    assert explicit["review_action_kind"] == "review_pull_request_exact_head"
-    assert explicit["review_plan"] and explicit["evidence_commands"]
-    assert _action_kind(item | {"mergeability": "MERGEABLE", "merge_state": "BEHIND"}) == "review_pull_request_exact_head"
-    assert _action_kind(_concluded_item() | signal) == "qualify_pull_request_merge_readiness"
+@pytest.mark.parametrize(("decision", "kind"), [
+    ("REVIEW_REQUIRED", "review_pull_request_exact_head"),
+    ("CHANGES_REQUESTED", "rereview_pull_request_exact_head"),
+])
+def test_conflict_keeps_review_action_and_blocks_merge(signal, decision, kind):
+    from loopx.capabilities.pr_review_queue.merge_readiness import build_merge_readiness
+
+    item = _concluded_item(conclusion={"valid": False}, decision=decision) | signal
+    result = materialize_review_execution(item, fresh_audit_exact_heads=set())
+    assert result["review_action_kind"] == kind
+    assert result["review_plan"] and "gh pr diff 1 --patch" in result["evidence_commands"]
+    assert _action_kind(item | {"is_draft": True}) is None
+    readiness = build_merge_readiness(repository="owner/repo", expected_exact_head=f"1@{item['head_oid']}",
+                                     item=item, review_threads={}, source="fixture")
+    assert readiness["ready"] is False
+    assert "merge_state_requires_update" in readiness["blocking_reasons"]
 
 
 @pytest.mark.parametrize(("paths", "overrides", "effort"), [

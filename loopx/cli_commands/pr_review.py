@@ -186,7 +186,7 @@ def register_pr_review_command(
         metavar="NUMBER@HEAD_OID",
         help=(
             "Explicitly request a fresh evidence audit for one unchanged exact head "
-            "with a valid conclusion, independent review, or a deferred merge conflict. Repeatable."
+            "that already has a valid conclusion or independent review. Repeatable."
         ),
     )
     parser.add_argument(

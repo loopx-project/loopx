@@ -307,9 +307,9 @@ loopx --format json pr-review --repo owner/repo \
 The option is repeatable. A remote head mismatch fails closed. Use
 `--fresh-audit-exact-head` to explicitly request new evidence for a concluded
 or independently reviewed head.
-Open PRs with an observed merge conflict (GitHub `CONFLICTING` or `DIRTY`) stay visible while routine full reviews wait for conflict resolution. An explicit `--fresh-audit-exact-head` can request the review of that revision. Merge-readiness checks still report the conflict.
+Open, non-draft PRs with merge conflicts follow the ordinary review and re-review queue. Merge readiness reports the conflict until it is resolved.
 
-GitHub 明确报告冲突的开放 PR 保留在队列中。常规完整评审等冲突解除后继续，也可用 `--fresh-audit-exact-head` 明确要求审查该提交。合并检查仍会报告冲突。
+有合并冲突的开放非草稿 PR 照常进入评审与复审。合并就绪检查会持续报告冲突，直至冲突解决。
 
 An actionable review plan can suggest a starting reasoning effort. Small, complete
 prose-only diffs under `docs/` can suggest `medium`. A high regression-risk estimate

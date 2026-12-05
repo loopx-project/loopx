@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from .readiness_observation import (
-    has_merge_conflict,
     readiness_material_fingerprint,
     readiness_material_state,
 )
@@ -98,7 +97,7 @@ def build_merge_readiness(
 
     merge_state = _text(item.get("merge_state")).upper()
     mergeability = _text(item.get("mergeability")).upper()
-    if has_merge_conflict(item) or merge_state == "DRAFT":
+    if mergeability == "CONFLICTING" or merge_state in {"DIRTY", "DRAFT"}:
         blockers.append("merge_state_requires_update")
     elif merge_state == "BEHIND" and mergeability != "MERGEABLE":
         blockers.append("merge_state_unverified")

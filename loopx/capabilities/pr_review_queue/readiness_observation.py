@@ -25,13 +25,6 @@ MAX_OBSERVATIONS = 200
 EXACT_HEAD_PATTERN = re.compile(r"^[1-9][0-9]*@[0-9a-f]{40}$")
 
 
-def has_merge_conflict(item: Mapping[str, Any]) -> bool:
-    return (
-        str(item.get("mergeability") or "").upper() == "CONFLICTING"
-        or str(item.get("merge_state") or "").upper() == "DIRTY"
-    )
-
-
 def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 

@@ -628,6 +628,9 @@ def test_rebase_boundary_requires_matching_trees_and_effective_prior_approval(tm
     assert proof["head_tree_oid"] == git("rev-parse", "HEAD^{tree}")
     assert observe(base, head, [opinion(), opinion("DISMISSED", identity=2)]) is None
     assert observe(base, head, [opinion(), opinion("CHANGES_REQUESTED", "other", 2)]) is None
+    dissent = [opinion(), opinion("CHANGES_REQUESTED", "other", 2), opinion("COMMENTED", "other", 3)]
+    assert observe(base, head, dissent) is None
+    assert observe(base, head, [*dissent, opinion("DISMISSED", "other", 4)]) is not None
     assert observe(base, head, [opinion(reviewer="author")]) is None
     assert observe(base, head, complete=False) is None
     assert observe(base, head, source="fixture") is None

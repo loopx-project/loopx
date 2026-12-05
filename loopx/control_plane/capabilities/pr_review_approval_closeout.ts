@@ -41,7 +41,7 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
  * Dismissal retires only that actor. */
 function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   complete: boolean, author: string | null, head: string, includeCoverage: boolean,
-  headCommitTime: number): JsonObject {
+  headCommitTime: number, hasEffectiveDissent: boolean): JsonObject {
   if (!complete || !author) return {};
   const latest = new Map<string, ProviderOpinion>();
   const submitted: ProviderOpinion[] | null = includeCoverage ? [] : null;
@@ -102,7 +102,7 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     grants_approval: false, grants_merge_authority: false,
   };
   // A previous opinion can identify evidence for a comparison, never current coverage.
-  if (!selected && !currentOpinions.some(row => row.state === "CHANGES_REQUESTED")) {
+  if (!selected && !hasEffectiveDissent) {
     const prior = currentOpinions.filter(row => repositoryReviewer(row)
       && row.state === "APPROVED" && row.head !== head)
       .sort((a, b) => b.time - a.time || b.id - a.id)[0];
@@ -179,13 +179,14 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
     .sort((a, b) => b.time - a.time || b.id - a.id);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
-  const selected = effective.find(row => row.head === head && (row.state === "CHANGES_REQUESTED"
-    || conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES"))
+  const requestsChanges = (row: ProviderOpinion) => row.state === "CHANGES_REQUESTED"
+    || row.conclusion.valid === true && row.conclusion.verdict === "REQUEST_CHANGES";
+  const selected = effective.find(row => row.head === head && requestsChanges(row))
     ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
     ?? effective[0] ?? reviews[0];
   return {index: history.length - selected.id,
     ...independentReviewEvidence(reviews, request.reviews_complete === true, author, head,
-      request.include_independent_coverage === true, headCommitTime)};
+      request.include_independent_coverage === true, headCommitTime, effective.some(requestsChanges))};
 }
 
 export function planPrReviewApprovalCloseout(value: unknown): JsonObject {

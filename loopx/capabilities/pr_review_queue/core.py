@@ -6,7 +6,6 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .readiness_observation import has_merge_conflict
 from .scheduling import (
     DEFAULT_REVIEW_PRIORITY,
     PullRequestReviewPriority,
@@ -247,12 +246,10 @@ def _candidate_action(item: Mapping[str, Any]) -> tuple[str, str] | None:
             "P0" if action_kind == "rereview_pull_request_exact_head" else "P1",
         )
     decision = _upper(item.get("review_decision"))
-    if decision == "APPROVED":
-        return "qualify_pull_request_merge_readiness", "P1"
-    if has_merge_conflict(item):
-        return None
     if decision == "CHANGES_REQUESTED":
         return "rereview_pull_request_exact_head", "P0"
+    if decision == "APPROVED":
+        return "qualify_pull_request_merge_readiness", "P1"
     return "review_pull_request_exact_head", "P1"
 
 
