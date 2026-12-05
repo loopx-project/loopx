@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from loopx.cli import main
+from loopx.capabilities.project_skill_delivery import (
+    install_project_skill,
+    inspect_project_skill,
+    uninstall_project_skill,
+)
+from loopx.capabilities.project_skill_delivery import worktrees
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory symlinks")
+
+
+def _git(project, *args):
+    return subprocess.run(
+        ["git", "-C", str(project), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repository(tmp_path):
+    project = tmp_path / "main checkout"
+    project.mkdir()
+    _git(project, "init", "--initial-branch=main")
+    _git(
+        project,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    )
+    peer = tmp_path / "peer checkout"
+    _git(project, "worktree", "add", "-b", "feature", str(peer))
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir()
+    registry.write_text("{}\n")
+    source = tmp_path / "source" / "example"
+    source.mkdir(parents=True)
+    (source / ".loopx-skill-scope").write_text("project\n")
+    (source / "SKILL.md").write_text(
+        "---\nname: example\ndescription: Test skill\n---\nVersion one\n"
+    )
+    return project, peer, source
+
+
+def _target(project):
+    return project / ".agents" / "skills" / "example"
+
+
+def _manage(project, source, operation="install", **kwargs):
+    return worktrees.manage_repository_skill(
+        project,
+        "example",
+        operation=operation,
+        source_root=source,
+        **kwargs,
+    )
+
+
+def test_existing_install_is_worktree_local(repository):
+    project, peer, source = repository
+    install_project_skill(project, "example", source_root=source, execute=True)
+    assert (
+        inspect_project_skill(peer, "example", source_root=source)["status"]
+        == "missing"
+    )
+    assert not _target(peer).exists()
+
+
+def test_share_preview_adoption_upgrade_and_uninstall(repository):
+    project, peer, source = repository
+    install_project_skill(project, "example", source_root=source, execute=True)
+    before_registry = (project / ".loopx" / "registry.json").read_bytes()
+    preview = _manage(project, source)
+    assert preview["changed"]
+    assert not _target(project).is_symlink()
+    assert not _target(peer).exists()
+    assert not (project / ".git" / "loopx").exists()
+
+    applied = _manage(project, source, execute=True)
+    assert applied["status"] == "current"
+    assert _target(project).is_symlink() and _target(peer).is_symlink()
+    assert _target(project).resolve() == _target(peer).resolve()
+    assert (
+        inspect_project_skill(peer, "example", source_root=source)["status"]
+        == "current"
+    )
+    assert not _manage(peer, source, execute=True)["changed"]
+
+    (source / "SKILL.md").write_text("Version two\n")
+    _manage(peer, source, execute=True)
+    assert (_target(project) / "SKILL.md").read_text() == "Version two\n"
+    assert (_target(peer) / "SKILL.md").read_text() == "Version two\n"
+    assert (project / ".loopx" / "registry.json").read_bytes() == before_registry
+    assert not (peer / ".loopx").exists()
+
+    _git(peer, "switch", "-c", "another-branch")
+    assert (_target(peer) / "SKILL.md").read_text() == "Version two\n"
+    removed = _manage(peer, source, "uninstall", execute=True)
+    assert removed["status"] == "missing"
+    assert not _target(project).is_symlink() and not _target(peer).is_symlink()
+
+
+def test_sync_attaches_new_worktree_without_copying_goal_state(repository, tmp_path):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    new = tmp_path / "new checkout"
+    _git(project, "worktree", "add", "--detach", str(new))
+    preview = worktrees.sync_repository_skills(new)
+    assert preview["changed"]
+    assert not _target(new).exists()
+    worktrees.sync_repository_skills(new, execute=True)
+    assert _target(new).resolve() == _target(peer).resolve()
+    assert not (new / ".loopx").exists()
+
+
+def test_cli_explicit_sync_attaches_future_worktree(repository, tmp_path, capsys):
+    project, peer, _ = repository
+    common = ["--project", str(project), "--format", "json"]
+    skill = ["--skill", "loopx-change-quality", "--all-worktrees"]
+    hook = project / ".git" / "hooks" / "post-checkout"
+    original_hook = b"#!/bin/sh\nexit 0\n"
+    hook.write_bytes(original_hook)
+    hook.chmod(0o755)
+
+    assert main(["project-skill", "install", *common, *skill, "--execute"]) == 0
+    installed = json.loads(capsys.readouterr().out)
+    assert installed["status"] == "current"
+    assert {item["project"] for item in installed["worktrees"]} == {
+        str(project), str(peer)
+    }
+
+    new = tmp_path / "future worktree"
+    _git(project, "worktree", "add", "--detach", str(new))
+    skill_path = Path(".agents/skills/loopx-change-quality")
+    assert not (new / skill_path).exists()
+    assert main(["project-skill", "sync", *common, "--execute"]) == 0
+    synced = json.loads(capsys.readouterr().out)
+    assert synced["changed"]
+    assert (new / skill_path).is_symlink()
+    assert (new / skill_path).resolve() == (peer / skill_path).resolve()
+
+    assert main(["project-skill", "uninstall", *common, *skill, "--execute"]) == 0
+    removed = json.loads(capsys.readouterr().out)
+    assert {item["project"] for item in removed["worktrees"]} == {
+        str(project), str(peer), str(new)
+    }
+    assert all(item["status"] == "missing" for item in removed["worktrees"])
+    assert all(not (root / skill_path).is_symlink() for root in (project, peer, new))
+    assert hook.read_bytes() == original_hook
+
+
+@pytest.mark.parametrize("conflict", ["unmanaged", "modified", "tracked", "symlink"])
+def test_conflict_in_one_worktree_preserves_every_other_target(
+    repository, tmp_path, conflict
+):
+    project, peer, source = repository
+    target = _target(peer)
+    if conflict == "modified":
+        registry = peer / ".loopx" / "registry.json"
+        registry.parent.mkdir()
+        registry.write_text("{}\n")
+        install_project_skill(peer, "example", source_root=source, execute=True)
+        (target / "SKILL.md").write_text("user edit\n")
+    elif conflict == "symlink":
+        target.parent.mkdir(parents=True)
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        target.symlink_to(foreign, target_is_directory=True)
+    else:
+        target.mkdir(parents=True)
+        (target / "SKILL.md").write_text("user file\n")
+        if conflict == "tracked":
+            _git(peer, "add", ".agents")
+    status = _manage(project, source, "status")
+    assert {item["project"]: item["status"] for item in status["worktrees"]} == {
+        str(project): "missing",
+        str(peer): "blocked",
+    }
+    with pytest.raises(ValueError):
+        _manage(project, source, execute=True)
+    assert not _target(project).exists()
+    assert not (project / ".git" / "loopx" / "project-skills" / ".agents").exists()
+    assert target.exists()
+
+
+def test_shared_edits_block_upgrade_and_removal(repository):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    (_target(peer) / "SKILL.md").write_text("shared local edit\n")
+    assert _manage(project, source, "status")["status"] == "locally_modified"
+    for operation in ("install", "uninstall"):
+        with pytest.raises(ValueError, match="locally modified shared"):
+            _manage(project, source, operation, execute=True)
+    assert (_target(project) / "SKILL.md").read_text() == "shared local edit\n"
+
+
+def test_local_commands_do_not_replace_or_remove_shared_links(repository):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    for action in (install_project_skill, uninstall_project_skill):
+        with pytest.raises(ValueError, match="--all-worktrees"):
+            action(project, "example", source_root=source, execute=True)
+    assert _target(peer).is_symlink()
+
+
+def test_failed_projection_rolls_back_shared_upgrade_and_local_adoption(
+    repository, monkeypatch
+):
+    project, peer, source = repository
+    install_project_skill(project, "example", source_root=source, execute=True)
+    original = (_target(project) / "SKILL.md").read_bytes()
+    real_link = worktrees._link
+
+    def fail_peer(item):
+        if Path(item["project"]) == peer:
+            raise OSError("synthetic publication failure")
+        real_link(item)
+
+    monkeypatch.setattr(worktrees, "_link", fail_peer)
+    with pytest.raises(OSError, match="synthetic"):
+        _manage(project, source, execute=True)
+    assert not _target(project).is_symlink()
+    assert (_target(project) / "SKILL.md").read_bytes() == original
+    assert not _target(peer).exists()
+    assert not (
+        project / ".git" / "loopx" / "project-skills" / ".agents" / "skills" / "example"
+    ).exists()
+
+
+def test_concurrent_installs_are_serialized(repository):
+    project, peer, source = repository
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(lambda root: _manage(root, source, execute=True), (project, peer))
+        )
+    assert all(result["status"] == "current" for result in results)
+    assert sum(result["changed"] for result in results) == 1
+    assert _target(project).resolve() == _target(peer).resolve()
+
+
+def test_separate_clone_does_not_inherit_shared_skills(repository, tmp_path):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    clone = tmp_path / "separate clone"
+    _git(tmp_path, "clone", str(project), str(clone))
+    assert not _target(clone).exists()
+    assert not worktrees.sync_repository_skills(clone, execute=True)["changed"]
+
+
+def test_shared_upgrade_failure_restores_original_content(repository, monkeypatch):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    original = (_target(project) / "SKILL.md").read_bytes()
+    (source / "SKILL.md").write_text("Version two\n")
+
+    def fail_link(item):
+        raise OSError("synthetic upgrade failure")
+
+    monkeypatch.setattr(worktrees, "_link", fail_link)
+    with pytest.raises(OSError, match="synthetic upgrade"):
+        _manage(project, source, execute=True)
+    assert (_target(project) / "SKILL.md").read_bytes() == original
+    assert (_target(peer) / "SKILL.md").read_bytes() == original
+
+
+def test_multiple_host_surfaces_share_separate_verified_copies(repository):
+    project, peer, source = repository
+    result = _manage(project, source, execute=True, surfaces=("codex", "claude-code"))
+    assert result["status"] == "current"
+    for root in (".agents", ".claude"):
+        main_skill = project / root / "skills/example"
+        peer_skill = peer / root / "skills/example"
+        assert main_skill.resolve() == peer_skill.resolve()
+        assert (main_skill / "SKILL.md").read_bytes() == (
+            source / "SKILL.md"
+        ).read_bytes()
+
+
+def test_shared_storage_cannot_escape_git_common_directory(repository, tmp_path):
+    project, peer, source = repository
+    foreign = tmp_path / "foreign storage"
+    foreign.mkdir()
+    (project / ".git" / "loopx").symlink_to(foreign, target_is_directory=True)
+    with pytest.raises(ValueError, match="boundary"):
+        _manage(project, source, execute=True)
+    assert not _target(project).exists() and not _target(peer).exists()
+    assert not list(foreign.iterdir())
