@@ -28,6 +28,8 @@ from .install_contract import (
 from .paths import configured_runtime_route, default_runtime_route, global_registry_path
 from .python_install_owner import (
     PythonInstallOwner,
+    SPLIT_UPDATE_GUIDANCE,
+    core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
     python_distribution_upgrade_command,
@@ -197,6 +199,7 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         return {"available": False}
     installer = (installed.read_text("INSTALLER") or "").strip() or "unknown"
     owner = resolve_python_install_owner(default_installer=installer, prefix=Path(sys.prefix))
+    is_core = getattr(installed, "name", "loopx") == "loopx-core"
     return {
         "available": True,
         "kind": "python_distribution",
@@ -204,8 +207,8 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         "installer": owner.manager,
         "installer_environment": owner.environment,
         "root": str(Path(cast(Path, installed.locate_file(""))).resolve()),
-        **({"distribution_name": "loopx-core"}
-           if getattr(installed, "name", "loopx") == "loopx-core" else {}),
+        **({"distribution_name": "loopx-core",
+            "requires_matched_release": core_upgrade_requires_matched_release()} if is_core else {}),
     }
 
 
@@ -350,12 +353,18 @@ def build_install_freshness(
         str(distribution_install.get("installer") or "unknown"),
         distribution_install.get("installer_environment"),
     ) if distribution_install else None
-    upgrade_command = python_distribution_upgrade_command(
-        owner=distribution_owner,
-        python_executable=sys.executable,
-        doctor_command=f"loopx doctor{doctor_agent_arg}",
-        distribution_name=str((distribution_install or {}).get("distribution_name") or "loopx"),
-    ) if distribution_owner else no_clone_command
+    distribution_name = str((distribution_install or {}).get("distribution_name") or "loopx")
+    matched_release = (distribution_install or {}).get("requires_matched_release")
+    requires_matched_release = matched_release is True
+    upgrade_command: str | None = no_clone_command
+    if distribution_owner:
+        upgrade_command = None if requires_matched_release else python_distribution_upgrade_command(
+            owner=distribution_owner,
+            python_executable=sys.executable,
+            doctor_command=f"loopx doctor{doctor_agent_arg}",
+            distribution_name=distribution_name,
+            standalone_core_qualified=matched_release is False,
+        )
     manifest_source_git_commit = manifest_source.get("git_commit")
     manifest_source_revision = (
         manifest_source_git_commit
@@ -420,6 +429,8 @@ def build_install_freshness(
         "release_id": release_id,
         "release_age_hours": age_hours,
         "upgrade_command": upgrade_command,
+        **({"upgrade_guidance": SPLIT_UPDATE_GUIDANCE + " Keep the current environment for rollback."}
+           if requires_matched_release else {}),
         "no_clone_upgrade_command": no_clone_command,
         "contributor_upgrade_command": contributor_upgrade_command,
         "doctor_after_upgrade": f"loopx doctor{doctor_agent_arg}",
@@ -1351,8 +1362,11 @@ def collect_doctor(
                     else (
                         "Run `loopx workflow-skills --install`, then "
                         "`loopx slash-commands --install`, and rerun doctor. "
-                        "Use the original package manager "
-                        f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        + (
+                            install_freshness.get("upgrade_guidance")
+                            or "Use the original package manager "
+                            f"({python_distribution.get('installer') or 'unknown installer'}) to upgrade this installation."
+                        )
                     )
                 )
                 if python_distribution.get("available")
@@ -1641,12 +1655,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
                 f"- manifest_source_freshness_relation: `{freshness.get('manifest_source_freshness_relation')}`",
                 f"- manifest_archive_sha256: `{freshness.get('manifest_archive_sha256')}`",
                 f"- manifest_skills_digest: `{freshness.get('manifest_skills_digest')}`",
+            ]
+        )
+        if freshness.get("upgrade_guidance"):
+            lines.append(f"- Upgrade: {freshness['upgrade_guidance']}")
+        else:
+            lines.extend([
                 "- upgrade_command:",
                 "```bash",
                 str(freshness.get("upgrade_command") or ""),
                 "```",
-            ]
-        )
+            ])
     if typescript_control_plane:
         lines.extend(
             [
