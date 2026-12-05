@@ -94,6 +94,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"deepresearch",
 		"external-evidence",
 		"agent-turn-recall",
+		"upgrade-plan",
 	}
 ) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
@@ -668,6 +669,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .capabilities.external_research.cli import register_external_evidence_commands
 
 		register_external_evidence_commands(subparsers, add_subcommand_format)
+	elif command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import register_promotion_control_commands
+
+		register_promotion_control_commands(subparsers, add_subcommand_format)
 	elif command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
@@ -1208,6 +1213,12 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 		result = handle_pr_review_command(
 			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 			runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+		)
+	elif args.command == "upgrade-plan":
+		from .cli_commands.support_control_promotion import handle_promotion_control_command
+
+		result = handle_promotion_control_command(
+			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 		)
 	elif args.command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control import handle_support_control_command
