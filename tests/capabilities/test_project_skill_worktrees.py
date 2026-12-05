@@ -228,10 +228,10 @@ def test_failed_projection_rolls_back_shared_upgrade_and_local_adoption(
     original = (_target(project) / "SKILL.md").read_bytes()
     real_link = worktrees._link
 
-    def fail_peer(item):
+    def fail_peer(item, *args):
         if Path(item["project"]) == peer:
             raise OSError("synthetic publication failure")
-        real_link(item)
+        real_link(item, *args)
 
     monkeypatch.setattr(worktrees, "_link", fail_peer)
     with pytest.raises(OSError, match="synthetic"):
@@ -270,7 +270,7 @@ def test_shared_upgrade_failure_restores_original_content(repository, monkeypatc
     original = (_target(project) / "SKILL.md").read_bytes()
     (source / "SKILL.md").write_text("Version two\n")
 
-    def fail_link(item):
+    def fail_link(item, *args):
         raise OSError("synthetic upgrade failure")
 
     monkeypatch.setattr(worktrees, "_link", fail_link)
@@ -278,6 +278,113 @@ def test_shared_upgrade_failure_restores_original_content(repository, monkeypatc
         _manage(project, source, execute=True)
     assert (_target(project) / "SKILL.md").read_bytes() == original
     assert (_target(peer) / "SKILL.md").read_bytes() == original
+
+
+def test_cli_preserves_edit_saved_after_worktree_preflight(repository, monkeypatch, capsys):
+    project, _, _ = repository
+    common = [
+        "--project", str(project), "--skill", "loopx-change-quality",
+        "--format", "json", "--execute",
+    ]
+    assert main(["project-skill", "install", *common]) == 0
+    capsys.readouterr()
+    target = project / ".agents/skills/loopx-change-quality"
+    real_link = worktrees._link
+
+    def save_before_adoption(item, *args):
+        if Path(item["target"]) == target:
+            (target / "SKILL.md").write_text("saved after preflight\n")
+        real_link(item, *args)
+
+    monkeypatch.setattr(worktrees, "_link", save_before_adoption)
+    result = main(["project-skill", "install", *common, "--all-worktrees"])
+    assert not target.is_symlink()
+    assert (target / "SKILL.md").read_text() == "saved after preflight\n"
+    assert result == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+
+
+def test_failed_publication_preserves_new_files_at_untouched_worktree(repository, monkeypatch):
+    project, peer, source = repository
+    real_link = worktrees._link
+
+    def fail_after_peer_save(item, *args):
+        if Path(item["project"]) == peer:
+            target = _target(peer)
+            target.mkdir(parents=True)
+            (target / "SKILL.md").write_text("created during install\n")
+            raise OSError("synthetic publication failure")
+        real_link(item, *args)
+
+    monkeypatch.setattr(worktrees, "_link", fail_after_peer_save)
+    with pytest.raises(OSError, match="synthetic"):
+        _manage(project, source, execute=True)
+    assert not _target(project).is_symlink()
+    assert (_target(peer) / "SKILL.md").read_text() == "created during install\n"
+
+
+def test_rollback_preserves_a_replacement_of_its_published_link(repository, monkeypatch):
+    project, peer, source = repository
+    real_link = worktrees._link
+
+    def replace_link_then_fail(item, *args):
+        if Path(item["project"]) == peer:
+            target = _target(project)
+            target.unlink()
+            target.mkdir()
+            (target / "SKILL.md").write_text("replacement during install\n")
+            raise OSError("synthetic publication failure")
+        real_link(item, *args)
+
+    monkeypatch.setattr(worktrees, "_link", replace_link_then_fail)
+    with pytest.raises(OSError, match="synthetic"):
+        _manage(project, source, execute=True)
+    assert (_target(project) / "SKILL.md").read_text() == "replacement during install\n"
+
+
+def test_edit_to_detached_copy_is_detected_before_cleanup(repository, monkeypatch):
+    project, peer, source = repository
+    install_project_skill(project, "example", source_root=source, execute=True)
+    target = _target(project)
+    real_publish = worktrees._SkillChange.publish
+
+    with (target / "SKILL.md").open("r+") as editor:
+        def save_detached(change, *args):
+            real_publish(change, *args)
+            if change.target == target:
+                editor.seek(0)
+                editor.write("saved through the open editor\n")
+                editor.truncate()
+                editor.flush()
+
+        monkeypatch.setattr(worktrees._SkillChange, "publish", save_detached)
+        with pytest.raises(ValueError, match="locally modified"):
+            _manage(project, source, execute=True)
+    assert not target.is_symlink()
+    assert (target / "SKILL.md").read_text() == "saved through the open editor\n"
+    assert not _target(peer).is_symlink()
+
+
+def test_failed_upgrade_preserves_edited_publication_and_previous_shared_copy(
+    repository, monkeypatch
+):
+    project, peer, source = repository
+    _manage(project, source, execute=True)
+    shared = _target(project).resolve()
+    original = (shared / "SKILL.md").read_bytes()
+    (source / "SKILL.md").write_text("new release\n")
+
+    def save_and_fail(item, *args):
+        (_target(peer) / "SKILL.md").write_text("user edit to the new release\n")
+        raise OSError("synthetic publication failure")
+
+    monkeypatch.setattr(worktrees, "_link", save_and_fail)
+    with pytest.raises(ValueError, match="preserved skill recovery data"):
+        _manage(project, source, execute=True)
+    assert (_target(project) / "SKILL.md").read_text() == "user edit to the new release\n"
+    saved = list(shared.parent.glob(".loopx-skill-change-*/previous/SKILL.md"))
+    assert len(saved) == 1
+    assert saved[0].read_bytes() == original
 
 
 def test_multiple_host_surfaces_share_separate_verified_copies(repository):

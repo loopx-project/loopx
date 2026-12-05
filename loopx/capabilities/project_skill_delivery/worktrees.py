@@ -7,11 +7,13 @@ activation and quality policy retain their existing owners.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from loopx.file_lock import exclusive_file_lock
 from loopx.capabilities.repository_change_window.repository import (
@@ -24,14 +26,16 @@ from loopx.capabilities.repository_change_window.repository import (
 from .core import (
     PROJECT_SKILL_SURFACE_ROOTS,
     _assert_project_boundary,
-    _install_copies,
     _normalize_surfaces,
     _read_managed_marker,
-    _uninstall_copies,
+    _stage_managed_copy,
     inspect_project_skill,
     project_skill_digest,
     project_skill_target,
 )
+
+
+_CHANGE_DIR_PREFIX = ".loopx-skill-change-"
 
 
 def _store(common_dir: Path) -> Path:
@@ -109,9 +113,7 @@ def _projection_status(
         return "current"
     if not target.exists():
         return "missing"
-    marker = _read_managed_marker(target, skill_id=skill_id, surface=surface)
-    if marker is None or project_skill_digest(target) != marker.get("source_digest"):
-        raise ValueError(f"refusing unmanaged or locally modified skill: {target}")
+    _check_managed_copy(target, skill_id=skill_id, surface=surface)
     return "local_copy"
 
 
@@ -121,55 +123,176 @@ def _refuse_blocked_projections(projections: list[dict[str, Any]]) -> None:
         raise ValueError("\n".join(errors))
 
 
+def _check_managed_copy(
+    path: Path, *, skill_id: str, surface: str, digest: str | None = None
+) -> None:
+    marker = None if path.is_symlink() else _read_managed_marker(
+        path, skill_id=skill_id, surface=surface
+    )
+    recorded = marker.get("source_digest") if marker else None
+    if not recorded or project_skill_digest(path) != recorded or (
+        digest is not None and digest != recorded
+    ):
+        raise ValueError(f"refusing unmanaged or locally modified skill: {path}")
+
+
+def _path_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _move_into_empty_path(source: Path, target: Path) -> None:
+    if _path_identity(target) is not None:
+        raise FileExistsError(f"skill path was created during the operation: {target}")
+    source.rename(target)
+
+
+@dataclass
+class _SkillChange:
+    target: Path
+    directory: Path
+    previous_check: Callable[[Path], None] | None = None
+    installed_identity: tuple[int, int] | None = None
+    installed_check: Callable[[Path], None] | None = None
+
+    @property
+    def previous(self) -> Path:
+        return self.directory / "previous"
+
+    def detach(self, check: Callable[[Path], None]) -> None:
+        self.target.rename(self.previous)
+        self.previous_check = check
+        self.validate_previous()
+
+    def validate_previous(self) -> None:
+        if self.previous_check is not None:
+            self.previous_check(self.previous)
+
+    def publish(self, staged: Path, check: Callable[[Path], None] | None = None) -> None:
+        identity = _path_identity(staged)
+        if staged.is_symlink():
+            # Publish without replacing a path created after preflight, and pin
+            # this link's inode until rollback or commit is finished.
+            os.link(staged, self.target, follow_symlinks=False)
+        else:
+            _move_into_empty_path(staged, self.target)
+        self.installed_identity = identity
+        self.installed_check = check
+
+    def rollback(self) -> None:
+        if self.installed_identity is not None and (
+            _path_identity(self.target) == self.installed_identity
+        ):
+            installed = self.directory / "installed"
+            self.target.rename(installed)
+            try:
+                # Validate what was actually moved. A save or replacement
+                # between the identity check and rename must be preserved.
+                if _path_identity(installed) != self.installed_identity:
+                    raise ValueError(f"skill path changed during rollback: {self.target}")
+                if self.installed_check is not None:
+                    self.installed_check(installed)
+            except (OSError, ValueError):
+                _move_into_empty_path(installed, self.target)
+        if self.previous_check is not None:
+            _move_into_empty_path(self.previous, self.target)
+
+
+def _begin_change(target: Path, changes: list[_SkillChange]) -> _SkillChange:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=_CHANGE_DIR_PREFIX, dir=target.parent))
+    change = _SkillChange(target, directory)
+    changes.append(change)
+    return change
+
+
 @contextmanager
-def _rollback_on_error(paths: list[Path], common_dir: Path) -> Iterator[None]:
-    """Retain original files, copies and links until the whole operation reads back."""
-    with tempfile.TemporaryDirectory(
-        prefix=".loopx-skill-rollback-", dir=common_dir
-    ) as name:
-        saved = []
-        for index, path in enumerate(dict.fromkeys(paths)):
-            backup = Path(name) / str(index)
-            if path.is_symlink():
-                backup.symlink_to(os.readlink(path), target_is_directory=True)
-            elif path.is_dir():
-                shutil.copytree(path, backup)
-            elif path.exists():
-                shutil.copy2(path, backup)
-            saved.append((path, backup))
-        try:
-            yield
-        except BaseException:
-            for path, backup in reversed(saved):
-                if path.is_symlink() or path.is_file():
-                    path.unlink()
-                elif path.is_dir():
-                    shutil.rmtree(path)
-                if backup.is_symlink():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.symlink_to(os.readlink(backup), target_is_directory=True)
-                elif backup.exists():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(backup), path)
-            raise
+def _rollback_on_error() -> Iterator[list[_SkillChange]]:
+    """Retain detached directories until their replacements read back."""
+    changes: list[_SkillChange] = []
+    try:
+        yield changes
+        for change in changes:
+            change.validate_previous()
+    except BaseException as exc:
+        recovery = []
+        for change in reversed(changes):
+            try:
+                change.rollback()
+                shutil.rmtree(change.directory)
+            except OSError as rollback_error:
+                recovery.append(f"{change.directory}: {rollback_error}")
+        if recovery:
+            raise ValueError(
+                f"{exc}; preserved skill recovery data at " + "; ".join(recovery)
+            ) from exc
+        raise
+    else:
+        for change in changes:
+            shutil.rmtree(change.directory)
 
 
-def _link(item: dict[str, Any]) -> None:
+def _link(item: dict[str, Any], changes: list[_SkillChange]) -> None:
     target = Path(item["target"])
     shared = Path(item["shared_target"])
-    if target.is_symlink() and target.resolve() == shared.resolve():
-        return
     root = Path(item["project"])
-    _assert_project_boundary(root, target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=".loopx-skill-link-", dir=target.parent
-    ) as name:
-        link = Path(name) / target.name
-        link.symlink_to(shared, target_is_directory=True)
-        if target.is_dir():
-            shutil.move(str(target), Path(name) / "previous")
-        os.replace(link, target)
+    surface = item["surface"]
+    observed = _projection_status(root, target, skill_id=target.name, surface=surface)
+    if observed != item["status"]:
+        raise ValueError(f"worktree skill changed after preflight: {target}")
+    if observed == "current":
+        return
+    change = _begin_change(target, changes)
+    link = change.directory / "link"
+    link.symlink_to(shared, target_is_directory=True)
+    if observed == "local_copy":
+        change.detach(partial(_check_managed_copy, skill_id=target.name, surface=surface))
+    change.publish(link)
+
+
+def _check_link(path: Path, *, target: Path, shared: Path) -> None:
+    if path.is_symlink() and (target.parent / os.readlink(path)).resolve() == shared:
+        return
+    raise ValueError(f"worktree skill link changed after preflight: {target}")
+
+
+def _remove_links(items: list[dict[str, Any]], changes: list[_SkillChange]) -> None:
+    for item in items:
+        if item["status"] != "current":
+            continue
+        target = Path(item["target"])
+        shared = Path(item["shared_target"]).resolve()
+        _assert_project_boundary(Path(item["project"]), target, allow_shared=True)
+        change = _begin_change(target, changes)
+        change.detach(partial(_check_link, target=target, shared=shared))
+
+
+def _change_shared_copies(
+    status: dict[str, Any], changes: list[_SkillChange], *, install: bool
+) -> None:
+    for item in status["surfaces"]:
+        previous_status = item["status"]
+        if previous_status == ("current" if install else "missing"):
+            continue
+        target = Path(item["target"])
+        skill_id = status["skill_id"]
+        surface = item["surface"]
+        _assert_project_boundary(Path(status["project"]), target)
+        change = _begin_change(target, changes)
+        staged = change.directory / "copy"
+        if install:
+            _stage_managed_copy(
+                Path(status["source"]), staged, skill_id=skill_id,
+                surface=surface, source_digest=status["source_digest"],
+            )
+        check = partial(_check_managed_copy, skill_id=skill_id, surface=surface)
+        if previous_status != "missing":
+            change.detach(partial(check, digest=item["installed_digest"]))
+        if install:
+            change.publish(staged, partial(check, digest=status["source_digest"]))
 
 
 def _installed_skills(store: Path) -> list[tuple[str, str]]:
@@ -180,15 +303,10 @@ def _installed_skills(store: Path) -> list[tuple[str, str]]:
             continue
         _assert_project_boundary(store, root / ".boundary-probe")
         for target in sorted(root.iterdir()):
+            if target.name.startswith(_CHANGE_DIR_PREFIX):
+                continue
             _assert_project_boundary(store, target)
-            marker = _read_managed_marker(target, skill_id=target.name, surface=surface)
-            if (
-                marker is None
-                or project_skill_digest(target) != marker.get("source_digest")
-            ):
-                raise ValueError(
-                    f"shared skill is unmanaged or locally modified: {target}"
-                )
+            _check_managed_copy(target, skill_id=target.name, surface=surface)
             skills.append((target.name, surface))
     return skills
 
@@ -274,18 +392,14 @@ def _manage(
     }
     if operation == "status" or not execute or not changed:
         return packet
-    paths = [Path(item["target"]) for item in status["surfaces"] + projections]
-    with _rollback_on_error(paths, context.common_dir):
+    with _rollback_on_error() as changes:
         if operation == "install":
-            _install_copies(status, execute=True)
+            _change_shared_copies(status, changes, install=True)
             for item in projections:
-                _link(item)
+                _link(item, changes)
         else:
-            for item in projections:
-                target = Path(item["target"])
-                if target.is_symlink():
-                    target.unlink()
-            _uninstall_copies(status, execute=True)
+            _remove_links(projections, changes)
+            _change_shared_copies(status, changes, install=False)
         readback = _manage(
             context,
             skill_id,
@@ -328,11 +442,9 @@ def _sync(
     _refuse_blocked_projections(projections)
     changed = [item for item in projections if item["status"] != "current"]
     if execute and changed:
-        with _rollback_on_error(
-            [Path(item["target"]) for item in changed], context.common_dir
-        ):
+        with _rollback_on_error() as changes:
             for item in changed:
-                _link(item)
+                _link(item, changes)
             for item in changed:
                 if not is_shared_skill_link(
                     Path(item["project"]), Path(item["target"])

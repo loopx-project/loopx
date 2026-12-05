@@ -49,8 +49,10 @@ worktree gets a skill-directory symlink to that copy. It survives ordinary
 branch switches and is isolated from separate clones. Unmodified managed
 local copies can be adopted. Git-tracked skills, unmanaged copies, edited
 copies and unrelated symlinks block the operation before publication.
-Concurrent shared operations use the existing cross-platform file lock;
-ordinary failures restore original copies, links and shared content.
+Concurrent shared operations use the existing file lock. Installation checks
+managed copies again before adopting them and keeps the previous copies until
+the new links are verified. If rollback encounters a newer version, it
+preserves it and reports the location of any copy it could not restore.
 
 New worktrees can be reconciled explicitly, without copying connection or
 Goal state:

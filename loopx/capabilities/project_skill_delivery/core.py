@@ -337,6 +337,25 @@ def install_project_skill(
     return _install_copies(status, execute=execute)
 
 
+def _stage_managed_copy(
+    source: Path, staged: Path, *, skill_id: str, surface: str, source_digest: str
+) -> None:
+    shutil.copytree(source, staged)
+    marker = {
+        "schema_version": PROJECT_SKILL_MARKER_SCHEMA_VERSION,
+        "skill_id": skill_id,
+        "surface": surface,
+        "delivery": "project_managed_copy",
+        "loopx_version": __version__,
+        "source_digest": source_digest,
+    }
+    (staged / PROJECT_SKILL_MANAGED_MARKER).write_text(
+        json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    if project_skill_digest(staged) != source_digest:
+        raise ValueError("staged project skill digest does not match its source")
+
+
 def _install_copies(status: dict[str, Any], *, execute: bool) -> dict[str, Any]:
     """Materialize inspected copies; callers own connection and writer scope."""
     if any(Path(item["target"]).is_symlink() for item in status["surfaces"]):
@@ -381,22 +400,14 @@ def _install_copies(status: dict[str, Any], *, execute: bool) -> dict[str, Any]:
                 )
             )
             staged_target = stage_parent / str(status["skill_id"])
-            shutil.copytree(source, staged_target)
-            marker = {
-                "schema_version": PROJECT_SKILL_MARKER_SCHEMA_VERSION,
-                "skill_id": status["skill_id"],
-                "surface": item["surface"],
-                "delivery": "project_managed_copy",
-                "loopx_version": __version__,
-                "source_digest": status["source_digest"],
-            }
-            (staged_target / PROJECT_SKILL_MANAGED_MARKER).write_text(
-                json.dumps(marker, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            if project_skill_digest(staged_target) != status["source_digest"]:
-                raise ValueError("staged project skill digest does not match its source")
             staged.append((item, stage_parent, staged_target))
+            _stage_managed_copy(
+                source,
+                staged_target,
+                skill_id=status["skill_id"],
+                surface=item["surface"],
+                source_digest=status["source_digest"],
+            )
 
         for item, _, staged_target in staged:
             target = Path(str(item["target"]))
