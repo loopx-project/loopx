@@ -126,13 +126,30 @@ case "${1:-start}" in
     # An enclosing agent session cannot choose roots for this independent Workbench.
     unset LOOCHAT_WORKDIRS CALLI_WORKDIRS RAH_WORKDIRS LIMI_WORKDIRS
     if [ -n "${WORKBENCH_WORKDIRS:-}" ]; then export LOOCHAT_WORKDIRS="$WORKBENCH_WORKDIRS"; fi
+    # Only the child that bound the public HTTP listener can acknowledge this launch.
+    ready_file=$(mktemp "$STATE/.http-ready.XXXXXX")
+    trap 'rm -f "$ready_file"' EXIT
     LOOCHAT_LOOPX_CMD="${LOOCHAT_LOOPX_CMD:-python3 -m loopx.cli}" LOOCHAT_LOOPX_CWD="${LOOCHAT_LOOPX_CWD:-$REPO_ROOT}" \
     LOOCHAT_LOOPX_REGISTRY="${LOOCHAT_LOOPX_REGISTRY:-$HOME/.loopx/registry.global.json}" \
     LOOCHAT_ENV_FILE="$ENVF" LOOCHAT_HOST="${WORKBENCH_HOST:-127.0.0.1}" LOOCHAT_PORT="$PORT" LOOCHAT_PREVIEW_PORT=$((PORT+1)) \
     LOOCHAT_DATA_DIR="$STATE/data" LOOCHAT_SOCKET="$STATE/daemon.sock" \
-      detach node dist/index.js --discover-workdirs "$REPO_ROOT" > "$STATE/daemon.log" 2>&1 < /dev/null &
-    echo $! > "$PIDF"
-    sleep 3; alive || { tail -20 "$STATE/daemon.log"; exit 1; }
+      detach node dist/index.js --discover-workdirs "$REPO_ROOT" --ready-fd=3 3>"$ready_file" > "$STATE/daemon.log" 2>&1 < /dev/null &
+    daemon_pid=$!
+    echo "$daemon_pid" > "$PIDF"
+    # Registry discovery has its own 20-second timeout. Fail promptly if the child exits.
+    deadline=$((SECONDS + 60))
+    while [ ! -s "$ready_file" ]; do
+      if ! kill -0 "$daemon_pid" 2>/dev/null; then
+        echo "Workbench exited before HTTP was ready; see $STATE/daemon.log" >&2
+        exit 1
+      fi
+      if (( SECONDS >= deadline )); then
+        kill "$daemon_pid" 2>/dev/null || true
+        echo "Workbench timed out before HTTP was ready; see $STATE/daemon.log" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
     echo "started pid $(cat "$PIDF"), log $STATE/daemon.log"
     # A login link to hand to a phone: a fresh 7-day link token, printed once as a full address.
     # WORKBENCH_PRINT_LINK=0 skips it (links can also be made and revoked in 设置 › 访问).

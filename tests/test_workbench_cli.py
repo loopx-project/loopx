@@ -356,9 +356,17 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
     (state / ".env").write_text(state_config)
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home), "WORKBENCH_STATE_DIR": str(state),
-        "WORKBENCH_PRINT_LINK": "0", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
+        "WORKBENCH_PRINT_LINK": "1", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
         "LOOPX_GOAL_WORKSPACES": str(project), "LOOCHAT_WORKDIRS": str(home),
     }
+    # A registry read can finish after the old three-second launcher delay.
+    registry_probe = root / "slow-registry.py"
+    registry_probe.write_text(
+        "from pathlib import Path\nimport time\n"
+        "Path(__file__).with_suffix('.called').touch()\ntime.sleep(4)\n"
+        "print('{\"ok\":true,\"goals\":[]}')\n"
+    )
+    env["LOOCHAT_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
     if selection == "launcher_env":
         env["WORKBENCH_WORKDIRS"] = str(override)
     script = ["bash", str(APP / "scripts/workbench.sh")]
@@ -368,7 +376,11 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
         return {Path(path).resolve() for path in json.loads(body)["workdirs"]}
 
     try:
-        subprocess.run([*script, "start"], env=env, check=True, capture_output=True, timeout=60)
+        started = subprocess.run([*script, "start"], env=env, check=True, capture_output=True, text=True, timeout=60)
+        link_tokens = [line.split("#token=", 1)[1] for line in started.stdout.splitlines() if "#token=" in line]
+        assert len(link_tokens) == 1
+        assert api(f"http://127.0.0.1:{port}", "/api/config", link_tokens[0])[0] == 200
+        assert registry_probe.with_suffix(".called").exists() == (selection == "discovered")
         before = roots()
         assert Path("/tmp").resolve() not in before
         assert home not in before
@@ -386,6 +398,30 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
         finally:
             core.shutdown()
             core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/index.js").exists(), reason="Requires the built Workbench")
+def test_legacy_launcher_reports_bind_failure(workbench_tmp_path):
+    state = workbench_tmp_path.resolve()
+    (state / ".env").write_text(
+        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+    )
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        env = {
+            "HOME": str(state), "PATH": os.environ["PATH"], "WORKBENCH_STATE_DIR": str(state),
+            "WORKBENCH_WORKDIRS": str(state), "WORKBENCH_PORT": str(occupied.getsockname()[1]),
+        }
+        result = subprocess.run(["bash", str(APP / "scripts/workbench.sh"), "start"],
+                                env=env, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0
+        assert "before HTTP was ready" in result.stderr
+        assert "started pid" not in result.stdout
+        occupied.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            occupied.accept()
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
