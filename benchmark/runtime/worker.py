@@ -102,15 +102,9 @@ def loopx_command(env: dict[str, str]) -> list[str]:
 
 
 def _claim_ttl_guidance(env: Mapping[str, str]) -> str:
-    ttl = claim_ttl_seconds_from_env(env)
-    if ttl is None:
-        return ""
-    return (
-        f"\nLong-wake lease TTL opt-in (`LOOPX_BENCHMARK_CLAIM_TTL_SECONDS={ttl}`): "
-        f"when claiming a Todo with `loopx todo claim`, pass `--ttl-seconds {ttl}` "
-        f"(or renew via `loopx task-lease renew --ttl-seconds {ttl}` before expiry) "
-        "so long execution wakes retain their lease.\n"
-    )
+    from .codex import claim_ttl_guidance
+
+    return claim_ttl_guidance(env)
 
 
 def heartbeat_body(env: dict[str, str], turn_id: str, *, native_goal: bool,
