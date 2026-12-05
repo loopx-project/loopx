@@ -81,7 +81,7 @@ test("configure requires the exact revision and writes nothing without execute",
 
 test("hard mode denies without a same-unit executable bound", () => {
   const decision = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule(),
+    goalId: goal, agentId: null, rules: [rule()],
     observation: { unit: "tokens", observed: 400, coverage: "complete" },
     launchBound: null,
   });
@@ -91,13 +91,13 @@ test("hard mode denies without a same-unit executable bound", () => {
 
 test("hard mode denies when observed plus bound exceeds the ceiling", () => {
   const over = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule(),
+    goalId: goal, agentId: null, rules: [rule()],
     observation: { unit: "tokens", observed: 400, coverage: "complete" },
     launchBound: { unit: "tokens", amount: 700, source: "host", readback_id: "r1" },
   });
   assert.equal(over.reason_code, "spend_ceiling_exceeded");
   const fit = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule(),
+    goalId: goal, agentId: null, rules: [rule()],
     observation: { unit: "tokens", observed: 400, coverage: "complete" },
     launchBound: { unit: "tokens", amount: 600, source: "host", readback_id: "r2" },
   });
@@ -107,7 +107,7 @@ test("hard mode denies when observed plus bound exceeds the ceiling", () => {
 
 test("soft mode admits without a bound but never claims a hard stop", () => {
   const decision = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule({ mode: "soft" }),
+    goalId: goal, agentId: null, rules: [rule({ mode: "soft" })],
     observation: { unit: "tokens", observed: 400, coverage: "complete" },
     launchBound: null,
   });
@@ -117,13 +117,13 @@ test("soft mode admits without a bound but never claims a hard stop", () => {
 
 test("unreadable measurement fails closed unless explicitly admitted with warning", () => {
   const denied = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule(),
+    goalId: goal, agentId: null, rules: [rule()],
     observation: { unit: "tokens", observed: 0, coverage: "unreadable" },
     launchBound: { unit: "tokens", amount: 100, source: "host", readback_id: "r1" },
   });
   assert.equal(denied.reason_code, "spend_measurement_unreadable");
   const warned = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule({ unknown_spend: "admit_with_warning" }),
+    goalId: goal, agentId: null, rules: [rule({ mode: "soft", unknown_spend: "admit_with_warning" })],
     observation: null, launchBound: null,
   });
   assert.equal(warned.decision, "admit");
@@ -132,7 +132,7 @@ test("unreadable measurement fails closed unless explicitly admitted with warnin
 
 test("usd ceiling with partial price coverage denies", () => {
   const decision = evaluateSpendDecision({
-    goalId: goal, agentId: null, rule: rule({ unit: "usd", amount: 5 }),
+    goalId: goal, agentId: null, rules: [rule({ unit: "usd", amount: 5 })],
     observation: { unit: "usd", observed: 1, coverage: "partial" },
     launchBound: { unit: "usd", amount: 1, source: "host", readback_id: "r1" },
   });
@@ -180,4 +180,55 @@ test("lowering a ceiling needs explicit approval and removal restores inert beha
   });
   const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
   assert.equal(read.configured, false);
+}));
+
+test("hard mode never warns past unreadable or partial measurement", () => {
+  const unreadable = evaluateSpendDecision({
+    goalId: goal, agentId: null, rules: [rule({ unknown_spend: "admit_with_warning" })],
+    observation: null, launchBound: null,
+  });
+  assert.equal(unreadable.decision, "deny");
+  assert.equal(unreadable.reason_code, "spend_measurement_unreadable");
+  const partial = evaluateSpendDecision({
+    goalId: goal, agentId: null, rules: [rule()],
+    observation: { unit: "tokens", observed: 20, coverage: "partial" },
+    launchBound: { unit: "tokens", amount: 60, source: "host", readback_id: "r1" },
+  });
+  assert.equal(partial.decision, "deny");
+  assert.equal(partial.reason_code, "spend_measurement_incomplete");
+  const softPartial = evaluateSpendDecision({
+    goalId: goal, agentId: null, rules: [rule({ mode: "soft" })],
+    observation: { unit: "tokens", observed: 20, coverage: "partial" },
+    launchBound: null,
+  });
+  assert.equal(softPartial.decision, "admit");
+  assert.equal(softPartial.warning, "spend_measurement_incomplete");
+});
+
+test("an agent rule cannot relax the Goal rule", () => {
+  const goalRule = rule({ amount: 100 });
+  const agentRule = rule({ agent_id: "agent-a", mode: "soft", amount: 500, revision: 2 });
+  const decision = evaluateSpendDecision({
+    goalId: goal, agentId: "agent-a", rules: [goalRule, agentRule],
+    observation: { unit: "tokens", observed: 90, coverage: "complete" },
+    launchBound: { unit: "tokens", amount: 20, source: "host", readback_id: "r1" },
+  });
+  assert.equal(decision.decision, "deny");
+  assert.equal(decision.reason_code, "spend_ceiling_exceeded");
+});
+
+test("configuring a weaker agent rule is rejected", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "goal owner", expected_revision: 0,
+  });
+  await assert.rejects(
+    () => manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+      agent_id: "agent-a", unit: "tokens", mode: "soft", window: "24h", amount: 500,
+      owner_reference: "agent owner", expected_revision: 1,
+    }),
+    /cannot weaken the Goal ceiling/,
+  );
 }));

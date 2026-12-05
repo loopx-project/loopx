@@ -30,6 +30,7 @@ export type SpendReason =
   | "within_ceiling"
   | "spend_ceiling_exceeded"
   | "spend_measurement_unreadable"
+  | "spend_measurement_incomplete"
   | "spend_price_unknown"
   | "spend_launch_bound_unavailable"
   | "unconfigured";
@@ -45,11 +46,23 @@ type Rule = {
   revision: number;
   owner_reference: string;
 };
+type Reservation = {
+  request_id: string;
+  goal_id: string;
+  agent_id: string | null;
+  unit: SpendUnit;
+  amount: number;
+  state: "reserved" | "settled" | "released" | "breached";
+  created_at: string;
+  terminal_evidence: string | null;
+  actual: number | null;
+};
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
   goal_id: string;
   revision: number;
   rules: Rule[];
+  reservations: Reservation[];
 };
 
 const fail = (message: string): never => {
@@ -129,7 +142,33 @@ function decode(value: unknown, goal: string): Store {
       owner_reference: text(r.owner_reference, "owner_reference"),
     };
   });
-  return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules};
+  if (p.reservations !== undefined && !Array.isArray(p.reservations)) {
+    fail("spend ceiling reservations must be an array");
+  }
+  const seenRequests = new Set<string>();
+  const reservations = ((p.reservations ?? []) as unknown[]).map(raw => {
+    const r = requireJsonObject(raw, "reservation");
+    const requestId = text(r.request_id, "request_id");
+    if (seenRequests.has(requestId)) fail("duplicate reservation request_id");
+    seenRequests.add(requestId);
+    const agentId = r.agent_id == null ? null : text(r.agent_id, "agent_id");
+    const u = unit(r.unit);
+    const amount = positiveAmount(r.amount, u);
+    const state = requireStringLiteral(r.state,
+      ["reserved", "settled", "released", "breached"] as const, "reservation state");
+    return {
+      request_id: requestId,
+      goal_id: goal,
+      agent_id: agentId,
+      unit: u,
+      amount,
+      state,
+      created_at: text(r.created_at, "created_at"),
+      terminal_evidence: r.terminal_evidence == null ? null : text(r.terminal_evidence, "terminal_evidence"),
+      actual: r.actual == null ? null : nonNegative(r.actual, "actual"),
+    };
+  });
+  return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations};
 }
 
 async function load(path: string, goal: string): Promise<Store> {
@@ -137,14 +176,31 @@ async function load(path: string, goal: string): Promise<Store> {
     return decode(JSON.parse(await readFile(path, "utf8")), goal);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision: 0, rules: []};
+    return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision: 0, rules: [],
+      reservations: []};
   }
+}
+
+export function outstandingReservation(s: Store, unitValue: SpendUnit, agentId: string | null): number {
+  return s.reservations
+    .filter(r => r.state === "reserved" && r.unit === unitValue
+      && (r.agent_id === null || r.agent_id === agentId))
+    .reduce((sum, r) => sum + r.amount, 0);
 }
 
 export function applicableSpendRule(rules: Rule[], agentId: string | null): Rule | null {
   const exact = rules.find(r => r.agent_id !== null && r.agent_id === agentId);
   if (exact) return exact;
   return rules.find(r => r.agent_id === null) ?? null;
+}
+
+/** Every applicable rule constrains admission; an agent rule may narrow a Goal
+ * rule but can never replace or weaken it. */
+export function applicableSpendRules(rules: Rule[], agentId: string | null): Rule[] {
+  const goal = rules.find(r => r.agent_id === null) ?? null;
+  const agent = agentId === null ? null
+    : rules.find(r => r.agent_id === agentId) ?? null;
+  return [goal, agent].filter((r): r is Rule => r !== null);
 }
 
 export type SpendObservation = {
@@ -177,72 +233,104 @@ export type SpendDecision = {
   warning: string | null;
 };
 
-/** The pure admission calculation. M0 previews it; M1 will persist it. */
-export function evaluateSpendDecision(input: {
-  goalId: string;
-  agentId: string | null;
-  rule: Rule | null;
-  observation: SpendObservation | null;
-  launchBound: SpendLaunchBound | null;
-}): SpendDecision {
+/** Evaluate one rule. Every decision must admit before admission is possible. */
+function evaluateRule(rule: Rule, observation: SpendObservation | null,
+  launchBound: SpendLaunchBound | null, goalId: string, agentId: string | null): SpendDecision {
   const base: SpendDecision = {
     schema_version: SPEND_CEILING_DECISION_SCHEMA,
-    goal_id: input.goalId,
-    agent_id: input.agentId,
+    goal_id: goalId,
+    agent_id: agentId,
     decision: "admit",
-    reason_code: "unconfigured",
-    mode: null,
-    unit: null,
-    window: null,
-    ceiling: null,
-    observed: null,
-    coverage: "unknown",
-    launch_bound: null,
-    headroom_before: null,
-    warning: null,
-  };
-  const rule = input.rule;
-  if (!rule) return base;
-  const configured: SpendDecision = {
-    ...base,
+    reason_code: "within_ceiling",
     mode: rule.mode,
     unit: rule.unit,
     window: rule.window,
     ceiling: rule.amount,
+    observed: observation?.observed ?? null,
+    coverage: observation?.coverage ?? "unknown",
+    launch_bound: null,
+    headroom_before: observation ? Math.max(0, rule.amount - observation.observed) : null,
+    warning: null,
   };
-  const observation = input.observation;
-  const headroom = observation ? rule.amount - observation.observed : null;
-  const withHeadroom = {...configured, observed: observation?.observed ?? null,
-    coverage: observation?.coverage ?? "unknown", headroom_before: headroom};
   if (!observation || observation.coverage === "unreadable") {
-    if (rule.unknown_spend === "admit_with_warning") {
-      return {...withHeadroom, decision: "admit", reason_code: "within_ceiling",
-        warning: "spend_measurement_unreadable"};
+    // A hard ceiling never admits on unprovable spend; only soft mode may warn.
+    if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
+      return {...base, warning: "spend_measurement_unreadable"};
     }
-    return {...withHeadroom, decision: "deny", reason_code: "spend_measurement_unreadable"};
+    return {...base, decision: "deny", reason_code: "spend_measurement_unreadable"};
   }
   if (observation.unit !== rule.unit) {
-    return {...withHeadroom, decision: "deny", reason_code: "spend_measurement_unreadable"};
+    return {...base, decision: "deny", reason_code: "spend_measurement_unreadable"};
   }
-  if (rule.unit === "usd" && observation.coverage === "partial") {
-    return {...withHeadroom, decision: "deny", reason_code: "spend_price_unknown"};
+  if (observation.coverage === "partial") {
+    if (rule.unit === "usd") {
+      return {...base, decision: "deny", reason_code: "spend_price_unknown"};
+    }
+    // Partial token coverage has no proven upper bound, so hard mode cannot admit.
+    if (rule.mode === "hard") {
+      return {...base, decision: "deny", reason_code: "spend_measurement_incomplete"};
+    }
+    base.warning = "spend_measurement_incomplete";
   }
   if (observation.observed >= rule.amount) {
-    return {...withHeadroom, decision: "deny", reason_code: "spend_ceiling_exceeded",
+    return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
       headroom_before: 0};
   }
-  if (rule.mode === "soft") {
-    return {...withHeadroom, decision: "admit", reason_code: "within_ceiling"};
+  if (rule.mode === "soft") return base;
+  if (!launchBound || launchBound.unit !== rule.unit) {
+    return {...base, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
   }
-  const bound = input.launchBound;
-  if (!bound || bound.unit !== rule.unit) {
-    return {...withHeadroom, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
+  if (observation.observed + launchBound.amount > rule.amount) {
+    return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded"};
   }
-  if (observation.observed + bound.amount > rule.amount) {
-    return {...withHeadroom, decision: "deny", reason_code: "spend_ceiling_exceeded"};
+  return {...base, launch_bound: launchBound.amount};
+}
+
+const REASON_PRECEDENCE: SpendReason[] = [
+  "spend_measurement_unreadable",
+  "spend_measurement_incomplete",
+  "spend_price_unknown",
+  "spend_launch_bound_unavailable",
+  "spend_ceiling_exceeded",
+];
+
+/** The pure admission calculation over every applicable rule. */
+export function evaluateSpendDecision(input: {
+  goalId: string;
+  agentId: string | null;
+  rules: Rule[];
+  observation: SpendObservation | null;
+  launchBound: SpendLaunchBound | null;
+}): SpendDecision {
+  const rules = input.rules;
+  if (rules.length === 0) {
+    return {
+      schema_version: SPEND_CEILING_DECISION_SCHEMA,
+      goal_id: input.goalId,
+      agent_id: input.agentId,
+      decision: "admit",
+      reason_code: "unconfigured",
+      mode: null,
+      unit: null,
+      window: null,
+      ceiling: null,
+      observed: input.observation?.observed ?? null,
+      coverage: input.observation?.coverage ?? "unknown",
+      launch_bound: null,
+      headroom_before: null,
+      warning: null,
+    };
   }
-  return {...withHeadroom, decision: "admit", reason_code: "within_ceiling",
-    launch_bound: bound.amount};
+  const decisions = rules.map(rule => evaluateRule(
+    rule, input.observation, input.launchBound, input.goalId, input.agentId));
+  const denied = decisions.filter(d => d.decision === "deny");
+  if (denied.length > 0) {
+    return [...denied].sort((a, b) =>
+      REASON_PRECEDENCE.indexOf(a.reason_code) - REASON_PRECEDENCE.indexOf(b.reason_code))[0];
+  }
+  // Report the tightest admitting rule, keeping any warning raised by a parent.
+  return [...decisions].sort((a, b) => (a.ceiling ?? 0) - (b.ceiling ?? 0))
+    .reduce((tightest, d) => ({...tightest, ...d, warning: tightest.warning ?? d.warning}));
 }
 
 function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservation | null {
@@ -282,28 +370,63 @@ function scope(p: JsonObject, goal: string): {goal_id: string; agent_id: string 
   return {goal_id: g, agent_id: p.agent_id == null ? null : text(p.agent_id, "agent_id")};
 }
 
+function reservationView(r: Reservation): JsonObject {
+  return {
+    request_id: r.request_id, agent_id: r.agent_id, unit: r.unit, amount: r.amount,
+    state: r.state, actual: r.actual, terminal_evidence: r.terminal_evidence,
+    created_at: r.created_at,
+  };
+}
+
+function replayDecision(r: Reservation): SpendDecision {
+  const breached = r.state === "breached";
+  return {
+    schema_version: SPEND_CEILING_DECISION_SCHEMA,
+    goal_id: r.goal_id,
+    agent_id: r.agent_id,
+    decision: "admit",
+    reason_code: breached ? "spend_ceiling_exceeded" : "within_ceiling",
+    mode: null,
+    unit: r.unit,
+    window: null,
+    ceiling: null,
+    observed: r.actual,
+    coverage: "replay",
+    launch_bound: r.amount,
+    headroom_before: null,
+    warning: breached ? "settled_above_bound" : null,
+  };
+}
+
+const ruleView = (rule: Rule): JsonObject => ({
+  unit: rule.unit, mode: rule.mode, window: rule.window, amount: rule.amount,
+  unknown_spend: rule.unknown_spend, revision: rule.revision,
+  owner_reference: rule.owner_reference, agent_id: rule.agent_id,
+});
+
 function projection(store: Store, s: {goal_id: string; agent_id: string | null}): JsonObject {
-  const rule = applicableSpendRule(store.rules, s.agent_id);
+  const rules = applicableSpendRules(store.rules, s.agent_id);
+  const rule = [...rules].sort((a, b) => (a.unit === b.unit ? a.amount - b.amount : 0))[0]
+    ?? null;
   return {
     schema_version: SPEND_CEILING_RESULT_SCHEMA,
     goal_id: store.goal_id,
     agent_id: s.agent_id,
     configuration_revision: store.revision,
-    configured: rule !== null,
-    rule: rule
-      ? {
-        unit: rule.unit, mode: rule.mode, window: rule.window, amount: rule.amount,
-        unknown_spend: rule.unknown_spend, revision: rule.revision,
-        owner_reference: rule.owner_reference,
-      }
-      : null,
-    enforcement: "preview_only",
+    configured: rules.length > 0,
+    rule: rule ? ruleView(rule) : null,
+    contributing_rules: rules.map(ruleView),
+    enforcement: store.rules.length ? "admission" : "preview_only",
+    outstanding_reserved: store.reservations
+      .filter(r => r.state === "reserved" && (r.agent_id === null || r.agent_id === s.agent_id))
+      .map(reservationView),
   };
 }
 
-/** Read, configure (exact-revision CAS) or preview. Never runs admission. */
+/** Read, configure (exact-revision CAS), preview, admit or settle. */
 export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
-  const operation = requireStringLiteral(p.operation, ["read", "configure", "preview"] as const, "operation");
+  const operation = requireStringLiteral(p.operation,
+    ["read", "configure", "preview", "admit", "settle", "release"] as const, "operation");
   const goal = text(p.goal_id, "goal_id");
   const root = requireNonEmptyString(p.runtime_root, "runtime_root");
   const s = scope(p, goal);
@@ -313,16 +436,71 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     if (operation === "read") return projection(store, s);
     const current = applicableSpendRule(store.rules, s.agent_id);
     const existing = store.rules.find(r => r.agent_id === s.agent_id) ?? null;
-    if (operation === "preview") {
+    if (operation === "preview" || operation === "admit") {
       const ru = current ? current.unit : null;
+      const observed = observation(p.observed, ru);
+      const bound = launchBound(p.launch_bound, ru);
+      const rules = applicableSpendRules(store.rules, s.agent_id);
       const decision = evaluateSpendDecision({
-        goalId: goal,
-        agentId: s.agent_id,
-        rule: current,
-        observation: observation(p.observed, ru),
-        launchBound: launchBound(p.launch_bound, ru),
+        goalId: goal, agentId: s.agent_id, rules,
+        observation: observed, launchBound: bound,
       });
-      return {...projection(store, s), decision};
+      if (operation === "preview") return {...projection(store, s), decision};
+      if (!current) return {...projection(store, s), decision};
+      const requestId = text(p.request_id, "request_id");
+      const replay = store.reservations.find(r => r.request_id === requestId);
+      if (replay) {
+        if (replay.goal_id !== goal || replay.agent_id !== s.agent_id) {
+          conflict("request_id already belongs to a different scope");
+        }
+        return {...projection(store, s), decision: replayDecision(replay), replay: true};
+      }
+      if (decision.decision !== "admit") return {...projection(store, s), decision};
+      // Observed spend plus every outstanding reservation must still fit.
+      const held = outstandingReservation(store, current.unit, s.agent_id);
+      const observedAmount = observed?.observed ?? 0;
+      const boundAmount = bound?.amount ?? 0;
+      const committed = observedAmount + held + boundAmount;
+      if (current.mode === "hard" && committed > current.amount) {
+        return {...projection(store, s),
+          decision: {...decision, decision: "deny", reason_code: "spend_ceiling_exceeded"}};
+      }
+      const reservation: Reservation = {
+        request_id: requestId, goal_id: goal, agent_id: s.agent_id,
+        unit: current.unit, amount: boundAmount, state: "reserved",
+        created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
+      };
+      store.reservations = [...store.reservations, reservation];
+      await atomicWriteJson(path, store);
+      return {...projection(store, s), decision, reservation: reservationView(reservation)};
+    }
+    if (operation === "settle" || operation === "release") {
+      const requestId = text(p.request_id, "request_id");
+      const reservation = store.reservations.find(r => r.request_id === requestId);
+      if (!reservation) fail("reservation not found for request_id");
+      if (reservation.goal_id !== goal || reservation.agent_id !== s.agent_id) {
+        conflict("request_id belongs to a different scope");
+      }
+      if (reservation.state !== "reserved") {
+        return {...projection(store, s), reservation: reservationView(reservation), replayed: true};
+      }
+      if (operation === "release") {
+        reservation.state = "released";
+        reservation.terminal_evidence = text(p.terminal_evidence, "terminal_evidence");
+      } else {
+        const actual = nonNegative(p.actual_amount, "actual_amount");
+        const evidence = text(p.terminal_evidence, "terminal_evidence");
+        reservation.actual = actual;
+        reservation.terminal_evidence = evidence;
+        reservation.state = actual > reservation.amount ? "breached" : "settled";
+        if (reservation.state === "breached") {
+          await atomicWriteJson(path, store);
+          return {...projection(store, s), reservation: reservationView(reservation),
+            reason_code: "spend_reservation_breach"};
+        }
+      }
+      await atomicWriteJson(path, store);
+      return {...projection(store, s), reservation: reservationView(reservation)};
     }
     const expected = nonNegative(p.expected_revision, "expected_revision");
     if (expected !== store.revision) {
@@ -344,6 +522,15 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     if (existing && (existing.unit !== u || amount < existing.amount)
         && p.approve_reduction !== true) {
       fail("lowering a spend ceiling requires explicit owner-approved reduction");
+    }
+    const goalRule = store.rules.find(r => r.agent_id === null) ?? null;
+    if (s.agent_id !== null && goalRule) {
+      const weaker = goalRule.unit !== u && goalRule.mode === "hard" && m === "soft";
+      const looser = goalRule.unit === u && goalRule.mode === "hard" && m === "soft";
+      const larger = goalRule.unit === u && amount > goalRule.amount;
+      if ((weaker || looser || larger) && p.approve_reduction !== true) {
+        fail("an agent rule cannot weaken the Goal ceiling");
+      }
     }
     const rule: Rule = {...s, unit: u, mode: m, window: w, amount,
       unknown_spend: unknown, revision: store.revision + 1, owner_reference: reference};
