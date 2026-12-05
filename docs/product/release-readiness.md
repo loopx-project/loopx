@@ -1723,7 +1723,9 @@ Evaluation Ledger under
 - **`history/`**: maintains an unbroken, version-ordered `rubric_v1` record across
   every released `a.b` series (`v0.1.3` onward) while retaining lossless
   `archived_assessments.rubric_v0` snapshots verified against
-  `archive/rubrics/rubric_v0.json`. Releases prior to `v2.3.0` carry
+  `archive/rubrics/rubric_v0.json` (`retained_through_series: "2.4.0"` requires
+  `archived_assessments.rubric_v0` on migrated `<= v2.4.x` records while leaving
+  later native `rubric_v1` releases exempt). Releases prior to `v2.3.0` carry
   `evaluation_mode: retrospective_git_audit`; releases from `v2.3.0` onward
   require `evaluation_mode: release_gate_qualified`. Old releases stay in
   `history/` (tagged `eol` or `superseded`) and are never isolated into

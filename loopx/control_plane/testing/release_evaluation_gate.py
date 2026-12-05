@@ -44,6 +44,7 @@ class _RubricSpec:
     c_regression_cap: float | None
     superseded_by: str | None = None
     superseded_from_series: str | None = None
+    retained_through_series: str | None = None
 
 
 def parse_semver_tuple(version: str) -> tuple[int, int, int]:
@@ -202,6 +203,12 @@ def _parse_archived_rubric_snapshot(
     )
     if superseded_from is not None:
         parse_semver_tuple(superseded_from)
+    retained_through = _as_optional_str(
+        snapshot.get("retained_through_series"),
+        field=f"{prefix}.retained_through_series",
+    )
+    if retained_through is not None:
+        parse_semver_tuple(retained_through)
 
     weights_map = _as_mapping(
         snapshot.get("domain_weights"), field=f"{prefix}.domain_weights"
@@ -252,6 +259,7 @@ def _parse_archived_rubric_snapshot(
         c_regression_cap=c_regression_cap,
         superseded_by=superseded_by,
         superseded_from_series=superseded_from,
+        retained_through_series=retained_through,
     )
 
 
@@ -819,19 +827,57 @@ def _load_validated_ledger_rubrics(
     )
 
 
+def _required_archived_rubrics_for_version(
+    expected_version: str,
+    *,
+    resolved_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+) -> list[str]:
+    target_series = parse_semver_tuple(expected_version)[:2]
+    required: list[str] = []
+    for rubric_id in sorted(archived_specs):
+        if rubric_id == resolved_spec.rubric_version:
+            continue
+        arch_spec = archived_specs[rubric_id]
+        if arch_spec.retained_through_series is None:
+            continue
+        through_series = parse_semver_tuple(arch_spec.retained_through_series)[:2]
+        if target_series > through_series:
+            continue
+        if (
+            arch_spec.effective_from_series is not None
+            and target_series < parse_semver_tuple(arch_spec.effective_from_series)[:2]
+        ):
+            continue
+        required.append(rubric_id)
+    return required
+
+
 def _validate_archived_assessments(
     evaluation: Mapping[str, object],
     *,
+    expected_version: str,
+    resolved_spec: _RubricSpec,
     archived_specs: Mapping[str, _RubricSpec],
     disk_archived_specs: Mapping[str, _RubricSpec] | None,
     scope: str,
     scope_valid: bool,
     issues: list[str],
 ) -> None:
+    required_rubrics = _required_archived_rubrics_for_version(
+        expected_version,
+        resolved_spec=resolved_spec,
+        archived_specs=archived_specs,
+    )
     raw_archived = evaluation.get("archived_assessments")
     if raw_archived is None:
+        for rubric_id in required_rubrics:
+            issues.append(f"missing_required_archived_assessment:{rubric_id}")
         return
     archived_map = _as_mapping(raw_archived, field="evaluation.archived_assessments")
+    for rubric_id in required_rubrics:
+        if rubric_id not in archived_map:
+            issues.append(f"missing_required_archived_assessment:{rubric_id}")
     for raw_key, raw_entry in archived_map.items():
         rubric_id = _as_str(raw_key, field="evaluation.archived_assessments.key")
         arch_spec = archived_specs.get(rubric_id)
@@ -1016,6 +1062,8 @@ def _validate_evaluation_against_specs(
 
     _validate_archived_assessments(
         evaluation,
+        expected_version=expected_version,
+        resolved_spec=resolved_spec,
         archived_specs=archived_specs,
         disk_archived_specs=disk_archived_specs,
         scope=scope,

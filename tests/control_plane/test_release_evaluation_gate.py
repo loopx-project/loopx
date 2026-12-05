@@ -1079,3 +1079,80 @@ def test_series_rejects_premature_future_rubric_adoption(tmp_path: Path) -> None
     tree_receipt = validate_evaluation_ledger_tree(dest)
     assert tree_receipt["ready"] is False
     assert expected_issue in tree_receipt["issues_by_file"]["v2.4.0.json"]
+
+
+def test_migrated_series_require_archived_assessments_while_native_v1_stays_exempt(
+    tmp_path: Path,
+) -> None:
+    # 1. Both CLI counterfactuals (deleted key and empty mapping) fail closed on 2.4.1 patch gate
+    for mode in ("deleted", "empty"):
+        case_dir = tmp_path / f"case-{mode}"
+        dest = _copy_ledger_subset(case_dir / "evals")
+        v240_path = dest / "history" / "v2.4.0.json"
+        v240_payload = _load_json(v240_path)
+        if mode == "deleted":
+            v240_payload.pop("archived_assessments", None)
+        else:
+            v240_payload["archived_assessments"] = {}
+        v240_path.write_text(json.dumps(v240_payload, indent=2), encoding="utf-8")
+
+        repo = case_dir / "patch-repo"
+        source = _init_candidate_repo(repo, "2.4.1")
+        manifest = _valid_manifest_for_source(source)
+        manifest_path = case_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        rc, cli_payload = _run_release_qualification_cli(
+            manifest_path=manifest_path,
+            repo=repo,
+            evaluations_dir=dest,
+            prior_stable_version="2.4.0",
+        )
+        assert rc == 1
+        assert cli_payload["ready_for_release"] is False
+        assert cli_payload["decision"] == "hold_evaluation_gate_failed"
+        assert (
+            "missing_required_archived_assessment:rubric_v0"
+            in cli_payload["evaluation_gate"]["issues"]
+        )
+
+    # 2. Ledger tree rejects stripped current.json while native 2.5.0+ rubric_v1 remains exempt
+    dest = _copy_ledger_subset(tmp_path / "ledger-and-native")
+    current_path = dest / "current.json"
+    current_payload = _load_json(current_path)
+    current_payload["archived_assessments"] = {}
+    current_path.write_text(json.dumps(current_payload, indent=2), encoding="utf-8")
+    tree_receipt = validate_evaluation_ledger_tree(dest)
+    assert tree_receipt["ready"] is False
+    assert (
+        "missing_required_archived_assessment:rubric_v0"
+        in tree_receipt["issues_by_file"]["current.json"]
+    )
+
+    horizon = _load_json(dest / "horizon.json")
+    v240 = _load_json(dest / "history" / "v2.4.0.json")
+    native_v250 = copy.deepcopy(v240)
+    native_v250.pop("archived_assessments", None)
+    native_v250["rubric_version"] = "rubric_v1"
+    native_v250["generation_status"] = "candidate"
+    native_v250["semver"] = {"major": 2, "minor": 5, "patch": 0}
+    candidate_source = {
+        "git_commit": "3" * 40,
+        "git_tree": "4" * 40,
+        "git_dirty": False,
+        "package_version": "2.5.0",
+        "version_tag": "v2.5.0",
+    }
+    native_v250["source"] = dict(candidate_source)
+    native_v250["a_scale"]["delta_from_prior"] = 0.0
+    assert (
+        validate_evaluation_document(
+            native_v250,
+            horizon=horizon,
+            expected_version="2.5.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
