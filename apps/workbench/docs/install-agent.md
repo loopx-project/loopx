@@ -20,9 +20,9 @@ LOOCHAT_REF="$ref" bash /tmp/loopx-workbench-install.sh
 - Git 克隆：`~/.local/share/loochat`，可由 `LOOCHAT_HOME` 覆盖。
 - 应用和 npm workspaces：`~/.local/share/loochat/apps/workbench`。
 - 配置：`~/.config/loochat/.env`；设置 `XDG_CONFIG_HOME` 时跟随该目录。
-- 数据：`~/.local/state/loochat/data`；设置 `XDG_STATE_HOME` 时跟随该目录。
+- 数据：`~/.local/state/loochat/data`；设置 `XDG_STATE_HOME` 时跟随该目录。全新独立安装默认使用数据目录下的 `projects/` 作为工作区。可在首次安装时用 `LOOCHAT_WORKDIRS` 指定已有项目；更新保留已有配置。
 
-使用 shallow、partial clone 和 sparse checkout，只检出 `apps/workbench` 及 Git cone 模式保留的父目录文件。Git 服务不支持 partial clone 时会退回下载该浅历史所需的对象；不会检出整个仓库。`LOOCHAT_REPO` 可以覆盖 Git 来源，例如 `file:///path/to/loopx`。更新时继续传入同样的来源与目录。
+使用 shallow、partial clone 和 sparse checkout，检出 `apps/workbench`、网页构建所需的共享源码 `loopx/control_plane` 及 Git cone 模式保留的父目录文件。Git 服务不支持 partial clone 时会退回下载该浅历史所需的对象；不会检出整个仓库。`LOOCHAT_REPO` 可以覆盖 Git 来源，例如 `file:///path/to/loopx`。更新时继续传入同样的来源与目录。
 
 ## 连接 LoopX Core
 
