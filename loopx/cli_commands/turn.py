@@ -480,13 +480,23 @@ def _handle_turn_command_scoped(
                 persist_backup=False,
             )
 
+            inspect_codex_binding = (
+                args.turn_command == "plan"
+                and args.include_transaction_detail
+                and args.host == "codex-cli"
+                and decision.get("normal_delivery_allowed") is True
+            )
+
             def _resolve_plan_for_iteration_context(iter_ctx: str) -> dict[str, Any]:
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
                 if (
-                    ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
-                     or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
+                    (
+                        inspect_codex_binding
+                        or (args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
+                        or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent"))
+                    )
                     and not resume_requested
                     and not getattr(args, "resume_turn_key", None)
                     and iter_ctx != "fresh"
@@ -501,6 +511,7 @@ def _handle_turn_command_scoped(
                         session_file=builtin_native_session_file(
                             args.host, managed_operation=bool(dsh_operation_module),
                         ),
+                        read_only=inspect_codex_binding,
                     )
                 return build_loopx_turn_plan(
                     decision,

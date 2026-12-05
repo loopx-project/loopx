@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -62,6 +62,66 @@ def _turn_start_observation_lines(payload: Mapping[str, object]) -> list[str]:
         if isinstance(readback, Mapping):
             lines.extend(f"- {result['capability_id']}: {line}" for line in readback.get("summary_lines", []))
     return lines
+
+
+def format_turn_journal_observation(
+    journal_readback: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build the canonical `journal_observation` projection for failed/error Turn payloads."""
+    return {
+        "scope": "original_turn",
+        "status": "observed" if journal_readback is not None else "unavailable",
+        **({key: journal_readback[key] for key in (
+            "journal_consistent", "journal_status", "completed_phases",
+            "recorded_effects", "recovery_decision",
+        )} if journal_readback is not None else {}),
+    }
+
+
+def read_turn_journal_readback(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    turn_key: str,
+    inspect_journal: Callable[..., Mapping[str, Any] | None],
+) -> Mapping[str, Any] | None:
+    """Safely inspect an original Turn journal, returning None when unavailable."""
+    if not turn_key:
+        return None
+    try:
+        return inspect_journal(
+            runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            turn_key=turn_key,
+        )
+    except Exception:  # noqa: BLE001 - retain original error and unknown effects
+        return None
+
+
+def attach_failed_turn_journal_observation(
+    result: dict[str, Any],
+    *,
+    payload: Mapping[str, Any],
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    inspect_journal: Callable[..., Mapping[str, Any] | None],
+) -> None:
+    """Ensure normal failed Turn execution payloads carry canonical `journal_observation`."""
+    if result.get("ok") is False and "journal_observation" not in result:
+        transaction = payload.get("transaction")
+        transaction_map = transaction if isinstance(transaction, Mapping) else {}
+        turn_key = str(result.get("resume_turn_key") or transaction_map.get("turn_key") or "")
+        readback = read_turn_journal_readback(
+            runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            turn_key=turn_key,
+            inspect_journal=inspect_journal,
+        )
+        result["journal_observation"] = format_turn_journal_observation(readback)
 
 
 def build_turn_error_payload(
@@ -132,14 +192,8 @@ def build_turn_error_payload(
         "error": str(exc),
         "effects": effects,
         "effects_scope": "current_invocation",
-        **({"journal_observation": {
-            "scope": "original_turn",
-            "status": "observed" if journal_readback is not None else "unavailable",
-            **({key: journal_readback[key] for key in (
-                "journal_consistent", "journal_status", "completed_phases",
-                "recorded_effects", "recovery_decision",
-            )} if journal_readback is not None else {}),
-        }} if execution_started else {}),
+        **({"journal_observation": format_turn_journal_observation(journal_readback)}
+           if execution_started else {}),
         **resume,
         **({"recovery_decision": exc.decision}
            if isinstance(exc, TurnRecoveryBlockedError) else {}),
@@ -364,6 +418,7 @@ def render_loopx_turn_journal_inspection_markdown(
     completed_phases = payload.get("completed_phases")
     violations = payload.get("violations")
     host_attempt_usage = payload.get("host_attempt_usage")
+    host_attempt_runtime = payload.get("host_attempt_runtime")
     recovery = (
         payload.get("recovery_decision")
         if isinstance(payload.get("recovery_decision"), dict)
@@ -409,6 +464,11 @@ def render_loopx_turn_journal_inspection_markdown(
             *(
                 [f"- host_attempt_usage: {json.dumps(host_attempt_usage, ensure_ascii=False)}"]
                 if isinstance(host_attempt_usage, dict)
+                else []
+            ),
+            *(
+                [f"- host_attempt_runtime: {json.dumps(host_attempt_runtime, ensure_ascii=False)}"]
+                if isinstance(host_attempt_runtime, dict)
                 else []
             ),
             *(
