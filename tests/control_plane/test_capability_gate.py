@@ -205,3 +205,36 @@ def test_one_todo_identity_is_not_duplicated_by_display_text() -> None:
 def test_authoritative_empty_backlog_does_not_revive_stale_first_item() -> None:
     assert _gate({"executable_backlog_items": [], "first_executable_items": [
         _todo("todo_stale", index=1, required=["network"])]}) is None
+
+
+def test_capability_gate_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.agents import capability_gate as gate_mod
+
+    gate_mod._missing.cache_clear()
+    seen: list[tuple[str, object]] = []
+
+    def _fake_eval(_op: str, payload: dict[str, Any]) -> dict[str, Any]:
+        seen.append((str(payload.get("operation")), effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if payload.get("operation") == "missing":
+            return {"schema_version": "capability_gate_result_v0", "result": [["network"]]}
+        return {"schema_version": "capability_gate_result_v0", "result": None}
+
+    monkeypatch.setattr(gate_mod, "effect_runtime_result", _fake_eval)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    missing = gate_mod.missing_required_capabilities(
+        _todo("todo_scope_missing", index=1, required=["network"]),
+        available_capabilities=[],
+    )
+    assert missing == ["network"]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    built = _gate({"executable_backlog_items": [_todo("todo_scope_gate", index=1, required=["network"])]})
+    assert built is None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [op for op, _ in seen] == ["missing", "project"]
+    assert all(rev is not None for _, rev in seen)
+    gate_mod._missing.cache_clear()

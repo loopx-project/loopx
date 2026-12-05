@@ -8,7 +8,7 @@ from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result
 from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
@@ -111,6 +111,7 @@ def collaboration_goal_scope(
 
     registry_path = Path(registry_path).expanduser().resolve()
     with ExitStack() as guards:
+        guards.enter_context(effect_runtime_request_scope())
         guards.enter_context(
             exclusive_cross_runtime_file_lock(
                 guard_path(registry_path, goal_id),
@@ -159,6 +160,7 @@ def collaboration_goal_scope(
         )
 
 
+@effect_runtime_request_scope()
 def capture_collaboration_goal_ref(
     registry_path: Path,
     *,
@@ -215,6 +217,7 @@ def _lifecycle_scope_facts(scope: CollaborationGoalScope) -> dict[str, Any]:
     }
 
 
+@effect_runtime_request_scope()
 def decide_collaboration_lifecycle(
     scope: CollaborationGoalScope,
     *,
@@ -246,6 +249,7 @@ def decide_collaboration_lifecycle(
     return result
 
 
+@effect_runtime_request_scope()
 def inspect_original_request_batch(
     scope: CollaborationGoalScope, deliveries: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
