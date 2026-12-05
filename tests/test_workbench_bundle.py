@@ -22,6 +22,7 @@ def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output
     (daemon / "package.json").write_text('{"name":"fixture-daemon","version":"1.0.0"}')
     (source / "build.mjs").write_text("""
 import { mkdirSync, writeFileSync } from 'node:fs';
+writeFileSync(new URL('./node_modules/.loopx-web-inputs.json', import.meta.url), JSON.stringify(['shared.ts']));
 for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js', 'web/dist/index.html']) {
   const file = new URL('./packages/' + path, import.meta.url);
   mkdirSync(new URL('.', file), { recursive: true });
@@ -30,8 +31,12 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js'
 """)
     subprocess.run(["npm", "install", "--package-lock-only", "--offline", "--no-audit", "--no-fund"], cwd=source, check=True)
 
+    shared_text = "first"
+
     def stage(name, previous=None):
-        dest = tmp_path / name
+        dest = tmp_path / name / "apps/workbench"
+        dest.parent.mkdir(parents=True)
+        (dest.parent.parent / "shared.ts").write_text(shared_text)
         shutil.copytree(source, dest)
         args = [sys.executable, str(SCRIPT), str(dest)]
         if previous:
@@ -44,6 +49,10 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js'
     assert "built and verified" in output
     second, output = stage("second", first)
     assert "reused and verified" in output
+    shared_text = "second"
+    _, output = stage("shared-source-change", first)
+    assert "built and verified" in output
+    shared_text = "first"
     (second / "packages/web/dist/index.html").write_text("damaged")
     assert (first / "packages/web/dist/index.html").read_text() == "built"
     _, output = stage("repair", second)

@@ -51,11 +51,34 @@ def digest(root: Path, paths: list[Path], *, source: bool = False) -> str:
     return result.hexdigest()
 
 
-def verified(app: Path, inputs: dict) -> bool:
+def shared_source_digest(app: Path, manifest_app: Path) -> str:
+    repo = app.parent.parent
+    manifest = manifest_app / "node_modules/.loopx-web-inputs.json"
+    if manifest.resolve() != manifest or not manifest.is_file():
+        raise ValueError("Missing or invalid Workbench build input manifest")
+    names = json.loads(manifest.read_text())
+    if not isinstance(names, list):
+        raise ValueError("Invalid Workbench build inputs")
+    paths = []
+    for name in names:
+        if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError("Invalid shared Workbench source path")
+        path = repo / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("Shared Workbench input must be a regular repository file")
+        paths.append(path)
+    return digest(repo, paths)
+
+
+def verified(app: Path, inputs: dict, source_app: Path) -> bool:
     try:
         receipt = json.loads((app / RECEIPT).read_text())
-        return (receipt["inputs"] == inputs and all((app / name).exists() for name in REQUIRED)
-                and receipt["outputs"] == digest(app, outputs(app)))
+        return (
+            receipt["inputs"] == inputs
+            and all((app / name).exists() for name in REQUIRED)
+            and receipt["outputs"] == digest(app, outputs(app))
+            and receipt["shared_source"] == shared_source_digest(source_app, app)
+        )
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return False
 
@@ -77,7 +100,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     }
     if previous is not None:
         previous = previous.resolve()
-    if previous and verified(previous, inputs):
+    if previous and verified(previous, inputs, app):
         for src in outputs(previous):
             dst = app / src.relative_to(previous)
             if platform.system() == "Darwin":
@@ -88,15 +111,21 @@ def prepare(app: Path, previous: Path | None) -> None:
                     shutil.rmtree(dst)
             shutil.copytree(src, dst, symlinks=True)
         shutil.copyfile(previous / RECEIPT, app / RECEIPT)
-        if not verified(app, inputs):
+        if not verified(app, inputs, app):
             raise ValueError("Copied Workbench runtime failed verification")
         print("Workbench runtime reused and verified")
         return
     subprocess.run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], cwd=app, check=True)
-    subprocess.run(["npm", "run", "build"], cwd=app, check=True)
+    subprocess.run(["npm", "run", "build"], cwd=app, check=True,
+                   env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
     if not all((app / name).exists() for name in REQUIRED):
         raise ValueError("Incomplete Workbench runtime after build")
-    (app / RECEIPT).write_text(json.dumps({"inputs": inputs, "outputs": digest(app, outputs(app))}) + "\n")
+    receipt = {
+        "inputs": inputs,
+        "shared_source": shared_source_digest(app, app),
+        "outputs": digest(app, outputs(app)),
+    }
+    (app / RECEIPT).write_text(json.dumps(receipt) + "\n")
     print("Workbench runtime built and verified")
 
 
