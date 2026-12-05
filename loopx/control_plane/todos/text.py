@@ -178,6 +178,8 @@ def compact_todo_text(value: object) -> str:
 
 
 def normalize_new_todo(text: str) -> str:
+    if not isinstance(text, str):
+        raise TypeError("todo text must be a string")
     compact = compact_todo_text(text)
     if not compact:
         raise ValueError("todo text must not be empty")
