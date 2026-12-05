@@ -431,16 +431,22 @@ def current_turn_host_launch_decision(
             runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
             request_subject=identity.request_subject,
             turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref)
-        _attach_original_replan_settlement(current, registry_path=registry_path,
-            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
-            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
-            receipt_bound_todo_id=identity.todo_id or None)
         launch = {"current": current, "planned_effective_action": planned_effective_action}
         # The shared typed launch owner retains refusal precedence (including
         # Stop/witness failures) and compares the original effective action.
         if (current.get("should_run") is not True
                 or current.get("effective_action") != planned_effective_action):
             return launch
+        selected = current.get("selected_todo")
+        if (
+            identity.request_subject is None and identity.todo_id is not None
+            and isinstance(selected, Mapping) and selected.get("todo_id") != identity.todo_id
+        ):
+            raise FirstPartyHostRuntimeRejected("current_turn_selection_changed")
+        _attach_original_replan_settlement(current, registry_path=registry_path,
+            runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
+            turn_instance_id=identity.turn_instance_id, goal_ref=goal_ref,
+            receipt_bound_todo_id=identity.todo_id or None)
         current_contract = compose_turn_decision(
             current, scheduler_execution_context=scheduler_execution_context,
         )

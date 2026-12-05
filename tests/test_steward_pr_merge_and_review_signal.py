@@ -595,7 +595,8 @@ def _steward_with_repo(steward_comp, tmp_path):
     return steward_comp
 
 
-def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch) -> None:  # noqa: F811
+@pytest.mark.parametrize("decision", ["confirm", "cancel"])
+def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_path, monkeypatch, decision) -> None:  # noqa: F811
     store, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
     head = "e" * 40
     merge_commit = "f" * 40
@@ -660,13 +661,18 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         "gate": None,
     }
     monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
-    transport.admit("steward-app", provider.event("steward-app", "ask-merge", "合并 PR #42"))
+    event = provider.event("steward-app", "ask-merge", "解决冲突、评审并合并 https://github.com/org/repo/pull/42")
+    transport.admit("steward-app", event)
     original = transport.core.pending()[0]
     assert finish(runtime, original)["status"] == "completed"
     transport.reconcile()
 
     assert state_box["merge_calls"] == []
-    preview = transport.core.actions.store.list()[0]
+    # Redelivery of the same owner event must reuse its preview before confirmation.
+    transport.admit("steward-app", event)
+    transport.reconcile()
+    preview, = transport.core.actions.store.list()
+    assert state_box["merge_calls"] == []
     assert preview["action_kind"] == "pr.merge"
     assert preview["permission_classification"] == "protected"
     assert preview["status"] == "preview_ready"
@@ -678,6 +684,18 @@ def test_steward_protected_merge_confirm_and_private_chat_report(steward, tmp_pa
         and "https://github.com/org/repo/pull/42#pullrequestreview-4201" in text
         for profile, text in provider.writes
     )
+
+    if decision == "cancel":
+        command = f"/cancel {preview['proposal_id']}"
+        transport.admit("steward-app", provider.event("steward-app", "cancel-merge", command))
+        transport.reconcile()
+        transport.admit("steward-app", event)
+        transport.reconcile()
+        cancelled, = transport.core.actions.store.list()
+        assert cancelled["proposal_id"] == preview["proposal_id"]
+        assert cancelled["status"] == "cancelled"
+        assert state_box["merge_calls"] == []
+        return
 
     # Confirm executes gh pr merge with exact head match and --admin, then reports in private chat
     cmd = f"/confirm {preview['proposal_id']}"
