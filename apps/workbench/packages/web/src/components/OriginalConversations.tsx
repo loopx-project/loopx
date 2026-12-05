@@ -3,9 +3,13 @@ import { formatDateTime, t } from '../i18n';
 import { originalConversations, originalHistory, type OriginalConversation } from '../loopx/original-conversations';
 import type { ManagerMessage } from '../loopx/manager';
 
+import { OriginalConversationComposer } from './OriginalConversationComposer';
+import { OriginalConversationTask } from './OriginalConversationTask';
+import type { GoalBinding } from '../loopx/launch';
+
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
 
-function AgentConversations({ goalId, agentId, token }: { goalId: string; agentId: string; token?: string }) {
+function AgentConversations({ goalId, agentId, token, binding }: { binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [attempt, retry] = useState(0);
@@ -35,10 +39,17 @@ function AgentConversations({ goalId, agentId, token }: { goalId: string; agentI
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{view.messages.map(message =>
       <li key={message.id}><strong>{message.role === 'user' ? t('markdown.you') : agentId}</strong><p>{message.text}</p></li>)}</ol>
       : <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
+    {view.kind === 'history' && selected && binding?.permission === 'workspace_auto'
+      && binding.goalId === selected.goalId && binding.managedAgentId === selected.agentId
+      && binding.goalInstanceId === selected.instance && <>
+        <OriginalConversationComposer key={selected.sessionId}
+        token={token} target={selected} onHistory={messages => setView({ kind: 'history', messages })} />
+        <OriginalConversationTask target={selected} token={token} />
+      </>}
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token }: { goalId: string; agents?: string[]; token?: string }) {
+export function OriginalConversations({ goalId, agents, token, binding }: { binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
   const [chosen, choose] = useState<string | null>(null);
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
@@ -46,6 +57,6 @@ export function OriginalConversations({ goalId, agents, token }: { goalId: strin
   return <>
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
-    {agent && <AgentConversations key={agent} goalId={goalId} agentId={agent} token={token} />}
+    {agent && <AgentConversations key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
   </>;
 }
