@@ -1310,3 +1310,70 @@ def test_steward_foreground_soft_timeout_graceful_handoff_prevents_lockup_and_pr
     finally:
         release_slow.set()
         runtime.close()
+
+
+def test_steward_lane_slot_released_when_soft_timeout_timer_start_fails(
+    steward, monkeypatch  # noqa: F811
+) -> None:
+    import pytest
+
+    from loopx.capabilities.native_chat import session_queue as session_queue_mod
+    from loopx.capabilities.native_chat.session_queue import (
+        _acquire_steward_lane_slot,
+        _steward_lane_limiter,
+    )
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    runtime.max_steward_concurrent_lanes = 1
+    runtime.steward_foreground_soft_timeout_sec = 0.08
+    limiter = _steward_lane_limiter(runtime)
+
+    real_timer_cls = session_queue_mod.threading.Timer
+    first_start_failed = {"done": False}
+
+    class _FailingOnceTimer:
+        def __init__(self, interval: float, function: Any, args: Any = None, kwargs: Any = None) -> None:
+            self._inner = real_timer_cls(interval, function, args=args, kwargs=kwargs)
+            self.daemon = False
+
+        def start(self) -> None:
+            if not first_start_failed["done"]:
+                first_start_failed["done"] = True
+                raise RuntimeError("cannot start timer")
+            self._inner.daemon = self.daemon
+            self._inner.start()
+
+        def cancel(self) -> None:
+            self._inner.cancel()
+
+    monkeypatch.setattr(session_queue_mod.threading, "Timer", _FailingOnceTimer)
+
+    try:
+        failing_req = _admit_topic_message(transport, provider, binding, "timer-fail-qa", "Trigger timer setup failure")
+        session = store.load_session(failing_req["session_id"])
+        turn = store.load_turn(failing_req["session_id"], failing_req["turn_id"])
+        with pytest.raises(RuntimeError, match="cannot start timer"):
+            with _acquire_steward_lane_slot(
+                runtime,
+                session,
+                turn,
+                session_id=failing_req["session_id"],
+                turn_id=failing_req["turn_id"],
+            ):
+                pytest.fail("body must not run when timer.start() fails")
+
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+
+        # The failed slot acquisition must not wedge the limiter (limit=1); subsequent turns run normally.
+        assert finish(runtime, failing_req)["status"] == "completed"
+        followup_req = _admit_topic_message(transport, provider, binding, "timer-recover-qa", "Subsequent healthy turn")
+        assert finish(runtime, followup_req)["status"] == "completed"
+        with limiter._condition:
+            assert limiter._active_count == 0
+            assert limiter._fast_active == 0
+            assert limiter._slow_active == 0
+    finally:
+        runtime.close()

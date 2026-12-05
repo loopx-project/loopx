@@ -328,25 +328,25 @@ def _acquire_steward_lane_slot(
         is_cancelled=lambda: _turn_cancelled(controller, session_id, turn_id),
     )
     timer: threading.Timer | None = None
-    soft_timeout_sec = _resolve_steward_foreground_soft_timeout_sec(controller) if lane == "fast" else None
-    if soft_timeout_sec is not None:
-        def _on_soft_timeout() -> None:
-            if controller.closed.is_set() or _turn_cancelled(controller, session_id, turn_id):
-                return
-            if not limiter.handoff(lease):
-                return
-            _emit_foreground_soft_timeout_handoff(
-                controller,
-                session_id=session_id,
-                turn_id=turn_id,
-                lane=lane,
-                soft_timeout_sec=soft_timeout_sec,
-            )
-
-        timer = threading.Timer(soft_timeout_sec, _on_soft_timeout)
-        timer.daemon = True
-        timer.start()
     try:
+        soft_timeout_sec = _resolve_steward_foreground_soft_timeout_sec(controller) if lane == "fast" else None
+        if soft_timeout_sec is not None:
+            def _on_soft_timeout() -> None:
+                if controller.closed.is_set() or _turn_cancelled(controller, session_id, turn_id):
+                    return
+                if not limiter.handoff(lease):
+                    return
+                _emit_foreground_soft_timeout_handoff(
+                    controller,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    lane=lane,
+                    soft_timeout_sec=soft_timeout_sec,
+                )
+
+            timer = threading.Timer(soft_timeout_sec, _on_soft_timeout)
+            timer.daemon = True
+            timer.start()
         yield
     finally:
         if timer is not None:
