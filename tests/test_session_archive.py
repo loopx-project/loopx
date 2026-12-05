@@ -279,3 +279,68 @@ def test_archive_preserves_parked_and_rejects_invalid_limits(tmp_path: Path) -> 
     assert res["archived"] is True
     retained_turns = sorted(p.stem for p in (store._session_dir(session_id) / "turns").glob("*.json"))
     assert retained_turns == ["turn-0001", "turn-0002", "turn-0005"]
+
+
+def test_archive_manifest_write_failure_preserves_live_turns_and_allows_same_id_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.native_chat import session_archive as session_archive_mod
+
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in range(1, 5):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=True,
+            with_stale_locks=True,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    real_write_json_atomic = session_archive_mod.write_json_atomic
+    failed_once = {"done": False}
+
+    def _fail_manifest_once(path: Path, payload: object, **kwargs: object) -> None:
+        if path.name == "manifest.json" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("simulated disk full during manifest write")
+        real_write_json_atomic(path, payload, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "write_json_atomic", _fail_manifest_once)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-retry-01",
+        )
+
+    # Live turns, events, messages, and archives directory must remain intact on manifest failure.
+    assert store.load_turn(session_id, "turn-0002") is not None
+    assert (store._session_dir(session_id) / "turns" / "turn-0002.events.jsonl").exists()
+    assert len(store.session_snapshot(session_id, strict_messages=True)["messages"]) == 4
+    archives_root = store._session_dir(session_id) / "archives"
+    assert not (archives_root / "archive-retry-01").exists()
+    assert list(archives_root.iterdir()) == []
+
+    # Retrying with the exact same archive_id succeeds cleanly.
+    res = store.archive_session_history(
+        session_id,
+        retain_messages=1,
+        retain_turns=1,
+        archive_id="archive-retry-01",
+    )
+    assert res["archived"] is True
+    assert res["archive_id"] == "archive-retry-01"
+    manifest = json.loads((archives_root / "archive-retry-01" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["messages_archived_sha256"] == res["messages_archived_sha256"]
+    assert store.load_turn(session_id, "turn-0002") is None
+    assert store.load_turn(session_id, "turn-0004") is not None
+    assert len(store.session_snapshot(session_id, strict_messages=True)["messages"]) == 1
