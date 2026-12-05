@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { discoveryErrorText, discoveryIsRunning, stepReasonText, visibleCandidates } from '../loopx/discovery';
 import { LoopDiscoverySession, type DiscoveryView } from '../loopx/discovery-session';
 import type { GoalPermission } from '../loopx/launch';
-import { createLoopOneClick, type CreatedLoop, type OneClickSource } from '../loopx/one-click';
+import { createLoopOneClick, OneClickError, type CreatedLoop, type OneClickAttempt, type OneClickSource } from '../loopx/one-click';
 import { boundedSchedule, cadenceLabel, goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
 import { IconActivity, IconPalette, IconSearch, IconTarget } from './icons';
 
@@ -32,6 +32,9 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
   const [busy, setBusy] = useState<{ key: string; phase: 'drafting' | 'creating' } | null>(null);
   const busyRef = useRef(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // A click whose confirmation did not finish keeps, per card, the proposal the core reviewed for it: the next click
+  // confirms that one instead of reviewing another, so a reply the browser lost does not become a second Goal.
+  const attempts = useRef(new Map<string, OneClickAttempt>());
   useEffect(() => {
     if (api.demo) return;
     const current = new LoopDiscoverySession(api, cwd, setView);
@@ -49,10 +52,12 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, permission
     busyRef.current = true;
     setBusy({ key, phase: 'drafting' }); setErrors(current => { const next = { ...current }; delete next[key]; return next; });
     try {
-      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, onPhase: phase => setBusy({ key, phase }) });
+      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
+      attempts.current.delete(key);
       session.current?.refresh();
       onCreated(created);
     } catch (error) {
+      if (error instanceof OneClickError && error.attempt) attempts.current.set(key, error.attempt); else attempts.current.delete(key);
       setErrors(current => ({ ...current, [key]: error instanceof Error ? error.message : String(error) }));
     } finally { busyRef.current = false; setBusy(null); }
   };

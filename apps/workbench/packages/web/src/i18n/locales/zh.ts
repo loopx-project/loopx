@@ -3258,6 +3258,7 @@ export const zh = {
   'loopStarter.createdScheduleFailed': (title: string, reason: string) => `已创建「${title}」，但自动推进未能确认启用：${reason}`,
   'loopStarter.cadence.maxRuns': (n: number) => `最多 ${n} 次`,
   'loopStarter.cadence.until': (date: string) => `到 ${date}`,
+  'loopStarter.cadence.unbounded': '不自动停止',
   'loopStarter.cron.daily': (time: string) => `每天 ${time}`,
   'loopStarter.cron.weekdays': (time: string) => `每个工作日 ${time}`,
   'loopStarter.cron.weekly': (days: string[], time: string) => `每${days.join('、')} ${time}`,

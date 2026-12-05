@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -148,6 +148,29 @@ test('goal draft: a model that fails, times out or overreaches hands back the st
     assert.equal(inherited.generatedBy, 'model');
     assert.deepEqual(inherited.schedule, { cron: '0 18 * * 4', prompt: '只读整理周报。', maxRuns: 8, endAt: null }, 'an unbounded proposal inherits the cap that was sent, not the default');
     assert.equal(asks.length, 15, 'every path asked exactly once');
+  } finally { await f.close(); }
+});
+
+test('goal draft: a README symlinked out of the allowed workdirs is not read; a link that stays inside is', async () => {
+  const f = fixture();
+  const secret = 'SYNTHETIC-OUTSIDE-README-LINE';
+  writeFileSync(join(f.outside, 'secret.txt'), `# not this project\n${secret}\n`);
+  symlinkSync(join(f.outside, 'secret.txt'), join(f.cwd, 'README.md'));
+  writeFileSync(join(f.cwd, 'readme.md'), "# demo-project\n\nThe project's own readme.\n");
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer', model: null });
+  const draft = f.drafts({ ask: f.onAsk(modelReply(), f.asks) });
+  try {
+    assert.equal((await draft.draft({ ...candidate, cwd: f.cwd })).generatedBy, 'model');
+    assert.ok(!f.asks[0].prompt.includes(secret), 'a README symlinked out of the allowed workdirs is not handed to the model');
+    assert.match(f.asks[0].prompt, /The project's own readme\./, 'the next README name in the folder is read instead');
+    rmSync(join(f.cwd, 'readme.md'));
+    await draft.draft({ ...candidate, cwd: f.cwd });
+    assert.match(f.asks[1].prompt, /"readme":null/, 'with nothing else to read, the workspace context has no README');
+    rmSync(join(f.cwd, 'README.md'));
+    writeFileSync(join(f.cwd, 'docs.md'), '# demo-project\n\nLinked README inside the project.\n');
+    symlinkSync(join(f.cwd, 'docs.md'), join(f.cwd, 'README.md'));
+    await draft.draft({ ...candidate, cwd: f.cwd });
+    assert.match(f.asks[2].prompt, /Linked README inside the project\./, 'a README symlinked inside the allowed workdirs is read');
   } finally { await f.close(); }
 });
 

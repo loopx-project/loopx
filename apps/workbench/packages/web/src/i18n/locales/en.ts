@@ -3260,6 +3260,7 @@ export const en: Messages = {
   'loopStarter.createdScheduleFailed': (title: string, reason: string) => `Created “${title}”, but scheduled continuation could not be confirmed: ${reason}`,
   'loopStarter.cadence.maxRuns': (n: number) => `up to ${n} runs`,
   'loopStarter.cadence.until': (date: string) => `until ${date}`,
+  'loopStarter.cadence.unbounded': 'no automatic stop',
   'loopStarter.cron.daily': (time: string) => `Daily at ${time}`,
   'loopStarter.cron.weekdays': (time: string) => `Weekdays at ${time}`,
   'loopStarter.cron.weekly': (days: string[], time: string) => `${days.map(day => `${day}s`).join(', ')} at ${time}`,

@@ -4,7 +4,7 @@ import { Api } from '../src/api';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
-import { createLoopOneClick } from '../src/loopx/one-click';
+import { createLoopOneClick, OneClickError } from '../src/loopx/one-click';
 import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, starterTemplates } from '../src/loopx/starter-templates';
 
 // Synthetic contract fixture, never a fallback for the production endpoints.
@@ -33,15 +33,18 @@ test('cron shapes of starters and candidates are worded in each language; others
     for (const other of ['*/5 * * * *', '0 10,15 * * *', '0 10 1 * *', '0 10 * * 1-8', '60 10 * * *', '0 10 * *', 'nope']) assert.equal(cronLabel(other), null, other);
     assert.equal(cadenceLabel({ cron: '0 10 * * 1-5', maxRuns: 20, endAt: null }), '每个工作日 10:00 · 最多 20 次');
     assert.equal(cadenceLabel({ cron: '*/5 * * * *', maxRuns: null, endAt: '2027-01-01T00:00:00.000Z' }), '*/5 * * * * · 到 2027/1/1');
-    assert.equal(cadenceLabel({ cron: '0 10 * * *', maxRuns: null, endAt: null }), '每天 10:00');
+    // A cadence without any stop condition says so: the dialog shows this note for the schedule it will create.
+    assert.equal(cadenceLabel({ cron: '0 10 * * *', maxRuns: null, endAt: null }), '每天 10:00 · 不自动停止');
     setLocale('en');
     assert.equal(cronLabel('0 10 * * 1-5'), 'Weekdays at 10:00');
     assert.equal(cronLabel('0 10 * * 1'), 'Mondays at 10:00');
     assert.equal(cronLabel('30 15 * * 2,5'), 'Tuesdays, Fridays at 15:30');
     assert.equal(cadenceLabel({ cron: '0 10 * * 1-5', maxRuns: 20, endAt: null }), 'Weekdays at 10:00 · up to 20 runs');
+    assert.equal(cadenceLabel({ cron: '0 10 * * 1', maxRuns: null, endAt: null }), 'Mondays at 10:00 · no automatic stop');
     setLocale('ja');
     assert.equal(cronLabel('0 10 * * 1'), '毎週月曜日 10:00');
     assert.equal(cadenceLabel({ cron: '0 10 * * 1', maxRuns: 8, endAt: null }), '毎週月曜日 10:00 · 最大 8 回');
+    assert.equal(cadenceLabel({ cron: '0 10 * * 1', maxRuns: null, endAt: null }), '毎週月曜日 10:00 · 自動停止なし');
   } finally { setLocale('zh'); }
 });
 
@@ -193,7 +196,9 @@ test('without a configured model, the cap the card shows is the cap that is enab
 test('a Goal that cannot be created fails the click; a Goal whose schedule cannot be confirmed is reported with a remedy, never hidden', async context => {
   let h = core(() => modelReply(), { apply: 'denied' });
   context.mock.method(globalThis, 'fetch', h.fetch_);
-  await assert.rejects(createLoopOneClick({ ...input, api: h.api, token: 'test-token' }), /Apply denied/);
+  const refused = await createLoopOneClick({ ...input, api: h.api, token: 'test-token' }).catch((error: unknown) => error);
+  assert.ok(refused instanceof OneClickError && /Apply denied/.test(refused.message));
+  assert.equal(refused.attempt, undefined, 'a refusal ends the attempt: the next click reviews anew');
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply']);
   for (const schedule of ['denied', 'unbounded'] as const) {
     h = core(() => modelReply(), { schedule });
@@ -212,6 +217,94 @@ test('a Goal that cannot be created fails the click; a Goal whose schedule canno
   const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', model: null, effort: null });
   assert.equal(created.generatedBy, 'rules');
   assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${candidate.objective.length}`, agent: 'draft-agent', permission: 'read_only' });
+});
+
+test('a click whose confirmation did not finish keeps its proposal: the next click confirms the same one, so one Goal and one schedule', async context => {
+  const h = core(() => modelReply());
+  const applies: Array<Record<string, unknown>> = [];
+  const fetch_ = async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.endsWith('/launch/apply')) return h.fetch_(input as never, init);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    h.calls.push({ url, body });
+    applies.push(body);
+    // The daemon confirmed the first proposal; its reply was lost on the way back.
+    if (applies.length === 1) throw new TypeError('Failed to fetch');
+    return Response.json({ threadId: 'thread-test', goalId: 'goal-test', reused: true });
+  };
+  context.mock.method(globalThis, 'fetch', fetch_);
+  const phases: string[] = [];
+  const first = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', onPhase: phase => phases.push(phase) }).catch((error: unknown) => error);
+  assert.ok(first instanceof OneClickError, 'the click fails');
+  assert.equal(first.message, 'Failed to fetch');
+  assert.ok(first.attempt, 'the proposal is kept for the next click');
+  assert.deepEqual(phases, ['drafting', 'creating']);
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply']);
+  phases.length = 0;
+  const second = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: first.attempt, onPhase: phase => phases.push(phase) });
+  assert.deepEqual(phases, ['creating'], 'nothing is drafted again');
+  assert.equal(second.title, 'Title: Synthetic launch task');
+  assert.equal(second.generatedBy, 'model');
+  assert.equal(second.cadence, '每个工作日 09:00 · 最多 5 次');
+  assert.equal(second.scheduleId, 'schedule-test');
+  assert.equal(second.scheduleError, undefined);
+  assert.deepEqual(h.calls.slice(3).map(call => call.url), ['/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test'], 'no second draft, no second review, one schedule');
+  assert.deepEqual(applies.map(call => call.proposalId), ['proposal-34', 'proposal-34'], 'the same proposal is confirmed');
+  assert.deepEqual(applies[1], { proposalId: 'proposal-34', agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high' });
+  assert.deepEqual(h.calls[5].body, { name: 'Title: Synthetic launch task', agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
+    enabled: false, prompt: 'Model prompt', cron: '0 9 * * 1-5', maxRuns: 5, endAt: null }, 'the schedule is the one of the first click');
+});
+
+test('a kept proposal the daemon no longer knows is reviewed again from the same texts, and that one is confirmed', async context => {
+  const h = core(() => modelReply());
+  let reviews = 0;
+  const confirms: string[] = [];
+  const fetch_ = async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/launch/preview')) {
+      reviews++;
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      h.calls.push({ url, body });
+      return Response.json({ proposalId: `proposal-${reviews}-${String(body.objective).length}`, title: `Title: ${String(body.title)}` });
+    }
+    if (url.endsWith('/launch/apply')) {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      h.calls.push({ url, body });
+      confirms.push(String(body.proposalId));
+      // The first proposal is unknown here (the daemon restarted): the daemon says so before creating anything.
+      if (confirms.length === 1) return Response.json({ error: '这份预览已失效，请重新预览', code: 'preview_expired' }, { status: 409 });
+      return Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
+    }
+    return h.fetch_(input as never, init);
+  };
+  context.mock.method(globalThis, 'fetch', fetch_);
+  const attempt = { launch: { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only' as const, objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' },
+    proposalId: 'proposal-gone', title: 'Title: Synthetic launch task', schedule: { cron: '0 9 * * 1-5', prompt: 'Model prompt', maxRuns: 5, endAt: null }, generatedBy: 'model' as const };
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt });
+  assert.deepEqual(confirms, ['proposal-gone', 'proposal-1-34'], 'the kept proposal first, then the one reviewed again');
+  assert.equal(reviews, 1);
+  assert.deepEqual(h.calls[1].body, attempt.launch, 'the same content is reviewed again, not a new draft');
+  assert.equal(created.title, 'Title: Synthetic launch task');
+  assert.equal(created.cadence, '每个工作日 09:00 · 最多 5 次');
+  assert.equal(h.drafts().length, 0);
+  // When the second review fails too, nothing is kept: the next click starts anew.
+  reviews = 0; confirms.length = 0;
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => String(input).endsWith('/launch/preview')
+    ? Response.json({ error: 'loopx core unavailable' }, { status: 502 }) : fetch_(input, init));
+  const failed = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt }).catch((error: unknown) => error);
+  assert.ok(failed instanceof OneClickError && failed.message === 'loopx core unavailable');
+  assert.equal(failed.attempt, undefined, 'an expired proposal is not kept');
+});
+
+test('a kept proposal belongs to the agent and permission it was reviewed for: with the composer changed, the click starts anew', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const attempt = { launch: { agent: 'other-agent', cwd: '/candidate-workspace', permission: 'read_only' as const, objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' },
+    proposalId: 'proposal-other', title: 'Title: Synthetic launch task', schedule: null, generatedBy: 'rules' as const };
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt });
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test']);
+  assert.equal(h.calls[2].body?.proposalId, 'proposal-34', 'a new review for the agent the composer has now');
+  assert.equal(created.generatedBy, 'model');
 });
 
 test('without a workspace nothing is created and the dialog is the way', async context => {

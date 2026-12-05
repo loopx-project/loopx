@@ -3256,6 +3256,7 @@ export const ja: Messages = {
   'loopStarter.createdScheduleFailed': (title: string, reason: string) => `「${title}」を作成しましたが、自動継続の有効化を確認できませんでした：${reason}`,
   'loopStarter.cadence.maxRuns': (n: number) => `最大 ${n} 回`,
   'loopStarter.cadence.until': (date: string) => `${date} まで`,
+  'loopStarter.cadence.unbounded': '自動停止なし',
   'loopStarter.cron.daily': (time: string) => `毎日 ${time}`,
   'loopStarter.cron.weekdays': (time: string) => `平日 ${time}`,
   'loopStarter.cron.weekly': (days: string[], time: string) => `毎週${days.join('・')} ${time}`,

@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from './discovery';
 import { goalDraftInput, type GoalDraftResult } from './goal-draft';
 import { createConfirmedGoal } from './goal-creation';
-import { applyGoal, previewGoal, type ApplyInput, type GoalPermission } from './launch';
+import { LoopxError, previewGoal, type GoalPermission, type LaunchInput } from './launch';
 import { boundedSchedule, cadenceLabel } from './starter-templates';
 
 export type OneClickRow = Pick<LoopDiscoveryCandidate, 'id' | 'title' | 'objective' | 'completion' | 'boundary' | 'schedule' | 'cwd'> & { category?: LoopDiscoveryCandidate['category']; evidence?: string };
@@ -13,6 +13,25 @@ export interface OneClickSource {
   row: OneClickRow;
   cwd: string | null;
 }
+/**
+ * A click whose confirmation did not finish. The core has reviewed this proposal, and the daemon confirms a proposal
+ * at most once, so the next click confirms the same one instead of reviewing another: a reply the browser lost does
+ * not become a second Goal. It carries the texts and the cadence of that click, which are what then gets created.
+ */
+export interface OneClickAttempt {
+  /** What was reviewed, for a second review of the same content when the daemon no longer knows the proposal. */
+  launch: LaunchInput;
+  proposalId: string;
+  title: string;
+  schedule: LoopSuggestedSchedule | null;
+  generatedBy: 'model' | 'rules';
+}
+
+/** The click failed. `attempt` is set when the core has reviewed a proposal that was not confirmed: the next click confirms it. */
+export class OneClickError extends Error {
+  constructor(message: string, readonly attempt?: OneClickAttempt) { super(message); }
+}
+
 export interface CreatedLoop {
   threadId: string;
   goalId: string;
@@ -48,30 +67,61 @@ export async function createLoopOneClick(input: {
   model?: string | null;
   effort?: string | null;
   source: OneClickSource;
+  /** The attempt an earlier click left for this card: its proposal is confirmed, nothing is drafted or reviewed again. */
+  retry?: OneClickAttempt;
   signal?: AbortSignal;
   /** Lets the caller show "drafting" before "creating". */
   onPhase?: (phase: 'drafting' | 'creating') => void;
 }): Promise<CreatedLoop> {
-  const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
-  if (!draft.cwd) throw new Error(t('loopx.goal.workspaceMissing'));
-  // The static draft is the floor: it is created as it was whenever the model cannot help, and it is bounded here too.
-  const concrete = (schedule: Pick<LoopSuggestedSchedule, 'cron' | 'prompt' | 'maxRuns' | 'endAt'>) => {
-    const bounded = boundedSchedule({ ...schedule, maxRuns: schedule.maxRuns ?? null, endAt: schedule.endAt ?? null })!;
-    return { cron: bounded.cron, prompt: bounded.prompt, maxRuns: bounded.maxRuns ?? null, endAt: bounded.endAt ?? null };
-  };
-  let generated: GoalDraftResult = { ...draft.draft, schedule: concrete(draft.schedule), generatedBy: 'rules' };
-  input.onPhase?.('drafting');
-  try {
-    const result = await input.api.goalDraft(draft, input.signal);
-    if (usable(result)) generated = { ...result, schedule: concrete(result.schedule) };
-  } catch { /* the static draft is created as it was */ }
-  input.onPhase?.('creating');
-  const preview = await previewGoal(input.token, { agent: input.agent, cwd: draft.cwd, permission: input.permission,
-    objective: generated.objective, title: generated.title, completion: generated.completion, boundary: generated.boundary }, input.signal);
-  const apply: ApplyInput = { proposalId: preview.proposalId, agent: input.agent, permission: input.permission,
-    ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) };
-  const schedule: LoopSuggestedSchedule | null = input.source.row.schedule ? generated.schedule : null;
-  const done = await createConfirmedGoal({ api: input.api, token: input.token, title: preview.title, apply, schedule });
-  return { threadId: done.threadId, goalId: done.goalId, title: preview.title, cadence: done.schedule ? cadenceLabel(done.schedule) : schedule ? cadenceLabel(schedule) : null,
-    generatedBy: generated.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
+  // The attempt belongs to the agent and permission it was reviewed for; when the composer has changed since, the click starts anew.
+  let attempt = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission ? input.retry : undefined;
+  if (attempt) input.onPhase?.('creating');
+  else {
+    const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
+    if (!draft.cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
+    // The static draft is the floor: it is created as it was whenever the model cannot help, and it is bounded here too.
+    const concrete = (schedule: Pick<LoopSuggestedSchedule, 'cron' | 'prompt' | 'maxRuns' | 'endAt'>) => {
+      const bounded = boundedSchedule({ ...schedule, maxRuns: schedule.maxRuns ?? null, endAt: schedule.endAt ?? null })!;
+      return { cron: bounded.cron, prompt: bounded.prompt, maxRuns: bounded.maxRuns ?? null, endAt: bounded.endAt ?? null };
+    };
+    let generated: GoalDraftResult = { ...draft.draft, schedule: concrete(draft.schedule), generatedBy: 'rules' };
+    input.onPhase?.('drafting');
+    try {
+      const result = await input.api.goalDraft(draft, input.signal);
+      if (usable(result)) generated = { ...result, schedule: concrete(result.schedule) };
+    } catch { /* the static draft is created as it was */ }
+    input.onPhase?.('creating');
+    const launch: LaunchInput = { agent: input.agent, cwd: draft.cwd, permission: input.permission,
+      objective: generated.objective, title: generated.title, completion: generated.completion, boundary: generated.boundary };
+    const preview = await previewGoal(input.token, launch, input.signal);
+    attempt = { launch, proposalId: preview.proposalId, title: preview.title, schedule: input.source.row.schedule ? generated.schedule : null, generatedBy: generated.generatedBy };
+  }
+  let done: Awaited<ReturnType<typeof createConfirmedGoal>>;
+  for (let reviewed = 0; ; reviewed++) {
+    try {
+      done = await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
+        apply: { proposalId: attempt.proposalId, agent: input.agent, permission: input.permission,
+          ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
+        schedule: attempt.schedule });
+      break;
+    } catch (error) {
+      // The daemon no longer knows the proposal (it restarted, or this is another daemon): the same content is reviewed once more, and that confirmed.
+      if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
+      try {
+        const preview = await previewGoal(input.token, attempt.launch, input.signal);
+        attempt = { ...attempt, proposalId: preview.proposalId, title: preview.title };
+      } catch (error) { throw unconfirmed(error); }
+    }
+  }
+  return { threadId: done.threadId, goalId: done.goalId, title: attempt.title,
+    cadence: done.schedule ? cadenceLabel(done.schedule) : attempt.schedule ? cadenceLabel(attempt.schedule) : null,
+    generatedBy: attempt.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
 }
+
+/**
+ * The failure of a click, with the attempt the next click continues. A refusal ends the attempt (the next click reviews
+ * anew); a confirmation that could not be completed, a reply lost or an unreachable core, keeps the proposal for it.
+ */
+const unconfirmed = (error: unknown, attempt?: OneClickAttempt): OneClickError =>
+  new OneClickError(error instanceof Error ? error.message : String(error),
+    attempt && !(error instanceof LoopxError && error.status < 500) ? attempt : undefined);

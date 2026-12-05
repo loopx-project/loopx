@@ -4,7 +4,7 @@ import { parseCron } from './cron.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
-import { isWithinWorkdirs } from './workdirs.js';
+import { isWithinWorkdirs, realPath } from './workdirs.js';
 
 /** The cadence a draft will run with. Bounded: `maxRuns` or `endAt` is always set on the way out. */
 export interface GoalDraftSchedule {
@@ -158,7 +158,10 @@ export class LoopGoalDraft {
     for (const name of ['README.md', 'readme.md', 'README', 'Readme.md']) {
       let fd: number | undefined;
       try {
-        const path = `${cwd}/${name}`;
+        // Only the file itself, where it really is: a README that is a symlink leading out of the allowed
+        // workdirs is not this project's, and is neither read nor handed to the model.
+        const path = realPath(`${cwd}/${name}`);
+        if (!isWithinWorkdirs(path, this.manager.allowedWorkdirs)) continue;
         if (!statSync(path).isFile()) continue;
         fd = openSync(path, 'r');
         const buffer = Buffer.alloc(README_BYTES);

@@ -7,6 +7,7 @@ import { Dialog } from './Dialog';
 import { IconCheck, IconHand, IconShield, LooMark } from './icons';
 import { Popover } from './Popover';
 import type { Api } from '../api';
+import type { LoopSuggestedSchedule } from '../loopx/discovery';
 import { cadenceLabel, type GoalPrefill } from '../loopx/starter-templates';
 import { createConfirmedGoal } from '../loopx/goal-creation';
 
@@ -116,6 +117,11 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     const permissions = agents.find(a => a.agent === next)?.permissions ?? [];
     if (!permissions.some(p => p.id === permission && p.available)) setPermission(defaultGoalPermission(agents.find(a => a.agent === next)));
   };
+  // The schedule as the fields stand now: the create button creates it, and the cadence note in the form is its
+  // words, so the note never describes another stop condition than the one that will be enabled.
+  const scheduleNow = (): LoopSuggestedSchedule => ({ cron,
+    prompt: objective === text ? prefill?.suggestedSchedule?.prompt ?? objective : objective, maxRuns: maxRuns ? Number(maxRuns) : null,
+    endAt: endAt ? new Date(endAt).toISOString() : null });
   const create = async () => {
     if (!currentReview?.preview || !objective.trim() || !scheduleValid || creatingRef.current) return;
     creatingRef.current = true;
@@ -124,9 +130,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     try {
       done = await createConfirmedGoal({ api, token, title: currentReview.preview.title,
         apply: { proposalId: currentReview.preview.proposalId, agent, permission, model: agent === draftAgent ? model : null, effort: agent === draftAgent ? effort : null },
-        schedule: scheduled ? { cron,
-          prompt: objective === text ? prefill?.suggestedSchedule?.prompt ?? objective : objective, maxRuns: maxRuns ? Number(maxRuns) : null,
-          endAt: endAt ? new Date(endAt).toISOString() : null } : null });
+        schedule: scheduled ? scheduleNow() : null });
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
       creatingRef.current = false; setCreating(false);
@@ -157,7 +161,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
         </dl>
         <label className="dialog-option"><input type="checkbox" checked={scheduled} onChange={e => setScheduled(e.target.checked)} /><span>{t('loopx.goal.scheduleEnable')}</span></label>
         {scheduled && <div className="goal-confirm-schedule">
-          {prefill?.suggestedSchedule && <p className="goal-confirm-note">{cadenceLabel(prefill.suggestedSchedule)}</p>}
+          {prefill?.suggestedSchedule && scheduleValid && <p className="goal-confirm-note">{cadenceLabel(scheduleNow())}</p>}
           <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleCron')}</span><input value={cron} onChange={e => setCron(e.target.value)} /></label>
           <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleMaxRuns')}</span><input inputMode="numeric" value={maxRuns} onChange={e => setMaxRuns(e.target.value)} placeholder={t('loopx.goal.scheduleUnlimited')} /></label>
           <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleEndAt')}</span><input value={endAt} onChange={e => setEndAt(e.target.value)} placeholder={t('loopx.goal.scheduleEndHint')} /></label>

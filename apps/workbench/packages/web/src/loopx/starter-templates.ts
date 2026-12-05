@@ -79,11 +79,15 @@ export function boundedSchedule(schedule: LoopSuggestedSchedule | null | undefin
   return { ...schedule, maxRuns: defaultMaxRuns(schedule.cron) };
 }
 
-/** The cadence in words (daily or weekdays at a time, then the stop condition), for cards and for the notice after creation. */
+/**
+ * The cadence in words (daily or weekdays at a time, then the stop condition), for cards and for the notice after
+ * creation. It always says how the loop stops, and says so when it does not: one without a run cap or an end time
+ * keeps running until it is stopped by hand.
+ */
 export function cadenceLabel(schedule: Pick<LoopSuggestedSchedule, 'cron' | 'maxRuns' | 'endAt'>): string {
   const stop = schedule.maxRuns != null
     ? t('loopStarter.cadence.maxRuns', schedule.maxRuns)
-    : schedule.endAt ? t('loopStarter.cadence.until', formatDate(schedule.endAt, { year: 'numeric', month: 'numeric', day: 'numeric' })) : '';
+    : schedule.endAt ? t('loopStarter.cadence.until', formatDate(schedule.endAt, { year: 'numeric', month: 'numeric', day: 'numeric' })) : t('loopStarter.cadence.unbounded');
   return [cronLabel(schedule.cron) ?? schedule.cron, stop].filter(Boolean).join(' · ');
 }
 
