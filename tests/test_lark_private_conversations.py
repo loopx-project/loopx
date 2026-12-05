@@ -9828,3 +9828,70 @@ def test_ordinary_group_flat_layout_and_three_point_voice_discipline(ordinary): 
         t_stop = provider.topic("threaded-stop", "/stop", root=flat_event["message_id"])
         assert transport.admit("notes-app", t_stop)["status"] == "command_recorded"
         assert runtime.wait_for_turn(session_id=t_row["session_id"], turn_id=t_row["turn_id"], timeout_sec=10)["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("case", ["antigravity_running", "antigravity_idle", "codex_idle"])
+def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_still_running(
+    tmp_path, monkeypatch, case: str
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter
+    from loopx.chat_store import ChatSessionStore
+    from loopx.extensions.lark.private_topic_lanes import resolve_private_steward_lane
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    binding = {
+        "binding_id": "e0e2226022a24adf9209cbe7",
+        "provider_ref": "7d897c3f22c11d077541a79f",
+        "context_kind": "steward",
+        "audience": "owner",
+    }
+    base_source = {
+        "source_ref": "1d7bfce616a4704f963a70c0",
+        "sender_ref": "343b6cf783ae0bd32dfc110e",
+        "private_human_message": True,
+    }
+    lobby_channel = f"manager.external.native.{binding['binding_id']}.{base_source['source_ref']}"
+    agent_id = "codex" if case == "codex_idle" else "antigravity"
+    adapter_kind = "codex_app_server" if case == "codex_idle" else "antigravity_ls"
+    session = store.create_session(
+        goal_id="loopx-manager",
+        agent_id=agent_id,
+        adapter_kind=adapter_kind,
+        upstream_thread_id="cascade-live-1",
+        upstream_mode="default" if agent_id == "antigravity" else "chat",
+        channel_id=lobby_channel,
+    )
+    assert session["status"] == "ready" and session.get("active_turn_id") is None
+
+    probed: list[str] = []
+
+    def fake_probe(cascade_id: str, **_kw) -> bool:
+        probed.append(cascade_id)
+        return case == "antigravity_running"
+
+    monkeypatch.setattr(antigravity_adapter, "probe_cascade_running", fake_probe)
+    event = {
+        "chat_id": "oc_chat_1",
+        "chat_type": "p2p",
+        "message_id": "om_msg_concurrent_1",
+        "message_type": "text",
+        "content": "explain PR 10086",
+    }
+    source, auto_topic = resolve_private_steward_lane(
+        controller=SimpleNamespace(store=store),
+        binding=binding,
+        base_source=base_source,
+        event=event,
+    )
+    if case == "antigravity_running":
+        assert probed == ["cascade-live-1"]
+        assert auto_topic is True
+        assert source["topic_ref"] == identity_ref(binding["provider_ref"], "oc_chat_1", "om_msg_concurrent_1")
+    elif case == "antigravity_idle":
+        assert probed == ["cascade-live-1"]
+        assert auto_topic is False
+        assert source == base_source
+    else:
+        assert probed == []
+        assert auto_topic is False
+        assert source == base_source

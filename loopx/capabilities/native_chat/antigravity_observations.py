@@ -15,12 +15,13 @@ from ...chat import parse_agent_response
 from ...chat_agent import CodexChatAgentError
 from . import antigravity_cascade as _cascade
 from .antigravity_cascade import (
-    ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
     ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     ManagerInputMatcher,
     _SETTLED_STEP_STATUSES,
     _idle_total,
     _is_continuation_boundary_system_step,
+    _is_detached_background_task_step,
     _is_transient_continue_input,
     _native_completion_facts,
     _native_user_input_text,
@@ -30,6 +31,7 @@ from .antigravity_cascade import (
     _read_cascade_steps,
     _split_turn_segments,
     _trailing_effective_step,
+    _transient_continuation_budget_exhausted,
     _turn_steps_allow_completion,
     _verify_anchored_user_step,
 )
@@ -83,6 +85,7 @@ _NON_TRANSIENT_ERROR_MARKERS = (
 )
 _NON_TRANSIENT_GRPC_CODES = frozenset({3, 7, 8, 16})
 _TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+_INTERRUPTED_ALLOWED_EXTRA_KEYS = frozenset({"customExtensions", "taskDetails"})
 
 
 def _turn_opening_inputs(indexed: Sequence[IndexedStep]) -> list[IndexedStep]:
@@ -194,7 +197,9 @@ def observe_interrupted_answer(
                 ):
                     return None
                 payload = cleared_payloads.get(kind)
-                if payload is None or set(step) - {"type", "status", "metadata", payload}:
+                if payload is None or set(step) - {
+                    "type", "status", "metadata", payload, *_INTERRUPTED_ALLOWED_EXTRA_KEYS,
+                }:
                     return None
                 if step is terminal:
                     planner = _subdict(step, "plannerResponse")
@@ -226,7 +231,9 @@ def observe_interrupted_answer(
                         return None
                     seg_exec = raw_exec
                 if seg_user.get("status") != "CORTEX_STEP_STATUS_DONE" or (
-                    set(seg_user) - {"type", "status", "metadata", "userInput"}
+                    set(seg_user) - {
+                        "type", "status", "metadata", "userInput", *_INTERRUPTED_ALLOWED_EXTRA_KEYS,
+                    }
                 ):
                     return None
                 seg_last_error_idx = max(
@@ -243,7 +250,9 @@ def observe_interrupted_answer(
                     if not isinstance(kind, str):
                         return None
                     payload = payloads.get(kind)
-                    if payload is None or set(step) - {"type", "status", "metadata", payload, "error"}:
+                    if payload is None or set(step) - {
+                        "type", "status", "metadata", payload, "error", *_INTERRUPTED_ALLOWED_EXTRA_KEYS,
+                    }:
                         return None
                     if (
                         seg_idx < len(segments) - 1
@@ -439,13 +448,15 @@ def _try_continue_transient_step_error(
 ) -> bool:
     """Send a bounded same-cascade continuation when IDLE ends on a transient stream drop."""
     attempts = retry_state.get("count") or 0
+    segments = _split_turn_segments(current_steps) if len(current_steps) >= 2 else None
     if (
         read_only_review
         or raw_prompt
         or idle_expired
-        or attempts >= ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-        or len(current_steps) < 2
-        or _split_turn_segments(current_steps) is None
+        or attempts >= ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES
+        or segments is None
+        or not segments
+        or _transient_continuation_budget_exhausted(segments)
     ):
         return False
     first_step = current_steps[0][1]
@@ -464,8 +475,13 @@ def _try_continue_transient_step_error(
             step.get("status") in _SETTLED_STEP_STATUSES
             or (
                 idx < final_idx
-                and step.get("status") == "CORTEX_STEP_STATUS_PENDING"
-                and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+                and (
+                    _is_detached_background_task_step(step)
+                    or (
+                        step.get("status") == "CORTEX_STEP_STATUS_PENDING"
+                        and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+                    )
+                )
             )
             for idx, step in current_steps
         )
