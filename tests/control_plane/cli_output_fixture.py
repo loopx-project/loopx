@@ -122,9 +122,12 @@ def read_cli_context_for_oracle(text: str) -> tuple[str, dict[str, int]]:
 
 def read_pinned_cli_body(command: str) -> tuple[str, int, int]:
     """Read one digest-bound fixture body and account for every reader response."""
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
     observed = bytearray()
     reader_bytes = calls = 0
     identity = total = digest = None
+    unpinned_initial_ref: tuple[Path, str] | None = None
     while True:
         words = _reader_argv(command)
         quota = words.index("quota")
@@ -139,6 +142,30 @@ def read_pinned_cli_body(command: str) -> tuple[str, int, int]:
                 del scope[index:index + 2]
         if identity is None:
             identity = scope
+            if "--initial-read" in scope and "--reference-file" in scope:
+                ref_idx = scope.index("--reference-file")
+                _, ref_doc = read_context_read_reference(scope[ref_idx + 1])
+                unpinned_initial_ref = (Path(ref_doc["path"]).resolve(), str(ref_doc["sha256"]))
+        elif (
+            scope != identity
+            and unpinned_initial_ref is not None
+            and "--initial-read" not in scope
+            and "--reference-file" in scope
+        ):
+            # Page 1 of an unpinned --initial-read recipe pins its resolved
+            # selection into a sibling reference file bound to the exact same
+            # capture file and digest; lock all subsequent pages to that pin.
+            ref_idx = scope.index("--reference-file")
+            id_without_initial = [word for word in identity if word != "--initial-read"]
+            id_ref_idx = id_without_initial.index("--reference-file")
+            if (
+                scope[:ref_idx] == id_without_initial[:id_ref_idx]
+                and scope[ref_idx + 2:] == id_without_initial[id_ref_idx + 2:]
+            ):
+                _, next_ref = read_context_read_reference(scope[ref_idx + 1])
+                if (Path(next_ref["path"]).resolve(), str(next_ref["sha256"])) == unpinned_initial_ref:
+                    identity = scope
+                    unpinned_initial_ref = None
         assert scope == identity, ("context continuation changed its source or reader route", scope, identity)
         if words[0].lower().endswith(".ps1"):
             from loopx.command_invocation import command_argv
