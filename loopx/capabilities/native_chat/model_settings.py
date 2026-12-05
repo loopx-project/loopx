@@ -240,14 +240,23 @@ def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str |
     from ...chat_agent import CodexChatAgentError
     from ...chat.oar_chat_adapter import OarChatAdapter
 
-    observed_adapter = isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter))
-    settings = adapter.model_settings if observed_adapter or isinstance(adapter, OarChatAdapter) else {}
+    settings = (
+        adapter.model_settings
+        if isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter, OarChatAdapter))
+        else {}
+    )
     confirmed_model = requested_model
     if isinstance(adapter, AntigravityAdapter) and requested_model:
         from .antigravity_adapter import resolve_antigravity_model_placeholder
         confirmed_model, _ = resolve_antigravity_model_placeholder(requested_model, requested_effort)
-    verify_model = observed_adapter or (isinstance(adapter, OarChatAdapter) and adapter.runtime_id == "grok")
-    if confirmed_model and verify_model and adapter.current_model_id != confirmed_model:
+    if (
+        confirmed_model
+        and (
+            isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter))
+            or (isinstance(adapter, OarChatAdapter) and adapter.runtime_id == "grok")
+        )
+        and adapter.current_model_id != confirmed_model
+    ):
         raise CodexChatAgentError("The Agent did not confirm the requested model; no message was sent.",
                                   error_code="unsupported_configuration", gate=None)
     if requested_effort and settings.get("agent_reasoning_effort") != requested_effort:
