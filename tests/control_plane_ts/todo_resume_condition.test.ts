@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
+import {
+  readGoalRolloutEventSnapshot,
+  ROLLOUT_EVENT_SCHEMA_VERSION,
+} from "../../loopx/control_plane/rollout_receipt_log.ts";
+import { isDeeplyFrozenReceiptLogRecords } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 import {
   TODO_EXTERNAL_WAIT_REQUEST_SCHEMA_VERSION,
   TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
   TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
   evaluateTodoResumeConditions,
+  evaluateTodoResumeConditionsFromSource,
   compactTodoResumeMergeEvidence,
   diagnoseTodoResumeCondition,
   normalizeTodoResumeWhen,
@@ -518,4 +527,135 @@ test("complete PR evidence keeps every exact dependency and original alias proof
   assert.equal(conditions[1].satisfied, false);
   assert.equal(conditions[2].satisfied, false);
   assert.equal(conditions[2].repository_binding_state, "ambiguous");
+});
+
+test("shallow-frozen rollout_events with writable nested code_refs never cache stale PR merge evidence", () => {
+  const items = [
+    todo("todo_wait_pr", "deferred", "advancement_task", { resume_when: "pr_merged:owner/repo#7" }),
+  ];
+  const row = {
+    event_kind: "pr_merge",
+    event_id: "merge-7",
+    recorded_at: "2026-11-28T00:00:00Z",
+    code_refs: { pr_ref: "owner/repo#7" },
+  };
+  const shallowFrozenEvents = Object.freeze([Object.freeze(row)]);
+  assert.equal(isDeeplyFrozenReceiptLogRecords(shallowFrozenEvents), false);
+
+  const beforeEval = evaluateTodoResumeConditions({
+    schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+    items,
+    source_items: [],
+    rollout_events: shallowFrozenEvents,
+  });
+  const beforeCondition = (beforeEval.conditions as Array<{ condition: Record<string, unknown> }>)[0].condition;
+  assert.equal(beforeCondition.satisfied, true);
+  assert.equal(beforeCondition.matched_pr_ref, "owner/repo#7");
+  const beforeCompact = compactTodoResumeMergeEvidence(items, shallowFrozenEvents as unknown as Record<string, unknown>[]);
+  assert.equal(beforeCompact.length, 1);
+  assert.equal(beforeCompact[0].pr_ref, "owner/repo#7");
+
+  // Mutate writable nested object on the same shallow-frozen array/row identity.
+  row.code_refs.pr_ref = "different/repo#7";
+
+  const afterEval = evaluateTodoResumeConditions({
+    schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+    items,
+    source_items: [],
+    rollout_events: shallowFrozenEvents,
+  });
+  const afterCondition = (afterEval.conditions as Array<{ condition: Record<string, unknown> }>)[0].condition;
+  assert.equal(afterCondition.satisfied, false);
+  assert.equal(afterCondition.matched_pr_ref, undefined);
+  const afterCompact = compactTodoResumeMergeEvidence(items, shallowFrozenEvents as unknown as Record<string, unknown>[]);
+  assert.deepEqual(afterCompact, []);
+});
+
+test("disk rollout snapshots certify deep immutability, reuse cached PR merge scans, and invalidate on append or rewrite", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-resume-disk-snapshot-"));
+  const goalId = "resume-goal";
+  const goalRoot = join(root, "goals", goalId);
+  const logPath = join(goalRoot, "rollout-event-log.jsonl");
+  try {
+    await mkdir(goalRoot, { recursive: true });
+    const row7 = {
+      schema_version: ROLLOUT_EVENT_SCHEMA_VERSION,
+      event_kind: "pr_merge",
+      event_id: "merge-7",
+      recorded_at: "2026-11-28T00:00:00Z",
+      code_refs: { pr_ref: "owner/repo#7" },
+    };
+    const noiseRow = {
+      schema_version: ROLLOUT_EVENT_SCHEMA_VERSION,
+      event_kind: "heartbeat_quota_receipt",
+      event_id: "hb-1",
+    };
+    await writeFile(logPath, `${JSON.stringify(row7)}\n${JSON.stringify(noiseRow)}\n`);
+
+    const items = [
+      todo("todo_wait_pr", "deferred", "advancement_task", { resume_when: "pr_merged:owner/repo#7" }),
+    ];
+    const snap1 = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    const snap2 = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    assert.equal(isDeeplyFrozenReceiptLogRecords(snap1.events), true);
+    assert.equal(snap2.events, snap1.events);
+    assert.equal(Object.isFrozen(snap1.events[0].code_refs), true);
+    assert.throws(() => {
+      (snap1.events[0].code_refs as Record<string, unknown>).pr_ref = "other/repo#7";
+    }, TypeError);
+
+    const first = compactTodoResumeMergeEvidence(items, snap1.events);
+    const second = compactTodoResumeMergeEvidence(items, snap2.events);
+    assert.deepEqual(second, first);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].event_id, "merge-7");
+
+    const fromSource1 = await evaluateTodoResumeConditionsFromSource({
+      schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+      items,
+      source_items: [],
+      rollout_event_source: { runtime_root: root, goal_id: goalId },
+    });
+    assert.equal((fromSource1.conditions as Array<{ condition: Record<string, unknown> }>)[0].condition.satisfied, true);
+
+    await appendFile(
+      logPath,
+      `${JSON.stringify({
+        schema_version: ROLLOUT_EVENT_SCHEMA_VERSION,
+        event_kind: "pr_merge",
+        event_id: "merge-8",
+        recorded_at: "2026-11-28T00:01:00Z",
+        code_refs: { pr_ref: "owner/repo#8" },
+      })}\n`,
+    );
+    const snap3 = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    assert.notEqual(snap3.events, snap1.events);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(snap3.events), true);
+    const updated = compactTodoResumeMergeEvidence(
+      [...items, todo("todo_wait_pr8", "deferred", "advancement_task", { resume_when: "pr_merged:owner/repo#8" })],
+      snap3.events,
+    );
+    assert.deepEqual(updated.map((row) => row.event_id), ["merge-7", "merge-8"]);
+
+    // Same-size rewrite invalidates snapshot digest and clears the old PR proof immediately.
+    const sameSizeRewritten = { ...row7, code_refs: { pr_ref: "other/repo#7" } };
+    const rewrittenContent = `${JSON.stringify(sameSizeRewritten)}\n${JSON.stringify(noiseRow)}\n`;
+    assert.equal(rewrittenContent.length, `${JSON.stringify(row7)}\n${JSON.stringify(noiseRow)}\n`.length);
+    await writeFile(logPath, rewrittenContent);
+    const snap4 = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    assert.notEqual(snap4.events, snap1.events);
+    assert.deepEqual(compactTodoResumeMergeEvidence(items, snap4.events), []);
+    const fromSourceRewritten = await evaluateTodoResumeConditionsFromSource({
+      schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+      items,
+      source_items: [],
+      rollout_event_source: { runtime_root: root, goal_id: goalId },
+    });
+    assert.equal(
+      (fromSourceRewritten.conditions as Array<{ condition: Record<string, unknown> }>)[0].condition.satisfied,
+      false,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

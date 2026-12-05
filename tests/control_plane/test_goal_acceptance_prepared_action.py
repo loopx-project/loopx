@@ -17,7 +17,7 @@ from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 @pytest.fixture
 def conversation_check(acceptance_goal):
     """An admitted conversation tool over disposable, real File/SQLite owners."""
-    from loopx.chat_loopx_mode import TOOL
+    from loopx.chat.loopx_mode import TOOL
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
 

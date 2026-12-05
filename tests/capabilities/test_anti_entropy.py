@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -16,6 +20,39 @@ from loopx.capabilities.anti_entropy import (
     verify_delete_first,
 )
 from loopx.capabilities.catalog import BUILTIN_CAPABILITIES
+from loopx.entrypoint import main as entrypoint_main
+
+
+def _run_anti_entropy_cli(
+    args: list[str],
+    *,
+    input_bytes: bytes = b"",
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            input=input_bytes,
+            capture_output=True,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(input_bytes), encoding="utf-8")
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = int(entrypoint_main(args))
+            except SystemExit as exc:
+                raw_code = exc.code
+                code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    finally:
+        sys.stdin = saved_stdin
+    return subprocess.CompletedProcess(
+        args,
+        code,
+        stdout.getvalue().encode("utf-8"),
+        stderr.getvalue().encode("utf-8"),
+    )
 
 
 def _typescript_api_rename() -> tuple[str, RetirementBasis]:
@@ -310,8 +347,6 @@ def test_retirement_basis_type_validation() -> None:
 
 def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
     """Verify CLI returns exit code 1 on rejection, 0 on pass, and 2 on invalid basis JSON."""
-    import subprocess
-    import sys
 
     workspace = _make_workspace(
         tmp_path,
@@ -327,11 +362,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
  def old_api():
      return 1
 """
-    proc_fail = subprocess.run(
+    proc_fail = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -343,8 +375,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_fail.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_fail.encode("utf-8"),
+        via_subprocess=True,
     )
     assert proc_fail.returncode == 1
 
@@ -359,11 +391,8 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
 +def new_api():
 +    return 2
 """
-    proc_pass = subprocess.run(
+    proc_pass = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -375,17 +404,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_pass.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_pass.encode("utf-8"),
+        via_subprocess=True,
     )
     assert proc_pass.returncode == 0
 
     # 3. Invalid basis JSON array -> exit code 2
-    proc_err = subprocess.run(
+    proc_err = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -395,17 +421,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
+        via_subprocess=True,
     )
     assert proc_err.returncode == 2
 
     # 4. Nonexistent workspace directory -> exit code 2
-    proc_ws = subprocess.run(
+    proc_ws = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -417,17 +440,13 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff_pass.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff_pass.encode("utf-8"),
     )
     assert proc_ws.returncode == 2
 
     # 5. verify without any basis -> input error, never a silent pass
-    proc_no_basis = subprocess.run(
+    proc_no_basis = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -435,18 +454,14 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
     )
     assert proc_no_basis.returncode == 2
     assert b"retirement basis" in proc_no_basis.stderr
 
     # 6. verify with a basis that declares no retirement target -> input error
-    proc_no_target = subprocess.run(
+    proc_no_target = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -456,8 +471,7 @@ def test_cli_exit_code_and_subprocess(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=b"",
-        capture_output=True,
+        input_bytes=b"",
     )
     assert proc_no_target.returncode == 2
 
@@ -1359,8 +1373,6 @@ def test_typescript_escaped_member_migrated_and_harmless_text_pass(
 
 def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
     """The real CLI rejects the escaped caller with a non-zero exit code."""
-    import subprocess
-    import sys
 
     diff = """
 --- a/service.mjs
@@ -1379,11 +1391,8 @@ def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
             ),
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -1395,8 +1404,7 @@ def test_typescript_escaped_call_real_cli_exit_code(tmp_path: Path) -> None:
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 
@@ -1636,8 +1644,6 @@ def test_typescript_multiline_member_preserves_later_direct_reference(
 
 def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
     """Reviewer-shaped real CLI cases: newline, block comment, line comment."""
-    import subprocess
-    import sys
 
     cases = (
         "api[\n'old_api'\n]()",
@@ -1662,11 +1668,8 @@ def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
                 ),
             },
         )
-        proc = subprocess.run(
+        proc = _run_anti_entropy_cli(
             [
-                sys.executable,
-                "-m",
-                "loopx.cli",
                 "anti-entropy",
                 "verify",
                 "--diff-file",
@@ -1678,8 +1681,7 @@ def test_typescript_member_trivia_real_cli_exit_code(tmp_path: Path) -> None:
                 "--format",
                 "json",
             ],
-            input=diff.encode("utf-8"),
-            capture_output=True,
+            input_bytes=diff.encode("utf-8"),
         )
         assert proc.returncode == 1, (caller, proc.stdout, proc.stderr)
 
@@ -2084,8 +2086,6 @@ def test_typescript_destructuring_real_cli_exit_code(
     tmp_path: Path, caller: str
 ) -> None:
     """Reviewer-shaped real CLI cases: static destructuring reads reject."""
-    import subprocess
-    import sys
 
     diff = """
 --- a/service.mjs
@@ -2101,11 +2101,8 @@ def test_typescript_destructuring_real_cli_exit_code(
             "client.mjs": "import * as api from './service.mjs';\n" + caller + "\n",
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -2117,8 +2114,7 @@ def test_typescript_destructuring_real_cli_exit_code(
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 
@@ -2253,8 +2249,6 @@ def test_typescript_octal_and_template_real_cli_exit_code(
     tmp_path: Path, caller: str
 ) -> None:
     """Reviewer-shaped real CLI cases for both new P2s reject."""
-    import subprocess
-    import sys
 
     if "service.cjs" in caller:
         ext = ".cjs"
@@ -2287,11 +2281,8 @@ def test_typescript_octal_and_template_real_cli_exit_code(
             "client" + ext: caller,
         },
     )
-    proc = subprocess.run(
+    proc = _run_anti_entropy_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "anti-entropy",
             "verify",
             "--diff-file",
@@ -2303,8 +2294,7 @@ def test_typescript_octal_and_template_real_cli_exit_code(
             "--format",
             "json",
         ],
-        input=diff.encode("utf-8"),
-        capture_output=True,
+        input_bytes=diff.encode("utf-8"),
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
 

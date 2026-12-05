@@ -1655,6 +1655,37 @@ def test_closed_stage_successor_gap_is_not_hidden_by_blocked_successor() -> None
     } == {"vision_successor_required"}
 
 
+def test_stage_close_ack_does_not_put_the_next_stage_behind_a_waiting_todo(tmp_path) -> None:
+    run = _vision_run(state="vision_closed", advancement_policy="as_needed")
+    run["autonomous_replan_ack"] = {
+        "schema_version": "autonomous_replan_ack_v0",
+        "agent_id": AGENT_ID,
+        "recorded": True,
+        "generated_at": run["generated_at"],
+        "source": "refresh_state",
+        "delta_contract": _blocker_delta(delta_kinds=["goal_vision_patch"]),
+        "semantic_delta": {
+            "schema_version": "replan_semantic_delta_v0",
+            "accepted": True,
+            "outcomes": ["fresh_vision_path_outcome"],
+            "satisfying_outcomes": ["fresh_vision_path_outcome"],
+            "trigger_kinds": ["vision_acceptance_gap"],
+        },
+    }
+    payload = _status_payload(latest_runs=[run])
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": GOAL_ID, "status": "active"}]}))
+    payload["registry"] = str(registry)
+    guard = _quota(payload)
+
+    assert guard["should_run"] is True
+    obligation = guard["autonomous_replan_obligation"]
+    assert obligation["required"] is True
+    assert [trigger["kind"] for trigger in obligation["triggers"]] == [
+        "vision_successor_required"
+    ]
+
+
 def test_standing_monitor_prerequisite_keeps_dedicated_repair_route() -> None:
     guard = _quota(
         _status_payload(

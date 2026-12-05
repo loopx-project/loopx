@@ -7,6 +7,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {EXPLORE_RESULT_PAGE_MAX, normalizeExploreResultPages} from "../capabilities/explore_result_page.ts";
+import {normalizeMetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PLANNING_TODO_ID} from "./planning_relations.ts";
 
 /** The only live strategy. "off" stays decodable for historical records only. */
@@ -67,7 +68,7 @@ function refs(value: unknown, label: string): string[] {
 function normalizeMetaGoal(value: unknown, checked: BoundedText, usage: Record<string, number>): JsonObject {
   const label = "stride_decision.meta_goal";
   const input = requireJsonObject(value, label);
-  exactFields(input, ["todo_id", "objective", "resolution_criterion", "previous_decision_ref", "evidence_refs", "resolution"], label);
+  exactFields(input, ["todo_id", "objective", "resolution_criterion", "previous_decision_ref", "evidence_refs", "resolution", "measurement_basis"], label);
   const todoId = requireNonEmptyString(input.todo_id, `${label}.todo_id`);
   if (!PLANNING_TODO_ID.test(todoId)) throw new EffectRuntimeRequestError(`${label} requires an exact Todo id`);
   const prior = input.previous_decision_ref;
@@ -86,7 +87,9 @@ function normalizeMetaGoal(value: unknown, checked: BoundedText, usage: Record<s
     objective: checked("meta_goal.objective", input.objective, STRIDE_META_GOAL_LIMITS.objective),
     resolution_criterion: checked("meta_goal.resolution_criterion", input.resolution_criterion, STRIDE_META_GOAL_LIMITS.resolution_criterion),
   };
-  return {todo_id: todoId, ...definition,
+  const measurement = input.measurement_basis === undefined ? undefined : normalizeMetaGoalMeasurementBasis(input.measurement_basis);
+  if (measurement) usage[`${label}.measurement_basis`] = JSON.stringify(measurement).length;
+  return {todo_id: todoId, ...definition, ...(measurement ? {measurement_basis: measurement} : {}),
     ...(prior ? {previous_decision_ref: prior} : {}), ...(evidence ? {evidence_refs: evidence} : {}),
     ...(input.resolution !== undefined ? {resolution: checked("meta_goal.resolution", input.resolution, STRIDE_META_GOAL_LIMITS.resolution)} : {})};
 }
@@ -310,6 +313,7 @@ export function projectStrideExploreBasis(value: unknown, goal: string, agent: s
     ...(graph?.measurement_feedback_page ? {measurement_feedback_page: graph.measurement_feedback_page} : {}),
     ...(typeof graph?.omitted_measurement_feedback === "number" && graph.omitted_measurement_feedback > 0
       ? {omitted_measurement_feedback: graph.omitted_measurement_feedback} : {}),
+    ...(graph?.work_yardstick_capture ? {yardstick_enabled: true} : {}),
     ...(workYardsticks.length ? {work_yardsticks: workYardsticks} : {}),
     ...(typeof graph?.omitted_work_yardsticks === "number" && graph.omitted_work_yardsticks > 0
       ? {omitted_work_yardsticks: graph.omitted_work_yardsticks} : {}),
@@ -421,10 +425,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
   const basis = context.explore_basis as JsonObject | undefined;
-  const hasOpenMetaGoal = Array.isArray(context.todo_meta_goals) && context.todo_meta_goals.some(row => {
+  const openMetaGoals = Array.isArray(context.todo_meta_goals) ? context.todo_meta_goals.flatMap(row => {
     const goal = jsonObject(jsonObject(row)?.meta_goal);
-    return goal !== null && goal.resolution === undefined;
-  });
+    return goal !== null && goal.resolution === undefined ? [goal] : [];
+  }) : [];
+  const hasMeasuredQuestion = openMetaGoals.some(goal => jsonObject(goal.measurement_basis)?.verification != null);
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
@@ -448,15 +453,27 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
     review_reference_limit: STRIDE_REVIEW_REFERENCE_LIMIT,
-    ...(hasOpenMetaGoal ? {meta_goal_option: {
+    ...(openMetaGoals.length ? {meta_goal_option: {
       attachment: "agent_vision.stride_decision.meta_goal",
       required_fields: ["todo_id", "objective", "resolution_criterion", "evidence_refs"],
       continuation_required_fields: ["todo_id", "previous_decision_ref"],
       field_limits: STRIDE_META_GOAL_LIMITS,
       rule: "Carry the original question and criterion using the Todo id and its exact previous_decision_ref from todo_meta_goals. " +
-        "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
-        "Changing action or resolving the question requires that evidence. Set resolution only when answered. Reuse shared facts and citations.",
+        (hasMeasuredQuestion
+          ? "Omit evidence_refs to reuse applicable citations from path_delta and previous_review. " +
+            "Changing action while the question stays open and textual resolution require same-Todo work settled since the last decision. " +
+            "To resolve a measured question, cite a candidate's latest settled verification under the original criterion that meets its threshold. "
+          : "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
+            "Changing action or resolving the question requires that evidence. ") +
+        "Set resolution only when answered. Reuse shared facts and citations.",
     }} : {}),
+    ...(basis?.availability === "available" && basis.graph_enabled === true ? {
+      meta_goal_measurement: "Optional measured Todo question: meta_goal.measurement_basis.authoritative " +
+        "{metric, unit, higher_is_better, input_revision, comparison_scope, evaluation_ref}. " +
+        "For a pass, add verification {evaluation_ref, threshold} with the independent evaluator and inclusive bound. " +
+        "In settled Explore work, cite the exact candidate result and either question_ref or shared acceptance_ref." +
+        (basis.yardstick_enabled === true ? " Use the same reference for Yardstick target.acceptance_ref." : ""),
+    } : {}),
     previous_decision_ref: previous,
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},

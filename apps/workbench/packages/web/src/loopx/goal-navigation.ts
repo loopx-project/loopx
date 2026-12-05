@@ -8,13 +8,13 @@ import { goalOf } from './launch';
 export const GOALS_BOARD_HASH = '#/board';
 
 /** The disclosures of the in-place Goal reader. */
-export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance'] as const;
+export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance', 'conversations', 'reports'] as const;
 export type GoalSection = (typeof GOAL_SECTIONS)[number];
 const goalSection = (value: string | null | undefined): GoalSection | null =>
   (GOAL_SECTIONS as readonly string[]).includes(value ?? '') ? value as GoalSection : null;
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
-export interface GoalRequest { goalId: string | null; section?: GoalSection | null }
+export interface GoalRequest { goalId: string | null; section?: GoalSection | null; reportId?: string | null }
 
 /** Legacy list and detail addresses have one successor; `#/goals/<id>/<tab>` keeps its tab as the section. */
 export function legacyGoalRoute(hash: string): GoalRequest | null {
@@ -38,9 +38,11 @@ export function goalConversation(goalId: string, threads: Thread[]): Thread | nu
 }
 
 /** Goal identity, and the section a link opened, survive reloads on the steward's in-place reader. */
-export function goalOverviewHash(goalId: string | null, section?: GoalSection | null): string {
+export function goalOverviewHash(goalId: string | null, section?: GoalSection | null, reportId?: string | null): string {
   if (!goalId) return '#/steward?goals';
-  return `#/steward?goal=${encodeURIComponent(goalId)}${section ? `&section=${section}` : ''}`;
+  const cleanReport = reportId?.trim() || null;
+  const effectiveSection = section ?? (cleanReport ? 'reports' : null);
+  return `#/steward?goal=${encodeURIComponent(goalId)}${effectiveSection ? `&section=${effectiveSection}` : ''}${cleanReport ? `&report=${encodeURIComponent(cleanReport)}` : ''}`;
 }
 
 export function goalOverviewRequest(hash: string): GoalRequest | null {
@@ -48,7 +50,15 @@ export function goalOverviewRequest(hash: string): GoalRequest | null {
   if (legacy) return legacy;
   if (!hash.startsWith('#/steward?')) return null;
   const query = new URLSearchParams(hash.slice('#/steward?'.length));
-  if (query.has('goal')) return { goalId: query.get('goal') || null, section: goalSection(query.get('section')) };
+  if (query.has('goal')) {
+    const report = query.get('report')?.trim() || null;
+    const section = goalSection(query.get('section')) ?? (report ? 'reports' : null);
+    return {
+      goalId: query.get('goal') || null,
+      section,
+      ...(report ? { reportId: report } : {}),
+    };
+  }
   return query.has('goals') ? { goalId: null } : null;
 }
 

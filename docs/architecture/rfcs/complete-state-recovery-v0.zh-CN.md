@@ -7,7 +7,7 @@
 - **创建：** 2026-10-08
 - **最近规范修订：** 2026-10-08
 - **实现基线：** `82d1b837479dd5eb64b581bb0ca36d8c1ff1f0cc`
-- **相关契约：** [Issue #5940](https://github.com/loopx-project/loopx/issues/5940)、[Goal 实例身份与孤儿恢复](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[可组合恢复验证](composable-state-machines-recovery-verification-v0.zh-CN.md)、[Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[配置备份](../../reference/configuration-backup.md)
+- **相关契约：** [Issue #5940](https://github.com/loopx-project/loopx/issues/5940)、[Goal 实例身份与孤儿恢复](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md)、[共享权威](shared-goal-authority-state-provider-v0.zh-CN.md)、[可组合恢复验证](verify-tree-v0.zh-CN.md)、[Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md)、[配置备份](../../reference/configuration-backup.md)
 - **语言镜像：** [English](complete-state-recovery-v0.md)
 
 ## 文档地图与维护契约
@@ -212,7 +212,7 @@ reconciliation 和 readback。任何单独 owner 都不能安全推断其他 own
 | --- | --- |
 | [Goal 实例身份](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md) | 决定恢复的 Goal 保持历史、以新 lifetime 导入，或仅在排他 replacement fencing 后继续。本恢复流程不能自行铸造或复用 Goal instance。 |
 | [共享权威](shared-goal-authority-state-provider-v0.zh-CN.md) | 拥有 authority export/import、operation receipt、provider lineage、store-incarnation 轮换、writer fencing 和 source selection。提取出的 authority database 不是已选择 authority。 |
-| [可组合恢复](composable-state-machines-recovery-verification-v0.zh-CN.md) | 拥有有界跨领域恢复验证与独立 oracle。本 RFC 提供其要执行的 backup/restore 生命周期。 |
+| [可组合恢复](verify-tree-v0.zh-CN.md) | 拥有有界跨领域恢复验证与独立 oracle。本 RFC 提供其要执行的 backup/restore 生命周期。 |
 | [Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md) | 拥有 effect identity、settlement、未知结果 readback 和 replay 决策。恢复流程只向其路由原始证据。 |
 | [配置备份](../../reference/configuration-backup.md) | 保持配置处于隔离 checkpoint。Adoption 继续通过 machine 与 Goal configuration owner 完成。 |
 

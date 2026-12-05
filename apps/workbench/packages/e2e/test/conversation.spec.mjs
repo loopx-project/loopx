@@ -2,7 +2,7 @@
 // durations, the work group collapsing once the turn is done.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, launchBrowser } from '../harness.mjs';
+import { startDaemon, openUi, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -66,7 +66,7 @@ test('a turn shows thinking, verb-first tool rows, and folds its work away when 
 });
 
 test('while a turn runs its steps stay the story: no changes card until it ends', async () => {
-  await page.locator('.side-nav').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();
   await page.locator('.composer textarea').click();
@@ -95,7 +95,7 @@ test('while a turn runs its steps stay the story: no changes card until it ends'
 });
 
 test('a run of calls folds into one line that counts them, and opens to the calls', async () => {
-  await page.locator('.side-nav').getByRole('button', { name: '新对话', exact: true }).click();
+  await startNewThread(page);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();
   await page.locator('.composer textarea').click();
