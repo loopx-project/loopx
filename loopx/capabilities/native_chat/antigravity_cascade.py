@@ -30,16 +30,14 @@ from .antigravity_discovery import (
     DiscoverFn,
     EventSink,
     RpcPostFn,
-    _as_int,
-    _cascade_summary_entry,
     _is_dict,
     _is_strict_int,
     _opt_dict,
     _rpc_post,
+    _start_cascade as _start_cascade,
     _subdict,
     discover_antigravity_language_server,
-    post_idempotent_with_refresh,
-    refresh_endpoint_binding,
+    resolve_initial_cascade as resolve_initial_cascade,
 )
 from .manager_input import manager_input_matches
 
@@ -79,6 +77,10 @@ _NON_TOOL_STEP_TYPES = frozenset({
     "CORTEX_STEP_TYPE_CHECKPOINT",
     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
 })
+_CONTINUATION_BOUNDARY_SYSTEM_STEPS = frozenset({
+    "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+    "CORTEX_STEP_TYPE_CHECKPOINT",
+})
 
 
 class CascadeReader(Protocol):
@@ -100,38 +102,29 @@ def _max_cascade_steps(env: Mapping[str, str] | None = None) -> int:
     return parsed if parsed >= 0 else ANTIGRAVITY_MAX_CASCADE_STEPS
 
 
-def _start_cascade(
-    ls_url: str,
-    csrf_token: str,
-    work_dir: Path,
-    *,
-    rpc_post_fn: RpcPostFn = _rpc_post,
-) -> str:
-    started = rpc_post_fn(
-        ls_url,
-        csrf_token,
-        "StartCascade",
-        {
-            "source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-            "workspaceUris": [work_dir.resolve().as_uri()],
-        },
-        timeout=10.0,
-    )
-    cascade_id = str(started.get("cascadeId") or "").strip()
-    if not cascade_id:
-        raise CodexChatAgentError(
-            f"StartCascade did not return a cascadeId: {started}",
-            gate=None,
-            error_code="antigravity_start_failed",
-        )
-    return cascade_id
-
-
 def _is_transient_continue_input(step: JsonMap) -> bool:
     return (
         step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
         and _native_user_input_text(step) == ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
     )
+
+
+def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
+    """Return True for a settled host-injected system/checkpoint step at retry boundaries."""
+    source = _subdict(step, "metadata").get("source")
+    return (
+        step.get("type") in _CONTINUATION_BOUNDARY_SYSTEM_STEPS
+        and step.get("status") in _SETTLED_STEP_STATUSES
+        and source in (None, "CORTEX_STEP_SOURCE_SYSTEM")
+    )
+
+
+def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None:
+    """Return the last step ignoring settled host-injected boundary system steps."""
+    for idx, step in reversed(steps):
+        if not _is_continuation_boundary_system_step(step):
+            return idx, step
+    return None
 
 
 def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
@@ -141,11 +134,12 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
     segments: list[list[IndexedStep]] = [[]]
     for pos, (idx, step) in enumerate(current_steps):
         if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
+            effective = _trailing_effective_step(segments[-1])
             if (
                 not _is_transient_continue_input(step)
                 or len(segments) > ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
-                or not segments[-1]
-                or segments[-1][-1][1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                or effective is None
+                or effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
             ):
                 return None
             segments.append([(idx, step)])
@@ -197,6 +191,11 @@ def _turn_steps_allow_completion(
             (idx for idx, step in seg if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"),
             default=None,
         )
+        next_seg_exec: str | None = None
+        if not is_final_seg:
+            raw_next = _subdict(segments[seg_idx + 1][0][1], "metadata").get("executionId")
+            if isinstance(raw_next, str) and raw_next:
+                next_seg_exec = raw_next
         for idx, step in seg:
             if (
                 step is not final
@@ -206,6 +205,13 @@ def _turn_steps_allow_completion(
                 and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             ):
                 continue
+            if (
+                not is_final_seg
+                and last_error_idx is not None
+                and idx > last_error_idx
+                and not _is_continuation_boundary_system_step(step)
+            ):
+                return False
             if is_final_seg:
                 if not _step_allows_completed_turn(step, final=final):
                     return False
@@ -220,7 +226,19 @@ def _turn_steps_allow_completion(
                     "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
                     "CORTEX_STEP_TYPE_CHECKPOINT",
                 }
-                if step_exec != seg_exec and not (allow_none and step_exec is None):
+                allow_next_exec = (
+                    not is_final_seg
+                    and last_error_idx is not None
+                    and idx > last_error_idx
+                    and _is_continuation_boundary_system_step(step)
+                    and next_seg_exec is not None
+                    and step_exec == next_seg_exec
+                )
+                if (
+                    step_exec != seg_exec
+                    and not (allow_none and step_exec is None)
+                    and not allow_next_exec
+                ):
                     return False
     return True
 
@@ -790,11 +808,17 @@ def _verify_idle_terminal(
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
-    final_is_error = final.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
-    error_message = _subdict(final, "errorMessage") if final_is_error else {}
+    effective = _trailing_effective_step(current_steps)
+    error_step = (
+        effective[1]
+        if effective is not None and effective[1].get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        else {}
+    )
+    final_is_error = bool(error_step)
+    error_message = _subdict(error_step, "errorMessage") if final_is_error else {}
     cleared_retry = (
         final_is_error
-        and final.get("status") == "CORTEX_STEP_STATUS_CLEARED"
+        and error_step.get("status") == "CORTEX_STEP_STATUS_CLEARED"
         and error_message.get("shouldShowUser") is not True
     )
     if final_is_error and not cleared_retry:
@@ -811,7 +835,7 @@ def _verify_idle_terminal(
         )
         error.native_error_info = detail if _is_dict(detail) else str(detail)
         if (
-            final.get("status") == "CORTEX_STEP_STATUS_DONE"
+            error_step.get("status") == "CORTEX_STEP_STATUS_DONE"
             and all(step.get("status") in _SETTLED_STEP_STATUSES for _, step in current_steps)
         ):
             on_retire_active_turn()
@@ -906,88 +930,3 @@ def build_cascade_config(model_placeholder: str, *, restricted: bool) -> JsonDic
             ),
         }
     }
-
-
-def resolve_initial_cascade(
-    *,
-    ls_url: str,
-    csrf_token: str,
-    work_dir: Path,
-    resume_thread_id: str | None,
-    history: list[dict[str, str]] | None,
-    max_steps: int,
-    rpc_post_fn: RpcPostFn,
-    rollover_fn: Callable[[Sequence[Mapping[str, object]]], list[dict[str, str]]],
-    env: Mapping[str, str] | None = None,
-    discover_fn: DiscoverFn | None = None,
-) -> tuple[str, bool, list[dict[str, str]] | None, str, str]:
-    """Resolve or rotate a resumed cascade, or start a new one."""
-    endpoint = [ls_url, csrf_token]
-    rediscovered = False
-
-    def _apply(new_url: str, new_token: str) -> bool:
-        endpoint[0], endpoint[1] = new_url, new_token
-        return True
-
-    def _refresh_once(failed_url: str, failed_token: str, timeout: float) -> bool:
-        nonlocal rediscovered
-        if rediscovered or discover_fn is None:
-            return False
-        rediscovered = True
-        return refresh_endpoint_binding(
-            current_fn=lambda: (endpoint[0], endpoint[1]),
-            apply_fn=_apply, failed_url=failed_url, failed_token=failed_token,
-            env=env, timeout=timeout, discover_fn=discover_fn,
-        )
-
-    cascade_id = str(resume_thread_id or "").strip()
-    resumed = False
-    rotated = False
-    if cascade_id:
-        rotate_now = False
-        try:
-            traj = post_idempotent_with_refresh(
-                current_fn=lambda: (endpoint[0], endpoint[1]),
-                refresh_fn=_refresh_once,
-                method="GetCascadeTrajectory",
-                payload={"cascadeId": cascade_id},
-                timeout=10.0,
-                rpc_post_fn=rpc_post_fn,
-            )
-            if _is_dict(traj) and traj.get("trajectory"):
-                resumed = True
-                raw_steps = _subdict(traj, "trajectory").get("steps")
-                fallback_len = len(raw_steps) if isinstance(raw_steps, list) else 0
-                total_steps = _as_int(traj.get("numTotalSteps")) or fallback_len
-                rotate_now = (
-                    max_steps > 0 and total_steps >= max_steps
-                    and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
-                    and history is not None
-                )
-        except CodexChatAgentError as exc:
-            resumed = False
-            if exc.error_code == "antigravity_transport_error" and max_steps > 0 and history is not None:
-                try:
-                    entry = _cascade_summary_entry(
-                        rpc_post_fn(endpoint[0], endpoint[1], "GetAllCascadeTrajectories", {}, timeout=5.0),
-                        cascade_id,
-                    )
-                except CodexChatAgentError:
-                    entry = None
-                if (
-                    entry is not None
-                    and _as_int(entry.get("stepCount")) >= max_steps
-                    and entry.get("status") != "CASCADE_RUN_STATUS_RUNNING"
-                ):
-                    rotate_now = True
-        if rotate_now and history is not None:
-            cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
-            resumed, rotated, history = False, True, rollover_fn(history)
-    if cascade_id and not resumed and not rotated:
-        raise CodexChatAgentError(
-            "The original Antigravity conversation is unavailable. Restore it in Antigravity or start a new Chat explicitly.",
-            gate=None, error_code="resume_failed",
-        )
-    if not resumed and not rotated:
-        cascade_id = _start_cascade(endpoint[0], endpoint[1], work_dir, rpc_post_fn=rpc_post_fn)
-    return cascade_id, resumed, history, endpoint[0], endpoint[1]
