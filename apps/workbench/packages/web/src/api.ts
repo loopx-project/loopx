@@ -1,5 +1,7 @@
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
+import type { LoopDiscoveryStatus } from './loopx/discovery';
+import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
@@ -909,6 +911,9 @@ export interface Schedule {
   enabled: boolean;
   timezone: string | null;
   catchUp: boolean;
+  endAt?: string | null;
+  maxRuns?: number | null;
+  runCount?: number;
   /** The cron in words. Empty for uncommon shapes: show the raw expression. */
   description: string;
   nextRunAt: string | null;
@@ -2077,6 +2082,23 @@ export class Api {
     return this.request('GET', '/api/schedules');
   }
 
+  loopDiscovery(cwd: string, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('GET', `/api/loopx/discover?cwd=${encodeURIComponent(cwd)}`, undefined, { signal });
+  }
+
+  discoverLoops(input: { cwd?: string; force?: boolean }, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('POST', '/api/loopx/discover', input, { signal });
+  }
+
+  dismissLoopCandidate(id: string, signal?: AbortSignal): Promise<{ ok: true; dismissed: string }> {
+    return this.request('POST', '/api/loopx/discover/dismiss', { id }, { signal });
+  }
+
+  /** Read-only: the static draft of a starter or candidate made concrete by the configured model, or unchanged. */
+  goalDraft(input: GoalDraftInput, signal?: AbortSignal): Promise<GoalDraftResult> {
+    return this.request('POST', '/api/loopx/goal-draft', input, { signal });
+  }
+
   createSchedule(input: {
     name?: string;
     agent: string;
@@ -2089,6 +2111,8 @@ export class Api {
     enabled?: boolean;
     timezone?: string | null;
     catchUp?: boolean;
+    endAt?: string | null;
+    maxRuns?: number | null;
   }): Promise<Schedule> {
     return this.request('POST', '/api/schedules', input);
   }
