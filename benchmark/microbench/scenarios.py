@@ -14,7 +14,9 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import contextvars
 import threading
+import uuid
 from typing import Any
 
 from benchmark.runtime.session_observation import collect_context_policy_telemetry
@@ -172,6 +174,10 @@ def _run_cli_with_source(
 
 _CANARY_CLI_PATCH_LOCK = threading.RLock()
 _OBS_SPY_LOCK = threading.RLock()
+_OBS_SPY_ACTIVE_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_m2_obs_spy_active_token",
+    default=None,
+)
 
 
 @contextmanager
@@ -1233,17 +1239,20 @@ def run_m2_deterministic_arm(
     expected_neg_turn1_items = [copy.deepcopy(neg_todo1_item)]
     expected_neg_turn2_items = [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)]
     obs_spawn_count = 0
+    spy_token = f"m2-neg-{uuid.uuid4().hex}"
     with _OBS_SPY_LOCK:
         orig_hook_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
         orig_epoch_run_prefetch = _epoch_prefetch.run_bounded_prefetch_subprocess
 
         def _spy_run_prefetch(*args: Any, **kwargs: Any) -> Any:
             nonlocal obs_spawn_count
-            obs_spawn_count += 1
+            if _OBS_SPY_ACTIVE_TOKEN.get() == spy_token:
+                obs_spawn_count += 1
             return orig_hook_run_prefetch(*args, **kwargs)
 
         _semantic_unit_hook.run_bounded_prefetch_subprocess = _spy_run_prefetch
         _epoch_prefetch.run_bounded_prefetch_subprocess = _spy_run_prefetch
+        ctx_token = _OBS_SPY_ACTIVE_TOKEN.set(spy_token)
         try:
             _, neg_prep1_req = prepare_turn_semantic_unit_context(
                 plan=neg_plan,
@@ -1307,6 +1316,7 @@ def run_m2_deterministic_arm(
                 needs_host=True,
             )
         finally:
+            _OBS_SPY_ACTIVE_TOKEN.reset(ctx_token)
             _semantic_unit_hook.run_bounded_prefetch_subprocess = orig_hook_run_prefetch
             _epoch_prefetch.run_bounded_prefetch_subprocess = orig_epoch_run_prefetch
 

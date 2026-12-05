@@ -372,3 +372,54 @@ def test_microbench_m2_l0_verified_turn1_rejects_raw_or_prefix_loss(
     assert m2["source_attribution"]["production_hot_path_covered"] is False
     assert m2["head"]["behavior_constraint"]["passed"] is False
     assert m2["head"]["behavior_constraint"]["checks"]["production_verifier_gate_turn1_committed_fold"] is False
+
+
+def test_microbench_m2_l0_plain_receipt_ignores_concurrent_other_thread_prefetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired isolation control: an unrelated prefetch in another thread of the same process must not fail the M2 negative arm."""
+    import sys
+    import threading
+
+    from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
+
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+    unrelated_outcomes: list[dict[str, Any]] = []
+
+    def _run_unrelated_prefetch_in_worker_thread() -> None:
+        outcome = _semantic_unit_hook.run_bounded_prefetch_subprocess(
+            [sys.executable, "-c", "print('unrelated-prefetch-ok')"],
+            timeout_ms=3000,
+            max_output_bytes=256,
+        )
+        unrelated_outcomes.append(outcome)
+
+    def _concurrent_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if kwargs.get("turn_key") == "tk-m2-neg-1":
+            worker = threading.Thread(target=_run_unrelated_prefetch_in_worker_thread)
+            worker.start()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+        return orig_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _concurrent_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _concurrent_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / "neg_concurrent_other_thread"), arm="head")
+    assert len(unrelated_outcomes) == 1
+    assert unrelated_outcomes[0].get("exit_code") == 0
+    assert head["behavior_constraint"].passed is True
+    assert head["behavior_constraint"].checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is True
+    assert head["production_settlement_executed"] is True
+    assert head["production_settlement_readback_ok"] is True
+    assert head["prompt_payload"]["production_verifier_gate"]["plain_receipt_obs_spawn_count"] == 0
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert len(unrelated_outcomes) == 2
+    assert unrelated_outcomes[1].get("exit_code") == 0
+    assert tier0["passed"] is True
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is True
+    assert m2["head"]["behavior_constraint"]["passed"] is True
+    assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is True
