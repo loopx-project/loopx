@@ -458,14 +458,19 @@ def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_clo
         client.close_transport()
 
 
-def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
+def _write_fake_direct_codex_app_server(
+    tmp_path: Path, log_path: Path, *, answer_items: list[dict[str, str]] | None = None,
+) -> Path:
     from loopx.capabilities.steward_memory.runtime import OPENVIKING_SCRUB_ENV_KEYS
 
+    if answer_items is None:
+        answer_items = [{"text": "Ready."}]
     script = tmp_path / "fake-codex-app-server.py"
     script.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         f"LOG = {str(log_path)!r}\n"
+        f"ITEMS = {answer_items!r}\n"
         f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
         "def record(method, params=None):\n"
         "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
@@ -498,11 +503,14 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
         "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req_id, 'result': result}) + '\\n')\n"
         "    if method == 'turn/start':\n"
         "        turn = {'id': 'direct-turn-1', 'status': 'inProgress', 'items': []}\n"
-        "        item = {'id': 'reply', 'type': 'agentMessage', 'text': 'Ready.'}\n"
-        "        for method, params in [('turn/started', {'turn': turn}),\n"
-        "                               ('item/agentMessage/delta', {'itemId': 'reply', 'delta': 'Ready.'}),\n"
-        "                               ('item/completed', {'item': item}),\n"
-        "                               ('turn/completed', {'turn': {**turn, 'status': 'completed', 'items': [item]}})]:\n"
+        "        events = [('turn/started', {'turn': {**turn, 'items': []}})]\n"
+        "        for n, value in enumerate(ITEMS):\n"
+        "            item = {'id': str(n), 'type': 'agentMessage', **value}\n"
+        "            turn['items'].append(item)\n"
+        "            events += [('item/agentMessage/delta', {'itemId': str(n), 'delta': item['text']}),\n"
+        "                       ('item/completed', {'item': item})]\n"
+        "        events.append(('turn/completed', {'turn': {**turn, 'status': 'completed'}}))\n"
+        "        for method, params in events:\n"
         "            params.update(threadId='direct-thread-1', turnId='direct-turn-1')\n"
         "            print(json.dumps({'method': method, 'params': params}))\n"
         "    sys.stdout.flush()\n",
@@ -510,6 +518,29 @@ def _write_fake_direct_codex_app_server(tmp_path: Path, log_path: Path) -> Path:
     )
     os.chmod(script, 0o755)
     return script
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses executable Codex fixture")
+@pytest.mark.parametrize("final_phase", ["commentary_only", "final_answer", None])
+def test_oar_codex_chat_uses_completed_native_answer(tmp_path: Path, final_phase: str | None) -> None:
+    commentary = "Plan.\n" + CHAT_REVIEW_OPEN_TAG + json.dumps({
+        "proposals": [{"kind": "todo", "text": "intermediate candidate"}],
+    }) + CHAT_REVIEW_CLOSE_TAG
+    items = [{"phase": "commentary", "text": commentary}]
+    if final_phase != "commentary_only":
+        items.append({"text": "Ready.", **({"phase": final_phase} if final_phase else {})})
+    executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "rpc.jsonl", answer_items=items)
+    client = OarSessionClient(runtime_dir=tmp_path / "oar")
+    try:
+        with CodexChatAgentSession.start(
+            codex_bin=str(executable), work_dir=tmp_path, goal_id=None, objective="Chat", oar_client=client,
+        ) as session:
+            reply = session.send("Answer.")
+            assert reply["message"] == ("" if final_phase == "commentary_only" else "Ready.")
+            assert reply["proposals"] == []
+    finally:
+        client.shutdown()
+        client.close_transport()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses executable probe fixtures")

@@ -389,6 +389,7 @@ def send_oar_codex_chat_turn(
                 "sessionKey": session_key,
                 "input": effective_input,
                 "turnId": turn_id,
+                "codexChatAnswer": True,
             }
             if image_inputs:
                 prompt_payload["images"] = image_inputs
@@ -501,11 +502,11 @@ def send_oar_codex_chat_turn(
     if native_id:
         session.thread_id = native_id
     emit_visible(display_filter.finish())
-    streamed = "".join(parts)
-    result_text = str(prompt_result.get("text") or "")
-    raw_response = streamed if streamed.strip() else result_text
-    if not parts and result_text:
-        emit_visible(display_filter.feed(result_text))
+    # Native completion can identify a commentary item after unphased deltas.
+    result_text = prompt_result.get("text")
+    raw_response = result_text if isinstance(result_text, str) else "".join(parts)
+    if not parts and raw_response:
+        emit_visible(display_filter.feed(raw_response))
         emit_visible(display_filter.finish())
 
     response = native_turn_response(
