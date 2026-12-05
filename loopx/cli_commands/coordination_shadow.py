@@ -15,6 +15,7 @@ from ..control_plane.coordination.shadow_goal_scope import shadow_goal_scope
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..paths import resolve_runtime_root
 from ..registry import find_registry_goal
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.state_resolution import resolve_goal_state
 
 
@@ -243,6 +244,24 @@ def handle_coordination_shadow_command(
 ) -> int | None:
     if args.command != "coordination-shadow":
         return None
+    with effect_runtime_request_scope():
+        return _handle_coordination_shadow_command_scoped(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            output_format=output_format,
+            print_payload=print_payload,
+        )
+
+
+def _handle_coordination_shadow_command_scoped(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+    output_format: Callable[..., str],
+    print_payload: PrintPayload,
+) -> int | None:
     try:
         registry = load_project_registry(registry_path)
         goal = find_registry_goal(registry, args.goal_id)

@@ -17,9 +17,93 @@ import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID,
-    _heartbeat_receipt_count, _initialize_fixture_authority, _run_cli,
-    _run_generated_cli, _spend_run_count, _write_fixture,
+    _heartbeat_receipt_count, _initialize_fixture_authority,
+    _run_cli as _orig_run_cli, _run_generated_cli as _orig_run_generated_cli,
+    _spend_run_count, _write_fixture, read_cli_policy_payload,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_effect_runtime_for_module():
+    from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+    restart_effect_runtime(wait_for_exit=True)
+    try:
+        yield
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    import contextlib
+    import io
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+):
+    if via_subprocess:
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _orig_run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    rc, stdout, stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    assert stdout.strip(), stderr
+    return rc, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+):
+    if via_subprocess:
+        kwargs = {"registry_path": registry_path}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _orig_run_generated_cli(command, **kwargs)
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    rc, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return rc, read_cli_policy_payload(stdout, returncode=rc)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -123,7 +207,10 @@ def test_rejected_write_and_upgrade_state_recover_original_turn_once(
 
     # Execute the emitted recovery, not a hand-constructed replacement identity.
     assert "--complete-turn" not in shlex.split(recovery["next_cli_actions"][0])
-    rc, recovered = _run_generated_cli(recovery["next_cli_actions"][0], registry_path=registry, cwd=project)
+    rc, recovered = _run_generated_cli(
+        recovery["next_cli_actions"][0], registry_path=registry, cwd=project,
+        via_subprocess=(provider == "sqlite" and handoff_mode == "hard_lease"),
+    )
     assert rc == 0 and recovered["normal_delivery_allowed"], recovered
     assert recovered["heartbeat_receipt"]["settlement_identity"] == identity
     assert _heartbeat_receipt_count(runtime, TURN_ID) == receipts
@@ -181,7 +268,8 @@ def test_busy_run_index_returns_recorded_incident_and_original_turn_recovery(tmp
     with exclusive_run_index_lock(index, operation="test_busy_index"):
         rc, refused = _run_cli(registry, runtime, "refresh-state", *binding,
             "--classification", "verified_delivery", "--delivery-outcome", "outcome_progress",
-            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks", cwd=project)
+            "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+            cwd=project, via_subprocess=True)
 
     assert rc != 0 and refused["error_code"] == "lock_acquire_timeout" and not refused["appended"]
     recovery = refused["settlement_recovery"]
@@ -273,3 +361,115 @@ def test_returned_recovery_command_runs_verbatim_in_powershell(tmp_path, monkeyp
     assert recovered["heartbeat_receipt"]["settlement_identity"] == identity
     assert _heartbeat_receipt_count(runtime, TURN_ID) == guard_count
     assert _spend_run_count(runtime) == 0
+
+
+def test_handle_manager_inbox_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.cli_commands import manager_inbox as manager_inbox_cmd
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import peers
+    from loopx.control_plane.goals import goal_ref_validation
+
+    conv_file = tmp_path / "conv.json"
+    conv_file.write_text('{"topic": "check"}', encoding="utf-8")
+    seen: list[object | None] = []
+    orig_exact_goal_ref = goal_ref_validation.exact_goal_ref
+
+    def spy_exact_goal_ref(goal_id, instance_id):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_exact_goal_ref(goal_id, instance_id)
+
+    def spy_original_conv(*_args, **_kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True}
+
+    monkeypatch.setattr(goal_ref_validation, "exact_goal_ref", spy_exact_goal_ref)
+    monkeypatch.setattr(peers, "original_conversation_request", spy_original_conv)
+
+    args = SimpleNamespace(
+        manager_inbox_action="original-conversation",
+        conversation_operation="op-1",
+        conversation_file=str(conv_file),
+        goal_instance_id="ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        chat_url=None,
+        subcommand_format="json",
+        format="json",
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rc = manager_inbox_cmd.handle_manager_inbox(args, tmp_path / "registry.json", tmp_path / "runtime")
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert rc == 0
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1
+
+
+def test_handle_coordination_shadow_command_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.cli import build_parser
+    from loopx.cli_commands import coordination_shadow as shadow_cmd
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
+    seen: list[object | None] = []
+    orig_load = shadow_cmd.load_project_registry
+    orig_resolve = shadow_cmd.resolve_runtime_root
+
+    def spy_load(path):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_load(path)
+
+    def spy_resolve(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(shadow_cmd, "load_project_registry", spy_load)
+    monkeypatch.setattr(shadow_cmd, "resolve_runtime_root", spy_resolve)
+
+    parsed = build_parser().parse_args([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "coordination-shadow", "promote", "--goal-id", GOAL_ID,
+    ])
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    shadow_cmd.handle_coordination_shadow_command(
+        parsed, registry_path=registry, runtime_root_arg=str(runtime),
+        output_format=lambda _a: "json", print_payload=lambda *_a, **_kw: None,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1
+
+
+def test_handle_authority_archive_command_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.cli_commands import authority_archive as archive_cmd
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
+    seen: list[object | None] = []
+    orig_upgrade = archive_cmd.upgrade_goal_activation_registries
+
+    def spy_upgrade(registries, *, execute=False):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_upgrade(registries, execute=execute)
+
+    def spy_rpc(*_args, **_kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"status": "ok", "results": []}
+
+    monkeypatch.setattr(archive_cmd, "upgrade_goal_activation_registries", spy_upgrade)
+    monkeypatch.setattr(archive_cmd, "effect_runtime_result", spy_rpc)
+
+    args = SimpleNamespace(
+        command="authority-archive",
+        authority_archive_action="upgrade",
+        all_known=False,
+        execute=False,
+        require_current=False,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rc = archive_cmd.handle_authority_archive_command(
+        args, registry_path=registry, runtime_root_arg=str(runtime),
+        output_format=lambda _a: "json", print_payload=lambda *_a, **_kw: None,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert rc == 0
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1
