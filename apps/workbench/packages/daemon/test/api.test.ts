@@ -13,6 +13,7 @@ import { gunzipSync } from 'node:zlib';
 import { AgentRegistry, defaultInstances } from '../src/agents.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { DshAcpAdapter } from '../src/adapters/dsh.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
@@ -1504,17 +1505,67 @@ test('fork works for pi too, and agents say whether they can import and fork', a
   assert.equal(((await res.json()) as { agentSessionId: string }).agentSessionId, 'pi-session-1-clone');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { history: boolean; fork: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, true], ['claude', true, true], ['pi', true, true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', true, true], ['claude', true, true], ['pi', true, true]]);
 
   const agyThread = await newThread({ agent: 'agy' });
   await api(`/api/threads/${agyThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await finishedEvents(agyThread.id);
+  // Syncing a live-created agy thread without a transcript file settles cleanly without failing.
+  assert.equal((await api(`/api/threads/${agyThread.id}/sync`, { method: 'POST' })).status, 200);
   const agyFork = await api(`/api/threads/${agyThread.id}/fork`, { method: 'POST' });
   assert.equal(agyFork.status, 201);
   const agyCopy = (await agyFork.json()) as { id: string; agentSessionId: string; forkedFrom: string };
   assert.equal(agyCopy.forkedFrom, agyThread.id);
   assert.notEqual(agyCopy.agentSessionId, 'agy-conv-1');
   assert.match(agyCopy.agentSessionId, /^[0-9a-f-]{36}$/i);
+
+  // Importing an existing Antigravity conversation brings over its turns and serves full tool output.
+  const agyHome = process.env.LOOCHAT_AGY_HOME!;
+  const importedConv = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+  const { DatabaseSync } = await import('node:sqlite');
+  const { pathToFileURL } = await import('node:url');
+  mkdirSync(join(agyHome, 'brain', importedConv, '.system_generated', 'logs'), { recursive: true });
+  const sumDb = new DatabaseSync(join(agyHome, 'conversation_summaries.db'));
+  try {
+    sumDb.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed NUMERIC NOT NULL DEFAULT 0
+      )
+    `);
+    sumDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, 3, ?, ?, \'\', 0, 0)')
+      .run(importedConv, 'Imported Agy Session', '', '2026-12-05 14:00:00+00:00', JSON.stringify([pathToFileURL(workdir).href]));
+  } finally {
+    sumDb.close();
+  }
+  const bigOutput = 'line-output\n'.repeat(600);
+  writeFileSync(
+    join(agyHome, 'brain', importedConv, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\ninspect agy import\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'cat log' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Created At: 2026-12-05T14:00:01Z\n${bigOutput}` }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All good.' }),
+    ].join('\n') + '\n',
+  );
+  const agySessions = (await (await api('/api/agents/agy/sessions')).json()) as Array<{ id: string; title: string; threadId: string | null }>;
+  assert.ok(agySessions.some((s) => s.id === importedConv && s.title === 'Imported Agy Session' && s.threadId === null));
+  const importRes = await api('/api/threads/import', { method: 'POST', body: JSON.stringify({ agent: 'agy', sessionId: importedConv }) });
+  assert.equal(importRes.status, 201);
+  const importedThread = (await importRes.json()) as { id: string; agentSessionId: string; title: string };
+  assert.equal(importedThread.agentSessionId, importedConv);
+  assert.equal(importedThread.title, 'Imported Agy Session');
+  const importedEvents = await events(importedThread.id);
+  assert.ok(importedEvents.some((e) => e.type === 'turn.started' && e.data.text === 'inspect agy import'));
+  assert.ok(importedEvents.some((e) => e.type === 'message.delta' && e.data.text === 'All good.'));
+  assert.equal((await api(`/api/threads/${importedThread.id}/sync`, { method: 'POST' })).status, 200);
 });
 
 test('fork at a turn: the copy ends where that turn ended, on the hub and on the agent', async () => {
@@ -1920,9 +1971,9 @@ test('agy: ACP approvals, images, compact and per-session settings', async () =>
   const said = withPicture.filter((e) => e.turnId === picturedTurn && e.type === 'message.delta').map((e) => e.data.text).join('');
   assert.ok(said.includes(';image:embedded;'), said);
 
-  // What it cannot do is refused up front (per-turn fork and native session listing).
+  // What it cannot do is refused up front (per-turn fork; native session listing is supported).
   assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST', body: JSON.stringify({ turnId: first.turnId }) })).status, 400);
-  assert.equal((await api('/api/agents/agy/sessions')).status, 400);
+  assert.equal((await api('/api/agents/agy/sessions')).status, 200);
 });
 
 test('agy: stopping a turn leaves the thread idle and usable', async () => {
@@ -2839,10 +2890,34 @@ test('sync: histories that truly disagree append nothing rather than something w
 test('sync: threads without a session, or with an agent that cannot read history, are refused', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   assert.equal((await api(`/api/threads/${thread.id}/sync`, { method: 'POST' })).status, 400);
-  const agy = await newThread({ agent: 'agy', cwd: workdir });
-  await post(`/api/threads/${agy.id}/turns`, { text: 'hi' });
-  await untilIdle(agy.id);
-  assert.equal((await api(`/api/threads/${agy.id}/sync`, { method: 'POST' })).status, 400);
+  const dshAdapter = new DshAcpAdapter(
+    [process.execPath, join(here, 'fixtures', 'fake-acp.mjs')],
+    { FAKE_ACP_FLAVOR: 'dsh' },
+  );
+  const m = new ThreadManager(store, new Map([['dsh', dshAdapter]]), [workdir], new AttachmentStore(dataDir));
+  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const root = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const created = await fetch(`${root}/api/threads`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'dsh', cwd: workdir }),
+    });
+    assert.equal(created.status, 201);
+    const dsh = (await created.json()) as { id: string };
+    await fetch(`${root}/api/threads/${dsh.id}/turns`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hi' }),
+    });
+    await waitFor(async () => {
+      const t = (await (await fetch(`${root}/api/threads/${dsh.id}`, { headers: auth })).json()) as { status: string };
+      return t.status === 'idle' ? t : null;
+    });
+    assert.equal((await fetch(`${root}/api/threads/${dsh.id}/sync`, { method: 'POST', headers: auth })).status, 400);
+  } finally {
+    srv.close();
+    await m.shutdown();
+  }
 });
 
 test('sync: unknown upstream Codex thread (-32602 and real app-server -32600) returns 200 added=0 while persisted-rollout and RPC failures stay 500', async () => {
