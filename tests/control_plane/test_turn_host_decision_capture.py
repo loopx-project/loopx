@@ -84,7 +84,8 @@ def _pending_goal_contract(original):
     return contract, build_turn_envelope(contract)
 
 
-def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path):
+@pytest.mark.parametrize("host", ["generic-cli", "codex-app-server"])
+def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path, host):
     from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
@@ -92,13 +93,19 @@ def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_
         pytest.skip("private byte-bound readers are unavailable")
     _, original = complete_host_request
     plan = build_loopx_turn_plan(original,
-        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+        host=host, execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
         decision=original, existing_journal=False)
     digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
     assert not staged.path.exists()
     assert staged.publish() == staged.plan
     assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    old_plan = json.loads(json.dumps(staged.plan))
+    old_plan["detail_ref"]["captured_decision"].pop("sha256")
+    restored = stage_turn_decision_capture(old_plan, journal_path=tmp_path / "verified.json",
+        decision=None, existing_journal=True)
+    assert "sha256" not in restored.plan["detail_ref"]["captured_decision"]
 
     changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
         decision=original, existing_journal=False)

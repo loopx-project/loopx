@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -321,6 +322,10 @@ def test_registered_agents_have_distinct_durable_sessions_without_adopting_legac
             work_dir=workspace, objective="Independent work contexts", mode=mode, managed_agent_id=agent)
     legacy, _ = opened()
     assert not service.inspect(legacy["session_id"])["available"]
+    ordinary_start = [row["params"] for row in map(json.loads, capture.read_text().splitlines())
+                      if row["method"] == "thread/start"][-1]
+    assert "LOOPX_EFFECT_RUNTIME_TRANSPORT" not in ordinary_start.get("config", {}).get(
+        "shell_environment_policy", {}).get("set", {})
     legacy_turn, _ = runtime.submit_turn(session_id=legacy["session_id"], client_turn_id="legacy-question",
         message="Keep this unmapped history intact", work_dir=workspace, objective="Legacy conversation")
     assert finish(runtime, legacy_turn)["status"] == "completed"
@@ -492,6 +497,9 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
     calls = [json.loads(row) for row in capture.read_bytes()[len(before_calls):].splitlines()]
     assert runtime.adapters[sid].session.sandbox == "read-only"
     assert all(row.get("params", {}).get("sandbox", "read-only") == "read-only" for row in calls)
+    [resume] = [row["params"] for row in calls if row["method"] == "thread/resume"]
+    transport = resume.get("config", {}).get("shell_environment_policy", {}).get("set", {})
+    assert transport.get("LOOPX_EFFECT_RUNTIME_TRANSPORT") == ("stdio" if os.name == "posix" else None)
     assert not [row for row in calls if row["method"] in {"thread/start", "thread/goal/set", "thread/inject_items"}]
     after_calls = capture.read_bytes()
     replay, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id=requested_todo)
@@ -1303,7 +1311,8 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -1314,6 +1323,7 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
             model_placeholder="MODEL_PLACEHOLDER_M427",
             reasoning_effort="high",
             runtime_profile=runtime_profile,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     def fake_turn(self, message, event_sink=None, **_kwargs):
