@@ -119,6 +119,24 @@ def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
     )
 
 
+def _is_detached_background_task_step(step: JsonMap) -> bool:
+    """Return True for a tool/generic task step Antigravity explicitly moved to background."""
+    if (
+        step.get("status") != "CORTEX_STEP_STATUS_RUNNING"
+        or step.get("type") in _NON_TOOL_STEP_TYPES
+    ):
+        return False
+    task_details = _subdict(step, "taskDetails")
+    task_id = task_details.get("id")
+    moved_at = task_details.get("movedToBackgroundAt")
+    return (
+        isinstance(task_id, str)
+        and bool(task_id.strip())
+        and isinstance(moved_at, str)
+        and bool(moved_at.strip())
+    )
+
+
 def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None:
     """Return the last step ignoring settled host-injected boundary system steps."""
     for idx, step in reversed(steps):
@@ -149,10 +167,13 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
 
 
 def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
-    """Only a settled intermediate step may precede a final planner answer."""
+    """Only a settled intermediate step or detached background task may precede a final answer."""
     error = step.get("errorMessage") or {}
+    settled = step.get("status") in _SETTLED_STEP_STATUSES or (
+        step is not final and _is_detached_background_task_step(step)
+    )
     return (
-        step.get("status") in _SETTLED_STEP_STATUSES
+        settled
         and not (step is final and step.get("status") != "CORTEX_STEP_STATUS_DONE")
         and not (
             step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
@@ -215,7 +236,10 @@ def _turn_steps_allow_completion(
             if is_final_seg:
                 if not _step_allows_completed_turn(step, final=final):
                     return False
-            elif step.get("status") not in _SETTLED_STEP_STATUSES or (
+            elif not (
+                step.get("status") in _SETTLED_STEP_STATUSES
+                or (step is not seg[0][1] and _is_detached_background_task_step(step))
+            ) or (
                 step is seg[0][1] and step.get("status") != "CORTEX_STEP_STATUS_DONE"
             ):
                 return False
@@ -467,6 +491,12 @@ def _native_completion_facts(cascade_id: str, current: Sequence[IndexedStep]) ->
         if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             fact["errorMessage"] = {
                 "shouldShowUser": _subdict(step, "errorMessage").get("shouldShowUser"),
+            }
+        if _is_detached_background_task_step(step):
+            task_details = _subdict(step, "taskDetails")
+            fact["taskDetails"] = {
+                "id": task_details["id"],
+                "movedToBackgroundAt": task_details["movedToBackgroundAt"],
             }
         if index == current[-1][0]:
             planner = _subdict(step, "plannerResponse")
@@ -836,7 +866,11 @@ def _verify_idle_terminal(
         error.native_error_info = detail if _is_dict(detail) else str(detail)
         if (
             error_step.get("status") == "CORTEX_STEP_STATUS_DONE"
-            and all(step.get("status") in _SETTLED_STEP_STATUSES for _, step in current_steps)
+            and all(
+                step.get("status") in _SETTLED_STEP_STATUSES
+                or (step is not final and _is_detached_background_task_step(step))
+                for _, step in current_steps
+            )
         ):
             on_retire_active_turn()
         raise error
@@ -863,6 +897,7 @@ def _verify_idle_terminal(
             or any(
                 step.get("status")
                 in {"CORTEX_STEP_STATUS_GENERATING", "CORTEX_STEP_STATUS_RUNNING"}
+                and not (step is not final and _is_detached_background_task_step(step))
                 for _, step in current_steps
             )
         )
