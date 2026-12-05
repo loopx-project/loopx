@@ -543,3 +543,150 @@ def test_archive_resumes_after_messages_replace_failure_without_duplicating(
             retain_turns=1,
             archive_id="archive-resume-01",
         )
+
+
+def test_archive_resume_preserves_events_appended_during_interruption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    store = _make_store(tmp_path)
+    second_store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in (2, 3):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=False,
+            with_stale_locks=False,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    ev1 = store.append_event(
+        session_id,
+        "turn-0002",
+        kind="agent.note",
+        payload={"seq": 1},
+    )
+
+    real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+    failed_once = {"done": False}
+
+    def _fail_messages_replace_once(path: Path, content: bytes, **kwargs: object) -> None:
+        if path.name == "messages.jsonl" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("simulated failure replacing messages.jsonl")
+        real_write_bytes_atomic(path, content, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "write_bytes_atomic", _fail_messages_replace_once)
+
+    with pytest.raises(OSError, match="simulated failure replacing messages.jsonl"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-resume-events-01",
+        )
+
+    # During the interruption, a second store appends event 2 to turn-0002.
+    ev2 = second_store.append_event(
+        session_id,
+        "turn-0002",
+        kind="agent.note",
+        payload={"seq": 2},
+    )
+    live_events_before_retry = [
+        row["event_id"] for row in store.events_after(session_id, "turn-0002", None)
+    ]
+    assert live_events_before_retry == [ev1["event_id"], ev2["event_id"]]
+
+    monkeypatch.undo()
+    res = store.archive_session_history(
+        session_id,
+        retain_messages=1,
+        retain_turns=1,
+        archive_id="archive-resume-events-01",
+    )
+    assert res["archived"] is True
+    assert res["commit_phase"] == "committed"
+
+    live_events_path = store._session_dir(session_id) / "turns" / "turn-0002.events.jsonl"
+    assert not live_events_path.exists()
+    archived_events_path = (
+        store._session_dir(session_id)
+        / "archives"
+        / "archive-resume-events-01"
+        / "turns"
+        / "turn-0002.events.jsonl"
+    )
+    archived_rows = [
+        json.loads(line)
+        for line in archived_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [row["event_id"] for row in archived_rows] == [ev1["event_id"], ev2["event_id"]]
+    assert [row["payload"] for row in archived_rows] == [{"seq": 1}, {"seq": 2}]
+
+
+def test_archive_resume_fails_closed_when_live_events_diverge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.native_chat.session_archive as session_archive_mod
+
+    store = _make_store(tmp_path)
+    session = _create_steward_session(store)
+    session_id = str(session["session_id"])
+
+    for idx in (2, 3):
+        turn_id = f"turn-{idx:04d}"
+        _seed_terminal_turn(
+            store,
+            session_id,
+            turn_id,
+            completed_at=f"2026-12-01T00:0{idx}:00Z",
+            with_events=True,
+            with_stale_locks=False,
+        )
+        store.append_message(session_id, role="user", text=f"m{idx}", turn_id=turn_id)
+
+    real_write_bytes_atomic = session_archive_mod.write_bytes_atomic
+    failed_once = {"done": False}
+
+    def _fail_messages_replace_once(path: Path, content: bytes, **kwargs: object) -> None:
+        if path.name == "messages.jsonl" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("simulated failure replacing messages.jsonl")
+        real_write_bytes_atomic(path, content, **kwargs)
+
+    monkeypatch.setattr(session_archive_mod, "write_bytes_atomic", _fail_messages_replace_once)
+
+    with pytest.raises(OSError, match="simulated failure replacing messages.jsonl"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-resume-conflict-01",
+        )
+
+    monkeypatch.undo()
+    live_events_path = store._session_dir(session_id) / "turns" / "turn-0002.events.jsonl"
+    diverged_payload = json.dumps({"event_id": "rewritten", "kind": "agent.note"}) + "\n"
+    live_events_path.write_text(diverged_payload, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="diverged from published archive"):
+        store.archive_session_history(
+            session_id,
+            retain_messages=1,
+            retain_turns=1,
+            archive_id="archive-resume-conflict-01",
+        )
+
+    assert live_events_path.read_text(encoding="utf-8") == diverged_payload
+    assert store.load_turn(session_id, "turn-0002") is not None

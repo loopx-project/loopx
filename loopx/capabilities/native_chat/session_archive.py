@@ -259,6 +259,41 @@ def _manifest_int(manifest: Mapping[str, object], key: str) -> int:
     return value
 
 
+def _reconcile_resumed_turn_files(
+    chosen_archive_id: str,
+    archive_turns_dir: Path,
+    turn_id: str,
+    json_path: Path,
+    events_path: Path,
+) -> None:
+    """Ensure live turn files match or append-extend published copies before unlinking."""
+    if json_path.exists():
+        archived_json = archive_turns_dir / json_path.name
+        if not archived_json.is_file() or archived_json.read_bytes() != json_path.read_bytes():
+            raise ValueError(
+                f"cannot resume archive {chosen_archive_id}: live turn {turn_id} metadata changed after archive publish"
+            )
+    if events_path.exists():
+        live_bytes = events_path.read_bytes()
+        archived_events = archive_turns_dir / events_path.name
+        archived_bytes = archived_events.read_bytes() if archived_events.is_file() else b""
+        if live_bytes != archived_bytes:
+            if not live_bytes.startswith(archived_bytes):
+                raise ValueError(
+                    f"cannot resume archive {chosen_archive_id}: live turn {turn_id} events diverged from published archive"
+                )
+            write_bytes_atomic(
+                archived_events,
+                live_bytes,
+                mode=0o600,
+                preserve_mode=archived_events.exists(),
+                directory_mode=0o700,
+                fsync_directory=True,
+            )
+            if archived_events.read_bytes() != live_bytes:
+                raise OSError(f"archived events verification failed for turn {turn_id}")
+
+
 def _commit_archive_phase(
     store: SessionArchiveStoreProtocol,
     *,
@@ -417,16 +452,24 @@ def archive_session_history(
                 raise ValueError(f"incomplete archive {chosen_archive_id} is missing archived_turn_ids")
             archived_turn_ids = list(raw_turn_ids)
             turn_by_id = {entry.turn_id: entry for entry in turn_entries}
+            archive_turns_dir = archive_dir / "turns"
             with ExitStack() as event_locks:
                 removed_turn_paths: list[Path] = []
                 removed_lock_paths: list[Path] = []
                 for turn_id in sorted(archived_turn_ids):
                     events_path = event_locks.enter_context(store.locked_turn_events(session_token, turn_id))
                     entry = turn_by_id.get(turn_id)
+                    json_path = entry.json_path if entry is not None else (turns_dir / f"{turn_id}.json")
+                    _reconcile_resumed_turn_files(
+                        chosen_archive_id,
+                        archive_turns_dir,
+                        turn_id,
+                        json_path,
+                        events_path,
+                    )
                     if entry is not None:
                         removed_turn_paths.append(entry.json_path)
-                    json_path = turns_dir / f"{turn_id}.json"
-                    if json_path.exists() and json_path not in removed_turn_paths:
+                    elif json_path.exists():
                         removed_turn_paths.append(json_path)
                     if events_path.exists():
                         removed_turn_paths.append(events_path)
