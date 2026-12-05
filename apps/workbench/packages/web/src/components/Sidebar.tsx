@@ -5,15 +5,15 @@ import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../a
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
-import { threadMark, waitingLabel } from '../notices';
+import { attentionCount, threadMark, waitingLabel } from '../notices';
 import { folderName } from '../paths';
-import { buildMerged, buildSidebar, buildWorkspaceChips, filterThreadsByKind, isLoopxRow, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, filterThreadsByKind, isLoopxRow, locateThreadInSidebar, markTerms, navOverflow, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconMore, IconPin, IconPlus, IconSearch, IconSidebar, IconSliders, IconSparkle, IconServer, LooMark } from './icons';
+import { IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
 import { t } from '../i18n';
 import './fork-subchat.css';
@@ -249,6 +249,10 @@ export function Sidebar({
     }
   });
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
+  // The list is read by what happened lately, newest first, and the few folders in it only line up
+  // on ask: a conversation just talked with must not be torn apart across a dozen folder headings.
+  // The choice sticks per device; "by time" is where every device starts.
+  const [byActivity, setByActivity] = useStoredFlag(`${storagePrefix}.activity`, true);
   const chooseKindFilter = (next: SidebarKindFilter) => {
     setKindFilter(next);
     try { localStorage.setItem(`${storagePrefix}.kindFilter`, next); } catch { /* ignore storage errors */ }
@@ -282,22 +286,55 @@ export function Sidebar({
     ? merged.map((source) => ({ ...source, threads: filterThreadsByKind(source.threads, kindFilter) }))
     : null;
   const mergedModel = filteredMerged ? buildMerged(filteredMerged, search, new Date(), selectedId) : null;
+  const activity = byActivity && !mergedModel ? buildActivity(withExternal, search, new Date(), selectedId) : null;
   const statusPartition = !mergedModel && !search.trim()
     ? partitionSidebarStatusGroups(withExternal, { selectedId, needsYouGoals, dispatchedChildren, members })
     : null;
-  const model = buildSidebar(statusPartition ? statusPartition.rest : withExternal, sections, search);
-  const totalVisibleInDefault = model.count + (statusPartition ? statusPartition.need.length + statusPartition.working.length : 0);
+  // The status groups (needs you, in progress) head the list in both views; what they hold is left
+  // out of the time order and of the folder groups below them, so nothing is listed twice. While
+  // searching there are no status groups and the time order keeps its own urgent group.
+  const restRows = statusPartition ? statusPartition.rest : withExternal;
+  const activityModel = activity ? (statusPartition ? { ...activity, groups: activity.groups.filter((g) => g.key !== 'priority') } : activity) : null;
+  const model = buildSidebar(restRows, sections, search);
+  const totalVisibleInDefault = (activityModel ? activityModel.count : model.count) + (statusPartition ? statusPartition.need.length + statusPartition.working.length : 0);
   // Out of their project groups, rows say where they are and what was asked last.
-  const flat = Boolean(mergedModel);
+  const flat = byActivity || Boolean(mergedModel);
+  const wanted = attentionCount(threads, selectedId);
+  const waitingDispatched = dispatchedChildren
+    ? [...dispatchedChildren.values()].flat().filter((thread) => thread.waiting).length
+    : 0;
+  // The bell's red dot is for what waits on the person: a session asking, a Goal needing a decision. Unread results only count in the title.
+  const waitingOnYou = threads.filter((thread) => thread.waiting).length + waitingDispatched + needsYouGoals.size;
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
+  // Back to the folder view, the conversation on screen is found where it is filed and brought
+  // into sight, as in Codex: its folder group opened, the list scrolled to the row.
+  const toggleActivity = () => {
+    const next = !byActivity;
+    if (!next && !mergedModel && selectedId) {
+      const loc = locateThreadInSidebar(model, selectedId, members, forks, dispatchedChildren, statusPartition);
+      if (loc) {
+        if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
+        if (
+          loc.groupKey &&
+          (loc.groupKey.startsWith('section:') || loc.groupKey.startsWith('project:') || loc.groupKey === 'scratch') &&
+          collapsed.has('status:recent')
+        ) {
+          toggle('status:recent');
+        }
+        if (loc.inDone && !doneOpen) setDoneOpen(true);
+        pendingRevealRef.current = selectedId;
+      }
+    }
+    setByActivity(next);
+  };
+
   useLayoutEffect(() => {
     const targetId = pendingRevealRef.current;
     if (!targetId) return;
-    pendingRevealRef.current = null;
     const container = scrollRef.current;
     if (!container) return;
     const target = [...container.querySelectorAll<HTMLElement>('[data-thread-id]')].find(
@@ -308,7 +345,7 @@ export function Sidebar({
     const tRect = target.getBoundingClientRect();
     const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
     container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
-  }, [doneOpen, collapsed]);
+  }, [byActivity, doneOpen, collapsed]);
 
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
   const agentById = new Map((agents ?? []).map((a) => [a.id, a]));
@@ -339,7 +376,8 @@ export function Sidebar({
     const tags = theirs ? taggedAgents([...byId.values()]) : tagged;
     const agent = byId.get(thread.agent);
     const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
-    const detail = flat || query ? preview : null;
+    // One quiet line per row in every view; the latest words show only while searching.
+    const detail = query ? preview : null;
     const back = snoozed(thread);
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (teamOf(thread) ?? []) : [];
@@ -619,6 +657,19 @@ export function Sidebar({
           )),
       )}
     </nav>
+  ) : activityModel ? (
+    <nav className="thread-groups activity" aria-label={t('sidebar.threadsByActivity')}>
+      {activityModel.count === 0 && empty}
+      {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
+      {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
+      {activityModel.groups.map((g) => (
+        <section key={g.key} className="thread-group" aria-label={g.label}>
+          <div className="group-label">{g.label}</div>
+          {groupedRows(g.threads)}
+        </section>
+      ))}
+      {doneFold(activityModel.done.length, groupedRows(doneShown(activityModel.done)))}
+    </nav>
   ) : (() => {
     const recentCount =
       model.sections.reduce((acc, s) => acc + s.threads.length, 0) +
@@ -779,6 +830,22 @@ export function Sidebar({
               <span>{t('app.name')}</span>
             </span>
             <span className="sidebar-top-actions">
+              {/* The bell switches the list between the time order (the default) and the folders,
+                  and its dot says something waits on the person. The same bell in both orders. */}
+              {!down && (
+                <button
+                  type="button"
+                  className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
+                  data-testid="sidebar-order-btn"
+                  aria-label={byActivity ? t('sidebar.byProject') : t('sidebar.byActivity')}
+                  aria-pressed={byActivity}
+                  title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
+                  onClick={toggleActivity}
+                >
+                  <IconBell size={compact ? 19 : 16} />
+                  {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
+                </button>
+              )}
               <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
@@ -992,7 +1059,7 @@ export function Sidebar({
               onOpenSettings(rect.left, rect.top - 8);
             }}
           >
-            <IconSliders size={compact ? 18 : 16} />
+            <IconSettings size={compact ? 19 : 16} />
           </button>
           {(() => {
             const extraNavItems = [

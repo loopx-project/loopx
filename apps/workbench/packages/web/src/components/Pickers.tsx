@@ -113,7 +113,6 @@ interface ModelProps {
    */
   quietFor?: string;
   /** Render as a quiet 11.5px borderless text trigger inside the compact footer status strip. */
-  footerMode?: boolean;
 }
 
 /** The id some agents use for "whatever you would pick yourself". */
@@ -283,24 +282,6 @@ export function ModelPicker(props: ModelProps) {
         triggerTitle={chosen || t('pickers.modelAndEffortDefault')}
         // The main model button's dial, filled to the effort: the lightning bolt means fast mode.
         trigger={<><IconEffortGauge size={14} level={shownEffort ? (levels.indexOf(shownEffort) + 1) / levels.length : null} /><span>{shown}</span></>}
-      >
-        {() => (models.length === 0 && efforts.length === 0 ? <p className="member-model-empty">{t('pickers.nothingToChoose')}</p> : <ModelControl {...props} />)}
-      </Popover>
-    );
-  }
-  if (props.footerMode) {
-    const label = [modelName(models, model), shownEffort ? (EFFORT_LABELS[shownEffort] ?? shownEffort) : ''].filter(Boolean).join(' · ');
-    return (
-      <Popover
-        label={t('pickers.modelAndEffort')}
-        openSignal={openSignal}
-        onOpen={props.onOpen}
-        align="start"
-        panelClassName="model-control-panel"
-        triggerClassName="wb-foot-btn wb-foot-model"
-        triggerTitle={label || t('statusPanel.model')}
-        triggerLabel={t('pickers.modelAndEffortIs', label || t('statusPanel.model'))}
-        trigger={<span>{label || t('statusPanel.model')}</span>}
       >
         {() => (models.length === 0 && efforts.length === 0 ? <p className="member-model-empty">{t('pickers.nothingToChoose')}</p> : <ModelControl {...props} />)}
       </Popover>

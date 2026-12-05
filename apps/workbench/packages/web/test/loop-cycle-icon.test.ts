@@ -7,13 +7,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { AgentInfo, Api, StewardInlineCard, Thread } from '../src/api';
 import { LoopCycleIcon, type LoopCycleState } from '../src/components/LoopCycleIcon';
 import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
-import { LoopRightRail } from '../src/components/LoopRightRail';
-import {
-  ComposerOptionsPopover,
-  LoopComposerFooter,
-  LoopPatrolCard,
-  MainConversationDock,
-} from '../src/components/MainConversationDock';
+import { LoopPatrolCard, MainConversationDock } from '../src/components/MainConversationDock';
 import type { LoopMatterState } from '../src/loopx/supervision';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -112,47 +106,6 @@ test('LoopInlineTaskCards uses restrained status dots instead of repeating Mobiu
   assert.doesNotMatch(html, /data-testid="loop-cycle-icon"/);
   assert.match(html, /class="loop-inline-dot is-done"/);
   assert.match(html, /class="loop-inline-dot is-running"/);
-});
-
-test('LoopRightRail renders monochrome drawer and utility actions without badge dots and opens overlay drawer with scrim', () => {
-  let closed = false;
-  const closedHtml = renderToStaticMarkup(
-    createElement(LoopRightRail, {
-      isLoop: true,
-      activeDrawer: null,
-      onSelectDrawer: () => { closed = true; },
-      onOpenSchedules: () => undefined,
-      onOpenFiles: () => undefined,
-      onOpenTerminal: () => undefined,
-      onOpenMore: () => undefined,
-    }),
-  );
-  assert.match(closedHtml, /data-testid="wb-right-rail"/);
-  assert.match(closedHtml, /data-testid="rail-btn-overview"/);
-  assert.match(closedHtml, /data-testid="rail-btn-subtasks"/);
-  assert.match(closedHtml, /data-testid="rail-btn-schedules"/);
-  assert.match(closedHtml, /data-testid="rail-btn-supervision"/);
-  assert.match(closedHtml, /data-testid="rail-btn-files"/);
-  assert.match(closedHtml, /data-testid="rail-btn-terminal"/);
-  assert.match(closedHtml, /data-testid="rail-btn-more"/);
-  assert.match(closedHtml, /class="wb-rail-sep"/);
-  assert.equal((closedHtml.match(/class="wb-rail-btn/g) ?? []).length, 7);
-  assert.doesNotMatch(closedHtml, /wb-rail-dot/);
-  assert.doesNotMatch(closedHtml, /data-testid="wb-right-drawer"/);
-  assert.equal(closed, false);
-
-  const openHtml = renderToStaticMarkup(
-    createElement(LoopRightRail, {
-      isLoop: true,
-      activeDrawer: 'overview',
-      onSelectDrawer: () => undefined,
-      drawerTitle: 'Goal & todos',
-      drawerBody: createElement('div', null, 'Drawer details'),
-    }),
-  );
-  assert.match(openHtml, /data-testid="wb-drawer-scrim"/);
-  assert.match(openHtml, /data-testid="wb-right-drawer"/);
-  assert.match(openHtml, /Drawer details/);
 });
 
 test('MainConversationDock inlineDecision renders multi-option list and drills into numbered 1/2/3 detail actions', async () => {
@@ -638,74 +591,4 @@ test('MainConversationDock inlineDecision suppresses 1/2/3/Esc shortcuts while p
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
     if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
   }
-});
-
-test('LoopComposerFooter keeps outer strip ultra-short on one line without trailing dots and folds controls into options popover', () => {
-  const sharedState: LoopMatterState = {
-    scopeKey: 'main-f:goal-f',
-    surface: null,
-    tasks: [],
-    supervisionStatus: null,
-    globalSupervisionEnabled: false,
-    approvalCards: [],
-    approvalThreadIds: new Set(),
-    classifiedTasks: [
-      {
-        task: { id: 't1', title: 'Check logs', agent: 'claude', status: 'running', threadId: 'th-1' } as never,
-        bucket: 'in_progress',
-        stateKey: 'running',
-        tone: 'running',
-        isWaiting: false,
-        isReviewing: false,
-        activeGrant: null,
-        supervisable: true,
-      },
-    ],
-    activeGrantsByTaskId: new Map(),
-    hasAnyLoopGrant: false,
-    standingIntent: null,
-    eligibleTaskCount: 1,
-    loopRecentEvents: [],
-    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
-    setSupervisionPanelOpen: () => undefined,
-    runSupervision: async () => null,
-    reloadNow: () => undefined,
-  };
-
-  const html = renderToStaticMarkup(
-    createElement(LoopComposerFooter, {
-      state: sharedState,
-      attention: {
-        goalId: 'goal-f',
-        userTodos: { open: 1, total: 2 },
-        agentTodos: { open: 1, total: 3 },
-      } as never,
-      agentSlot: createElement('button', { type: 'button', className: 'context-btn agent-btn has-mark' }, 'Claude Code'),
-      modelSlot: createElement('span', { className: 'wb-foot-model' }, 'Opus'),
-      usageSlot: createElement('span', { className: 'usage-stub' }, '42%'),
-      workspaceLabel: 'risk-api',
-      onOpenSupervision: () => undefined,
-      onOpenSubtasks: () => undefined,
-      onOpenTodos: () => undefined,
-    }),
-  );
-
-  assert.match(html, /data-testid="wb-composer-foot"/);
-  assert.match(html, /wb-foot-agent[\s\S]*Claude Code/, 'agent dropdown renders directly in the first footer layer');
-  assert.match(html, /Opus/);
-  assert.match(html, />risk-api</);
-  assert.doesNotMatch(html, /~\/risk-api/, 'footer omits redundant ~/ prefix');
-  assert.match(html, /3\/5/);
-  assert.doesNotMatch(html, /wb-foot-sep/, 'footer uses pure CSS sibling dots instead of dangling separator spans');
-  assert.doesNotMatch(html, /usage-stub/, 'usage ring stays folded inside the options popover rather than cluttering the strip');
-  assert.match(html, /data-testid="composer-options-trigger"/);
-  assert.match(html, /<line x1="4" y1="8\.5"/, 'options trigger uses the quiet 12px sliders icon');
-
-  const emptyOpts = renderToStaticMarkup(
-    createElement(ComposerOptionsPopover, {
-      hasRows: false,
-      rows: () => [],
-    }),
-  );
-  assert.equal(emptyOpts, '', 'ComposerOptionsPopover omits trigger when there are no configurable rows');
 });
