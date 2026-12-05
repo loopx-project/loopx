@@ -79,6 +79,32 @@ def test_long_selected_routes_cannot_waive_native_goal_host_transport_limit():
         )
 
 
+@pytest.mark.parametrize("windows_shell", [False, True])
+def test_regeneration_replays_explicit_rules_as_literal_arguments(tmp_path, monkeypatch, windows_shell):
+    monkeypatch.setattr(project_prompt, "_is_windows_host", lambda: windows_shell)
+    # A rule can begin with a dash or contain an apostrophe.
+    permission = "--only use the owner's fixture"
+    material = "Keep $(fixture) as text."
+    opts = dict(goal_id="route-fixture", registry_path=tmp_path / "registry.json",
+                permission_rule=permission, material_queue_rule=material)
+    prompt = build_heartbeat_prompt(**opts, full=True, runtime_profile="codex_app_heartbeat")
+    failure = build_heartbeat_prompt_error_payload(**opts, error="fixture")
+    for source in (prompt, failure):
+        for name in ("expanded", "compact", "brief", "thin"):
+            command = source[f"{name}_prompt_command"]
+            if windows_shell:
+                assert "'--permission-rule=--only use the owner''s fixture'" in command
+                assert "'--material-rule=Keep $(fixture) as text.'" in command
+            else:
+                argv = shlex.split(command)
+                assert f"--permission-rule={permission}" in argv
+                assert f"--material-rule={material}" in argv
+
+    default = build_heartbeat_prompt(goal_id="route-fixture", full=True)
+    assert "--permission-rule" not in default["thin_prompt_command"]
+    assert "--material-rule" not in default["thin_prompt_command"]
+
+
 @pytest.mark.parametrize("mode", ["full", "compact", "brief", "thin"])
 def test_prompt_and_recovery_commands_keep_explicit_route(tmp_path, mode):
     registry = tmp_path / "selected authority" / "registry.json"
