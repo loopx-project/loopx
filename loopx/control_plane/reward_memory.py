@@ -156,11 +156,12 @@ def reward_memory_goal_policy(
     binding_agent_id = None
     binding_revision = None
     if agent_id is not None and "agent_bindings" in raw:
-        from .effect_runtime import effect_runtime_result
+        from .effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
-        selected = effect_runtime_result("reward_memory.binding.select", {
-            "policy": dict(raw), "agent_id": agent_id,
-        })
+        with effect_runtime_request_scope():
+            selected = effect_runtime_result("reward_memory.binding.select", {
+                "policy": dict(raw), "agent_id": agent_id,
+            })
         raw = selected["policy"]
         binding_agent_id = selected.get("binding_agent_id")
         binding_revision = selected.get("binding_revision")

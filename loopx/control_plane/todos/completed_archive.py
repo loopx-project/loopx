@@ -4,7 +4,7 @@ from typing import Any
 
 from .contract import normalize_todo_task_class, parse_todo_metadata_line
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .active_state_editing import (
     COMPLETED_WORK_ARCHIVE_HEADING,
     TODO_SECTION_HEADINGS,
@@ -103,17 +103,18 @@ def archive_completed_todo_lines(
 
     if bounds:
         blocks = todo_blocks(updated_lines, bounds[0], bounds[1], role=role, source_section=section)
-        selection = effect_runtime_result(
-            "todo.archive.select",
-            {
-                "role": role,
-                "max_active_done": max_active_done,
-                "todos": [
-                    {**block, "role": role, "archive_state": "active"}
-                    for block in blocks
-                ],
-            },
-        )
+        with effect_runtime_request_scope():
+            selection = effect_runtime_result(
+                "todo.archive.select",
+                {
+                    "role": role,
+                    "max_active_done": max_active_done,
+                    "todos": [
+                        {**block, "role": role, "archive_state": "active"}
+                        for block in blocks
+                    ],
+                },
+            )
         if not isinstance(selection, dict) or selection.get("schema_version") != (
             "loopx_coordination_todo_archive_selection_v0"
         ):

@@ -103,7 +103,7 @@ def _advancement_frontier_projection(
     agent_id: str | None,
 ) -> tuple[dict[str, list[TodoObject]], dict[str, int]]:
     """Legacy fact codec; TS owns precedence, claim lanes and count floors."""
-    from ..effect_runtime import effect_runtime_result
+    from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     keys = (
         "executable_backlog_items",
@@ -120,23 +120,24 @@ def _advancement_frontier_projection(
         if isinstance(claim_scope, Mapping)
         else None
     )
-    result = effect_runtime_result(
-        "todo.frontier_revision.project",
-        {
-            "schema_version": "todo_frontier_revision_request_v0",
-            "operation": "classify",
-            "agent_id": normalize_todo_claimed_by(agent_id),
-            "sources": {
-                key: _encode_frontier_items(items) for key, items in sources.items()
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "todo.frontier_revision.project",
+            {
+                "schema_version": "todo_frontier_revision_request_v0",
+                "operation": "classify",
+                "agent_id": normalize_todo_claimed_by(agent_id),
+                "sources": {
+                    key: _encode_frontier_items(items) for key, items in sources.items()
+                },
+                "diagnostic_peers": _encode_frontier_items(_dict_items(diagnostic))
+                if isinstance(diagnostic, list)
+                else None,
+                "claimed_count_floor": str(
+                    _positive_int(summary.get("current_agent_claimed_advancement_count"))
+                ),
             },
-            "diagnostic_peers": _encode_frontier_items(_dict_items(diagnostic))
-            if isinstance(diagnostic, list)
-            else None,
-            "claimed_count_floor": str(
-                _positive_int(summary.get("current_agent_claimed_advancement_count"))
-            ),
-        },
-    )
+        )
     if (
         not isinstance(result, Mapping)
         or not isinstance(result.get("groups"), Mapping)

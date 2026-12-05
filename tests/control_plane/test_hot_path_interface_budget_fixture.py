@@ -34,3 +34,23 @@ def test_budget_smoke_isolates_and_restores_ambient_routes(
         ) == "{}\n"
     with pytest.raises(ValueError, match="Both default LoopX registries exist"):
         paths.select_default_runtime_root()
+
+
+def test_reward_memory_goal_policy_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime, reward_memory
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"policy": {}, "binding_agent_id": "antigravity", "binding_revision": 1}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    policy = reward_memory.reward_memory_goal_policy(
+        {"control_plane": {"reward_memory": {"agent_bindings": {}}}},
+        agent_id="antigravity",
+    )
+    assert policy["binding_agent_id"] == "antigravity"
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
