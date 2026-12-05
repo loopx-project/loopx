@@ -384,7 +384,17 @@ def recorded_return_continuation(private_return, monkeypatch):  # noqa: F811
             data = {"api": [{"body": {"msg_type": "post", "content": content}}]}
         else:
             replies.append(list(args))
-            provider.messages["om_out_recovered_worker"] = {"message_id": "om_out_recovered_worker", "msg_type": "post", "body": {"content": content}}
+            provider.messages["om_out_recovered_worker"] = {
+                "message_id": "om_out_recovered_worker",
+                "msg_type": "post",
+                "chat_id": event["chat_id"],
+                "body": {"content": content},
+            }
+            if "+messages-reply" in args:
+                provider.messages["om_out_recovered_worker"].update(
+                    parent_id=event["message_id"],
+                    root_id=event.get("root_id") or event["message_id"],
+                )
             data = {"data": {"message_id": "om_out_recovered_worker"}}
         return {"returncode": 0, "stdout": json.dumps(data)}
     transport.runner = runner

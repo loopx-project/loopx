@@ -72,7 +72,7 @@ def _message_action(text: str) -> dict[str, str] | None:
     }
 
 
-def profile_supports_cards(profile: Mapping[str, str]) -> bool:
+def profile_supports_cards(profile: Mapping[str, object]) -> bool:
     return profile.get("audience") == "owner" and profile.get("context_kind") == "steward"
 
 
@@ -86,7 +86,7 @@ def _selected_session(transport: LarkPrivateConversations, channel: str) -> dict
     if sum(row["session_id"] == current["session_id"] for row in active) != 1:
         raise ValueError("ambiguous Steward Session")
     session = store.load_session(current["session_id"])
-    if session is None or session.get("status") not in RESUMABLE_SESSION_STATES:
+    if not isinstance(session, dict) or session.get("status") not in RESUMABLE_SESSION_STATES:
         raise ValueError("Steward Session changed")
     return session
 
