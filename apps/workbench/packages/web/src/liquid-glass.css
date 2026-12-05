@@ -362,6 +362,11 @@
     padding: 0 11px;
     max-width: 100%;
   }
+
+  /* The 30px Worker chip floats 4px below the header, above the Router review row. */
+  .app:not(.in-titlebar) .main:has(> .steward-signal-entry) > .topbar:has(.worker-review-entry) {
+    margin-bottom: 34px;
+  }
 }
 
 /* ---------- Floating Liquid Glass Composer (desktop & mobile unified, including Steward) ---------- */
@@ -469,6 +474,11 @@
 
 .app:not(.in-titlebar) .main:has(.steward-page) > .topbar > * {
   pointer-events: auto;
+}
+
+/* A pending review needs its own row below the floating controls. */
+.app:not(.in-titlebar) .main:has(.steward-page, > .composer-slot):has(> .steward-signal-entry) > .topbar {
+  position: relative;
 }
 
 .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-heading {

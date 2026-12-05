@@ -31,6 +31,7 @@ from tests.managed_effect_runtime_fixture import stop_disposable_effect_runtimes
 GENERIC_GOAL_ID = "fresh-generic-connect"
 DOMAIN_GOAL_ID = "fresh-domain-connect"
 FIRST_TODO_ID = "fresh-first-delivery"
+FIRST_TODO_TEXT = "[P0] Land the first bounded delivery segment."
 REMOVED_ONBOARDING_MARKERS = (
     "action_kind=onboarding_",
     "## Onboarding Control",
@@ -110,7 +111,7 @@ def assert_no_first_connect_projection(state_text: str, *, label: str) -> None:
     assert "Initial routing is owned by the connected domain adapter." in state_text, state_text
 
 
-def connect_generic(root: Path, runtime: Path) -> tuple[Path, Path, str]:
+def connect_generic(root: Path, runtime: Path) -> tuple[Path, Path]:
     project, readme = initialize_project(root, "project")
     registry = project / ".loopx" / "registry.json"
     connected = run_cli(
@@ -149,7 +150,7 @@ def connect_generic(root: Path, runtime: Path) -> tuple[Path, Path, str]:
         assert removed_field not in connected, (removed_field, connected)
     state_text = state_path(project, GENERIC_GOAL_ID).read_text(encoding="utf-8")
     assert_no_first_connect_projection(state_text, label="generic")
-    return project, registry, state_text
+    return project, registry
 
 
 def main() -> int:
@@ -159,7 +160,7 @@ def main() -> int:
     ):
         root = Path(tmp)
         runtime = root / "runtime"
-        project, registry, state_text = connect_generic(root, runtime)
+        project, registry = connect_generic(root, runtime)
 
         mapped = run_cli(
             registry,
@@ -183,6 +184,8 @@ def main() -> int:
         assert ungated["effective_action"] == "normal_run", ungated
         assert "user_gate" not in json.dumps(ungated.get("interaction_contract") or {}), ungated
         assert ungated.get("state_projection_gap") is None, ungated
+        fresh_todos = run_cli(registry, runtime, "todo", "list", "--goal-id", GENERIC_GOAL_ID)
+        assert fresh_todos["todos"] == [], fresh_todos
 
         # The caller's own first delivery todo is what the gate selects, even
         # when the state file still carries the connection-time next action.
@@ -198,7 +201,7 @@ def main() -> int:
             "--todo-id",
             FIRST_TODO_ID,
             "--text",
-            "[P0] Land the first bounded delivery segment.",
+            FIRST_TODO_TEXT,
             "--task-class",
             "advancement_task",
             "--status",
@@ -208,10 +211,17 @@ def main() -> int:
         assert added["ok"] is True, added
         gated = run_cli(registry, runtime, "quota", "should-run", "--goal-id", GENERIC_GOAL_ID)
         assert gated["should_run"] is True, gated
-        assert gated["recommended_action"] == "[P0] Land the first bounded delivery segment.", gated
+        assert gated["recommended_action"] == FIRST_TODO_TEXT, gated
         selected_state = state_path(project, GENERIC_GOAL_ID).read_text(encoding="utf-8")
         assert "action_kind=onboarding_" not in selected_state, selected_state
-        assert (selected_state.count("- [ ]")) == state_text.count("- [ ]") + 1, selected_state
+        # The Todo authority owns task records even if the Markdown source is still the initial scaffold.
+        readback = run_cli(registry, runtime, "todo", "list", "--goal-id", GENERIC_GOAL_ID)
+        assert len(readback["todos"]) == 1, readback
+        (delivery,) = readback["todos"]
+        assert delivery["todo_id"] == added["todo_id"], (added, delivery)
+        assert delivery["text"] == FIRST_TODO_TEXT, delivery
+        assert delivery["status"] == "open" and delivery["role"] == "agent", delivery
+        assert delivery["task_class"] == "advancement_task", delivery
 
         # Domain-owned adapters keep the same contract: no gate, no injected
         # first-connect work, and a clean state projection.
@@ -240,6 +250,8 @@ def main() -> int:
         assert domain_connected["ok"] is True, domain_connected
         domain_state_text = state_path(domain_project, DOMAIN_GOAL_ID).read_text(encoding="utf-8")
         assert_no_first_connect_projection(domain_state_text, label="domain")
+        domain_todos = run_cli(domain_registry, runtime, "todo", "list", "--goal-id", DOMAIN_GOAL_ID)
+        assert domain_todos["todos"] == [], domain_todos
         domain_check = run_cli(
             domain_registry,
             runtime,

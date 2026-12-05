@@ -14,9 +14,9 @@ from loopx.cli_commands import turn as turn_command
 from loopx.cli_commands import turn_decision
 from loopx.cli_commands import turn_inspection
 from loopx.cli_commands import turn_rendering, turn_run_once, turn_todo_writeback
-from loopx.control_plane.turn_driver import executor
+from loopx.control_plane.turn_driver import executor, recovery
 from loopx.control_plane.turn_driver import turn_journal_runtime
-from loopx.file_lock import exclusive_file_lock
+from loopx.file_lock import exclusive_file_lock, write_json_atomic
 
 
 TURN_KEY = "sha256:" + "a" * 64
@@ -270,6 +270,8 @@ def test_inspect_journal_watch_emits_only_changed_safe_progress_events(
 ) -> None:
     from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
 
+    pending = {"native_calls": {"controller": {"sequence": 1, "returned": False}}}
+    returned = {"native_calls": {"controller": {"sequence": 1, "returned": True}}}
     snapshots = iter([
         {
             "ok": True,
@@ -278,6 +280,7 @@ def test_inspect_journal_watch_emits_only_changed_safe_progress_events(
             "completed_phases": list(TRANSACTION_PHASES[:2]),
             "effects": [],
             "host_result": {"private": "must-not-leak"},
+            "codex_role_preview": pending,
         },
         {
             "ok": True,
@@ -285,6 +288,15 @@ def test_inspect_journal_watch_emits_only_changed_safe_progress_events(
             "journal_status": "in_progress",
             "completed_phases": list(TRANSACTION_PHASES[:2]),
             "effects": [],
+            "codex_role_preview": pending,
+        },
+        {
+            "ok": True,
+            "journal_consistent": True,
+            "journal_status": "in_progress",
+            "completed_phases": list(TRANSACTION_PHASES[:2]),
+            "effects": [],
+            "codex_role_preview": returned,
         },
         {
             "ok": True,
@@ -329,13 +341,16 @@ def test_inspect_journal_watch_emits_only_changed_safe_progress_events(
     lines = output.getvalue().splitlines()
     events = [json.loads(line) for line in lines]
     assert exit_code == 0
-    assert len(events) == 3
+    assert len(events) == 4
     assert [event["journal_status"] for event in events] == [
-        "in_progress", "in_progress", "committed",
+        "in_progress", "in_progress", "in_progress", "committed",
     ]
     assert events[0]["completed_phases"] == list(TRANSACTION_PHASES[:2])
-    assert events[1]["completed_phases"] == list(TRANSACTION_PHASES[:3])
-    assert events[2]["completed_phases"] == list(TRANSACTION_PHASES)
+    assert events[1]["completed_phases"] == events[0]["completed_phases"]
+    assert events[0]["codex_role_preview"] == pending
+    assert events[1]["codex_role_preview"] == returned
+    assert events[2]["completed_phases"] == list(TRANSACTION_PHASES[:3])
+    assert events[3]["completed_phases"] == list(TRANSACTION_PHASES)
     assert all(event["effects"] == [] for event in events)
     assert "must-not-leak" not in output.getvalue()
 
@@ -449,29 +464,30 @@ def test_inspect_journal_watch_observes_checkpoints_from_concurrent_writer(
         (list(TRANSACTION_PHASES[:3]), "in_progress"),
         (list(TRANSACTION_PHASES), "committed"),
     ]
+    locked = threading.Event()
     requested = threading.Event()
     updated = threading.Event()
     writer_errors: list[BaseException] = []
 
     def write_checkpoints() -> None:
         try:
-            for phases, status in updates:
-                assert requested.wait(timeout=5)
-                requested.clear()
-                with exclusive_file_lock(journal_path):
+            with exclusive_file_lock(journal_path):
+                locked.set()
+                for phases, status in updates:
+                    assert requested.wait(timeout=5)
+                    requested.clear()
                     current = json.loads(journal_path.read_text(encoding="utf-8"))
                     current["completed_phases"] = phases
                     current["status"] = status
-                    journal_path.write_text(
-                        json.dumps(current, indent=2) + "\n", encoding="utf-8",
-                    )
-                updated.set()
+                    write_json_atomic(journal_path, current)
+                    updated.set()
         except BaseException as exc:  # surfaced in the command thread below
             writer_errors.append(exc)
             updated.set()
 
     writer = threading.Thread(target=write_checkpoints, daemon=True)
     writer.start()
+    assert locked.wait(timeout=5)
 
     def wait_for_checkpoint(_seconds: float) -> None:
         requested.set()
@@ -536,15 +552,14 @@ def test_inspection_reports_blocked_journal_as_successful_read(tmp_path: Path) -
     assert result["effects"] == []
 
 
-def test_inspection_rejects_goal_path_traversal_before_lock_or_file_access(
+def test_inspection_rejects_goal_path_traversal_before_file_access(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def unexpected_access(*args: object, **kwargs: object) -> None:
         raise AssertionError("filesystem access must not occur")
 
-    monkeypatch.setattr(executor, "exclusive_file_lock", unexpected_access)
-    monkeypatch.setattr(executor, "_load_journal", unexpected_access)
+    monkeypatch.setattr(recovery, "load_turn_journal", unexpected_access)
 
     with pytest.raises(ValueError, match="single path segment"):
         executor.inspect_loopx_turn_journal(
@@ -564,8 +579,7 @@ def test_inspection_rejects_invalid_agent_identity_before_file_access(
     def unexpected_access(*args: object, **kwargs: object) -> None:
         raise AssertionError("filesystem access must not occur")
 
-    monkeypatch.setattr(executor, "exclusive_file_lock", unexpected_access)
-    monkeypatch.setattr(executor, "_load_journal", unexpected_access)
+    monkeypatch.setattr(recovery, "load_turn_journal", unexpected_access)
 
     with pytest.raises(ValueError, match="non-empty exact identity"):
         executor.inspect_loopx_turn_journal(
@@ -765,7 +779,7 @@ def test_inspect_journal_cli_does_not_expose_path_on_read_failure(
     def denied_read(path: Path) -> None:
         raise OSError(13, "permission denied", str(path))
 
-    monkeypatch.setattr(executor, "_load_journal", denied_read)
+    monkeypatch.setattr(recovery, "load_turn_journal", denied_read)
 
     exit_code, raw_output = _run_inspection_cli(tmp_path, output_format="json")
 

@@ -1,4 +1,5 @@
 """Configured Goal Chat defaults use native settings without retargeting work."""
+from contextlib import closing
 import json
 import os
 import subprocess
@@ -77,7 +78,7 @@ def test_saved_profile_alias_opens_ordinary_conversation(tmp_path, monkeypatch, 
     monkeypatch.setattr(CodexAppServerAdapter, "start", start)
     # An existing executable satisfies the real readiness probe without running it.
     runtime = ChatRuntimeController(store=ChatSessionStore(root), codex_bin=sys.executable)
-    try:
+    with closing(runtime):
         session, reused = runtime.open_session(
             goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.", mode="new",
         )
@@ -95,8 +96,6 @@ def test_saved_profile_alias_opens_ordinary_conversation(tmp_path, monkeypatch, 
         assert runtime.store.load_session(session["session_id"])["codex_home"] == str(home.resolve())
         assert (home / "config.toml").read_text(encoding="utf-8") == native_config
         assert read_machine_configuration(root, registry=build_builtin_machine_configuration_registry()) == stored
-    finally:
-        runtime.close()
 
 
 def runtime_fixture(tmp_path, monkeypatch, *, registry_path=None):
@@ -129,7 +128,7 @@ def runtime_fixture(tmp_path, monkeypatch, *, registry_path=None):
 def test_model_effort_and_speed_are_separate_and_reversible_defaults(tmp_path, monkeypatch):
     runtime, root, base, gpt, calls = runtime_fixture(tmp_path, monkeypatch)
     open_args = dict(goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.")
-    try:
+    with closing(runtime):
         old, _ = runtime.open_session(**open_args, mode="new")
         configure(root, codex_profile="codex-gpt", model="gpt-6.1-sol", reasoning_effort="high", service_tier="fast")
         selected, reused = runtime.open_session(**open_args, mode="resume_latest")
@@ -152,8 +151,6 @@ def test_model_effort_and_speed_are_separate_and_reversible_defaults(tmp_path, m
         assert restored["codex_home"] == str(base)
         assert (gpt / "config.toml").read_text() == 'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "max"\n'
         assert not runtime.store.messages(selected["session_id"])
-    finally:
-        runtime.close()
 
 
 def test_goal_codex_defaults_follow_chat_settings_when_coordination_uses_a_separate_root(tmp_path, monkeypatch):
@@ -180,7 +177,7 @@ def test_goal_codex_defaults_follow_chat_settings_when_coordination_uses_a_separ
 
     monkeypatch.setattr(chat_providers, "codex_model_options", catalog)
     open_args = dict(goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.")
-    try:
+    with closing(runtime):
         assert runtime.coordination_runtime_root == coordination
         runtime.inspect_agent_model_options("codex", work_dir=tmp_path, goal_id="fixture")
         selected, reused = runtime.open_session(**open_args, mode="new")
@@ -198,22 +195,18 @@ def test_goal_codex_defaults_follow_chat_settings_when_coordination_uses_a_separ
         assert read_machine_configuration(
             coordination, registry=build_builtin_machine_configuration_registry()
         ) == original_coordination
-    finally:
-        runtime.close()
 
 
 def test_new_defaults_do_not_replace_an_active_turn_or_its_native_home(tmp_path, monkeypatch):
     runtime, root, base, _gpt, calls = runtime_fixture(tmp_path, monkeypatch)
     args = dict(goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.")
-    try:
+    with closing(runtime):
         session, _ = runtime.open_session(**args, mode="new")
         runtime.store.create_turn(session["session_id"], client_turn_id="working", message="Existing work")
         configure(root, codex_profile="codex-gpt", model="gpt-6.1-sol", reasoning_effort="high", service_tier="fast")
         selected, reused = runtime.open_session(**args, mode="resume_latest")
         assert reused and selected["session_id"] == session["session_id"]
         assert selected["codex_home"] == str(base) and len(calls) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("binding", ["active", "agent_loop", "attached", "task"])
@@ -222,7 +215,7 @@ def test_unavailable_new_profile_does_not_break_an_existing_execution_binding(tm
     args = dict(goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.")
     if binding == "task":
         args["channel_id"] = "task.fixture"
-    try:
+    with closing(runtime):
         if binding == "attached":
             session = runtime.store.create_session(goal_id="fixture", agent_id="codex",
                 adapter_kind="codex_app_server", upstream_thread_id="original-host",
@@ -239,19 +232,15 @@ def test_unavailable_new_profile_does_not_break_an_existing_execution_binding(tm
         assert reused and selected["session_id"] == session["session_id"]
         assert len(calls) == (0 if binding == "attached" else 1)
         assert selected.get("codex_home") == (None if binding == "attached" else str(base))
-    finally:
-        runtime.close()
 
 
 def test_missing_profile_is_actionable_for_a_new_ordinary_conversation(tmp_path, monkeypatch):
     runtime, root, _base, _gpt, calls = runtime_fixture(tmp_path, monkeypatch)
-    try:
+    with closing(runtime):
         configure(root, codex_profile="codex-no-longer-installed", model="gpt-6.1-sol")
         with pytest.raises(ValueError, match="profile is unavailable or ambiguous"):
             runtime.open_session(goal_id="fixture", agent_id="codex", work_dir=tmp_path, objective="Inspect.", mode="new")
         assert calls == []
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fields", [

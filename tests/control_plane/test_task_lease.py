@@ -289,3 +289,153 @@ def test_native_lifecycle_expected_version_bool_is_rejected_before_transport(
         )
 
     assert error.value.code == "version_required"
+
+
+def test_native_task_lease_entry_points_share_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.coordination.local_authority as local_authority
+    import loopx.control_plane.effect_runtime as effect_runtime
+    import loopx.control_plane.todos.provider_projection as provider_projection
+
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"goals": [{"id": "goal-a", "registered_agents": ["agent-a"]}]}),
+        encoding="utf-8",
+    )
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    fingerprint_calls = 0
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return "fp-scoped-1"
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+
+    acquire_attempts = 0
+    inspect_attempts = 0
+
+    def fake_effect_runtime_result(
+        method: str,
+        _params: dict[str, Any],
+        *,
+        timeout: float,
+    ) -> dict[str, Any]:
+        nonlocal acquire_attempts, inspect_attempts
+        assert timeout > 0
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-scoped-1"
+        if method == "task_lease.acquire.native":
+            acquire_attempts += 1
+            if acquire_attempts == 1:
+                return {
+                    "ok": False,
+                    "schema_version": "task_lease_v0",
+                    "action": "acquire",
+                    "error": "retry snapshot",
+                    "error_code": "authority_source_changed",
+                }
+            return {
+                "ok": True,
+                "schema_version": "task_lease_v0",
+                "action": "acquire",
+                "acquired": True,
+                "idempotent": False,
+                "lease": {"todo_id": "todo_target", "owner": "agent-a"},
+                "source_authority": "sqlite_v0",
+                "decision_read_from_provider": True,
+                "legacy_fallback_used": False,
+            }
+        if method == "task_lease.lifecycle.native":
+            return {
+                "ok": True,
+                "schema_version": "task_lease_v0",
+                "action": "transfer",
+                "source_authority": "sqlite_v0",
+                "decision_read_from_provider": True,
+                "legacy_fallback_used": False,
+                "transfer_claim": True,
+                "claimed_by": "agent-b",
+                "lease": {"todo_id": "todo_target", "owner": "agent-b"},
+            }
+        if method == "task_lease.inspect.native":
+            inspect_attempts += 1
+            if inspect_attempts == 1:
+                return {
+                    "ok": False,
+                    "schema_version": "task_lease_v0",
+                    "action": "inspect",
+                    "error": "retry snapshot",
+                    "error_code": "authority_source_changed",
+                }
+            return {
+                "ok": True,
+                "schema_version": "task_lease_v0",
+                "action": "inspect",
+                "active": True,
+                "source_authority": "sqlite_v0",
+                "provider_revision": "rev-1",
+                "legacy_fallback_used": False,
+            }
+        raise AssertionError(f"unexpected method: {method}")
+
+    def fake_local_authority_is_promoted(*, runtime_root: Path, goal_id: str) -> bool:
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-scoped-1"
+        return True
+
+    def fake_settle_projection(
+        result: dict[str, Any],
+        *,
+        registry_path: Path,
+        runtime_root: Path,
+        goal_id: str,
+    ) -> dict[str, Any]:
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-scoped-1"
+        return {**result, "projection_settled": True}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect_runtime_result)
+    monkeypatch.setattr(local_authority, "local_authority_is_promoted", fake_local_authority_is_promoted)
+    monkeypatch.setattr(provider_projection, "settle_canonical_todo_projection", fake_settle_projection)
+
+    acquire_res = task_lease_acquire_adapter.execute_native_task_lease_acquire(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id="goal-a",
+        todo_id="todo_target",
+        owner="agent-a",
+        idempotency_key="lease-a",
+        ttl_seconds=300,
+    )
+    assert acquire_res["ok"] is True
+    assert acquire_attempts == 2
+    assert fingerprint_calls == 1
+
+    lifecycle_res = task_lease_acquire_adapter.execute_native_task_lease_lifecycle(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id="goal-a",
+        todo_id="todo_target",
+        operation="transfer",
+        owner="agent-a",
+        idempotency_key="lease-a",
+        new_owner="agent-b",
+        new_idempotency_key="lease-b",
+        transfer_claim=True,
+        expected_version=1,
+        ttl_seconds=300,
+    )
+    assert lifecycle_res["projection_settled"] is True
+    assert fingerprint_calls == 2
+
+    inspect_res = task_lease_acquire_adapter.inspect_native_task_lease(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id="goal-a",
+        todo_id="todo_target",
+    )
+    assert inspect_res["active"] is True
+    assert inspect_attempts == 2
+    assert fingerprint_calls == 3

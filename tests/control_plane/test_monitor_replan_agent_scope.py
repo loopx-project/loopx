@@ -25,6 +25,17 @@ PEER_AGENT_ID = "codex-delivery-peer"
 SECOND_PEER_AGENT_ID = "codex-main-control"
 
 
+def _generic_scheduler_decision(payload):
+    return build_quota_should_run(
+        payload,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        scheduler_execution_context=(
+            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
+        ),
+    )
+
+
 def _guard(
     *,
     current_agent_advancement: bool = False,
@@ -120,14 +131,7 @@ def _guard(
             "registered_agents": [AGENT_ID, PEER_AGENT_ID],
         },
     )
-    return build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    return _generic_scheduler_decision(payload)
 
 
 def test_peer_advancement_does_not_suppress_current_monitor_streak_replan() -> None:
@@ -208,14 +212,7 @@ def test_watch_only_monitor_streak_does_not_create_replan_obligation() -> None:
         },
     )
 
-    guard = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    guard = _generic_scheduler_decision(payload)
 
     assert guard["decision"] != "autonomous_replan_required"
     assert guard.get("autonomous_replan_obligation") is None
@@ -265,14 +262,7 @@ def test_rejected_replan_ack_reason_is_visible_in_quota_feedback() -> None:
         ],
     )
 
-    guard = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    guard = _generic_scheduler_decision(payload)
 
     obligation = guard["autonomous_replan_obligation"]
     assert obligation["replan_ack_feedback"]["rejected_claims"][0]["kind"] == (
@@ -424,14 +414,7 @@ def test_three_peer_status_quota_and_monitor_recommendations_stay_agent_scoped()
         },
     )
 
-    guard = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    guard = _generic_scheduler_decision(payload)
 
     assert guard["effective_action"] == "monitor_quiet_skip"
     assert guard["recommended_action"] == current_action
@@ -564,14 +547,7 @@ def _combined_user_frontier_guard(*, user_task_class: str) -> dict:
             }
         ],
     )
-    return build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    return _generic_scheduler_decision(payload)
 
 
 def test_nonblocking_user_action_does_not_suppress_stalled_monitor_replan() -> None:
@@ -645,14 +621,7 @@ def test_nonblocking_user_action_does_not_suppress_empty_frontier_replan() -> No
             "registered_agents": [AGENT_ID, PEER_AGENT_ID],
         },
     )
-    guard = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=(
-            GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT
-        ),
-    )
+    guard = _generic_scheduler_decision(payload)
 
     assert guard["decision"] == "autonomous_replan_required", guard
     assert guard["state"] == "eligible", guard

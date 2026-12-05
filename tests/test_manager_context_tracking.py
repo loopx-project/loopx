@@ -1072,3 +1072,62 @@ def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tm
     assert len(by_id[ctrl_rid]["return_replies"]) == 1
     assert by_id[ctrl_rid]["return_replies"][0]["request_revision"] == 2
     assert by_id[valid_hist_id]["goal_ref"] == {"goal_id": "goal-a", "goal_instance_id": inst_hist}
+
+
+def test_reconciliation_cli_counts_effects_before_paging_and_keeps_legacy_age_unknown(tmp_path):
+    registry = tmp_path / ".loopx" / "registry.json"
+    current = "ginst_" + "a" * 32
+    previous = "ginst_" + "b" * 32
+    _write_source_registry(registry, [("goal-a", current), ("goal-b", previous)])
+
+    def result(gid, instance, idx, state, *, key="conclusion", publish=True):
+        rid, entry = _write_tracking_entry(tmp_path, gid=gid, inst_id=instance, idx=idx)
+        folder = _root(tmp_path) / "replies" / rid
+        if publish:
+            _write(folder / (key + ".json"), {**entry, "phase": key.split("-")[0], "result_key": key})
+        _write(folder / (key + ".delivery.json"), state)
+        return rid
+
+    closed = result("goal-a", current, 1, {"status": "superseded"})
+    manual = result("goal-a", current, 2, {"status": "explicit_unverified", "error": "provider_locator_unavailable"})
+    automatic = result("goal-a", current, 3, {"status": "verification_required", "error": "provider_message_missing",
+        "unverified_since": "2020-01-01T00:00:00Z", "attempt": {"schema_version": "manager_return_delivery_attempt_v0",
+        "provider": "lark", "message_ref": "private-provider-id", "intent_digest": "sha256:" + "d" * 64,
+        "provider_receipt": "sha256:" + "a" * 64}})
+    orphan = result("goal-a", current, 3, {"status": "admitted"}, key="decision", publish=False)
+    foreign = result("goal-b", previous, 4, {"status": "explicit_unverified"})
+    retired = result("goal-a", previous, 5, {"status": "explicit_unverified"})
+    damaged, _ = _write_tracking_entry(tmp_path, gid="goal-a", inst_id=current, idx=6)
+    entry_folder = _root(tmp_path) / "entries" / _hash({"goal_ref": {"goal_id": "goal-a", "goal_instance_id": current}, "agent_id": "worker"})
+    (entry_folder / (damaged + ".json")).write_text("{")
+    store = _root(tmp_path)
+
+    def snapshot():
+        return {p.relative_to(store): p.read_bytes() for p in store.rglob("*.json")}
+
+    def cli(*args, ok=True):
+        run = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+            "--registry", str(registry), "--runtime-root", str(tmp_path), "manager-inbox", "reconciliation",
+            "--goal-id", "goal-a", "--agent-id", "worker", *args], check=False, capture_output=True, text=True, timeout=45)
+        assert run.returncode == (0 if ok else 1), (run.stdout, run.stderr)
+        return json.loads(run.stdout)
+
+    before = snapshot()
+    first = cli("--limit", "1", "--escalate-after-seconds", "60")
+    assert first["open_count"] == 3 and first["unknown_age_count"] == 2
+    assert first["rows"][0]["request_id"] == manual
+    assert first["rows"][0]["age_seconds"] is None and first["rows"][0]["escalation_due"] is None
+    assert first["oldest_known_age_seconds"] >= 60 and first["escalation_due_count"] == 1
+    assert first["unreadable_requests"] == 1 and not first["scan_complete"]
+    second = cli("--offset", str(first["next_offset"]), "--escalate-after-seconds", "60")
+    assert second["next_offset"] is None and second["open_count"] == 3
+    assert [(r["request_id"], r["result_key"], r["mode"]) for r in second["rows"]] == [
+        (orphan, "decision", "manual"), (automatic, "conclusion", "automatic_check")]
+    assert second["rows"][1]["escalation_due"] is True
+    assert second["rows"][1]["attempt_evidence"] == {"provider": "lark", "intent_digest": "sha256:" + "d" * 64,
+        "provider_receipt": "sha256:" + "a" * 64, "has_locator": True}
+    for private in ("private-provider-id", closed, foreign, retired, "Tracking request"):
+        assert private not in json.dumps([first, second])
+    assert cli("--request-id", foreign)["rows"] == []
+    assert cli("--escalate-after-seconds", "-1", ok=False)["ok"] is False
+    assert snapshot() == before

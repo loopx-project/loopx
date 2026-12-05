@@ -22,12 +22,12 @@ async function setup() {
   const socket = join(dir, 'tools.sock');
   const tools = new BorrowingService(store, manager, registry.adapters, dir, socket);
   const ipc = borrowingServer(tools);
-  const server = createHttpServer({ manager, token: 'context-tools-fixture', webDir: null, version: 'test' });
+  const server = createHttpServer({ manager, token: 'dummy-context-tools-token', webDir: null, version: 'test' });
   await listenPrivate(ipc, socket);
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const post = async (path: string, body: unknown) => {
-    const response = await fetch(base + path, { method: 'POST', headers: { Authorization: 'Bearer context-tools-fixture', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const response = await fetch(base + path, { method: 'POST', headers: { Authorization: 'Bearer dummy-context-tools-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     assert.ok(response.ok, await response.clone().text());
     return response.json();
   };

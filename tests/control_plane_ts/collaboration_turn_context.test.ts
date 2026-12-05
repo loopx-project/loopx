@@ -167,3 +167,40 @@ test("return attention aggregation rejects inconsistent bounded counts", () => {
     unavailable_count: 0};
   assert.throws(() => projectDelegationTurnContext(params), /invalid delegation return attention/);
 });
+
+test("only independent incoming work reaches planning, including beyond the visible agenda", () => {
+  for (const patch of [{}, {direction: "outgoing", todo_ids: []},
+    {receipt: {kind: "awaiting_conclusion", recorded_decision: "defer"}, todo_ids: []},
+    {evidence_unavailable: true, todo_ids: []}]) {
+    assert.equal(projectDelegationTurnItems({observations: [observation(patch)]}).planning_request, undefined);
+  }
+  const last = {...request, request_id: "b".repeat(64)};
+  const observations = [...Array.from({length: 20}, () => observation()), observation({request: last, todo_ids: []})];
+  const batch = projectDelegationTurnItems({observations});
+  const context = projectDelegationTurnContext({batches: [batch], scan_complete: true, unavailable_count: 0});
+  assert.deepEqual((context.unfinished_delegations as Record<string, unknown>).planning_request,
+    {agent_id: "worker", request_id: last.request_id, request_revision: 1});
+  assert.throws(() => projectDelegationTurnContext({batches: [{...batch, planning_request: {}}]}));
+});
+
+test("waiting requests remain visible while fresh intake takes precedence across batches", () => {
+  const remainingWork = {summary: "Verify the second artifact", resume_when: "The requester sends it"};
+  const waiting = observation({todo_ids: [], receipt: {kind: "awaiting_conclusion", recorded_decision: "adopt",
+    remaining_work: remainingWork}});
+  const adopted = observation({todo_ids: [], request: {...request, request_id: "b".repeat(64)}});
+  const fresh = observation({todo_ids: [], request: {...request, request_id: "c".repeat(64)},
+    receipt: {kind: "pending", recorded_decision: null}});
+  const batch = (observations: object[]) => projectDelegationTurnItems({observations});
+  const context = (batches: object[]) => projectDelegationTurnContext({batches})
+    .unfinished_delegations as Record<string, unknown>;
+  const waitingOnly = context([batch([waiting])]);
+  assert.equal(waitingOnly.planning_request, undefined);
+  assert.deepEqual((waitingOnly.items as Record<string, unknown>[])[0].remaining_work, remainingWork);
+  assert.equal((context([batch([adopted])]).planning_request as Record<string, unknown>).request_id,
+    adopted.request.request_id);
+  const expected = {request_id: fresh.request.request_id, request_revision: 1, agent_id: "worker"};
+  assert.deepEqual(context([batch([waiting, adopted, fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh, adopted, waiting])]).planning_request, expected);
+  assert.deepEqual(context([batch([waiting, adopted]), batch([fresh])]).planning_request, expected);
+  assert.deepEqual(context([batch([fresh]), batch([adopted, waiting])]).planning_request, expected);
+});

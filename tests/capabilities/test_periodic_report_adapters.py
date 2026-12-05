@@ -204,6 +204,30 @@ def _registry(*, calls: list[str]) -> PeriodicReportAdapterRegistry:
     return registry
 
 
+def _completed_release_notes():
+    return build_periodic_report_source_result(
+        source_id="release_notes",
+        source_kind="release_activity",
+        status="complete",
+        observed_at="2026-07-20T00:40:00Z",
+        sections=[],
+    )
+
+
+def _maintenance_report() -> dict[str, Any]:
+    source = _completed_release_notes()
+    return build_periodic_report_document(
+        title="Weekly maintenance",
+        generated_at="2026-07-20T01:00:00Z",
+        period_window={
+            "start_at": "2026-07-13T00:00:00Z",
+            "end_at": "2026-07-20T00:00:00Z",
+        },
+        profile={"profile_id": "maintenance", "profile_version": "v1"},
+        sources=[source],
+    )
+
+
 def test_registry_composes_issue_fix_and_second_domain_without_semantic_leak() -> None:
     calls: list[str] = []
     registry = _registry(calls=calls)
@@ -327,23 +351,7 @@ def test_sink_preview_has_no_effect_and_execute_requires_exact_readback() -> Non
     ],
 )
 def test_lark_sink_rejects_private_card_context_before_send(separator: str) -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     artifact = periodic_report_markdown_renderer_adapter().render(document)
     calls: list[str] = []
     registry = PeriodicReportAdapterRegistry()
@@ -479,23 +487,7 @@ def test_lark_sink_requires_goal_channel_project_bot_and_exact_sender_readback()
 
 
 def test_sink_factories_emit_canonical_custom_ids() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     artifact = periodic_report_markdown_renderer_adapter().render(document)
     registry = PeriodicReportAdapterRegistry()
     registry.register_sink(
@@ -556,23 +548,7 @@ def test_registry_rejects_identity_drift_and_duplicate_adapters() -> None:
 
 
 def test_registry_rejects_renderer_artifact_for_another_document() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     stale = periodic_report_markdown_renderer_adapter().render(
         {**document, "title": "Another report"}
     )
@@ -594,13 +570,7 @@ def test_registry_rejects_renderer_artifact_for_another_document() -> None:
 
 
 def test_registry_snapshots_document_before_custom_renderer_mutation() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     document = build_periodic_report_document(
         title="Original report",
         generated_at="2026-07-20T01:00:00Z",
@@ -1078,13 +1048,7 @@ def test_adapter_identities_are_canonicalized_for_registration_and_lookup() -> N
     adapter = PeriodicReportSourceAdapter(
         source_id="Release_Notes",
         source_kind="Release_Activity",
-        collect=lambda _: build_periodic_report_source_result(
-            source_id="release_notes",
-            source_kind="release_activity",
-            status="complete",
-            observed_at="2026-07-20T00:40:00Z",
-            sections=[],
-        ),
+        collect=lambda _: _completed_release_notes(),
     )
     registry.register_source(adapter)
 
@@ -1155,13 +1119,7 @@ def test_document_window_uses_chronological_timestamp_order() -> None:
 
 
 def test_archive_bundle_rejects_artifact_for_another_document() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     document = build_periodic_report_document(
         title="Current report",
         generated_at="2026-07-20T01:00:00Z",
@@ -1185,13 +1143,7 @@ def test_archive_bundle_rejects_artifact_for_another_document() -> None:
 
 
 def test_document_rejects_trigger_receipt_for_another_profile() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     trigger = build_periodic_report_trigger_decision(
         {
             "schema_version": "periodic_report_trigger_request_v0",
@@ -1294,23 +1246,7 @@ def test_archive_bundle_keeps_resource_history_separate_from_memory() -> None:
 
 
 def test_archive_bundle_rejects_query_or_fragment_root() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     artifact = periodic_report_markdown_renderer_adapter().render(document)
     unsafe_root = "viking://resources/reports?" + "to" + "ken=value1234567890"
 
@@ -1336,23 +1272,7 @@ def test_archive_bundle_rejects_query_or_fragment_root() -> None:
     ],
 )
 def test_archive_bundle_rejects_ambiguous_resource_root(unsafe_root: str) -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     artifact = periodic_report_markdown_renderer_adapter().render(document)
 
     with pytest.raises(ValueError, match="must stay under"):
@@ -1367,23 +1287,7 @@ def test_archive_bundle_rejects_ambiguous_resource_root(unsafe_root: str) -> Non
 
 
 def test_archive_sink_fails_closed_on_result_id_or_digest_drift() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
-    document = build_periodic_report_document(
-        title="Weekly maintenance",
-        generated_at="2026-07-20T01:00:00Z",
-        period_window={
-            "start_at": "2026-07-13T00:00:00Z",
-            "end_at": "2026-07-20T00:00:00Z",
-        },
-        profile={"profile_id": "maintenance", "profile_version": "v1"},
-        sources=[source],
-    )
+    document = _maintenance_report()
     renderer = periodic_report_markdown_renderer_adapter()
     artifact = renderer.render(document)
     written: dict[str, dict[str, str]] = {}

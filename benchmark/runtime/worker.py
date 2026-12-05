@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import math
 import os
@@ -19,7 +21,10 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
     process_environment,
@@ -28,6 +33,17 @@ from benchmark.runtime.codex import (
 
 from benchmark.runtime.scheduler import PHASE_WORK_RESERVE_SECONDS as PHASE_WORK_RESERVE_SECONDS
 from benchmark.runtime.scheduler import phase_work_reserve
+
+# Built-in Codex CLI adapter enforces max(1.0, timeout_seconds - 5.0)
+# (loopx/cli_commands/turn_host_request.py:build_codex_cli_host_runner).
+# Any remaining Turn work window below 1.0s cannot fit the native 1.0s floor.
+TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS = 1.0
+
+
+def _turn_phase_work_budget_exhausted(
+    remaining_seconds: float, reserve_seconds: float
+) -> bool:
+    return remaining_seconds - reserve_seconds < TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS
 
 
 def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
@@ -44,7 +60,8 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
     # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
     # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
     # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
-    if effects.get("host_invoked") not in {False, None}:
+    invoked = effects.get("host_invoked")
+    if invoked is not False and invoked is not None:
         return False
     if effects.get("durable_writeback") or effects.get("quota_spent"):
         return False
@@ -53,11 +70,11 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
         return False
     if journal_obs.get("available") is False:
         return False
-    if journal_obs.get("status") in {None, "unavailable"}:
+    if journal_obs.get("status") != "observed" or journal_obs.get("scope") != "original_turn":
         return False
     if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
         return False
-    if journal_obs.get("journal_consistent") is False:
+    if journal_obs.get("journal_consistent") is not True:
         return False
     recorded = journal_obs.get("recorded_effects")
     if not isinstance(recorded, Mapping):
@@ -67,7 +84,9 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
         if "state_written" in recorded
         else recorded.get("durable_writeback")
     )
-    if state_written is not False or recorded.get("quota_spent") is not False:
+    if any(value is not False for value in (
+        state_written, recorded.get("quota_spent"), recorded.get("scheduler_acknowledged"),
+    )):
         return False
     host_recorded = recorded.get("host_invoked")
     if host_recorded is False:
@@ -84,7 +103,8 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
         and journal_obs.get("completed_phases") == []
         and isinstance(host_failure, Mapping)
         and host_failure.get("kind") == "contract_rejected"
-        and host_failure.get("attempt") == 1
+        and type(host_failure.get("attempt")) is int
+        and host_failure["attempt"] == 1
     )
 
 
@@ -220,9 +240,14 @@ def heartbeat_body(env: dict[str, str], turn_id: str, *, native_goal: bool,
     )
 
 
+class _TurnLaunchBudgetExhausted(Exception):
+    """Raised right before Popen when post-pending phase budget is exhausted."""
+
+
 @contextmanager
 def child_process(command: list[str], *, env: dict[str, str], stdout, stderr,
-                  goal_admission=None, check_current_launch=None, process_observation=None):
+                  goal_admission=None, check_current_launch=None, process_observation=None,
+                  before_popen_guard=None):
     process = None
     scope_error = None
     try:
@@ -234,6 +259,10 @@ def child_process(command: list[str], *, env: dict[str, str], stdout, stderr,
         # launch with the existing Goal lifetime owner, never the whole model run.
         with (goal_admission.launch_lifetime(operation="codex_agent_host_launch")
               if goal_admission is not None else nullcontext()):
+            if before_popen_guard is not None:
+                updated_command = before_popen_guard()
+                if updated_command is not None:
+                    command = updated_command
             # The child can write a native event before Popen returns.
             launch_started_at_unix = time.time()
             process = subprocess.Popen(
@@ -290,7 +319,7 @@ def heartbeat_launch_check(env, session_wake, *, original_quota=None):
 
 @contextmanager
 def native_child_process(command, *, env, stdout, stderr, session_wake, receipt, wake,
-                         timeout=None, original_quota=None):
+                         timeout=None, original_quota=None, before_popen_guard=None):
     """Share invocation ownership across ordinary and checkpoint launches."""
     guard = None
     scope = nullcontext(command)
@@ -314,7 +343,8 @@ def native_child_process(command, *, env, stdout, stderr, session_wake, receipt,
         with child_process(routed, env=env, stdout=stdout, stderr=stderr,
                 goal_admission=session_wake.admission if session_wake is not None else None,
                 check_current_launch=heartbeat_launch_check(env, session_wake, original_quota=original_quota),
-                **({"process_observation": observation} if observation is not None else {})) as process:
+                **({"process_observation": observation} if observation is not None else {}),
+                **({"before_popen_guard": before_popen_guard} if before_popen_guard is not None else {})) as process:
             yield process
     if guard is not None and guard.refusal_code is not None:
         from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -371,18 +401,69 @@ def interrupt_checkpoint_process(process, *, timeout: float = 10) -> int:
         _reap_child_process(process)
 
 
-def pending_turn(path: Path, turn_id: str, execution: Execution) -> dict:
+def _resolved_semantic_unit_fold(
+    execution: Execution,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    raw_fold = execution.semantic_unit_fold_json
+    if raw_fold is None and env is not None:
+        raw_fold = env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None
+    fold_json = normalize_semantic_unit_fold_json(raw_fold)
+    if fold_json is not None and execution.mode != "turn":
+        raise ValueError("semantic_unit_fold_json requires mode=turn")
+    fold_sha256 = (
+        hashlib.sha256(fold_json.encode("utf-8")).hexdigest()
+        if fold_json is not None
+        else None
+    )
+    return fold_json, fold_sha256
+
+
+def pending_turn(
+    path: Path,
+    turn_id: str,
+    execution: Execution,
+    env: Mapping[str, str] | None = None,
+) -> dict:
     """The caller holds the trial lock until the product returns or the wake exits."""
     from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
     validator = execution.validation_receipt()
+    fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
+    expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
+    preview = execution.codex_controller_worker_preview
+    if preview is not None and fold_json is not None:
+        raise ValueError("Controller/Worker preview cannot combine with semantic-unit fold")
     if not path.exists():
-        pending = {"turn_instance_id": turn_id, **validator}
+        pending = {
+            "turn_instance_id": turn_id,
+            **validator,
+            "semantic_unit_fold_sha256": fold_sha256,
+            **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
+            **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
+        }
+        if preview is not None:
+            if execution.timeout_seconds is None:
+                raise ValueError("Controller/Worker preview requires one finite Turn deadline")
+            pending["codex_controller_worker_preview"] = preview
+            pending["codex_role_timeout_seconds"] = execution.timeout_seconds
         atomic_write_private_json(path, pending)
         return pending
     pending = read_json(path.read_text())
     if pending.get("validation_argv_sha256") != validator["validation_argv_sha256"]:
         raise ValueError("Pending Turn requires its original validation command")
+    # Historical pending records without semantic_unit_fold_sha256 default to omitted (None).
+    if pending.get("semantic_unit_fold_sha256") != fold_sha256:
+        raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
+    if pending.get("context_strategy_mode") != expected_mode:
+        raise ValueError("Pending Turn requires its original context_strategy_mode")
+    if pending.get("codex_controller_worker_preview") != preview:
+        raise ValueError("Pending Turn requires its original Controller/Worker selection")
+    if preview is not None:
+        original_timeout = pending.get("codex_role_timeout_seconds")
+        if (type(original_timeout) not in (int, float) or not math.isfinite(original_timeout)
+                or original_timeout <= 0):
+            raise ValueError("Pending Controller/Worker Turn has no original deadline")
     return pending
 
 
@@ -398,6 +479,8 @@ def turn_command(
         address = ["--resume-turn-key", resume_turn_key, "--retry-failed-turn"]
     elif recover_instance:
         address = ["--resume-turn-instance-id", turn_id, "--retry-failed-turn"]
+    fold_json, _ = _resolved_semantic_unit_fold(execution, env)
+    preview = execution.codex_controller_worker_preview
     return loopx_command(env) + [
         "turn",
         "run-once",
@@ -426,10 +509,15 @@ def turn_command(
         env["MODEL_NAME"],
         "--codex-sandbox",
         execution.sandbox,
+        *(["--codex-controller-worker-preview", preview] if preview is not None else []),
         *(["--timeout-seconds", str(execution.timeout_seconds)]
           if execution.timeout_seconds is not None else []),
         "--validation-command-json",
         json.dumps(execution.validation_command),
+        *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
+        *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
+        "--context-strategy-mode",
+        execution.context_strategy_mode,
         "--available-capability",
         "shell",
         "--available-capability",
@@ -638,7 +726,7 @@ def _phase_timeout(timeout: float | None, deadline: float | None) -> tuple[float
     return timeout, False
 
 
-def run_once(env: dict[str, str]) -> dict:
+def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None = None) -> dict:
     if env.get("LOOPX_CONTEXT_DELIVERY", "off") not in {"off", "on"}:
         raise ValueError("LOOPX_CONTEXT_DELIVERY supports only off or on")
     stop_hook = env.get("LOOPX_OFFICIAL_STOP_HOOK", "0")
@@ -659,6 +747,13 @@ def run_once(env: dict[str, str]) -> dict:
                             if env.get("LOOPX_NATIVE_CHILD_LIMIT") else None),
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
+        semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
+        context_strategy_mode=(
+            "off"
+            if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
+            else env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV].strip()
+        ),
+        codex_controller_worker_preview=codex_controller_worker_preview,
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -668,6 +763,8 @@ def run_once(env: dict[str, str]) -> dict:
     stage = env.get("LOOPX_TASK_STAGE", "execute")
     if stage not in {"plan", "execute"} or (stage == "plan" and execution.task_entry != "loopx-planned"):
         raise ValueError("invalid task-entry stage")
+    if codex_controller_worker_preview is not None and stage != "execute":
+        raise ValueError("Controller/Worker preview applies to an admitted execution wake")
     from .research_probe import execution_observation_from_env
 
     observation_producer = execution_observation_from_env(env)
@@ -679,7 +776,12 @@ def run_once(env: dict[str, str]) -> dict:
     wake.mkdir(parents=True, exist_ok=False)
     stdout_path, stderr_path = host_output_paths(wake)
     home = Path(env["LOOPX_CODEX_HOME"])
-    env = process_environment(home, base=env)
+    env = process_environment(
+        home,
+        base=env,
+        semantic_unit_fold_json=execution.semantic_unit_fold_json,
+        context_strategy_mode=execution.context_strategy_mode,
+    )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(
             env["LOOPX_RUNTIME_ROOT"], env["LOOPX_PROJECT"]
@@ -704,12 +806,14 @@ def run_once(env: dict[str, str]) -> dict:
         "turn_id": turn_id,
         "mode": execution.mode,
         **execution.validation_receipt(),
+        **execution.semantic_unit_fold_receipt(),
         "context": execution.context,
         "task_entry": execution.task_entry,
         **({"execution_observation": observation_producer}
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
+        **execution.context_strategy_receipt(),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}
@@ -727,6 +831,11 @@ def run_once(env: dict[str, str]) -> dict:
             phase_deadline_epoch=env.get("LOOPX_PHASE_DEADLINE_EPOCH"))
     session_wake = None
     phase_work_deadline = None
+    turn_phase_deadline: float | None = None
+    turn_phase_reserve = 0.0
+    initial_turn_timeout = execution.timeout_seconds
+    phase_selected_turn_timeout = False
+    pending: dict[str, object] = {}
     official_worker_deadline = (
         time.time() + execution.timeout_seconds
         if execution.official_stop_hook and execution.timeout_seconds is not None
@@ -750,14 +859,24 @@ def run_once(env: dict[str, str]) -> dict:
                 raise ValueError("official_stop_hook requires a finite phase deadline")
             remaining = phase_deadline - time.time()
             reserve = phase_work_reserve(execution.mode, official_stop_hook=execution.official_stop_hook)
-            if remaining <= reserve:
+            if remaining <= reserve or (
+                execution.mode == "turn"
+                and math.isfinite(phase_deadline)
+                and _turn_phase_work_budget_exhausted(remaining, reserve)
+            ):
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
-            if execution.mode == "heartbeat" or execution.official_stop_hook:
+            if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
                 phase_work_deadline = phase_deadline - reserve
+            elif execution.mode == "turn" and math.isfinite(phase_deadline):
+                # Do not clamp outer communicate at phase_deadline: keep the
+                # 150s allowance so a dispatched Turn child can finish reporting
+                # codex_cli_stop_unconfirmed and resume_turn_key cleanly.
+                turn_phase_deadline = phase_deadline
+                turn_phase_reserve = reserve
             execution = replace(
-                execution, timeout_seconds=(remaining - reserve if execution.timeout_seconds is None
-                                             else min(execution.timeout_seconds, remaining - reserve))
+                execution, timeout_seconds=(remaining - reserve if initial_turn_timeout is None
+                                             else min(initial_turn_timeout, remaining - reserve))
             )
         claim_ttl_seconds = claim_ttl_seconds_from_env(env)
         prepare_codex_home(
@@ -888,28 +1007,83 @@ def run_once(env: dict[str, str]) -> dict:
                     work_wall_seconds += max(0.0, time.monotonic() - work_started)
             else:
                 pending = {}
+                created_new_pending = False
                 if execution.mode == "turn" and stage == "execute":
                     from loopx.file_lock import try_exclusive_file_lock
 
                     lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
                     if lock is None:
                         raise RuntimeError("Another benchmark wake owns the pending Turn")
-                    pending = pending_turn(pending_path, turn_id, execution)
+                    if turn_phase_deadline is not None and _turn_phase_work_budget_exhausted(
+                        turn_phase_deadline - time.time(), turn_phase_reserve
+                    ):
+                        receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                        return receipt
+                    had_existing_pending = pending_path.exists()
+                    pending = pending_turn(pending_path, turn_id, execution, env=env)
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
-                command = (
-                    turn_command(
+                    created_new_pending = not had_existing_pending
+
+                def _abort_turn_launch_on_budget() -> dict:
+                    if created_new_pending:
+                        pending_path.unlink(missing_ok=True)
+                        receipt.pop("turn_instance_id", None)
+                    else:
+                        receipt["turn_instance_id"] = pending["turn_instance_id"]
+                    receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                    return receipt
+
+                def _turn_command_for_current_execution() -> list[str]:
+                    command_execution = (
+                        replace(
+                            execution,
+                            timeout_seconds=pending["codex_role_timeout_seconds"],
+                        )
+                        if codex_controller_worker_preview is not None
+                        else execution
+                    )
+                    return turn_command(
                         env,
-                        execution,
+                        command_execution,
                         pending["turn_instance_id"],
                         pending.get("resume_turn_key"),
                         recover_instance=pending["turn_instance_id"] != turn_id,
                     )
-                    if execution.mode == "turn" and stage == "execute"
-                    else native_command(
-                        env, execution, stage, wake, session_wake, native_hook_args=native_hook_args
+
+                def _apply_turn_phase_budget(remaining_budget: float) -> list[str]:
+                    nonlocal execution, phase_selected_turn_timeout
+                    turn_work_budget = remaining_budget - turn_phase_reserve
+                    phase_selected_turn_timeout = (
+                        initial_turn_timeout is None
+                        or turn_work_budget <= initial_turn_timeout
                     )
-                )
+                    execution = replace(
+                        execution,
+                        timeout_seconds=(
+                            turn_work_budget
+                            if initial_turn_timeout is None
+                            else min(initial_turn_timeout, turn_work_budget)
+                        ),
+                    )
+                    return _turn_command_for_current_execution()
+
                 with stdout_path.open("w") as stdout:
+                    command = None
+                    if execution.mode == "turn" and stage == "execute":
+                        if turn_phase_deadline is not None:
+                            remaining_at_dispatch = turn_phase_deadline - time.time()
+                            if _turn_phase_work_budget_exhausted(
+                                remaining_at_dispatch, turn_phase_reserve
+                            ):
+                                return _abort_turn_launch_on_budget()
+                            command = _apply_turn_phase_budget(remaining_at_dispatch)
+                        else:
+                            command = _turn_command_for_current_execution()
+                        receipt["turn_instance_id"] = pending["turn_instance_id"]
+                    else:
+                        command = native_command(
+                            env, execution, stage, wake, session_wake, native_hook_args=native_hook_args
+                        )
                     allowance = 150 if execution.mode == "turn" and stage == "execute" else 0
                     if stage == "plan":
                         # Planning and execution consume the same phase budget.
@@ -934,24 +1108,41 @@ def run_once(env: dict[str, str]) -> dict:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                         receipt["ok"] = receipt["return_code"] == 0
                     else:
+                        def _turn_before_popen_guard() -> list[str]:
+                            nonlocal timeout
+                            remaining_at_popen = turn_phase_deadline - time.time()
+                            if _turn_phase_work_budget_exhausted(
+                                remaining_at_popen, turn_phase_reserve
+                            ):
+                                raise _TurnLaunchBudgetExhausted()
+                            rebuilt_command = _apply_turn_phase_budget(remaining_at_popen)
+                            timeout = execution.timeout_seconds + allowance
+                            return rebuilt_command
+
                         work_started = time.monotonic()
                         try:
-                            with native_child_process(command, env=env, stdout=stdout, stderr=stderr,
-                                    session_wake=session_wake, receipt=receipt, wake=wake,
-                                    timeout=timeout) as process:
-                                if session_wake is not None:
-                                    receipt["host_invoked"] = True
-                                timeout, phase_limited = _phase_timeout(timeout, phase_work_deadline)
-                                try:
-                                    process.communicate(input=body, timeout=timeout)
-                                except subprocess.TimeoutExpired:
-                                    # This specific wait selected the phase cap. A
-                                    # renderer/provider/independent timeout is not it.
-                                    if phase_limited:
-                                        receipt["budget_exhausted"] = True
-                                    raise
-                                receipt["return_code"] = process.returncode
-                                receipt["ok"] = process.returncode == 0
+                            try:
+                                with native_child_process(command, env=env, stdout=stdout, stderr=stderr,
+                                        session_wake=session_wake, receipt=receipt, wake=wake,
+                                        timeout=timeout,
+                                        **({"before_popen_guard": _turn_before_popen_guard}
+                                           if execution.mode == "turn" and stage == "execute" and turn_phase_deadline is not None
+                                           else {})) as process:
+                                    if session_wake is not None:
+                                        receipt["host_invoked"] = True
+                                    timeout, phase_limited = _phase_timeout(timeout, phase_work_deadline)
+                                    try:
+                                        process.communicate(input=body, timeout=timeout)
+                                    except subprocess.TimeoutExpired:
+                                        # This specific wait selected the phase cap. A
+                                        # renderer/provider/independent timeout is not it.
+                                        if phase_limited and execution.mode != "turn":
+                                            receipt["budget_exhausted"] = True
+                                        raise
+                                    receipt["return_code"] = process.returncode
+                                    receipt["ok"] = process.returncode == 0
+                            except _TurnLaunchBudgetExhausted:
+                                return _abort_turn_launch_on_budget()
                         finally:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                 if stage == "plan" and receipt["ok"]:
@@ -966,14 +1157,97 @@ def run_once(env: dict[str, str]) -> dict:
                     temporary.write_text(json.dumps(receipt["planning"]))
                     temporary.replace(target)
                 elif execution.mode == "turn" and stage == "execute":
-                    result = read_json(stdout_path.read_text())
+                    raw_stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        result = read_json(raw_stdout)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        stderr_tail = (
+                            " ".join(
+                                stderr_path.read_text(encoding="utf-8", errors="replace").split()
+                            )[-300:]
+                            if stderr_path.is_file()
+                            else ""
+                        )
+                        stdout_tail = " ".join(raw_stdout.split())[-200:]
+                        raise RuntimeError(
+                            "Turn CLI returned non-JSON output "
+                            f"(returncode={receipt.get('return_code')}, "
+                            f"stdout={stdout_tail!r}, stderr={stderr_tail!r})"
+                        ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
+                    had_resume_key = bool(pending.get("resume_turn_key"))
+                    effects = result.get("effects") if isinstance(result.get("effects"), Mapping) else {}
+                    validation = result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
+                    frozen_postcondition_failed = (
+                        had_resume_key
+                        and result.get("result_kind") == "validation_failed"
+                        and result.get("validation_stage") == "task_postcondition"
+                        and effects.get("host_invoked") is False
+                        and validation.get("status") == "failed"
+                    )
+                    journal_obs = (
+                        result.get("journal_observation")
+                        if isinstance(result.get("journal_observation"), Mapping)
+                        else {}
+                    )
+                    recovery_section = (
+                        result.get("recovery")
+                        if isinstance(result.get("recovery"), Mapping)
+                        else {}
+                    )
+                    recovery_decision = (
+                        journal_obs.get("recovery_decision")
+                        if isinstance(journal_obs.get("recovery_decision"), Mapping)
+                        else (
+                            result.get("recovery_decision")
+                            if isinstance(result.get("recovery_decision"), Mapping)
+                            else (
+                                recovery_section.get("planned")
+                                if isinstance(recovery_section.get("planned"), Mapping)
+                                else {}
+                            )
+                        )
+                    )
+                    frozen_writeback_failed = had_resume_key and (
+                        (
+                            effects.get("host_invoked") is False
+                            and result.get("result_kind") == "writeback_failed"
+                        )
+                        or (
+                            effects.get("host_invoked") in (False, None)
+                            and result.get("error_code") == "refresh_task_lease_unavailable"
+                            and recovery_decision.get("resume_from") == "durable_writeback"
+                            and recovery_decision.get("reinvoke_host") is False
+                        )
+                    )
                     if receipt["ok"]:
                         pending_path.unlink()
                     elif _is_predispatch_superseded_turn_rejection(result):
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = str(result["error_code"])
+                    elif frozen_postcondition_failed:
+                        if recovery_decision.get("can_continue") is False:
+                            pending_path.unlink(missing_ok=True)
+                            receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                        else:
+                            # Preserve the original Turn while signaling an unattended
+                            # scheduler stop so identical retries do not spin.
+                            from loopx.control_plane.runtime.document_io import (
+                                atomic_write_private_json,
+                            )
+
+                            pending["resume_turn_key"] = (
+                                result.get("resume_turn_key") or pending["resume_turn_key"]
+                            )
+                            pending["frozen_postcondition_failures"] = (
+                                int(pending.get("frozen_postcondition_failures") or 0) + 1
+                            )
+                            atomic_write_private_json(pending_path, pending)
+                            receipt["frozen_postcondition_paused"] = True
+                    elif frozen_writeback_failed:
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.
@@ -981,9 +1255,60 @@ def run_once(env: dict[str, str]) -> dict:
                         from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
                         atomic_write_private_json(pending_path, pending)
+                    effects = result.get("effects")
+                    # The phase chose the actual CLI timeout at dispatch. Core
+                    # reserves closeout time within that timeout, so use its
+                    # supervised Host result instead of the outer wall clock.
+                    if (
+                        not receipt["ok"]
+                        and phase_selected_turn_timeout
+                        and result.get("result_kind") == "host_failure"
+                        and result.get("reason") == "codex_cli_timeout"
+                        and result.get("replayed") is False
+                        and isinstance(effects, Mapping)
+                        and effects.get("host_invoked") is True
+                    ):
+                        raw_host_failure = result.get("host_failure")
+                        normalized_failure: Mapping[str, object] | None = None
+                        if isinstance(raw_host_failure, Mapping):
+                            try:
+                                from loopx.control_plane.turn_driver.host_failure import (
+                                    normalize_host_failure_record,
+                                )
+
+                                normalized_failure = normalize_host_failure_record(raw_host_failure)
+                            except (TypeError, ValueError):
+                                normalized_failure = None
+                        if normalized_failure is not None and normalized_failure.get("kind") == "executor_timeout":
+                            receipt["budget_exhausted"] = True
     except subprocess.TimeoutExpired:
         receipt["ok"] = False
         receipt["timed_out"] = True
+        if (
+            execution.mode == "turn"
+            and stage == "execute"
+            and pending.get("turn_instance_id")
+            and not pending.get("resume_turn_key")
+        ):
+            try:
+                from loopx.control_plane.runtime.document_io import (
+                    atomic_write_private_json,
+                )
+                from loopx.control_plane.turn_driver.journal_store import (
+                    find_loopx_turn_key_by_instance,
+                )
+
+                recovered_key = find_loopx_turn_key_by_instance(
+                    Path(env["LOOPX_RUNTIME_ROOT"]),
+                    goal_id=env["LOOPX_GOAL_ID"],
+                    agent_id=env["LOOPX_AGENT_ID"],
+                    turn_instance_id=str(pending["turn_instance_id"]),
+                )
+                if recovered_key:
+                    pending["resume_turn_key"] = recovered_key
+                    atomic_write_private_json(pending_path, pending)
+            except Exception:
+                pass
     except BaseException as exc:
         receipt["ok"] = False
         receipt.update(_error_tail(exc))
@@ -1027,7 +1352,12 @@ def run_once(env: dict[str, str]) -> dict:
     return receipt
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex-controller-worker-preview", metavar="SUBDIR",
+        help="Forward the scoped preview to the product Turn on this execution wake.")
+    args = parser.parse_args(argv)
+
     def cancelled(signum, frame):
         raise KeyboardInterrupt("worker cancelled")
 
@@ -1041,11 +1371,15 @@ def main() -> int:
 
         _, hard = resource.getrlimit(resource.RLIMIT_CORE)
         resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
-    receipt = run_once(dict(os.environ))
+    options = {}
+    if args.codex_controller_worker_preview is not None:
+        options["codex_controller_worker_preview"] = args.codex_controller_worker_preview
+    receipt = run_once(dict(os.environ), **options)
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if receipt.get("budget_exhausted") and receipt["mode"] in {"heartbeat", "turn"}:
+    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
+            and receipt["mode"] in {"heartbeat", "turn"}):
         from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
 
         return BUDGET_EXHAUSTED_EXIT_CODE

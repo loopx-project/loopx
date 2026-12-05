@@ -6,7 +6,7 @@ import { defineConfig, type Plugin } from "vite";
 
 const dashboardPublicDir = resolve(import.meta.dirname, "public");
 const chatOutDir = process.env.LOOPX_CHAT_OUT_DIR ?? resolve(import.meta.dirname, "../../../loopx/web/chat");
-const sharedPwaAssets = ["manifest.webmanifest", "pwa/icon-192.png", "pwa/icon-512.png"] as const;
+const sharedPwaAssets = ["favicon.svg", "manifest.webmanifest", "pwa/icon-192.png", "pwa/icon-512.png"] as const;
 
 function emitSharedPwaAssets(): Plugin {
   return {

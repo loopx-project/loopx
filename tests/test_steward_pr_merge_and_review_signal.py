@@ -10,8 +10,10 @@ import pytest
 
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.github_pr_evidence import (
+    _GITHUB_PR_LIST_MAX_PAGES,
     _normalize_graphql_pr_node,
     inspect_github_pull_request,
+    observe_github_repository_prs,
     parse_github_pr_target,
     summarize_github_pr_signal,
 )
@@ -95,6 +97,41 @@ def test_parse_github_pr_target_shapes() -> None:
         parse_github_pr_target("#42")
     with pytest.raises(ValueError):
         parse_github_pr_target("merge PR 42 and also 43")
+
+
+@pytest.mark.parametrize(("request_at", "approval_at", "provider_decision", "last_id", "expected"), [
+    ("2030-01-01T08:00:00Z", "2030-01-01T01:00:00-08:00", "REVIEW_REQUIRED", "PRR_approve", "APPROVE"),
+    ("2030-01-01T08:00:00Z", "2030-01-01T09:00:00Z", "REVIEW_REQUIRED", "PRR_approve", "APPROVE"),
+    ("2030-01-01T08:00:00Z", "2030-01-01T15:00:00+08:00", "REVIEW_REQUIRED", "PRR_request", "REQUEST_CHANGES"),
+    ("2030-01-01T08:00:00Z", "2030-01-01T16:00:00+08:00", "REVIEW_REQUIRED", "PRR_approve", "APPROVE"),
+    ("unreadable", "2030-01-01T01:00:00-08:00", "REVIEW_REQUIRED", "PRR_request", "REQUEST_CHANGES"),
+    ("2030-01-01T08:00:00Z", "2030-01-01T01:00:00-08:00", "CHANGES_REQUESTED", "PRR_approve", "REQUEST_CHANGES"),
+], ids=["later-offset-approval", "utc-control", "later-request", "equal-utc-instants",
+        "unreadable-actionable-time", "provider-request-still-blocks"])
+def test_exact_head_review_summary_orders_known_instants_and_retains_legacy_evidence(
+    request_at: str, approval_at: str, provider_decision: str, last_id: str, expected: str,
+) -> None:
+    head = "e" * 40
+    reviewer = "model_agent · gpt-6.2-sol · OpenAI (runtime_reported, max)"
+    same_reviewer = {"author": {"login": "fixture-reviewer"}, "commit": {"oid": head}}
+    reviews = [
+        {**same_reviewer, "id": "PRR_approve", "state": "APPROVED", "submittedAt": approval_at,
+         "body": _valid_bilingual_body(head_oid=head, verdict="APPROVE", reviewer=reviewer)},
+        {**same_reviewer, "id": "PRR_comment", "state": "COMMENTED", "body": "An undated comment."},
+        {**same_reviewer, "id": "PRR_request", "state": "CHANGES_REQUESTED", "submittedAt": request_at,
+         "body": _valid_bilingual_body(head_oid=head, verdict="REQUEST_CHANGES", reviewer=reviewer)},
+    ]
+    summary = summarize_github_pr_signal(_sample_pr(
+        head_oid=head, author="fixture-author", reviews=reviews, review_decision=provider_decision,
+    ))["review_summary"]
+    exact_reviews = summary["exact_head_reviews"]
+
+    assert (summary["effective_verdict"], exact_reviews[-1]["id"]) == (expected, last_id)
+    assert exact_reviews[0]["id"] == "PRR_comment"
+    assert {review["id"]: review["submitted_at"] for review in exact_reviews} == {
+        "PRR_approve": approval_at, "PRR_request": request_at, "PRR_comment": None,
+    }
+    assert summary["has_review_conflict"] is (provider_decision == "CHANGES_REQUESTED")
 
 
 def test_summarize_pr_distinguishes_gpt_gemini_fallback_stale_casual_and_conflict() -> None:
@@ -320,6 +357,34 @@ def test_observe_github_repository_prs_fails_closed_on_page_error(monkeypatch) -
     assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
 
 
+def test_observe_github_repository_prs_paginates_beyond_top_100_and_marks_truncation(monkeypatch) -> None:
+    pages: list[list[dict[str, Any]]] = [
+        [_graphql_node(_sample_pr(number=page * 20 + idx + 1)) for idx in range(20)]
+        for page in range(7)
+    ]
+
+    def paged_run(cmd, **_kwargs):
+        cursor_args = [arg for arg in cmd if arg.startswith("cursor=")]
+        page_idx = 0 if not cursor_args else int(cursor_args[0].split("cursor-p", 1)[1])
+        has_next = page_idx < len(pages) - 1
+        body = _graphql_page(pages[page_idx], has_next_page=has_next, end_cursor=f"cursor-p{page_idx + 1}")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", paged_run)
+    assert _GITHUB_PR_LIST_MAX_PAGES >= 25
+    full = _observe_github_repository_prs("org/repo")
+    assert full["status"] == "ok" and "truncated" not in full
+    assert [item["number"] for item in full["items"]] == list(range(1, 141))
+
+    capped = observe_github_repository_prs("org/repo", runner=paged_run, max_pages=6)
+    assert capped["status"] == "ok" and capped.get("truncated") is True
+    assert [item["number"] for item in capped["items"]] == list(range(1, 121))
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="max_pages"):
+            observe_github_repository_prs("org/repo", runner=paged_run, max_pages=bad)
+
+
 def test_inspect_github_pull_request_attaches_rest_html_url() -> None:
     head = "d" * 40
     pr_row = _sample_pr(
@@ -361,6 +426,164 @@ def test_inspect_github_pull_request_attaches_rest_html_url() -> None:
     assert inspected is not None
     exact = inspected["review_summary"]["exact_head_reviews"][0]
     assert exact["url"] == "https://github.com/org/repo/pull/42#pullrequestreview-998877"
+
+
+def _review_page_stdout(rows, link=None) -> str:
+    fields = ["HTTP/2 200 OK", "Content-Type: application/json"]
+    if link is not None:
+        fields.append(f"Link: {link}")
+    return "\r\n".join(fields) + "\r\n\r\n" + json.dumps(rows)
+
+
+@pytest.mark.parametrize(("views", "rest", "expected"), [
+    ([("view-a", "offset", None)], [(None, "utc", "101")], {"view-a": "101"}),
+    ([("view-a", "offset", None)], [("view-a", "later", "101"), (None, "offset", "102")], {"view-a": "101"}),
+    ([("view-a", "utc", None)], [(None, "utc", "101"), (None, "offset", "102")], {"view-a": None}),
+    ([("view-a", "utc", None)], [(None, "utc", "101"), (None, "offset", None)], {"view-a": None}),
+    ([("view-a", "utc", None), ("view-b", "offset", None)], [(None, "utc", "101")],
+     {"view-a": None, "view-b": None}),
+    ([("view-a", "utc", None)], [("rest-b", "utc", "101")], {"view-a": None}),
+    ([("view-a", "invalid", None)], [(None, "invalid", "101")], {"view-a": None}),
+    ([("view-a", "utc", "100"), ("view-b", "later", None)],
+     [("view-a", "utc", "101"), (None, "later", "102")], {"view-a": "100", "view-b": "102"}),
+    ([("view-a", "utc", None)], [("view-a", "utc", "101"), ("view-a", "offset", "102")], {"view-a": None}),
+    ([("view-a", "utc", None), ("rest-0", "later", None)],
+     [(None, "utc", "101")] + [(f"rest-{index}", "later", str(200 + index)) for index in range(99)],
+     {"view-a": None, "rest-0": "200"}),
+], ids=["equivalent-offset", "direct-id-precedence", "multiple-rest-matches", "unlinked-rest-candidate",
+        "multiple-view-matches", "different-known-node", "unreadable-time", "preserve-source-link",
+        "conflicting-direct-links", "full-page-holds-fallback"])
+def test_inspect_github_pull_request_correlates_only_unique_review_links(views, rest, expected) -> None:
+    head = "d" * 40
+    timestamps = {
+        "utc": "2030-01-01T08:30:00Z",
+        "offset": "2030-01-01T16:30:00+08:00",
+        "later": "2030-01-01T08:30:01Z",
+        "invalid": "unreadable",
+    }
+    prefix = "https://github.com/org/repo/pull/42#pullrequestreview-"
+    pr_row = _sample_pr(number=42, head_oid=head, reviews=[
+        {"id": node, "author": {"login": "fixture-reviewer"}, "state": "COMMENTED",
+         "commit": {"oid": head}, "submittedAt": timestamps[stamp], "url": prefix + link if link else None}
+        for node, stamp, link in views
+    ])
+    rest_rows = [
+        {"node_id": node, "user": {"login": "fixture-reviewer"}, "state": "COMMENTED",
+         "commit_id": head, "submitted_at": timestamps[stamp], "html_url": prefix + link if link else None}
+        for node, stamp, link in rest
+    ]
+
+    def runner(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_row))
+        if cmd[:2] == ["gh", "api"]:
+            if "--include" not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rest_rows))
+            if "page=2" in cmd[2].split("&"):
+                raise subprocess.TimeoutExpired(cmd, _kwargs["timeout"])
+            link = '<https://api.github.com/repositories/42/pulls/42/reviews?page=2>; rel="next"' if len(rest_rows) == 100 else None
+            return subprocess.CompletedProcess(cmd, 0, stdout=_review_page_stdout(rest_rows, link))
+        raise AssertionError(cmd)
+
+    inspected = inspect_github_pull_request("org/repo", 42, runner=runner)
+    assert inspected is not None
+    reviews = inspected["review_summary"]["exact_head_reviews"]
+    assert {review["id"]: review["url"] for review in reviews} == {
+        node: prefix + link if link else None for node, link in expected.items()
+    }
+    assert {review["id"]: review["submitted_at"] for review in reviews} == {
+        node: timestamps[stamp] for node, stamp, _ in views
+    }
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_inspect_github_pull_request_reads_later_ids_before_correlating_fallback(ambiguous) -> None:
+    head = "d" * 40
+    stamp = "2030-01-01T08:30:00Z"
+    prefix = "https://github.com/org/repo/pull/42#pullrequestreview-"
+    row = _sample_pr(number=42, head_oid=head, reviews=[
+        {"id": node, "author": {"login": lookup}, "state": "COMMENTED", "commit": {"oid": head},
+         "submittedAt": stamp}
+        for node, lookup in (("fallback", "fixture-author"), ("later-id", "fixture-maintainer"))
+    ])
+    candidate = {"html_url": prefix + "101", "user": {"login": "fixture-author"},
+                 "state": "COMMENTED", "commit_id": head, "submitted_at": stamp}
+    later_page = [{"node_id": "later-id", "html_url": prefix + "102"}]
+    if ambiguous:
+        later_page.append({**candidate, "html_url": prefix + "103"})
+    paths = []
+
+    def runner(cmd, **_kwargs):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(row))
+        assert cmd[:2] == ["gh", "api"]
+        paths.append(cmd[2])
+        if len(paths) == 2:
+            return subprocess.CompletedProcess(cmd, 0, stdout=_review_page_stdout(
+                later_page, '<https://api.github.com/repositories/42/pulls/42/reviews?page=1>; rel="prev"',
+            ))
+        if "--include" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([candidate]))
+        return subprocess.CompletedProcess(cmd, 0, stdout=_review_page_stdout(
+            [candidate], '<https://api.github.com/repositories/42/pulls/42/reviews?page=2>; rel="next"',
+        ))
+
+    result = inspect_github_pull_request("org/repo", 42, runner=runner)
+    assert result is not None
+    assert {review["id"]: review["url"] for review in result["review_summary"]["exact_head_reviews"]} == {
+        "fallback": None if ambiguous else prefix + "101", "later-id": prefix + "102",
+    }
+    assert paths == ["repos/org/repo/pulls/42/reviews?per_page=100&page=1",
+                     "repos/org/repo/pulls/42/reviews?per_page=100&page=2"]
+
+
+@pytest.mark.parametrize(("stop", "expected_reads"), [
+    ("page-cap", 3), ("timeout", 2), ("wall-budget", 1), ("malformed-link", 1), ("body-only", 1),
+])
+def test_inspect_github_pull_request_keeps_direct_links_when_pages_are_incomplete(
+    stop: str, expected_reads: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.native_chat import github_pr_evidence
+
+    head = "d" * 40
+    stamp = "2030-01-01T08:30:00Z"
+    prefix = "https://github.com/org/repo/pull/42#pullrequestreview-"
+    row = _sample_pr(number=42, head_oid=head, reviews=[
+        {"id": node, "author": {"login": "fixture-reviewer"}, "state": "COMMENTED",
+         "commit": {"oid": head}, "submittedAt": review_time}
+        for node, review_time in (("direct", "2030-01-01T08:30:01Z"), ("fallback", stamp))
+    ])
+    first_page = [
+        {"node_id": "direct", "html_url": prefix + "101"},
+        {"html_url": prefix + "102", "user": {"login": "fixture-reviewer"}, "state": "COMMENTED",
+         "commit_id": head, "submitted_at": stamp},
+    ]
+    clock, budgets = 0.0, []
+    monkeypatch.setattr(github_pr_evidence, "monotonic", lambda: clock, raising=False)
+
+    def runner(cmd, **kwargs):
+        nonlocal clock
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(row))
+        assert cmd[:2] == ["gh", "api"]
+        budgets.append(kwargs["timeout"])
+        if stop == "timeout" and len(budgets) == 2:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        clock += 10 if stop == "wall-budget" else 2
+        candidates = first_page if len(budgets) == 1 else []
+        if stop == "body-only" or "--include" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(candidates))
+        link = "incomplete header" if stop == "malformed-link" else (
+            f'<https://api.github.com/repositories/42/pulls/42/reviews?page={len(budgets) + 1}>; rel="next"'
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=_review_page_stdout(candidates, link))
+
+    result = inspect_github_pull_request("org/repo", 42, runner=runner)
+    assert result is not None
+    assert {review["id"]: review["url"] for review in result["review_summary"]["exact_head_reviews"]} == {
+        "direct": prefix + "101", "fallback": None,
+    }
+    assert budgets == [10.0, 8.0, 6.0][:expected_reads]
 
 
 def _steward_with_repo(steward_comp, tmp_path):
@@ -564,6 +787,45 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
     assert recovered["status"] == "applied"
     assert recovered["receipt"]["outcome"] == "pr_merged_recovered"
     assert recovered["receipt"]["resource_ids"]["merge_commit_oid"] == "9" * 40
+
+
+@pytest.mark.parametrize(("anchor_suffix", "replies", "expected"), [
+    ("Z", [("author", "2030-01-01T08:00:00.000001Z")], (True, False)),
+    ("Z", [("author", "2030-01-01T08:00:00.000001z")], (True, False)),
+    ("Z", [("author", "2030-01-01T08:00:00.000001Z"), ("maintainer", "2030-01-01T08:00:00.000002z")], (False, False)),
+    ("Z", [("author", "2030-01-01T16:00:00+08:00")], (False, False)),
+    ("Z", [("author", "0001-01-01T00:00:00+01:00"), ("author", "2030-01-01T08:00:00.000001Z")], (True, False)),
+    ("Z", [("author", "0001-01-01T00:00:00+01:00")], (False, True)),
+    ("Z", [("author", "unreadable")], (False, True)),
+    ("z", [("author", "2030-01-01T08:00:00.000001Z")], (True, False)),
+], ids=[
+    "uppercase-author", "lowercase-author", "lowercase-maintainer", "equal-offset-anchor",
+    "underflow-with-valid-reply", "underflow-only", "unreadable-only", "raw-lowercase-anchor",
+])
+def test_review_timestamp_parity_preserves_reply_and_comment_coverage(
+    anchor_suffix: str, replies: list[tuple[str, str]], expected: tuple[bool, bool],
+) -> None:
+    head = "e" * 40
+    anchor = f"2030-01-01T08:00:00{anchor_suffix}"
+    fixture = _sample_pr(
+        head_oid=head, author="fixture-contributor", review_decision="CHANGES_REQUESTED",
+        reviews=[{
+            "id": "PRR_fixture", "author": {"login": "fixture-maintainer"}, "state": "CHANGES_REQUESTED",
+            "commit": {"oid": head}, "submittedAt": anchor,
+            "body": _valid_bilingual_body(head_oid=head, verdict="REQUEST_CHANGES",
+                                         reviewer="model_agent · gpt-6.2-sol · OpenAI (runtime_reported, max)"),
+        }],
+    )
+    comments = [
+        {"createdAt": stamp, "author": {"login": "fixture-contributor" if role == "author" else "fixture-maintainer"},
+         "authorAssociation": "CONTRIBUTOR" if role == "author" else "MEMBER"}
+        for role, stamp in replies
+    ]
+    summary = summarize_github_pr_signal({**fixture, "comments": comments, "commentsHasPreviousPage": True})
+
+    assert (summary["author_replied_after_request_changes"], summary["comments_coverage_incomplete"]) == expected
+    assert summary["stalled_since"] == anchor
+    assert summary["review_summary"]["latest_request_changes_review_id"] == "PRR_fixture"
 
 
 def test_summarize_pr_stalled_since_and_author_reply_detection(monkeypatch) -> None:
@@ -1448,3 +1710,225 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
                 else subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([truncated_node])), stderr="")
             ),
         )
+
+
+def test_observe_github_repository_prs_query_expansion_and_contexts_truncation() -> None:
+    from loopx.capabilities.native_chat.github_pr_evidence import (
+        _GITHUB_OPEN_PRS_GRAPHQL_QUERY,
+        _GITHUB_PR_LIST_MAX_PAGES,
+        _GITHUB_PR_LIST_PAGE_SIZE,
+    )
+
+    assert _GITHUB_PR_LIST_PAGE_SIZE == 50
+    assert _GITHUB_PR_LIST_MAX_PAGES == 25
+    assert "first: 50" in _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+    assert "contexts(first: 100)" in _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+    assert "latestReviews(first: 20)" in _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+    assert "reviews(last: 20)" in _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+
+    contexts = [
+        {"__typename": "CheckRun", "name": f"check-{i}", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        for i in range(49)
+    ] + [{"__typename": "CheckRun", "name": "failing-50", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    node = _graphql_node(_sample_pr(number=10053))
+    node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] = {
+        "pageInfo": {"hasNextPage": True},
+        "nodes": contexts,
+    }
+    observed = observe_github_repository_prs(
+        "org/repo",
+        runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([node])), stderr=""),
+    )
+    assert observed["status"] == "ok"
+    checks = observed["items"][0]["checks_summary"]
+    assert checks == {"total": 50, "pass_count": 49, "fail_count": 1, "pending_count": 0, "truncated": True}
+
+
+def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evicted_reviews() -> None:
+    head = "head9916"
+    comment_reviews = [
+        {
+            "id": f"PRR_c{i}",
+            "state": "COMMENTED",
+            "submittedAt": f"2026-12-05T10:{i:02d}:00Z",
+            "body": "inline discussion",
+            "author": {"__typename": "User", "login": "commenter"},
+            "commit": {"oid": head},
+        }
+        for i in range(1, 21)
+    ]
+    evicted_formal_approve = {
+        "id": "PRR_approved_older",
+        "state": "APPROVED",
+        "submittedAt": "2026-12-05T09:50:00Z",
+        "body": "Reviewer: model_agent · GPT-5.4 · OpenAI\nLGTM without SHA",
+        "author": {"__typename": "User", "login": "reviewer-gpt"},
+        "commit": {"oid": head},
+    }
+    prior_commit_review = {
+        "id": "PRR_prior_commit",
+        "state": "COMMENTED",
+        "submittedAt": "2026-12-05T08:00:00Z",
+        "body": "older commit note",
+        "author": {"__typename": "User", "login": "commenter"},
+        "commit": {"oid": "olderhead000"},
+    }
+
+    node = _graphql_node(_sample_pr(number=9916, head_oid=head, review_decision="APPROVED"))
+    node["latestReviews"] = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [evicted_formal_approve],
+    }
+    node["reviews"] = {
+        "pageInfo": {"hasPreviousPage": True, "startCursor": "rev-cur-20"},
+        "nodes": comment_reviews,
+    }
+
+    backfill_calls: list[list[str]] = []
+
+    def backfill_runner(cmd, **_kw):
+        if any(arg == "before=rev-cur-20" for arg in cmd):
+            backfill_calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviews": {
+                                    "pageInfo": {"hasPreviousPage": False, "startCursor": "rev-cur-1"},
+                                    "nodes": [prior_commit_review, evicted_formal_approve],
+                                }
+                            }
+                        }
+                    }
+                }),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([node])), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=backfill_runner)
+    assert observed["status"] == "ok"
+    assert len(backfill_calls) == 1
+    item = observed["items"][0]
+    assert item["reviews_coverage_incomplete"] is False
+    assert item["review_summary"]["effective_verdict"] == "APPROVE"
+    assert item["review_summary"]["approval_sources"] == ["declared_gpt_openai"]
+    assert any(r["id"] == "PRR_approved_older" for r in item["review_summary"]["exact_head_reviews"])
+
+    # Backfill failure keeps reviews_coverage_incomplete=True so TS fails closed.
+    failed_observed = observe_github_repository_prs(
+        "org/repo",
+        runner=lambda cmd, **_kw: (
+            subprocess.CompletedProcess(cmd, 1, stdout="", stderr="502")
+            if any(arg.startswith("before=") for arg in cmd)
+            else subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([node])), stderr="")
+        ),
+    )
+    assert failed_observed["items"][0]["reviews_coverage_incomplete"] is True
+    assert failed_observed["items"][0]["review_summary"]["reviews_coverage_incomplete"] is True
+
+    # Overflowing latestReviews (>20 distinct formal reviewers) also marks coverage incomplete.
+    overflow_node = json.loads(json.dumps(node))
+    overflow_node["reviews"]["pageInfo"] = {"hasPreviousPage": False, "startCursor": None}
+    overflow_node["latestReviews"]["pageInfo"] = {"hasNextPage": True}
+    overflow_observed = observe_github_repository_prs(
+        "org/repo",
+        runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_graphql_page([overflow_node])), stderr=""),
+    )
+    assert overflow_observed["items"][0]["reviews_coverage_incomplete"] is True
+
+
+def test_summarize_pr_approval_sources_and_signal_monitor_bucket_projection() -> None:
+    head_a, head_b, head_c, head_d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+    pr_gpt = summarize_github_pr_signal({
+        **_sample_pr(number=9916, head_oid=head_a, author="alice", review_decision="APPROVED"),
+        "reviews": [{
+            "id": "PRR_1",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-05T10:00:00Z",
+            "body": "Reviewer: model_agent · GPT-5.4 · OpenAI\nApproved without SHA",
+            "author": {"login": "reviewer-gpt"},
+            "commit": {"oid": head_a},
+        }],
+    })
+    pr_gemini = summarize_github_pr_signal({
+        **_sample_pr(number=10123, head_oid=head_b, author="alice"),
+        "reviews": [{
+            "id": "PRR_2",
+            "state": "COMMENTED",
+            "submittedAt": "2026-12-05T10:00:00Z",
+            "body": _valid_bilingual_body(
+                head_oid=head_b,
+                verdict="APPROVE",
+                author_owned=True,
+                reviewer="model_agent · Gemini · Google · self_reported",
+            ),
+            "author": {"login": "alice"},
+            "commit": {"oid": head_b},
+        }],
+    })
+    legacy_body = _valid_bilingual_body(
+        head_oid=head_c,
+        verdict="APPROVE",
+        author_owned=True,
+        reviewer="placeholder",
+    ).split("\n\n", 1)[1]
+    pr_legacy = summarize_github_pr_signal({
+        **_sample_pr(number=9771, head_oid=head_c, author="alice"),
+        "reviews": [{
+            "id": "PRR_3",
+            "state": "COMMENTED",
+            "submittedAt": "2026-12-05T10:00:00Z",
+            "body": legacy_body,
+            "author": {"login": "alice"},
+            "commit": {"oid": head_c},
+        }],
+    })
+    pr_formal = summarize_github_pr_signal({
+        **_sample_pr(number=9865, head_oid=head_d, author="alice", review_decision="APPROVED"),
+        "reviews": [{
+            "id": "PRR_4",
+            "state": "APPROVED",
+            "submittedAt": "2026-12-05T10:00:00Z",
+            "body": "LGTM",
+            "author": {"login": "maintainer"},
+            "commit": {"oid": head_d},
+        }],
+    })
+
+    assert pr_gpt["review_summary"]["approval_sources"] == ["declared_gpt_openai"]
+    assert pr_gemini["review_summary"]["approval_sources"] == ["declared_gemini_antigravity"]
+    assert pr_legacy["review_summary"]["approval_sources"] == ["legacy_bilingual_no_declaration"]
+    assert pr_formal["review_summary"]["approval_sources"] == ["formal_github_approved_no_declaration"]
+
+    observed = ChatConversationBindings._core(
+        "collaboration.steward.monitor.signal_observation",
+        {
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": False,
+                "include_inbox": False,
+                "pr_filter": {
+                    "exclude_drafts": True,
+                    "exclude_conflicting": False,
+                    "effective_verdicts": ["APPROVE"],
+                },
+            },
+            "repository_snapshot": {
+                "status": "ok",
+                "repository": "org/repo",
+                "items": [pr_gpt, pr_gemini, pr_legacy, pr_formal],
+            },
+            "observed_at": "2026-12-05T11:00:00Z",
+        },
+    )
+    assert observed["observation_incomplete"] is False
+    assert [item["number"] for item in observed["scoped_repository_items"]] == [9916, 10123, 9771, 9865]
+    assert observed["approval_source_buckets"] == {
+        "declared_gemini_antigravity": [10123],
+        "declared_gpt_openai": [9916],
+        "formal_github_approved_no_declaration": [9865],
+        "legacy_bilingual_no_declaration": [9771],
+    }

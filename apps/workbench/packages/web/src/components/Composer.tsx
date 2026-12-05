@@ -7,11 +7,10 @@ import { flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
 import { commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
 import { useIsNarrow, useIsTouch } from '../hooks';
-import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type Sending } from '../drafts';
+import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type DraftSendIdentity, type Sending } from '../drafts';
 import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
-import { takeoverMention } from '../handover';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
 import { channelRows, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
@@ -90,6 +89,15 @@ const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports 
 /** Safari may report composition as ended on the Enter keydown that still belongs to the IME. */
 export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+
+/**
+ * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
+ * the thread instead of asking the stranded agent to send it work.
+ */
+export function takeoverMention(mentions: AgentMention[], exhausted: boolean, current?: string): AgentMention | null {
+  const [only] = mentions;
+  return exhausted && mentions.length === 1 && only.kind === 'agent' && !only.host && only.id !== current ? only : null;
+}
 
 let noteSeq = 0;
 const noteId = () => `note-${Date.now()}-${++noteSeq}`;
@@ -227,6 +235,20 @@ interface Props {
   disabled?: boolean;
   /** Disables submission without blocking typing (e.g. while draft model preferences are loading). */
   sendDisabled?: boolean;
+  /** Allows sending with an empty text box (e.g. handoff continuation without an extra note). */
+  allowEmptySend?: boolean;
+  /** Custom accessible label and tooltip for the send button. */
+  sendLabel?: (hasContent: boolean) => string;
+  /** Clicking '+' opens the attachment picker directly instead of the command palette. */
+  directAttach?: boolean;
+  /** Focus the textarea on mount on pointer devices so typing or Cmd+V paste works right away. */
+  autoFocus?: boolean;
+  /** Called on Escape when no popup or menu inside the composer consumed it. */
+  onEscape?: () => void;
+  /** Extra class name on the outer `.composer` wrapper. */
+  className?: string;
+  /** Minimal composer interior: single quiet attachment button on left, no standalone '@' clutter. */
+  surfaceClean?: boolean;
   placeholder: string;
   mentionOptions?: AgentMention[];
   collaboration?: (select: (mention: AgentMention) => void, selected: AgentMention[], anchorRef: RefObject<HTMLButtonElement>, openSignal: number) => ReactNode;
@@ -239,7 +261,9 @@ interface Props {
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
   /** Report the created thread's scoped draft key before uploads, or null on rollback. */
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[]) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[], identity?: DraftSendIdentity) => Promise<void> | void;
+  /** When the receiver supports idempotent sends, correlate local drafts with its receipts. */
+  delivery?: { scope: string | null; receipts: readonly DraftSendIdentity[] };
   onStop: () => void;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
@@ -321,7 +345,11 @@ const ACTION_ICONS: Record<string, (p: { size?: number }) => JSX.Element> = {
 };
 
 const sameSending = (a?: Sending | null, b?: Sending | null): boolean =>
-  Boolean(a && b && a.text === b.text && a.after === b.after);
+  Boolean(a && b && a.text === b.text && a.after === b.after
+    && a.delivery?.scope === b.delivery?.scope && a.delivery?.id === b.delivery?.id);
+
+const matchesSendingText = (text: string, sending: Sending): boolean =>
+  sending.delivery ? text === sending.text : sameReferencedMessage(text, sending.text);
 
 const isOptimisticDraftKey = (key: string | undefined): boolean =>
   Boolean(key && (isOptimisticThreadId(key) || (key.startsWith('host:') && isOptimisticThreadId(key.slice(key.indexOf(':', 5) + 1)))));
@@ -334,6 +362,13 @@ export function Composer({
   running,
   disabled,
   sendDisabled,
+  allowEmptySend = false,
+  sendLabel,
+  directAttach = false,
+  autoFocus = false,
+  onEscape,
+  className,
+  surfaceClean = false,
   placeholder,
   onSend,
   onStop,
@@ -368,6 +403,7 @@ export function Composer({
   onNotesChange,
   quoteSource,
   lastSent = null,
+  delivery,
   mentionOptions = [],
   collaboration,
   collaborationActive,
@@ -424,7 +460,7 @@ export function Composer({
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current !== null && sameReferencedMessage(asMessage(text, notes, references), inFlight.current.text);
+  const unsettled = inFlight.current !== null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
   if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
@@ -434,7 +470,10 @@ export function Composer({
   keyRef.current = draftKey;
   const updateDraft = (change: Partial<Draft>, durable = true) => {
     const next = { ...draftRef.current, ...change };
-    if (next.sending && !sameReferencedMessage(asMessage(next.text, next.notes, next.references), next.sending.text)) delete next.sending;
+    if (next.sending && !matchesSendingText(asMessage(next.text, next.notes, next.references), next.sending)) {
+      if (next.sending.delivery && inFlight.current === next.sending) inFlight.current = null;
+      delete next.sending;
+    }
     draftRef.current = next;
     if (change.text !== undefined) setText(change.text);
     if (change.references !== undefined) setReferences(change.references);
@@ -743,12 +782,15 @@ export function Composer({
       document.removeEventListener('visibilitychange', flushWhenHidden);
     };
   }, [draftKey]);
-  // Whether that message arrived is for the thread to say. Once a new turn of the user's carries
-  // this very text, it is no draft: left in the box it would look unsent, and be sent a second time.
+  // A receipt resolves the original operation even after a reload. Ordinary sends
+  // still recover from the user's next message in the thread.
   useEffect(() => {
     const mark = inFlight.current;
-    if (!unsettled || !mark || !lastSent) return;
-    if (lastSent.turnId === mark.after || !sameReferencedMessage(lastSent.text, mark.text)) return;
+    if (!unsettled || !mark) return;
+    const identity = mark.delivery;
+    if (identity) {
+      if (!delivery?.receipts.some(receipt => receipt.scope === identity.scope && receipt.id === identity.id)) return;
+    } else if (!lastSent || lastSent.turnId === mark.after || !sameReferencedMessage(lastSent.text, mark.text)) return;
     inFlight.current = null;
     draftRef.current.images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
     draftRef.current.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
@@ -760,7 +802,7 @@ export function Composer({
     setMentions([]);
     if (draftKey !== undefined) keepDraft(draftKey, null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unsettled, lastSent?.turnId, lastSent?.text, draftKey]);
+  }, [unsettled, lastSent?.turnId, lastSent?.text, draftKey, delivery?.receipts]);
   const draftSlot = useRef<symbol | null>(null);
   if (draftSlot.current === null) draftSlot.current = Symbol('composer-draft');
   const hasDraftBox = hasDraftContent({ text, notes, images, videos, mentions, references });
@@ -1002,7 +1044,11 @@ export function Composer({
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
-  const canSend = hasContent && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  useEffect(() => {
+    if (autoFocus && !isTouch) ref.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFocus, draftKey]);
   const sendPress = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
   const suppressSendClick = useRef(false);
   const sendClickReset = useRef<number | null>(null);
@@ -1063,11 +1109,17 @@ export function Composer({
     };
     const attached = attachedReferences(sent.references ?? [], sent.notes).map(value => value.id);
     if (attached.length > 12) return onError(t('references.limit', 12));
+    const message = asMessage(sent.text, sent.notes, sent.references);
+    const previous = inFlight.current?.text === message ? inFlight.current.delivery : undefined;
+    if (previous && previous.scope !== delivery?.scope) return onError(t('composer.sendScopeChanged'));
+    const identity = previous ?? (delivery?.scope ? {
+      scope: delivery.scope,
+      id: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
+    } : undefined);
     referencePaste.invalidate();
     setReferenceSignal(0);
     setBusy(true);
-    const message = asMessage(sent.text, sent.notes, sent.references);
-    const mark: Sending = { text: message, after: lastSent?.turnId ?? null };
+    const mark: Sending = { text: message, after: lastSent?.turnId ?? null, ...(identity && { delivery: identity }) };
     const sentFrom = draftKey;
     const sendOwner = { key: sentFrom, origin: sentFrom, scope, mark };
     const sentDraft: Draft = { ...sent, sending: mark };
@@ -1108,7 +1160,7 @@ export function Composer({
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
       if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
-      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached);
+      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached, identity);
       const sentKey = sendOwner.key;
       const ownsDraft = sentKey === undefined || sameSending(loadDraft(sentKey)?.sending, mark);
       if (sentKey !== undefined && ownsDraft) {
@@ -1187,9 +1239,6 @@ export function Composer({
     }, SEND_CLICK_SUPPRESS_MS);
   };
   const sendPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
-    sendClickReset.current = null;
-    suppressSendClick.current = false;
     if (e.pointerType === 'mouse' || !canSend) return;
     // On phones, letting the button take focus can make the keyboard close and swallow the click.
     e.preventDefault();
@@ -1253,6 +1302,11 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
+    if (e.key === 'Escape' && onEscape && !isImeComposing(e)) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Desktop: Enter sends, Shift+Enter inserts a newline. Touch keyboards get the send button instead.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
     if (fine && e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
@@ -1286,7 +1340,7 @@ export function Composer({
   };
 
   return (
-    <div className={`composer${voiceControls ? ' voice-composer' : ''}`}>
+    <div className={`composer${voiceControls ? ' voice-composer' : ''}${className ? ` ${className}` : ''}`}>
       <div className="composer-anchor">
         {menuOpen && (
           <div className={`command-menu${addOpen && catalog !== 'all' ? ' catalog-menu' : ''}`} ref={paletteRef}>
@@ -1366,12 +1420,21 @@ export function Composer({
             e.currentTarget.style.setProperty('--lg-my', `${e.clientY - r.top}px`);
           }}
           onPointerDownCapture={(e) => {
+            if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
+            sendClickReset.current = null;
+            suppressSendClick.current = false;
             if (e.pointerType === 'mouse') return;
             if (boxPress.current !== null) window.clearTimeout(boxPress.current);
             boxPress.current = window.setTimeout(endBoxPress, 1500);
           }}
-          onClickCapture={() => {
+          onClickCapture={(e) => {
             if (boxPress.current !== null) window.setTimeout(endBoxPress, 0);
+            // Queuing on pointerup unmounts the send button before the browser's compatibility
+            // click arrives, sliding adjacent bar controls under the finger.
+            if (e.detail !== 0 && suppressSendClick.current) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
           }}
           onFocus={() => {
             leaving.current?.();
@@ -1392,6 +1455,13 @@ export function Composer({
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
           }}
           onDrop={onDrop}
+          onPaste={(e) => {
+            if (e.defaultPrevented) return;
+            const files = [...e.clipboardData.files];
+            if (!files.length) return;
+            e.preventDefault();
+            void addFiles(files);
+          }}
         >
           <span className="composer-sheen" aria-hidden="true" />
           {header && <div className="composer-context">{header}</div>}
@@ -1577,14 +1647,26 @@ export function Composer({
                 e.target.value = ''; // so picking the same file again fires a change
               }}
             />
-            {narrow ? <Popover
+            {directAttach ? (
+              <button
+                ref={addRef}
+                type="button"
+                className="tool-btn icon-only composer-add"
+                aria-label={t('actions.forkAddImage')}
+                title={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('actions.forkAddImage')}
+                disabled={disabled || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
+                onClick={() => fileRef.current?.click()}
+              >
+                <IconPlus size={20} />
+              </button>
+            ) : narrow ? <Popover
               triggerRef={addRef}
               label={t('composer.addAndMode')}
               triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
-              trigger={<IconPlus size={20} />}
+              trigger={surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
@@ -1595,8 +1677,8 @@ export function Composer({
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
-              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
-            {referenceSource && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}>{surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}</button>}
+            {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
@@ -1625,7 +1707,8 @@ export function Composer({
                 <IconStop size={16} />
               </button>
             )}
-            {/* While a turn runs the send button appears once there is something to queue, or while a slow send is in flight. */}
+            {/* While a turn runs the send button appears on the right once there is something to queue;
+                the composer's click-capture guard suppresses any ghost click sliding onto stop after send unmounts. */}
             {(voiceControls ? hasContent || slow : !running || hasContent || slow) && (
               <button
                 className={`send-btn${slow ? ' sending' : ''}`}
@@ -1633,17 +1716,10 @@ export function Composer({
                 onPointerMove={sendPointerMove}
                 onPointerUp={sendPointerUp}
                 onPointerCancel={sendPointerCancel}
-                onClick={(e) => {
-                  // Keyboard and assistive activation have no pointer click count.
-                  if (e.detail !== 0 && suppressSendClick.current) {
-                    e.preventDefault();
-                    return;
-                  }
-                  void submit();
-                }}
+                onClick={() => { void submit(); }}
                 disabled={!canSend}
-                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : t('common.send')}
-                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : undefined}
+                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
+                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
               >
                 {slow ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
               </button>

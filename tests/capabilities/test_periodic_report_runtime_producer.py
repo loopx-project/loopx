@@ -293,6 +293,21 @@ def test_runtime_producer_rejects_unproven_public_boundary() -> None:
         )
 
 
+def _evaluate_runtime_trigger(request_path, event_log):
+    return main(
+        [
+            "--format",
+            "json",
+            "periodic-report",
+            "evaluate-runtime-trigger",
+            "--request-json",
+            str(request_path),
+            "--rollout-events-jsonl",
+            str(event_log),
+        ]
+    )
+
+
 def test_runtime_producer_cli_reads_durable_rollout_log(tmp_path, capsys) -> None:
     request_path = tmp_path / "request.json"
     event_log = tmp_path / "rollout-event-log.jsonl"
@@ -306,18 +321,7 @@ def test_runtime_producer_cli_reads_durable_rollout_log(tmp_path, capsys) -> Non
         ),
     )
 
-    assert main(
-        [
-            "--format",
-            "json",
-            "periodic-report",
-            "evaluate-runtime-trigger",
-            "--request-json",
-            str(request_path),
-            "--rollout-events-jsonl",
-            str(event_log),
-        ]
-    ) == 0
+    assert _evaluate_runtime_trigger(request_path, event_log) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["eligible"] is True
     assert payload["producer_receipt"]["status"] == "promoted"
@@ -353,18 +357,7 @@ def test_runtime_producer_cli_uses_chronological_stage_boundary(
     for event in reversed(events) if reverse_log_order else events:
         append_rollout_event(event_log, event)
 
-    assert main(
-        [
-            "--format",
-            "json",
-            "periodic-report",
-            "evaluate-runtime-trigger",
-            "--request-json",
-            str(request_path),
-            "--rollout-events-jsonl",
-            str(event_log),
-        ]
-    ) == 0
+    assert _evaluate_runtime_trigger(request_path, event_log) == 0
     decision = json.loads(capsys.readouterr().out)
     receipt = decision["producer_receipt"]
     assert receipt["contributing_event_ids"] == [first_stage["event_id"]]
@@ -403,18 +396,7 @@ def test_runtime_producer_cli_streams_large_history_before_bounded_window(
     rows.append(json.dumps(current_event))
     event_log.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-    assert main(
-        [
-            "--format",
-            "json",
-            "periodic-report",
-            "evaluate-runtime-trigger",
-            "--request-json",
-            str(request_path),
-            "--rollout-events-jsonl",
-            str(event_log),
-        ]
-    ) == 0
+    assert _evaluate_runtime_trigger(request_path, event_log) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["eligible"] is True
     assert payload["producer_receipt"]["todo_completed_count"] == 0
@@ -448,10 +430,7 @@ def test_runtime_producer_cli_enforces_exact_window_limit(
         ),
     )
 
-    code = main([
-        "--format", "json", "periodic-report", "evaluate-runtime-trigger",
-        "--request-json", str(request_path), "--rollout-events-jsonl", str(event_log),
-    ])
+    code = _evaluate_runtime_trigger(request_path, event_log)
     decision = json.loads(capsys.readouterr().out)
     assert code == (0 if allowed else 1)
     assert decision["ok"] is allowed
@@ -492,18 +471,7 @@ def test_runtime_producer_cli_rejects_malformed_durable_row(tmp_path, capsys) ->
     request_path.write_text(json.dumps(_request(threshold=1)), encoding="utf-8")
     event_log.write_text("{not-json}\n", encoding="utf-8")
 
-    assert main(
-        [
-            "--format",
-            "json",
-            "periodic-report",
-            "evaluate-runtime-trigger",
-            "--request-json",
-            str(request_path),
-            "--rollout-events-jsonl",
-            str(event_log),
-        ]
-    ) == 1
+    assert _evaluate_runtime_trigger(request_path, event_log) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert payload["error"] == "rollout event log line 1 must contain valid JSON"

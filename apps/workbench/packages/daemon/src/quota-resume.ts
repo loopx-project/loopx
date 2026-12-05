@@ -98,9 +98,9 @@ export class QuotaResume {
   /** The person's click on the exhausted turn's card, or a park while the global setting is on. */
   async arm(id: string, origin: 'user' | 'global' = 'user'): Promise<ResumeView> {
     const parked = this.parkedCheck(id);
+    const resetsAt = await this.resetHint(parked.agent, parked.model);
     const watches = this.watches();
     const existing = watches[id];
-    const resetsAt = await this.resetHint(parked.agent, parked.model);
     watches[id] = {
       agent: parked.agent,
       failedTurn: parked.failedTurn,

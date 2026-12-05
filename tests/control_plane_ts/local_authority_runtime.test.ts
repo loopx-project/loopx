@@ -927,197 +927,47 @@ test("cross-agent claim with valid transfer grant is accepted (handoff boundary)
   assert.equal(result.status, "accepted");
 });
 
-test("transfer grant with mismatched continuation_note_facts is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v0",
-        source_agent_id: "agent-b",
-        target_agent_id: "agent-a",
+for (const [name, override] of [
+  ["transfer grant with mismatched continuation_note_facts is rejected", { continuation_note_facts: "tampered-facts-hash" }],
+  ["transfer grant with wrong source agent is rejected", { source_agent_id: "agent-c" }],
+  ["transfer grant with wrong target agent is rejected", { target_agent_id: "agent-c" }],
+  ["transfer grant with wrong todo_id is rejected", { todo_id: "todo_b" }],
+  ["transfer grant with wrong expected_revision is rejected", { expected_revision: "rev-456" }],
+  ["transfer grant with wrong schema_version is rejected", { schema_version: "todo_transfer_grant_v99" }],
+] as const) {
+  test(name, () => {
+    const todo = todoRecord({ claimed_by: "agent-b" });
+    const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
+      rationale: "handoff", source_refs: ["artifact:decision.md"],
+      todo_facts: computeContinuationTodoFacts(todo)});
+    const result = evaluateCoordinationTodoClaimDecision(
+      todoRecord({ claimed_by: "agent-b", note }),
+      {
+        goal_id: "goal-a",
         todo_id: "todo_a",
-        expected_revision: "rev-123",
-        continuation_note_facts: "tampered-facts-hash",
+        claimed_by: "agent-a",
+        actor_agent_id: "agent-a",
+        expected_role: "agent",
+        registered_agents: ["agent-a", "agent-b"],
+        operation_id: "handoff",
+        expected_provider_revision: "rev-123",
+        transfer_grant: {
+          schema_version: "todo_transfer_grant_v0",
+          source_agent_id: "agent-b",
+          target_agent_id: "agent-a",
+          todo_id: "todo_a",
+          expected_revision: "rev-123",
+          continuation_note_facts: noteFacts(note),
+          ...override,
+        } as Parameters<typeof evaluateCoordinationTodoClaimDecision>[1]["transfer_grant"],
+        dry_run: true,
+        now: new Date(0),
       },
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
-
-test("transfer grant with wrong source agent is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v0",
-        source_agent_id: "agent-c",
-        target_agent_id: "agent-a",
-        todo_id: "todo_a",
-        expected_revision: "rev-123",
-        continuation_note_facts: noteFacts(note),
-      },
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
-
-test("transfer grant with wrong target agent is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v0",
-        source_agent_id: "agent-b",
-        target_agent_id: "agent-c",
-        todo_id: "todo_a",
-        expected_revision: "rev-123",
-        continuation_note_facts: noteFacts(note),
-      },
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
-
-test("transfer grant with wrong todo_id is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v0",
-        source_agent_id: "agent-b",
-        target_agent_id: "agent-a",
-        todo_id: "todo_b",
-        expected_revision: "rev-123",
-        continuation_note_facts: noteFacts(note),
-      },
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
-
-test("transfer grant with wrong expected_revision is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v0",
-        source_agent_id: "agent-b",
-        target_agent_id: "agent-a",
-        todo_id: "todo_a",
-        expected_revision: "rev-456",
-        continuation_note_facts: noteFacts(note),
-      },
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
-
-test("transfer grant with wrong schema_version is rejected", () => {
-  const todo = todoRecord({ claimed_by: "agent-b" });
-  const note = JSON.stringify({kind: "loopx-explicit-continuation", source_session: "s1",
-    rationale: "handoff", source_refs: ["artifact:decision.md"],
-    todo_facts: computeContinuationTodoFacts(todo)});
-  const result = evaluateCoordinationTodoClaimDecision(
-    todoRecord({ claimed_by: "agent-b", note }),
-    {
-      goal_id: "goal-a",
-      todo_id: "todo_a",
-      claimed_by: "agent-a",
-      actor_agent_id: "agent-a",
-      expected_role: "agent",
-      registered_agents: ["agent-a", "agent-b"],
-      operation_id: "handoff",
-      expected_provider_revision: "rev-123",
-      transfer_grant: {
-        schema_version: "todo_transfer_grant_v99",
-        source_agent_id: "agent-b",
-        target_agent_id: "agent-a",
-        todo_id: "todo_a",
-        expected_revision: "rev-123",
-        continuation_note_facts: noteFacts(note),
-      } as unknown as Parameters<typeof evaluateCoordinationTodoClaimDecision>[1]["transfer_grant"],
-      dry_run: true,
-      now: new Date(0),
-    },
-  );
-  assert.equal(result.status, "rejected");
-  assert.equal(result.reason_code, "claim_owner_mismatch");
-});
+    );
+    assert.equal(result.status, "rejected");
+    assert.equal(result.reason_code, "claim_owner_mismatch");
+  });
+}
 
 test("promoted claim rejection preserves the public result envelope", async () => {
   const root = await mkdtemp(join(tmpdir(), "loopx-claim-rejection-envelope-"));
@@ -1633,6 +1483,39 @@ test("terminal and archive wire adapters reject coercible numeric values", async
   assert.equal(terminal.status, "missing");
   assert.equal(archive.status, "missing");
   assert.equal(opened, 2, "legal integers must cross the wire boundary unchanged");
+});
+
+test("terminal successors retain the original microsecond creation time on readback", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-terminal-successor-time-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  await engageCanonicalRoute(root);
+  const store = new FileAuthorityStore(join(root, "authority", "file-v0"), "goal-a");
+  assert.equal((await store.commitAuthority({expected_provider_revision: null, operation_id: "seed-successor-time",
+    events: [], receipts: [], next_projection: withTodoReadModel({goal_id: "goal-a", handoff_mode: "soft_claim",
+      todos: [todoRecord({claimed_by: "agent-a"})], leases: []}),
+  })).status, "applied");
+  const registryPath = join(root, "registry.json");
+  await writeFile(registryPath, "{}");
+  const observedAt = "2026-09-08T04:00:00.123456+08:00";
+  const terminal = await terminalLifecycleLocalCoordinationTodo({
+    schema_version: LOCAL_COORDINATION_TODO_TERMINAL_LIFECYCLE_REQUEST_SCHEMA,
+    registry_source: {path: registryPath, sha256: createHash("sha256").update("{}").digest("hex")},
+    runtime_root: root, goal_id: "goal-a", todo_id: "todo_a", role: "agent", command: "supersede",
+    actor_agent_id: "agent-a", registered_agents: ["agent-a"], lifecycle_grants: [],
+    operation_identity: {kind: "explicit", operation_id: "supersede-with-successor-time"},
+    allow_user_gate_auto_acquire: false, requested_no_followup: false, linked_successor_todo_ids: [],
+    successor_intents: [{role: "agent", text: "Replace the scoped work"}],
+    reason: "Replace the superseded Todo", clear_claim: false, dry_run: false, observed_at: observedAt,
+  });
+  assert.equal(terminal.status, "applied", JSON.stringify(terminal));
+  assert.ok(Array.isArray(terminal.generated_successor_todo_ids));
+  const [successorId] = terminal.generated_successor_todo_ids;
+  const readback = await readLocalCoordinationTodo({schema_version: LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
+    runtime_root: root, goal_id: "goal-a", todo_id: successorId});
+  assert.equal(readback.status, "found", JSON.stringify(readback));
+  const successor = canonicalAuthorityObject(readback.todo, "successor Todo");
+  assert.equal(successor.created_at, observedAt);
+  assert.equal(successor.updated_at, "2026-09-07T20:00:00Z");
 });
 
 test("terminal wire preserves legacy optional prose semantics", async (t) => {

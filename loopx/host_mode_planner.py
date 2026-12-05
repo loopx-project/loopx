@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from .control_plane.scheduler.execution_context import (
@@ -8,7 +9,8 @@ from .control_plane.scheduler.execution_context import (
 )
 from .control_plane.turn_driver.driver import SUPPORTED_HOSTS
 from .host_loop_activation import _identity_state
-from .project_prompt import render_quota_guard_command, shell_arg
+from .hosts.capabilities import get_host_capabilities
+from .project_prompt import render_cli_command_prefix, render_quota_guard_command, shell_arg
 
 
 SCHEMA_VERSION = "host_mode_plan_v0"
@@ -272,7 +274,7 @@ def _turn_plan_command(
     goal_id: str,
     agent_id: str | None,
     mode: str,
-    cli_bin: str,
+    cli_prefix: str,
     available_capabilities: list[str] | None,
     host_identity: str | None,
     pin_host: bool = True,
@@ -321,7 +323,7 @@ def _turn_plan_command(
     scheduler_arg = f" --scheduler-owner {shell_arg(scheduler_owner)}" if scheduler_owner else ""
     host_arg = f" --host {shell_arg(turn_host)}" if pin_host else ""
     return (
-        f"{shell_arg(cli_bin)} turn plan --goal-id {shell_arg(goal_id)}"
+        f"{cli_prefix} turn plan --goal-id {shell_arg(goal_id)}"
         f"{agent_arg}{host_arg} --execution-mode {shell_arg(execution_mode)}"
         f"{scheduler_arg}{capability_args}"
     )
@@ -357,6 +359,8 @@ def _mode_quota_guard(
     goal_id: str,
     agent_id: str | None,
     cli_bin: str,
+    registry_path: str | Path | None,
+    runtime_root: str | Path | None,
     available_capabilities: list[str] | None,
     host_identity: str | None = None,
 ) -> str:
@@ -369,6 +373,8 @@ def _mode_quota_guard(
     return render_quota_guard_command(
         goal_id,
         cli_bin=cli_bin,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
         agent_id=agent_id,
         available_capabilities=available_capabilities,
         runtime_profile=runtime_profile,
@@ -535,6 +541,9 @@ def _build_mode_option(
     agent_id: str | None,
     host_capabilities: list[str],
     cli_bin: str,
+    cli_prefix: str,
+    registry_path: str | Path | None,
+    runtime_root: str | Path | None,
     available_capabilities: list[str] | None,
     host_identity: str | None,
     connector_override_identity: str | None = None,
@@ -551,7 +560,7 @@ def _build_mode_option(
             goal_id=goal_id,
             agent_id=agent_id,
             mode=mode,
-            cli_bin=cli_bin,
+            cli_prefix=cli_prefix,
             available_capabilities=available_capabilities,
             host_identity=host_identity,
             pin_host=not resolves_default_host,
@@ -565,7 +574,7 @@ def _build_mode_option(
             goal_id=goal_id,
             agent_id=agent_id,
             mode=mode,
-            cli_bin=cli_bin,
+            cli_prefix=cli_prefix,
             available_capabilities=available_capabilities,
             host_identity=host_identity,
             pin_host=True,
@@ -578,6 +587,8 @@ def _build_mode_option(
         goal_id=goal_id,
         agent_id=agent_id,
         cli_bin=cli_bin,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
         available_capabilities=available_capabilities,
         host_identity=host_identity if host_identity in VISIBLE_HOST_CONNECTOR_IDS else None,
     )
@@ -670,6 +681,9 @@ def _transitions(
     goal_id: str,
     agent_id: str | None,
     cli_bin: str,
+    cli_prefix: str,
+    registry_path: str | Path | None,
+    runtime_root: str | Path | None,
     available_capabilities: list[str] | None,
     host_identity: str | None,
 ) -> list[dict[str, Any]]:
@@ -679,7 +693,7 @@ def _transitions(
                 goal_id=goal_id,
                 agent_id=agent_id,
                 mode=to_mode,
-                cli_bin=cli_bin,
+                cli_prefix=cli_prefix,
                 available_capabilities=available_capabilities,
                 host_identity=host_identity,
                 pin_host=to_mode not in RESOLVED_DEFAULT_TURN_HOST_MODES,
@@ -709,6 +723,8 @@ def _transitions(
                 goal_id=goal_id,
                 agent_id=agent_id,
                 cli_bin=cli_bin,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
                 available_capabilities=available_capabilities,
                 host_identity=host_identity if host_identity in VISIBLE_HOST_CONNECTOR_IDS else None,
             ),
@@ -756,6 +772,8 @@ def build_host_mode_plan(
     cli_bin: str = "loopx",
     available_capabilities: list[str] | None = None,
     host_identity: str | None = None,
+    registry_path: str | Path | None = None,
+    runtime_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build a read-only host-mode selector plan on top of LoopX Turn.
 
@@ -805,6 +823,11 @@ def build_host_mode_plan(
     raw_scoped = identity.get("selected_agent_id")
     scoped_agent_id = str(raw_scoped) if raw_scoped else None
 
+    cli_prefix = (
+        render_cli_command_prefix(cli_bin=cli_bin, registry_path=registry_path, runtime_root=runtime_root)
+        if registry_path is not None or runtime_root is not None
+        else shell_arg(cli_bin)
+    )
     primary_mode = _INTENT_PRIMARY_MODE[intents[0]]
     ordered_modes = [primary_mode] + [mode for mode in CANONICAL_MODES if mode != primary_mode]
     mode_options = [
@@ -814,6 +837,9 @@ def build_host_mode_plan(
             agent_id=scoped_agent_id,
             host_capabilities=caps,
             cli_bin=cli_bin,
+            cli_prefix=cli_prefix,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
             available_capabilities=available,
             host_identity=normalized_host_identity,
             connector_override_identity=connector_override_identity,
@@ -822,7 +848,7 @@ def build_host_mode_plan(
     ]
     selected = mode_options[0]
 
-    return {
+    plan = {
         "ok": True,
         "schema_version": SCHEMA_VERSION,
         "mode": "dry_run_host_mode_selector",
@@ -872,6 +898,9 @@ def build_host_mode_plan(
             goal_id=goal_id,
             agent_id=scoped_agent_id,
             cli_bin=cli_bin,
+            cli_prefix=cli_prefix,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
             available_capabilities=available,
             host_identity=normalized_host_identity,
         ),
@@ -900,6 +929,11 @@ def build_host_mode_plan(
             "recompute_rule": "Recompute before each host setup or handoff.",
         },
     }
+    if normalized_host_identity is not None:
+        descriptor = get_host_capabilities(normalized_host_identity)
+        if descriptor is not None:
+            plan["host_harness_capabilities"] = descriptor.to_dict()
+    return plan
 
 
 def render_host_mode_plan_markdown(payload: dict[str, Any]) -> str:
@@ -935,6 +969,10 @@ def render_host_mode_plan_markdown(payload: dict[str, Any]) -> str:
         f"- host_capabilities: `{', '.join(payload.get('host_capabilities') or [])}`",
         "",
     ]
+    descriptor = payload.get("host_harness_capabilities")
+    if isinstance(descriptor, dict):
+        capabilities = ", ".join(descriptor["supported_capabilities"])
+        lines.extend([f"- host_harness_capabilities: `{capabilities}`", ""])
     selected_ready = payload.get("selected_capability_ready") is True
     if selected_ready:
         lines.extend(

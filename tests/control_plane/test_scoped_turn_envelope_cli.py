@@ -1,9 +1,12 @@
 """End-to-end File + SQLite verification for scoped outcomes & lean settlement plans."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -11,13 +14,60 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority
+from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.control_plane.todos.machine_section_projection import render_canonical_todo_sections
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("scoped-turn-envelope-cli-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def _run_cli_inprocess(
+    argv: list[str],
+    *,
+    cwd: Path,
+    check: bool = True,
+) -> tuple[int, dict]:
+    from loopx.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(cwd)
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (0 if code is None else 1)
+    finally:
+        os.chdir(previous_cwd)
+    stdout = out_buf.getvalue()
+    stderr = err_buf.getvalue()
+    data = json.loads(stdout) if stdout.strip() else {"raw": stderr}
+    if check:
+        assert rc == 0, (stdout, stderr)
+    return rc, data
 
 
 def _seed_mature_goal(
@@ -181,16 +231,19 @@ if (res.status !== 'applied') throw new Error(JSON.stringify(res));
     )
 
     def cli(*args: str, check: bool = True) -> tuple[int, dict]:
-        proc = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args],
+        return _run_cli_inprocess(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                *args,
+            ],
             cwd=project,
-            capture_output=True,
-            text=True,
+            check=check,
         )
-        data = json.loads(proc.stdout) if proc.stdout.strip() else {"raw": proc.stderr}
-        if check:
-            assert proc.returncode == 0, (proc.stdout, proc.stderr)
-        return proc.returncode, data
 
     return {"project": project, "runtime": runtime, "registry": registry, "goal_id": goal_id, "agent_id": agent_id, "cli": cli}
 
@@ -328,7 +381,23 @@ def test_mature_goal_scoped_envelope_inspect_detail_replan_and_settle_parity(tmp
     assert read_page["ok"] is True and read_page["eof"] is True
     selected = json.loads(read_page["content"])
     by_pointer = {row["pointer"]: row["value"] for row in selected["selections"]}
-    assert by_pointer["/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"] == detail_step1["vision_authoring"]
+    vision_pointer = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"
+    vision = by_pointer[vision_pointer]
+    if "supporting_material_pointer" in vision:
+        assert vision["supporting_material_pointer"] == vision_pointer
+        assert vision["rule"] == detail_step1["vision_authoring"]["rule"]
+        authoring_command = required_ctx["context_details"]["command_template"]
+        authoring_read = subprocess.run(
+            shlex.split(authoring_command.replace("<pointer>", vision_pointer)),
+            cwd=env["project"], capture_output=True, text=True,
+        )
+        assert authoring_read.returncode == 0, authoring_read.stdout + authoring_read.stderr
+        authoring_page = json.loads(authoring_read.stdout)
+        assert authoring_page["ok"] and authoring_page["eof"]
+        selection, = json.loads(authoring_page["content"])["selections"]
+        assert selection["pointer"] == vision_pointer
+        vision = selection["value"]
+    assert vision == detail_step1["vision_authoring"]
     assert by_pointer["/interaction_contract/cli_channel/settlement_plan/identity"]["effect_id"] == decision["interaction_contract"]["cli_channel"]["settlement_plan"]["identity"]["effect_id"]
     acceptance_ptrs = [ptr for ptr in by_pointer if ptr.endswith(("goal_acceptance_contract", "acceptance_contract"))]
     assert acceptance_ptrs == [f"/interaction_contract/agent_channel/work_context/sources/{ga_index}/content/goal_acceptance_contract"]

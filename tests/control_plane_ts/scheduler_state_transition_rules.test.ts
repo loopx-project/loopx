@@ -189,7 +189,10 @@ test("monitor schedule rejects malformed timestamps without wall-clock fallback"
 });
 
 test("monitor schedule rejects illegal calendar timestamps without wall-clock fallback", () => {
-  for (const generatedAt of ["2026-02-29T00:00:00Z", "2026-02-31T00:00:00Z", "2026-11-31T10:04:00Z", "2026-02-31t00:00:00z"]) {
+  for (const generatedAt of [
+    "2026-02-29T00:00:00Z", "2026-02-31T00:00:00Z", "2026-11-31T10:04:00Z", "2026-02-31t00:00:00z",
+    "2026-01-01T24:00:00Z", "2026-01-01T24:00:00+08:00",
+  ]) {
     assert.throws(
       () => evaluateSchedulerStateTransition({
         schema_version: SCHEDULER_STATE_TRANSITION_REQUEST_SCHEMA,
@@ -201,7 +204,10 @@ test("monitor schedule rejects illegal calendar timestamps without wall-clock fa
       generatedAt,
     );
   }
-  for (const explicitNextDueAt of ["2026-02-31T12:00:00Z", "2026-11-31T10:04:00Z", "2026-11-31t10:04:00z"]) {
+  for (const explicitNextDueAt of [
+    "2026-02-31T12:00:00Z", "2026-11-31T10:04:00Z", "2026-11-31t10:04:00z",
+    "2026-01-01T24:00:00Z",
+  ]) {
     assert.throws(
       () => evaluateSchedulerStateTransition({
         schema_version: SCHEDULER_STATE_TRANSITION_REQUEST_SCHEMA,
@@ -297,6 +303,7 @@ test("backoff rejects illegal calendar clocks instead of rolling them", () => {
     "2026-01-32T12:10:00Z",
     "2026-02-31T12:10:00Z",
     "2026-11-31T12:10:00Z",
+    "2026-01-01T24:00:00Z",
   ]) {
     assert.throws(
       () => evaluateSchedulerStateTransition(backoffRequest({
@@ -307,7 +314,7 @@ test("backoff rejects illegal calendar clocks instead of rolling them", () => {
       currentTime,
     );
   }
-  for (const updatedAt of ["2026-01-32T12:00:00Z", "2026-02-31T12:00:00Z"]) {
+  for (const updatedAt of ["2026-01-32T12:00:00Z", "2026-02-31T12:00:00Z", "2026-01-01T24:00:00Z"]) {
     assert.throws(
       () => evaluateSchedulerStateTransition(backoffRequest({
         scheduler_state: { ...schedulerState, updated_at: updatedAt },
