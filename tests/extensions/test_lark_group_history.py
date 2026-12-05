@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.cli_commands.lark_inbox import _required_extension_permissions
+from loopx.cli_commands.lark_inbox import _render, _required_extension_permissions
 from loopx.extensions.lark import LARK_COLLECTOR_PERMISSION, LARK_INBOX_WRITE_PERMISSION
 from loopx.extensions.lark.bot_scopes import INBOX_BOT_SCOPES
 from loopx.extensions.lark.group_history import (
@@ -805,34 +805,82 @@ def test_completed_history_allows_one_earlier_start_window(tmp_path: Path) -> No
         )
 
 
-def test_permission_failure_is_typed_and_does_not_advance_cursor(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ({"type": "api", "code": 230002}, "group_history_bot_membership_required"),
+        ({"type": "api", "code": "230002"}, "group_history_bot_membership_required"),
+        ({"type": "api", "code": 230027}, "group_history_permission_required"),
+        ({"type": "auth"}, "group_history_authorization_required"),
+        ({"type": "api", "message": "230002"}, "group_history_provider_failed"),
+    ],
+)
+def test_provider_failure_reports_the_required_recovery(
+    tmp_path: Path, error: dict[str, object], status: str,
 ) -> None:
     project, config = _project(tmp_path)
 
     def runner(
         argv: Sequence[str], **_kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=list(argv),
-            returncode=1,
-            stdout="",
-            stderr=json.dumps(
-                {
-                    "ok": False,
-                    "identity": "bot",
-                    "error": {"type": "api", "code": 230027},
-                }
-            ),
-        )
+        payload = {
+            "ok": False,
+            "identity": "bot",
+            "error": error,
+            "_notice": {"code": 230002, "message": "private provider details"},
+        }
+        return subprocess.CompletedProcess(list(argv), 1, "", json.dumps(payload))
 
     receipt = _catch_up(project, config, runner, execute=True)
 
     assert receipt["ok"] is False
-    assert receipt["status"] == "group_history_permission_required"
+    assert receipt["status"] == status
     assert receipt["cursor_state_mutated"] is False
-    assert receipt["private_provider_error_returned"] is False
+    assert receipt["inbox_state_mutated"] is False
     assert not (project / ".loopx" / "inbox" / ".history").exists()
+    rendered = _render(receipt)
+    assert status in rendered
+    assert "private provider details" not in json.dumps(receipt)
+    if status == "group_history_bot_membership_required":
+        assert "configured collector profile" in receipt["recommended_action"]
+        assert receipt["recommended_action"] in rendered
+    else:
+        assert "recommended_action" not in receipt
+
+
+def test_membership_recovery_resumes_the_committed_page_once(tmp_path: Path) -> None:
+    project, config = _project(tmp_path)
+    first = _message("om_first", "first page")
+    next_page = _message("om_next", "next page")
+    first_page = PageRunner([{
+        "messages": [first], "has_more": True, "page_token": "resume-here",
+    }])
+    _catch_up(project, config, first_page, execute=True)
+    inbox = project / ".loopx" / "inbox"
+    cursor = inbox / ".history" / "requirements-a.json"
+    event_dir = inbox / "requirements-a"
+    committed_cursor = cursor.read_bytes()
+
+    def outsider(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 1, '{"code":230002}', "")
+
+    failed = _catch_up(project, config, outsider, execute=True)
+    assert failed["status"] == "group_history_bot_membership_required"
+    assert cursor.read_bytes() == committed_cursor
+    assert sorted(p.stem for p in event_dir.glob("om_*.json")) == ["om_first"]
+
+    recovered = PageRunner([{
+        "messages": [first, next_page], "has_more": False, "page_token": "",
+    }])
+    receipt = _catch_up(project, config, recovered, execute=True)
+    argv = recovered.calls[0]
+    assert argv[argv.index("--page-token") + 1] == "resume-here"
+    assert receipt["accepted_count"] == receipt["duplicate_count"] == 1
+    assert receipt["readback"]["inbox_event_count_verified"] == 2
+    assert sorted(p.stem for p in event_dir.glob("om_*.json")) == ["om_first", "om_next"]
+    replay = _catch_up(project, config, PageRunner([]), execute=True)
+    assert replay["external_read_performed"] is False
+    assert replay["accepted_count"] == 0
 
 
 @pytest.mark.parametrize(
