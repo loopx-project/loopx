@@ -2145,3 +2145,1086 @@ output_path.write_text(json.dumps({{
     assert external_audit["bytes_saved"] == 0
     assert external_audit["net_savings_tokens"] is None
     assert external_audit["history_erasure_mode"] == "retain_native_keep_raw"
+
+def _run_byoc_operator_subprocess(domain_state: dict[str, object], *, configured_store: str) -> dict[str, object]:
+    import os
+    import subprocess
+    import sys
+
+    operator_path = Path(__file__).resolve().parents[2] / "examples" / "byoc-domain-operator-template" / "loopx-byoc-operator"
+    env = {**os.environ, "LOOPX_BYOC_EXAMPLE_STORE_ID": configured_store}
+    req_json = json.dumps({"schema_version": "byoc_domain_operator_example_v0", "domain_state": domain_state})
+    completed = subprocess.run(
+        [sys.executable, str(operator_path)],
+        input=req_json,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Verify S1 counterexample closure and real BYOC Domain Operator -> VerifiedScopeIdentity fold path."""
+    from loopx.control_plane.quota.turn_envelope import normalize_external_verifier_scope_receipt
+    from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    configured_store = "postgresql:0123456789abcdef0123456789abcdef"
+    private_order = "order-private-vt-88"
+    passed_provider = _run_byoc_operator_subprocess(
+        {"order": private_order, "requested": 4, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    assert passed_provider["ok"] is True
+    assert passed_provider["accepted"] is True
+    candidate_sha = str(passed_provider["candidate_sha"])
+
+    failed_provider = _run_byoc_operator_subprocess(
+        {"order": private_order, "requested": 15, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    assert failed_provider["ok"] is True
+    assert failed_provider["accepted"] is False
+    failed_sha = str(failed_provider["candidate_sha"])
+
+    acceptance_digest = "d" * 64
+    base_refs = {
+        "receipt_ref": "verifier:byoc:receipt:real1",
+        "oracle_evidence_ref": "verifier:byoc:oracle:real1",
+        "source_ref": "capture:byoc:raw:real1",
+        "summary_ref": "capture:byoc:summary:real1",
+        "counterexample_ref": "verifier:byoc:counterexample:real1",
+    }
+    passed_identity = {
+        "goal_id": "loopx-turn-fixture",
+        "todo_id": "todo_fixture0001",
+        "parent_epoch_ref": "epoch-vt-real-1",
+        "child_scope_ref": "scope:byoc:1",
+        "candidate_sha": candidate_sha,
+        "acceptance_digest": acceptance_digest,
+        "verifier_version": "loopx-byoc-operator-example:0.1.0",
+    }
+
+    # 1. Direct TS bridge normalization check (zero private DomainState leak).
+    norm_ok = normalize_external_verifier_scope_receipt(
+        identity=passed_identity,
+        provider_result=passed_provider,
+        evidence_refs=base_refs,
+    )
+    assert norm_ok["ok"] is True
+    assert norm_ok["verdict"] == "passed"
+    assert private_order not in json.dumps(norm_ok)
+    assert configured_store not in json.dumps(norm_ok)
+
+    # 2. S1 counterexample on real run_loopx_turn_once: ordinary completion_receipt (exit_code=0)
+    #    with verifier_gate={"enabled": True} and NO VerifierScopeReceipt must fail closed to KeepRaw
+    #    and must NOT spawn obs_next_cmd.
+    obs_spawns: list[list[str]] = []
+    orig_exec = hook_mod.run_bounded_prefetch_subprocess
+
+    def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
+        obs_spawns.append(list(argv))
+        return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
+
+    monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
+
+    next_obs = tmp_path / f"vt-obs-{provider}.txt"
+    next_obs.write_text("VT_NEXT_OBS=verified\n", encoding="utf-8")
+    bloat_suffix = "verbose exploratory reasoning trace for verifier gate test " * 260
+    shared_prefix = {"goal_policy": "preserve Q across verified folds"}
+
+    proj_s1, rt_s1, reg_s1 = _write_live_fixture(tmp_path / f"s1-{provider}", provider=provider)
+    route_s1 = ["--registry", str(reg_s1), "--runtime-root", str(rt_s1)]
+    seen_s1: list[dict] = []
+    res_s1 = run_loopx_turn_once(
+        _plan_turn(route_s1, "turn-vt-s1-1"),
+        project=proj_s1,
+        runtime_root=rt_s1,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "verifier_gate": {"enabled": True},
+        },
+        **_completion_callbacks("todo_fixture0001", seen_s1, result_kind="validated_completion"),
+    )
+    assert res_s1["ok"] is True
+    assert res_s1["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert res_s1["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_receipt"
+    assert obs_spawns == [], "S1 counterexample must not spawn obs_next_cmd when verifier receipt is absent"
+
+    # 3. Real failed BYOC allocation verdict rolls back to KeepRaw with counterexample_ref preserved.
+    proj_fail, rt_fail, reg_fail = _write_live_fixture(tmp_path / f"fail-{provider}", provider=provider)
+    route_fail = ["--registry", str(reg_fail), "--runtime-root", str(rt_fail)]
+    seen_fail: list[dict] = []
+    res_fail = run_loopx_turn_once(
+        _plan_turn(route_fail, "turn-vt-fail-1"),
+        project=proj_fail,
+        runtime_root=rt_fail,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "verifier_gate": {
+                "enabled": True,
+                "identity": {**passed_identity, "candidate_sha": failed_sha},
+                "overlap": "low",
+                "open_obligations": False,
+                "evidence_refs": base_refs,
+                "external_provider_result": failed_provider,
+            },
+        },
+        **_completion_callbacks("todo_fixture0001", seen_fail, result_kind="validated_completion"),
+    )
+    assert res_fail["ok"] is True
+    assert res_fail["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert res_fail["semantic_unit_fold"]["fallback_reason"] == "verifier_verdict_failed"
+    assert res_fail["semantic_unit_fold"]["verifier_gate"]["counterexample_ref"] == base_refs["counterexample_ref"]
+    assert res_fail["semantic_unit_fold"]["verifier_gate"]["falsification_refs"] == ["check:allocation"]
+
+    # 4. Real passed BYOC allocation verdict commits FoldToReceipt and swaps Turn 2 cleanly with 0 private leak.
+    proj_ok, rt_ok, reg_ok = _write_live_fixture(tmp_path / f"ok-{provider}", provider=provider)
+    route_ok = ["--registry", str(reg_ok), "--runtime-root", str(rt_ok)]
+    seen_ok1: list[dict] = []
+    res_ok1 = run_loopx_turn_once(
+        _plan_turn(route_ok, "turn-vt-ok-1"),
+        project=proj_ok,
+        runtime_root=rt_ok,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "verifier_gate": {
+                "enabled": True,
+                "identity": passed_identity,
+                "overlap": "low",
+                "open_obligations": False,
+                "evidence_refs": base_refs,
+                "external_provider_result": passed_provider,
+            },
+        },
+        **_completion_callbacks("todo_fixture0001", seen_ok1, result_kind="validated_completion"),
+    )
+    assert res_ok1["ok"] is True
+    assert res_ok1["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert res_ok1["semantic_unit_fold"]["verifier_gate"]["action"] == "FoldToReceipt"
+    assert res_ok1["semantic_unit_fold"]["verifier_gate"]["receipt_ref"] == base_refs["receipt_ref"]
+    assert len(obs_spawns) == 1
+
+    added_ok = add_goal_todo(
+        registry_path=reg_ok,
+        runtime_root_arg=str(rt_ok),
+        goal_id="loopx-turn-fixture",
+        role="agent",
+        text="Downstream todo after BYOC verified fold.",
+        priority="P1",
+    )
+    todo2_ok = str(added_ok["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=reg_ok,
+        runtime_root_arg=str(rt_ok),
+        goal_id="loopx-turn-fixture",
+        todo_id="todo_fixture0001",
+        agent_id="codex-fixture",
+        evidence="BYOC verified.",
+    )
+    seen_ok2: list[dict] = []
+    res_ok2 = run_loopx_turn_once(
+        _plan_turn(route_ok, "turn-vt-ok-2"),
+        project=proj_ok,
+        runtime_root=rt_ok,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": todo2_ok,
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [
+                {"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix},
+                {"todo_id": todo2_ok, "step": 0, "output": "fresh todo2 note"},
+            ],
+            "min_net_savings_tokens": 64,
+            "verifier_gate": {"enabled": True},
+        },
+        **_completion_callbacks(todo2_ok, seen_ok2, result_kind="validated_progress"),
+    )
+    assert res_ok2["ok"] is True
+    delivered2 = seen_ok2[0]
+    assert delivered2["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert delivered2["semantic_unit_fold"]["verifier_gate"]["action"] == "FoldToReceipt"
+    prompt2 = codex_cli_prompt(delivered2)
+    assert "verifier_receipt_ref: verifier:byoc:receipt:real1" in prompt2
+    assert "VT_NEXT_OBS=verified" in prompt2
+    assert bloat_suffix not in prompt2
+    assert private_order not in prompt2
+    assert configured_store not in prompt2
+    assert private_order not in json.dumps(delivered2["semantic_unit_fold"])
+    assert configured_store not in json.dumps(delivered2["semantic_unit_fold"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gate_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Ensure cached unverified replays cannot bypass verifier_gate and rejected gates skip obs_next_cmd."""
+    from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    configured_store = "postgresql:0123456789abcdef0123456789abcdef"
+    failed_provider = _run_byoc_operator_subprocess(
+        {"order": "order-obs-reject", "requested": 20, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    passed_provider = _run_byoc_operator_subprocess(
+        {"order": "order-obs-pass", "requested": 4, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    acceptance_digest = "d" * 64
+    base_refs = {
+        "receipt_ref": "verifier:byoc:receipt:obs1",
+        "oracle_evidence_ref": "verifier:byoc:oracle:obs1",
+        "source_ref": "capture:byoc:raw:obs1",
+        "summary_ref": "capture:byoc:summary:obs1",
+        "counterexample_ref": "verifier:byoc:counterexample:obs1",
+    }
+
+    obs_spawns: list[list[str]] = []
+    orig_exec = hook_mod.run_bounded_prefetch_subprocess
+
+    def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
+        obs_spawns.append(list(argv))
+        return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
+
+    monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
+
+    next_obs = tmp_path / f"vt-reject-obs-{provider}.txt"
+    next_obs.write_text("SHOULD_NOT_SPAWN=1\n", encoding="utf-8")
+    bloat_suffix = "verbose exploratory reasoning trace for obs precheck " * 260
+    shared_prefix = {"goal_policy": "preserve Q across obs precheck"}
+
+    # 1. Failed BYOC allocation AND overlap="high" MUST NOT spawn obs_next_cmd.
+    for variant_name, candidate_sha, overlap_val, ext_res, expected_reason in (
+        ("failed_byoc", str(failed_provider["candidate_sha"]), "low", failed_provider, "verifier_verdict_failed"),
+        ("high_overlap", str(passed_provider["candidate_sha"]), "high", passed_provider, "verifier_overlap_not_low"),
+    ):
+        proj, rt, reg = _write_live_fixture(tmp_path / f"{variant_name}-{provider}", provider=provider)
+        route = ["--registry", str(reg), "--runtime-root", str(rt)]
+        seen: list[dict] = []
+        res = run_loopx_turn_once(
+            _plan_turn(route, f"turn-obs-{variant_name}"),
+            project=proj,
+            runtime_root=rt,
+            goal_id="loopx-turn-fixture",
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0001",
+                "context_epoch": "epoch-vt-obs-1",
+                "parent_prefix": shared_prefix,
+                "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+                "baseline_text": bloat_suffix,
+                "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+                "verifier_gate": {
+                    "enabled": True,
+                    "identity": {
+                        "goal_id": "loopx-turn-fixture",
+                        "todo_id": "todo_fixture0001",
+                        "parent_epoch_ref": "epoch-vt-obs-1",
+                        "child_scope_ref": f"scope:{variant_name}",
+                        "candidate_sha": candidate_sha,
+                        "acceptance_digest": acceptance_digest,
+                        "verifier_version": "loopx-byoc-operator-example:0.1.0",
+                    },
+                    "overlap": overlap_val,
+                    "open_obligations": False,
+                    "evidence_refs": base_refs,
+                    "external_provider_result": ext_res,
+                },
+            },
+            **_completion_callbacks("todo_fixture0001", seen, result_kind="validated_completion"),
+        )
+        assert res["ok"] is True
+        assert res["semantic_unit_fold"]["operator"] == "KeepRaw"
+        assert res["semantic_unit_fold"]["fallback_reason"] == expected_reason
+        assert obs_spawns == [], f"{variant_name} must not spawn obs_next_cmd"
+
+    # 2. Cached unverified FoldToReceipt in codex_context must NOT be replayed when verifier_gate is enabled.
+    ctx_dir = tmp_path / f"codex-replay-guard-{provider}"
+    ctx_dir.mkdir(mode=0o700)
+    prefix_digest = "7" * 64
+    source_ref = _write_source_file(tmp_path / f"replay-guard-{provider}.json", '{"status":"ok"}\n')
+    codex_context._save(
+        ctx_dir,
+        {"session_id": "s-rg", "cwd": str(tmp_path), "context_epoch": "epoch-rg-1"},
+    )
+    codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_anchor": {
+                "todo_id": "todo_rg_1",
+                "turn_instance_id": "turn_rg_1",
+                "anchor_step_index": 2,
+                "anchor_surface_seq": 5,
+                "prefix_digest": prefix_digest,
+            },
+        },
+    )
+    base_fold = {
+        "enabled": True,
+        "todo_id": "todo_rg_1",
+        "turn_instance_id": "turn_rg_1",
+        "prefix_digest": prefix_digest,
+        "now_step_index": 8,
+        "now_surface_seq": 16,
+        "baseline_text": bloat_suffix,
+        "completion_receipt": {
+            "todo_id": "todo_rg_1",
+            "completion_receipt_id": "cqr_rg_1",
+            "exit_code": 0,
+            "sha256": "8" * 64,
+            "failure_facts": [],
+            "open_obligations": [],
+            "source_ref": source_ref,
+        },
+    }
+    first_out = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_fold": base_fold,
+        },
+    )
+    assert first_out["hookSpecificOutput"]["semanticUnitFold"]["operator"] == "FoldToReceipt"
+
+    gated_replay = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PreCompact",
+            "semantic_unit_fold": {**base_fold, "verifier_gate": {"enabled": True}},
+        },
+    )
+    gated_fold = gated_replay["hookSpecificOutput"]["semanticUnitFold"]
+    assert gated_fold["operator"] == "KeepRaw"
+    assert gated_fold["fallback_reason"] == "missing_verifier_receipt"
+    assert gated_fold["replayed"] is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_same_ref_r1_to_r2_replay_and_projection_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """R1->R2 acceptance digest drift + failed verdict under identical receipt_ref must never replay R1 across Hook, settlement cache, or Turn 2 projection."""
+    from loopx.control_plane.quota.turn_envelope import build_semantic_unit_fold_swap, record_semantic_unit_anchor
+    from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        commit_turn_semantic_unit_fold_after_settlement,
+        prepare_turn_semantic_unit_context,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    r1_digest = "1" * 64
+    r2_digest = "2" * 64
+    candidate_sha = "sha256:" + ("c" * 64)
+    shared_receipt_ref = "verifier:shared:receipt:r1r2"
+    shared_oracle_ref = "verifier:shared:oracle:r1r2"
+    shared_source_ref = "capture:shared:raw:r1r2"
+    r1_summary_ref = "capture:shared:summary:r1"
+    r2_summary_ref = "capture:shared:summary:r2"
+    r2_counterexample_ref = "verifier:shared:counterexample:r2"
+
+    def make_identity(*, goal_id: str, todo_id: str, epoch: str, acceptance_digest: str) -> dict[str, str]:
+        return {
+            "goal_id": goal_id,
+            "todo_id": todo_id,
+            "parent_epoch_ref": epoch,
+            "child_scope_ref": "scope:shared:1",
+            "candidate_sha": candidate_sha,
+            "acceptance_digest": acceptance_digest,
+            "verifier_version": "verifier:r1r2:v1",
+        }
+
+    def make_passed_gate(identity: dict[str, str], *, summary_ref: str) -> dict[str, object]:
+        return {
+            "enabled": True,
+            "identity": identity,
+            "receipt_ref": shared_receipt_ref,
+            "overlap": "low",
+            "open_obligations": False,
+            "receipt": {
+                "identity": identity,
+                "oracle_evidence_ref": shared_oracle_ref,
+                "source_ref": shared_source_ref,
+                "falsification_refs": [],
+                "verdict": "passed",
+                "summary_ref": summary_ref,
+            },
+            "evidence_records": [
+                {"ref": shared_oracle_ref, "role": "oracle_evidence", "identity": identity},
+                {"ref": shared_source_ref, "role": "source", "identity": identity},
+                {"ref": summary_ref, "role": "summary", "identity": identity},
+            ],
+        }
+
+    def make_failed_gate(identity: dict[str, str]) -> dict[str, object]:
+        return {
+            "enabled": True,
+            "identity": identity,
+            "receipt_ref": shared_receipt_ref,
+            "overlap": "low",
+            "open_obligations": False,
+            "receipt": {
+                "identity": identity,
+                "oracle_evidence_ref": shared_oracle_ref,
+                "source_ref": shared_source_ref,
+                "falsification_refs": ["check:r2_regression"],
+                "verdict": "failed",
+                "counterexample_ref": r2_counterexample_ref,
+            },
+            "evidence_records": [
+                {"ref": shared_oracle_ref, "role": "oracle_evidence", "identity": identity},
+                {"ref": shared_source_ref, "role": "source", "identity": identity},
+                {"ref": r2_counterexample_ref, "role": "counterexample", "identity": identity},
+            ],
+        }
+
+    # --- 1. Hook replay guard (codex_context_hook): identical R1 replays; same-ref R2 failed returns KeepRaw & evicts R1 ---
+    obs_spawns: list[list[str]] = []
+    orig_exec = hook_mod.run_bounded_prefetch_subprocess
+
+    def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
+        obs_spawns.append(list(argv))
+        return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
+
+    monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
+
+    obs_file = tmp_path / f"hook-r1r2-obs-{provider}.txt"
+    obs_file.write_text("HOOK_OBS=ok\n", encoding="utf-8")
+    bloat_suffix = "verbose exploratory context trace for R1 R2 same-ref replay test " * 260
+    hook_ctx_dir = tmp_path / f"codex-r1r2-{provider}"
+    hook_ctx_dir.mkdir(mode=0o700)
+    prefix_digest = "7" * 64
+    source_ref = _write_source_file(tmp_path / f"hook-r1r2-src-{provider}.json", '{"ok":true}\n')
+    codex_context._save(
+        hook_ctx_dir,
+        {"session_id": "s-r1r2", "cwd": str(tmp_path), "context_epoch": "epoch-r1r2-hook"},
+    )
+    codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_anchor": {
+                "goal_id": "goal-r1r2",
+                "todo_id": "todo_r1r2",
+                "turn_instance_id": "turn_r1r2",
+                "anchor_step_index": 2,
+                "anchor_surface_seq": 5,
+                "prefix_digest": prefix_digest,
+            },
+        },
+    )
+    hook_id_r1 = make_identity(goal_id="goal-r1r2", todo_id="todo_r1r2", epoch="epoch-r1r2-hook", acceptance_digest=r1_digest)
+    hook_id_r2 = make_identity(goal_id="goal-r1r2", todo_id="todo_r1r2", epoch="epoch-r1r2-hook", acceptance_digest=r2_digest)
+    hook_base_fold = {
+        "enabled": True,
+        "goal_id": "goal-r1r2",
+        "todo_id": "todo_r1r2",
+        "turn_instance_id": "turn_r1r2",
+        "prefix_digest": prefix_digest,
+        "now_step_index": 8,
+        "now_surface_seq": 16,
+        "baseline_text": bloat_suffix,
+        "obs_next_cmd": {"command": ["cat", str(obs_file)], "max_output_bytes": 4096},
+        "completion_receipt": {
+            "todo_id": "todo_r1r2",
+            "completion_receipt_id": "cqr_r1r2",
+            "exit_code": 0,
+            "sha256": "8" * 64,
+            "failure_facts": [],
+            "open_obligations": [],
+            "source_ref": source_ref,
+        },
+    }
+    r1_gate = make_passed_gate(hook_id_r1, summary_ref=r1_summary_ref)
+    out_r1 = codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_fold": {**hook_base_fold, "verifier_gate": r1_gate},
+        },
+    )["hookSpecificOutput"]["semanticUnitFold"]
+    assert out_r1["operator"] == "FoldToReceipt"
+    assert out_r1["replayed"] is False
+    assert out_r1["verifier_gate"]["summary_ref"] == r1_summary_ref
+    assert len(obs_spawns) == 1
+
+    # Exact same R1 input replays cached receipt without re-running obs_next_cmd.
+    out_r1_replay = codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PreCompact",
+            "semantic_unit_fold": {**hook_base_fold, "verifier_gate": r1_gate},
+        },
+    )["hookSpecificOutput"]["semanticUnitFold"]
+    assert out_r1_replay["operator"] == "FoldToReceipt"
+    assert out_r1_replay["replayed"] is True
+    assert out_r1_replay["executed"] is False
+    assert out_r1_replay["verifier_gate"]["identity"]["acceptance_digest"] == r1_digest
+    assert len(obs_spawns) == 1
+
+    # Same Goal/Todo/Turn/epoch/completion_receipt/verifier_receipt_ref, acceptance_digest R1 -> R2 + failed verdict:
+    # MUST return KeepRaw(verifier_verdict_failed), never replay R1, never spawn obs_next_cmd, and evict R1 from cache.
+    r2_failed_gate = make_failed_gate(hook_id_r2)
+    out_r2_fail = codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PreCompact",
+            "semantic_unit_fold": {**hook_base_fold, "verifier_gate": r2_failed_gate},
+        },
+    )["hookSpecificOutput"]["semanticUnitFold"]
+    assert out_r2_fail["operator"] == "KeepRaw"
+    assert out_r2_fail["fallback_reason"] == "verifier_verdict_failed"
+    assert out_r2_fail["replayed"] is False
+    assert out_r2_fail["verifier_gate"]["identity"]["acceptance_digest"] == r2_digest
+    assert out_r2_fail["verifier_gate"]["counterexample_ref"] == r2_counterexample_ref
+    assert len(obs_spawns) == 1
+    persisted_hook_state = codex_context._state(hook_ctx_dir)
+    assert "todo_r1r2:turn_r1r2:cqr_r1r2:epoch-r1r2-hook" not in (persisted_hook_state.get("semantic_unit_folds") or {})
+
+    # Re-commit R1 then submit same-ref R2 passed with new summary_ref: must NOT return stale R1 summary/identity.
+    codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_fold": {**hook_base_fold, "verifier_gate": r1_gate},
+        },
+    )
+    out_r2_pass = codex_context.codex_context_hook(
+        str(hook_ctx_dir),
+        {
+            "session_id": "s-r1r2",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PreCompact",
+            "semantic_unit_fold": {
+                **hook_base_fold,
+                "verifier_gate": make_passed_gate(hook_id_r2, summary_ref=r2_summary_ref),
+            },
+        },
+    )["hookSpecificOutput"]["semanticUnitFold"]
+    assert out_r2_pass["operator"] == "FoldToReceipt"
+    assert out_r2_pass["replayed"] is False
+    assert out_r2_pass["verifier_gate"]["identity"]["acceptance_digest"] == r2_digest
+    assert out_r2_pass["verifier_gate"]["summary_ref"] == r2_summary_ref
+    assert r2_summary_ref in str(out_r2_pass["replacement_text"])
+
+    # --- 2. Settlement cache + Next-request projection (File & SQLite) ---
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+    todo1 = "todo_fixture0001"
+    todo2 = "todo_fixture0002"
+    epoch_settle = f"epoch-r1r2-settle-{provider}"
+    goal_state_root = tmp_path / f"settle-state-{provider}"
+    journal_path = goal_state_root / "turns" / "turn-r1r2.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    shared_prefix = {"goal_policy": "preserve Q across R1->R2 settlement replay"}
+    settle_id_r1 = make_identity(goal_id=goal_id, todo_id=todo1, epoch=epoch_settle, acceptance_digest=r1_digest)
+    settle_id_r2 = make_identity(goal_id=goal_id, todo_id=todo1, epoch=epoch_settle, acceptance_digest=r2_digest)
+    settle_r1_gate = make_passed_gate(settle_id_r1, summary_ref=r1_summary_ref)
+    settle_r2_fail_gate = make_failed_gate(settle_id_r2)
+
+    plan_t1: dict[str, object] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": epoch_settle, "cwd": str(tmp_path)},
+    }
+    req_t1: dict[str, object] = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [{"todo_id": todo1, "step": 1, "output": bloat_suffix}],
+    }
+    opts_r1: dict[str, object] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": todo1,
+            "turn_instance_id": "turn-settle-r1r2",
+            "context_epoch": epoch_settle,
+            "parent_prefix": shared_prefix,
+            "baseline_text": bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": settle_r1_gate,
+        },
+    }
+    prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
+        request=req_t1,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-settle-r1r2"},
+        options=opts_r1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert prep1_meta is not None and isinstance(prep1_meta.get("semantic_unit_anchor"), Mapping)
+
+    settled_ok = {"ok": True, "status": "committed", "effects": {"quota_spent": True}}
+    result_ok = {"result_kind": "validated_completion", "summary": "done", "work_evidence": [], "validation_evidence": []}
+    journal_ok = {
+        "request": prep1_req,
+        "writeback": {"ok": True, "completion": {"event_id": "evt_r1r2_1"}},
+    }
+    settle_r1 = commit_turn_semantic_unit_fold_after_settlement(
+        settled=settled_ok,
+        result=result_ok,
+        journal=journal_ok,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-settle-r1r2"},
+        options=opts_r1,
+    )
+    assert settle_r1 is not None
+    assert settle_r1["operator"] == "FoldToReceipt"
+    assert settle_r1["replayed"] is False
+    assert settle_r1["verifier_gate"]["identity"]["acceptance_digest"] == r1_digest
+
+    # Identical R1 settlement replay reuses cached R1 FoldToReceipt cleanly.
+    settle_r1_replay = commit_turn_semantic_unit_fold_after_settlement(
+        settled=settled_ok,
+        result=result_ok,
+        journal=journal_ok,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-settle-r1r2"},
+        options=opts_r1,
+    )
+    assert settle_r1_replay is not None
+    assert settle_r1_replay["operator"] == "FoldToReceipt"
+    assert settle_r1_replay["replayed"] is True
+
+    # Next-request projection while store still holds R1: R2 failed (same ref) AND R2 downstream digest drift MUST stay KeepRaw.
+    req_t2_raw = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [
+            {"todo_id": todo1, "step": 1, "output": bloat_suffix},
+            {"todo_id": todo2, "step": 0, "output": "fresh todo2 note"},
+        ],
+    }
+    proj_meta_fail, proj_req_fail = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-2a",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-settle-r1r2-2a"},
+        options={
+            "host": "dsh",
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": todo2,
+                "context_epoch": epoch_settle,
+                "parent_prefix": shared_prefix,
+                "surface_op": "replace",
+                "verifier_gate": settle_r2_fail_gate,
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert proj_meta_fail is not None
+    assert proj_meta_fail["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert proj_meta_fail["semantic_unit_fold"]["fallback_reason"] == "verifier_verdict_failed"
+    assert proj_req_fail["exploratory_context"] == req_t2_raw["exploratory_context"]
+
+    proj_meta_drift, proj_req_drift = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-2b",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-settle-r1r2-2b"},
+        options={
+            "host": "dsh",
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": todo2,
+                "context_epoch": epoch_settle,
+                "parent_prefix": shared_prefix,
+                "surface_op": "replace",
+                "verifier_gate": {
+                    "enabled": True,
+                    "identity": make_identity(goal_id=goal_id, todo_id=todo2, epoch=epoch_settle, acceptance_digest=r2_digest),
+                },
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert proj_meta_drift is not None
+    assert proj_meta_drift["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert proj_meta_drift["semantic_unit_fold"]["fallback_reason"] == "verifier_scope_mismatch"
+    assert proj_req_drift["exploratory_context"] == req_t2_raw["exploratory_context"]
+
+    # Settlement cache re-invocation with SAME replay key & SAME receipt_ref, now R2 failed:
+    # MUST return KeepRaw(verifier_verdict_failed), never cached R1 FoldToReceipt, and evict R1 from store.
+    opts_r2_fail = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            **dict(opts_r1["semantic_unit_fold"]),  # type: ignore[arg-type]
+            "verifier_gate": settle_r2_fail_gate,
+        },
+    }
+    settle_r2 = commit_turn_semantic_unit_fold_after_settlement(
+        settled=settled_ok,
+        result=result_ok,
+        journal=journal_ok,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-settle-r1r2"},
+        options=opts_r2_fail,
+    )
+    assert settle_r2 is not None
+    assert settle_r2["operator"] == "KeepRaw"
+    assert settle_r2["fallback_reason"] == "verifier_verdict_failed"
+    assert settle_r2["replayed"] is False
+    assert settle_r2["verifier_gate"]["identity"]["acceptance_digest"] == r2_digest
+    assert settle_r2["verifier_gate"]["counterexample_ref"] == r2_counterexample_ref
+
+    # Subsequent Turn 2 projection (even with bare {"enabled": True}) observes evicted/failed state -> KeepRaw.
+    proj_after_fail, proj_after_req = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-r1r2-3",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-settle-r1r2-3"},
+        options={
+            "host": "dsh",
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": todo2,
+                "context_epoch": epoch_settle,
+                "parent_prefix": shared_prefix,
+                "surface_op": "replace",
+                "verifier_gate": {"enabled": True},
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert proj_after_fail is not None
+    assert proj_after_fail["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert proj_after_fail["semantic_unit_fold"]["fallback_reason"] == "verifier_verdict_failed"
+    assert proj_after_req["exploratory_context"] == req_t2_raw["exploratory_context"]
+
+    # --- 3. Negative verifier evidence cases via Python -> TS bridge ---
+    neg_anchor = record_semantic_unit_anchor(
+        goal_id=goal_id,
+        todo_id=todo1,
+        turn_instance_id="turn-neg-ev",
+        anchor_step_index=1,
+        anchor_surface_seq=2,
+        prefix_digest=prefix_digest,
+        context_epoch=epoch_settle,
+    )
+    neg_receipt = {
+        "todo_id": todo1,
+        "completion_receipt_id": "cqr_neg_ev",
+        "exit_code": 0,
+        "sha256": "8" * 64,
+        "failure_facts": [],
+        "open_obligations": [],
+        "source_ref": source_ref,
+    }
+    for label, ev_records, expected_reason in (
+        (
+            "missing_evidence",
+            [
+                {"ref": shared_oracle_ref, "role": "oracle_evidence", "identity": settle_id_r1},
+                {"ref": shared_source_ref, "role": "source", "identity": settle_id_r1},
+            ],
+            "missing_verifier_evidence",
+        ),
+        (
+            "unreadable_evidence",
+            [
+                {"ref": shared_oracle_ref, "role": "oracle_evidence", "identity": settle_id_r1},
+                {"ref": shared_source_ref, "role": "source", "identity": settle_id_r1},
+                {"ref": r1_summary_ref, "role": "summary", "identity": None},
+            ],
+            "missing_verifier_evidence",
+        ),
+        (
+            "mismatched_scope_evidence",
+            [
+                {"ref": shared_oracle_ref, "role": "oracle_evidence", "identity": settle_id_r1},
+                {"ref": shared_source_ref, "role": "source", "identity": settle_id_r1},
+                {"ref": r1_summary_ref, "role": "summary", "identity": settle_id_r2},
+            ],
+            "verifier_scope_mismatch",
+        ),
+    ):
+        res_neg = build_semantic_unit_fold_swap(
+            enabled=True,
+            anchor=neg_anchor,
+            todo_id=todo1,
+            turn_instance_id="turn-neg-ev",
+            context_epoch=epoch_settle,
+            prefix_digest=prefix_digest,
+            now_step_index=4,
+            now_surface_seq=8,
+            completion_receipt=neg_receipt,
+            baseline_tokens=2000,
+            replacement_tokens=200,
+            baseline_bytes=8000,
+            min_net_savings_tokens=64,
+            tokenizer_encoding="o200k_base",
+            tokenizer={"name": "tiktoken", "encoding": "o200k_base"},
+            goal_id=goal_id,
+            verifier_gate={**settle_r1_gate, "evidence_records": ev_records},
+        )
+        assert res_neg["operator"] == "KeepRaw", label
+        assert res_neg["fallback_reason"] == expected_reason, label
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_keeps_raw_when_summary_disappears_before_turn2_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Paired File & SQLite test: Turn 1 FoldToReceipt must fall back to KeepRaw in Turn 2 if summary file vanishes before delivery."""
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        commit_turn_semantic_unit_fold_after_settlement,
+        prepare_turn_semantic_unit_context,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+    todo1 = "todo_fixture0001"
+    todo2 = "todo_fixture0002"
+    epoch_val = f"epoch-summary-readback-{provider}"
+    goal_state_root = tmp_path / f"summary-readback-{provider}"
+    journal_path = goal_state_root / "turns" / "turn-sr-1.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    shared_prefix = {"goal_policy": "preserve Q while validating summary readability"}
+    bloat_suffix = " ".join(
+        f"verified-trace-{idx}-module-boundary-diagnostic-check" for idx in range(260)
+    )
+
+    ev_dir = tmp_path / f"ev-{provider}"
+    ev_dir.mkdir(parents=True)
+    receipt_file = ev_dir / "verifier-receipt.json"
+    oracle_file = ev_dir / "oracle-evidence.json"
+    summary_file = ev_dir / "summary.md"
+    for target, text in (
+        (receipt_file, '{"verdict":"passed"}\n'),
+        (oracle_file, '{"oracle":"passed"}\n'),
+        (summary_file, '# Compact Verified Summary\n- status: passed\n'),
+    ):
+        target.write_text(text, encoding="utf-8")
+    raw_source_file = ev_dir / "raw-exploration.json"
+    source_ref = _write_source_file(raw_source_file, '{"raw":"exploration"}\n')
+
+    identity = {
+        "goal_id": goal_id,
+        "todo_id": todo1,
+        "parent_epoch_ref": epoch_val,
+        "child_scope_ref": f"scope:sr:{provider}",
+        "candidate_sha": "sha256:" + "d" * 64,
+        "acceptance_digest": "a" * 64,
+        "verifier_version": "loopx-byoc-operator:0.1.0",
+    }
+    verifier_gate = {
+        "enabled": True,
+        "identity": identity,
+        "receipt_ref": receipt_file.as_uri(),
+        "overlap": "low",
+        "open_obligations": False,
+        "receipt": {
+            "identity": identity,
+            "oracle_evidence_ref": str(oracle_file),
+            "source_ref": str(raw_source_file),
+            "falsification_refs": [],
+            "verdict": "passed",
+            "summary_ref": str(summary_file),
+        },
+        "evidence_records": [
+            {"ref": str(oracle_file), "role": "oracle_evidence", "identity": identity},
+            {"ref": str(raw_source_file), "role": "source", "identity": identity},
+            {"ref": str(summary_file), "role": "summary", "identity": identity},
+        ],
+    }
+
+    plan_t1: dict[str, object] = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": epoch_val, "cwd": str(tmp_path)},
+    }
+    req_t1: dict[str, object] = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [{"todo_id": todo1, "step": 1, "output": bloat_suffix}],
+    }
+    opts_t1: dict[str, object] = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": todo1,
+            "turn_instance_id": "turn-sr-1",
+            "context_epoch": epoch_val,
+            "parent_prefix": shared_prefix,
+            "baseline_text": bloat_suffix,
+            "surface_op": "replace",
+            "verifier_gate": verifier_gate,
+        },
+    }
+    prep1_meta, prep1_req = prepare_turn_semantic_unit_context(
+        request=req_t1,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-sr-1"},
+        options=opts_t1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert prep1_meta is not None
+
+    settled = commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={"result_kind": "validated_completion", "summary": "done", "work_evidence": [], "validation_evidence": []},
+        journal={"request": prep1_req, "writeback": {"ok": True, "completion": {"event_id": "evt_sr_1"}}},
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-1",
+        settlement_lineage={"todo_id": todo1, "turn_instance_id": "turn-sr-1"},
+        options=opts_t1,
+    )
+    assert settled is not None
+    assert settled["operator"] == "FoldToReceipt"
+    assert settled["verifier_gate"]["summary_ref"] == str(summary_file)
+    assert settled["receipt_mu"]["source_ref"] == source_ref or settled["verifier_gate"]["source_ref"] == str(raw_source_file)
+
+    raw_todo1_item = {"todo_id": todo1, "step": 1, "output": bloat_suffix}
+    req_t2_raw: dict[str, object] = {
+        "parent_prefix": shared_prefix,
+        "exploratory_context": [
+            raw_todo1_item,
+            {"todo_id": todo2, "step": 0, "output": "fresh todo2 note"},
+        ],
+    }
+    t2_options: dict[str, object] = {
+        "host": "dsh",
+        "host_input_renderer": lambda payload: json.dumps(payload, sort_keys=True),
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": todo2,
+            "context_epoch": epoch_val,
+            "parent_prefix": shared_prefix,
+            "surface_op": "replace",
+            "verifier_gate": {"enabled": True},
+        },
+    }
+
+    # Control: when summary file is readable, Turn 2 projects FoldToReceipt and folds todo1 raw context.
+    meta_ok, req_ok = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-2a",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-sr-2a"},
+        options=t2_options,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert meta_ok is not None
+    assert meta_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert meta_ok["semantic_unit_fold"]["verifier_gate"]["summary_ref"] == str(summary_file)
+    assert raw_todo1_item not in req_ok["exploratory_context"]  # type: ignore[operator]
+
+    # Paired regression: remove ONLY summary_file while receipt, oracle, and raw exploration remain valid.
+    summary_file.unlink()
+    meta_missing, req_missing = prepare_turn_semantic_unit_context(
+        request=req_t2_raw,
+        plan=plan_t1,
+        journal_path=journal_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key="tk-sr-2b",
+        settlement_lineage={"todo_id": todo2, "turn_instance_id": "turn-sr-2b"},
+        options=t2_options,
+        existing_journal=None,
+        needs_host=True,
+    )
+    assert meta_missing is not None
+    assert meta_missing["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert meta_missing["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_evidence"
+    assert meta_missing["semantic_unit_fold"]["verifier_gate"]["summary_ref"] is None
+    assert req_missing["exploratory_context"] == req_t2_raw["exploratory_context"]

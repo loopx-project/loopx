@@ -5,10 +5,18 @@ import {chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} 
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 
-import type {
-  VerifiedCloseReader, VerifiedCloseRequest, VerifiedScopeEvidence, VerifierHookEvent, VerifierScopeReceipt,
+import {
+  evaluateSemanticUnitVerifierGate,
+  negotiateVerifierHooks,
+  normalizeExternalVerifierScopeReceipt,
+  recommendVerifiedClose,
+  validateReplayedSemanticUnitVerifierGate,
+  type VerifiedCloseReader,
+  type VerifiedCloseRequest,
+  type VerifiedScopeEvidence,
+  type VerifierHookEvent,
+  type VerifierScopeReceipt,
 } from "../../loopx/control_plane/turn_driver/verifier_hook_contract.ts";
-import {negotiateVerifierHooks, recommendVerifiedClose} from "./fixtures/verifier_hook_contract.ts";
 import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {capturedContextSelection} from "../../loopx/control_plane/quota/context_selection.ts";
 
@@ -404,5 +412,216 @@ test("acceptance revision drift R1 -> R2 forces KeepRaw against identical file-b
       try { chmodSync(target, 0o600); } catch {}
     }
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("external domain operator verdict normalizes by VerifiedScopeIdentity with zero domain_state leak", () => {
+  const privateOrder = "order-secret-alpha-99";
+  const privateStore = "postgresql:0123456789abcdef0123456789abcdef";
+  const refs = {
+    receipt_ref: "verifier:byoc:receipt:1",
+    oracle_evidence_ref: "verifier:byoc:oracle:1",
+    source_ref: "capture:raw-scope:1",
+    summary_ref: "capture:summary:1",
+    counterexample_ref: "verifier:byoc:counterexample:1",
+  };
+
+  // 1. Passed external operator output (wrapped in extension run receipt with extra private fields) -> passed VerifierScopeReceipt
+  const passedNorm = normalizeExternalVerifierScopeReceipt({
+    identity,
+    provider_result: {
+      schema_version: "loopx_extension_run_receipt_v0",
+      ok: true,
+      provider_result: {
+        schema_version: "byoc_domain_operator_example_v0",
+        ok: true,
+        accepted: true,
+        candidate_sha: identity.candidate_sha,
+        checks: { shape: "passed", store_binding: "passed", allocation: "passed" },
+        domain_state: { order: privateOrder, store_identity: privateStore, requested: 5, reserved: 10 },
+      },
+    },
+    evidence_refs: refs,
+  });
+  assert.equal(passedNorm.ok, true);
+  assert.equal(passedNorm.verdict, "passed");
+  assert.equal(passedNorm.reason, null);
+  const serializedPassed = JSON.stringify(passedNorm);
+  assert.equal(serializedPassed.includes(privateOrder), false);
+  assert.equal(serializedPassed.includes(privateStore), false);
+  assert.equal(serializedPassed.includes("domain_state"), false);
+
+  const normalizedReceipt = passedNorm.receipt as unknown as VerifierScopeReceipt;
+  const normalizedEvidence = new Map(
+    (passedNorm.evidence_records as unknown as VerifiedScopeEvidence[]).map(item => [item.ref, item]),
+  );
+  assert.deepEqual(
+    recommendVerifiedClose(
+      { identity, receipt_ref: refs.receipt_ref, overlap: "low", open_obligations: false },
+      {
+        readReceipt: ref => (ref === refs.receipt_ref ? normalizedReceipt : undefined),
+        readEvidence: ref => normalizedEvidence.get(ref),
+      },
+    ),
+    {
+      action: "FoldToReceipt",
+      receipt_ref: refs.receipt_ref,
+      source_ref: refs.source_ref,
+      summary_ref: refs.summary_ref,
+    },
+  );
+
+  // 2. Failed atomic check (allocation=failed) -> failed verdict with check falsification ref & counterexample_ref
+  const failedNorm = normalizeExternalVerifierScopeReceipt({
+    identity,
+    provider_result: {
+      schema_version: "byoc_domain_operator_example_v0",
+      ok: true,
+      accepted: false,
+      candidate_sha: identity.candidate_sha,
+      checks: { shape: "passed", store_binding: "passed", allocation: "failed" },
+    },
+    evidence_refs: refs,
+  });
+  assert.equal(failedNorm.ok, true);
+  assert.equal(failedNorm.verdict, "failed");
+  assert.deepEqual((failedNorm.receipt as Record<string, unknown>).falsification_refs, ["check:allocation"]);
+  const failedReceipt = failedNorm.receipt as unknown as VerifierScopeReceipt;
+  const failedEvidence = new Map(
+    (failedNorm.evidence_records as unknown as VerifiedScopeEvidence[]).map(item => [item.ref, item]),
+  );
+  assert.deepEqual(
+    recommendVerifiedClose(
+      { identity, receipt_ref: refs.receipt_ref, overlap: "low", open_obligations: false },
+      {
+        readReceipt: ref => (ref === refs.receipt_ref ? failedReceipt : undefined),
+        readEvidence: ref => failedEvidence.get(ref),
+      },
+    ),
+    { action: "KeepRaw", counterexample_ref: refs.counterexample_ref },
+  );
+
+  // 3. Atomic verifier tree rejects unavailable checks, candidate_sha mismatch, and provider_unavailable
+  const unavailableCheck = normalizeExternalVerifierScopeReceipt({
+    identity,
+    provider_result: {
+      ok: true,
+      accepted: true,
+      candidate_sha: identity.candidate_sha,
+      checks: { shape: "passed", store_binding: "unavailable" },
+    },
+    evidence_refs: refs,
+  });
+  assert.equal(unavailableCheck.verdict, "unknown");
+  assert.equal(unavailableCheck.reason, "incomplete_verifier_checks");
+
+  const shaMismatch = normalizeExternalVerifierScopeReceipt({
+    identity,
+    provider_result: {
+      ok: true,
+      accepted: true,
+      candidate_sha: "sha256:" + "f".repeat(64),
+      checks: { shape: "passed" },
+    },
+    evidence_refs: refs,
+  });
+  assert.equal(shaMismatch.verdict, "unknown");
+  assert.equal(shaMismatch.reason, "candidate_sha_mismatch");
+
+  const providerErr = normalizeExternalVerifierScopeReceipt({
+    identity,
+    provider_result: { ok: false, error: "store_binding_unavailable" },
+    evidence_refs: refs,
+  });
+  assert.equal(providerErr.verdict, "unknown");
+  assert.equal(providerErr.reason, "provider_unavailable");
+});
+
+test("evaluate and validateReplayed enforce live file readability when summary disappears before delivery", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loopx-vg-live-readback-"));
+  try {
+    const receiptPath = join(dir, "receipt.json");
+    const oraclePath = join(dir, "oracle.json");
+    const sourcePath = join(dir, "raw-source.json");
+    const summaryPath = join(dir, "summary.md");
+    for (const p of [receiptPath, oraclePath, sourcePath, summaryPath]) {
+      writeFileSync(p, "{\"ok\":true}\n", "utf8");
+    }
+    const id = {
+      goal_id: "goal_live_1",
+      todo_id: "todo_live_1",
+      parent_epoch_ref: "epoch-live-1",
+      child_scope_ref: "scope:live:1",
+      candidate_sha: "sha256:" + "d".repeat(64),
+      acceptance_digest: "a".repeat(64),
+      verifier_version: "verifier:live:v1",
+    };
+    const gate = {
+      enabled: true,
+      identity: id,
+      receipt_ref: receiptPath,
+      overlap: "low",
+      open_obligations: false,
+      receipt: {
+        identity: id,
+        oracle_evidence_ref: oraclePath,
+        source_ref: sourcePath,
+        falsification_refs: [],
+        verdict: "passed",
+        summary_ref: summaryPath,
+      },
+      evidence_records: [
+        { ref: oraclePath, role: "oracle_evidence", identity: id },
+        { ref: sourcePath, role: "source", identity: id },
+        { ref: summaryPath, role: "summary", identity: id },
+      ],
+    };
+
+    const evalOk = evaluateSemanticUnitVerifierGate(gate, {
+      todo_id: "todo_live_1",
+      context_epoch: "epoch-live-1",
+      goal_id: "goal_live_1",
+      has_open_obligations: false,
+    });
+    assert.equal(evalOk.passed, true);
+    assert.equal(evalOk.outcome?.action, "FoldToReceipt");
+
+    const cachedFold = {
+      operator: "FoldToReceipt",
+      todo_id: "todo_live_1",
+      context_epoch: "epoch-live-1",
+      verifier_gate: evalOk.outcome,
+    };
+    const beforeDelete = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_live_1",
+        context_epoch: "epoch-live-1",
+        goal_id: "goal_live_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(beforeDelete.valid, true);
+
+    rmSync(summaryPath);
+    const afterDelete = validateReplayedSemanticUnitVerifierGate({
+      cached_fold: cachedFold,
+      verifier_gate: { enabled: true },
+      context: {
+        todo_id: "todo_live_1",
+        context_epoch: "epoch-live-1",
+        goal_id: "goal_live_1",
+        has_open_obligations: false,
+      },
+      mode: "next_turn_projection",
+    });
+    assert.equal(afterDelete.valid, false);
+    assert.equal(afterDelete.fallback_reason, "missing_verifier_evidence");
+    assert.equal(afterDelete.outcome?.action, "KeepRaw");
+    assert.equal(afterDelete.outcome?.summary_ref, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
