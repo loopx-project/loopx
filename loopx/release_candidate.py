@@ -309,9 +309,9 @@ def collect_companion_distribution_diagnostics(
     runtime_identity: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Inspect installed optional companion wheels for standalone loopx-core."""
-    from importlib.util import find_spec
+    from .python_install_owner import inspect_cli_compatibility_distribution, monolithic_cli_available
 
-    if find_spec("loopx.cli") is not None:
+    if monolithic_cli_available():
         return [], [], None
     try:
         installed = installed_loopx_distribution(distribution)
@@ -333,6 +333,7 @@ def collect_companion_distribution_diagnostics(
         inspect_pull_request_review_distribution,
         inspect_issue_fix_workflow_distribution,
         inspect_research_workflow_distribution,
+        inspect_cli_compatibility_distribution,
     )
     companions = [
         item
@@ -351,6 +352,7 @@ def collect_companion_distribution_diagnostics(
                     *item["missing_resources"],
                     *item["unowned_modules"],
                     *item["unowned_resources"],
+                    *item.get("unavailable_dependencies", ()),
                 ]
                 summary = (
                     f"{item['distribution']}=={item['version']} "

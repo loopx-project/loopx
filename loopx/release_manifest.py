@@ -11,9 +11,8 @@ from typing import Any
 from . import __version__
 from .doctor_git import GitSourceState, git_source_metadata
 from .python_install_owner import (
-    BENCHMARK_TOOLKIT_DISTRIBUTION,
-    RESEARCH_DISTRIBUTION,
-    WORKSPACE_DISTRIBUTION,
+    CLI_COMPAT_DISTRIBUTION,
+    CORE_RUNTIME_COMPANION_DISTRIBUTIONS,
     distribution_recorded_files,
     installed_loopx_distribution,
     is_distribution_artifact,
@@ -314,14 +313,7 @@ def release_runtime_identity(release_root: Path | None = None) -> dict[str, str 
     return identity
 
 
-_CORE_COMPANION_DISTRIBUTIONS = (
-    WORKSPACE_DISTRIBUTION,
-    BENCHMARK_TOOLKIT_DISTRIBUTION,
-    "loopx-capability-agent-turn-recall",
-    "loopx-capability-pull-request-review",
-    "loopx-capability-issue-fix",
-    RESEARCH_DISTRIBUTION,
-)
+_CORE_COMPANION_DISTRIBUTIONS = (*CORE_RUNTIME_COMPANION_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION)
 
 
 def _owned_runtime_files(installed: Distribution) -> dict[str, Path]:

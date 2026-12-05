@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -899,7 +898,9 @@ def _selected_goal_capability_route(
 def _goal_issue_fix_commands(
     *, capability_route: str | None, cli_bin: str, goal_id: str, agent_id: str = "<agent-id>",
 ) -> dict[str, str]:
-    if capability_route is None and find_spec("loopx.cli") is None:
+    from .python_install_owner import monolithic_cli_available
+
+    if capability_route is None and not monolithic_cli_available():
         return {}
     return build_issue_fix_goal_command_templates(cli_bin=cli_bin, goal_id=goal_id, agent_id=agent_id)
 
