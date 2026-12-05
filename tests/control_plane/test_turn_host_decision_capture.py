@@ -84,6 +84,30 @@ def _pending_goal_contract(original):
     return contract, build_turn_envelope(contract)
 
 
+def test_staged_turn_capture_binds_exact_bytes_before_publication(complete_host_request, tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    if not private_capture_supported():
+        pytest.skip("private byte-bound readers are unavailable")
+    _, original = complete_host_request
+    plan = build_loopx_turn_plan(original,
+        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="staged-byte-digest")
+    staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "verified.json",
+        decision=original, existing_journal=False)
+    digest = staged.plan["detail_ref"]["captured_decision"]["sha256"]
+    assert not staged.path.exists()
+    assert staged.publish() == staged.plan
+    assert hashlib.sha256(staged.path.read_bytes()).hexdigest() == digest
+
+    changed = stage_turn_decision_capture(plan, journal_path=tmp_path / "changed.json",
+        decision=original, existing_journal=False)
+    changed.observation["goal_id"] = "changed-fixture-goal"
+    with pytest.raises(ValueError, match="capture bytes changed before publication"):
+        changed.publish()
+    assert not changed.path.exists()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("sandbox", ["workspace-write", "danger-full-access"])
 def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
@@ -174,13 +198,9 @@ def test_generic_dispatch_checks_complete_goal_before_host(
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     request, original = complete_host_request
-    if mode == "pending_goal":
-        contract, envelope = _pending_goal_contract(original)
-    else:
-        contract, envelope = original, request["turn_envelope"]
-    plan = build_loopx_turn_plan(envelope, host="generic-cli", execution_mode="isolated-headless",
-        turn_instance_id="generic-goal-interlock",
-        **({} if mode == "historical" else {"work_contract": contract}))
+    contract = _pending_goal_contract(original)[0] if mode == "pending_goal" else original
+    plan = build_loopx_turn_plan(request["turn_envelope"] if mode == "historical" else contract,
+        host="generic-cli", execution_mode="isolated-headless", turn_instance_id="generic-goal-interlock")
     assert plan["route"]["would_invoke_host"] is True
     runtime = tmp_path / "generic-runtime"
     scope = {"runtime_root": str(runtime), "goal_id": original["goal_id"],
@@ -255,7 +275,7 @@ def test_staged_capture_rechecks_aliased_plan_guards_before_effects(
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
     request, original = complete_host_request
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+    plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-alias-guards")
     runtime = tmp_path / "staged-alias-runtime"
@@ -315,7 +335,7 @@ def test_staged_capture_rechecks_source_and_header_before_effects(
 
     request, original = complete_host_request
     original = deepcopy(original)
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+    plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-source-guards")
     captures = []
@@ -361,7 +381,7 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
     request, original = complete_host_request
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+    plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-bridge-failure")
     original_carrier = json.dumps(plan, ensure_ascii=False)
@@ -403,7 +423,10 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
             spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
             decision_capture_payload=original, require_decision_capture=True)
     assert refused.value.diagnostic_code == "node_unavailable"
-    assert str(refused.value) == "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH"
+    assert str(refused.value) == (
+        "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH "
+        "or in the current Python environment's scripts directory"
+    )
     assert len(probes) == (2 if optional_context else 1)
     assert len(operations) == len(probes)
     if optional_context:
@@ -437,8 +460,8 @@ def test_staged_dispatch_preserves_complete_request_values(
     ]}
     contract = turn_envelope.compose_turn_decision(source)
     envelope = turn_envelope.build_turn_envelope(contract)
-    plan = build_loopx_turn_plan(envelope, host="generic-cli", execution_mode="isolated-headless",
-        turn_instance_id="staged-request-values", **({"work_contract": contract} if current else {}))
+    plan = build_loopx_turn_plan(contract if current else envelope, host="generic-cli",
+        execution_mode="isolated-headless", turn_instance_id="staged-request-values")
     if not current:
         # Retain the published transitional adapter decoder as a control.
         plan["work_contract"] = contract
@@ -509,7 +532,7 @@ def test_staged_capture_preserves_bridge_transport_failure(
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
 
     request, original = complete_host_request
-    plan = build_loopx_turn_plan(request["turn_envelope"], work_contract=original,
+    plan = build_loopx_turn_plan(original,
         host="generic-cli", execution_mode="isolated-headless",
         turn_instance_id="staged-transport-failure")
     original_carrier = json.dumps(plan, ensure_ascii=False)
@@ -608,6 +631,43 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
     assert terminal is None and result["result_kind"] == "replan_required"
     assert "typed_result" in phases and not effects["host_invoked"]
     assert saved and "host_attempt_count" not in journal
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("second_id", ["session-fixture-0001", "different-native-session"])
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, second_id):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(), state_path=state, item_limit=None)
+    initialize_canonical_authority(runtime, fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=fixture.GOAL_ID, handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
+    executable = fixture._write_fake_codex(tmp_path)
+    result_line = "output_path = pathlib.Path("
+    source = executable.read_text().replace(result_line,
+        f'print(json.dumps({{"type":"thread.started","thread_id":{second_id!r}}}), flush=True)\n' + result_line,
+        1)
+    executable.write_text(source)
+    expected_marker = fixture._marker_value(1)
+    argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
+        codex_bin=executable, model=None, timeout_seconds=20,
+        expected_marker=expected_marker, turn_instance_id="native-session-authority")
+    code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
+    assert fixture._marker_matches(workspace, expected_marker)
+    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    if second_id == "session-fixture-0001":
+        assert code == 0 and result["status"] == "committed", result
+        assert len(bindings) == 1
+        assert json.loads(bindings[0].read_bytes())["session_id"] == second_id
+        assert fixture._quota_spend_count(runtime) == 1
+    else:
+        assert code == 1 and result["status"] == "failed", result
+        assert result["reason"] == "codex_cli_session_identity_unconfirmed"
+        assert not bindings
+        assert result["effects"]["state_written"] is False
+        assert fixture._quota_spend_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1846,7 +1906,7 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         envelope = build_turn_envelope(contract)
         kwargs = dict(host="codex-cli", execution_mode="isolated-headless", turn_instance_id="planning-parity")
         historical = build_loopx_turn_plan(envelope, **kwargs)
-        complete = build_loopx_turn_plan(envelope, work_contract=contract, **kwargs)
+        complete = build_loopx_turn_plan(contract, **kwargs)
         expected = {**historical, "schema_version": "loopx_turn_plan_v1", "work_contract": contract,
                     "source_decision_hash": envelope["action_signature"]["source_decision_hash"],
                     "boundary": {k: v for k, v in historical["boundary"].items() if k != "preserves_turn_envelope"}}
@@ -1873,15 +1933,16 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         assert reconcile_failed_turn_session_request(recovered, session_binding=binding) == recovered
         for bad in (None, {**contract, "reason": "changed source"},
                     {**contract, "schema_version": "unsupported_fixture_version"}):
-            with pytest.raises(RuntimeError):
-                build_loopx_turn_plan(envelope, work_contract=bad, **kwargs)
+            if bad is not None:
+                with pytest.raises(RuntimeError):
+                    build_loopx_turn_plan(bad, **kwargs)
             for previous in (recovery, recovered):
                 with pytest.raises(FailedTurnSessionRecoveryError, match="complete Turn"):
                     reconcile_failed_turn_session_request({**previous, "work_contract": bad}, session_binding=binding)
         altered = deepcopy(envelope)
         altered["agent_id"] = "wrong-agent"
-        with pytest.raises(RuntimeError):
-            build_loopx_turn_plan(altered, work_contract=contract, **kwargs)
+        with pytest.raises(FailedTurnSessionRecoveryError, match="complete Turn"):
+            reconcile_failed_turn_session_request({**recovery, "turn_envelope": altered}, session_binding=binding)
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
 
 
@@ -1912,7 +1973,7 @@ def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_req
     kwargs = dict(host="codex-cli", execution_mode="isolated-headless", session_scope="agent",
                   turn_instance_id="fixture.replan")
     historical = build_loopx_turn_plan(envelope, **kwargs)
-    plan = build_loopx_turn_plan(envelope, work_contract=contract, **kwargs)
+    plan = build_loopx_turn_plan(contract, **kwargs)
     expected = {**historical, "schema_version": "loopx_turn_plan_v1", "work_contract": contract,
                 "source_decision_hash": envelope["action_signature"]["source_decision_hash"],
                 "boundary": {k: v for k, v in historical["boundary"].items() if k != "preserves_turn_envelope"}}
@@ -1923,7 +1984,7 @@ def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_req
     binding = {"schema_version": "loopx_turn_session_binding_v0", "goal_id": goal, "agent_id": agent,
                "host_session_id": "fixture-session"}
     assert reconcile_failed_turn_session_request(plan, session_binding=binding)["session"]["action"] == "resume"
-    wrong_turn = build_loopx_turn_plan(envelope, work_contract=contract, **{**kwargs, "turn_instance_id": "other"})
+    wrong_turn = build_loopx_turn_plan(contract, **{**kwargs, "turn_instance_id": "other"})
     assert wrong_turn["route"]["would_invoke_host"] is False
     assert not any(wrong_turn["effects"].values())
 
@@ -1963,8 +2024,6 @@ def test_complete_plan_rejects_rehashed_adapter_decision_drift(complete_host_req
         digest = 'sha256:' + sha256(json.dumps(turn_envelope_action_signature_document(changed),
             sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
         changed['action_signature'].update(source_hash=digest, envelope_hash=digest, matches=True)
-        with pytest.raises(RuntimeError, match='projection differs'):
-            build_loopx_turn_plan(changed, work_contract=contract, **options)
         malformed = {**plan, 'turn_envelope': changed}
         with pytest.raises(RuntimeError, match='projection differs'):
             run_loopx_turn_once(malformed, project=tmp_path, runtime_root=tmp_path / 'rejected',

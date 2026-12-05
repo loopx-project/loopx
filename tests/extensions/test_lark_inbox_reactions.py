@@ -556,6 +556,7 @@ class ReplyRunner:
         if "+messages-mget" in call:
             message: dict[str, Any] = {
                 "message_id": "om_reply_fixture",
+                "chat_id": "oc_project_review",
                 "content": (
                     self.readback_text
                     if self.readback_text is not None

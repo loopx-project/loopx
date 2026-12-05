@@ -1261,6 +1261,87 @@ def test_merge_readiness_uses_latest_check_attempt_per_workflow_job() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("scenario", "replaced"),
+    [
+        ("successful_replacement", True),
+        ("other_event", False),
+        ("competing_latest_suites", False),
+        ("newer_without_jobs", False),
+        ("incomplete_suites", False),
+        ("changed_head", False),
+        ("partial_graphql_response", False),
+        ("api_unavailable", False),
+    ],
+)
+def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
+    monkeypatch, scenario, replaced
+) -> None:
+    pr = _merge_ready_pr()
+
+    def check(name, job_id, conclusion, started_at):
+        return {
+            "__typename": "CheckRun", "name": name, "workflowName": "Qualification",
+            "detailsUrl": f"https://github.com/owner/repo/actions/runs/5/job/{job_id}",
+            "status": "COMPLETED", "conclusion": conclusion, "startedAt": started_at,
+        }
+
+    old_at = "2026-09-09T11:00:00Z"
+    new_at = "2026-09-09T11:05:00Z"
+    old = check("typescript-core (${{ matrix.shard }}/3)", 71, "CANCELLED", old_at)
+    new = check("typescript-core (1/3)", 82, "SUCCESS", new_at)
+    pr["statusCheckRollup"] = [old, new]
+
+    def suite(suite_id, created_at, conclusion, *, event="pull_request", state="COMPLETED"):
+        return {
+            "databaseId": suite_id, "app": {"slug": "github-actions"},
+            "status": state, "conclusion": conclusion,
+            "workflowRun": {
+                "createdAt": created_at, "event": event, "workflow": {"databaseId": 24},
+            },
+        }
+
+    event = "push" if scenario == "other_event" else "pull_request"
+    suites = [suite(11, old_at, "CANCELLED"), suite(12, new_at, "SUCCESS", event=event)]
+    if scenario == "newer_without_jobs":
+        suites.append(suite(13, "2026-09-09T11:06:00Z", None, state="QUEUED"))
+    if scenario == "competing_latest_suites":
+        suites.append(suite(13, new_at, "FAILURE"))
+    commit = {
+        "oid": HEAD_2 if scenario == "changed_head" else HEAD_1,
+        "checkSuites": {"pageInfo": {"hasNextPage": scenario == "incomplete_suites"}, "nodes": suites},
+        "statusCheckRollup": {
+            "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {**old, "checkSuite": {"databaseId": 11}},
+                {**new, "checkSuite": {"databaseId": 12}},
+            ]},
+        },
+    }
+    response = {"data": {"repository": {"pullRequest": {"headRef": {"target": commit}}}}}
+    if scenario == "partial_graphql_response":
+        response["errors"] = [{"message": "Incomplete workflow evidence"}]
+
+    def fake_github(args, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return pr
+        assert args[:2] == ["api", "graphql"] and "number=4110" in args
+        if scenario == "api_unavailable":
+            raise OSError("GitHub check-suite metadata unavailable")
+        return response
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", fake_github)
+    received = merge_readiness_module.fetch_github_pull_request(repo="owner/repo", number=4110)
+    readiness = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=received, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(), source="fixture",
+    )
+
+    assert readiness["ready"] is replaced, readiness
+    assert readiness["checks"]["raw_total"] == 2
+    assert readiness["checks"]["superseded"] == int(replaced)
+    assert readiness["checks"]["failures"] == ([] if replaced else [old["name"]])
+
+
 def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     pr = _merge_ready_pr()
     pr["statusCheckRollup"] = [
@@ -1304,6 +1385,61 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     assert {"status_checks_failed", "status_checks_pending"}.issubset(
         blocked["blocking_reasons"]
     )
+
+
+@pytest.mark.parametrize(
+    ("old_label", "old_conclusion", "new_label"),
+    [
+        pytest.param("checks (${{ matrix.shard }}/1)", "CANCELLED", "checks (1/1)", id="cancelled-placeholder"),
+        pytest.param("checks (1/1)", "FAILURE", "checks (1/1)", id="same-label-different-job"),
+        pytest.param("checks (1/1)", "FAILURE", "Checks (1/1)", id="different-label-case"),
+        pytest.param(None, None, "checks (1/1)", id="all-checks-successful"),
+    ],
+)
+def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, old_label: str | None,
+    old_conclusion: str | None, new_label: str,
+) -> None:
+    pr = _merge_ready_pr()
+    newer = {
+        "__typename": "CheckRun", "workflowName": "CI",
+        "name": new_label, "status": "COMPLETED", "conclusion": "SUCCESS",
+        "startedAt": "2026-09-09T11:05:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1002",
+    }
+    checks = [newer]
+    if old_label is not None:
+        checks.insert(0, dict(
+            newer, name=old_label, conclusion=old_conclusion, startedAt="2026-09-09T11:00:00Z",
+            detailsUrl="https://github.com/owner/repo/actions/runs/101/job/1001",
+        ))
+    pr["statusCheckRollup"] = checks
+
+    def github(args, *, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return dict(pr)
+        assert args[:2] == ["api", "graphql"], args
+        return {}  # The provider did not supply complete suite provenance.
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
+    monkeypatch.setattr(
+        pr_review_cli_module, "fetch_github_review_thread_summary", lambda **_: _complete_review_threads(),
+    )
+    out: list[dict[str, object]] = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(goal_id=None),
+        runtime_root=tmp_path,
+        registry_path=_goal_registry(tmp_path),
+        output_format=lambda _args: "json",
+        print_payload=_capture_payload(out),
+    )
+
+    ready = old_label is None
+    assert result == (0 if ready else 1)
+    assert out[0]["ready"] is ready
+    assert out[0]["checks"]["superseded"] == 0
+    assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
 
 
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
