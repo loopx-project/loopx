@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from .file_discovery_backlog import (
     QuotaBacklogObservationCache as QuotaBacklogObservationCache,
@@ -323,3 +323,127 @@ def _project_user_message_hint(message: Mapping[str, object]) -> dict[str, objec
         for key in ("role", "turn_id", "text", "origin", "created_at")
         if key in message
     }
+
+
+def _project_selection_target(_path: Path, row: Mapping[str, object]) -> dict[str, object]:
+    """Retain only agent-selection metadata so unchanged ordinary requests are not reparsed."""
+    if not row.get("selection_recorded"):
+        return {}
+    source = row.get("source")
+    source_ref = source.get("source_ref") if isinstance(source, Mapping) else None
+    return {
+        "binding_id": row.get("binding_id"),
+        "source_ref": source_ref,
+        "selection_recorded": True,
+        "selection_order": row.get("selection_order", 0),
+        "selection_target": row.get("selection_target"),
+    }
+
+
+def selection_rows_from_discovery(
+    owner: Any, *, default_pending: object, read_json: Callable[[Path], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Read agent-selection rows via FileChatDiscovery while honoring monkeypatched pending()."""
+    if getattr(type(owner), "pending", None) is not default_pending:
+        return [
+            {
+                "binding_id": item.get("binding_id"),
+                "source_ref": (item.get("source") or {}).get("source_ref"),
+                "selection_recorded": True,
+                "selection_order": item.get("selection_order", 0),
+                "selection_target": item.get("selection_target"),
+            }
+            for item in owner.pending()
+            if item.get("selection_recorded")
+        ]
+    discovery = getattr(owner, "_selection_discovery", None)
+    if discovery is None:
+        discovery = FileChatDiscovery()
+        owner._selection_discovery = discovery
+    return [
+        item
+        for _, item in discovery.rows(
+            owner.root, owner._request_paths(), read=read_json, project=_project_selection_target,
+        )
+        if item.get("selection_recorded")
+    ]
+
+
+def latest_selection_target_from_discovery(
+    owner: Any, binding_id: str, source_ref: str, *, default_pending: object, read_json: Callable[[Path], dict[str, Any]],
+) -> dict[str, Any] | None:
+    choices = [
+        item for item in selection_rows_from_discovery(owner, default_pending=default_pending, read_json=read_json)
+        if item.get("binding_id") == binding_id and item.get("source_ref") == source_ref
+    ]
+    return max(choices, key=lambda item: item.get("selection_order", 0)).get("selection_target") if choices else None
+
+
+def cached_external_conversations(cls: type[Any], controller: Any) -> Any:
+    """Reuse one controller-scoped discovery cache across Turn reads without mutating stubs."""
+    expected_root = controller.store.root / "external-requests"
+    expected_bindings = controller.project_contexts.conversation_bindings
+    cached = getattr(controller, "_cached_external_conversations", None)
+    if (
+        cached is not None
+        and type(cached) is cls
+        and cached.controller is controller
+        and cached.root == expected_root
+        and cached.bindings is expected_bindings
+    ):
+        return cached
+    instance = cls(controller)
+    try:
+        controller._cached_external_conversations = instance
+    except (AttributeError, TypeError):
+        pass
+    return instance
+
+
+def resolve_fresh_steward_flexible_allocation(
+    controller: Any, binding: Mapping[str, Any], source: Mapping[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Select the flexible primary endpoint before opening a brand-new owner Steward Session."""
+    fallback = str(binding["executor_endpoint_id"])
+    if (
+        binding.get("context_kind") != "steward"
+        or binding.get("audience", "owner") == "group"
+        or source.get("private_human_message") is not True
+        or fallback not in {"antigravity", "codex"}
+    ):
+        return fallback, None
+    from ...chat_manager import (
+        manager_executor_allocation,
+        operator_credential_resolution,
+        steward_machine_defaults,
+    )
+
+    defaults = steward_machine_defaults(controller)
+    primary = str((defaults or {}).get("executor_endpoint") or "")
+    eligible = (defaults or {}).get("eligible_endpoints")
+    if (
+        not defaults
+        or defaults.get("status") != "ready"
+        or defaults.get("source") != "machine_configuration"
+        or defaults.get("selection_policy") != "flexible"
+        or primary not in {"antigravity", "codex"}
+        or primary == fallback
+        or not isinstance(eligible, list)
+        or set(eligible) != {"antigravity", "codex"}
+    ):
+        return fallback, None
+    allocation = manager_executor_allocation(
+        controller,
+        machine_defaults=defaults,
+        environ=operator_credential_resolution(controller)["environ"],
+    )
+    if (
+        allocation.get("available") is True
+        and allocation.get("selection_policy") == "flexible"
+        and allocation.get("allocation_reason") == "flexible_primary_available"
+        and allocation.get("executor_endpoint_source") == "flexible_pool"
+        and allocation.get("configured_endpoint") == primary
+        and allocation.get("executor_endpoint") == primary
+    ):
+        return primary, dict(allocation)
+    return fallback, None

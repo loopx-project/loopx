@@ -420,7 +420,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     if scope.get("bound_steward") is True and isinstance(context.get("bound_steward"), dict):
         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
         from ..capabilities.native_chat.steward_managed_mode import bound_steward_managed_monitors
-        context["bound_steward"]["executions"] = ChatExternalConversations(controller).commission_evidence(session)
+        context["bound_steward"]["executions"] = ChatExternalConversations.for_controller(controller).commission_evidence(session)
         managed_steward = bound_steward_managed_monitors(controller, session)
         if managed_steward is not None:
             context["bound_steward"]["managed_steward"] = managed_steward
@@ -559,7 +559,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
         else:
             adapter._steward_report_reader = inspection.read
     from ..capabilities.native_chat.external_conversations import ChatExternalConversations
-    recovery = ChatExternalConversations(controller).recovery_context(
+    recovery = ChatExternalConversations.for_controller(controller).recovery_context(
         session, controller.store.load_turn(session_id, turn_id) or {}) if scope.get("bound_steward") else None
     if recovery is not None:
         context["request_recovery"] = recovery
