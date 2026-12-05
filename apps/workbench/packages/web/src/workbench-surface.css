@@ -476,31 +476,31 @@
   font-weight: 550;
 }
 
-/* Quiet workspace dot selector */
+/* Workspace strip: one quiet row under the chat / loop toggle. Real projects only, never a
+   second line; whatever does not fit waits behind a small "+N" menu. */
 .sidebar-ws-block {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-}
-
-.sidebar-ws-heading {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--faint);
-  padding: 0 2px;
+  gap: 0;
+  min-width: 0;
 }
 
 .sidebar-ws-strip {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px 6px;
+  gap: 2px;
+  min-width: 0;
+  height: 26px;
 }
 
 .sidebar-ws-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 92px;
   padding: 2px 7px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -509,8 +509,22 @@
   font: inherit;
   font-size: 11.5px;
   font-weight: 450;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.sidebar-ws-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* "All" never shrinks away: it is the way back to everything. */
+.sidebar-ws-chip:first-child {
+  flex: none;
+  max-width: none;
 }
 
 .sidebar-ws-chip:hover {
@@ -532,10 +546,28 @@
   flex: none;
 }
 
-.sidebar-ws-dot.dot-0 { background: #c7937a; }
-.sidebar-ws-dot.dot-1 { background: #8f9ab0; }
-.sidebar-ws-dot.dot-2 { background: #8aa896; }
-.sidebar-ws-dot.dot-3 { background: #a895b8; }
+.sidebar-ws-dot.is-waiting {
+  background: var(--wb-amber-dot);
+}
+
+.sidebar-ws-dot.is-running {
+  background: var(--wb-accent);
+  animation: wb-dot-breathe 2.2s ease-in-out infinite;
+}
+
+.sidebar-ws-chip.sidebar-ws-more {
+  flex: none;
+  max-width: none;
+  margin-left: auto;
+  gap: 2px;
+  padding: 2px 5px 2px 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-ws-chip.sidebar-ws-more.on {
+  color: var(--text);
+  background: var(--hover);
+}
 
 .thread-group {
   border-top: none !important;

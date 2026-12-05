@@ -3815,6 +3815,7 @@ export const ja: Messages = {
   'mainConv.dock.alreadyHandled': 'この承認は既に他所で処理されました。状態を更新しました。',
   'sidebar.workspaces': 'ワークスペース',
   'sidebar.workspacesAll': 'すべて',
+  'sidebar.workspacesMore': (count: number) => `他 ${count} 件のワークスペース`,
   'sidebar.statusPendingShort': '確認待ち',
   'sidebar.statusRunningShort': '実行中',
   'sidebar.modeChat': '会話',

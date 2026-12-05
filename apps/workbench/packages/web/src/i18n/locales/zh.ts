@@ -3817,6 +3817,7 @@ export const zh = {
   'mainConv.dock.alreadyHandled': '该审核已在其他入口处理，已刷新状态。',
   'sidebar.workspaces': '工作区',
   'sidebar.workspacesAll': '全部',
+  'sidebar.workspacesMore': (count: number) => `还有 ${count} 个工作区`,
   'sidebar.statusPendingShort': '待确认',
   'sidebar.statusRunningShort': '运行中',
   'sidebar.modeChat': '对话',

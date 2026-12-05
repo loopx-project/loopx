@@ -144,6 +144,114 @@ export interface SidebarStatusPartition {
   rest: Thread[];
 }
 
+/** One project folder in the sidebar's workspace strip. */
+export interface WorkspaceChip {
+  /** The directory, as the filter stores it. */
+  key: string;
+  label: string;
+  /** A folder worth a place in the row; false for scratch, task worktrees and hidden or hash-named folders. */
+  primary: boolean;
+  /** Something under this folder waits for the person. */
+  waiting: boolean;
+  /** Something under this folder runs right now. */
+  running: boolean;
+  /** Sessions in the folder, newest first. */
+  count: number;
+  /** The newest session's time, for ordering. */
+  latest: string;
+}
+
+const HIDDEN_OR_HASH_FOLDER = /(^|\/)\.[^/]+|^[0-9a-f-]{16,}$/i;
+const TEMP_FOLDER = /^(tmp|temp|workdir|\.tmp)$|^[^/]*-probe$|^\/tmp\b|^\/var\/tmp\b/i;
+const TASK_WORKTREE_FOLDER = /^task-todo_/i;
+
+/**
+ * Whether a folder is a real project or the kind of directory sessions accrue in by accident:
+ * hidden folders (settings folders especially), temp folders, per-task worktrees and hash-named
+ * folders. The person's own directory is a real project wherever it sits.
+ */
+export function isSecondaryWorkspace(cwd: string, personalDirectory?: string | null): boolean {
+  if (personalDirectory && cwd === personalDirectory) return false;
+  const name = folderName(cwd);
+  if (HIDDEN_OR_HASH_FOLDER.test(name) || TASK_WORKTREE_FOLDER.test(name)) return true;
+  const segments = cwd.split('/').filter(Boolean);
+  return TEMP_FOLDER.test(name) || segments.some((part) => TEMP_FOLDER.test(part));
+}
+
+/**
+ * The workspace strip's folders: one chip per project root among the active rows, real projects
+ * first. A folder with something waiting comes before one with something running, which comes
+ * before one with a conversation started here, which comes before one with the most or the
+ * newest sessions. Folders that are only noise keep their place at the end of that order.
+ */
+export function buildWorkspaceChips(
+  rows: Thread[],
+  opts: { personalDirectory?: string | null; label: (cwd: string) => string; needsYouGoals?: ReadonlySet<string>; members?: ReadonlyMap<string, Thread[]> },
+): WorkspaceChip[] {
+  const fold = (cwd: string) => (cwd.replace(/\/+$/, '') || '/');
+  const stats = new Map<string, { count: number; latest: string; waiting: boolean; running: boolean; native: boolean }>();
+  for (const thread of rows) {
+    if (thread.doneAt || thread.scratch) continue;
+    const cwd = projectDir(thread).cwd;
+    if (!cwd) continue;
+    const key = fold(cwd);
+    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
+    const childList = opts.members?.get(thread.id) ?? [];
+    const waiting = Boolean(thread.waiting || (goalId && opts.needsYouGoals?.has(goalId)) || childList.some((c) => c.waiting));
+    const running = !waiting && Boolean(thread.status === 'running' || childList.some((c) => c.status === 'running'));
+    const at = thread.updatedAt || thread.createdAt || '';
+    const prev = stats.get(key);
+    if (!prev) {
+      stats.set(key, { count: 1, latest: at, waiting, running, native: !thread.external });
+      continue;
+    }
+    prev.count += 1;
+    if (at > prev.latest) prev.latest = at;
+    prev.waiting ||= waiting;
+    prev.running ||= running;
+    prev.native ||= !thread.external;
+  }
+  const rank = (s: { waiting: boolean; running: boolean; native: boolean; count: number; latest: string }) =>
+    (s.waiting ? 3 : s.running ? 2 : s.native ? 1 : 0);
+  return [...stats.entries()]
+    .map(([key, s]) => ({
+      key,
+      label: opts.label(key),
+      primary: !isSecondaryWorkspace(key, opts.personalDirectory),
+      waiting: s.waiting,
+      running: s.running,
+      count: s.count,
+      latest: s.latest,
+    }))
+    .sort((a, b) => {
+      if (a.primary !== b.primary) return a.primary ? -1 : 1;
+      const ra = rank(stats.get(a.key)!), rb = rank(stats.get(b.key)!);
+      if (ra !== rb) return rb - ra;
+      if (a.count !== b.count) return b.count - a.count;
+      return a.latest < b.latest ? 1 : a.latest > b.latest ? -1 : a.key.localeCompare(b.key);
+    });
+}
+
+/**
+ * Which chips the single row shows: "All" is always first (the caller draws it), then up to
+ * `slots` primary folders. A folder picked from the overflow menu that would not fit gets one
+ * of those places, so the current filter is always on screen; it goes to the front of the row.
+ */
+export function visibleWorkspaceChips(chips: WorkspaceChip[], activeKey: string | null, slots: number): WorkspaceChip[] {
+  const primaries = chips.filter((c) => c.primary);
+  const active = activeKey ? chips.find((c) => c.key === activeKey) ?? null : null;
+  const out: WorkspaceChip[] = [];
+  if (active && !primaries.slice(0, Math.max(slots, 0)).some((c) => c.key === active.key)) {
+    out.push(active);
+    primaries.splice(primaries.findIndex((c) => c.key === active.key), 1);
+  }
+  for (const chip of primaries) {
+    if (out.length >= slots) break;
+    out.push(chip);
+  }
+  return out;
+}
+
 /**
  * Splits active (non-done) threads into real-data urgent status buckets ("needs you" / "in progress")
  * and settled threads (which remain grouped under pins, sections, projects, scratch and done).
