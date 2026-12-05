@@ -20,6 +20,7 @@ import { CircleAlert, Moon, RefreshCw, Sun } from "lucide-react";
 import type { DigestAttentionSummary } from "../../../../../loopx/control_plane/presentation/goal_workspace_digest.js";
 import { hasGoalFailureStatus } from "../../../../../loopx/control_plane/presentation/goal_failure_status.js";
 
+import { getOarRuntimeConfigForm } from "../data/oar-observe";
 import { clearedResearchSearch, dashboardRoute } from "../router";
 import {
   QueueItem,
@@ -1849,6 +1850,10 @@ function PersonalGoalHome({
         if (cancelled) return;
         const latest = currentChannelSession(history, selectedAgent.agentId);
         latestDiscoveredSessionId = latest?.session_id ?? null;
+        // A creation form configures the first open. Existing conversations
+        // still resume through their normal channel and retain their settings.
+        if (!latest && (targetContext.kind === "goal" || targetContext.kind === "project")
+          && selectedAgent.adapterKind === "oar_runtime" && getOarRuntimeConfigForm(selectedAgent.agentId)) return;
         if (latest) recordSessionAdmission(targetContextId, latest);
         if (latest && !latest.resumable) {
           newSessionRequired.current.add(sessionKey);
@@ -2091,7 +2096,7 @@ function PersonalGoalHome({
       retireRecoveryObservation?.();
       window.clearTimeout(handoffRetryTimer);
     };
-  }, [conversationHistory.connectionKey, contextId, model.goals[0]?.goalId, readOnly, appEntryBlocked, mayRecoverConversation, selectedGoal?.goalId, selectedAgent.agentId, selectedAgent.available, selectedAgent.label, selectedAgents, turnRecoveryRequest]);
+  }, [conversationHistory.connectionKey, contextId, model.goals[0]?.goalId, readOnly, appEntryBlocked, mayRecoverConversation, selectedGoal?.goalId, selectedAgent.agentId, selectedAgent.adapterKind, selectedAgent.available, selectedAgent.label, selectedAgents, turnRecoveryRequest]);
 
   // The projection deliberately outlives the mounted view. Its caller may be
   // running for a Goal the owner has already left, and the recovery stream's

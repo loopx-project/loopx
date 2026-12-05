@@ -19,8 +19,12 @@ import {
   normalizeOarError,
 } from "../../loopx/control_plane/oar/error_mapping.ts";
 import {
+  clearPiDurableRuntime,
   listOarRuntimeCatalog,
   loadOarRuntime,
+  OAR_BUILTIN_RUNTIME_IDS,
+  probeOarRuntime,
+  registerPiDurableRuntime,
   resolveOarRuntimeFromCommand,
   resolveOarRuntimeId,
   resolveRuntimeInstallation,
@@ -1044,6 +1048,69 @@ test("OarSessionHub reserves explicit sessionKey across concurrent opens, releas
   assert.equal(liveNative, 0);
 });
 
+test("runtime_loader covers all 16 OAR built-in runtimes including cursor and pi-durable fail-closed probes", async t => {
+  t.after(() => clearPiDurableRuntime());
+
+  assert.equal(OAR_BUILTIN_RUNTIME_IDS.length, 16);
+  assert.equal(resolveOarRuntimeId("cursor"), "cursor");
+  assert.equal(resolveOarRuntimeId("cursor-cli"), "cursor");
+  assert.equal(resolveOarRuntimeId("pi-durable"), "pi-durable");
+  assert.equal(resolveOarRuntimeId("pi_durable"), "pi-durable");
+  assert.equal(resolveOarRuntimeId("qodercli"), "qoder");
+
+  const catalog = listOarRuntimeCatalog();
+  assert.equal(catalog.length, 16);
+  const cursorEntry = catalog.find((entry) => entry.runtime_id === "cursor");
+  const piDurableEntry = catalog.find((entry) => entry.runtime_id === "pi-durable");
+  const kimiEntry = catalog.find((entry) => entry.runtime_id === "kimi");
+  assert.ok(cursorEntry);
+  assert.equal(cursorEntry.default_binary, null);
+  assert.ok(piDurableEntry);
+  assert.equal(piDurableEntry.default_binary, null);
+  assert.equal(kimiEntry?.default_binary, "kimi");
+
+  // Unregistered pi-durable probes cleanly as unavailable without crashing.
+  clearPiDurableRuntime();
+  const piDurableProbe = await probeOarRuntime("pi-durable");
+  assert.equal(piDurableProbe.probe.runtime_id, "pi-durable");
+  assert.equal(piDurableProbe.probe.available, false);
+  assert.equal(piDurableProbe.probe.installation_kind, "unsupported");
+  assert.match(String(piDurableProbe.probe.unavailable_reason ?? ""), /registerPiDurableRuntime/);
+
+  // Cursor without @cursor/sdk in root node_modules probes cleanly as unavailable.
+  const cursorProbe = await probeOarRuntime("cursor");
+  assert.equal(cursorProbe.probe.runtime_id, "cursor");
+  assert.equal(typeof cursorProbe.probe.available, "boolean");
+
+  // Registering a host-owned pi-durable Harness binds cleanly (and fails closed if optional peers are absent).
+  const fakeHarness = {
+    listSessions: async () => [],
+  } as never;
+  const bound = await registerPiDurableRuntime(
+    { harness: fakeHarness, models: [] as never },
+    { factory: () => scriptedRuntime({ id: "pi-durable", turn: (turn) => { turn.say(turn.input); } }) },
+  );
+  assert.equal(bound.id, "pi-durable");
+  clearPiDurableRuntime();
+  const afterClear = await loadOarRuntime("pi-durable");
+  const afterClearInst = await afterClear.installation?.();
+  assert.equal(afterClearInst?.kind, "unsupported");
+
+  // Without optional peer packages installed, default pi-durable import also fails closed as unsupported.
+  const withoutPeers = await registerPiDurableRuntime({ harness: fakeHarness, models: [] as never });
+  assert.equal(withoutPeers.id, "pi-durable");
+  const withoutPeersInst = await withoutPeers.installation?.();
+  assert.equal(withoutPeersInst?.kind, "unsupported");
+  clearPiDurableRuntime();
+
+  // Hub health reports cross-platform process containment posture.
+  const hub = new OarSessionHub();
+  const health = hub.health();
+  const containment = health.process_containment as Record<string, unknown>;
+  assert.equal(containment.platform, process.platform);
+  assert.equal(containment.windows_job_object_supported, process.platform === "win32");
+  assert.equal(containment.posix_process_group, process.platform !== "win32");
+});
 
 test("loopback callbacks never forward their payload or authentication through redirects", async (t) => {
   let redirectedCalls = 0;

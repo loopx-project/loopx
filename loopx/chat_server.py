@@ -796,6 +796,24 @@ class ChatRequestHandler(
                 return
             self._send_error("Chat history is temporarily unavailable", status=503)
 
+    def _session_oar_status(self, session_id: str) -> None:
+        from .chat.oar_observation import conversation_oar_status
+        from .hosts.oar_client import OarHostError
+
+        try:
+            session = self.server.chat_store.load_session(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            self._session_context(session)
+            observation = conversation_oar_status(self.server.runtime_controller, session_id)
+        except KeyError:
+            self._send_error("Chat session was not found.", status=404)
+            return
+        except (OarHostError, OSError, ValueError):
+            self._send_error("Runtime status is unavailable for this conversation.", status=503)
+            return
+        self._send_json({"ok": True, "session_id": session_id, "observation": observation})
+
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
@@ -1562,6 +1580,8 @@ class ChatRequestHandler(
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
+            return self._session_oar_status(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
