@@ -1343,3 +1343,246 @@ def test_writeback_abort_cleanup_still_open_conflict_preserves_primary_failure_a
     assert isinstance(staged_meta, dict), out_fail
     assert staged_meta.get("status") == "open", staged_meta
     assert staged_meta.get("cleanup_pending") is True, staged_meta
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("handoff_mode", ["hard_lease", "soft_claim"])
+def test_writeback_io_exception_preserves_open_successor_and_cleanup_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, handoff_mode: str,
+) -> None:
+    """When durable writeback raises OSError and cleanup CAS exhausts, surface successor id, open status, and cleanup_diagnostics."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode=handoff_mode,
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    real_update_todo = getattr(writeback_mod, "update_goal_todo")
+    recorded: dict[str, Any] = {"attempts": 0}
+
+    def open_then_raise_oserror_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            _, deferred_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+            ])
+            staged = next(t for t in deferred_list["todos"] if t["todo_id"] != "todo_fixture0001")
+            succ_id = str(staged["todo_id"])
+            recorded["succ_id"] = succ_id
+            prev_rev = str(deferred_list["authority_read"]["provider_revision"])
+
+            rc_open, open_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--status", "open", "--clear-resume-when",
+                "--reason", "Opened before I/O failure on writeback.",
+                "--update-operation-id", f"io-open-{handoff_mode}-{provider}",
+                "--update-expected-provider-revision", prev_rev,
+            ])
+            assert rc_open == 0 and open_out.get("ok") is True, open_out
+            raise OSError("disk full during durable writeback")
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    def interleave_open_conflict_before_cleanup_write(**kwargs: Any) -> dict[str, Any]:
+        if (
+            kwargs.get("todo_id") == recorded.get("succ_id")
+            and kwargs.get("status") == "deferred"
+        ):
+            recorded["attempts"] += 1
+            succ_id = str(recorded["succ_id"])
+            attempt = int(recorded["attempts"])
+            lease_args: list[str] = []
+            if handoff_mode == "hard_lease":
+                if "lease_ver" not in recorded:
+                    rc_c, c_out = _cli_json([
+                        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                        "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                        "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
+                        "--task-lease-idempotency-key", f"claim-io-open-{provider}",
+                    ])
+                    assert rc_c == 0 and c_out.get("ok") is True, c_out
+                    recorded["lease_ver"] = str(c_out["lease"]["version"])
+                lease_args = [
+                    "--task-lease-idempotency-key", f"claim-io-open-{provider}",
+                    "--task-lease-expected-version", str(recorded["lease_ver"]),
+                ]
+            rc_n, n_out = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", succ_id,
+                "--role", "agent", "--agent-id", "codex-fixture",
+                "--note", f"Concurrent I/O open note bump {attempt}",
+                *lease_args,
+            ])
+            assert rc_n == 0 and n_out.get("ok") is True, n_out
+            if handoff_mode == "hard_lease" and isinstance(n_out.get("lease"), dict):
+                recorded["lease_ver"] = str(n_out["lease"]["version"])
+        return cast(dict[str, Any], real_update_todo(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", open_then_raise_oserror_on_commit)
+    monkeypatch.setattr(writeback_mod, "update_goal_todo", interleave_open_conflict_before_cleanup_write)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across raised OSError writeback",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": f"abort-io-open-{handoff_mode}",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-io-open-{handoff_mode}-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert recorded["attempts"] == 3
+    assert rc_fail == 1, out_fail
+    assert out_fail.get("ok") is False, out_fail
+    assert "disk full during durable writeback" in str(out_fail.get("error") or ""), out_fail
+
+    cleanup_diag = out_fail.get("cleanup_diagnostics")
+    assert isinstance(cleanup_diag, dict) and cleanup_diag.get("ok") is False, out_fail
+    assert cleanup_diag.get("reason_code") == "provider_revision_mismatch", cleanup_diag
+    assert cleanup_diag.get("todo_id") == recorded["succ_id"], cleanup_diag
+    assert cleanup_diag.get("current_status") == "open", cleanup_diag
+
+    staged_meta = out_fail.get("staged_replan_successor")
+    assert isinstance(staged_meta, dict), out_fail
+    assert staged_meta.get("todo_id") == recorded["succ_id"], staged_meta
+    assert staged_meta.get("status") == "open", staged_meta
+    assert staged_meta.get("cleanup_pending") is True, staged_meta
+
+    _, open_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "open",
+    ])
+    succ_after = next(t for t in open_after["todos"] if t["todo_id"] == recorded["succ_id"])
+    assert succ_after["status"] == "open"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_writeback_abort_read_failure_omits_unknown_status_instead_of_reporting_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """When cleanup read and fallback status lookup both fail, do not misreport a deferred Todo as open."""
+    from loopx.cli_commands import turn_todo_writeback as writeback_mod
+
+    _project, runtime, registry, host_project = _setup_hard_lease_outcome_fixture(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+    )
+    _run_initial_turn(
+        monkeypatch, runtime=runtime, registry=registry,
+        host_project=host_project, result_kind="validated_completion",
+    )
+
+    real_refresh = getattr(turn_run_once_command, "refresh_state_run")
+    real_list_todos = getattr(writeback_mod, "list_goal_todos")
+    recorded: dict[str, Any] = {"fail_reads": False, "read_failures": 0}
+
+    def reject_then_fail_reads(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            _, deferred_list = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+            ])
+            staged = next(t for t in deferred_list["todos"] if t["todo_id"] != "todo_fixture0001")
+            recorded["succ_id"] = str(staged["todo_id"])
+            recorded["fail_reads"] = True
+            raise OSError("writeback store write failed")
+        return cast(dict[str, Any], real_refresh(**kwargs))
+
+    def flaky_list_todos(**kwargs: Any) -> dict[str, Any]:
+        if recorded["fail_reads"]:
+            recorded["read_failures"] += 1
+            raise OSError("temporary todo store read outage")
+        return cast(dict[str, Any], real_list_todos(**kwargs))
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_then_fail_reads)
+    monkeypatch.setattr(writeback_mod, "list_goal_todos", flaky_list_todos)
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute follow-up.",
+            "next_action": "Execute follow-up.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up across cleanup read outage",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "abort-read-outage",
+            }),
+            "summary": "Stage successor.",
+            "work_evidence": ["artifact:plan"],
+            "validation_evidence": ["check:plan"],
+        },
+    )
+
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"abort-read-outage-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    recorded["fail_reads"] = False
+    assert recorded["read_failures"] == 2
+    assert rc_fail == 1, out_fail
+    assert "writeback store write failed" in str(out_fail.get("error") or ""), out_fail
+
+    cleanup_diag = out_fail.get("cleanup_diagnostics")
+    assert isinstance(cleanup_diag, dict) and cleanup_diag.get("ok") is False, out_fail
+    assert "temporary todo store read outage" in str(cleanup_diag.get("reason") or ""), cleanup_diag
+    assert "current_status" not in cleanup_diag, cleanup_diag
+
+    staged_meta = out_fail.get("staged_replan_successor")
+    assert isinstance(staged_meta, dict), out_fail
+    assert staged_meta.get("todo_id") == recorded["succ_id"], staged_meta
+    assert staged_meta.get("cleanup_pending") is True, staged_meta
+    assert "status" not in staged_meta, staged_meta
+
+    _, def_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--status", "deferred",
+    ])
+    succ_after = next(t for t in def_after["todos"] if t["todo_id"] == recorded["succ_id"])
+    assert succ_after["status"] == "deferred"

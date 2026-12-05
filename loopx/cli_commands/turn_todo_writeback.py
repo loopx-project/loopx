@@ -362,21 +362,22 @@ def cleanup_staged_replan_successor_on_abort(
         cur_status = str(defer_res.get("current_status") or "deferred")
         return {**staged_successor, "status": cur_status}, None
     except Exception as cleanup_exc:  # noqa: BLE001 - preserve primary writeback failure and attach cleanup diagnostic
-        cur_status = _safe_lookup_todo_status(
+        lookup_status = _safe_lookup_todo_status(
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
             goal_id=settlement_identity.goal_id,
             todo_id=todo_id,
-        ) or "open"
+        )
+        known_status = lookup_status if isinstance(lookup_status, str) and lookup_status else None
         diag = _rejection_payload(
             cleanup_exc,
             todo_id=todo_id,
-            current_status=cur_status,
+            **({"current_status": known_status} if known_status is not None else {}),
         )
         return (
             {
                 **staged_successor,
-                "status": cur_status,
+                **({"status": known_status} if known_status is not None else {}),
                 "cleanup_pending": True,
                 "cleanup_error": diag,
             },
@@ -388,6 +389,7 @@ def materialize_replan_successor_before_refresh(
     plan: Mapping[str, Any], result: Mapping[str, Any], *, registry_path: Path,
     runtime_root: Path, runtime_root_arg: str | None,
     settlement_identity: SettlementIdentity, selected_todo: Mapping[str, Any],
+    abort_metadata_sink: dict[str, object] | None = None,
 ) -> tuple[dict[str, str] | None, dict[str, object] | None]:
     """Idempotently stage replan_successor non-runnable before refresh_state_run."""
     spec = result.get("replan_successor")
@@ -457,10 +459,14 @@ def materialize_replan_successor_before_refresh(
         return None, None
     except RefreshTaskLeaseUnavailable:
         if staged_successor is not None:
-            cleanup_staged_replan_successor_on_abort(
+            staged_info_lease, cleanup_diag_lease = cleanup_staged_replan_successor_on_abort(
                 registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                 settlement_identity=settlement_identity, staged_successor=staged_successor,
             )
+            if abort_metadata_sink is not None:
+                abort_metadata_sink["staged_replan_successor"] = staged_info_lease
+                if cleanup_diag_lease is not None:
+                    abort_metadata_sink["cleanup_diagnostics"] = cleanup_diag_lease
         raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
         if staged_successor is not None:
@@ -483,6 +489,11 @@ def materialize_replan_successor_before_refresh(
                 settlement_identity=settlement_identity, staged_successor=staged_successor,
             )
         if exc.diagnostic_code != "request_error":
+            if abort_metadata_sink is not None:
+                if staged_info_opt is not None:
+                    abort_metadata_sink["staged_replan_successor"] = staged_info_opt
+                if cleanup_diag_opt is not None:
+                    abort_metadata_sink["cleanup_diagnostics"] = cleanup_diag_opt
             raise
         extra: dict[str, Any] = {}
         if staged_info_opt is not None:

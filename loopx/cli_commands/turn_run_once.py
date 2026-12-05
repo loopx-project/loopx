@@ -122,6 +122,7 @@ def execute_turn_run_once(
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
     prior_launch_decision: Mapping[str, Any] | None = None
+    writeback_abort_metadata: dict[str, object] = {}
     try:
         if args.execute and goal_admission is None:
             # Cached-result recovery still requires the current Goal lifetime.
@@ -386,8 +387,6 @@ def execute_turn_run_once(
                 refresh_candidate=refresh_candidate,
             )
 
-        writeback_abort_metadata: dict[str, object] = {}
-
         def _record_abort_metadata(payload_map: Mapping[str, object]) -> None:
             reason_code = payload_map.get("reason_code")
             if isinstance(reason_code, str) and reason_code:
@@ -419,6 +418,7 @@ def execute_turn_run_once(
                     runtime_root_arg=runtime_root_arg,
                     settlement_identity=settlement_identity,
                     selected_todo=selected_todo,
+                    abort_metadata_sink=writeback_abort_metadata,
                 )
                 if completion_todo_id is None
                 else (None, None)
@@ -484,10 +484,14 @@ def execute_turn_run_once(
                 return refresh
             finally:
                 if not committed and not cleanup_done and staged_successor is not None:
-                    cleanup_staged_replan_successor_on_abort(
+                    staged_info_exc, cleanup_diag_exc = cleanup_staged_replan_successor_on_abort(
                         registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                         settlement_identity=settlement_identity, staged_successor=staged_successor,
                     )
+                    _record_abort_metadata({
+                        "staged_replan_successor": staged_info_exc,
+                        **({"cleanup_diagnostics": cleanup_diag_exc} if cleanup_diag_exc is not None else {}),
+                    })
 
         def completion_intent(_result: dict[str, object]) -> dict[str, object]:
             todo_id = str(selected_todo.get("todo_id") or "")
@@ -1210,13 +1214,18 @@ def execute_turn_run_once(
                 )
             except Exception:  # noqa: BLE001 - retain original error and unknown effects
                 pass
-        return build_turn_error_payload(
+        err_payload = build_turn_error_payload(
             payload,
             exc,
             turn_command="run-once",
             execution_started=execution_started,
             journal_readback=journal_readback,
         )
+        if "staged_replan_successor" in writeback_abort_metadata:
+            err_payload["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]
+        if "cleanup_diagnostics" in writeback_abort_metadata:
+            err_payload["cleanup_diagnostics"] = writeback_abort_metadata["cleanup_diagnostics"]
+        return err_payload
 
 
 __all__ = [name for name in globals() if not name.startswith("_")] + list(_DSH_HOST_EXPORTS)
