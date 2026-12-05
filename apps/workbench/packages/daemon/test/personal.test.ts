@@ -141,7 +141,8 @@ test('urgencyOf: overdue, the 48-hour boundary, pin expiry, precedence, done nev
   assert.deepEqual(urgencyOf({ ...base, state: 'done' as const, dueAt: '2026-10-01T00:00:00.000Z' }, now), { urgent: false, reason: null });
 });
 
-test('todo importance/urgentUntil/source: validated, stored, listed with urgency, cleared with null', async () => {
+test('todo importance/urgentUntil/source: validated, stored, listed with urgency, cleared with null', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-01T09:00:00.000Z') });
   const h = await setup(); try {
     const created = await (await h.api('/api/todos', 'POST', { text: 'Signal item', importance: 'high', urgentUntil: '2026-12-01T10:00:00.000Z',
       source: { type: 'lark-task', ref: 'task-7', url: 'https://lark.example.com/task/7', from: '王五' } })).json();
@@ -1085,6 +1086,171 @@ test('personal agents list and read recent threads, link items to them, delete w
     assert.deepEqual(items().map(t => t.text).sort(), ['api 的工作', 'web 的工作', '旧项目收尾']);
     assert.ok(h.store.todoThreadIds(item('web 的工作').id).includes(f));
   } finally { await h.close(); }
+});
+
+test('daily summaries keep the same parent and thread links across a title change and both HTTP entrypoints', async () => {
+  const now = new Date();
+  const month = now.getMonth() + 1, day = now.getDate();
+  const date = [month, day].map(part => String(part).padStart(2, '0')).join('-');
+  const plan = { days: 1, title: '总结今天', heading: `${date} 今日 TODO`, dailyParent: true };
+  for (const seedLegacy of [true, false]) {
+    const h = await setup();
+    try {
+      const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Follow up on a release' });
+      await h.manager.startTurn(work.id, { text: 'Follow up on a release' });
+      await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+      let parentId: string | undefined;
+      let childId: string | undefined;
+      if (seedLegacy) {
+        const legacyRun = await h.manager.createThread({ agent: 'claude', cwd: h.cwd, title: `今日 TODO ${month}-${day}` });
+        h.store.saveSummaryRun('legacy-summary-run', legacyRun.id, 1);
+        const parent = h.service.create({ text: `今日 TODO ${month}-${day}`, owner: 'me' }, legacyRun.id);
+        h.service.update(parent.id, { rev: parent.rev, note: '## 做完了什么\n无\n## 还没做完的\nFollow up on a release\n## 需要你决定的\n无' }, legacyRun.id);
+        const child = h.service.create({ text: 'Release follow-up', parentId: parent.id, owner: 'me', threads: [work.id] }, legacyRun.id);
+        parentId = parent.id;
+        childId = child.id;
+      }
+
+      const start = async (input: Record<string, unknown>) => {
+        const response = await h.api('/api/todos/summary', 'POST', input);
+        assert.equal(response.status, 201);
+        const thread = await response.json();
+        await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+        return thread;
+      };
+      const first = await start(seedLegacy ? plan : { days: 1 });
+      assert.equal(first.title, seedLegacy ? plan.title : plan.heading);
+      const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+      assert.equal(roots().length, 1, 'the review-page title change does not create a second root');
+      const root = roots()[0];
+      if (parentId) assert.equal(root.id, parentId);
+      assert.equal(root.text, seedLegacy ? `今日 TODO ${month}-${day}` : plan.heading);
+      const children = () => h.store.listTodos().filter(todo => todo.parentId === root.id);
+      assert.equal(children().length, 1);
+      const child = children()[0];
+      if (childId) assert.equal(child.id, childId);
+      assert.deepEqual(h.store.todoThreadIds(child.id), [work.id]);
+
+      h.service.update(root.id, { rev: root.rev, text: 'Renamed by the user' });
+      await start(seedLegacy ? { days: 1 } : plan);
+      await start({ ...plan, heading: 'Localized plan heading' });
+      await start({ days: 1, heading: `${date} Today's TODO` });
+      assert.deepEqual(roots().map(todo => [todo.id, todo.text]), [[root.id, 'Renamed by the user']]);
+      assert.deepEqual(children().map(todo => todo.id), [child.id]);
+      assert.deepEqual(h.store.todoThreadIds(child.id), [work.id]);
+    } finally { await h.close(); }
+  }
+});
+
+test('first daily summary keeps same-name manual items and their user notes independent across languages', async () => {
+  const now = new Date();
+  const month = now.getMonth() + 1, day = now.getDate();
+  const date = [month, day].map(part => String(part).padStart(2, '0')).join('-');
+  const h = await setup();
+  try {
+    const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Ship cross-language summary fix' });
+    await h.manager.startTurn(work.id, { text: 'Ship cross-language summary fix' });
+    await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+    const manualRes = await h.api('/api/todos', 'POST', { text: `今日 TODO ${month}-${day}` });
+    assert.equal(manualRes.status, 201);
+    const manual = await manualRes.json();
+    const noteRes = await h.api(`/api/todos/${manual.id}`, 'PATCH', { rev: manual.rev, note: '用户的独立备注' });
+    assert.equal(noteRes.status, 200);
+
+    const start = async (input: Record<string, unknown>) => {
+      const response = await h.api('/api/todos/summary', 'POST', input);
+      assert.equal(response.status, 201);
+      const thread = await response.json();
+      await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+      return thread;
+    };
+
+    // First summary of the day runs from the English plan page; it must not hijack the manual Chinese item.
+    await start({ days: 1, title: 'Summary of today', heading: `${date} Today's TODO`, dailyParent: true });
+    const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+    assert.equal(roots().length, 2);
+    const summaryParent = roots().find(todo => todo.id !== manual.id)!;
+    assert.ok(summaryParent);
+    assert.equal(summaryParent.text, `${date} Today's TODO`);
+    assert.equal(h.store.todoNote(manual.id).text, '用户的独立备注');
+    assert.deepEqual(h.store.listTodos().filter(todo => todo.parentId === manual.id), []);
+    assert.deepEqual(h.store.todoThreadIds(manual.id), []);
+    const summaryChildren = () => h.store.listTodos().filter(todo => todo.parentId === summaryParent.id);
+    assert.equal(summaryChildren().length, 1);
+    assert.deepEqual(h.store.todoThreadIds(summaryChildren()[0].id), [work.id]);
+    assert.match(h.store.todoNote(summaryParent.id).text, /## 还没做完的/);
+
+    // Subsequent runs (daemon default & Japanese plan page) reuse the bound summary parent and still leave the manual item alone.
+    await start({ days: 1 });
+    await start({ days: 1, title: '今日のまとめ', heading: `${date} 今日の TODO`, dailyParent: true });
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [manual.id, summaryParent.id].sort());
+    assert.equal(h.store.todoNote(manual.id).text, '用户的独立备注');
+    assert.deepEqual(h.store.listTodos().filter(todo => todo.parentId === manual.id), []);
+  } finally { await h.close(); }
+});
+
+test('daily summaries bind by the plan page local YYYY-MM-DD day across UTC/Shanghai midnight while preserving default daemon day and rejecting invalid dates', async () => {
+  const savedTz = process.env.TZ;
+  const RealDate = globalThis.Date;
+  let nowIso = '2026-12-04T15:50:00.000Z';
+  class MockDate extends RealDate {
+    constructor(...args: unknown[]) {
+      if (args.length === 0) super(nowIso);
+      else if (args.length === 1) super(args[0] as string | number | Date);
+      else super(...(args as [number, number, ...number[]]));
+    }
+    static override now(): number { return RealDate.parse(nowIso); }
+  }
+  process.env.TZ = 'UTC';
+  globalThis.Date = MockDate as DateConstructor;
+  const h = await setup();
+  try {
+    const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Midnight cross-tz work' });
+    await h.manager.startTurn(work.id, { text: 'Midnight cross-tz work' });
+    await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+    const start = async (input: Record<string, unknown>) => {
+      const response = await h.api('/api/todos/summary', 'POST', input);
+      assert.equal(response.status, 201, response.status === 201 ? undefined : await response.text());
+      const thread = await response.json();
+      await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+      return thread;
+    };
+
+    // Shanghai 23:59 (UTC 15:59 on 2026-12-04)
+    nowIso = '2026-12-04T15:59:00.000Z';
+    await start({ days: 1, title: '总结今天', heading: '12-04 今日 TODO', dailyParent: true, day: '2026-12-04' });
+    const day1Parent = h.store.summaryParent('2026-12-04');
+    assert.ok(day1Parent);
+    assert.equal(day1Parent.text, '12-04 今日 TODO');
+
+    // Shanghai 00:01 on 2026-12-05 (UTC 16:01 is STILL 2026-12-04 in UTC!)
+    nowIso = '2026-12-04T16:01:00.000Z';
+    await start({ days: 1, title: '总结今天', heading: '12-05 今日 TODO', dailyParent: true, day: '2026-12-05' });
+    const day2Parent = h.store.summaryParent('2026-12-05');
+    assert.ok(day2Parent);
+    assert.equal(day2Parent.text, '12-05 今日 TODO');
+    assert.notEqual(day2Parent.id, day1Parent.id);
+
+    const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [day1Parent.id, day2Parent.id].sort());
+
+    // Direct daemon caller omitting `day` uses the daemon's UTC calendar day (2026-12-04) and reuses day1Parent.
+    await start({ days: 1 });
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [day1Parent.id, day2Parent.id].sort());
+
+    for (const badDay of ['12-05', '2026-02-30', 1205]) {
+      const bad = await h.api('/api/todos/summary', 'POST', { days: 1, day: badDay });
+      assert.equal(bad.status, 400);
+    }
+  } finally {
+    await h.close();
+    globalThis.Date = RealDate;
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+  }
 });
 
 test('subscription CLI and API validate kinds/refs, deduplicate, cap at twenty and let explicit unsubscribe win', async () => {

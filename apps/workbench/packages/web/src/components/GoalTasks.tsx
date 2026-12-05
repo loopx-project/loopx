@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import {
   applyGoalTodo,
   applyTodoMutation,
@@ -11,6 +11,7 @@ import {
   isUserGateTask,
   knownAgents,
   laneTasks,
+  monitorTasks,
   nextMorningResumeWhen,
   owners,
   previewTodoMutation,
@@ -422,6 +423,12 @@ function CompletedHistoryPanel({
   );
 }
 
+function formatMonitorTime(iso: string | null | undefined): string {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return t('loopx.monitors.unscheduled');
+  if (Date.parse(iso) <= Date.now()) return `${t('loopx.monitors.dueNow')} · ${formatDateTime(iso)}`;
+  return formatDateTime(iso);
+}
+
 function TaskCard({
   task,
   expanded,
@@ -464,6 +471,9 @@ function TaskCard({
         {task.priority ? <span className={`goal-task-priority is-${task.priority.toLowerCase()}`}>{task.priority}</span> : null}
         <span className={`goal-task-state is-${task.state}`}>{task.role === 'user' && task.state === 'open' ? t('loopx.tasks.needsYou') : t(`loopx.tasks.state.${task.state}`)}</span>
         <span>{task.role === 'user' ? t('loopx.tasks.you') : task.owner ?? t('loopx.tasks.unassigned')}</span>
+        {task.taskClass === 'continuous_monitor' && task.cadence ? <span className="goal-task-chip">{t('loopx.monitors.cadence')}: {task.cadence}</span> : null}
+        {task.taskClass === 'continuous_monitor' ? <span className="goal-task-chip">{t('loopx.monitors.nextWakeup')}: {formatMonitorTime(task.nextDueAt)}</span> : null}
+        {task.taskClass === 'continuous_monitor' && task.watchOnly ? <span className="goal-task-chip">{t('loopx.monitors.watchOnly')}</span> : null}
         {task.dependsOn.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.dependsCount', task.dependsOn.length)}</span> : null}
         {task.blocks.length > 0 ? <span className="goal-task-dep-pill">{t('loopx.tasks.blocksCount', task.blocks.length)}</span> : null}
       </small>
@@ -592,6 +602,9 @@ function TaskCard({
     {expanded ? <dl className="goal-task-details">
       <div><dt>{t('loopx.tasks.id')}</dt><dd><code>{task.id}</code></dd></div>
       {task.taskClass ? <div><dt>{t('loopx.tasks.class')}</dt><dd>{task.taskClass}</dd></div> : null}
+      {task.cadence ? <div><dt>{t('loopx.monitors.cadence')}</dt><dd>{task.cadence}</dd></div> : null}
+      {task.nextDueAt ? <div><dt>{t('loopx.monitors.nextWakeup')}</dt><dd>{formatMonitorTime(task.nextDueAt)}</dd></div> : null}
+      {task.lastCheckedAt && Number.isFinite(Date.parse(task.lastCheckedAt)) ? <div><dt>{t('loopx.monitors.lastChecked')}</dt><dd>{formatDateTime(task.lastCheckedAt)}</dd></div> : null}
       {task.dependsOn.length > 0 ? <div><dt>{t('loopx.tasks.inspector.dependsOn')}</dt><dd>{task.dependsOn.join(', ')}</dd></div> : null}
       {task.blocks.length > 0 ? <div><dt>{t('loopx.tasks.inspector.blocks')}</dt><dd>{task.blocks.join(', ')}</dd></div> : null}
       {task.updatedAt && Number.isFinite(Date.parse(task.updatedAt)) ? <div><dt>{t('loopx.tasks.updated')}</dt><dd>{new Date(task.updatedAt).toLocaleString()}</dd></div> : null}
@@ -727,6 +740,14 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
     setBrowse(b => ({ ...b, ...patch }));
   };
   const lanes = useMemo(() => data ? laneTasks(data, browse) : null, [data, browse]);
+  const monitors = useMemo(
+    () => (data && (browse.filter === 'all' || browse.filter === 'open')
+      ? monitorTasks(data).filter(task =>
+          (browse.owner === 'all' || (task.owner ?? '') === browse.owner) &&
+          (!browse.query.trim() || task.title.toLocaleLowerCase().includes(browse.query.trim().toLocaleLowerCase()) || task.id.toLocaleLowerCase().includes(browse.query.trim().toLocaleLowerCase())))
+      : []),
+    [data, browse],
+  );
   const who = useMemo(() => data ? owners(data) : { ids: [], unassigned: false }, [data]);
   const actorAgents = useMemo(() => data ? knownAgents(data) : [], [data]);
   const allTasks = useMemo(() => data ? [...data.user.tasks, ...data.agent.tasks] : [], [data]);
@@ -955,6 +976,28 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
               onCancelMutation={() => setCardMutation(null)}
               renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.todo')}
+            />
+          ) : null}
+          {monitors.length > 0 ? (
+            <Lane
+              label={t('loopx.monitors.lane')}
+              tone="progress"
+              tasks={monitors}
+              hidden={0}
+              expanded={expanded}
+              readOnly={readOnly}
+              availableAgents={actorAgents}
+              knownTaskIds={knownTaskIds}
+              activeMutation={cardMutation}
+              onToggle={toggle}
+              onInspect={task => openInspectorById(task.id, task.role)}
+              onStartMutation={startCardMutation}
+              onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
+              onPreviewMutation={() => void previewCardMutation()}
+              onApplyMutation={() => void applyCardMutation()}
+              onCancelMutation={() => setCardMutation(null)}
+              renderActions={renderActions}
+              empty={t('loopx.monitors.empty')}
             />
           ) : null}
           {showDone ? (
