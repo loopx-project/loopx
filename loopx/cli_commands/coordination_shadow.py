@@ -14,6 +14,7 @@ from ..control_plane.coordination.promotion_review import execute_reviewed_coord
 from ..control_plane.coordination.shadow_goal_scope import shadow_goal_scope
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..paths import resolve_runtime_root
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..registry import find_registry_goal
 from ..control_plane.goals.state_resolution import resolve_goal_state
 
@@ -233,6 +234,7 @@ def _render(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+@effect_runtime_request_scope()
 def handle_coordination_shadow_command(
     args: argparse.Namespace,
     *,

@@ -215,3 +215,35 @@ def test_mutation_preview_requires_no_native_host_and_dispatches_no_operation(tm
     result = json.loads(capsys.readouterr().out)
     assert result['dry_run'] and result['execution_authority_granted'] is False
     assert list(tmp_path.iterdir()) == []
+
+
+def test_handle_research_checkpoint_verify_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, 'effect_runtime_request', spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    code = main([
+        '--format', 'json', 'research-checkpoint', 'verify',
+        '--root', str(tmp_path / 'absent'), '--expected-sha256', 'a' * 64,
+    ])
+    capsys.readouterr()
+    assert code in {0, 1}
+    assert [m for m, _ in seen] == ['runtime.checkpoint_artifacts']
+    assert seen[0][1] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    bank = tmp_path / 'bank'
+    bank.mkdir()
+    assert main(['--format', 'json', 'research-checkpoint', 'rotate', '--root', str(bank)]) == 0
+    rotate_out = json.loads(capsys.readouterr().out)
+    assert rotate_out['ok'] is True
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

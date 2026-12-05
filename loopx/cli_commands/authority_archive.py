@@ -6,7 +6,11 @@ import shlex
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_result
+from ..control_plane.effect_runtime import (
+    EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..paths import resolve_runtime_root
 from ..control_plane.projects.registry_codec import load_registry
 from ..control_plane.goals.activation_service import (
@@ -65,6 +69,7 @@ def register_authority_archive_command(
                                 help="Restore into a new isolated directory; otherwise preview.")
 
 
+@effect_runtime_request_scope()
 def handle_authority_archive_command(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     print_payload: Callable[[dict[str, object], str, Callable[[dict[str, object]], str]], None],
