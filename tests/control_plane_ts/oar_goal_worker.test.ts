@@ -592,6 +592,32 @@ test("in-process goal reconciliation reads terminal evidence beyond an oversized
   assert.equal(dispatch.mock.callCount(), 1);
 });
 
+test("quota waits and probe retries release the Goal lease at the duration deadline", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-deadline-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const goalId of ["quota-wait", "probe-retry"]) {
+    let now = 1_000;
+    let probes = 0;
+    const delays: number[] = [];
+    const store = createGoalWorkerStateStore({ root: dir, now: () => now });
+    const result = await runOarGoalWorker({
+      goalId, directory: dir, stateStore: store, now: () => now, maxDurationMs: 60_000,
+      quotaProbe: async () => {
+        probes++;
+        now += 20_000;
+        if (goalId === "probe-retry") throw new Error("quota probe unavailable");
+        return waitDecision();
+      },
+      sleepImpl: async (ms) => { delays.push(ms); now += ms; },
+    });
+    assert.deepEqual(delays, [40_000], goalId);
+    assert.equal(probes, 1);
+    assert.equal(result.reason, "duration_budget_exhausted");
+    assert.equal((await store.read(goalId))?.pausedReason, result.reason);
+    assert.equal((await store.acquireLease(goalId, "successor")).acquired, true);
+  }
+});
+
 test("runOarGoalWorker refreshes lease during prompts and waits and aborts immediately when lease is lost", { timeout: 10_000 }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-lease-"));
   const stateDir = path.join(dir, "state");

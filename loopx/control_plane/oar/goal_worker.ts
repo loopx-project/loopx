@@ -574,7 +574,6 @@ export async function runOarGoalWorker(
   options: RunOarGoalWorkerOptions,
 ): Promise<RunOarGoalWorkerResult> {
   const now = options.now ?? (() => Date.now());
-  const sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   let resolvedRuntime = goalWorkerRuntime(options.runtimeId ?? "codex");
   const store =
     options.stateStore ??
@@ -656,12 +655,6 @@ export async function runOarGoalWorker(
     void refreshLeaseChecked();
   }, leaseHeartbeatMs);
   heartbeatTimer.unref?.();
-
-  const sleepWithLeaseWatch = async (ms: number): Promise<boolean> => {
-    if (leaseLost) return false;
-    await Promise.race([sleepImpl(ms), leaseLostPromise]);
-    return !leaseLost;
-  };
 
   const leaseLostResult = (state: GoalWorkerState): RunOarGoalWorkerResult => {
     options.onNotice?.({
@@ -754,6 +747,22 @@ export async function runOarGoalWorker(
       return leaseLostResult(state);
     }
     await store.write(state.goalId, state);
+
+    const sleepWithLeaseWatch = async (requestedMs: number): Promise<boolean> => {
+      if (leaseLost) return false;
+      const delayMs = Math.min(requestedMs, maxDurationMs - (now() - state.startedAt));
+      if (delayMs <= 0) return true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const wait = options.sleepImpl ? options.sleepImpl(delayMs) : new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, delayMs);
+      });
+      try {
+        await Promise.race([wait, leaseLostPromise]);
+        return !leaseLost;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     const pauseAfterNativeHandling = async (): Promise<RunOarGoalWorkerResult> => {
       // A native handler took ownership. Replaying this input may repeat its side effects.
