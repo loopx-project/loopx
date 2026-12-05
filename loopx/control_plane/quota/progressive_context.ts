@@ -1065,13 +1065,14 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
 /** Stateless presentation uses the same plan without inventing a native session,
  * retained baseline or admission identity. Hosts may add delta independently. */
 export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject,
-    navigate?: (context: JsonObject) => JsonObject): JsonObject {
+    navigate?: (context: JsonObject) => JsonObject | undefined): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
   const required = requiredNativeContext(request, values, retainReadyAuthoring(plan ?? contextProjectionPlan(request)));
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
+  const navigation = navigate?.(required.context);
   return {
     ...contextProjectionChanges(source, {context: required.context, projected: required.projected}, values, undefined, true),
-    ...(navigate ? {navigation_plan: navigate(required.context)} : {}),
+    ...(navigation ? {navigation_plan: navigation} : {}),
   };
 }
 

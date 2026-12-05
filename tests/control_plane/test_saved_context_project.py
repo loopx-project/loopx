@@ -69,7 +69,10 @@ def _run_cli(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("selection_reference_available", [True, False])
+def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(
+        tmp_path, monkeypatch, provider, selection_reference_available):
+    from loopx.cli_commands import quota_capture
     from loopx.control_plane.quota import turn_envelope
     from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
     from tests.control_plane.test_quota_settlement_cli import (
@@ -129,6 +132,32 @@ def test_stateless_saved_work_keeps_the_captured_preparation_and_readback(tmp_pa
         assert current["execution_preparation"] == captured["execution_preparation"]
         assert ("settlement_plan" in current) == ("settlement_plan" in captured)
         assert current.get("settlement_plan") == captured.get("settlement_plan")
+        if original["normal_delivery_allowed"]:
+            def unavailable_selection_reference(*args, **kwargs):
+                raise OSError("fixture cannot write the optional selection reference")
+
+            operations.clear()
+            with monkeypatch.context() as selection_patch:
+                if not selection_reference_available:
+                    selection_patch.setattr(quota_capture, "write_initial_context_read_reference",
+                        unavailable_selection_reference)
+                code, first = _run_cli(registry, runtime, *args, "--initial-read",
+                    "--max-page-output-bytes", "10000", cwd=project)
+            assert code == 0 and first["ok"] and first["offset"] == 0, first
+            assert operations.count("progressive_context_delivery") == 1
+            assert ("context_select" not in operations) is selection_reference_available
+            combined = bytearray()
+            while True:
+                assert first["offset"] == len(combined)
+                combined.extend(first["content"].encode("utf-8"))
+                if first["eof"]:
+                    assert len(combined) == first["total_bytes"]
+                    break
+                argv = shlex.split(first["next_command"])
+                code, first = _run_cli(registry, runtime, *argv[argv.index("quota"):], cwd=project)
+                assert code == 0 and first["ok"], first
+            values = {row["pointer"]: row["value"] for row in json.loads(combined)["selections"]}
+            assert values["/heartbeat_receipt"] == original["heartbeat_receipt"]
         # A historical unprepared source stays unprepared after the live claim;
         # presentation cannot adopt today's lease or perform another admission.
         assert path.read_bytes() == raw

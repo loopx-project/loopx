@@ -136,8 +136,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     initial_read_pointers = None
     initial_read_reference = None
     initial_read_content = b""
-    # A stateless attached page uses the ordinary verified selector below.
-    # Its recovery recipe does not require an extra root index to be planned.
+    # A stateless attached page retains its ordinary reader recipe even
+    # when the optional pinned selection cannot be published.
     stateless_first_read = progressive_enabled and page_attached and captured_recovery is not None
 
     def pin_initial_selection(plan: dict[str, Any], *, opening_context_instruction: str | None = None) -> None:
@@ -153,11 +153,11 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
             # metadata is optional and never a read/authority receipt.
             pass
 
-    # An explicit detail read can use the exact capture before a native
-    # session has an initial plan to offer, including attached saved pages.
+    # A stateless projection can supply the initial selection, including for
+    # attached pages. Without a plan, preserve ordinary reader recovery.
     stateless_navigation = (
         progressive_enabled and initial_read_plan is None
-        and ((not page_attached and context_directory is None) or include_vision_detail)
+        and ((not page_attached and context_directory is None) or include_vision_detail or navigation_plan is not None)
     )
     if stateless_navigation:
         try:
@@ -498,11 +498,13 @@ def _progressive_context_capture_view_with_initial_reference(
         surface = "complete_turn"
     max_output_bytes = getattr(args, "max_page_output_bytes", None)
     transport = _capture_selection_transport_template(payload, args, capture_root=directory.parent)
+    initial_read = bool(getattr(args, "initial_read", False))
     required, reference, navigation_plan = capture_progressive_context(payload, directory=directory, surface=surface,
         selection_command_args_template=transport, captured_decision=captured_decision,
         replan_reader_argv=reader_argv if stage_from_projection else None,
         max_page_output_bytes=max_output_bytes,
-        include_initial_read_plan=not page_attached or include_vision_detail,
+        include_initial_read_plan=not page_attached or initial_read or include_vision_detail,
+        initial_read=initial_read,
         include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)

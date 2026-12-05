@@ -1957,11 +1957,16 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   }
   if (operation === "progressive_context_delivery") {
     const plan = checkedContextPresentationPlan(request);
-    const navigate = request.include_initial_read_plan === true
-      ? (context: JsonObject) => capturedDecisionSelection({
+    const navigate = request.include_initial_read_plan === true ? (context: JsonObject) => {
+      // Attached ordinary pages only need a reusable selection. Other
+      // captures use the reader's existing availability and fallback checks.
+      if (request.initial_read === true && request.include_vision_detail !== true && !normalWorkReadContext(context))
+        return undefined;
+      return capturedDecisionSelection({
         context, select: [""], list_fields: true, include_initial_read_plan: true, normal_work_initial_read: true,
         include_vision_detail: request.include_vision_detail === true,
-      }) : undefined;
+      });
+    } : undefined;
     return prepareProgressiveContext(request, plan, navigate);
   }
   if (operation === "context_delivery") {

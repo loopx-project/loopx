@@ -553,6 +553,7 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 replan_reader_argv: list[str] | None = None,
                                 max_page_output_bytes: int | None = None,
                                 include_initial_read_plan: bool = False,
+                                initial_read: bool = False,
                                 include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
@@ -573,7 +574,8 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_initial_read_plan=include_initial_read_plan, include_vision_detail=include_vision_detail,
+    }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,
+        include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
     navigation = transaction.get("navigation_plan")

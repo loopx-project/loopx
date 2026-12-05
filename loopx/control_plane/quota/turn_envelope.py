@@ -579,6 +579,7 @@ def prepare_context_delivery(
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
                                 surface: str = "quota_packet",
                                 include_initial_read_plan: bool = False,
+                                initial_read: bool = False,
                                 include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> dict[str, Any]:
@@ -586,6 +587,7 @@ def prepare_progressive_context(context: Mapping[str, Any], *, source_reference:
     source: dict[str, Any] = dict(
         context=dict(context), native_projection=dict(source_reference), surface=surface,
         **({"include_initial_read_plan": True} if include_initial_read_plan else {}),
+        **({"initial_read": True} if initial_read else {}),
         **({"include_vision_detail": True} if include_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
         **({"include_agent_todos_detail": True} if include_agent_todos_detail else {}),
