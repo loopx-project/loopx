@@ -9,6 +9,7 @@ from typing import Any
 
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.turn_driver import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     TurnRecoveryBlockedError,
@@ -122,6 +123,7 @@ def build_turn_error_payload(
     return {
         **({"error_code": error_code, **(error_payload if isinstance(error_payload, Mapping) else {})}
            if isinstance(error_code, str) else {}),
+        **node_probe_diagnostic_fields(exc),
         "ok": False,
         "schema_version": (
             LOOPX_TURN_EXECUTION_SCHEMA_VERSION if run_once else "loopx_turn_plan_v0"
