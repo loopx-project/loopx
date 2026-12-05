@@ -32,13 +32,17 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
 
     event = {**anchor, "transcript_path": anchor["path"],
              "session_id": state["session_id"], "cwd": state["cwd"]}
-    window = 128 * 1024
+    offset = int(anchor["observed_bytes"])
+    eligible_sizes = range(offset, offset + 128 * 1024 + 1)
+    # A path observation can reject an oversized tail. Only the verified
+    # descriptor below can establish presentation, including after a size race.
+    if Path(anchor["path"]).lstat().st_size not in eligible_sizes:
+        return False
     with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, stream):
         if any(facts[key] != anchor[key] for key in ("device", "inode", "metadata_sha256")):
             return False
         size = int(facts["observed_bytes"])
-        offset = int(anchor["observed_bytes"])
-        if not 0 <= size - offset <= window:
+        if size not in eligible_sizes:
             return False
         for _, record in _records(stream, offset, size):
             payload = record.get("payload")

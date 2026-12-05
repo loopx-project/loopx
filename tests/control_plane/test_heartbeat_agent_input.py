@@ -328,6 +328,10 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
     assert load("--permission-rule", "Keep evidence private.") == cold
     observe(cold)
     present(json.dumps(cold))
+    present("x" * (128 * 1024))
+    assert load("--permission-rule", "Keep evidence private.") == cold
+    observe(cold)
+    present(json.dumps(cold))
     warm = load("--permission-rule", "Keep evidence private.")
     assert "wake_nonce" not in warm
     assert len(warm["task_body"].encode()) < len(cold["task_body"].encode()) * 0.6
@@ -358,3 +362,19 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
     assert "wake_nonce" in changed and "Keep different evidence private." in changed["task_body"]
     observe(cold)
     assert load("--permission-rule", "Keep different evidence private.") == changed
+
+
+def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import codex_context_history
+    from loopx.control_plane.turn_driver.native_heartbeat_wake import _presented
+
+    transcript = tmp_path / "transcript.jsonl"
+    with transcript.open("wb") as stream:
+        stream.truncate(128 * 1024 + 1)
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("An out-of-window wake must fall back before reading transcript content")
+
+    monkeypatch.setattr(codex_context_history, "_snapshot", unexpected_snapshot)
+    assert not _presented({"session_id": "sample", "cwd": str(tmp_path)},
+                          {"path": str(transcript), "observed_bytes": 0})
