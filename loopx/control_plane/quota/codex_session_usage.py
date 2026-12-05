@@ -243,14 +243,17 @@ def _read_codex_session_usage(
         raise CodexSessionUsageError(
             f"codex session rollout has no session_meta id: {path}"
         )
+    unobserved_error = (
+        _UnobservedCodexUsage if capture is not None else CodexSessionUsageError
+    )
     if not consistent_capture:
         raise _UnobservedCodexUsage(f"captured rollout has inconsistent token counters: {path}")
     if last_totals is None:
-        raise _UnobservedCodexUsage(
+        raise unobserved_error(
             f"codex session rollout has no token_count usage events: {path}"
         )
     if not last_totals_model:
-        raise _UnobservedCodexUsage(
+        raise unobserved_error(
             f"codex session rollout has no turn_context model id: {path}"
         )
 

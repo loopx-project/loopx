@@ -158,8 +158,18 @@ def test_native_preflight_uses_the_committed_capture(tmp_path, monkeypatch, chan
             env["CODEX_THREAD_ID"] = session
             selected = actual_run(command, cwd=project, env=env, capture_output=True, text=True, check=True)
             page = json.loads(selected.stdout)
-            assert page["ok"] and page["eof"], page
-            actions = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+            assert page["ok"], page
+            selected_bytes = bytearray(page["content"].encode("utf-8"))
+            while not page["eof"]:
+                next_page_run = actual_run(
+                    shlex.split(page["next_command"]), cwd=project, env=env,
+                    capture_output=True, text=True, check=True,
+                )
+                page = json.loads(next_page_run.stdout)
+                assert page["ok"] and page["offset"] == len(selected_bytes), page
+                selected_bytes.extend(page["content"].encode("utf-8"))
+            assert len(selected_bytes) == page["total_bytes"]
+            actions = {row["pointer"]: row["value"] for row in json.loads(selected_bytes)["selections"]}
             review = actual_run(shlex.split(actions["/replan_action_packet/review"]),
                                 cwd=project, env=env, capture_output=True, text=True, check=True)
             review_packet = json.loads(review.stdout)

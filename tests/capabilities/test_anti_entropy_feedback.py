@@ -849,7 +849,7 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
     tmp_path: Path,
 ) -> None:
     """Removing the Goal gate must not remove the turn-context hook itself."""
-    from loopx.capabilities.turn_context import attach_turn_context
+    from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
 
     payload = {
         "goal_id": "g1",
@@ -871,6 +871,13 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
         "anti_entropy_context" in item.get("context_fields", {})
         for item in contributions
     )
+    # Default-off context strategy must also stay isolated in post-settlement.
+    assert configured_post_settlement(
+        payload,
+        registry_path=tmp_path,
+        goal_id="g1",
+        agent_id="a1",
+    ) is None
 
 
 def test_heartbeat_should_run_routes_into_shared_turn_context(

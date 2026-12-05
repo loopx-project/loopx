@@ -33,12 +33,19 @@ from ..external_connector_runtime import (
     build_external_event_response_receipt,
     decide_external_event_ack,
 )
+from .bot_loop_guard import (
+    bot_loop_recipient_key as _bot_loop_recipient_key,
+    evaluate_lark_bot_loop_guard as _evaluate_lark_bot_loop_guard,
+)
 from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .event_inbox import (
     LarkTopicInput,
     acknowledge_lark_event_inbox,
+    existing_lark_event_inbox_bot_loop_guard,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
+    is_lark_event_inbox_processed,
+    mark_lark_event_inbox_bot_loop_guarded,
     promote_lark_event_inbox_co_addressed_item,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN
@@ -1133,6 +1140,8 @@ def _process_lark_goal_topic_event(
         if ingress_mode != "async_inbox"
         else None
     )
+    shared_runtime_root = Path(runtime_root).expanduser().resolve()
+    existing_delivery: Mapping[str, object] | None = None
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         try:
             _, existing_delivery = _load_manager_delivery(project=root, config_path=config_path, event=canonical)
@@ -1151,6 +1160,74 @@ def _process_lark_goal_topic_event(
         acknowledge_lark_event_inbox(project=root, config_path=config_path, message_ids=[source_message_id], execute=True)
         return {"ok": True, "status": "already_acknowledged", "goal_id": goal_id, "inbox_config_ref": config_ref}
 
+    recipient_key = _bot_loop_recipient_key(route)
+    if manager:
+        prior_guard_reason = (
+            existing_lark_event_inbox_bot_loop_guard(
+                project=root, config_path=config_path, message_id=source_message_id,
+            )
+            if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED
+            else None
+        )
+        if prior_guard_reason is not None:
+            authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+            trigger_reason = prior_guard_reason
+            canonical["bot_loop_guarded"] = True
+            canonical["bot_loop_guard_reason"] = prior_guard_reason
+        elif existing_delivery is None and not is_lark_event_inbox_processed(
+            project=root, config_path=config_path, message_id=source_message_id,
+        ):
+            loop_guard = _evaluate_lark_bot_loop_guard(
+                shared_runtime_root,
+                event=event,
+                message_id=source_message_id,
+                turn_authorized=authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED,
+                turn_trigger=_str_field(route, "turn_trigger", "addressed"),
+                recipient_key=recipient_key,
+            )
+            if authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED and not loop_guard["allowed"]:
+                authority_mode = ManagerAuthorityMode.CONTEXT_ONLY
+                trigger_reason = str(loop_guard["reason"])
+                canonical["bot_loop_guarded"] = True
+                canonical["bot_loop_guard_reason"] = trigger_reason
+    else:
+        if is_lark_event_inbox_processed(
+            project=root, config_path=config_path, message_id=source_message_id
+        ):
+            return {
+                "ok": True,
+                "status": "already_acknowledged",
+                "goal_id": goal_id,
+                "inbox_config_ref": config_ref,
+            }
+        loop_guard = _evaluate_lark_bot_loop_guard(
+            shared_runtime_root,
+            event=event,
+            message_id=source_message_id,
+            turn_authorized=True,
+            recipient_key=recipient_key,
+        )
+        if not loop_guard["allowed"]:
+            # Record terminal processed ACK for every worker ingress mode so
+            # durable intake cleans up and replays stay rejected even if guard
+            # decision history evicts older entries.
+            acknowledge_lark_event_inbox(
+                project=root,
+                config_path=config_path,
+                message_ids=[source_message_id],
+                execute=True,
+            )
+            return {
+                "ok": True,
+                "status": "ignored",
+                "reason": normalize_lark_topic_event_rejection_reason(loop_guard["reason"])
+                or LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value,
+                "goal_id": goal_id,
+                "turn_authorized": False,
+                "model_invoked": False,
+                "external_write_performed": False,
+            }
+
     if manager and trigger_reason == co_addressed:
         canonical[co_addressed] = True
         _record_source_assignment(
@@ -1158,6 +1235,11 @@ def _process_lark_goal_topic_event(
             owner_kind="worker", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
         )
     ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
+    if manager and canonical.get("bot_loop_guarded") is True and not _int_field(ingest, "accepted_count"):
+        mark_lark_event_inbox_bot_loop_guarded(
+            project=root, config_path=config_path, message_id=source_message_id,
+            reason=str(canonical.get("bot_loop_guard_reason") or trigger_reason or ""),
+        )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(
             project=root, config_path=config_path, message_id=source_message_id,

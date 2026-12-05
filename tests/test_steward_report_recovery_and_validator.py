@@ -514,7 +514,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -527,6 +528,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
             runtime_profile=runtime_profile,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     turns_seen: list[dict[str, Any]] = []
@@ -776,7 +778,8 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -789,6 +792,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
             runtime_profile=runtime_profile,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     monkeypatch.setattr(AntigravityAdapter, "start", classmethod(fake_start))
