@@ -8,6 +8,8 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -113,6 +115,44 @@ def test_status_only_never_restarts_a_lost_host(tmp_path: Path, monkeypatch: pyt
     finally:
         client.close_transport()
         other.close_transport()
+
+
+def test_second_client_continues_session_after_launcher_process_exits(tmp_path: Path) -> None:
+    launcher = """
+import json, sys
+from pathlib import Path
+from loopx.hosts.oar_client import OarSessionClient
+root = Path(sys.argv[1])
+client = OarSessionClient(runtime_dir=root / "host", allow_scripted_runtime=True)
+session = client.open_session({"runtimeId": "scripted", "cwd": str(root),
+                              "scriptedTurns": [{"text": "Second client's reply."}]})
+ready = root / "ready.json"
+pending = ready.with_suffix(".tmp")
+pending.write_text(json.dumps({"pid": client.health()["pid"], "key": session["session_key"]}))
+pending.replace(ready)
+sys.stdin.readline()
+"""
+    ready = tmp_path / "ready.json"
+    client = OarSessionClient(runtime_dir=tmp_path / "host", allow_scripted_runtime=True)
+    with subprocess.Popen([sys.executable, "-c", launcher, str(tmp_path)], stdin=subprocess.PIPE) as first:
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert first.poll() is None and time.monotonic() < deadline, "Launcher did not open a session"
+                time.sleep(0.025)
+            session = json.loads(ready.read_text())
+            assert client.health()["pid"] == session["pid"]
+            first.communicate(input=b"exit\n", timeout=10)
+            assert first.returncode == 0
+            reply = client.prompt({"session_key": session["key"], "input": "Continue after launcher exit."})
+            assert reply["text"] == "Second client's reply."
+            assert client.health()["pid"] == session["pid"]
+        finally:
+            if first.poll() is None:
+                first.kill()
+            if ready.exists():
+                client.shutdown()
+            client.close_transport()
 
 
 def test_oar_execution_engine_selection_flag() -> None:

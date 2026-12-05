@@ -1173,9 +1173,6 @@ jobs:
           python -m pytest -q
           tests/canary/test_repository_root.py::test_plan_renders_repository_paths_in_canonical_posix_form
 
-      - name: Qualify shared OAR host lifetime on native Windows
-        run: python -m pytest -q tests/control_plane/test_windows_host_process.py::test_shared_oar_job_lives_with_daemon_after_launcher_exits
-
       - name: Qualify native Windows quota settlement Turn rendering
         # The settlement plan renders the Turn reference for the host shell, so
         # only a native Windows host can check that the generated command
@@ -1340,6 +1337,12 @@ jobs:
         # skipped PostgreSQL provider still imports `pg`), and this lane never
         # installed the root dependencies before.
         run: npm ci --ignore-scripts
+
+      - name: Qualify shared OAR host lifetime on native Windows
+        run: >-
+          python -m pytest -q
+          tests/control_plane/test_windows_host_process.py::test_shared_oar_job_lives_with_daemon_after_launcher_exits
+          tests/control_plane/test_oar_session_client.py::test_second_client_continues_session_after_launcher_process_exits
 
       - name: Qualify host-hardened control-plane suites on native Windows
         # These suites carry the native Windows branches, durability flushes and
