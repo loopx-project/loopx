@@ -57,10 +57,10 @@ from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...control_plane.collaboration.source_chat_observation import (
     original_delivery_facts,
     original_return_message_anchor,
-    original_return_turn,
     trusted_source_chat_root,
 )
 from ..native_chat.file_discovery import file_change_fingerprint
+from ..native_chat.session_archive_read import original_return_turn
 
 class ReturnResolutionBlocked(ValueError, RuntimeError):
     """A return cannot be resolved; ``reason`` is the provider-neutral code.

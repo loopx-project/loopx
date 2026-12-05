@@ -6,9 +6,12 @@ from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .session_archive import CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from ...chat_store import ChatSessionStore
 
 
 def _committed_archives(session_dir: Path, session_id: str) -> Iterator[tuple[Path, dict[str, Any]]]:
@@ -95,3 +98,50 @@ def archived_message(session_dir: Path, session_id: str, message_id: str) -> dic
                 or digest.hexdigest() != manifest.get("messages_archived_sha256")):
             raise ValueError("archived message journal does not match its manifest")
     return match
+
+
+def _initial_delivery_receipt_matches(turn: dict[str, Any], route: dict[str, Any]) -> bool:
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    singular = response.get("context_handoff_receipt")
+    receipts = response.get("context_handoff_receipts")
+    if receipts is None:
+        receipts = [singular]
+    elif singular is not None or not isinstance(receipts, list):
+        return False
+    matches = [receipt for receipt in receipts if isinstance(receipt, dict)
+               and receipt.get("request_id") == route["request_id"]]
+    return (len(matches) == 1 and matches[0].get("status") == "delivered"
+            and matches[0].get("replayed") is False
+            and all(matches[0].get(key) == route.get(key) for key in ("goal_id", "agent_id", "goal_ref")))
+
+
+def original_return_turn(
+    store: ChatSessionStore, route: dict[str, Any], *, turn_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the original Turn with archived history as a trusted source."""
+    session_id, client_id = route["session_id"], route["client_turn_id"]
+    session_dir = store._session_dir(session_id)
+    pinned_id = route.get("turn_id")
+    if pinned_id is not None:
+        if turn_id is not None and turn_id != pinned_id:
+            return None
+        turn = store.load_turn(session_id, pinned_id)
+        if turn is None:
+            turn = archived_turn(session_dir, session_id, client_id, turn_id=pinned_id)
+        if turn is not None and turn.get("turn_id") != pinned_id:
+            return None
+    else:
+        live = store.turn_for_client(session_id, client_id)
+        archived = archived_turn(session_dir, session_id, client_id)
+        if live and archived and live.get("turn_id") != archived.get("turn_id"):
+            originals = [candidate for candidate in (live, archived)
+                         if _initial_delivery_receipt_matches(candidate, route)]
+            turn = originals[0] if len(originals) == 1 else None
+        else:
+            turn = live or archived
+    if (turn is not None and turn.get("client_turn_id") == client_id and turn.get("session_id") == session_id
+            and (turn_id is None or turn.get("turn_id") == turn_id)):
+        return turn
+    return None

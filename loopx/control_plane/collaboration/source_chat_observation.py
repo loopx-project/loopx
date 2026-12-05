@@ -135,55 +135,6 @@ def trusted_source_chat_root(store, route):
     return str(root)
 
 
-def _initial_delivery_receipt_matches(turn, route):
-    response = turn.get("response")
-    if not isinstance(response, dict):
-        return False
-    singular = response.get("context_handoff_receipt")
-    receipts = response.get("context_handoff_receipts")
-    if receipts is None:
-        receipts = [singular]
-    elif singular is not None or not isinstance(receipts, list):
-        return False
-    matches = [receipt for receipt in receipts if isinstance(receipt, dict)
-               and receipt.get("request_id") == route["request_id"]]
-    return (len(matches) == 1 and matches[0].get("status") == "delivered"
-            and matches[0].get("replayed") is False
-            and all(matches[0].get(key) == route.get(key) for key in ("goal_id", "agent_id", "goal_ref")))
-
-
-def original_return_turn(
-    store: ChatSessionStore, route: dict[str, Any], *, turn_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Resolve the original Turn with archived history as a trusted source."""
-    from ...capabilities.native_chat.session_archive_read import archived_turn
-
-    session_id, client_id = route["session_id"], route["client_turn_id"]
-    session_dir = store._session_dir(session_id)
-    pinned_id = route.get("turn_id")
-    if pinned_id is not None:
-        if turn_id is not None and turn_id != pinned_id:
-            return None
-        turn = store.load_turn(session_id, pinned_id)
-        if turn is None:
-            turn = archived_turn(session_dir, session_id, client_id, turn_id=pinned_id)
-        if turn is not None and turn.get("turn_id") != pinned_id:
-            return None
-    else:
-        live = store.turn_for_client(session_id, client_id)
-        archived = archived_turn(session_dir, session_id, client_id)
-        if live and archived and live.get("turn_id") != archived.get("turn_id"):
-            originals = [candidate for candidate in (live, archived)
-                         if _initial_delivery_receipt_matches(candidate, route)]
-            turn = originals[0] if len(originals) == 1 else None
-        else:
-            turn = live or archived
-    if (turn is not None and turn.get("client_turn_id") == client_id and turn.get("session_id") == session_id
-            and (turn_id is None or turn.get("turn_id") == turn_id)):
-        return turn
-    return None
-
-
 def original_delivery_facts(row: dict[str, Any], route: dict[str, Any], turn: dict[str, Any],
                             *, source_id: str | None) -> dict[str, Any]:
     # Adapt trusted store/authority facts only. The common typed owner decides
