@@ -430,3 +430,69 @@ def test_desktop_nvm_floor_matches_core_and_recovers_24_21_0_over_22_22_3_defaul
     assert recovered_probe.ready is True
     assert recovered_probe.status == "ready"
     assert recovered_probe.version == "24.21.0"
+
+
+def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    expected_tuple = node_probe.MINIMUM_NODE_VERSION
+    expected_text = node_probe.MINIMUM_NODE_VERSION_TEXT
+
+    # 1. Core TS node_version.ts matches Python node_probe.py.
+    node_version_ts = (
+        repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
+    ).read_text(encoding="utf-8")
+    ts_match = re.search(r"MINIMUM_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts)
+    assert ts_match is not None
+    assert tuple(int(part) for part in ts_match.groups()) == expected_tuple
+
+    # 2. Desktop services.rs matches Python node_probe.py.
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    rs_match = re.search(
+        r"const MINIMUM_SUPPORTED_NODE:\s*\(u64,\s*u64,\s*u64\)\s*=\s*\((\d+),\s*(\d+),\s*(\d+)\);",
+        services_rs,
+    )
+    assert rs_match is not None
+    assert tuple(int(part) for part in rs_match.groups()) == expected_tuple
+
+    # 3. Public Host Integration protocol, install docs, and Desktop docs all state the same floor.
+    for relative in (
+        "docs/reference/protocols/host-integration-surface-v0.md",
+        "docs/guides/installing-loopx.md",
+        "docs/development/frontend-delivery.md",
+        "apps/desktop/loopx-control-plane/README.md",
+        "packages/loopx-core/README.md",
+    ):
+        text = (repo_root / relative).read_text(encoding="utf-8")
+        versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
+        assert versions == {expected_text}, f"{relative} declared Node.js {sorted(versions)}, expected {expected_text}"
+
+    # 4. Shared probe and readiness diagnostics reject legacy 22.22.3 and admit 24.21.0.
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    for raw_version, expected_status, expected_ready in (
+        ("v22.22.3\n", "unsupported", False),
+        (f"v{expected_text}\n", "ready", True),
+    ):
+        monkeypatch.setattr(
+            node_probe.subprocess,
+            "run",
+            lambda *_args, _out=raw_version, **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+        )
+        probe = node_probe.probe_node()
+        assert probe.status == expected_status
+        assert probe.ready is expected_ready
+        assert probe.version == raw_version.strip().lstrip("v")
+
+        readiness = effect_runtime.collect_effect_runtime_readiness(deep=False)
+        assert readiness["status"] == expected_status
+        assert readiness["ready"] is expected_ready
+        assert readiness["minimum_node_version"] == expected_text
+        assert readiness["detected_node_version"] == raw_version.strip().lstrip("v")
+        if not expected_ready:
+            assert readiness["runtime_lifecycle"]["diagnostic_code"] == "node_unavailable"
+            assert expected_text in str(readiness["recommended_action"])

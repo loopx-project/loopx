@@ -238,6 +238,28 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     assert any(part.endswith("goal_worker.ts") for part in launched[0])
     assert "--runtime" in launched[0] and "pi" in launched[0]
     assert "--model" in launched[0] and "gpt-5" in launched[0]
+    assert "--discard-uncertain-dispatch" not in launched[0]
+
+    # Explicit uncertain-dispatch override forwards only for --engine oar and fails closed for --engine api.
+    launched.clear()
+    outputs.clear()
+    args.discard_uncertain_dispatch = True
+    rc_oar = handle_opencode2_goal_worker_command(
+        args, lambda payload, _fmt, _r: outputs.append(payload)
+    )
+    assert rc_oar == 0
+    assert "--discard-uncertain-dispatch" in launched[0]
+
+    launched.clear()
+    outputs.clear()
+    args.engine = "api"
+    rc_api = handle_opencode2_goal_worker_command(
+        args, lambda payload, _fmt, _r: outputs.append(payload)
+    )
+    assert rc_api == 1
+    assert outputs[0]["ok"] is False
+    assert outputs[0]["error_kind"] == "invalid_argument"
+    assert launched == []
 
 
 @pytest.mark.parametrize(

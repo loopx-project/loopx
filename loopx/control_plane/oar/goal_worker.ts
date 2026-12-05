@@ -20,7 +20,12 @@ import { turnEndAfter } from "@botiverse/oar/observe";
 
 import { withFileMutationLock } from "../effect_runtime_io.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
-import { OarSessionHub, type OpenOarSessionParams } from "./session_hub.ts";
+import {
+  normalizeOarInputId,
+  OarSessionHub,
+  type OpenOarSessionParams,
+} from "./session_hub.ts";
+import { OarSessionSqliteStore } from "./session_sqlite_store.ts";
 import { resolveOarRuntimeId } from "./runtime_loader.ts";
 import type { LoopxPermissionMode } from "./session_policy.ts";
 
@@ -86,6 +91,7 @@ export interface GoalWorkerInFlightDispatch {
   readonly inputId: string;
   readonly isInitialTask: boolean;
   readonly sessionId: string;
+  readonly sessionKey?: string;
   readonly dispatchedAt: number;
 }
 
@@ -160,7 +166,9 @@ export interface RunOarGoalWorkerOptions {
   readonly maxDispatchRejections?: number;
   readonly maxCycles?: number;
   readonly forceResume?: boolean;
+  readonly discardUncertainDispatch?: boolean;
   readonly stateDir?: string;
+  readonly sessionsDbPath?: string;
   readonly hub?: OarSessionHub;
   readonly stateStore?: GoalWorkerStateStore;
   readonly quotaProbe?: GoalQuotaProbe;
@@ -214,6 +222,11 @@ export function defaultGoalWorkerStateRoot(): string {
   }
   const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
   return path.join(xdgState, "loopx", "oar-goal-worker");
+}
+
+export function defaultGoalWorkerSessionsDbPath(stateDir?: string): string {
+  const root = stateDir ? path.resolve(stateDir) : defaultGoalWorkerStateRoot();
+  return path.join(root, "oar-sessions", "sessions.sqlite");
 }
 
 export function pidIsAlive(pid: number): boolean {
@@ -539,18 +552,21 @@ export function createGoalQuotaProbe(options: {
 
 type InFlightReconciliation = "completed" | "handled" | "not_executed" | "uncertain";
 
-function reconcileInFlightDispatchFromRecords(
+function reconcileInFlightDispatchFromStream(
   hub: OarSessionHub,
   sessionKey: string,
   inFlight: GoalWorkerInFlightDispatch,
 ): InFlightReconciliation {
   const records: RawEvent[] = [];
   let afterSeq = -1;
+  let persistenceDegraded = false;
   try {
     while (true) {
       // Reconciliation runs in this process and can inspect native events larger than an RPC frame.
       const page = hub.readRecords({ sessionKey, afterSeq, limit: 2_000 }, Infinity);
       if (page.native_session_id !== inFlight.sessionId) return "uncertain";
+      const persistence = (page as { readonly persistence?: { readonly degraded?: boolean | null } }).persistence;
+      if (persistence?.degraded === true) persistenceDegraded = true;
       records.push(...page.records);
       const lastRead = page.records.at(-1)?.seq;
       if (lastRead === undefined || lastRead >= page.last_seq) break;
@@ -560,17 +576,44 @@ function reconcileInFlightDispatchFromRecords(
   } catch {
     return "uncertain";
   }
+  if (persistenceDegraded) return "uncertain";
+  const normalizedInputId = normalizeOarInputId(inFlight.inputId) ?? inFlight.inputId;
   const root = records.filter((record) => record.sessionId === inFlight.sessionId && record.agentPath.length === 0);
-  const request = root.find((record) => record.kind === "request" && record.direction === "toRuntime"
-    && record.body.kind === "prompt" && record.body.inputId === inFlight.inputId);
+  const request = root.find(
+    (record) =>
+      record.kind === "request" &&
+      record.direction === "toRuntime" &&
+      record.body.kind === "prompt" &&
+      (record.body.inputId === inFlight.inputId || record.body.inputId === normalizedInputId),
+  );
   if (request?.kind !== "request") return "uncertain";
   if (root.some((record) => record.kind === "response" && record.requestId === request.id
     && record.body.kind === "rejected")) return "not_executed";
 
   // Use the same input, queue and turn-end correlation as the live prompt.
-  const outcome = turnEndAfter(root, request.seq, inFlight.sessionId, inFlight.inputId);
+  const matchedInputId = request.body.kind === "prompt" ? request.body.inputId : inFlight.inputId;
+  const outcome = turnEndAfter(root, request.seq, inFlight.sessionId, matchedInputId);
   if (outcome?.kind === "handled") return "handled";
   return outcome?.kind === "completed" ? "completed" : "uncertain";
+}
+
+function reconcileInFlightDispatchFromRecords(
+  hub: OarSessionHub,
+  openSessionKey: string,
+  inFlight: GoalWorkerInFlightDispatch,
+): InFlightReconciliation {
+  const streamKeys: string[] = [];
+  if (typeof inFlight.sessionKey === "string" && inFlight.sessionKey.trim()) {
+    streamKeys.push(inFlight.sessionKey.trim());
+  }
+  if (openSessionKey && !streamKeys.includes(openSessionKey)) {
+    streamKeys.push(openSessionKey);
+  }
+  for (const key of streamKeys) {
+    const reconciled = reconcileInFlightDispatchFromStream(hub, key, inFlight);
+    if (reconciled !== "uncertain") return reconciled;
+  }
+  return "uncertain";
 }
 
 function goalWorkerRuntime(id: string) {
@@ -600,7 +643,12 @@ export async function runOarGoalWorker(
     options.maxDispatchRejections ?? DEFAULT_MAX_DISPATCH_REJECTIONS,
   );
   const ownsHub = !options.hub;
-  const hub = options.hub ?? new OarSessionHub();
+  const ownedSessionStore = ownsHub
+    ? new OarSessionSqliteStore(
+        options.sessionsDbPath ?? defaultGoalWorkerSessionsDbPath(options.stateDir),
+      )
+    : null;
+  const hub = options.hub ?? new OarSessionHub({ sessionStore: ownedSessionStore });
   const ownerId = `${process.pid}:${randomUUID()}`;
 
   const lease = await store.acquireLease(options.goalId, ownerId);
@@ -696,6 +744,11 @@ export async function runOarGoalWorker(
     } else if (options.sessionId && !options.runtimeId) {
       throw new Error("--runtime is required to attach a native --session-id without a saved runtime binding");
     }
+    const canUnpause =
+      Boolean(options.forceResume) ||
+      (Boolean(options.discardUncertainDispatch) &&
+        existing?.pausedReason === "inflight_dispatch_reconciliation_required");
+    let allowDiscardExistingUncertain = Boolean(options.discardUncertainDispatch);
     const state: GoalWorkerState = existing
       ? {
           ...existing,
@@ -711,13 +764,12 @@ export async function runOarGoalWorker(
           pendingTaskBody: existing.initialTaskDelivered
             ? null
             : (existing.pendingTaskBody ?? options.taskBody ?? null),
-          inFlightDispatch:
-            options.forceResume && existing.pausedReason === "inflight_dispatch_reconciliation_required"
-              ? null
-              : (existing.inFlightDispatch ?? null),
+          // Retain the original inputId and archive stream identity across --force-resume
+          // so recovery always verifies durable session records before any re-dispatch.
+          inFlightDispatch: existing.inFlightDispatch ?? null,
           dispatchRejectionCount: existing.dispatchRejectionCount ?? 0,
-          paused: options.forceResume ? false : existing.paused,
-          pausedReason: options.forceResume ? null : existing.pausedReason,
+          paused: canUnpause ? false : existing.paused,
+          pausedReason: canUnpause ? null : existing.pausedReason,
         }
       : {
           schemaVersion: OAR_GOAL_WORKER_STATE_SCHEMA,
@@ -941,7 +993,10 @@ export async function runOarGoalWorker(
             openSessionKey,
             state.inFlightDispatch,
           );
-          if (reconciled === "handled") return await pauseAfterNativeHandling();
+          if (reconciled === "handled") {
+            allowDiscardExistingUncertain = false;
+            return await pauseAfterNativeHandling();
+          }
           if (reconciled === "completed") {
             state.turns += 1;
             if (state.inFlightDispatch.isInitialTask) {
@@ -952,16 +1007,27 @@ export async function runOarGoalWorker(
             state.dispatchRejectionCount = 0;
             state.unchangedPolls = 0;
             state.schedulerToken = "";
+            allowDiscardExistingUncertain = false;
             await store.write(state.goalId, state);
             options.onNotice?.({
               kind: "dispatch_reconciled",
-              message: "Reconciled previously in-flight goal turn from resumed native session records.",
+              message: "Reconciled previously in-flight goal turn from durable native session records.",
             });
             continue;
           }
           if (reconciled === "not_executed") {
             state.inFlightDispatch = null;
+            allowDiscardExistingUncertain = false;
             await store.write(state.goalId, state);
+          } else if (allowDiscardExistingUncertain) {
+            const discardedInputId = state.inFlightDispatch.inputId;
+            state.inFlightDispatch = null;
+            allowDiscardExistingUncertain = false;
+            await store.write(state.goalId, state);
+            options.onNotice?.({
+              kind: "uncertain_dispatch_discarded",
+              message: `Explicitly discarded uncertain in-flight dispatch '${discardedInputId}' after durable records could not confirm its outcome.`,
+            });
           } else {
             state.paused = true;
             state.pausedReason = "inflight_dispatch_reconciliation_required";
@@ -969,7 +1035,7 @@ export async function runOarGoalWorker(
             options.onNotice?.({
               kind: "paused",
               message:
-                "Paused goal worker because a previously dispatched turn has uncertain execution state; inspect native session before resuming.",
+                "Paused goal worker because a previously dispatched turn has uncertain execution state; inspect durable native session records or pass --discard-uncertain-dispatch to explicitly authorize re-execution.",
             });
             return {
               kind: "paused",
@@ -1000,6 +1066,7 @@ export async function runOarGoalWorker(
           inputId,
           isInitialTask,
           sessionId: state.nativeSessionId ?? openSessionKey,
+          sessionKey: openSessionKey,
           dispatchedAt: now(),
         };
         await store.write(state.goalId, state);
@@ -1202,6 +1269,7 @@ export async function runOarGoalWorker(
     }
     if (ownsHub) {
       await hub.disposeAll().catch(() => {});
+      ownedSessionStore?.close();
     }
     if (!leaseLost) {
       await store.releaseLease(options.goalId, ownerId).catch(() => {});
@@ -1224,7 +1292,9 @@ export function parseOarGoalWorkerArgs(argv: readonly string[]): {
   readonly maxTurns?: number;
   readonly maxDurationMs?: number;
   readonly forceResume: boolean;
+  readonly discardUncertainDispatch: boolean;
   readonly stateDir?: string;
+  readonly sessionsDbPath?: string;
   readonly operation: string;
   readonly help: boolean;
 } {
@@ -1242,7 +1312,9 @@ export function parseOarGoalWorkerArgs(argv: readonly string[]): {
   let maxTurns: number | undefined;
   let maxDurationMs: number | undefined;
   let forceResume = false;
+  let discardUncertainDispatch = false;
   let stateDir: string | undefined;
+  let sessionsDbPath: string | undefined;
   let operation = "opencode2_goal_worker";
   let help = false;
 
@@ -1309,8 +1381,14 @@ export function parseOarGoalWorkerArgs(argv: readonly string[]): {
       case "--force-resume":
         forceResume = true;
         break;
+      case "--discard-uncertain-dispatch":
+        discardUncertainDispatch = true;
+        break;
       case "--state-dir":
         stateDir = next();
+        break;
+      case "--sessions-db":
+        sessionsDbPath = next();
         break;
       case "--operation":
         operation = next();
@@ -1338,7 +1416,9 @@ export function parseOarGoalWorkerArgs(argv: readonly string[]): {
     maxTurns,
     maxDurationMs,
     forceResume,
+    discardUncertainDispatch,
     stateDir,
+    sessionsDbPath,
     operation,
     help,
   };
@@ -1359,7 +1439,7 @@ async function main(): Promise<void> {
   const args = parseOarGoalWorkerArgs(process.argv.slice(2));
   if (args.help || !args.goalId || !args.directory) {
     process.stdout.write(
-      "usage: goal_worker.ts --goal-id <id> --directory <dir> [--runtime <id>] (new OAR workers default to codex with workspace-write)\n",
+      "usage: goal_worker.ts --goal-id <id> --directory <dir> [--runtime <id>] [--force-resume] [--discard-uncertain-dispatch] [--sessions-db <path>] (new OAR workers default to codex with workspace-write)\n",
     );
     return;
   }
@@ -1378,7 +1458,9 @@ async function main(): Promise<void> {
     maxTurns: args.maxTurns,
     maxDurationMs: args.maxDurationMs,
     forceResume: args.forceResume,
+    discardUncertainDispatch: args.discardUncertainDispatch,
     stateDir: args.stateDir,
+    sessionsDbPath: args.sessionsDbPath,
   });
   process.stdout.write(
     `${JSON.stringify({ version: 1, operation: args.operation, ok: result.kind !== "error", result }, null, 2)}\n`,

@@ -74,7 +74,18 @@ def register_opencode2_goal_worker_command(
     parser.add_argument(
         "--force-resume",
         action="store_true",
-        help="Restart the loop even when worker state is paused.",
+        help=(
+            "Restart a paused loop. For --engine oar, an unverified in-flight dispatch "
+            "is still checked against durable session records first and stays paused if uncertain."
+        ),
+    )
+    parser.add_argument(
+        "--discard-uncertain-dispatch",
+        action="store_true",
+        help=(
+            "OAR only: after verifying durable records cannot confirm an unverified in-flight "
+            "dispatch, discard it and explicitly authorize re-execution."
+        ),
     )
     parser.add_argument(
         "--state-dir",
@@ -106,6 +117,16 @@ def handle_opencode2_goal_worker_command(
     args: argparse.Namespace, print_payload: PrintPayload
 ) -> int:
     engine = str(getattr(args, "engine", "api") or "api").strip().lower()
+    discard_uncertain = bool(getattr(args, "discard_uncertain_dispatch", False))
+    if discard_uncertain and engine != "oar":
+        payload: dict[str, object] = {
+            "ok": False,
+            "schema_version": "loopx_opencode2_worker_error_v0",
+            "error_kind": "invalid_argument",
+            "reason": "--discard-uncertain-dispatch is only supported with --engine oar.",
+        }
+        print_payload(payload, args.format, _render_worker_markdown)
+        return 1
     if engine == "oar":
         node_args = [
             "node",
@@ -126,6 +147,8 @@ def handle_opencode2_goal_worker_command(
         reasoning_effort = getattr(args, "reasoning_effort", None)
         if reasoning_effort:
             node_args += ["--reasoning-effort", str(reasoning_effort)]
+        if discard_uncertain:
+            node_args.append("--discard-uncertain-dispatch")
     else:
         worker_path = _materialized_worker_path()
         node_args = [

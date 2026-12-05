@@ -23,6 +23,7 @@ import {
   type GoalWorkerStateStore,
 } from "../../loopx/control_plane/oar/goal_worker.ts";
 import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
+import { OarSessionSqliteStore } from "../../loopx/control_plane/oar/session_sqlite_store.ts";
 
 function runNowDecision(): GoalQuotaDecision {
   return {
@@ -109,11 +110,15 @@ test("goal_worker quota helpers preserve exact LoopX admission, backoff, and ter
     "--runtime", "pi",
     "--max-turns", "50",
     "--force-resume",
+    "--discard-uncertain-dispatch",
+    "--sessions-db", "/tmp/oar-sessions.sqlite",
   ]);
   assert.equal(parsed.goalId, "g-9");
   assert.equal(parsed.runtimeId, "pi");
   assert.equal(parsed.maxTurns, 50);
   assert.equal(parsed.forceResume, true);
+  assert.equal(parsed.discardUncertainDispatch, true);
+  assert.equal(parsed.sessionsDbPath, "/tmp/oar-sessions.sqlite");
 });
 
 test("goal worker lease admits one concurrent owner and preserves takeover ownership", async t => {
@@ -1018,4 +1023,368 @@ test("runOarGoalWorker settles outer interrupted + inner completed without re-di
   const persisted = await store.read("goal-uncertain-interrupt");
   assert.ok(persisted?.inFlightDispatch);
   assert.equal(persisted?.inFlightDispatch?.inputId, uncertainInputs[0]?.inputId);
+});
+
+test("durable OAR archive reconciles completed, rejected, and unknown dispatches across restarts without --force-resume replay", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-durable-reconcile-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Completed in durable archive + lost receipt:
+  //    - Restart without archive stays paused (0 new dispatches).
+  //    - --force-resume without archive STILL stays paused and preserves original inputId/sessionKey (0 new dispatches).
+  //    - Restart with durable archive (--force-resume) settles original inputId with 0 new dispatches.
+  {
+    const stateDir = path.join(dir, "completed-state");
+    const dbPath = path.join(dir, "completed-archive", "sessions.sqlite");
+    const nativeExecutions: string[] = [];
+    const runtime = scriptedRuntime({
+      id: "scripted",
+      turn: (turn) => {
+        nativeExecutions.push(turn.input);
+        turn.say("Completed once natively.");
+      },
+    });
+    const store1 = new OarSessionSqliteStore(dbPath);
+    const hub1 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store1 });
+    const origSend = hub1.sendPrompt.bind(hub1);
+    t.mock.method(hub1, "sendPrompt", async (params: Parameters<typeof origSend>[0]) => {
+      await origSend(params);
+      throw new Error("receipt lost after native turn completed");
+    });
+
+    await assert.rejects(
+      () =>
+        runOarGoalWorker({
+          hub: hub1,
+          runtimeId: "scripted",
+          goalId: "goal-durable-completed",
+          directory: dir,
+          taskBody: "Execute exactly once",
+          stateDir,
+          quotaProbe: async () => runNowDecision(),
+          sleepImpl: async () => {},
+        }),
+      /receipt lost after native turn completed/,
+    );
+    await hub1.disposeAll();
+    store1.close();
+
+    assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+    const workerStore = createGoalWorkerStateStore({ root: stateDir });
+    const afterCrash = await workerStore.read("goal-durable-completed");
+    assert.ok(afterCrash?.inFlightDispatch?.inputId);
+    assert.ok(afterCrash?.inFlightDispatch?.sessionKey);
+    const originalInputId = afterCrash.inFlightDispatch.inputId;
+    const originalSessionKey = afterCrash.inFlightDispatch.sessionKey;
+
+    // A fresh Hub without access to the durable archive pauses on normal restart AND on --force-resume.
+    const hubNoArchive = new OarSessionHub({ runtimeResolver: async () => runtime });
+    try {
+      const pausedNormal = await runOarGoalWorker({
+        hub: hubNoArchive,
+        runtimeId: "scripted",
+        goalId: "goal-durable-completed",
+        directory: dir,
+        stateDir,
+        quotaProbe: async () => runNowDecision(),
+        sleepImpl: async () => {},
+      });
+      assert.equal(pausedNormal.kind, "paused");
+      assert.equal(pausedNormal.reason, "inflight_dispatch_reconciliation_required");
+      assert.equal(nativeExecutions.length, 1);
+
+      const pausedForceResume = await runOarGoalWorker({
+        hub: hubNoArchive,
+        runtimeId: "scripted",
+        goalId: "goal-durable-completed",
+        directory: dir,
+        stateDir,
+        forceResume: true,
+        quotaProbe: async () => runNowDecision(),
+        sleepImpl: async () => {},
+      });
+      assert.equal(pausedForceResume.kind, "paused");
+      assert.equal(pausedForceResume.reason, "inflight_dispatch_reconciliation_required");
+      assert.equal(nativeExecutions.length, 1, "--force-resume must never replay an unverified dispatch");
+
+      const stillPreserved = await workerStore.read("goal-durable-completed");
+      assert.equal(stillPreserved?.inFlightDispatch?.inputId, originalInputId);
+      assert.equal(stillPreserved?.inFlightDispatch?.sessionKey, originalSessionKey);
+    } finally {
+      await hubNoArchive.disposeAll();
+    }
+
+    // A fresh Hub backed by the original durable archive reconciles and settles with 0 new dispatches.
+    const store2 = new OarSessionSqliteStore(dbPath);
+    const hub2 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store2 });
+    const notices: string[] = [];
+    let probeCount = 0;
+    try {
+      const settled = await runOarGoalWorker({
+        hub: hub2,
+        runtimeId: "scripted",
+        goalId: "goal-durable-completed",
+        directory: dir,
+        stateDir,
+        forceResume: true,
+        quotaProbe: async () => (probeCount++ === 0 ? runNowDecision() : terminalDecision()),
+        sleepImpl: async () => {},
+        onNotice: (notice) => notices.push(notice.kind),
+      });
+      assert.equal(settled.kind, "completed");
+      assert.equal(settled.turns, 1);
+      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+      assert.ok(notices.includes("dispatch_reconciled"));
+
+      const finalState = await workerStore.read("goal-durable-completed");
+      assert.equal(finalState?.turns, 1);
+      assert.equal(finalState?.initialTaskDelivered, true);
+      assert.equal(finalState?.pendingTaskBody, null);
+      assert.equal(finalState?.inFlightDispatch, null);
+    } finally {
+      await hub2.disposeAll();
+      store2.close();
+    }
+
+    // Even when explicit discardUncertainDispatch is passed, a completed durable archive
+    // must still settle the original input rather than re-executing it.
+    await workerStore.write("goal-durable-completed", {
+      ...afterCrash,
+      paused: true,
+      pausedReason: "inflight_dispatch_reconciliation_required",
+    });
+    const store3 = new OarSessionSqliteStore(dbPath);
+    const hub3 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store3 });
+    let probeCount3 = 0;
+    try {
+      const settledEvenWithDiscard = await runOarGoalWorker({
+        hub: hub3,
+        runtimeId: "scripted",
+        goalId: "goal-durable-completed",
+        directory: dir,
+        stateDir,
+        discardUncertainDispatch: true,
+        quotaProbe: async () => (probeCount3++ === 0 ? runNowDecision() : terminalDecision()),
+        sleepImpl: async () => {},
+      });
+      assert.equal(settledEvenWithDiscard.kind, "completed");
+      assert.equal(settledEvenWithDiscard.turns, 1);
+      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+    } finally {
+      await hub3.disposeAll();
+      store3.close();
+    }
+
+    // A degraded durable archive (recorded write failures) must fail closed even on --force-resume.
+    await workerStore.write("goal-durable-completed", {
+      ...afterCrash,
+      paused: true,
+      pausedReason: "inflight_dispatch_reconciliation_required",
+    });
+    const store4 = new OarSessionSqliteStore(dbPath);
+    // Mark the archived stream degraded in SQLite via a fresh writer update.
+    const { DatabaseSync } = await import("node:sqlite");
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb
+        .prepare("UPDATE oar_sessions SET archive_health = ? WHERE session_key = ?")
+        .run(
+          JSON.stringify({
+            degraded: true,
+            failedRecordCount: 1,
+            failedRecordSeqs: [2],
+            lastError: "simulated disk write failure",
+          }),
+          originalSessionKey,
+        );
+    } finally {
+      rawDb.close();
+    }
+    const hub4 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store4 });
+    try {
+      const degradedPaused = await runOarGoalWorker({
+        hub: hub4,
+        runtimeId: "scripted",
+        goalId: "goal-durable-completed",
+        directory: dir,
+        stateDir,
+        forceResume: true,
+        quotaProbe: async () => runNowDecision(),
+        sleepImpl: async () => {},
+      });
+      assert.equal(degradedPaused.kind, "paused");
+      assert.equal(degradedPaused.reason, "inflight_dispatch_reconciliation_required");
+      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+    } finally {
+      await hub4.disposeAll();
+      store4.close();
+    }
+  }
+
+  // 2. Definitively rejected before execution in durable archive + lost receipt:
+  //    Restart on a fresh Hub reads the durable rejected response and safely retries once.
+  {
+    const stateDir = path.join(dir, "rejected-state");
+    const dbPath = path.join(dir, "rejected-archive", "sessions.sqlite");
+    const workerExecutions: string[] = [];
+    let releaseBlocker!: () => void;
+    const blockerDone = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    const runtime = scriptedRuntime({
+      id: "scripted",
+      turn: async (turn) => {
+        if (turn.input === "busy-blocker") {
+          await blockerDone;
+          turn.say("blocker finished");
+          return;
+        }
+        workerExecutions.push(turn.input);
+        turn.say("Executed after safe retry.");
+      },
+    });
+    const store1 = new OarSessionSqliteStore(dbPath);
+    const hub1 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store1 });
+    const origSend = hub1.sendPrompt.bind(hub1);
+    t.mock.method(hub1, "sendPrompt", async (params: Parameters<typeof origSend>[0]) => {
+      await hub1.deliver({ sessionKey: params.sessionKey, input: "busy-blocker" });
+      const rejected = await origSend(params);
+      assert.equal(rejected.kind, "rejected");
+      releaseBlocker();
+      throw new Error("receipt lost after native rejection");
+    });
+
+    await assert.rejects(
+      () =>
+        runOarGoalWorker({
+          hub: hub1,
+          runtimeId: "scripted",
+          goalId: "goal-durable-rejected",
+          directory: dir,
+          taskBody: "Retry only when definitively rejected",
+          stateDir,
+          quotaProbe: async () => runNowDecision(),
+          sleepImpl: async () => {},
+        }),
+      /receipt lost after native rejection/,
+    );
+    await hub1.disposeAll();
+    store1.close();
+
+    assert.deepEqual(workerExecutions, [], "rejected task must not have run in process 1");
+
+    const store2 = new OarSessionSqliteStore(dbPath);
+    const hub2 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store2 });
+    let probeCount = 0;
+    try {
+      const recovered = await runOarGoalWorker({
+        hub: hub2,
+        runtimeId: "scripted",
+        goalId: "goal-durable-rejected",
+        directory: dir,
+        stateDir,
+        quotaProbe: async () => (probeCount++ === 0 ? runNowDecision() : terminalDecision()),
+        sleepImpl: async () => {},
+      });
+      assert.equal(recovered.kind, "completed");
+      assert.equal(recovered.turns, 1);
+      assert.deepEqual(workerExecutions, ["Retry only when definitively rejected"]);
+    } finally {
+      await hub2.disposeAll();
+      store2.close();
+    }
+  }
+
+  // 3. Unknown / incomplete outcome in durable archive (aborted mid-turn, plus degraded archive):
+  //    --force-resume stays paused with 0 new dispatches; only explicit --discard-uncertain-dispatch re-executes.
+  {
+    const stateDir = path.join(dir, "unknown-state");
+    const dbPath = path.join(dir, "unknown-archive", "sessions.sqlite");
+    const nativeExecutions: string[] = [];
+    const runtime = scriptedRuntime({
+      id: "scripted",
+      turn: async (turn) => {
+        nativeExecutions.push(turn.input);
+        if (nativeExecutions.length === 1) {
+          await new Promise<void>((resolve) => {
+            turn.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        turn.say("Completed after explicit operator discard.");
+      },
+    });
+    const store1 = new OarSessionSqliteStore(dbPath);
+    const hub1 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store1 });
+    const first = await runOarGoalWorker({
+      hub: hub1,
+      runtimeId: "scripted",
+      goalId: "goal-durable-unknown",
+      directory: dir,
+      taskBody: "Uncertain mid-turn task",
+      stateDir,
+      turnTimeoutMs: 40,
+      quotaProbe: async () => runNowDecision(),
+      sleepImpl: async () => {},
+    });
+    await hub1.disposeAll();
+    store1.close();
+
+    assert.equal(first.kind, "paused");
+    assert.equal(first.reason, "inflight_dispatch_reconciliation_required");
+    assert.equal(nativeExecutions.length, 1);
+
+    const workerStore = createGoalWorkerStateStore({ root: stateDir });
+    const afterPause = await workerStore.read("goal-durable-unknown");
+    assert.ok(afterPause?.inFlightDispatch?.inputId);
+    assert.ok(afterPause?.inFlightDispatch?.sessionKey);
+
+    // Process 2 with --force-resume must still pause fail-closed with 0 new dispatches.
+    const store2 = new OarSessionSqliteStore(dbPath);
+    const hub2 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store2 });
+    try {
+      const stillPaused = await runOarGoalWorker({
+        hub: hub2,
+        runtimeId: "scripted",
+        goalId: "goal-durable-unknown",
+        directory: dir,
+        stateDir,
+        forceResume: true,
+        quotaProbe: async () => runNowDecision(),
+        sleepImpl: async () => {},
+      });
+      assert.equal(stillPaused.kind, "paused");
+      assert.equal(stillPaused.reason, "inflight_dispatch_reconciliation_required");
+      assert.equal(nativeExecutions.length, 1, "--force-resume must stay paused when outcome is unknown");
+    } finally {
+      await hub2.disposeAll();
+      store2.close();
+    }
+
+    // Process 3 with separate explicit discardUncertainDispatch authorizes re-execution.
+    const store3 = new OarSessionSqliteStore(dbPath);
+    const hub3 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store3 });
+    const notices: string[] = [];
+    let probeCount = 0;
+    try {
+      const explicitRetry = await runOarGoalWorker({
+        hub: hub3,
+        runtimeId: "scripted",
+        goalId: "goal-durable-unknown",
+        directory: dir,
+        stateDir,
+        discardUncertainDispatch: true,
+        quotaProbe: async () => (probeCount++ === 0 ? runNowDecision() : terminalDecision()),
+        sleepImpl: async () => {},
+        onNotice: (notice) => notices.push(notice.kind),
+      });
+      assert.equal(explicitRetry.kind, "completed");
+      assert.equal(explicitRetry.turns, 1);
+      assert.equal(nativeExecutions.length, 2);
+      assert.ok(notices.includes("uncertain_dispatch_discarded"));
+    } finally {
+      await hub3.disposeAll();
+      store3.close();
+    }
+  }
 });
