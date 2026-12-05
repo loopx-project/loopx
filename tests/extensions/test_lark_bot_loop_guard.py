@@ -371,9 +371,47 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert manager_urgency["attention_required_count"] == 0
 
     from loopx.extensions.lark.event_inbox import (
+        acknowledge_lark_event_inbox as _ack_inbox,
+    )
+    from loopx.extensions.lark.event_inbox import (
         ingest_lark_event_inbox as _ingest_inbox,
     )
 
+    # Control: an unguarded verified reply with valid parent_id MUST project reply_due=True.
+    unguarded_reply_canonical = runtime._canonical_topic_event(
+        _event(
+            message_id="om_worker_unguarded_reply_ctrl",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="verified reply control",
+            root_id=TOPIC_ROOT_A,
+            create_time=(t_base + timedelta(seconds=16)).isoformat().replace("+00:00", "Z"),
+        )
+    )
+    unguarded_reply_canonical["parent_id"] = "om_steward_prev_reply_001"
+    unguarded_reply_canonical["reply_to_bot"] = True
+    unguarded_reply_canonical["reply_context_verified"] = True
+    ctrl_seed = _ingest_inbox(
+        project=runtime_root,
+        config_path=Path(str(hop3["inbox_config_ref"])),
+        events=[unguarded_reply_canonical],
+        execute=True,
+    )
+    assert ctrl_seed["accepted_count"] == 1
+    ctrl_urgency = project_lark_event_inbox_urgency(
+        project=runtime_root, config_path=Path(str(hop3["inbox_config_ref"]))
+    )
+    assert ctrl_urgency["reply_due"] is True
+    assert ctrl_urgency["attention_required_count"] == 1
+    _ack_inbox(
+        project=runtime_root,
+        config_path=Path(str(hop3["inbox_config_ref"])),
+        message_ids=["om_worker_unguarded_reply_ctrl"],
+        execute=True,
+    )
+
+    # Guarded verified reply with the same valid parent_id MUST project reply_due=False.
     guarded_reply_canonical = runtime._canonical_topic_event(
         _event(
             message_id="om_worker_guarded_reply",
@@ -385,6 +423,7 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
             create_time=(t_base + timedelta(seconds=16)).isoformat().replace("+00:00", "Z"),
         )
     )
+    guarded_reply_canonical["parent_id"] = "om_steward_prev_reply_001"
     guarded_reply_canonical["reply_to_bot"] = True
     guarded_reply_canonical["reply_context_verified"] = True
     guarded_reply_canonical["bot_loop_guarded"] = True
