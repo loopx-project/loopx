@@ -18,9 +18,17 @@ REQUIRED = ("node_modules", "packages/daemon/dist/index.js",
 
 def outputs(app: Path) -> list[Path]:
     # npm may also install a workspace-local dependency when versions differ.
-    roots = [app, *sorted((app / "packages").iterdir())]
-    return [directory / name for directory in roots if directory.is_dir()
-            for name in ("node_modules", "dist") if (directory / name).exists()]
+    packages = app / "packages"
+    if packages.is_symlink():
+        raise ValueError("Workbench packages directory must be local")
+    roots = [app]
+    for package in sorted(packages.iterdir()):
+        if package.is_symlink():
+            raise ValueError("Workbench workspace directory must be local")
+        if package.is_dir():
+            roots.append(package)
+    candidates = (directory / name for directory in roots for name in ("node_modules", "dist"))
+    return [path for path in candidates if path.is_symlink() or path.exists()]
 
 
 def digest(root: Path, paths: list[Path], *, source: bool = False) -> str:
@@ -70,17 +78,52 @@ def shared_source_digest(app: Path, manifest_app: Path) -> str:
     return digest(repo, paths)
 
 
-def verified(app: Path, inputs: dict, source_app: Path) -> bool:
+def copy_regular(src: str, dst: str) -> str:
+    if not stat.S_ISREG(os.lstat(src).st_mode):
+        raise ValueError("Unexpected Workbench output file type")
+    return shutil.copy2(src, dst)
+
+
+def reuse(app: Path, previous: Path, inputs: dict) -> bool:
+    copied = []
+    created_parents = []
     try:
-        receipt = json.loads((app / RECEIPT).read_text())
-        return (
-            receipt["inputs"] == inputs
-            and all((app / name).exists() for name in REQUIRED)
-            and receipt["outputs"] == digest(app, outputs(app))
-            and receipt["shared_source"] == shared_source_digest(source_app, app)
-        )
+        receipt_path = previous / RECEIPT
+        if not stat.S_ISREG(receipt_path.lstat().st_mode):
+            return False
+        receipt_text = receipt_path.read_text()
+        receipt = json.loads(receipt_text)
+        if receipt["inputs"] != inputs or receipt["shared_source"] != shared_source_digest(app, previous):
+            return False
+        for src in outputs(previous):
+            dst = app / src.relative_to(previous)
+            if src.resolve() != src or not src.is_dir() or dst.parent.resolve() != dst.parent:
+                raise ValueError("Expected local Workbench output directories")
+            if not dst.parent.exists():
+                dst.parent.mkdir()
+                created_parents.append(dst.parent)
+            copied.append(dst)
+            if platform.system() == "Darwin":
+                # Recursive physical copy preserves links; APFS clones are independent.
+                if subprocess.run(["cp", "-cRP", str(src), str(dst)], capture_output=True).returncode == 0:
+                    continue
+                if dst.exists():
+                    shutil.rmtree(dst)
+            shutil.copytree(src, dst, symlinks=True, copy_function=copy_regular)
+        # Verify the generation that will actually run, even if the old one changed during copy.
+        if (not all((app / name).exists() for name in REQUIRED)
+                or receipt["outputs"] != digest(app, outputs(app))
+                or receipt["shared_source"] != shared_source_digest(app, app)):
+            raise ValueError("Copied Workbench runtime failed verification")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        for path in copied:
+            if path.exists():
+                shutil.rmtree(path)
+        for parent in created_parents:
+            parent.rmdir()
         return False
+    (app / RECEIPT).write_text(receipt_text)
+    return True
 
 
 def prepare(app: Path, previous: Path | None) -> None:
@@ -100,19 +143,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     }
     if previous is not None:
         previous = previous.resolve()
-    if previous and verified(previous, inputs, app):
-        for src in outputs(previous):
-            dst = app / src.relative_to(previous)
-            if platform.system() == "Darwin":
-                # APFS clone: old releases stay independent when either copy changes.
-                if subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True).returncode == 0:
-                    continue
-                if dst.exists():
-                    shutil.rmtree(dst)
-            shutil.copytree(src, dst, symlinks=True)
-        shutil.copyfile(previous / RECEIPT, app / RECEIPT)
-        if not verified(app, inputs, app):
-            raise ValueError("Copied Workbench runtime failed verification")
+    if previous and reuse(app, previous, inputs):
         print("Workbench runtime reused and verified")
         return
     subprocess.run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], cwd=app, check=True)

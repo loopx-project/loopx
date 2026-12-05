@@ -57,6 +57,18 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/workbench-lifecycle.js'
     assert (first / "packages/web/dist/index.html").read_text() == "built"
     _, output = stage("repair", second)
     assert "built and verified" in output
+    external = tmp_path / "external"
+    external.mkdir()
+    marker = external / "index.html"
+    marker.write_text("external")
+    web = second / "packages/web/dist"
+    shutil.rmtree(web)
+    web.symlink_to(external, target_is_directory=True)
+    repaired, output = stage("linked-output", second)
+    assert "built and verified" in output
+    assert (repaired / "packages/web/dist/index.html").read_text() == "built"
+    assert marker.read_text() == "external"
+    assert web.is_symlink()
     with (source / "build.mjs").open("a") as handle:
         handle.write("// changed build input\n")
     _, output = stage("changed", first)
