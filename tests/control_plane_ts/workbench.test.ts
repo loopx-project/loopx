@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { resolveTestPython } from '../../scripts/test-python.mjs';
 import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from '../../loopx/control_plane/runtime/workbench.ts';
 
 function workbenchBuild(dir: string, lifecycle = 'export function configuredOarSessionOwner() {}') {
@@ -131,10 +132,8 @@ test('a service with an unresolvable Core registration stops before launching th
       assertRefused(join(missing, 'workbench_service.ts'), registration);
     });
     await t.test('modern registration with the original Core environment missing', () => {
-      const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
-      assert.equal(python.status, 0, python.stderr);
       assertRefused(join(root, runtime, 'workbench_service.ts'),
-        { ...registration, sourceRoot: root, pythonExecutable: python.stdout.trim() });
+        { ...registration, sourceRoot: root, pythonExecutable: resolveTestPython() });
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
