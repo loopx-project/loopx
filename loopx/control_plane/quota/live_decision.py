@@ -64,6 +64,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
+    manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
 )
@@ -406,6 +407,9 @@ def build_live_quota_should_run_decision(
             progress_review_context_reader=progress_review_context_reader,
         )
     )
+    planning_request = manager_planning_request(turn_start_hook_dispatch, agent_id)
+    if planning_request:
+        decision_status_payload["delegation_planning_request"] = planning_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:

@@ -433,6 +433,16 @@ rather than hand-editing the automation body.
 and `within_budget`; generator diagnostics and duplicate commands stay out of
 the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
+The recurring Codex App JSON loader can reuse standing instructions in the same
+native session and workspace. A successful shell hook supplies a private
+transcript cursor. At the next wake the loader checks the bounded native tool
+output following that cursor for the complete packet and matching body digest.
+A wrapper that returns only the exit code leaves the next wake in full.
+A verified repeat carries the current scope, caller rules and admission commands.
+A changed body, unavailable evidence, session start, interruption or compaction
+restores the full instructions. Markdown always shows the full body. The
+receipt covers presentation and grants no execution or settlement authority.
+
 `upgrade-plan --format json` also carries that richer budget summary inside
 each generated prompt, so local default-promotion checks can flag prompt bloat
 without parsing prose or relying on a chat thread.

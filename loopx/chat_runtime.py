@@ -939,8 +939,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             report_context_rebind = False
             if native_loopx:
                 from .capabilities.native_chat.steward_turn import StewardTurnHost
+                raw_actor = native_request.get("actor")
+                prepare_steward_context = (
+                    native_request.get("work_kind") == "report"
+                    or (
+                        native_request.get("work_kind") in {None, "native_turn"}
+                        and isinstance(raw_actor, Mapping)
+                        and raw_actor.get("schema_version") == "loopx_steward_managed_actor_v0"
+                    )
+                )
                 admitted = StewardTurnHost(self)._admit(native_request, turn=current_turn,
-                    **({"prepare_context": True} if native_request.get("work_kind") == "report" else {}))
+                    **({"prepare_context": True} if prepare_steward_context else {}))
                 report_context_rebind = admitted.get("context_rebind_required") is True
                 session = self.store.load_session(session_id) or {}
             # Internal native work has no external message event. Its typed

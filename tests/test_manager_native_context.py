@@ -210,3 +210,188 @@ def test_short_history_stays_inline_and_mixed_history_keeps_cheap_rows(tmp_path)
     def wire(context):
         return manager_turn_input(adapter, "Status?", json.dumps(context, ensure_ascii=False)).encode()
     assert len(wire(result)) < len(wire(mixed))
+
+
+def test_oversized_todos_and_attention_offload_even_without_delivery_history(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    context = {
+        "schema_version": "manager_turn_context_v1",
+        "snapshot_id": "todo-heavy",
+        "coverage": {"complete": True},
+        "context_delegation": {"source_id": "req-todo-heavy", "targets": []},
+        "goals": [
+            {
+                "goal_id": "heavy-goal",
+                "attention": {
+                    "status": "read",
+                    "source": "sqlite_v0",
+                    "authority_revision": "sqlite:rev:1",
+                    "coverage": {"known": 6, "included": 6, "omitted": 0},
+                    "items": [
+                        {
+                            "todo_id": f"todo_{idx}",
+                            "owner_must_act": idx == 0,
+                            "blocker": {
+                                "task": {"todo_id": f"todo_{idx}", "priority": "P0"},
+                                "cause": f"long blocker detail {idx} " + ("阻塞原因" * 120),
+                            },
+                        }
+                        for idx in range(6)
+                    ],
+                },
+                "current_todos": {
+                    "status": "read",
+                    "source": "sqlite_v0",
+                    "source_revision": "sha256:" + ("a" * 64),
+                    "observed_at": "2026-12-05T00:00:00Z",
+                    "authority_revision": "sqlite:rev:1",
+                    "coverage": {"active": 12, "included": 12, "omitted": 0},
+                    "todos": [
+                        {
+                            "todo_id": f"todo_{idx}",
+                            "priority": "P0" if idx < 2 else "P1",
+                            "status": "open",
+                            "task_class": "advancement_task",
+                            "claimed_by": "worker-a",
+                            "title": f"Task {idx}: " + ("详细验收标准与边界约束" * 40),
+                        }
+                        for idx in range(12)
+                    ],
+                },
+                "recent_delivery_history": {
+                    "status": "read",
+                    "deliveries": [],
+                    "coverage": {"matched": 0, "included": 0, "omitted": 0},
+                },
+            },
+            {
+                "goal_id": "tiny-goal",
+                "attention": {"status": "read", "items": [{"todo_id": "tiny_1", "owner_must_act": False}]},
+                "current_todos": {"status": "read", "todos": [{"todo_id": "tiny_1", "title": "short"}]},
+                "recent_delivery_history": {"status": "read", "deliveries": []},
+            },
+        ],
+    }
+    original = deepcopy(context)
+    result = native_manager_context(context, _adapter(), runtime_root=tmp_path, capture_root=tmp_path)
+    assert context == original
+    assert result is not context
+    assert len(json.dumps(result, ensure_ascii=False).encode()) < len(json.dumps(original, ensure_ascii=False).encode()) // 3
+    heavy = result["goals"][0]
+    assert heavy["current_todos"]["status"] == "not_read"
+    assert heavy["current_todos"]["todos"] == []
+    assert len(heavy["current_todos"]["todo_preview"]) == 3
+    assert heavy["current_todos"]["coverage"] == original["goals"][0]["current_todos"]["coverage"]
+    assert heavy["attention"]["status"] == "not_read"
+    assert heavy["attention"]["items"] == []
+    assert heavy["attention"]["owner_must_act_count"] == 1
+    assert len(heavy["attention"]["item_preview"]) == 3
+    # Small Goal sections stay inline untouched.
+    assert result["goals"][1] == original["goals"][1]
+    assert _read(heavy["current_todos"]["read_reference"]["command"])["selections"] == [
+        {"pointer": "/goals/0/current_todos", "value": original["goals"][0]["current_todos"]}
+    ]
+    assert _read(heavy["attention"]["read_reference"]["command"])["selections"] == [
+        {"pointer": "/goals/0/attention", "value": original["goals"][0]["attention"]}
+    ]
+    assert _read(result["context_read"]["recovery_command"]) == original
+
+
+def test_managed_manager_workspace_deduplicates_instructions_and_primes_subsequent_turns(tmp_path):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.codex_adapter import native_runtime_context
+    from loopx.chat import (
+        CHAT_RESPONSE_EXAMPLE_SUFFIX,
+        CONVERSATION_INTENT_RESOLUTION_INSTRUCTION,
+        TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
+        _turn_prompt,
+    )
+    from loopx.chat_manager import (
+        MANAGER_AGENT_GOAL_ID,
+        has_managed_manager_workspace,
+        manager_agent_objective,
+        manager_skill_text,
+        manager_workspace,
+    )
+    from loopx.chat_runtime import ChatRuntimeController
+
+    ws = manager_workspace(tmp_path, runtime_profile="trusted_owner", private_global_scope=True)
+    assert has_managed_manager_workspace(ws) is True
+    agents_bytes = (ws / "AGENTS.md").read_bytes()
+    assert len(agents_bytes) <= 24_000
+    assert b".agents/skills/loopx-manager/SKILL.md" in agents_bytes
+    assert has_managed_manager_workspace(tmp_path) is False
+
+    controller = SimpleNamespace(_session_objective=ChatRuntimeController._session_objective)
+    objective = manager_agent_objective("trusted_owner", private_global_scope=True)
+
+    trusted_ctx = native_runtime_context(
+        controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        objective=objective,
+        manager_profile={"runtime_profile": "trusted_owner"},
+        project_coordination=False,
+        execution_mode=False,
+        work_dir=ws,
+        agent_id="antigravity",
+    )
+    assert trusted_ctx == {
+        "objective": "",
+        "runtime_profile": "trusted_owner",
+        "workspace_instructions_loaded": True,
+    }
+
+    restricted_ws = manager_workspace(tmp_path / "restricted", runtime_profile="restricted")
+    restricted_ctx = native_runtime_context(
+        controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        objective=manager_agent_objective("restricted"),
+        manager_profile={"runtime_profile": "restricted"},
+        project_coordination=False,
+        execution_mode=False,
+        work_dir=restricted_ws,
+        agent_id="antigravity",
+    )
+    assert restricted_ctx["objective"] == manager_skill_text()
+    assert restricted_ctx["workspace_instructions_loaded"] is True
+
+    unmanaged_ctx = native_runtime_context(
+        controller,
+        goal_id=MANAGER_AGENT_GOAL_ID,
+        objective=objective,
+        manager_profile={"runtime_profile": "trusted_owner"},
+        project_coordination=False,
+        execution_mode=False,
+        work_dir=tmp_path / "unmanaged",
+        agent_id="codex",
+    )
+    assert unmanaged_ctx["objective"].startswith(objective)
+    assert manager_skill_text() in unmanaged_ctx["objective"]
+    assert "workspace_instructions_loaded" not in unmanaged_ctx
+
+    turn0_dedup = _turn_prompt(
+        "Hello",
+        runtime_profile="trusted_owner",
+        workspace_instructions_loaded=True,
+        session_primed=False,
+    )
+    turn0_full = _turn_prompt(
+        "Hello",
+        runtime_profile="trusted_owner",
+        workspace_instructions_loaded=False,
+        session_primed=False,
+    )
+    assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION not in turn0_dedup
+    assert TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION not in turn0_dedup
+    assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION in turn0_full
+    assert len(turn0_dedup.encode()) + 7_000 < len(turn0_full.encode())
+
+    turn1_primed = _turn_prompt(
+        "Follow up",
+        runtime_profile="trusted_owner",
+        workspace_instructions_loaded=True,
+        session_primed=True,
+    )
+    assert turn1_primed.endswith("Operator user message:\nFollow up" + CHAT_RESPONSE_EXAMPLE_SUFFIX)
+    assert len(turn1_primed.encode()) < 1_200
