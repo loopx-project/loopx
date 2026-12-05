@@ -17,7 +17,7 @@ import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
-import {COMPLETE_TURN_DECISION_VERSION} from "./turn_envelope_codec.ts";
+import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
 import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
@@ -184,9 +184,9 @@ function hasBoundDatedTodoReentry(context: JsonObject, interaction: JsonObject, 
     && isDeepStrictEqual(identity, receipt.settlement_identity);
 }
 
-function reusableWritebackPrecondition(context: JsonObject): ReusableReadField | undefined {
+function reusableSettlementReadFields(context: JsonObject): ReusableReadField[] {
   const interaction = jsonObject(context.interaction_contract);
-  if (interaction?.schema_version !== "loopx_interaction_contract_v0") return undefined;
+  if (interaction?.schema_version !== "loopx_interaction_contract_v0") return [];
   const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH)), steps = orderedSettlementSteps(plan);
   const identity = readySettlementIdentity(context, interaction, plan);
   const identityAgent = jsonObject(context.agent_identity)?.agent_id;
@@ -195,16 +195,27 @@ function reusableWritebackPrecondition(context: JsonObject): ReusableReadField |
       || (identityAgent !== undefined && identityAgent !== agent)
       || typeof context.goal_id !== "string" || context.goal_id !== identity.goal_id
       || typeof context.registry !== "string" || !context.registry
-      || typeof context.runtime_root !== "string" || !context.runtime_root) return undefined;
+      || typeof context.runtime_root !== "string" || !context.runtime_root) return [];
   const writebacks = steps.map((value, index) => ({step: jsonObject(value), index}))
     .filter(({step}) => step?.kind === "durable_writeback");
-  if (writebacks.length !== 1) return undefined;
+  if (writebacks.length !== 1) return [];
   const {step, index} = writebacks[0]!;
-  if (step?.owner !== "agent" || typeof step.precondition !== "string") return undefined;
-  return {path: [...SETTLEMENT_PLAN_PATH, "ordered_steps", index, "precondition"],
-    freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
-    sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
-      plan.schema_version, identity.goal_id, agent, identity.todo_id, step.kind, step.owner])};
+  if (step?.owner !== "agent" || typeof step.precondition !== "string") return [];
+  const sourceIdentity = JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
+    plan.schema_version, identity.goal_id, agent, identity.todo_id, step.kind, step.owner]);
+  const fields: ReusableReadField[] = [{
+    path: [...SETTLEMENT_PLAN_PATH, "ordered_steps", index, "precondition"],
+    freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES, sourceIdentity,
+  }];
+  const path = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const audit = jsonObject(at(context, path));
+  const judge = jsonObject(audit?.vision_gap_judge);
+  if (audit?.required === true && judge?.decision === "continue" && judge.done === false) {
+    // Keep the current audit requirement visible. Reuse the guidance only
+    // when the entire view still matches the observed, scoped source.
+    fields.push({path, freshKeys: ["required"], minimumBytes: MIN_REUSABLE_BODY_BYTES, sourceIdentity});
+  }
+  return fields;
 }
 
 /** One registry for bodies eligible for observed reuse, regardless of whether
@@ -212,8 +223,7 @@ function reusableWritebackPrecondition(context: JsonObject): ReusableReadField |
 function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactBody): ReusableReadField[] {
   const exactFields = exactBody && at(context, exactBody.path) !== undefined
     ? [{...exactBody, freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}] : [];
-  const writeback = reusableWritebackPrecondition(context);
-  const fields = [...exactFields, ...(writeback ? [writeback] : [])];
+  const fields = [...exactFields, ...reusableSettlementReadFields(context)];
   const workPath: Path = ["interaction_contract", "agent_channel", "work_context"];
   const work = jsonObject(at(context, workPath));
   const base = [...workPath, "sources"];
@@ -488,7 +498,7 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
 /** Only registered, previously delivered bodies may use a reference. Current
  * decisions, stops, selection, settlement and unknown source shapes stay inline. */
 function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: ReusableExactBody): JsonObject | undefined {
-  const context = requireJsonObject(request.context, "current first read");
+  const context = contextWithCliVisionAudit(requireJsonObject(request.context, "current first read"));
   const seen = requireJsonObject(request.consumed_pointers, "observed sections");
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
   const fields = new Map(reusableFirstReadFields(context, exactBody).map(field => [pointer(field.path), field]));
@@ -1596,8 +1606,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   sourceRows.sort((left, right) => Number(hasText(right.source)) - Number(hasText(left.source)));
   sourceRows.forEach(({source: _source, index, agenda}) => {
     const source = [...work, "sources", index];
+    // A verified pending Inbox agenda uses the exact route in required_reads.
     for (const field of ["source", "kind", "reason", "ordering", "command"])
-      include(...source, field);
+      if (field !== "command" || !agenda) include(...source, field);
     // Current Goal/Todo text and source obligations stay whole. Expansive
     // evidence pages, example recipes and historical bodies remain on demand.
     include(...source, "content", "text");
