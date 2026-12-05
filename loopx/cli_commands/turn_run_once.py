@@ -1074,6 +1074,7 @@ def execute_turn_run_once(
             retry_failed=bool(args.retry_failed_turn),
             resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
             and bool(getattr(args, "resume_turn_key", None)),
+            explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             task_validator=task_validator,
             settlement_admission=settlement_admission,
             defer_progress_settlement=defer_progress_settlement,

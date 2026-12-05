@@ -1946,6 +1946,40 @@ def test_complete_planning_and_failed_recovery_share_lineage(complete_host_reque
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
 
 
+def test_stopped_replay_checks_the_source_found_under_the_journal_lock(complete_host_request, tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from loopx.control_plane.turn_driver import executor
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+
+    _, source = complete_host_request
+    plan = build_loopx_turn_plan(
+        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id="stopped-replay",
+    )
+    assert plan["schema_version"] == "loopx_turn_plan_v1"
+    original = deepcopy(plan)
+
+    def unexpected_effect(*_args, **_kwargs):
+        pytest.fail("A stopped replay must not invoke a host or settlement effect")
+
+    def reject_locked_source(recorded):
+        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": "stopped"})
+        with pytest.raises((ValueError, RuntimeError), match="(complete|source|binding)"):
+            executor.run_loopx_turn_once(
+                deepcopy(original), explicit_replay=True, project=tmp_path,
+                runtime_root=tmp_path, goal_id=source["goal_id"], execute=True,
+                timeout_seconds=10, host_runner=unexpected_effect, writeback=unexpected_effect,
+                spend=unexpected_effect, scheduler=unexpected_effect,
+            )
+
+    changed = deepcopy(plan)
+    changed["work_contract"]["reason"] = "Not the checked source"
+    reject_locked_source(changed)
+    changed = deepcopy(plan)
+    changed["source_decision_hash"] = "sha256:" + "a" * 64
+    reject_locked_source(changed)
+
+
 def test_complete_planning_keeps_receipt_bound_todoless_replan(complete_host_request):
     from loopx.control_plane.quota.settlement import build_turn_scoped_cli_settlement_plan
     from loopx.control_plane.quota.turn_envelope import build_turn_envelope, compose_turn_decision
