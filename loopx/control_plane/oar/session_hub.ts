@@ -77,6 +77,7 @@ import {
   buildLoopxSessionOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
+import { oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
 import { OarSessionSqliteStore, type PersistedOarSession, type PersistenceHealth } from "./session_sqlite_store.ts";
 
 export interface OpenOarSessionParams {
@@ -1789,6 +1790,14 @@ export class OarSessionHub {
     };
   }
 
+  private *liveRecordStream(entry: ManagedSessionEntry, afterSeq: number): Iterable<string | RawEvent> {
+    const first = entry.records[0];
+    if (this.sessionStore && first && afterSeq < first.seq - 1) {
+      yield* this.sessionStore.recordJsonBetween(entry.sessionKey, afterSeq, first.seq - 1);
+    }
+    for (const record of entry.records) if (record.seq > afterSeq) yield record;
+  }
+
   readRecords(params: ReadRecordsParams) {
     const afterSeq = params.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, params.limit ?? 500));
@@ -1797,28 +1806,18 @@ export class OarSessionHub {
       if (this.sessionStore) {
         const persisted = this.sessionStore.getSession(params.sessionKey);
         if (persisted) {
-          const { records, lastSeq } = this.sessionStore.readRecords(params.sessionKey, {
-            afterSeq,
-            limit,
-          });
-          let view: SessionView | undefined;
-          let conversation: ConversationState | undefined;
-          let tasks: TaskState | undefined;
-          if (params.includeView || params.includeConversation || params.includeTasks) {
-            const allRecords =
-              afterSeq === -1 && (records.at(-1)?.seq ?? -1) === lastSeq
-                ? records
-                : this.sessionStore.recordsThrough(params.sessionKey, lastSeq);
-            view = initialSessionView(persisted.native_session_id);
-            conversation = initialConversation();
-            tasks = initialTaskState();
-            for (const rec of allRecords) {
-              view = reduceSessionView(view, rec, persisted.native_session_id);
-              conversation = reduceConversation(conversation, rec, persisted.native_session_id);
-              tasks = reduceTaskState(tasks, rec);
+          const lastSeq = this.sessionStore.lastRecordSeq(params.sessionKey);
+          let view = params.includeView ? initialSessionView(persisted.native_session_id) : undefined;
+          let conversation = params.includeView || params.includeConversation ? initialConversation() : undefined;
+          let tasks = params.includeTasks ? initialTaskState() : undefined;
+          if (view || conversation || tasks) {
+            for (const rec of this.sessionStore.recordsThrough(params.sessionKey, lastSeq)) {
+              if (view) view = reduceSessionView(view, rec, persisted.native_session_id);
+              if (conversation) conversation = reduceConversation(conversation, rec, persisted.native_session_id);
+              if (tasks) tasks = reduceTaskState(tasks, rec);
             }
           }
-          return {
+          const metadata = {
             schema_version: "loopx_oar_records_v0",
             session_key: persisted.session_key,
             native_session_id: persisted.native_session_id,
@@ -1827,12 +1826,13 @@ export class OarSessionHub {
             usage: null,
             context_usage: null,
             last_seq: lastSeq,
-            records,
             persistence: this.archivePersistence(persisted.session_key),
             ...(params.includeView ? { view, conversation } : {}),
             ...(params.includeConversation ? { conversation } : {}),
             ...(params.includeTasks ? { tasks } : {}),
           };
+          const rows = this.sessionStore.recordJsonBetween(params.sessionKey, afterSeq, lastSeq);
+          return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata)) };
         }
       }
       throw new EffectRuntimeRequestError(
@@ -1841,14 +1841,8 @@ export class OarSessionHub {
       );
     }
     entry.lastActivityMs = Date.now();
-    let filtered = entry.records.filter((record) => record.seq > afterSeq).slice(0, limit);
-    const firstBuffered = entry.records[0];
-    if (this.sessionStore && firstBuffered && afterSeq < firstBuffered.seq - 1) {
-      const archived = this.sessionStore.readRecords(params.sessionKey, { afterSeq, limit }).records;
-      filtered = [...archived.filter(record => record.seq < firstBuffered.seq), ...filtered].slice(0, limit);
-    }
     const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
-    return {
+    const metadata = {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
       native_session_id: entry.session.id,
@@ -1857,7 +1851,6 @@ export class OarSessionHub {
       usage: entry.session.usage().value,
       context_usage: entry.session.contextUsage().value,
       last_seq: lastSeq,
-      records: filtered,
       persistence: {
         degraded: entry.persistence.degraded,
         failed_record_count: entry.persistence.failedRecordCount,
@@ -1873,6 +1866,8 @@ export class OarSessionHub {
       ...(params.includeConversation ? { conversation: entry.conversation } : {}),
       ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
+    const rows = this.liveRecordStream(entry, afterSeq);
+    return { ...metadata, ...oarRecordPage(rows, lastSeq, limit, remainingOarRecordBytes(metadata)) };
   }
 
   private archivePersistence(key: string) {

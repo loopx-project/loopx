@@ -10,6 +10,7 @@
  * flushing `{"stream":true,"request_id":...,"event":...}\n` frames in real time
  * before the terminal `{"ok":true,"request_id":...,"result":...}\n` frame.
  */
+import { encodeOarCollection } from "./session_wire.ts";
 import { writeSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
@@ -305,12 +306,6 @@ async function handleMethod(
     default:
       throw new EffectRuntimeRequestError(`Unknown OAR host method: ${method}`, "unknown_method");
   }
-}
-
-function encodeOarCollection(_key: string, value: unknown): unknown {
-  if (value instanceof Map) return Object.fromEntries(value);
-  if (value instanceof Set) return [...value];
-  return value;
 }
 
 async function processLine(

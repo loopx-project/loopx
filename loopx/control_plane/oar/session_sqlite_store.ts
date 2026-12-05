@@ -12,6 +12,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { RawEvent } from "@botiverse/oar";
 
+import { OAR_RESPONSE_BUDGET, oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 
@@ -142,8 +143,6 @@ function safeOpaqueSessionId(sessionKey: string): boolean {
   return sessionKey !== "." && sessionKey !== ".." && /^[A-Za-z0-9._-]{1,160}$/u.test(sessionKey);
 }
 
-// Leave envelope space below the Python client's 16 MiB NDJSON frame limit.
-const ARCHIVE_RESPONSE_BUDGET = 16 * 1024 * 1024 - 1024;
 const LEGACY_PAGE_BYTES = 1024 * 1024;
 type LegacyPage = Pick<DualReadSessionResult, "legacy_messages" | "next_legacy_offset">;
 
@@ -176,7 +175,7 @@ function readLegacyPage(filePath: string, offset: number, limit: number, respons
         const newline = buffer.subarray(start, count).indexOf(0x0a);
         const stop = newline < 0 ? count : start + newline;
         const next = position + stop + (newline < 0 ? 0 : 1);
-        if (next - rowStart > ARCHIVE_RESPONSE_BUDGET) {
+        if (next - rowStart > OAR_RESPONSE_BUDGET) {
           if (rows.length || hasRecords) return page(rowStart);
           throw new EffectRuntimeRequestError("One legacy JSONL message exceeds the history response limit", "oar_legacy_message_too_large");
         }
@@ -523,50 +522,31 @@ export class OarSessionSqliteStore {
       .all(bounded) as unknown as PersistedOarSession[];
   }
 
+  lastRecordSeq(sessionKey: string): number {
+    const row = this.ensureOpen().prepare("SELECT MAX(seq) AS max_seq FROM oar_records WHERE session_key = ?")
+      .get(sessionKey);
+    return typeof row?.max_seq === "number" ? row.max_seq : -1;
+  }
+
+  *recordJsonBetween(sessionKey: string, afterSeq: number, lastSeq: number): Iterable<string> {
+    const rows = this.ensureOpen().prepare(
+      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq > ? AND seq <= ? ORDER BY seq",
+    ).iterate(sessionKey, afterSeq, lastSeq);
+    for (const row of rows) yield row.record_json as string;
+  }
+
   readRecords(
     sessionKey: string,
     options: { readonly afterSeq?: number; readonly limit?: number; readonly maxBytes?: number } = {},
-  ): { readonly records: readonly RawEvent[]; readonly lastSeq: number } {
-    const db = this.ensureOpen();
-    const afterSeq = options.afterSeq ?? -1;
-    const bounded = Math.max(1, Math.min(2_000, options.limit ?? 500));
-    const rows = db
-      .prepare(
-        `SELECT seq, record_json
-         FROM oar_records
-         WHERE session_key = ? AND seq > ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-      )
-      .iterate(sessionKey, afterSeq, bounded);
-    const lastRow = db
-      .prepare(`SELECT MAX(seq) AS max_seq FROM oar_records WHERE session_key = ?`)
-      .get(sessionKey) as { readonly max_seq?: number | null } | undefined;
-    const records: RawEvent[] = [];
-    let bytesLeft = options.maxBytes ?? Infinity;
-    for (const row of rows) {
-      const json = row.record_json as string;
-      if (options.maxBytes !== undefined) {
-        const size = Buffer.byteLength(json) + 1;
-        if (bytesLeft < size) {
-          if (records.length) break;
-          throw new EffectRuntimeRequestError("One archived record exceeds the OAR response limit", "response_too_large");
-        }
-        bytesLeft -= size;
-      }
-      records.push(JSON.parse(json) as RawEvent);
-    }
-    return {
-      records,
-      lastSeq: typeof lastRow?.max_seq === "number" ? lastRow.max_seq : -1,
-    };
+  ) {
+    const lastSeq = this.lastRecordSeq(sessionKey);
+    const rows = this.recordJsonBetween(sessionKey, options.afterSeq ?? -1, lastSeq);
+    const limit = Math.max(1, Math.min(2_000, options.limit ?? 500));
+    return { lastSeq, ...oarRecordPage(rows, lastSeq, limit, options.maxBytes) };
   }
 
   *recordsThrough(sessionKey: string, lastSeq: number): Iterable<RawEvent> {
-    const rows = this.ensureOpen().prepare(
-      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq <= ? ORDER BY seq",
-    ).iterate(sessionKey, lastSeq);
-    for (const row of rows) yield JSON.parse(row.record_json as string) as RawEvent;
+    for (const json of this.recordJsonBetween(sessionKey, -1, lastSeq)) yield JSON.parse(json) as RawEvent;
   }
 
   readLegacySessionMetadata(sessionKey: string, legacyRoot: string): {
@@ -621,12 +601,9 @@ export class OarSessionSqliteStore {
       resumable_thread_id: sqlite ? sqlite.native_session_id : old!.upstreamThreadId,
       session: sqlite ? { ...sqlite } : old!.session,
     } as const;
-    const budget = ARCHIVE_RESPONSE_BUDGET - Buffer.byteLength(JSON.stringify(base));
-    if (budget <= 0) throw new EffectRuntimeRequestError("Archived session metadata exceeds the OAR response limit", "response_too_large");
-    const { records, lastSeq } = sqlite && legacyOffset === undefined
-      ? this.readRecords(sessionKey, { ...options, maxBytes: budget }) : { records: [], lastSeq: -1 };
-    const lastReturned = records.at(-1);
-    const next_after_seq = lastReturned && lastReturned.seq < lastSeq ? lastReturned.seq : null;
+    const budget = remainingOarRecordBytes(base);
+    const { records, next_after_seq } = sqlite && legacyOffset === undefined
+      ? this.readRecords(sessionKey, { ...options, maxBytes: budget }) : { records: [], next_after_seq: null };
     // Only the initial mixed page carries both histories. Each cursor then
     // advances its own stream without replaying the other stream's first page.
     const includeLegacy = !sqlite || legacyOffset !== undefined || (options.afterSeq ?? -1) < 0;

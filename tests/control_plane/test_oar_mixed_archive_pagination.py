@@ -19,13 +19,48 @@ def test_imported_archive_pages_both_histories_independently(tmp_path: Path) -> 
     db = tmp_path / "state" / "sessions.sqlite"
     client = OarSessionClient(runtime_dir=tmp_path / "host", sessions_db_path=db,
                               legacy_chat_sessions_dir=chat.sessions_root, allow_scripted_runtime=True)
+
+    def check_record_pages(source: str) -> None:
+        with sqlite3.connect(db) as saved:
+            persisted = iter(saved.execute("SELECT record_json FROM oar_records WHERE session_key = ? ORDER BY seq", (key,)))
+            page = client.read_records(key)
+            assert page["source"] == source and page["next_after_seq"] is not None
+            last_seq = page["last_seq"]
+            while True:
+                assert page["last_seq"] == last_seq
+                for record in page["records"]:
+                    assert record == json.loads(next(persisted)[0])
+                cursor = page["next_after_seq"]
+                if cursor is None:
+                    break
+                assert cursor == page["records"][-1]["seq"]
+                page = client.read_records(key, after_seq=cursor)
+            assert next(persisted, None) is None
+        with pytest.raises(OarHostError) as oversized:
+            client.read_records(key, limit=1, include_conversation=True)
+        assert oversized.value.code == "response_too_large"
+        assert oversized.value.failure_kind != "transport_lost"
+
     try:
         client.open_session({"sessionKey": key, "runtimeId": "scripted", "resume": "native",
                              "cwd": str(tmp_path), "permissionMode": "read_only",
                              "scriptedTurns": [{"text": "reply"}] * 17})
         for index in range(17):
             client.prompt({"session_key": key, "input": f"{index} " + "x" * (1024 * 1024)})
+            if index == 5:
+                with_projection = client.read_records(key, include_conversation=True)
+                assert with_projection["next_after_seq"] < with_projection["last_seq"]
+                assert [m["input"] for m in with_projection["conversation"]["inputs"].values()] == [
+                    f"{i} " + "x" * (1024 * 1024) for i in range(6)
+                ]
+        check_record_pages("live")
         client.close_session(key)
+        first_pid = client.health()["pid"]
+        client.shutdown()
+        client = OarSessionClient(runtime_dir=tmp_path / "host", sessions_db_path=db,
+                                  legacy_chat_sessions_dir=chat.sessions_root, allow_scripted_runtime=True)
+        assert client.health()["pid"] != first_pid
+        check_record_pages("sqlite")
 
         first = client.read_persisted_session(key, limit=1)
         assert first["legacy_messages"] == [{"text": "first"}]
