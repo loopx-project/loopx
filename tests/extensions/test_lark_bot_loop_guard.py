@@ -362,12 +362,45 @@ def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_re
     assert hop3["external_write_performed"] is False
     assert len(answers) == 2
 
-    # Manager urgency projector must NOT treat loop-guarded hop3 as reply_due.
+    # Manager urgency projector must NOT treat loop-guarded hop3 as reply_due,
+    # including when a loop-guarded bot message is a verified reply to the bot.
     manager_urgency = project_lark_event_inbox_urgency(
         project=runtime_root, config_path=Path(str(hop3["inbox_config_ref"]))
     )
     assert manager_urgency["reply_due"] is False
     assert manager_urgency["attention_required_count"] == 0
+
+    from loopx.extensions.lark.event_inbox import (
+        ingest_lark_event_inbox as _ingest_inbox,
+    )
+
+    guarded_reply_canonical = runtime._canonical_topic_event(
+        _event(
+            message_id="om_worker_guarded_reply",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="verified reply while guarded",
+            root_id=TOPIC_ROOT_A,
+            create_time=(t_base + timedelta(seconds=16)).isoformat().replace("+00:00", "Z"),
+        )
+    )
+    guarded_reply_canonical["reply_to_bot"] = True
+    guarded_reply_canonical["reply_context_verified"] = True
+    guarded_reply_canonical["bot_loop_guarded"] = True
+    guarded_reply_canonical["bot_loop_guard_reason"] = LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    reply_seed = _ingest_inbox(
+        project=runtime_root,
+        config_path=Path(str(hop3["inbox_config_ref"])),
+        events=[guarded_reply_canonical],
+        execute=True,
+    )
+    assert reply_seed["accepted_count"] == 1
+    manager_urgency_with_reply = project_lark_event_inbox_urgency(
+        project=runtime_root, config_path=Path(str(hop3["inbox_config_ref"]))
+    )
+    assert manager_urgency_with_reply["reply_due"] is False
+    assert manager_urgency_with_reply["attention_required_count"] == 0
 
     # Replaying old human message H0 must NOT clear the active cooldown!
     h0_replay = runtime.process_lark_goal_topic_event(
