@@ -14,7 +14,7 @@ test('Goal tags show the title and honest stored state, with no tag for ordinary
   assert.equal(goalLabel({ goalId: 'g', title: 'Proposal', status: 'connected_without_run' }, 'en'), 'Proposal · Linked');
   assert.equal(goalLabel({ goalId: 'g', title: 'Proposal', status: 'active' }, 'zh'), 'Proposal · 进行中');
   assert.equal(goalLabel({ goalId: 'g', title: 'Proposal', status: 'active' }, 'en'), 'Proposal · Active');
-  assert.equal(goalLabel({ goalId: 'g', title: 'Proposal', status: 'active' }, 'ja'), 'Proposal · 実行中');
+  assert.equal(goalLabel({ goalId: 'g', title: 'Proposal', status: 'active' }, 'ja'), 'Proposal · アクティブ');
 });
 
 test('long-horizon filtering composes with existing filters and preserves ordinary default behavior', () => {

@@ -200,3 +200,97 @@ test('a rejected lifecycle preview remains visible after its menu closes and nev
     assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.coreDown')));
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
+
+test('opening a Goal files link expands LoopxGoalGroup and reads files once even after a prior manual collapse', async () => {
+  const saved = globalThis.fetch;
+  let fileRequests = 0;
+  const g = goal('g');
+  const binding = { goalId: 'g', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null, workspace: '/workspace', permission: 'read_only' };
+  const thread = {
+    id: 't1',
+    status: 'idle',
+    loopx: binding,
+    loopxInfo: { goalId: 'g', goalTitle: 'Goal g', missing: false, basis: 'workbench', source: 'test' },
+  } as Partial<Thread> as Thread;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/loopx/api/chat/goal-results')) {
+      fileRequests++;
+      return Response.json({ items: [], unavailable_count: 0, unavailable_todo_ids: [], next_cursor: null });
+    }
+    if (url.includes('/api/loopx/status.json')) {
+      return Response.json({
+        goal_filter: 'g',
+        served_at: '2026-12-05T00:00:00Z',
+        run_history: { goals: [{ id: 'g', coordination: { registered_agents: ['codex'] } }] },
+        attention_queue: { items: [{ goal_id: 'g', status: 'ok', user_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 }, agent_todos: { items: [], total_count: 0, open_count: 0, done_count: 0 } }] },
+      });
+    }
+    return Response.json({ ok: true, binding, state: null, freshness: 'fresh', goal_id: 'g', entries: [] });
+  };
+
+  const { goalDestination, goalOverviewRequest, resolveGoalDetailsExpanded } = await import('../src/loopx/goal-navigation.js');
+  const { GoalDetails } = await import('../src/components/GoalDetails.js');
+
+  let renderer: ReactTestRenderer | undefined;
+  let focusSeq = 0;
+  let remembered: { threadId: string; expanded: boolean; focusSeq: number } | null = { threadId: 't1', expanded: false, focusSeq: 0 };
+  let focus: { threadId: string | null; goalId: string | null; section?: 'files' | 'overview' | 'tasks' | 'acceptance' | 'conversations' | null; seq: number } | null = null;
+  const renderGroup = async () => {
+    const initiallyExpanded = resolveGoalDetailsExpanded({
+      threadId: 't1',
+      goalId: 'g',
+      remembered,
+      focus,
+    });
+    const el = createElement(LoopxGoalGroup, {
+      token: undefined,
+      thread,
+      goal: g,
+      onChanged() {},
+      initiallyExpanded,
+      section: focus?.section ?? null,
+      onExpandedChange(threadId, expanded) {
+        remembered = { threadId, expanded, focusSeq };
+      },
+    });
+    if (!renderer) {
+      await act(async () => { renderer = create(el); await tick(); });
+    } else {
+      await act(async () => { renderer!.update(el); await tick(); });
+    }
+  };
+
+  try {
+    // 1. Starts collapsed with remembered false: zero GoalDetails, zero file requests.
+    await renderGroup();
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
+    assert.equal(fileRequests, 0);
+
+    // 2. User opens and manually collapses -> remembered false stays intact.
+    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
+    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
+    assert.equal(remembered?.expanded, false);
+    const beforeFiles = fileRequests;
+
+    // 3. Explicit #/steward?goal=g&section=files navigation overrides remembered collapse once and reads files.
+    const req = goalOverviewRequest('#/steward?goal=g&section=files')!;
+    const dest = goalDestination(req.goalId, [thread]);
+    focus = { threadId: dest.threadId, goalId: req.goalId, section: req.section, seq: ++focusSeq };
+    await renderGroup();
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
+    assert.equal(renderer!.root.findByType(GoalDetails).props.section, 'files');
+    assert.equal(fileRequests, beforeFiles + 1);
+
+    // 4. Subsequent manual collapse works again and remembers collapse for current focusSeq.
+    await act(async () => { renderer!.root.findByProps({ className: 'overview-more loopx-group-open' }).props.onClick(); await tick(); });
+    await renderGroup();
+    assert.equal(renderer!.root.findAllByType(GoalDetails).length, 0);
+    assert.deepEqual(remembered, { threadId: 't1', expanded: false, focusSeq: 1 });
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});

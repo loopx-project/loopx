@@ -63,3 +63,40 @@ export function hasGoalConversations(goals: Pick<LoopxGoal, 'goalId'>[], threads
   const ids = new Set(goals.map(goal => goal.goalId));
   return threadSummaries(threads, null).some(thread => thread.goal && ids.has(thread.goal.goalId));
 }
+
+export interface GoalDetailFocusState {
+  threadId: string | null;
+  goalId: string | null;
+  section?: GoalSection | null;
+  seq?: number;
+}
+
+export interface GoalDetailsExpandedState {
+  threadId: string;
+  expanded: boolean;
+  focusSeq?: number;
+}
+
+/** Explicit Goal navigation overrides a prior remembered collapse once, while allowing later manual collapses. */
+export function resolveGoalDetailsExpanded(opts: {
+  threadId: string;
+  goalId: string;
+  detailAll?: boolean;
+  remembered: GoalDetailsExpandedState | null;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): boolean {
+  if (opts.detailAll) return true;
+  const focusMatches =
+    (opts.focusMatchesHost ?? true) &&
+    opts.focus?.threadId === opts.threadId &&
+    opts.focus?.goalId === opts.goalId;
+  const focusSeq = opts.focus?.seq ?? 0;
+  if (
+    opts.remembered?.threadId === opts.threadId &&
+    (!focusMatches || (opts.remembered.focusSeq ?? 0) >= focusSeq)
+  ) {
+    return opts.remembered.expanded;
+  }
+  return focusMatches;
+}
