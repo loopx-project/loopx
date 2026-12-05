@@ -42,7 +42,20 @@ def test_sidecars(case_mktemp):
     store = tmp_path / ".local" / "manager-context"
     entry = next((store / "entries").glob(f"*/{receipt['request_id']}.json"))
     operation_id = json.loads(entry.read_text(encoding="utf-8"))["source_id"][5:]
-    operation = next((store / "peer-operations").glob(f"*/{operation_id}.json"))
+    # Older senders retain a file-backed operation and its lock sidecar.
+    from contextlib import closing
+    import sqlite3
+    from loopx.control_plane.collaboration.inbox import _write_file
+    from loopx.control_plane.collaboration.peer_mailbox import route_for_request
+    database = store / "peer-mailbox-v1/messages.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        scope, body = db.execute("SELECT sender_scope, body FROM requests WHERE operation=?", (operation_id,)).fetchone()
+    operation = store / "peer-operations" / scope / (operation_id + ".json")
+    operation.parent.mkdir(parents=True, exist_ok=True)
+    operation.write_text(body, encoding="utf-8")
+    _write_file(store / "roundtrips" / (receipt["request_id"] + ".json"), route_for_request(json.loads(body)))
+    database.unlink()
+    database.parent.rmdir()
 
     for record in (entry, operation):
         sidecar = record.with_name(f"{record.stem}.lock.lock.holder.json")

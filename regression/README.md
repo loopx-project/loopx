@@ -129,6 +129,20 @@ monitor, autonomous replan, and quota-spend channels aligned without copying
 the fixture into a second test.
 
 ```bash
+uv run --extra test python -m pytest tests/control_plane/test_verify_tree_release_invariants.py -v
+```
+
+Runs the consolidated VerifyTree cross-machine release invariant suite over real
+File and SQLite backends (without fake stores or persistence mocks). It covers
+boundary Todo text validation (`normalize_new_todo` / `update_goal_todo`), stale
+`task-lease` generation isolation with historical readback, basis-consistency
+context folding (`Stage-then-Swap` / `VerifiedClose` -> `KeepRaw` fail-closed),
+and Turn settlement / `quota_spend` idempotent replay under identical effect
+identity, pairing with the Lean proofs (`regression/*.lean`,
+`tests/models/host_lease/Deadline.lean`) and TLA+ model
+(`tests/models/turn_recovery/TurnRecovery.tla`).
+
+```bash
 python3 regression/external-evidence-observation-real-codex.py --real-codex
 ```
 

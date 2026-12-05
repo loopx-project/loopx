@@ -9,7 +9,9 @@ from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
 from ..control_plane.todos.completion_validation import COMPLETION_VALIDATION_IN_PROGRESS
-from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
+from ..control_plane.todos.contract import normalize_todo_id
+from ..control_plane.todos.list_readback import list_goal_todos
+from ..control_plane.todos.mutation_api import archive_completed_todos, complete_goal_todo, update_goal_todo
 from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
 from ..control_plane.collaboration.action_store_common import (
     ActionConflictError,
@@ -36,6 +38,85 @@ from .todo_action_contracts import (
 from .todo_source import ChatTodoSource, ChatTodoSourceChanged, resolve_chat_todo_source
 
 
+def _maybe_claim_for_reassign(
+    source: ChatTodoSource,
+    *,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str | None,
+    role: str | None,
+    dry_run: bool,
+    claim_op: str | None,
+    claim_rev: str | None,
+    claim_sha: str | None,
+) -> dict[str, object] | None:
+    """Route initial/same-owner reassigns through canonical Todo claim so hard_lease Goals acquire a lease."""
+    snapshot = read_canonical_todos_if_promoted(
+        runtime_root=source.runtime_root,
+        goal_id=goal_id,
+    )
+    canonical_todo_id = normalize_todo_id(todo_id) or todo_id
+    target_todo = (
+        next(
+            (
+                row
+                for row in (snapshot.get("todos") or [])
+                if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
+            ),
+            None,
+        )
+        if isinstance(snapshot, Mapping)
+        else None
+    )
+    current_claimed_by = (
+        as_optional_str(target_todo.get("claimed_by"))
+        if isinstance(target_todo, Mapping)
+        else None
+    )
+    current_status = (
+        as_optional_str(target_todo.get("status"))
+        if isinstance(target_todo, Mapping)
+        else None
+    )
+    handoff_mode = (
+        as_optional_str(snapshot.get("handoff_mode"))
+        if isinstance(snapshot, Mapping)
+        else None
+    )
+    if snapshot is not None and not (
+        isinstance(target_todo, Mapping)
+        and current_claimed_by in {None, agent_id}
+        and (current_status == "open" or handoff_mode == "hard_lease")
+    ):
+        return None
+    return update_goal_todo(
+        registry_path=source.registry_path,
+        runtime_root_arg=str(source.runtime_root),
+        routing_registry_witness=source.routing_registry_witness,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        claimed_by=agent_id,
+        agent_id=agent_id,
+        role=role,
+        claim_only=True,
+        manage_execution=True,
+        dry_run=dry_run,
+        claim_operation_id=claim_op,
+        claim_expected_provider_revision=claim_rev,
+        claim_expected_registry_sha256=claim_sha,
+    )
+
+
+_REASSIGN_EDIT_FIELDS = (
+    "text",
+    "status",
+    "note",
+    "resume_when",
+    "successor_todo_ids",
+    "clear_priority",
+)
+
+
 def _dispatch_todo_update_mutation(
     source: ChatTodoSource,
     parameters: Mapping[str, object],
@@ -58,7 +139,26 @@ def _dispatch_todo_update_mutation(
         status = "blocked"
     elif operation == "defer":
         status = "deferred"
+    todo_id = str(parameters["todo_id"])
     update_op, update_rev, update_sha = parse_reviewed_update_options(basis, operation_id)
+    has_accompanying_edits = (
+        "priority" in parameters
+        or any(bool(parameters.get(field)) for field in _REASSIGN_EDIT_FIELDS)
+    )
+    if operation == "reassign" and not has_accompanying_edits:
+        claimed = _maybe_claim_for_reassign(
+            source,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=agent_id,
+            role=as_optional_str(parameters.get("role")),
+            dry_run=dry_run,
+            claim_op=update_op,
+            claim_rev=update_rev,
+            claim_sha=update_sha,
+        )
+        if claimed is not None:
+            return claimed
     reason = (
         (note or "Owner requested deferral")
         if operation in {"block", "defer"}
@@ -69,7 +169,7 @@ def _dispatch_todo_update_mutation(
         runtime_root_arg=str(source.runtime_root),
         routing_registry_witness=source.routing_registry_witness,
         goal_id=goal_id,
-        todo_id=str(parameters["todo_id"]),
+        todo_id=todo_id,
         text=as_optional_str(parameters.get("text")),
         priority=as_optional_str(parameters.get("priority")),
         clear_priority=bool(
@@ -99,6 +199,56 @@ def _dispatch_todo_update_mutation(
         update_expected_provider_revision=update_rev,
         update_expected_registry_sha256=update_sha,
     )
+
+
+def _archive_todo_update(
+    source: ChatTodoSource,
+    parameters: Mapping[str, object],
+    *,
+    goal_id: str,
+    dry_run: bool,
+    basis: Mapping[str, object] | None,
+    operation_id: str | None,
+) -> dict[str, object]:
+    todo_id = str(parameters["todo_id"])
+    todo_role = as_optional_str(parameters.get("role"))
+    if todo_role is None:
+        listed = list_goal_todos(
+            **source.writer_scope(), goal_id=goal_id, role="agent", todo_id=todo_id,
+        )
+        if listed.get("todo") is None and not listed.get("ambiguous"):
+            listed = list_goal_todos(
+                **source.writer_scope(), goal_id=goal_id, role="user", todo_id=todo_id,
+            )
+        item = listed.get("todo")
+        if item is None:
+            raise ValueError("The Task is no longer available in this Goal.")
+        todo_role = str(item.get("role") or "agent")
+    archive_op, archive_rev, archive_sha = parse_reviewed_update_options(basis, operation_id)
+    try:
+        archived = archive_completed_todos(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            routing_registry_witness=source.routing_registry_witness,
+            goal_id=goal_id,
+            role=todo_role,
+            todo_id=todo_id,
+            max_active_done=0,
+            operation_id=archive_op,
+            expected_provider_revision=archive_rev,
+            expected_registry_sha256=archive_sha,
+            dry_run=dry_run,
+        )
+    except LocalCoordinationAuthorityUnavailable as exc:
+        if exc.code in {"todo_not_found", "todo_not_completed", "standing_decision_retained"}:
+            raise ValueError(str(exc)) from exc
+        raise
+    return {
+        **archived,
+        "ok": bool(archived.get("ok", True)),
+        "todo_id": todo_id,
+        "changed": bool(archived.get("moved_count", 0) > 0),
+    }
 
 
 def run_todo_update(
@@ -135,6 +285,15 @@ def run_todo_update(
     successors = as_optional_str_list(parameters.get("successor_todo_ids"), field="successor_todo_ids")
     agent_id = as_optional_str(parameters.get("agent_id"))
     note = as_optional_str(parameters.get("note"))
+    if operation == "archive":
+        return _archive_todo_update(
+            source,
+            parameters,
+            goal_id=goal_id,
+            dry_run=dry_run,
+            basis=basis,
+            operation_id=operation_id,
+        )
     if operation == "complete" and (
         basis is None or basis.get("schema_version") == CANONICAL_TERMINAL_BASIS_SCHEMA_VERSION
     ):
@@ -276,7 +435,63 @@ def _reviewed_edit_outcome(action_kind: str, operation: str, *, changed: bool) -
         return MONITOR_OUTCOME_BY_OPERATION[operation]
     if operation == "complete":
         return "todo_completed"
+    if operation == "archive":
+        return "todo_archived"
     return "todo_updated" if changed else "todo_unchanged"
+
+
+def _finalize_reviewed_edit(
+    host: TodoActionServiceSelf,
+    proposal_id: str,
+    proposal: Mapping[str, object],
+    parameters: Mapping[str, object],
+    *,
+    action_kind: str,
+    operation_id: str,
+    todo_id: str,
+    original: Mapping[str, object],
+    result: Mapping[str, object],
+) -> dict[str, object]:
+    signal_scope_status = result.get("signal_scope_status")
+    if signal_scope_status == "unverified":
+        failed = host.store.mark_failed(
+            proposal_id,
+            error_code="monitor_signal_scope_unverified",
+            message=(
+                "The monitor edit was committed, but its signal scope could not be verified. "
+                "Retry this proposal to apply or read back the current signal scope."
+            ),
+            details={
+                "operation_id": operation_id,
+                "todo_id": todo_id,
+                "canonical_committed": True,
+                "signal_scope_status": "unverified",
+            },
+        )
+        return {"proposal": failed, "turn": None}
+    operation = str(parameters.get("operation", "edit"))
+    receipt: dict[str, object] = {
+        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
+        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
+        "projection_verified": True,
+        "projection_delivery": result["projection_delivery"],
+        "operation_id": operation_id,
+        "canonical_status": result.get("provider_status", result.get("status")),
+        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
+    }
+    if isinstance(signal_scope_status, str) and signal_scope_status:
+        receipt["signal_scope_status"] = signal_scope_status
+        current_signal_scope = result.get("current_signal_scope")
+        if isinstance(current_signal_scope, Mapping):
+            receipt["current_signal_scope"] = dict(current_signal_scope)
+    if action_kind == "gate.resolve":
+        receipt.update(decision_readback(result))
+    stored = host.store.apply(
+        proposal_id,
+        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
+        receipt=receipt,
+    )
+    return {"proposal": stored, "turn": None}
 
 
 def apply_reviewed_todo_edit(
@@ -324,7 +539,12 @@ def apply_reviewed_todo_edit(
         )
         return {"proposal": failed, "turn": None}
     raw_original = result.get("original_receipt")
-    original: Mapping[str, object] = raw_original if is_str_dict(raw_original) and raw_original else result
+    nested_original = raw_original.get("result") if is_str_dict(raw_original) else None
+    original: Mapping[str, object] = (
+        nested_original
+        if is_str_dict(nested_original) and "changed" in nested_original
+        else (raw_original if is_str_dict(raw_original) and "changed" in raw_original else result)
+    )
     todo_id = _opaque_id(result.get("todo_id"), field="todo_id")
     host.store.save_checkpoint(
         proposal_id,
@@ -342,24 +562,17 @@ def apply_reviewed_todo_edit(
             details={"operation_id": operation_id, "canonical_committed": True},
         )
         return {"proposal": failed, "turn": None}
-    operation = str(parameters.get("operation", "edit"))
-    receipt: dict[str, object] = {
-        "receipt_id": _canonical_digest({"proposal_id": proposal_id, "todo_id": todo_id})[:32],
-        "outcome": _reviewed_edit_outcome(action_kind, operation, changed=bool(original.get("changed"))),
-        "projection_verified": True,
-        "projection_delivery": result["projection_delivery"],
-        "operation_id": operation_id,
-        "canonical_status": result.get("provider_status", result.get("status")),
-        "resource_ids": {"goal_id": str(parameters["goal_id"]), "todo_id": todo_id},
-    }
-    if action_kind == "gate.resolve":
-        receipt.update(decision_readback(result))
-    stored = host.store.apply(
+    return _finalize_reviewed_edit(
+        host,
         proposal_id,
-        current_state_fingerprint=str(proposal["expected_state_fingerprint"]),
-        receipt=receipt,
+        proposal,
+        parameters,
+        action_kind=action_kind,
+        operation_id=operation_id,
+        todo_id=todo_id,
+        original=original,
+        result=result,
     )
-    return {"proposal": stored, "turn": None}
 
 
 def apply_todo_update(
@@ -387,6 +600,8 @@ def apply_todo_update(
             if decision
             else "todo_completed"
             if operation == "complete"
+            else "todo_archived"
+            if operation == "archive"
             else ("todo_updated" if result.get("changed") else "todo_unchanged")
         ),
         "projection_verified": True,

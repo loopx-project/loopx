@@ -63,15 +63,22 @@ def _registry(tmp_path: Path) -> Path:
     return registry
 
 
+def _authorized_actions(*, agent_id, actions):
+    return {
+        "agent_id": agent_id,
+        "actions": actions,
+        "requires_reason": True,
+    }
+
+
 def test_configure_goal_writes_typed_todo_lifecycle_authority(
     tmp_path: Path,
 ) -> None:
     registry = _registry(tmp_path)
-    grant = {
-        "agent_id": ORCHESTRATION_AGENT,
-        "actions": ["complete", "reassign", "supersede"],
-        "requires_reason": True,
-    }
+    grant = _authorized_actions(
+        agent_id=ORCHESTRATION_AGENT,
+        actions=["complete", "reassign", "supersede"],
+    )
 
     preview = configure_goal(
         registry_path=registry,
@@ -99,19 +106,11 @@ def test_configure_goal_writes_typed_todo_lifecycle_authority(
     ("grant", "message"),
     [
         (
-            {
-                "agent_id": "codex-unknown",
-                "actions": ["complete"],
-                "requires_reason": True,
-            },
+            _authorized_actions(agent_id="codex-unknown", actions=["complete"]),
             "must already be registered",
         ),
         (
-            {
-                "agent_id": ORCHESTRATION_AGENT,
-                "actions": ["approve_review"],
-                "requires_reason": True,
-            },
+            _authorized_actions(agent_id=ORCHESTRATION_AGENT, actions=["approve_review"]),
             "unsupported todo lifecycle authority action",
         ),
     ],
@@ -134,11 +133,7 @@ def test_configure_goal_rejects_invalid_authority_grants(
 
 def test_configure_goal_can_clear_one_authority_grant(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
-    grant = {
-        "agent_id": ORCHESTRATION_AGENT,
-        "actions": ["complete"],
-        "requires_reason": True,
-    }
+    grant = _authorized_actions(agent_id=ORCHESTRATION_AGENT, actions=["complete"])
     configure_goal(
         registry_path=registry,
         goal_id=GOAL_ID,
@@ -163,11 +158,7 @@ def test_configure_goal_cli_previews_authority_grant(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     registry = _registry(tmp_path)
-    grant = {
-        "agent_id": ORCHESTRATION_AGENT,
-        "actions": ["complete", "reassign"],
-        "requires_reason": True,
-    }
+    grant = _authorized_actions(agent_id=ORCHESTRATION_AGENT, actions=["complete", "reassign"])
 
     exit_code = main(
         [
@@ -200,11 +191,7 @@ def test_todo_cli_emits_delegated_override_receipt(
         registry_path=registry,
         goal_id=GOAL_ID,
         todo_lifecycle_authority=[
-            {
-                "agent_id": ORCHESTRATION_AGENT,
-                "actions": ["complete"],
-                "requires_reason": True,
-            }
+            _authorized_actions(agent_id=ORCHESTRATION_AGENT, actions=["complete"])
         ],
         execute=True,
     )

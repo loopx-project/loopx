@@ -33,6 +33,16 @@ def _loopx_json(*args: str) -> dict[str, object]:
     return json.loads(result.stdout)
 
 
+def _requirement_metric(*, metric_name, role):
+    return {
+        "metric_name": metric_name,
+        "role": role,
+        "unit": "tests",
+        "higher_is_better": True,
+        "binary": False,
+    }
+
+
 def _manifest(*, four_arm: bool = False) -> dict[str, object]:
     factors = [{"factor_id": "orchestrator", "levels": ["goal", "loopx"]}]
     arms: list[dict[str, object]] = [
@@ -97,20 +107,8 @@ def _manifest(*, four_arm: bool = False) -> dict[str, object]:
         "arms": arms,
         "baseline_arm_id": "goal_plain",
         "metrics": [
-            {
-                "metric_name": "requirements_passed",
-                "role": "primary",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
-            {
-                "metric_name": "regressions_passed",
-                "role": "guardrail",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
+            _requirement_metric(metric_name="requirements_passed", role="primary"),
+            _requirement_metric(metric_name="regressions_passed", role="guardrail"),
             {
                 "metric_name": "reward",
                 "role": "guardrail",
@@ -152,6 +150,29 @@ def _five_mode_manifest() -> dict[str, object]:
     return manifest
 
 
+def _treatment_row(*, arm_id, feature, reward, anchor):
+    return _row(
+        arm_id=arm_id,
+        arm_role="treatment",
+        feature=feature,
+        reward=reward,
+        anchor=anchor,
+    )
+
+
+def _read_study_dashboard(manifest_path, store):
+    return _loopx_json(
+        "benchmark",
+        "study-dashboard",
+        "--manifest-json",
+        str(manifest_path),
+        "--store",
+        str(store),
+        "--format",
+        "json",
+    )
+
+
 def test_ratio_comparisons_round_trip_and_rank_on_the_same_scale(tmp_path: Path):
     manifest = _manifest()
     manifest["factors"][0]["levels"].append("alternative")
@@ -163,20 +184,8 @@ def test_ratio_comparisons_round_trip_and_rank_on_the_same_scale(tmp_path: Path)
         }
     )
     baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=50, reward=0)
-    candidate = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=600,
-        reward=1,
-        anchor=baseline["run_id"],
-    )
-    alternative = _row(
-        arm_id="alternative",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor=baseline["run_id"],
-    )
+    candidate = _treatment_row(arm_id="loopx_plain", feature=600, reward=1, anchor=baseline["run_id"])
+    alternative = _treatment_row(arm_id="alternative", feature=9, reward=1, anchor=baseline["run_id"])
     store = tmp_path / "uploads.jsonl"
     for row, total in zip([baseline, candidate, alternative], [100, 1000, 10]):
         row["metrics"]["requirements_passed"]["total"] = total
@@ -191,16 +200,7 @@ def test_ratio_comparisons_round_trip_and_rank_on_the_same_scale(tmp_path: Path)
         )
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    packet = _loopx_json(
-        "benchmark",
-        "study-dashboard",
-        "--manifest-json",
-        str(manifest_path),
-        "--store",
-        str(store),
-        "--format",
-        "json",
-    )
+    packet = _read_study_dashboard(manifest_path, store)
     assert packet == build_benchmark_study_dashboard(
         manifest, read_benchmark_local_upload_records(store)
     )
@@ -220,13 +220,7 @@ def test_ratio_comparisons_round_trip_and_rank_on_the_same_scale(tmp_path: Path)
 def test_dashboard_does_not_rank_mixed_comparison_scales():
     manifest = _manifest()
     baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=5, reward=0)
-    candidate = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor=baseline["run_id"],
-    )
+    candidate = _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor=baseline["run_id"])
     scalar_baseline, scalar_candidate = (
         copy.deepcopy(baseline),
         copy.deepcopy(candidate),
@@ -249,13 +243,7 @@ def test_dashboard_does_not_rank_mixed_comparison_scales():
 
 def test_unavailable_auxiliary_metric_is_not_counted_as_a_binary_transition():
     baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=5, reward=0)
-    candidate = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor=baseline["run_id"],
-    )
+    candidate = _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor=baseline["run_id"])
     baseline["metrics"]["reward"]["total"] = 0
     packet = build_benchmark_study_dashboard(
         _manifest(),
@@ -271,6 +259,15 @@ def test_unavailable_auxiliary_metric_is_not_counted_as_a_binary_transition():
         "0_to_1": 0,
         "1_to_0": 0,
         "same": 0,
+    }
+
+
+def _feature_score(*, value, total):
+    return {
+        "value": value,
+        "total": total,
+        "unit": "tests",
+        "higher_is_better": True,
     }
 
 
@@ -303,18 +300,8 @@ def _row(
         "primary_metric": "requirements_passed",
         "guardrail_metrics": ["regressions_passed", "reward"],
         "metrics": {
-            "requirements_passed": {
-                "value": feature,
-                "total": 10,
-                "unit": "tests",
-                "higher_is_better": True,
-            },
-            "regressions_passed": {
-                "value": 20,
-                "total": 20,
-                "unit": "tests",
-                "higher_is_better": True,
-            },
+            "requirements_passed": _feature_score(value=feature, total=10),
+            "regressions_passed": _feature_score(value=20, total=20),
             "reward": {"value": reward, "higher_is_better": True},
         },
         "countability": {
@@ -395,13 +382,7 @@ def _envelope(
 
 def _upload_default_insight_run(store: Path) -> dict[str, object]:
     run = _envelope(
-        _row(
-            arm_id="loopx_plain",
-            arm_role="treatment",
-            feature=9,
-            reward=1,
-            anchor="goal_plain-case-1",
-        ),
+        _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1"),
         record_kind="experiment_board_row",
         key="insight-run",
     )
@@ -463,13 +444,7 @@ def test_case_local_run_ids_round_trip_with_insights_and_supersession(
     treatments = []
     for case_id, score in (("case-1", 7), ("case-2", 8)):
         baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=5, reward=0)
-        treatment = _row(
-            arm_id="loopx_plain",
-            arm_role="treatment",
-            feature=score,
-            reward=0,
-            anchor=baseline["run_id"],
-        )
+        treatment = _treatment_row(arm_id="loopx_plain", feature=score, reward=0, anchor=baseline["run_id"])
         for row in (baseline, treatment):
             row["case_id"] = case_id
             envelope = _envelope(
@@ -533,16 +508,7 @@ def test_case_local_run_ids_round_trip_with_insights_and_supersession(
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
     assert (
-        _loopx_json(
-            "benchmark",
-            "study-dashboard",
-            "--manifest-json",
-            str(manifest_path),
-            "--store",
-            str(store),
-            "--format",
-            "json",
-        )
+        _read_study_dashboard(manifest_path, store)
         == packet
     )
 
@@ -569,13 +535,7 @@ def test_invalid_manifest_design_fails_closed(mutation: str) -> None:
 
 
 def test_board_row_round_trips_through_upload_envelope() -> None:
-    row = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor="goal_plain-case-1",
-    )
+    row = _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1")
     envelope = _envelope(row, record_kind="experiment_board_row", key="run-1")
     assert normalize_benchmark_upload_envelope(envelope)["payload"] == row
 
@@ -768,13 +728,7 @@ def test_case_insight_upload_requires_exact_terminal_run(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="exact-run board record"):
         simulate_benchmark_upload(store, insight)
 
-    running = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=0,
-        reward=0,
-        anchor="goal_plain-case-1",
-    )
+    running = _treatment_row(arm_id="loopx_plain", feature=0, reward=0, anchor="goal_plain-case-1")
     running.update(
         {
             "status": "running",
@@ -797,13 +751,7 @@ def test_case_insight_upload_requires_exact_terminal_run(tmp_path: Path) -> None
         simulate_benchmark_upload(store, insight)
 
     terminal_envelope = _envelope(
-        _row(
-            arm_id="loopx_plain",
-            arm_role="treatment",
-            feature=9,
-            reward=1,
-            anchor="goal_plain-case-1",
-        ),
+        _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1"),
         record_kind="experiment_board_row",
         key="run-terminal",
         supersedes=running_envelope["record_id"],
@@ -869,13 +817,7 @@ def test_dashboard_exposes_denominators_native_metrics_and_existing_comparisons(
     None
 ):
     baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=6, reward=0)
-    treatment = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor="goal_plain-case-1",
-    )
+    treatment = _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1")
     records = [
         _envelope(baseline, record_kind="experiment_board_row", key="baseline"),
         _envelope(treatment, record_kind="experiment_board_row", key="treatment"),
@@ -899,6 +841,87 @@ def test_dashboard_exposes_denominators_native_metrics_and_existing_comparisons(
     assert dashboard["runs"][1]["redacted_insight"]["confidence"] == "high"
     assert dashboard["runs"][1]["upload_provenance"]["producer_id"] == "fixture-adapter"
     assert dashboard["authority"]["manifest_changes_scores"] is False
+
+
+@pytest.mark.parametrize("unrepresentable_sum", [False, True], ids=["finite", "overflow"])
+def test_dashboard_sums_reported_effort_across_closed_attempts(
+    tmp_path: Path, unrepresentable_sum: bool
+) -> None:
+    manifest_path = tmp_path / "study.json"
+    manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
+    store = tmp_path / "uploads.jsonl"
+    baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=9, reward=1)
+    baseline["effort"] = {
+        "duration_ms": 60000, "token_count": 100, "estimated_cost_usd": 0.004,
+    }
+    retry = _treatment_row(
+        arm_id="loopx_plain", feature=9, reward=1, anchor=baseline["run_id"]
+    )
+    retry["attempt"] = 2
+    retry["effort"] = {"duration_ms": 60000, "token_count": 60, "estimated_cost_usd": 0.002}
+
+    failed = {
+        **retry,
+        "run_id": "failed-first-attempt",
+        "attempt": 1,
+        "status": "runner_invalid",
+        "metrics": {},
+        "countability": {
+            "integrity_qualified": False,
+            "official_result_present": False,
+            "score_countable": False,
+        },
+        "effort": {"duration_ms": 30000, "token_count": 90, "estimated_cost_usd": 0.003},
+    }
+    cancelled = {
+        **failed,
+        "case_id": "case-2",
+        "run_id": "cancelled-attempt",
+        "status": "cancelled",
+        "effort": {"duration_ms": 0, "estimated_cost_usd": 0},
+    }
+    running = {
+        **cancelled,
+        "run_id": "in-flight-attempt",
+        "attempt": 2,
+        "status": "running",
+        "effort": {"token_count": 999},
+    }
+    if unrepresentable_sum:
+        # Each attempt fits in a browser Number, while the two amounts do not sum to one.
+        for row in (failed, cancelled):
+            row["effort"].update(token_count=10**308, estimated_cost_usd=1e308)
+    for row in (baseline, failed, retry, cancelled, running):
+        simulate_benchmark_upload(
+            store,
+            _envelope(row, record_kind="experiment_board_row", key=row["run_id"]),
+            execute=True,
+        )
+
+    dashboard = _read_study_dashboard(manifest_path, store)
+    assert dashboard["campaign"]["matched_pair_countable_count"] == 1
+    baseline_arm, treatment_arm = dashboard["arms"]
+    for arm in (baseline_arm, treatment_arm):
+        assert arm["binary_outcomes"]["reward"] == {
+            "success_count": 1, "case_denominator": 1, "success_rate": 1,
+        }
+    assert baseline_arm["effort"]["token_count"]["median"] == 100
+    assert treatment_arm["effort"]["token_count"]["median"] == 60
+    assert baseline_arm["terminal_effort"]["token_count"] == {
+        "measured_run_count": 1, "observed_sum": 100,
+    }
+    assert (treatment_arm["terminal_run_count"], treatment_arm["run_count"]) == (3, 4)
+    assert treatment_arm["terminal_effort"] == {
+        "duration_ms": {"measured_run_count": 3, "observed_sum": 90000},
+        "token_count": {
+            "measured_run_count": 3 if unrepresentable_sum else 2,
+            "observed_sum": None if unrepresentable_sum else 150,
+        },
+        "estimated_cost_usd": {
+            "measured_run_count": 3,
+            "observed_sum": None if unrepresentable_sum else 0.005,
+        },
+    }
 
 
 def test_dashboard_rejects_a_store_manifest_from_another_design() -> None:
@@ -1096,16 +1119,7 @@ def test_cli_local_simulation_flow(tmp_path: Path) -> None:
         "json",
     )
     assert insight_readback["payload_digest"] == insight_envelope["payload_digest"]
-    packet = _loopx_json(
-        "benchmark",
-        "study-dashboard",
-        "--manifest-json",
-        str(manifest_path),
-        "--store",
-        str(store),
-        "--format",
-        "json",
-    )
+    packet = _read_study_dashboard(manifest_path, store)
     assert packet["campaign"]["intended_arm_count"] == 5
     assert packet["campaign"]["selected_score_countable_cell_count"] == 1
     assert packet["runs"][0]["redacted_insight"]["confidence"] == "high"
@@ -1142,13 +1156,7 @@ def test_dashboard_projects_runtime_observations_into_the_campaign_block() -> No
     )
 
     baseline = _row(arm_id="goal_plain", arm_role="baseline", feature=6, reward=0)
-    treatment = _row(
-        arm_id="loopx_plain",
-        arm_role="treatment",
-        feature=9,
-        reward=1,
-        anchor="goal_plain-case-1",
-    )
+    treatment = _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1")
     observations = [
         build_benchmark_runtime_observation(
             admission_active=True,
@@ -1327,20 +1335,8 @@ def _example_dashboard() -> dict[str, object]:
         ],
         "baseline_arm_id": "goal_plain",
         "metrics": [
-            {
-                "metric_name": "feature",
-                "role": "primary",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
-            {
-                "metric_name": "preservation",
-                "role": "guardrail",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
+            _requirement_metric(metric_name="feature", role="primary"),
+            _requirement_metric(metric_name="preservation", role="guardrail"),
             {
                 "metric_name": "reward",
                 "role": "guardrail",
@@ -1380,18 +1376,8 @@ def _example_dashboard() -> dict[str, object]:
             "metrics": {}
             if running
             else {
-                "feature": {
-                    "value": feature,
-                    "total": 10,
-                    "unit": "tests",
-                    "higher_is_better": True,
-                },
-                "preservation": {
-                    "value": 20,
-                    "total": 20,
-                    "unit": "tests",
-                    "higher_is_better": True,
-                },
+                "feature": _feature_score(value=feature, total=10),
+                "preservation": _feature_score(value=20, total=20),
                 "reward": {"value": reward, "higher_is_better": True},
             },
             "countability": {
@@ -1549,3 +1535,478 @@ def test_shipped_dashboard_example_agrees_across_views() -> None:
                 name = run["redacted_insight"]["failure_class"]
                 failure_classes[name] = failure_classes.get(name, 0) + 1
         assert arm["failure_class_counts"] == failure_classes
+
+
+@pytest.mark.parametrize("manifest_first", [True, False], ids=["manifest-first", "run-first"])
+def test_upload_rejects_conflicting_study_arm_role(tmp_path, manifest_first):
+    manifest = _envelope(_manifest(), record_kind="study_manifest", key="manifest")
+    wrong = _row(arm_id="loopx_plain", arm_role="baseline", feature=9, reward=1)
+    run = _envelope(wrong, record_kind="experiment_board_row", key="wrong-run")
+    first, conflict = (manifest, run) if manifest_first else (run, manifest)
+    store = tmp_path / "uploads.jsonl"
+    simulate_benchmark_upload(store, first, execute=True)
+    original = store.read_bytes()
+
+    for execute in (False, True):
+        with pytest.raises(ValueError, match="arm role does not match manifest"):
+            simulate_benchmark_upload(store, conflict, execute=execute)
+        assert store.read_bytes() == original
+
+    envelope_path = tmp_path / "conflict.json"
+    envelope_path.write_text(json.dumps(conflict), encoding="utf-8")
+    result = run_source_cli(
+        ["benchmark", "upload-local", "--envelope-json", str(envelope_path),
+         "--store", str(store), "--format", "json"],
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "arm role does not match manifest" in result.stderr
+    assert store.read_bytes() == original
+
+
+def test_dashboard_rejects_swapped_study_roles_and_reads_corrected_runs(tmp_path):
+    manifest = _manifest()
+    manifest["case_set"]["case_ids"] = ["case-1"]
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    store = tmp_path / "uploads.jsonl"
+
+    # Board records can be captured before the optional study manifest.
+    swapped = [
+        _row(arm_id="goal_plain", arm_role="treatment", feature=1, reward=0,
+             anchor="loopx_plain-case-1"),
+        _row(arm_id="loopx_plain", arm_role="baseline", feature=9, reward=1),
+    ]
+    for row in swapped:
+        envelope = _envelope(row, record_kind="experiment_board_row", key=row["run_id"])
+        simulate_benchmark_upload(store, envelope, execute=True)
+    original = store.read_bytes()
+    result = run_source_cli(
+        ["benchmark", "study-dashboard", "--manifest-json", str(manifest_path),
+         "--store", str(store), "--format", "json"],
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "arm role does not match manifest" in result.stderr
+    assert store.read_bytes() == original
+
+    corrected = [
+        _row(arm_id="goal_plain", arm_role="baseline", feature=1, reward=0),
+        _treatment_row(arm_id="loopx_plain", feature=9, reward=1, anchor="goal_plain-case-1"),
+    ]
+    for row, prior in zip(corrected, read_benchmark_local_upload_records(store), strict=True):
+        correction = _envelope(
+            row, record_kind="experiment_board_row", key=f'{row["run_id"]}-corrected',
+            supersedes=prior["envelope"]["record_id"],
+        )
+        simulate_benchmark_upload(store, correction, execute=True)
+    simulate_benchmark_upload(
+        store, _envelope(manifest, record_kind="study_manifest", key="manifest"), execute=True,
+    )
+
+    packet = _read_study_dashboard(manifest_path, store)
+    assert packet["status"] == "complete"
+    assert packet["campaign"]["matched_pair_countable_count"] == 1
+    assert list(packet["contrasts"]) == ["loopx_plain"]
+    transitions = packet["contrasts"]["loopx_plain"]["binary_metric_transitions"]["reward"]
+    assert transitions == {"0_to_1": 1, "1_to_0": 0, "same": 0}
+    assert len(packet["runs"]) == 2
+    assert all(row["effort"]["token_count"] == 40000 for row in packet["runs"])
+
+
+def test_study_projection_reexport_identity_parity() -> None:
+    from loopx.capabilities.benchmark_toolkit import (
+        study_effort,
+        study_projection,
+        study_upload_validation,
+    )
+
+    upload_validation_symbols = (
+        "BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION",
+        "_CONFIDENCE_LEVELS",
+        "_EXPECTEDNESS",
+        "_as_map_list",
+        "_bounded_text",
+        "_require_bool_arg",
+        "_require_str_arg",
+        "_same_board_row",
+        "normalize_benchmark_case_insight_projection",
+        "_normalize_runtime_observation",
+        "_validate_four_arm_manifest_alignment",
+        "validate_study_arm_role",
+        "validate_case_insight_attachment",
+        "validate_upload_attachments",
+    )
+    for name in upload_validation_symbols:
+        assert getattr(study_projection, name) is getattr(
+            study_upload_validation, name
+        ), f"study_projection.{name} must re-export study_upload_validation.{name}"
+
+    assert study_projection._sorted_value_counts is study_effort._sorted_value_counts
+    assert study_projection._metric_aggregate is study_effort._metric_aggregate
+    assert study_projection._effort_aggregate is study_effort.aggregate_selected_effort
+    assert (
+        study_projection.aggregate_terminal_effort
+        is study_effort.aggregate_terminal_effort
+    )
+
+
+def test_study_upload_validation_primitives_and_payload_normalizers() -> None:
+    from loopx.capabilities.benchmark_toolkit import study_upload_validation as suv
+
+    assert suv._as_map_list([{"a": 1}, "ignore", {"b": 2}]) == [{"a": 1}, {"b": 2}]
+    assert suv._as_map_list("not-a-list") == []
+    assert suv._bounded_text("  concise summary  ", field="summary") == "concise summary"
+    for bad in ("", "   ", "x" * 11, "has\x00nul"):
+        with pytest.raises(ValueError, match="bounded non-empty text"):
+            suv._bounded_text(bad, field="summary", limit=10)
+
+    assert suv._require_bool_arg(True, field="flag") is True
+    with pytest.raises(TypeError, match="flag_must_be_boolean"):
+        suv._require_bool_arg(1, field="flag")
+
+    assert suv._require_str_arg("resolved", field="state") == "resolved"
+    with pytest.raises(ValueError, match="invalid_state"):
+        suv._require_str_arg(None, field="state")
+
+    row_a = _row(arm_id="goal_plain", arm_role="baseline", feature=4, reward=0)
+    row_b = {
+        **_row(arm_id="goal_plain", arm_role="baseline", feature=8, reward=1),
+        "run_id": "other-run",
+    }
+    assert suv._same_board_row(row_a, copy.deepcopy(row_a)) is True
+    assert suv._same_board_row(row_a, row_b) is False
+
+    valid_obs = build_benchmark_runtime_observation(
+        admission_active=False,
+        job_receipt_state="resolved",
+        runner_owner_state="unknown",
+        terminal_result_present=True,
+        typed_fatal_runner_error=False,
+    )
+    assert suv._normalize_runtime_observation(valid_obs) == valid_obs
+    with pytest.raises(ValueError, match="schema mismatch"):
+        suv._normalize_runtime_observation({**valid_obs, "schema_version": "wrong"})
+    with pytest.raises(ValueError, match="canonical public projection"):
+        suv._normalize_runtime_observation({**valid_obs, "classification": "tampered"})
+
+    valid_insight = {
+        "schema_version": BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION,
+        "benchmark_id": "bench-demo",
+        "study_id": "study-demo",
+        "case_id": "case-1",
+        "run_id": "goal_plain-case-1",
+        "outcome_status": "completed",
+        "failure_class": "none",
+        "causal_summary": "All declared checks passed.",
+        "expectedness": "expected",
+        "implication": "Baseline anchor is healthy.",
+        "next_probe": "Compare treatment arm on same case.",
+        "confidence": "high",
+        "evidence_refs": ["summary-1"],
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": True,
+    }
+    normalized = suv.normalize_benchmark_case_insight_projection(valid_insight)
+    assert normalized["failure_class"] == "none"
+    with pytest.raises(ValueError, match="outcome_status must be terminal"):
+        suv.normalize_benchmark_case_insight_projection(
+            {**valid_insight, "outcome_status": "running"}
+        )
+    with pytest.raises(ValueError, match="redaction attestation"):
+        suv.normalize_benchmark_case_insight_projection(
+            {**valid_insight, "producer_redaction_attested": False}
+        )
+    with pytest.raises(ValueError, match="expectedness or confidence"):
+        suv.normalize_benchmark_case_insight_projection(
+            {**valid_insight, "confidence": "certain"}
+        )
+    with pytest.raises(ValueError, match="at most 16 handles"):
+        suv.normalize_benchmark_case_insight_projection(
+            {**valid_insight, "evidence_refs": [f"ref-{i}" for i in range(17)]}
+        )
+
+
+def test_study_upload_validation_manifest_supersession_and_coverage() -> None:
+    from loopx.capabilities.benchmark_toolkit import (
+        study_projection,
+        study_upload_validation as suv,
+    )
+
+    study = normalize_benchmark_study_manifest(_manifest())
+    four_arm_study = normalize_benchmark_study_manifest(_manifest(four_arm=True))
+    contract = compact_benchmark_four_arm_contract(
+        build_benchmark_four_arm_contract(
+            base_goal_text="Solve the case cleanly.",
+            domain_hint="Verify edge conditions.",
+            hint_id="swe",
+            domain_hint_independent_of_loopx=True,
+        )
+    )
+    suv._validate_four_arm_manifest_alignment(four_arm_study, contract)
+    with pytest.raises(ValueError, match="schema mismatch"):
+        suv._validate_four_arm_manifest_alignment(
+            four_arm_study, {**contract, "schema_version": "other"}
+        )
+    with pytest.raises(TypeError, match="arms must be a list"):
+        suv._validate_four_arm_manifest_alignment(
+            four_arm_study, {**contract, "arms": "bad"}
+        )
+    with pytest.raises(ValueError, match="do not match the study manifest"):
+        suv._validate_four_arm_manifest_alignment(study, contract)
+
+    manifest_env = _envelope(study, record_kind="study_manifest", key="m1")
+    suv.validate_study_uploaded_manifests([manifest_env], study)
+    with pytest.raises(ValueError, match="multiple active manifests"):
+        suv.validate_study_uploaded_manifests([manifest_env, manifest_env], study)
+    other_study = normalize_benchmark_study_manifest(
+        {**_manifest(), "protocol_id": "proto-v2"}
+    )
+    with pytest.raises(ValueError, match="does not match dashboard manifest"):
+        suv.validate_study_uploaded_manifests([manifest_env], other_study)
+
+    declared_cases = set(study["case_set"]["case_ids"])
+    arms_by_id = {arm["arm_id"]: arm for arm in study["arms"]}
+    metric_by_name = {m["metric_name"]: m for m in study["metrics"]}
+    valid_row = _row(arm_id="goal_plain", arm_role="baseline", feature=5, reward=1)
+    suv.validate_study_board_rows_against_manifest(
+        [valid_row],
+        study=study,
+        declared_cases=declared_cases,
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        primary_metric="requirements_passed",
+    )
+    with pytest.raises(suv.BenchmarkStudyArmRoleMismatch):
+        suv.validate_study_board_rows_against_manifest(
+            [{**valid_row, "arm_role": "treatment"}],
+            study=study,
+            declared_cases=declared_cases,
+            arms_by_id=arms_by_id,
+            metric_by_name=metric_by_name,
+            primary_metric="requirements_passed",
+        )
+    with pytest.raises(ValueError, match="outside manifest coverage"):
+        suv.validate_study_board_rows_against_manifest(
+            [{**valid_row, "case_id": "case-999"}],
+            study=study,
+            declared_cases=declared_cases,
+            arms_by_id=arms_by_id,
+            metric_by_name=metric_by_name,
+            primary_metric="requirements_passed",
+        )
+    with pytest.raises(ValueError, match="binary benchmark metric must be 0 or 1"):
+        bad_metrics = copy.deepcopy(valid_row["metrics"])
+        bad_metrics["reward"]["value"] = 2
+        suv.validate_study_board_rows_against_manifest(
+            [{**valid_row, "metrics": bad_metrics}],
+            study=study,
+            declared_cases=declared_cases,
+            arms_by_id=arms_by_id,
+            metric_by_name=metric_by_name,
+            primary_metric="requirements_passed",
+        )
+    with pytest.raises(ValueError, match="comparison protocol does not match manifest"):
+        suv.validate_study_board_rows_against_manifest(
+            [{**valid_row, "comparison_protocol_id": "other-protocol"}],
+            study=study,
+            declared_cases=declared_cases,
+            arms_by_id=arms_by_id,
+            metric_by_name=metric_by_name,
+            primary_metric="requirements_passed",
+        )
+
+    # Supersession validation via both study_upload_validation and study_projection wrapper.
+    row_v1 = {
+        **_row(arm_id="goal_plain", arm_role="baseline", feature=5, reward=0),
+        "status": "running",
+        "countability": {
+            "integrity_qualified": False,
+            "official_result_present": False,
+            "score_countable": False,
+        },
+        "metrics": {},
+    }
+    row_v2 = _row(arm_id="goal_plain", arm_role="baseline", feature=9, reward=1)
+    env_v1 = _envelope(row_v1, record_kind="experiment_board_row", key="run-v1")
+    env_v2 = _envelope(
+        row_v2,
+        record_kind="experiment_board_row",
+        key="run-v2",
+        supersedes=env_v1["record_id"],
+    )
+    records = [{"provider_revision": 1, "envelope": env_v1}]
+    study_projection._validate_supersession(env_v2, records)
+    with pytest.raises(ValueError, match="does not exist"):
+        bad_sup = _envelope(
+            row_v2,
+            record_kind="experiment_board_row",
+            key="run-bad",
+            supersedes="deadbeef1234",
+        )
+        suv.validate_upload_supersession(
+            bad_sup, records, active_envelopes_fn=study_projection._active_envelopes
+        )
+    with pytest.raises(ValueError, match="explicit supersession"):
+        no_sup = _envelope(row_v2, record_kind="experiment_board_row", key="run-nosup")
+        suv.validate_upload_supersession(
+            no_sup, records, active_envelopes_fn=study_projection._active_envelopes
+        )
+
+    # Insights coverage validation.
+    row_complete = {**valid_row, "insight": {"status": "complete"}}
+    row_env = _envelope(row_complete, record_kind="experiment_board_row", key="r-ok")
+    insight_payload = {
+        "schema_version": BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION,
+        "benchmark_id": valid_row["benchmark_id"],
+        "study_id": valid_row["study_id"],
+        "case_id": valid_row["case_id"],
+        "run_id": valid_row["run_id"],
+        "outcome_status": "completed",
+        "failure_class": "none",
+        "causal_summary": "Complete run insight.",
+        "expectedness": "expected",
+        "implication": "Ready for comparison.",
+        "next_probe": "None.",
+        "confidence": "high",
+        "evidence_refs": [],
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": True,
+    }
+    insight_env = _envelope(
+        insight_payload, record_kind="case_insight_projection", key="ins-1"
+    )
+    keyed = suv.validate_study_insights_against_manifest(
+        [insight_env], active_envelopes=[row_env, insight_env], declared_cases=declared_cases
+    )
+    assert len(keyed) == 1
+    with pytest.raises(ValueError, match="multiple active insights"):
+        suv.validate_study_insights_against_manifest(
+            [insight_env, insight_env],
+            active_envelopes=[row_env, insight_env],
+            declared_cases=declared_cases,
+        )
+    with pytest.raises(ValueError, match="outside manifest coverage"):
+        suv.validate_study_insights_against_manifest(
+            [insight_env],
+            active_envelopes=[row_env, insight_env],
+            declared_cases={"other-case"},
+        )
+
+
+def test_study_effort_aggregation_and_dashboard_builders() -> None:
+    from loopx.capabilities.benchmark_toolkit import study_effort as se
+
+    assert se._sorted_value_counts(["b", "a", "b"]) == {"a": 1, "b": 2}
+    assert se._sorted_value_counts([]) == {}
+
+    empty_metric = se._metric_aggregate([], "feature_pass")
+    assert empty_metric == {
+        "case_denominator": 0,
+        "value_sum": 0,
+        "value_mean": None,
+        "value_median": None,
+        "value_min": None,
+        "value_max": None,
+    }
+    rate_rows = [
+        {"metrics": {"feature_pass": {"value": 8, "total": 10}}},
+        {"metrics": {"feature_pass": {"value": 5, "total": 20}}},
+    ]
+    rate_agg = se._metric_aggregate(rate_rows, "feature_pass")
+    assert rate_agg["case_denominator"] == 2
+    assert rate_agg["suite_micro_numerator"] == 13.0
+    assert rate_agg["suite_micro_denominator"] == 30.0
+    assert rate_agg["case_macro_rate"] == pytest.approx((0.8 + 0.25) / 2)
+
+    r_base = _row(arm_id="goal_plain", arm_role="baseline", feature=4, reward=0)
+    r_treat = _treatment_row(
+        arm_id="loopx_plain", feature=8, reward=1, anchor=r_base["run_id"]
+    )
+    r_ambig_1 = {
+        **_row(arm_id="goal_plain", arm_role="baseline", feature=2, reward=0),
+        "case_id": "case-2",
+        "run_id": "dup-1",
+    }
+    r_ambig_2 = {
+        **_row(arm_id="goal_plain", arm_role="baseline", feature=3, reward=0),
+        "case_id": "case-2",
+        "run_id": "dup-2",
+    }
+    selected, ambiguous = se.select_score_countable_cells(
+        [r_base, r_treat, r_ambig_1, r_ambig_2]
+    )
+    assert ambiguous == 1
+    assert set(selected) == {("case-1", "goal_plain"), ("case-1", "loopx_plain")}
+
+    study = normalize_benchmark_study_manifest(_manifest())
+    arms_by_id = {arm["arm_id"]: arm for arm in study["arms"]}
+    metric_by_name = {m["metric_name"]: m for m in study["metrics"]}
+    arm_details = se.build_study_arm_details(
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        declared_cases=set(study["case_set"]["case_ids"]),
+        board_run_rows=[r_base, r_treat],
+        selected=selected,
+        insights={},
+    )
+    assert [arm["arm_id"] for arm in arm_details] == ["goal_plain", "loopx_plain"]
+    assert arm_details[1]["binary_outcomes"]["reward"]["success_rate"] == 1.0
+
+    mixed_comparisons = [
+        {
+            "case_id": "case-1",
+            "candidate_arm_id": "loopx_plain",
+            "metric_deltas": {
+                "feature_pass": {"delta": 4.0, "direction": "improved"},
+                "reward": {"baseline_value": 0, "candidate_value": 1},
+            },
+        },
+        {
+            "case_id": "case-1",
+            "candidate_arm_id": "loopx_plain",
+            "metric_deltas": {
+                "feature_pass": {
+                    "delta": 2.0,
+                    "delta_rate": 0.2,
+                    "direction": "improved",
+                },
+                "reward": {
+                    "baseline_value": 1,
+                    "candidate_value": 0,
+                    "comparison_unavailable_reason": "unit_mismatch",
+                },
+            },
+        },
+    ]
+    matrix, complete_count = se.build_study_case_matrix(
+        declared_case_ids=["case-1", "case-2"],
+        arms_by_id=arms_by_id,
+        selected=selected,
+        insights={},
+        countable_comparisons=mixed_comparisons,
+        primary_metric="feature_pass",
+    )
+    assert complete_count == 1
+    assert matrix[0]["complete_declared_design"] is True
+    # Mixed delta and delta_rate scales have no shared magnitude ordering.
+    assert matrix[0]["largest_eligible_primary_contrast"] is None
+
+    summary = se.build_study_contrast_summary(
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        countable_comparisons=mixed_comparisons,
+        primary_metric="feature_pass",
+    )
+    assert list(summary) == ["loopx_plain"]
+    assert summary["loopx_plain"]["matched_pair_denominator"] == 2
+    assert summary["loopx_plain"]["primary_metric_directions"] == {
+        "improved": 2,
+        "flat": 0,
+        "regressed": 0,
+    }
+    assert summary["loopx_plain"]["binary_metric_transitions"]["reward"] == {
+        "0_to_1": 1,
+        "1_to_0": 0,
+        "same": 0,
+    }

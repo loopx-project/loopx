@@ -39,9 +39,9 @@ def _git_root(project: Path) -> Path | None:
     return _resolve_path(Path(value)) if value else None
 
 
-def _git_common_dir(project: Path) -> Path | None:
+def _git_common_dir(project: Path, *, require_worktree_root: bool = False) -> Path | None:
     root = _git_root(project)
-    if root is None:
+    if root is None or (require_worktree_root and root != project):
         return None
     result = _run_git(root, "rev-parse", "--git-common-dir")
     if result is None or result.returncode != 0:
@@ -103,11 +103,12 @@ def resolve_canonical_project_alias(
     *,
     goal_id: str | None = None,
     global_registry: Path | None = None,
+    require_worktree_root: bool = False,
 ) -> dict[str, Any]:
     """Map linked git worktrees back to the canonical LoopX source project."""
 
     resolved_project = _resolve_path(project)
-    target_common_dir = _git_common_dir(resolved_project)
+    target_common_dir = _git_common_dir(resolved_project, require_worktree_root=require_worktree_root)
     if target_common_dir is None:
         return {
             "applied": False,
@@ -115,7 +116,8 @@ def resolve_canonical_project_alias(
             "input_project": str(resolved_project),
             "global_registry": str(_resolve_path(global_registry)) if global_registry is not None else None,
             "git_common_dir": None,
-            "reason": "git common-dir unavailable",
+            "reason": "git common-dir unavailable at requested worktree root"
+            if require_worktree_root else "git common-dir unavailable",
         }
 
     global_path = _resolve_path(global_registry or _default_global_registry_path())

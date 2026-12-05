@@ -4,7 +4,7 @@
 
 - **RFC status:** Accepted, existing contract. Router, binding-unit and session-discovery/shared-environment extensions are proposed.
 - **Supersedes / closes:** none
-- **Delivery maturity:** The single-worker EdgeBench entry is merged. #8484 qualifies a generic dual-role Turn on C1. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
+- **Delivery maturity:** The single-worker EdgeBench entry is merged. The [closed dual-role prototype](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) ran on the former C1 branch. The [product CLI at `6760bd90c3`](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py) has no Controller/Worker topology selector. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
 - **Authors / owners:** LoopX maintainers; control-plane and runtime owners
 - **Created:** 2026-10-27
 - **Last normative revision:** 2026-11-17
@@ -1011,6 +1011,27 @@ full encoding and its delta encoding separately so transport reuse cannot hide
 a semantic regression. Controller/executor separation is a later independent
 comparison and cannot explain away a C1 regression.
 
+The [shared mechanism RFC checkpoint](mechanism-convergence-and-learning-loop-v0.md#9-composition-validation-and-acceptance)
+records the installed File and SQLite checks for saved and new Turn readback
+across removal and reinstallation of the matching Research wheel.
+Use the mechanism RFC's [matched local engineering workflows](mechanism-convergence-and-learning-loop-v0.md#local-matched-acceptance-for-engineering-workflows)
+for this delivery. Their conclusions apply to the measured cases and observed
+costs. The Lark checks cover the local adapter's receipt validation and recovery
+of the original event after a lost response. Live Lark delivery and provider
+recovery remain unverified. Default adoption still requires the qualification below.
+
+Local File and SQLite checks cover Worker adoption, independent validation and
+return to the original conversation after settlement recovery. The candidate
+resumes the original validated Turn once its Todo completion is durable, with
+one Host invocation. Exact-source checks can prepare and replay the original
+request under `source_session_v1`. Native launch is refused on that profile.
+Router qualification still requires first-party Host activation and proof that
+direct and relayed delivery adopt the same revision once during active work,
+with return to the original audience after restart.
+[Worker recovery](https://github.com/loopx-project/loopx/pull/9970) ·
+[Exact-source check](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host activation](https://github.com/loopx-project/loopx/issues/5206)
+
 ### Default adoption and retirement qualification
 
 The [context-delivery guide](../../guides/context-delivery.md#qualify-default-adoption-and-retirement)
@@ -1060,6 +1081,113 @@ an unsupported host stays explicit. Qualify installed behavior separately from
 packaged fixtures. Preserve the original-quota single-session gate, then measure
 the added interaction and presentation costs in the optional two-session arm.
 
+The source-built Workbench Goal launch and join paths were exercised against
+SQLite and Codex app-server 0.172.0 with scripted loopback inference. Two Goal
+conversations had distinct native IDs and histories. One answered while the
+other ran a native command. Workbench interrupted only the latter and recovered
+both IDs and their histories after a daemon restart. Joining with a higher
+permission was refused. This covers the conversation transport. Same-Turn role
+admission, generation fencing and artifact acceptance remain under C3/C4.
+
+At cold start, Workbench persists a new native Goal conversation's title
+before recording its native ID. When the provider exited before the first native
+Turn, the original path retained an ID that had no native rollout. The repaired
+path restarted the daemon, reopened that ID and returned the first result once.
+Providers without the naming RPC keep their historical startup behavior.
+On resume, a missing or different native ID stops startup before the next
+native request. A later retry can reopen the recorded ID.
+[Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
+Earlier File and SQLite trials imported a C1 Controller session into Workbench and read
+its real native history. An ordinary Workbench reply then advanced that
+history. C1 refused to reuse the now-stale predecessor, with its journal and
+one debit retained. Managed Workbench roles need operator input delivered
+through the original C1 work binding before advancing the role sessions.
+
+The original C1 journal records each role's native call before launch and
+records its return before the other role can proceed. CLI inspection and watch
+read the latest committed checkpoint during execution. They expose the
+per-role sequence and observed return without exposing the native IDs or
+inputs. The Workbench daemon can read a named original Turn from the imported
+Controller thread after restarting. Core checks the Goal creation, Agent,
+Turn key and original native Controller session against the same journal
+snapshot it returns. Readback traces to the original attempt and quota record.
+
+The local two-role preview can opt into operator follow-ups. The daemon
+submits the exact Worker sequence, original Controller binding and input
+operation ID. Core reserves it durably before resuming that Controller under
+the existing read-only workspace policy. The reply is visible through the
+same conversation readback. File and SQLite trials kept the initial Worker
+blocked until the Owner received the substantive reply. The following
+Controller decision applied the correction, and the independent validator
+accepted the changed artifact. A daemon restart and a submission retry
+retained the original reservation.
+
+In the imported Workbench conversation, Core locates the Turn from the
+observed native Controller session and verifies the original Goal creation.
+The native profile supplies the session locator. For a bound Controller,
+Workbench follows the registered Goal source to read the original Turn and
+receipts. A missing source keeps that Controller in recovery and offers retry.
+Workbench checks the native profile's Controller locator before automatic
+readback and before queueing or launching an ordinary Turn. A conversation
+without a locator can open and send while Core is unavailable. A known
+Controller waits for Core to recover if its original Turn cannot be read.
+The conversation composer sends the follow-up to that Turn, then displays
+the owner's message, actual reply and Worker checkpoint. Native history
+is available in a disclosure. Reopening the conversation recovers the same
+readback. The composer saves the draft with the original Turn, Worker sequence
+and input operation ID before sending. On reload, a matching Core receipt
+clears that draft. An undelivered draft can be retried with the same operation
+ID while its original Turn and Worker call can still accept input. If the first
+read is unavailable, the composer retains the draft and offers retry. An observed
+executor loss leaves the outcome unconfirmed and closes intake for new inputs.
+Core can still return an accepted input's receipt for the same operation ID
+and content. The conversation's
+Stop Goal uses the existing owner lifecycle action and binds its confirmation
+to the Goal source observed by the original Turn. It stops advancement for
+that Goal and requests interruption of active work. Before queuing input,
+Core checks the original source under the same writer guard as Stop. When
+Stop commits first, no new input is queued and prior receipts remain readable.
+The conversation shows the accepted request, executor exit and any
+unconfirmed reply separately.
+Local File and SQLite trials with matching Core and Workspace wheels
+exercised the browser action while both native model responses were held.
+Cancelling the review made no transition. Confirming interrupted both
+original native processes. Reopening the conversation after daemon restart
+preserved the accepted stop and the unconfirmed reply. Recovery added no
+Host call or quota debit.
+
+Owner follow-ups of equal priority retain their arrival order in the
+original Turn. This preview permits five unanswered inputs and retains up to
+twenty inputs per Turn for readback and retries. An accepted operation ID
+replays the same receipt. When the Worker return is recorded, intake for
+that Worker call closes. The original Controller finishes already accepted
+follow-ups before assessing the Worker return. Stop still interrupts either
+role without waiting for an answer. The conversation shows any dispatched
+reply that remains unconfirmed and any saved input that stayed in the queue.
+An older one-input record remains readable. Router relay, cross-source
+causality and sustained fairness need their own qualification.
+
+In paired File and SQLite Workbench trials using the same-version wheels,
+five follow-ups filled the inbox and a sixth was refused. Retrying an accepted
+operation after daemon restart returned its original receipt. The Worker
+returned with three follow-ups still pending. The original Controller answered
+all five in order and used the revision in its assessment. The independent
+validator accepted the result and the original Turn settled once.
+With the same full inbox in both backends, operator Stop interrupted both
+original native processes. After restart, the dispatched reply remained
+unconfirmed and four inputs remained saved in the queue. Recovery recorded
+zero additional Host calls and quota debits.
+
+The original Worker keeps its own process observation while the Controller
+answers an operator follow-up. The recorded Worker return closes intake for
+that call. One Controller finishes accepted replies and then assesses the
+result. In File and SQLite trials with the installed Core wheel, the Worker
+return was readable while the first reply was still held. A new input was
+refused at the closed boundary, the accepted retry reused its receipt, and
+four pending follow-ups completed before independent validation and one
+original Turn settlement.
+
 ### C1 baseline boundary and reuse inventory
 
 The complete field, consumer and qualification detail is in [the contract and context annex](controller-executor-unified-contract-v0/contract-and-context.md#c1-baseline-boundary-and-reuse-inventory).
@@ -1107,10 +1235,7 @@ flowchart TB
 
 **First consumer and reference.** Run the public Turn provider through EdgeBench.
 Keep standard `heartbeat-resume` with its ordinary quota decision as the reference.
-At a new admission, select `--turn-topology single-worker` or `controller-worker`
-on the same benchmark entry. The standalone product entry is
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`.
-Single worker remains the default. The capability and its recovery belong to Turn.
+The prototype selected the topology at admission. Its benchmark and product CLI switches belong to the historical experiment. Verify the available product options with `loopx turn run-once --help`. Single worker remains the default. The capability and its recovery belong to Turn.
 The benchmark adapter supplies the profile, task validator and judge settings.
 [Single-worker integration](https://github.com/loopx-project/loopx/pull/8480) ·
 [Product provider and experiment controls](https://github.com/loopx-project/loopx/pull/8484)
@@ -1576,34 +1701,36 @@ in [the small-kernel RFC](monorepo-distribution-split-v0.md).
 All C1–C9 and related convergence PRs enforce the following gates (paired with
 [the small-kernel subtraction gate](monorepo-distribution-split-v0.md#subtraction-gate)):
 
-1. **Retire pre-Turn pilot CLI subcommands and top-level modules.** Delete the
-   superseded pre-Turn `codex-cli-*` pilot/proof subcommands (`15` pilot/proof
-   commands superseded by `loopx turn` via `turn_driver/codex_cli.py`,
-   `start-goal`, and `codex_app` heartbeat — `14` with zero non-pilot production
-   callers plus `codex-cli-session-probe` referenced only as a prompt hint in
-   `loopx/project_prompt.py`), the `4` top-level `loopx/codex_cli_*.py` modules
-   (`3,767` LOC), and their `6` `loopx/cli_commands/starter_*.py` wrappers (`859`
-   LOC), keeping live `codex-cli-bootstrap-message` and `turn_driver/codex_cli.py`.
-2. **Consolidate remaining top-level packages and ratchet strictly downward.**
-   Migrate the remaining `20` top-level `loopx/chat_*.py` modules (`20,562` LOC)
-   into `loopx/chat/` and `9` `loopx/*_goal_mode/` packages (`59` files /
-   `17,655` lines; `33` `.py` / `7,062` LOC) into `loopx/hosts/`, decrementing
-   `max_top_level_modules` in [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)
-   (currently `127`) in the same PR as every deleted or moved top-level module.
-3. **Prune unreferenced `examples/` and source-text-pinning smokes.** Remove
-   unreferenced scripts under `examples/` (`200` unreferenced `.py` scripts /
-   `45,504` LOC; `209` scripts / `47,325` LOC across `.py/.sh/.mjs/.js/.ts` on
-   `main@f15ebdd16b`) and retire the `14` source-text-pinning
-   `examples/cli-*-command-modularization-smoke.py` checks that assert internal
-   Python names instead of shipped CLI behavior per [good-smokes](../../development/good-smokes.md).
+1. **Pre-Turn Codex pilot retirement landed.** [#8884](https://github.com/loopx-project/loopx/pull/8884)
+   removed the pilot subcommands, their top-level `loopx/codex_cli_*.py` modules
+   and their pilot wrappers. Keep `codex-cli-bootstrap-message`, its registration
+   and `turn_driver/codex_cli.py` for onboarding and ordinary Turns.
+2. **Consolidate the remaining top-level owners.** At `main@dc0505ea3a`, eight
+   `loopx/chat_*.py` modules and five `loopx/*_goal_mode/` directories remain.
+   Antigravity and DSH already use `loopx/hosts/` for ordinary execution. Their
+   top-level packages still serve old imports and entrypoints.
+   [#9495](https://github.com/loopx-project/loopx/pull/9495) ·
+   [#9510](https://github.com/loopx-project/loopx/pull/9510).
+   For each removed or moved top-level Python module, decrement
+   [`max_top_level_modules`](../../../tests/architecture/top_level_module_budget.json)
+   in the same PR. The audited limit is `111`.
+3. **Audit remaining examples by consumer and assertion.**
+   [#9073](https://github.com/loopx-project/loopx/pull/9073) already removed
+   source-name assertions from the version, control-plane and worker-bridge
+   smokes. Preserve their remaining CLI behavior checks or equivalent coverage
+   before deleting scripts. Check current references and required failure
+   cases for other candidates under [good-smokes](../../development/good-smokes.md).
 4. **Bound RFC and ledger growth.** Record changes as compact normative
    boundary, invariant, retirement, and evidence tables rather than
    multi-thousand-line chronological diaries.
-5. **Exit-gate every compatibility view.** Any transitional `v0` projection
-   (`loopx_turn_envelope_v0`, `raw_quota_turn_view`), `legacy_fallback` path, or
-   off-mode flag (`--context-delivery off`) MUST name its active consumer,
-   observability counter, and deletion milestone. C1/C9 convergence is incomplete
-   until duplicate normal producers and combinatorial flags are deleted.
+5. **Exit-gate every compatibility view.** Saved Turn journals still use the
+   historical envelope decoder in `turn_driver/driver.py` and
+   `turn_driver/settlement.py`. The explicit `--context-delivery off` control
+   still selects full inline presentation for ordinary quota callers. Keep
+   both paths while saved attempts or supported rollback depend on them. Each
+   removal needs a named consumer, an observable usage count and a retirement
+   milestone backed by historical replay and rollback. C1/C9 convergence
+   requires retiring duplicate normal producers and combinatorial flags.
 
 ## 12. Open decisions
 

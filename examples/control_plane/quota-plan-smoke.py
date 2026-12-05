@@ -1290,6 +1290,17 @@ def assert_safe_bypass_slot_preview(status_payload: dict) -> None:
     assert payload["after"]["quota"]["spent_slots"] == payload["before"]["quota"]["spent_slots"] + 1, payload
 
 
+def _waiting_quota(*, spent_slots, state):
+    return {
+        "compute": 1.0,
+        "window_hours": 24,
+        "slot_minutes": 1,
+        "allowed_slots": 1440,
+        "spent_slots": spent_slots,
+        "state": state,
+    }
+
+
 def assert_delivery_completion_spend_uses_delivery_action() -> None:
     preview = {
         "ok": True,
@@ -1305,14 +1316,7 @@ def assert_delivery_completion_spend_uses_delivery_action() -> None:
             "should_run": False,
             "state": "waiting",
             "effective_action": "external_evidence_observe",
-            "quota": {
-                "compute": 1.0,
-                "window_hours": 24,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 3,
-                "state": "waiting",
-            },
+            "quota": _waiting_quota(spent_slots=3, state="waiting"),
         },
         "after": {
             "ok": True,
@@ -1321,14 +1325,7 @@ def assert_delivery_completion_spend_uses_delivery_action() -> None:
             "state": "eligible",
             "effective_action": "normal_run",
             "recommended_action": "Next guard action should not label the spend event.",
-            "quota": {
-                "compute": 1.0,
-                "window_hours": 24,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 4,
-                "state": "eligible",
-            },
+            "quota": _waiting_quota(spent_slots=4, state="eligible"),
         },
     }
 
@@ -1357,14 +1354,7 @@ def assert_eligible_spend_preserves_delivery_lineage() -> None:
             "should_run": True,
             "state": "eligible",
             "effective_action": "normal_run",
-            "quota": {
-                "compute": 1.0,
-                "window_hours": 24,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 3,
-                "state": "eligible",
-            },
+            "quota": _waiting_quota(spent_slots=3, state="eligible"),
         },
         "after": {
             "ok": True,
@@ -1373,14 +1363,7 @@ def assert_eligible_spend_preserves_delivery_lineage() -> None:
             "state": "eligible",
             "effective_action": "normal_run",
             "recommended_action": "Inspect next quota should-run decision.",
-            "quota": {
-                "compute": 1.0,
-                "window_hours": 24,
-                "slot_minutes": 1,
-                "allowed_slots": 1440,
-                "spent_slots": 4,
-                "state": "eligible",
-            },
+            "quota": _waiting_quota(spent_slots=4, state="eligible"),
         },
     }
 

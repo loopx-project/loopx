@@ -775,3 +775,67 @@ test('switching her agent is instant, starts no eager handover turn, and keeps h
     assert.equal(h.manager.personal.settings().agent, 'pi2');
   } finally { await h.close(); }
 });
+
+test('the personal signals API lists unresolved inputs with their owner and waiting age', async () => {
+  const h = await setup();
+  try {
+    for (const [id, outcome] of [['old', 'unconfirmed'], ['sent', 'router'], ['new', 'unconfirmed']] as const) {
+      h.store.insertSignal(id, { summary: id }, { outcome }, id === 'old' ? '2020-01-01T00:00:00Z' : '2021-01-01T00:00:00Z');
+    }
+    const response = await h.request('/api/personal/signals?outcome=unconfirmed');
+    assert.equal(response.status, 200);
+    const { signals } = await response.json();
+    assert.deepEqual(signals.map((s: { key: string }) => s.key), ['old','new']);
+    assert.equal(signals[0].review.owner, 'me');
+    assert.equal(signals[0].review.route, 'personal-router');
+    assert.equal(signals[0].review.since, signals[0].at);
+    assert.ok(signals[0].review.ageMs > signals[1].review.ageMs);
+    assert.equal((await fetch(response.url)).status, 401);
+  } finally { await h.close(); }
+});
+
+test('an owner can page unlinked signals and reconcile restored evidence without dispatch', async () => {
+  const h = await setup();
+  try {
+    const at = '2026-12-01T00:00:00Z';
+    for (let i = 0; i <= 50; i++) {
+      const key = 'lark-message:orphan-' + String(i).padStart(2, '0');
+      h.store.insertSignal(key, { summary: 'Review source', source: { type: 'lark-message', ref: key.slice(13) } },
+        { outcome: 'unconfirmed', reason: 'router-receipt-missing' }, at);
+    }
+    const endpoint = '/api/personal/signals?outcome=unconfirmed';
+    const count = async () => (await (await h.request(endpoint + '&view=count')).json()).count;
+    assert.equal(await count(), 51);
+    const first = await (await h.request(endpoint)).json();
+    assert.equal(first.signals.length, 50);
+    const cursor = new URLSearchParams({afterAt:first.nextCursor.at, afterKey:first.nextCursor.key});
+    const last = await (await h.request(endpoint + '&' + cursor)).json();
+    assert.deepEqual(last.signals.map((s: { key: string }) => s.key), ['lark-message:orphan-50']);
+    assert.equal(last.nextCursor, null);
+    assert.equal((await h.request(endpoint + '&afterAt=' + at)).status, 400);
+    const key = last.signals[0].key;
+    const path = '/api/personal/signals/' + encodeURIComponent(key) + '/reconcile';
+    assert.equal((await fetch(h.base + path, { method: 'POST' })).status, 401);
+    const check = async () => (await (await h.request(path, {})).json()).disposition.outcome;
+    const starts = () => Number(h.store.db.prepare("SELECT count(*) AS n FROM events WHERE type='turn.started'").get()?.n);
+    const initial = starts();
+    assert.equal(await check(), 'unconfirmed');
+    assert.equal(await count(), 51);
+    assert.equal(starts(), initial);
+    const { acceptRouterBatch } = await import('./fixtures/router-signal-receiver.js');
+    acceptRouterBatch(h.store, h.cwd, [key]);
+    const restored = starts();
+    assert.equal(await check(), 'router');
+    assert.equal(await count(), 50);
+    h.store.updateSignalDisposition(key, { outcome: 'unconfirmed', reason: 'original-turn-missing',
+      matterIds: ['held'], workerStates: [{ matterId: 'held', state: 'unconfirmed' }] });
+    assert.equal(await count(), 51);
+    const mixed = await (await h.request(path, {})).json();
+    assert.equal(mixed.routerNeedsReview, false);
+    assert.equal(mixed.disposition.outcome, 'unconfirmed');
+    assert.equal(await count(), 50);
+    assert.equal(h.store.unconfirmedWorkerCounts().get('held'), 1);
+    assert.equal(starts(), restored);
+    assert.equal(h.store.listTodos().length, 0);
+  } finally { await h.close(); }
+});

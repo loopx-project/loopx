@@ -335,6 +335,8 @@ Measure separately:
 4. Summary preparation, reads, retries, overall wall time, and tail latency.
 5. Source disk use, retention duration, and cleanup/recovery overhead.
 
+On the Codex CLI resume path, the latest LoopX prompt can carry a compact receipt while the native request still includes the earlier messages. Attribute only the measured change in the LoopX prompt to the outer fold. To qualify native history reclamation, observe the previous span leaving the actual request and compare both paths at the same Todo and settlement boundary. The local native test holds the next input fixed and checks both same-session resume and explicit fresh execution. [Native CLI request-history test](../../../benchmark/tests/test_resume_sessions.py)
+
 Owning reviewers fix budgets and acceptance bounds before experiments: task-quality non-inferiority, complete-cost targets, sample sizes, and stopping rules. Without provider or final-input observations, report only demonstrated projection changes, not billing savings. This RFC does not permit changing a frozen treatment or treating historical experiments as acceptance of this proposal.
 
 ## 10. Operational and product contract

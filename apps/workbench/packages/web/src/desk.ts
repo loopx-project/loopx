@@ -213,7 +213,7 @@ export function buildDesk(todos: DeskTodo[], now = new Date()): Desk {
     week,
     doneThisWeek: week.reduce((n, d) => n + (d.done ?? 0), 0),
     stale: open.filter((p) => p.idleDays >= 3).length,
-    needsYou: piles.filter((p) => needsPerson(p.todo.stage) || quadrantOf(p.todo) === 'now').length,
+    needsYou: piles.filter((p) => p.todo.unconfirmedWorkerDeliveries || needsPerson(p.todo.stage) || quadrantOf(p.todo) === 'now').length,
   };
 }
 

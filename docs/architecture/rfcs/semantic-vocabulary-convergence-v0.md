@@ -763,7 +763,7 @@ exercise the named supported readers and version transitions with legal,
 malformed and historical records. Count a declaration or a source scan only
 as that kind of evidence, never as executed compatibility or behavioral
 soundness. Sequence/recovery correctness belongs to the
-[composition verification RFC](composable-state-machines-recovery-verification-v0.md).
+[composition verification RFC](verify-tree-v0.md).
 No scanner coverage expansion or new blocking check is claimed by this revision.
 
 ### State model and schema

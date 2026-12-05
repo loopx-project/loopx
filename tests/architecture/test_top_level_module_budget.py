@@ -81,22 +81,11 @@ def test_allowlisted_entry_points_stay_at_the_top_level() -> None:
     )
 
 
-def test_guard_flags_a_tree_that_grew_past_its_budget(tmp_path: Path) -> None:
-    for index in range(3):
-        (tmp_path / f"module_{index}.py").write_text("", encoding="utf-8")
-    assert _count_offenders(_top_level_modules(tmp_path), 2) == ["module_2.py"]
-
-
-def test_guard_accepts_a_tree_exactly_at_its_budget(tmp_path: Path) -> None:
-    for index in range(3):
-        (tmp_path / f"module_{index}.py").write_text("", encoding="utf-8")
-    assert _count_offenders(_top_level_modules(tmp_path), 3) == []
-
-
-def test_guard_accepts_a_tree_under_its_budget(tmp_path: Path) -> None:
-    for index in range(3):
-        (tmp_path / f"module_{index}.py").write_text("", encoding="utf-8")
-    assert _count_offenders(_top_level_modules(tmp_path), 5) == []
+def test_guard_reports_only_modules_beyond_the_budget() -> None:
+    modules = ["module_0.py", "module_1.py", "module_2.py"]
+    assert _count_offenders(modules, 2) == ["module_2.py"]
+    assert _count_offenders(modules, 3) == []
+    assert _count_offenders(modules, 5) == []
 
 
 def test_guard_ignores_modules_below_the_top_level(tmp_path: Path) -> None:

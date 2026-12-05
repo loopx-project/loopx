@@ -5,7 +5,9 @@ import {
   jsonObject, requireJsonObject, requireBoolean, requireNonEmptyString,
   requireStringArray, requireStringLiteral, optionalNonEmptyString,
 } from "../runtime_decode.ts";
-import { projectTodoResumePlanning } from "../todos/resume_planning.ts";
+import { blockedSuccessorDeadlines, projectTodoResumePlanning } from "../todos/resume_planning.ts";
+import { blockedFrontierIdentity } from "../quota/monitor_poll_codec.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { monitorIsActive } from "../todos/summary_lanes.ts";
 import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
 import { qualifySettlementHistory } from "../quota/settlement_phase.ts";
@@ -305,6 +307,16 @@ function futureBlockingMonitor(request: Request, signals: readonly Run[]): boole
   }
   return false;
 }
+function pollsPredateBlockedSuccessorDeadline(request: Request, signals: readonly Run[], frontier: string): boolean {
+  const agent = signals[0]!.monitorAgent;
+  if (!agent || !request.todos.resume || signals.some(run => run.monitorAgent !== agent ||
+      run.monitor.targetSchema !== MONITOR_TARGET_SCHEMA)) return false;
+  const observations = signals.map(run => parseTodoTimestampMicros(run.generatedAt));
+  return blockedSuccessorDeadlines(request.todos.resume, agent).some(({todoId, resumeWhen, deadline}) =>
+    observations.every(at => at !== null && at < deadline) &&
+    blockedFrontierIdentity(agent, todoId, resumeWhen) === frontier);
+}
+
 function monitorTrigger(runs: readonly Run[], request: Request): Trigger | null {
   const signals: Run[] = [];
   for (const run of distinctTurns(runs)) {
@@ -318,7 +330,7 @@ function monitorTrigger(runs: readonly Run[], request: Request): Trigger | null 
     if (futureBlockingMonitor(request, blocked)) return null;
     const target = sole(blocked.map(run => run.monitor.target));
     const frontier = sole(blocked.map(run => run.monitor.frontier));
-    if (!target || !frontier) return null;
+    if (!target || !frontier || pollsPredateBlockedSuccessorDeadline(request, blocked, frontier)) return null;
     return {
       kind: "blocked_successor_no_progress_repeat", section: "run_history",
       run_count: blocked.length, threshold: request.stall, monitor_target_id: target,
@@ -372,16 +384,58 @@ function monitorStreak(request: Request): Trigger | null {
   };
 }
 
+export interface PreparedReplanHistory {
+  readonly request: Request;
+  readonly windowRuns: readonly Run[];
+  readonly prePeriodicDone: boolean;
+  readonly prePeriodicTrigger: Trigger | null;
+}
+
+export function prepareReplanHistory(value: unknown): PreparedReplanHistory {
+  const request = decode(value);
+  const windowRuns = historyWindow(request);
+  switch (request.operation) {
+    case "progress":
+      return { request, windowRuns, prePeriodicDone: true, prePeriodicTrigger: progressTrigger(windowRuns, request) };
+    case "monitor_streak":
+    case "frontier_monitor_streak":
+      return { request, windowRuns, prePeriodicDone: true, prePeriodicTrigger: monitorStreak(request) };
+    case "all": {
+      const early = progressTrigger(windowRuns, request) ?? monitorTrigger(windowRuns, request);
+      return { request, windowRuns, prePeriodicDone: early !== null, prePeriodicTrigger: early };
+    }
+    case "periodic":
+      return { request, windowRuns, prePeriodicDone: false, prePeriodicTrigger: null };
+  }
+}
+
+export function periodicCandidateTurns(
+  prepared: PreparedReplanHistory,
+): readonly Readonly<{ agent: string; turn: string; key: string }>[] {
+  const seen = new Set<string>();
+  const candidates: { agent: string; turn: string; key: string }[] = [];
+  for (const row of prepared.windowRuns) {
+    if (!row.agent || !row.turn || !row.classification) continue;
+    if (row.classification === "quota_monitor_poll" && row.monitor.material !== true) continue;
+    const key = JSON.stringify([row.agent, row.turn]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ agent: row.agent, turn: row.turn, key });
+  }
+  return candidates;
+}
+
+export function finishReplanHistory(
+  prepared: PreparedReplanHistory,
+  qualified?: ReadonlySet<string>,
+): JsonObject {
+  const trigger = prepared.prePeriodicDone
+    ? prepared.prePeriodicTrigger
+    : periodicTrigger(prepared.windowRuns, prepared.request, qualified);
+  return { schema_version: "replan_history_result_v0", trigger };
+}
+
 export function projectReplanHistory(value: unknown, qualified?: ReadonlySet<string>): JsonObject {
   // Work-shape decisions do not silently reconfigure the review interval.
-  const request = decode(value);
-  const runs = historyWindow(request);
-  let trigger: Trigger | null;
-  switch (request.operation) {
-    case "all": trigger = progressTrigger(runs, request) ?? monitorTrigger(runs, request) ?? periodicTrigger(runs, request, qualified); break;
-    case "progress": trigger = progressTrigger(runs, request); break;
-    case "periodic": trigger = periodicTrigger(runs, request, qualified); break;
-    case "monitor_streak": case "frontier_monitor_streak": trigger = monitorStreak(request); break;
-  }
-  return { schema_version: "replan_history_result_v0", trigger };
+  return finishReplanHistory(prepareReplanHistory(value), qualified);
 }

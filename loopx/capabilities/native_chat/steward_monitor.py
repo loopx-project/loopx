@@ -16,7 +16,7 @@ from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...file_lock import exclusive_file_lock
 from .github_pr_evidence import observe_github_repository_prs
-from .steward_commands import NativeStewardCommandError, native_command
+from .steward_commands import NativeStewardCommandError, native_command, native_goal_source
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_config import configure_steward_monitor
 from .steward_monitor_pump import (
@@ -58,9 +58,11 @@ from .steward_monitor_turns import (
     steward_background_channel_id as steward_background_channel_id,
     steward_background_session_id as steward_background_session_id,
     steward_monitor_delivery_dir as steward_monitor_delivery_dir,
+    steward_monitor_scope_lock as steward_monitor_scope_lock,
     steward_monitor_scope_path as steward_monitor_scope_path,
     steward_monitor_snapshot_path as steward_monitor_snapshot_path,
     write_steward_monitor_scope as write_steward_monitor_scope,
+    write_steward_monitor_scope_if as write_steward_monitor_scope_if,
 )
 
 
@@ -83,10 +85,12 @@ class StewardMonitor:
         self.managed = StewardManagedMode(controller, self.bindings)
 
     def todos(self, actor: Mapping[str, object]) -> list[StewardTodoRecord]:
+        goal_id = str(actor["goal_id"])
+        registry_path, root = native_goal_source(self.controller, goal_id)
         result = list_goal_todos(
-            registry_path=self.controller.registry_path,
-            runtime_root_arg=str(self.controller.coordination_runtime_root),
-            goal_id=str(actor["goal_id"]),
+            registry_path=registry_path,
+            runtime_root_arg=str(root),
+            goal_id=goal_id,
             agent_id=str(actor["agent_id"]),
             role="agent",
         )

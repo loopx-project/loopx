@@ -26,7 +26,11 @@ function hasScheduledMonitorSource(condition: JsonObject): boolean {
 /** Qualify each current source before its wait is compacted for a consumer. */
 export function pendingAutomaticResumeCondition(todo: JsonObject, agentId: string): JsonObject | null {
   const condition = jsonObject(todo.resume_condition);
-  if (!normalizedTodoId(todo.todo_id) || !["open", "deferred"].includes(String(todo.status)) ||
+  // A blocked Todo may have an explicit runtime-clock deadline. Its status
+  // still holds execution until the normal resume owner reports it ready.
+  const eligible = todo.status === "open" || todo.status === "deferred" ||
+    (todo.status === "blocked" && condition?.kind === "resume_at");
+  if (!normalizedTodoId(todo.todo_id) || !eligible ||
       !(todo.claimed_by == null || todo.claimed_by === "" || todo.claimed_by === agentId) ||
       !condition || !["resume_at", "todo_done", "monitor_changed"].includes(String(condition.kind))) return null;
   try {

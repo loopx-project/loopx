@@ -49,13 +49,16 @@ def _confirms_foreign_peer_link(
     host_surface: str | None,
 ) -> bool:
     from ..thread_agent_binding import (
+        ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
-    if host_surface is not None and host_surface not in CODEX_THREAD_HOST_SURFACES:
+    if host_surface is not None and host_surface not in (
+        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+    ):
         return False
     try:
         binding = resolve_registry_thread_agent_binding(
@@ -195,6 +198,7 @@ def register_manager_inbox(subparsers, add_format):
             "link",
             "report",
             "status",
+            "reconciliation",
             "control",
             "configure-read-scope",
             "configure-delivery-scope",
@@ -254,11 +258,17 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--update-id", help="For report: stable identity for a later conclusion; retry the same id and text.")
     parser.add_argument("--result-key", help="For acknowledge-return: the exact peer result read; defaults to the initial conclusion.")
     parser.add_argument("--read-token", help="For acknowledge-return: the read_token supplied with the peer result, if present.")
-    parser.add_argument("--turn-instance-id", help="For acknowledge-return: identify the work Turn that already received the peer result.")
+    parser.add_argument("--turn-instance-id", help=(
+        "For read: restrict a verified native read to this Turn. For acknowledge-return: identify the "
+        "work Turn that already received the peer result."))
+    native_location = parser.add_mutually_exclusive_group()
+    native_location.add_argument("--codex-context-dir", help="For read: native session directory supplied by the guard.")
+    native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
     parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
     parser.add_argument("--related-todo-id", action="append", default=[])
     parser.add_argument("--evidence-id", action="append", default=[])
+    parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--cursor", help="For read: continue with the previous request or native child result cursor.")
@@ -269,9 +279,15 @@ def register_manager_inbox(subparsers, add_format):
 
 def handle_manager_inbox(args, registry_path, runtime_root):
     try:
+        context_directory = getattr(args, "codex_context_dir", None)
+        context_root = getattr(args, "codex_context_root", None)
+        if args.manager_inbox_action != "read" and (context_directory is not None or context_root is not None):
+            raise ValueError("Codex context location is only supported for read")
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
+        if getattr(args, "escalate_after_seconds", None) is not None and args.manager_inbox_action != "reconciliation":
+            raise ValueError("--escalate-after-seconds requires reconciliation")
         if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
             raise ValueError("--attention-only requires read without --request-id")
         if remainder is not None or resume is not None:
@@ -479,11 +495,29 @@ def handle_manager_inbox(args, registry_path, runtime_root):
             )
         elif args.manager_inbox_action == "read":
             from ..control_plane.collaboration.peers import read_inbox
+            from ..control_plane.turn_driver.codex_context import native_inbox_read_turn
+
             request_id = getattr(args, "request_id", None)
-            # Only the invocation-bound host reader can record Turn delivery.
+            turn_id = native_inbox_read_turn(
+                registry_path=registry_path, runtime_root=runtime_root,
+                goal_id=args.goal_id, agent_id=args.agent_id,
+                requested_turn_id=getattr(args, "turn_instance_id", None),
+                context_directory=context_directory, context_root=context_root,
+            )
+            if turn_id is None and context_directory is None:
+                from ..hosts.agy.thread_activity import antigravity_inbox_read_turn
+
+                turn_id = antigravity_inbox_read_turn(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    requested_turn_id=getattr(args, "turn_instance_id", None),
+                    context_root=context_root,
+                )
             result = read_inbox(runtime_root, registry_path, args.goal_id, args.agent_id,
                                 workspace=Path.cwd(), cursor=cursor, operation_cursor=operation_cursor,
-                                request_id=request_id, attention_only=attention_only)
+                                request_id=request_id, attention_only=attention_only, turn_instance_id=turn_id)
             result["instruction"] += " " + collaboration_answer_instruction()
             if request_id is None:
                 result["followthrough"] += (
@@ -525,6 +559,18 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.related_todo_id,
                 args.evidence_id,
             )
+        elif args.manager_inbox_action == "reconciliation":
+            from ..control_plane.collaboration.goal_instance_scope import (
+                collaboration_goal_scope,
+            )
+            from ..control_plane.collaboration.inbox import read_inbox_transaction
+
+            with collaboration_goal_scope(registry_path, goal_id=args.goal_id, agents=(args.agent_id,)) as scope:
+                result = read_inbox_transaction(runtime_root, {
+                    "operation": "reconciliation", "goal_id": args.goal_id, "agent_id": args.agent_id,
+                    "request_id": args.request_id, "offset": args.offset, "limit": args.limit,
+                    "escalate_after_seconds": args.escalate_after_seconds,
+                }, scope=scope)
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import query
 

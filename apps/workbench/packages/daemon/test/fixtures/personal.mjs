@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 let router = false;
 /** A portable coding agent needs only shell execution, its scoped env and the prompt. */
 export function personalFixture(text) {
+  if (process.env.FAKE_PI_INBOUND_RECEIPTS && /^<loochat-lark-signals>$/m.test(text)) {
+    if (process.env.FAKE_PI_HOLD_INBOUND === '1') return '__hold__';
+    text = text.slice(text.indexOf('<loochat-lark-signals>'));
+    router = true;
+  }
   const context = text.match(/^<loochat-context>\n([\s\S]*?)\n<\/loochat-context>\n\n/);
   const command = text.slice(context?.[0].length ?? 0).split('\n')[0];
   if (text.includes('<loochat-personal-router>')) router = true;
@@ -116,12 +121,31 @@ export function personalFixture(text) {
         try {
           const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;
           const importance = roleReason || signal.source.type === 'lark-task' ? 'high' : 'normal';
-          const todo = cli(['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
-            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'], signal.summary);
+          const args = ['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
+            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'];
+          const add = title => {
+            const log = process.env.FAKE_PI_INBOUND_RECEIPTS;
+            const record = reply => { if (log) appendFileSync(log + '.actions', JSON.stringify({ ref:signal.source.ref, title, ...reply }) + '\n'); };
+            record({ phase:'request' });
+            try {
+              const item = cli(args, title);
+              record({ phase:'response', id:item.id });
+              return item;
+            } catch (error) { record({ phase:'rejected' }); throw error; }
+          };
+          const todo = add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'repeat') add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'changed-intent') {
+            try { add('different fixture proposal'); }
+            catch (err) {
+              if (!String(err.stderr).includes('original signal proposal')) throw err;
+            }
+          }
           cli(['todo', 'update', todo.id, '--rev', String(todo.rev), '--note-file', '-'], `## 下一步\n请确认是否跟踪。\n## 轻重理由\n${roleReason ?? signal.reason ?? '分给你的任务，需要你确认。'}`);
           count++;
         } finally { unlinkSync(file); }
       }
+      if (process.env.FAKE_PI_HOLD_AFTER_PROPOSAL === '1') return '__hold__';
       return `发现 ${count} 件与你有关的事，已放进新发现，等你决定。`;
     }
     if (command === 'router-fixture-long') return '鱼'.repeat(350);
@@ -156,10 +180,17 @@ export function personalFixture(text) {
   if (command === '由 LoopX 发起的近期总结。') {
     // Follows the summary prompt with the generic commands only, grouping threads by directory.
     const since = text.match(/loochat threads --since ([0-9T:.Z+-]+)/)[1];
-    const heading = text.match(/文字是「([^」]+)」的事项/)[1];
+    const existingParent = text.match(/loochat todo show ([\w-]+) 读取本次总结的父项/)?.[1];
+    const newParent = text.match(/创建本次总结的父项，文字就是「([^」]+)」/)?.[1];
+    const oldHeading = text.match(/文字是「([^」]+)」的事项/)?.[1];
     const recent = cli(['threads', '--since', since]).threads.filter(thread => !thread.self);
     if (recent[0]) cli(['threads', 'show', recent[0].id, '--turns', '1']);
-    const parent = cli(['todo']).find(todo => todo.text === heading && !todo.parentId) ?? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], heading);
+    const parent = existingParent
+      ? cli(['todo', 'show', existingParent])
+      : newParent
+        ? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], newParent)
+        : cli(['todo']).find(todo => todo.text === oldHeading && !todo.parentId)
+          ?? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], oldHeading);
     const groups = new Map();
     for (const thread of recent.filter(thread => !thread.todos.some(todo => todo.parentId === parent.id))) {
       const name = `${thread.cwd.split('/').pop()} 的工作`;
@@ -200,6 +231,7 @@ export function personalFixture(text) {
   if (command === 'personal-wish') { cli(['wish', '--text-file', '-'], 'Optional idea'); cli(['quiet']); return 'Saved an optional idea.'; }
   const list = cli(['todo']);
   const id = list.find(item => text.includes(item.id))?.id;
+  if (forkContinue && !id) return null;
   const todo = cli(['todo', 'show', id]);
   if (command === '由 LoopX 发起的事项跟进。' && process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE) {
     const mode = readFileSync(process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE, 'utf8').trim();

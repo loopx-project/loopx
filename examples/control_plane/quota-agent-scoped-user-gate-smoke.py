@@ -615,6 +615,15 @@ def capability_ineligible_only_fallback_status_payload() -> dict:
     )
 
 
+def _benchmark_decision_scope():
+    return {
+        "schema_version": "decision_scope_v0",
+        "kind": "direction",
+        "granularity": "action",
+        "scope_key": "benchmark_target_choice",
+    }
+
+
 def exact_todo_gate_with_decision_scope_migration_payload() -> dict:
     benchmark_gate = todo_item(
         todo_id="todo_benchmark_owner_gate",
@@ -625,12 +634,7 @@ def exact_todo_gate_with_decision_scope_migration_payload() -> dict:
         blocks_agent="codex-main-control",
     )
     benchmark_gate["unblocks_todo_id"] = "todo_blocked_benchmark_run"
-    benchmark_gate["decision_scope"] = {
-        "schema_version": "decision_scope_v0",
-        "kind": "direction",
-        "granularity": "action",
-        "scope_key": "benchmark_target_choice",
-    }
+    benchmark_gate["decision_scope"] = _benchmark_decision_scope()
     blocked_benchmark = todo_item(
         todo_id="todo_blocked_benchmark_run",
         text="[P1] Run the gated benchmark target after owner choice.",
@@ -676,12 +680,7 @@ def decision_scope_status_payload() -> dict:
         action_kind="benchmark_run",
         blocks_agent="codex-main-control",
     )
-    benchmark_gate["decision_scope"] = {
-        "schema_version": "decision_scope_v0",
-        "kind": "direction",
-        "granularity": "action",
-        "scope_key": "benchmark_target_choice",
-    }
+    benchmark_gate["decision_scope"] = _benchmark_decision_scope()
     blocked_target_run = todo_item(
         todo_id="todo_target_benchmark_run",
         text="[P1] Run the chosen benchmark target after owner decision.",
@@ -689,12 +688,7 @@ def decision_scope_status_payload() -> dict:
         action_kind="benchmark_run",
     )
     blocked_target_run["required_decision_scopes"] = [
-        {
-            "schema_version": "decision_scope_v0",
-            "kind": "direction",
-            "granularity": "action",
-            "scope_key": "benchmark_target_choice",
-        }
+        _benchmark_decision_scope()
     ]
     independent_helper = todo_item(
         todo_id="todo_benchmark_helper_cleanup",
@@ -948,23 +942,13 @@ def assert_conflicting_exact_and_decision_scope_requires_projection_repair() -> 
         "todo_id": "todo_gate_conflict",
         "task_class": "user_gate",
         "unblocks_todo_id": "todo_exact_target",
-        "decision_scope": {
-            "schema_version": "decision_scope_v0",
-            "kind": "direction",
-            "granularity": "action",
-            "scope_key": "benchmark_target_choice",
-        },
+        "decision_scope": _benchmark_decision_scope(),
     }
     agent_item = {
         "todo_id": "todo_semantic_target",
         "task_class": "advancement_task",
         "required_decision_scopes": [
-            {
-                "schema_version": "decision_scope_v0",
-                "kind": "direction",
-                "granularity": "action",
-                "scope_key": "benchmark_target_choice",
-            }
+            _benchmark_decision_scope()
         ],
     }
     relation = todo_gate_relations([gate], [agent_item])[0][0]

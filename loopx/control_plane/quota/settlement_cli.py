@@ -24,6 +24,7 @@ from .effective_action import EffectiveAction
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import quota_prepared_lease_receipt_fields
 from .heartbeat_receipt import (
+    heartbeat_admission_resume_details,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
     upgrade_identityless_heartbeat_receipt,
@@ -534,13 +535,8 @@ def quota_rollout_details(
         "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
-    if closeout_required and selected_todo and selected_todo.get("todo_id") == todo_id:
-        # Freeze canonical selection facts at positive admission. Reentry must
-        # not mistake this already-runnable timer for a newly authored wait.
-        # The TypeScript recovery owner validates the comparison; unknown
-        # readiness and an absent timer remain explicit null facts here.
-        details["admission_resume_when"] = selected_todo.get("resume_when")
-        details["admission_resume_ready"] = selected_todo.get("resume_ready")
+    if closeout_required:
+        details.update(heartbeat_admission_resume_details(todo_id=todo_id, selected_todo=selected_todo))
     recovery = payload.get("unsettled_host_turn_recovery")
     if (
         not getattr(args, "scheduler_observation", False)

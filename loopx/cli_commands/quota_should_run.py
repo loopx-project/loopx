@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..agent_registry import load_goal_from_registry
 from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.effect_runtime import EffectRuntimeRejected
 from ..control_plane.quota.effective_action import EffectiveAction
@@ -80,7 +81,16 @@ def dispatch_quota_turn_start_hooks(
     )
 
     dispatch: dict[str, object] = {}
+    reconciled_ids: list[str] = []
+    should_reconcile = (
+        not preview
+        and not getattr(args, "scheduler_observation", False)
+        and bool(getattr(args, "goal_id", None))
+    )
     with capability_hook_request_scope():
+        # An unregistered Goal owns no turn-start hooks; let should-run report goal_not_found.
+        if not args.goal_id or load_goal_from_registry(registry_path, args.goal_id) is None:
+            return None, False
         if not preview and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
                 registry_path=registry_path,
@@ -88,14 +98,7 @@ def dispatch_quota_turn_start_hooks(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
-        if args.agent_id:
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
-            from ..capabilities.semantic_preference.agent_preferences import (
-                extend_turn_start_dispatch as extend_preferences,
-            )
+        if args.agent_id or should_reconcile:
             from ..history import load_registry
             from ..paths import resolve_runtime_root
 
@@ -104,6 +107,27 @@ def dispatch_quota_turn_start_hooks(
                 runtime_root_arg,
                 registry_path=registry_path,
             )
+            if should_reconcile:
+                from ..control_plane.turn_driver.replan_successor_publication import (
+                    reconcile_settled_replan_successors,
+                )
+
+                reconciled_ids = reconcile_settled_replan_successors(
+                    registry_path=registry_path,
+                    runtime_root=root,
+                    runtime_root_arg=runtime_root_arg,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                )
+        if args.agent_id:
+            from ..capabilities.decision_context.turn_start_hook import (
+                extend_turn_start_dispatch as extend_decision_context,
+            )
+            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
+            from ..capabilities.semantic_preference.agent_preferences import (
+                extend_turn_start_dispatch as extend_preferences,
+            )
+
             if not preview:
                 from ..capabilities.turn_start import (
                     extend_turn_start_dispatch as extend_registered_capabilities,
@@ -120,6 +144,18 @@ def dispatch_quota_turn_start_hooks(
             # A preview still needs the current local Inbox and preferences. These
             # hooks observe existing context without recording reads or delivery.
             model_read = not getattr(args, "scheduler_observation", False)
+            native_location: tuple[str, str] | None = None
+            context_dir: str | None = getattr(args, "codex_context_dir", None)
+            context_root: str | None = getattr(args, "codex_context_root", None)
+            if context_dir:
+                native_location = ("--codex-context-dir", context_dir)
+            elif context_root and context_root != str(root / "context-delivery"):
+                native_location = ("--codex-context-root", context_root)
+            if (
+                native_location is not None
+                and (preview or not model_read or context_delivery_for_arguments(args)["scenario"] != "codex_app_heartbeat")
+            ):
+                native_location = None
             context_dispatch = dispatch_turn_start_hooks(
                 (
                     turn_start_hook(
@@ -128,6 +164,7 @@ def dispatch_quota_turn_start_hooks(
                         args.goal_id,
                         args.agent_id,
                         model_read=model_read,
+                        native_location=native_location,
                     ),
                 )
             )
@@ -168,7 +205,7 @@ def dispatch_quota_turn_start_hooks(
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
                 )
-    local_private_state_mutated = bool(dispatch.get("uncertain_local_effects")) or any(
+    local_private_state_mutated = bool(reconciled_ids) or bool(dispatch.get("uncertain_local_effects")) or any(
         isinstance(result, Mapping)
         and result.get("local_private_state_mutated") is not False
         for result in (dispatch.get("results") or [])

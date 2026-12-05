@@ -14,7 +14,9 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
                                    capture_directory: Path | None,
                                    record_capture: Callable[[dict[str, object], str], None] | None = None) -> dict[str, object]:
     """Compose Complete Turn sources before capture and display."""
-    if args.quota_command != "should-run" or not isinstance(payload.get("interaction_contract"), Mapping):
+    if args.quota_command != "should-run":
+        return payload
+    if payload.get("ok") is not True and not isinstance(payload.get("interaction_contract"), Mapping):
         return payload
     from ..command_invocation import current_loopx_cli_argv
     from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
@@ -39,15 +41,17 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
 
     cli_registry = _anchor_existing_path(payload.get("registry"))
     cli_runtime_root = _anchor_existing_path(payload.get("runtime_root"))
+    explicit_vision_detail = "vision" in detail_sections
     try:
         return compose_turn_decision(
             payload,
             scheduler_execution_context=scheduler_context,
             composed_settlement=True,
             include_vision_detail=(
-                "vision" in detail_sections
+                explicit_vision_detail
                 or getattr(args, "context_delivery", None) == "off"
             ),
+            explicit_vision_detail=explicit_vision_detail,
             include_goal_acceptance_detail=(
                 "goal_acceptance" in detail_sections
                 or getattr(args, "context_delivery", None) == "off"
@@ -171,8 +175,6 @@ def _project_quota_cli_payload(
     args: argparse.Namespace,
     detail_sections: frozenset[str],
     scheduler_context: object,
-    *,
-    captured_decision_path: str | None = None,
 ) -> dict[str, object]:
     """Project decided contracts; failed collection retains its diagnostic.
 
@@ -180,15 +182,16 @@ def _project_quota_cli_payload(
     A rejected envelope likewise retains the already-decided facts (issue #3687).
     """
     from ..control_plane.effect_program import reject_retired_quota_format
+
+    reject_retired_quota_format(payload)
+    if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION or args.quota_command == "should-run":
+        return payload
+
     from ..control_plane.quota.cli_projection import (
         compact_quota_monitor_poll_cli_payload,
         compact_quota_plan_cli_payload,
-        compact_quota_should_run_cli_payload,
     )
 
-    reject_retired_quota_format(payload)
-    if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
-        return payload
     if payload.get("ok") is False and not isinstance(payload.get("interaction_contract"), Mapping):
         if (getattr(args, "quota_command", None) == "monitor-poll"
                 and isinstance(payload.get("before"), Mapping)):
@@ -201,18 +204,6 @@ def _project_quota_cli_payload(
         # its unavailable runtime. Decided refusals still need signed views.
         # Keep the decided diagnostic, including its original recovery/receipt.
         return payload
-    if args.quota_command == "should-run":
-        if captured_decision_path is not None and "vision" not in detail_sections:
-            from ..control_plane.quota.turn_envelope import project_captured_replan_cli_view
-
-            payload = project_captured_replan_cli_view(payload, captured_decision_path=captured_decision_path)
-        return compact_quota_should_run_cli_payload(
-            payload,
-            include_todo_summary_detail="agent-todos" in detail_sections,
-            include_user_todo_summary_detail="user-todos" in detail_sections,
-            include_goal_boundary_detail="goal-boundary" in detail_sections,
-            include_vision_detail="vision" in detail_sections,
-        )
     if args.quota_command in {"status", "plan"}:
         return compact_quota_plan_cli_payload(payload, detail_sections=detail_sections)
     if args.quota_command == "monitor-poll":
@@ -220,3 +211,25 @@ def _project_quota_cli_payload(
             payload, include_decision_detail="decisions" in detail_sections,
         )
     return payload
+
+
+def project_saved_quota_initial_view(
+    payload: dict[str, object],
+    detail_sections: frozenset[str],
+    *,
+    captured_decision_path: str,
+) -> dict[str, object]:
+    """Stage the initial view of a verified historical quota capture."""
+    from ..control_plane.effect_program import reject_retired_quota_format
+    from ..control_plane.quota.cli_projection import compact_quota_should_run_cli_payload
+    from ..control_plane.quota.turn_envelope import project_captured_replan_cli_view
+
+    staged = project_captured_replan_cli_view(payload, captured_decision_path=captured_decision_path)
+    reject_retired_quota_format(staged)
+    return compact_quota_should_run_cli_payload(
+        staged,
+        include_todo_summary_detail="agent-todos" in detail_sections,
+        include_user_todo_summary_detail="user-todos" in detail_sections,
+        include_goal_boundary_detail="goal-boundary" in detail_sections,
+        include_vision_detail="vision" in detail_sections,
+    )

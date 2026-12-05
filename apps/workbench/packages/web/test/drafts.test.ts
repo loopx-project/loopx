@@ -56,6 +56,17 @@ test('a draft on its way out says so, and stops saying so once it is saved as a 
   assert.equal('sending' in readDrafts(storage).t3, false);
 });
 
+test('a pending send keeps its original operation and scope when the draft is restored', () => {
+  const storage = memory();
+  const delivery = { scope: JSON.stringify(['session', 'turn', 1]), id: 'a'.repeat(32) };
+  const sending = { text: 'Keep revision 3', after: null, delivery };
+  writeDraft(storage, 'controller', { text: sending.text, notes: [], sending }, 1);
+  const restored = memory({ [DRAFTS_KEY]: storage.getItem(DRAFTS_KEY)! });
+  assert.deepEqual(readDrafts(restored).controller.sending, sending);
+  writeDraft(restored, 'controller', { text: 'Keep revision 4', notes: [] }, 2);
+  assert.equal(readDrafts(restored).controller.sending, undefined);
+});
+
 test('a noted passage keeps its file and the conversation it came from', () => {
   const s = memory();
   const note = { quote: 'q', comment: '', file: 'a.md', source: { threadId: 'th', turnId: 'turn' } };

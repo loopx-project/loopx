@@ -60,9 +60,9 @@ def collect_global_registry_health(
     *,
     registry_path: Path,
     runtime_root: Path,
-    current_registry: dict[str, Any],
+    current_registry: dict[str, object],
     include_member_ids: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     return _collect_global_registry_health(
         registry_path=registry_path,
         runtime_root=runtime_root,
