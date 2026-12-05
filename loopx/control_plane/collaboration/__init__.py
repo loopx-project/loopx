@@ -16,6 +16,39 @@ def conversation_trigger(mode: str | None = None, **evidence: bool) -> dict[str,
         raise ValueError(str(exc)) from exc
 
 
+def conversation_bot_loop_guard(
+    *,
+    state: dict[str, Any] | None,
+    sender_kind: str,
+    message_id: str,
+    now: str,
+    historical: bool = False,
+    max_bot_hops: int | None = None,
+    hop_window_seconds: int | None = None,
+    cooldown_seconds: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "state": state,
+        "sender_kind": sender_kind,
+        "message_id": message_id,
+        "now": now,
+        "historical": historical,
+    }
+    if max_bot_hops is not None:
+        payload["max_bot_hops"] = max_bot_hops
+    if hop_window_seconds is not None:
+        payload["hop_window_seconds"] = hop_window_seconds
+    if cooldown_seconds is not None:
+        payload["cooldown_seconds"] = cooldown_seconds
+    try:
+        return cast(
+            dict[str, Any],
+            effect_runtime_result("collaboration.conversation.bot_loop_guard", payload),
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def conversation_scope(session: dict[str, Any], *, origin: str | None = None) -> dict[str, Any]:
     # Core distinguishes an absent legacy Goal field from an explicit project null.
     return cast(dict[str, Any], effect_runtime_result("collaboration.conversation.scope", {

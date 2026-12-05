@@ -629,6 +629,24 @@ Display names alone do not select a worker, an explicit thread keeps its
 existing routing, and the binding's pinned topic can identify the Goal without
 making a top-level provider message a thread reply.
 
+Single-hop `worker -> steward` bot mentions remain an intended entry point in
+`addressed` mode; self-messages continue to be dropped at each listener. To
+stop unbounded multi-bot ping-pong without blanket-blocking bot senders,
+per-conversation hop and cooldown state lives beside shared source-handling
+state under `<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/` (keyed by
+an opaque hash of `chat_id` and `root_id`, or `chat_root` for flat groups),
+while eligibility and state transitions live in
+`loopx/control_plane/collaboration/conversation_trigger.ts`. After reaching the
+bounded consecutive bot-hop limit within the recency window (default `2` hops
+in `300s`), further bot-triggered turns fail closed with `bot_loop_hop_limit`
+and activate `bot_loop_cooldown` (default `300s`): manager routes capture the
+event as `context_only` without invoking the model or replying, and worker
+routes ignore the event. Replaying an already-admitted `message_id` is
+idempotent, historical backfill never mutates live loop state, expired windows
+decay automatically for periodic unattended notices, and any live verified
+human message in the same chat or thread immediately resets the streak and
+clears cooldown.
+
 Manager answers and delegated conclusions use a rich `post` with one Markdown
 node, preserving paragraphs, lists and code indentation. The extension supplies
 exact JSON to the existing CLI transport: it does not fetch Markdown images or

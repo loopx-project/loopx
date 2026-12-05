@@ -1,0 +1,576 @@
+"""End-to-end tests for shared-chat cross-bot loop guard in Lark Goal Topics."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from loopx.extensions.lark import goal_topic_runtime as runtime
+from loopx.extensions.lark.bot_loop_guard import (
+    BOT_LOOP_STATE_DIR,
+    bot_loop_state_path,
+    evaluate_lark_bot_loop_guard,
+)
+from loopx.extensions.lark.goal_channel_contracts import (
+    LarkTopicEventDecisionReason,
+    read_goal_channel_binding,
+)
+from loopx.extensions.lark.goal_channel_targets import read_goal_channel_targets
+from loopx.extensions.lark.goal_topic_connections import connect_lark_goal_topic
+from loopx.extensions.lark.goal_topic_routing import CaptureScope, IngressMode
+
+CHAT_ID = "oc_bot_loop_guard_fixture"
+STEWARD_APP_ID = "cli_steward_bot_fixture"
+WORKER_APP_ID = "cli_worker_bot_fixture"
+STEWARD_PROFILE = "steward_bot"
+WORKER_PROFILE = "worker_bot"
+TOPIC_ROOT_A = "om_topic_root_alpha"
+TOPIC_ROOT_B = "om_topic_root_beta"
+
+
+def _reply_runner(replies: dict[str, Any]):
+    counter = {"n": 0}
+
+    def run(args: list[str]) -> dict[str, Any]:
+        if args[3:6] == ["auth", "status", "--verify"]:
+            profile = args[args.index("--profile") + 1] if "--profile" in args else STEWARD_PROFILE
+            app_name = "LoopX Steward" if profile == STEWARD_PROFILE else "LoopX Worker"
+            payload: Any = {
+                "identities": {
+                    "bot": {
+                        "available": True,
+                        "verified": True,
+                        "appName": app_name,
+                    }
+                }
+            }
+        elif args[3:6] == ["im", "chats", "get"]:
+            payload = {"data": {"chat_id": CHAT_ID}}
+        elif "+messages-reply" in args or "+messages-send" in args:
+            if "--content" in args:
+                raw_content = args[args.index("--content") + 1]
+                msg_type = "post"
+                reply_text = json.loads(raw_content)["zh_cn"]["content"][0][0]["text"]
+            else:
+                reply_text = args[args.index("--text") + 1]
+                raw_content = json.dumps({"text": reply_text}, ensure_ascii=False)
+                msg_type = "text"
+            if "--dry-run" in args:
+                payload = {
+                    "api": [
+                        {
+                            "body": {
+                                "msg_type": msg_type,
+                                "content": raw_content,
+                            }
+                        }
+                    ]
+                }
+            else:
+                counter["n"] += 1
+                mid = f"om_sent_reply_{counter['n']}"
+                replies.setdefault("sent", []).append(
+                    {"message_id": mid, "text": reply_text, "msg_type": msg_type}
+                )
+                replies.setdefault("messages", {})[mid] = {
+                    "message_id": mid,
+                    "chat_id": CHAT_ID,
+                    "msg_type": msg_type,
+                    "body": {"content": raw_content},
+                }
+                payload = {"data": {"message_id": mid}}
+        elif "+messages-mget" in args or "+messages-get" in args:
+            mid = args[args.index("--message-ids") + 1]
+            payload = {"data": {"items": [replies["messages"][mid]]}}
+        else:
+            payload = {"ok": True}
+        return {"returncode": 0, "stdout": json.dumps(payload, ensure_ascii=False), "stderr": ""}
+
+    return run
+
+
+def _seed_shared_chat_steward_and_worker(tmp_path: Path) -> dict[str, Any]:
+    """Create one shared Lark group chat with a Steward manager and a Worker topic."""
+
+    target_path = tmp_path / "targets.json"
+    manager_binding_path = tmp_path / "manager_binding.json"
+    worker_binding_path = tmp_path / "worker_binding.json"
+    registry_path = tmp_path / "registry.json"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    registry_payload: dict[str, Any] = {
+        "schema_version": "loopx_project_registry_v0",
+        "goals": [
+            {
+                "id": "goal-alpha",
+                "title": "Goal Alpha",
+                "repo": str(repo_dir),
+                "active": True,
+                "registered_agents": [
+                    {"agent_id": "agent-worker", "role": "worker"},
+                ],
+            }
+        ],
+    }
+    registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
+
+    setup_state: dict[str, str] = {}
+
+    def setup_runner(args: list[str], _cwd: object, _timeout: object) -> dict[str, Any]:
+        profile = args[args.index("--profile") + 1] if "--profile" in args else STEWARD_PROFILE
+        app_id = STEWARD_APP_ID if profile == STEWARD_PROFILE else WORKER_APP_ID
+        app_name = "LoopX Steward" if profile == STEWARD_PROFILE else "LoopX Worker"
+        if "auth" in args and "check" in args:
+            payload: Any = {
+                "ok": True,
+                "granted": ["im:message", "im:message:readonly"],
+                "missing": [],
+            }
+        elif "auth" in args and "status" in args:
+            payload = {
+                "appId": app_id,
+                "identities": {
+                    "bot": {
+                        "available": True,
+                        "verified": True,
+                        "appName": app_name,
+                    }
+                },
+            }
+        elif "chats" in args and "get" in args:
+            payload = {"data": {"chat_id": CHAT_ID}}
+        elif "+chat-members-list" in args:
+            payload = {"data": {"chats": [{"app_id": app_id}]}}
+        elif "+messages-send" in args:
+            setup_state["topic_text"] = args[args.index("--text") + 1]
+            payload = {
+                "api": [{"body": {"msg_type": "text"}}]
+                if "--dry-run" in args
+                else {"data": {"message_id": TOPIC_ROOT_A}},
+            }
+        elif "+messages-mget" in args:
+            payload = {
+                "data": {
+                    "items": [
+                        {
+                            "message_id": TOPIC_ROOT_A,
+                            "chat_id": CHAT_ID,
+                            "msg_type": "text",
+                            "body": {"content": setup_state.get("topic_text", "Goal Alpha Topic")},
+                        }
+                    ]
+                }
+            }
+        else:
+            payload = {"ok": True}
+        return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+
+    # 1. Manager (Steward) connection in the shared chat.
+    steward_result = connect_lark_goal_topic(
+        registry=registry_payload,
+        goal_id="goal-alpha",
+        app_ref=STEWARD_PROFILE,
+        chat_id=CHAT_ID,
+        binding_path=manager_binding_path,
+        target_path=target_path,
+        registry_path=registry_path,
+        runner=setup_runner,
+        execute=True,
+        conversation_kind="manager",
+        session_id="steward-session",
+        executor_endpoint_id="codex",
+    )
+    assert steward_result["ok"] is True
+
+    # 2. Separate Worker Bot target + Worker Topic connection in the SAME chat.
+    worker_result = connect_lark_goal_topic(
+        registry=registry_payload,
+        goal_id="goal-alpha",
+        app_ref=WORKER_PROFILE,
+        chat_id=CHAT_ID,
+        binding_path=worker_binding_path,
+        target_path=target_path,
+        registry_path=registry_path,
+        runner=setup_runner,
+        execute=True,
+        agent_id="agent-worker",
+        session_id="worker-session",
+        ingress_mode=IngressMode.SESSION_QUEUE.value,
+        capture_scope=CaptureScope.ADDRESSED_ONLY.value,
+    )
+    assert worker_result["ok"] is True
+
+    return {
+        "targets": read_goal_channel_targets(target_path),
+        "manager_bindings": {"goal-alpha": read_goal_channel_binding(manager_binding_path)},
+        "worker_bindings": {"goal-alpha": read_goal_channel_binding(worker_binding_path)},
+    }
+
+
+def _event(
+    *,
+    message_id: str,
+    sender_type: str,
+    sender_id: str,
+    mentions: list[dict[str, str]],
+    content: str,
+    root_id: str = "",
+    historical: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "chat_id": CHAT_ID,
+        "message_id": message_id,
+        "event_id": f"evt_{message_id}",
+        "sender_type": sender_type,
+        "sender_id": sender_id,
+        "mentions": mentions,
+        "create_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "content": content,
+    }
+    if root_id:
+        payload["root_id"] = root_id
+    if historical:
+        payload["historical_context_only"] = True
+    return payload
+
+
+def test_worker_to_steward_admitted_while_cross_bot_ping_pong_trips_and_human_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-hop worker->steward works; multi-hop bot ping-pong stops; human resets."""
+
+    fixture = _seed_shared_chat_steward_and_worker(tmp_path)
+    runtime_root = tmp_path / "runtime"
+    monkeypatch.setattr(runtime, "ensure_lark_event_inbox_received_reaction", lambda **_: {"ok": True})
+
+    answers: list[str] = []
+    replies: dict[str, Any] = {}
+
+    def answer(route: dict[str, Any], text: str) -> dict[str, Any]:
+        answers.append(f"{route.get('conversation_kind', 'worker')}:{text}")
+        return {
+            "response_text": f"Ack turn {len(answers)}",
+            "effect_receipt": runtime._session_turn_effect(route),
+        }
+
+    runner = _reply_runner(replies)
+
+    # Hop 1: Worker Bot mentions Steward (intended worker -> steward entry point).
+    hop1_event = _event(
+        message_id="om_worker_to_steward_1",
+        sender_type="app",
+        sender_id=WORKER_APP_ID,
+        mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+        content="@LoopX Steward gate ready for owner review",
+        root_id=TOPIC_ROOT_A,
+    )
+    hop1 = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=hop1_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop1["status"] == "replied_and_acknowledged", hop1
+    assert len(answers) == 1
+
+    # Hop 2: Steward Bot replies mentioning Worker Bot in the same topic (hop 2 of 2).
+    hop2_event = _event(
+        message_id="om_steward_to_worker_2",
+        sender_type="app",
+        sender_id=STEWARD_APP_ID,
+        mentions=[{"id": WORKER_APP_ID, "name": "LoopX Worker"}],
+        content="@LoopX Worker please verify artifact hash",
+        root_id=TOPIC_ROOT_A,
+    )
+    hop2 = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["worker_bindings"],
+        event=hop2_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop2["status"] == "replied_and_acknowledged", hop2
+    assert len(answers) == 2
+
+    # Hop 3: Worker Bot bounces back to Steward -> trips bot_loop_hop_limit!
+    # Manager safely captures context_only with ZERO model invocation and ZERO reply.
+    hop3_event = _event(
+        message_id="om_worker_to_steward_3",
+        sender_type="app",
+        sender_id=WORKER_APP_ID,
+        mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+        content="@LoopX Steward ping pong 3",
+        root_id=TOPIC_ROOT_A,
+    )
+    hop3 = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=hop3_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop3["status"] == "context_only_captured", hop3
+    assert hop3["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_HOP_LIMIT.value
+    assert hop3["turn_authorized"] is False
+    assert hop3["model_invoked"] is False
+    assert hop3["external_write_performed"] is False
+    assert len(answers) == 2
+
+    # Hop 4 (Manager side): Subsequent bot mention during cooldown -> bot_loop_cooldown.
+    hop4_event = _event(
+        message_id="om_worker_to_steward_4",
+        sender_type="app",
+        sender_id=WORKER_APP_ID,
+        mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+        content="@LoopX Steward ping pong 4",
+        root_id=TOPIC_ROOT_A,
+    )
+    hop4 = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=hop4_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop4["status"] == "context_only_captured", hop4
+    assert hop4["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert hop4["model_invoked"] is False
+    assert len(answers) == 2
+
+    # Hop 4b (Worker side): Steward mentioning Worker during cooldown -> ignored.
+    hop4_worker_event = _event(
+        message_id="om_steward_to_worker_4b",
+        sender_type="app",
+        sender_id=STEWARD_APP_ID,
+        mentions=[{"id": WORKER_APP_ID, "name": "LoopX Worker"}],
+        content="@LoopX Worker still bouncing",
+        root_id=TOPIC_ROOT_A,
+    )
+    hop4_worker = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["worker_bindings"],
+        event=hop4_worker_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hop4_worker["status"] == "ignored", hop4_worker
+    assert hop4_worker["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert hop4_worker["model_invoked"] is False
+    assert len(answers) == 2
+
+    # Public return packets must never leak raw chat, message, or sender identifiers.
+    serialized_public = json.dumps([hop3, hop4, hop4_worker])
+    for secret in (CHAT_ID, WORKER_APP_ID, STEWARD_APP_ID, "om_worker_to_steward_3"):
+        assert secret not in serialized_public
+
+    # Persisted private state lives under .loopx/state/lark-goal-topic-bot-loops/ with 0700/0600 perms.
+    state_path = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope=TOPIC_ROOT_A)
+    assert state_path is not None and state_path.is_file()
+    assert stat.S_IMODE(state_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    # Historical human backfill must NOT clear active cooldown.
+    historical_human = _event(
+        message_id="om_historical_human_1",
+        sender_type="user",
+        sender_id="ou_owner_human",
+        mentions=[],
+        content="old message from backfill",
+        root_id=TOPIC_ROOT_A,
+        historical=True,
+    )
+    hist_res = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=historical_human,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert hist_res["reason"] == LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value
+    still_blocked = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=_event(
+            message_id="om_worker_still_blocked",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+            content="@LoopX Steward still in cooldown",
+            root_id=TOPIC_ROOT_A,
+        ),
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert still_blocked["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+
+    # Live verified human message in the same thread (even unaddressed context_only) resets the guard!
+    human_event = _event(
+        message_id="om_human_reset_1",
+        sender_type="user",
+        sender_id="ou_owner_human",
+        mentions=[],
+        content="Okay I reviewed both outputs, proceed with step 2.",
+        root_id=TOPIC_ROOT_A,
+    )
+    human_res = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=human_event,
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert human_res["status"] == "context_only_captured"
+
+    # Fresh worker -> steward mention after human reset is admitted immediately!
+    after_reset = runtime.process_lark_goal_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=fixture["manager_bindings"],
+        event=_event(
+            message_id="om_worker_after_human_reset",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+            content="@LoopX Steward step 2 completed",
+            root_id=TOPIC_ROOT_A,
+        ),
+        runtime_root=runtime_root,
+        answer=answer,
+        reply_runner=runner,
+    )
+    assert after_reset["status"] == "replied_and_acknowledged", after_reset
+    assert len(answers) == 3
+
+
+def test_bot_loop_guard_thread_isolation_corrupt_fail_closed_and_pure_human_zero_io(
+    tmp_path: Path,
+) -> None:
+    """Separate threads stay isolated, corrupt state fails closed for bots, pure humans write nothing."""
+
+    runtime_root = tmp_path / "runtime"
+    t0 = datetime(2026, 12, 5, 10, 0, 0, tzinfo=UTC)
+
+    # 1. Pure human conversation creates zero state files on disk.
+    human_only = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_human_only_1",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="hello",
+        ),
+        message_id="om_human_only_1",
+        turn_authorized=True,
+        now=t0,
+    )
+    assert human_only["allowed"] is True
+    assert not (runtime_root / BOT_LOOP_STATE_DIR).exists()
+
+    # 2. Trip cooldown in Topic A; Topic B remains unaffected.
+    for idx in range(1, 3):
+        res = evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=_event(
+                message_id=f"om_a_{idx}",
+                sender_type="app",
+                sender_id=WORKER_APP_ID,
+                mentions=[],
+                content="hop",
+                root_id=TOPIC_ROOT_A,
+            ),
+            message_id=f"om_a_{idx}",
+            turn_authorized=True,
+            now=t0 + timedelta(seconds=idx * 5),
+        )
+        assert res["allowed"] is True
+
+    tripped_a = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_a_3",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="hop 3",
+            root_id=TOPIC_ROOT_A,
+        ),
+        message_id="om_a_3",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert tripped_a["allowed"] is False
+    assert tripped_a["reason"] == "bot_loop_hop_limit"
+
+    admitted_b = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_b_1",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="independent topic",
+            root_id=TOPIC_ROOT_B,
+        ),
+        message_id="om_b_1",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=16),
+    )
+    assert admitted_b["allowed"] is True
+    assert admitted_b["consecutive_bot_hops"] == 1
+
+    # 3. Corrupted private state fails closed for bots, but verified human resets cleanly.
+    path_b = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope=TOPIC_ROOT_B)
+    assert path_b is not None
+    path_b.write_text("{corrupt json", encoding="utf-8")
+
+    corrupt_bot = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_b_corrupt_bot",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="bot on corrupt state",
+            root_id=TOPIC_ROOT_B,
+        ),
+        message_id="om_b_corrupt_bot",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert corrupt_bot["allowed"] is False
+    assert corrupt_bot["reason"] == "bot_loop_cooldown"
+
+    recover_human = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_b_human_recover",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="human reset",
+            root_id=TOPIC_ROOT_B,
+        ),
+        message_id="om_b_human_recover",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=25),
+    )
+    assert recover_human["allowed"] is True
+    repaired = json.loads(path_b.read_text(encoding="utf-8"))
+    assert repaired["consecutive_bot_hops"] == 0
+    assert repaired["cooldown_until"] is None
+    assert os.path.isfile(path_b)
