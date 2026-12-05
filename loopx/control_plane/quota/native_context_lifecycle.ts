@@ -33,6 +33,12 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   const sameSession = state.session_id === session;
   const same = sameSession && state.cwd === cwd;
   const name = event.hook_event_name;
+  // A lifecycle boundary revokes this session's wake even if the host
+  // spells its workspace differently. Granting reuse still requires the
+  // original workspace. Other context receipts keep their own rules below.
+  if (sameSession && ["SessionStart", "PreCompact", "PostCompact", "Interrupt"].includes(String(name))) {
+    delete state.heartbeat_wake;
+  }
   // PostToolUse reports the command's workdir. It can verify selected bytes
   // from this session's current capture, but cannot replace the host workspace.
   const selectedFromToolWorkdir = !same && sameSession && name === "PostToolUse"
@@ -40,11 +46,6 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
   if (!same && !selectedFromToolWorkdir) {
     if (name !== "SessionStart") return state;
     state = {session_id: session, cwd};
-  }
-  // Wake-body observation has no replay checkpoint. A new lifecycle must
-  // observe a fresh cold body, even when separate reader pages qualify for reuse.
-  if (["SessionStart", "PreCompact", "PostCompact", "Interrupt"].includes(String(name))) {
-    delete state.heartbeat_wake;
   }
   const recoveryFile = jsonObject(state.recovery);
   const fileEpochCurrent = recoveryFile?.continuity_basis === "captured_file"

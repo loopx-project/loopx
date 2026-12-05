@@ -302,8 +302,8 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
                 "output": [{"type": "input_text", "text": output}],
             }}) + "\n")
 
-    def event(kind, **fields):
-        codex_context_hook(directory, dict(session_id=session, cwd=str(tmp_path.resolve()),
+    def event(kind, *, cwd=None, session_id=session, **fields):
+        codex_context_hook(directory, dict(session_id=session_id, cwd=str(cwd or tmp_path.resolve()),
                                            hook_event_name=kind, turn_id="turn", model="fixture",
                                            permission_mode="default", transcript_path=str(transcript), **fields))
 
@@ -342,8 +342,14 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch):
     markdown = subprocess.check_output([*command, "--permission-rule", "Keep evidence private.",
                                         "--format", "markdown"], text=True)
     assert cold["task_body"] in markdown
-    for transition in ("PostCompact", "Interrupt", "SessionStart"):
-        event(transition, source="resume")
+    alias = tmp_path / "workspace-alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    event("PostCompact", cwd=alias, session_id="another-session")
+    event("PostCompact", cwd=alias, agent_id="subagent")
+    assert load("--permission-rule", "Keep evidence private.") == warm
+    for transition, cwd in (("PostCompact", alias), ("PostCompact", tmp_path),
+                            ("Interrupt", tmp_path), ("SessionStart", tmp_path)):
+        event(transition, cwd=cwd, source="resume")
         observe(cold)  # Late output from before invalidation cannot confirm the replacement.
         current = load("--permission-rule", "Keep evidence private.")
         assert current["task_body"] == cold["task_body"] and current["wake_nonce"] != cold["wake_nonce"]
