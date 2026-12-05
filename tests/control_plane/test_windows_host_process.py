@@ -178,45 +178,94 @@ def test_windows_job_finish_failure_still_releases_launch_resources(
 
 
 def test_shared_oar_job_lives_with_daemon_after_launcher_exits(tmp_path: Path) -> None:
+    from loopx.control_plane.runtime.node_probe import probe_node
     from loopx.control_plane.turn_driver.windows_host_job import active_job_processes
 
-    ready, stop, marker, child_pid = (tmp_path / name for name in ("ready", "stop", "writes", "child.pid"))
-    # A second client requests work after the client which started the daemon is gone.
-    daemon_source = (
-        "import subprocess,sys,time;from pathlib import Path;\n"
-        f"while not Path({str(ready)!r}).exists():time.sleep(.01)\n"
-        f"subprocess.Popen([sys.executable,'-c',{host_source(marker, child_pid)!r}]);\n"
-        f"while not Path({str(stop)!r}).exists():time.sleep(.01)"
+    probe = probe_node()
+    assert probe.ready and probe.executable, probe.failure_message
+    ready, stop, marker, child_pid, host_pid, daemon_pid_file = (
+        tmp_path / name for name in ("ready", "stop", "writes", "child.pid", "host.pid", "daemon.pid")
     )
+    # Use the same executable as the real OAR daemon, not a Python interpreter
+    # launcher that may introduce another process before the first request.
+    # Each fixture role is one direct Node process with its own observed PID.
+    fixture = tmp_path / "job-fixture.cjs"
+    fixture.write_text(
+        """const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const [role, ready, stop, marker, childPid, hostPid, daemonPid] = process.argv.slice(2);
+function start(nextRole) {
+    spawn(process.execPath, [__filename, nextRole, ready, stop, marker, childPid, hostPid, daemonPid],
+          { stdio: 'ignore', windowsHide: true });
+}
+if (role === 'daemon') {
+    fs.writeFileSync(daemonPid + '.tmp', String(process.pid));
+    fs.renameSync(daemonPid + '.tmp', daemonPid);
+    const wait = setInterval(() => {
+        if (fs.existsSync(ready)) {
+            clearInterval(wait);
+            start('host');
+            setInterval(() => { if (fs.existsSync(stop)) process.exit(0); }, 10);
+        }
+    }, 10);
+} else if (role === 'host') {
+    fs.writeFileSync(hostPid, String(process.pid));
+    start('child');
+    setInterval(() => {}, 1000);
+} else if (role === 'child') {
+    fs.writeFileSync(childPid, String(process.pid));
+    fs.appendFileSync(marker, 'x');
+    setInterval(() => fs.appendFileSync(marker, 'x'), 20);
+} else {
+    process.exit(2);
+}
+""",
+        encoding="utf-8",
+    )
+    argv = [probe.executable, str(fixture), "daemon", *map(str, (
+        ready, stop, marker, child_pid, host_pid, daemon_pid_file,
+    ))]
     launcher_source = (
-        "import json,subprocess,sys;from loopx.hosts.oar_client import _OarDaemonContainment;"
+        "import json,subprocess;from loopx.hosts.oar_client import _OarDaemonContainment;"
         "from loopx.control_plane.turn_driver.windows_host_job import WindowsHostJob;"
         "job=WindowsHostJob();owner=_OarDaemonContainment(windows_job_factory=lambda:job);"
-        f"daemon=subprocess.Popen([sys.executable,'-c',{daemon_source!r}],"
+        f"daemon=subprocess.Popen({argv!r},"
         "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,"
         "**owner.popen_kwargs());owner.attach(daemon);print(json.dumps([daemon.pid,job.name]))"
     )
     started = subprocess.run([sys.executable, "-c", launcher_source], check=True, capture_output=True,
                              encoding="utf-8", errors="replace", timeout=15)
     daemon_pid, name = json.loads(started.stdout)
+    drained = False
     try:
+        deadline = time.monotonic() + 8
+        while not daemon_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert daemon_pid_file.exists(), "Daemon did not survive launcher exit"
+        assert int(daemon_pid_file.read_text()) == daemon_pid, "Launcher did not attach the actual Node process"
         assert active_job_processes(name) == 1
         ready.touch()
         deadline = time.monotonic() + 8
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         assert marker.exists(), "Second client's work never executed"
+        assert len({daemon_pid, int(host_pid.read_text()), int(child_pid.read_text())}) == 3
         assert active_job_processes(name) == 3
         stop.touch()
         deadline = time.monotonic() + 5
         while active_job_processes(name) not in (0, None) and time.monotonic() < deadline:
             time.sleep(.02)
         assert active_job_processes(name) in (0, None), "Daemon exit left its descendants running"
+        before = marker.read_bytes()
+        time.sleep(.2)
+        assert marker.read_bytes() == before, "A descendant escaped the Job and continued writing"
+        drained = True
     finally:
         stop.touch()
-        if active_job_processes(name) not in (0, None):
+        if not drained:
             try:
                 os.kill(daemon_pid, 9)
             except OSError:
                 pass
+            clean_fixture_child(host_pid)
             clean_fixture_child(child_pid)
