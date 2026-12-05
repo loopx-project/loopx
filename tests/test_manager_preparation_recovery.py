@@ -143,6 +143,35 @@ def test_preparation_notice_is_conditional_and_does_not_promise_unknown_replays(
     assert "核验为模型调用前失败" in manager_failure_reply(failure, preparation_recovery=True)[1]
     assert "不会自动重放" in manager_failure_reply({"error_code": "host_gate"}, preparation_recovery=True)[1]
 
+    # Attachment-bearing failures are ineligible for planRuntimePreparationRecovery/planPreparationRecovery
+    # and must never promise automatic queue replay even when preparation_recovery=True.
+    attachment = [{"id": "lark-image-1", "mime_type": "image/png", "size": 128}]
+    active_events = [{"kind": "agent.phase", "payload": {"phase": "native_conversation_active"}}]
+    text_active = manager_failure_reply(
+        {"error_code": "resume_failed"}, phase_events=active_events, preparation_recovery=True,
+    )[1]
+    assert "原队列会自动按顺序接续回复" in text_active
+
+    image_active = manager_failure_reply(
+        {"error_code": "resume_failed", "attachments": attachment},
+        phase_events=active_events,
+        preparation_recovery=True,
+    )[1]
+    assert "原 Antigravity 会话仍在处理其他任务，本次未能注入" in image_active
+    assert "原队列会自动按顺序接续回复" not in image_active
+
+    for code in (
+        "manager_authorization_unavailable",
+        "model_auth_unavailable",
+        "resume_failed",
+        "execution_worker_exited_before_dispatch",
+    ):
+        notice = manager_failure_reply(
+            {"error_code": code, "attachments": attachment}, preparation_recovery=True,
+        )[1]
+        assert "不会自动重放" in notice
+        assert "原队列" not in notice
+
 
 @pytest.mark.parametrize("case", ["before-dispatch", "after-dispatch", "stop", "revoked", "source-changed"])
 def test_steward_worker_loss_only_continues_verified_undispatched_input(steward, monkeypatch, case):  # noqa: F811

@@ -31,6 +31,11 @@ export function goalContextBlock(binding: LoopxBinding, state: GoalState | null,
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
-  lines.push('Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。', '</loochat-loopx>', '');
+  lines.push(
+    '如需将子任务派给其他 Agent 并归属当前事项，可执行 `"$LOOCHAT_BIN_DIR/loochat" main-dispatch --agent AGENT_ID --title TITLE --message-file FILE --request-id <stable-key>`（或 `--message TEXT`，重试同一派工请复用相同的 `--request-id` 以防重复创建），并用 `"$LOOCHAT_BIN_DIR/loochat" main-tasks` 查看本事项已派任务状态与结果。',
+    'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
+    '</loochat-loopx>',
+    '',
+  );
   return lines.join('\n');
 }

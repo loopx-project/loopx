@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "semantic_incident_retrodiction.py"
@@ -55,3 +59,35 @@ def test_retrodiction_holds_its_frozen_baseline() -> None:
     )
     assert int(controls.group(1)) <= baseline["negative_control_false_positives"], result.stdout
     assert "appendix_e_lessons=15" in result.stdout, "the ledger no longer covers the RFC's lessons"
+
+
+@pytest.mark.parametrize("broken_baseline", [False, True])
+def test_e12_attributes_rejections_to_the_narrowed_scan(broken_baseline: bool) -> None:
+    harness = runpy.run_path(str(SCRIPT))
+    guard = object.__new__(harness["Guard"])
+    guard.registry = {}
+    sources = [SimpleNamespace(path="loopx/core.py"), SimpleNamespace(path="loopx/extensions/example.py")]
+
+    def load_sources(_root):
+        return sources
+
+    def check_twins(_registry):
+        if broken_baseline or len(guard.ns["load_sources"](REPO_ROOT)) < len(sources):
+            raise ValueError("guard rejected input")
+
+    guard.ns = {
+        "REPO_ROOT": REPO_ROOT,
+        "load_sources": load_sources,
+        "check_literal_vocabularies": lambda registry, sources: None,
+        "check_retirement_budgets": lambda registry, sources: None,
+        "check_dual_runtime_twins": check_twins,
+    }
+    probe = harness["probe_scan_reach_disclosed"]
+    if broken_baseline:
+        with pytest.raises(harness["LedgerError"], match="dual_runtime_twins also rejected the unmodified scan"):
+            probe(guard)
+    else:
+        caught, detail = probe(guard)
+        assert caught
+        assert "['dual_runtime_twins']" in detail
+    assert guard.ns["load_sources"] is load_sources

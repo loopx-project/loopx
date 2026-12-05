@@ -2145,3 +2145,287 @@ output_path.write_text(json.dumps({{
     assert external_audit["bytes_saved"] == 0
     assert external_audit["net_savings_tokens"] is None
     assert external_audit["history_erasure_mode"] == "retain_native_keep_raw"
+
+
+def test_todo_unit_settlement_prompt_gate_converges_across_digit_width_crossings(
+    tmp_path: Path,
+) -> None:
+    """Crossing numeric telemetry digit widths (e.g. amort 96->103 or delivered bytes 9999->10005) must still converge."""
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        commit_turn_semantic_unit_fold_after_settlement,
+        prepare_turn_semantic_unit_context,
+    )
+
+    root = tmp_path / "a"
+    root.mkdir()
+    jp = root / "turn1.json"
+    plan = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": "ep1", "cwd": str(root)},
+    }
+    bloat = " ".join(f"verified-trace-{i}-module-boundary-diagnostic-check" for i in range(260))
+    prefix = {"goal_policy": "preserve Q while proving fixed point convergence"}
+    item1 = {"todo_id": "t1", "step": 1, "output": bloat}
+    opts1 = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": "t1",
+            "turn_instance_id": "turn1",
+            "context_epoch": "ep1",
+            "parent_prefix": prefix,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+        },
+    }
+    _, req1 = prepare_turn_semantic_unit_context(
+        plan=plan,
+        request={"parent_prefix": prefix, "exploratory_context": [item1]},
+        journal_path=jp,
+        goal_id="g1",
+        agent_id="a1",
+        turn_key="tk1",
+        settlement_lineage={"todo_id": "t1", "turn_instance_id": "turn1"},
+        options=opts1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={"result_kind": "validated_completion", "summary": "ok"},
+        journal={"request": req1, "writeback": {"ok": True, "completion": {"event_id": "evt1"}}},
+        plan=plan,
+        journal_path=jp,
+        goal_id="g1",
+        agent_id="a1",
+        turn_key="tk1",
+        settlement_lineage={"todo_id": "t1", "turn_instance_id": "turn1"},
+        options=opts1,
+    )
+
+    def _renderer(payload: dict[str, object]) -> str:
+        return json.dumps(payload, sort_keys=True)
+
+    for pad_tokens in (300, 900, 950):
+        pad = " ".join(f"tok-{k}" for k in range(pad_tokens))
+        t2_req_in = {
+            "parent_prefix": {**prefix, "pad": pad},
+            "exploratory_context": [item1, {"todo_id": "t2", "step": 0, "output": "fresh"}],
+        }
+        meta2, req2 = prepare_turn_semantic_unit_context(
+            plan=plan,
+            request=t2_req_in,
+            journal_path=jp,
+            goal_id="g1",
+            agent_id="a1",
+            turn_key=f"tk2-{pad_tokens}",
+            settlement_lineage={"todo_id": "t2", "turn_instance_id": f"turn2-{pad_tokens}"},
+            options={
+                "host": "dsh",
+                "host_input_renderer": _renderer,
+                "semantic_unit_fold": {
+                    "enabled": True,
+                    "todo_id": "t2",
+                    "context_epoch": "ep1",
+                    "parent_prefix": prefix,
+                    "surface_op": "replace",
+                },
+            },
+            existing_journal=None,
+            needs_host=True,
+        )
+        fold2 = (meta2 or {}).get("semantic_unit_fold") or {}
+        assert fold2.get("operator") == "FoldToReceipt", f"pad_tokens={pad_tokens} fell back: {fold2}"
+        assert fold2.get("net_savings_tokens", 0) > 0
+        assert fold2.get("rendered_prompt_delivered_bytes") == len(_renderer(req2).encode("utf-8"))
+
+
+def test_epoch_prefetch_prompt_gate_converges_across_digit_width_crossing() -> None:
+    """EpochReset prompt-gate must measure after injecting delivered audit fields and converge cleanly."""
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        DEFAULT_TOKENIZER_ENCODING,
+        apply_turn_epoch_prefetch_to_request,
+        count_verifiable_tokens,
+    )
+
+    receipt = {
+        "schema_version": "loopx_epoch_prefetch_receipt_v0",
+        "operator": "EpochReset",
+        "status": "hydrated",
+        "trust_level": "tool",
+        "context_epoch": "ep1",
+        "hydrated_text": "compact-summary",
+        "bytes_saved": 0,
+        "command_exit_code": 0,
+        "reclaim_range": [0, 1],
+    }
+
+    def _renderer(payload: dict[str, object]) -> str:
+        return json.dumps(payload, sort_keys=True)
+
+    # 1. Counterexample from 950B full-JSON renderer: once delivered audit fields are serialized,
+    #    the candidate costs MORE tokens than raw input -> must fail closed to KeepRaw (zero phantom savings).
+    txt_950 = ("tok " * (950 // 4)) + ("a" * (950 % 4))
+    req_950 = {"parent_prefix": {"goal": "fixed-point"}, "exploratory_context": [txt_950]}
+    out_950 = apply_turn_epoch_prefetch_to_request(
+        req_950,
+        receipt,
+        replace_exploratory_context=True,
+        epoch_prefetch={"min_net_savings_tokens": 1, "amortize_cold_prefill_ratio": 0.0},
+        host="dsh",
+        host_input_renderer=_renderer,
+    )
+    ep_950 = out_950["epoch_prefetch"]
+    assert ep_950["operator"] == "KeepRaw"
+    assert ep_950["fallback_reason"] == "negative_net_savings"
+
+    # 2. Positive payloads where net savings remain positive after injecting all delivered audit fields:
+    #    must converge cleanly to EpochReset and match independently recounted delivered bytes & tokens.
+    for pad in (1400, 2400):
+        txt = ("tok " * (pad // 4)) + ("a" * (pad % 4))
+        req = {"parent_prefix": {"goal": "fixed-point"}, "exploratory_context": [txt]}
+        out = apply_turn_epoch_prefetch_to_request(
+            req,
+            receipt,
+            replace_exploratory_context=True,
+            epoch_prefetch={"min_net_savings_tokens": 1, "amortize_cold_prefill_ratio": 0.0},
+            host="dsh",
+            host_input_renderer=_renderer,
+        )
+        ep = out["epoch_prefetch"]
+        assert ep["operator"] == "EpochReset", f"pad={pad} falsely fell back: {ep}"
+        raw_rendered = _renderer(req)
+        delivered_rendered = _renderer(out)
+        raw_counted = count_verifiable_tokens(raw_rendered, encoding_name=DEFAULT_TOKENIZER_ENCODING)
+        delivered_counted = count_verifiable_tokens(delivered_rendered, encoding_name=DEFAULT_TOKENIZER_ENCODING)
+        assert raw_counted is not None and delivered_counted is not None
+        raw_tokens, _ = raw_counted
+        delivered_tokens, _ = delivered_counted
+        assert ep["rendered_prompt_baseline_bytes"] == len(raw_rendered.encode("utf-8"))
+        assert ep["rendered_prompt_delivered_bytes"] == len(delivered_rendered.encode("utf-8"))
+        assert ep["rendered_prompt_delivered_tokens"] == delivered_tokens
+        assert int(ep["bytes_saved"]) == len(raw_rendered.encode("utf-8")) - len(delivered_rendered.encode("utf-8"))
+        assert int(ep["net_savings_tokens"]) == raw_tokens - delivered_tokens
+        assert int(ep["net_savings_tokens"]) > 0
+
+
+def test_prompt_gate_non_converging_renderer_still_fails_closed(tmp_path: Path) -> None:
+    """A renderer that never stabilizes must still fail closed to KeepRaw(host_input_unmeasurable)."""
+    from loopx.control_plane.turn_driver.epoch_prefetch import (
+        _PROMPT_GATE_STABILIZATION_MAX_ITERATIONS,
+        apply_turn_epoch_prefetch_to_request,
+    )
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        commit_turn_semantic_unit_fold_after_settlement,
+        prepare_turn_semantic_unit_context,
+    )
+
+    root = tmp_path / "diverge"
+    root.mkdir()
+    jp = root / "turn1.json"
+    plan = {
+        "host": {"kind": "dsh", "supported_capabilities": ["in_tree_span_fold"]},
+        "session": {"action": "start_new", "context_epoch": "ep1", "cwd": str(root)},
+    }
+    bloat = " ".join(f"verified-trace-{i}-module-boundary-diagnostic-check" for i in range(260))
+    prefix = {"goal_policy": "fail closed on non-converging renderer"}
+    item1 = {"todo_id": "t1", "step": 1, "output": bloat}
+    opts1 = {
+        "host": "dsh",
+        "semantic_unit_fold": {
+            "enabled": True,
+            "todo_id": "t1",
+            "turn_instance_id": "turn1",
+            "context_epoch": "ep1",
+            "parent_prefix": prefix,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+        },
+    }
+    _, req1 = prepare_turn_semantic_unit_context(
+        plan=plan,
+        request={"parent_prefix": prefix, "exploratory_context": [item1]},
+        journal_path=jp,
+        goal_id="g1",
+        agent_id="a1",
+        turn_key="tk1",
+        settlement_lineage={"todo_id": "t1", "turn_instance_id": "turn1"},
+        options=opts1,
+        existing_journal=None,
+        needs_host=True,
+    )
+    commit_turn_semantic_unit_fold_after_settlement(
+        settled={"ok": True, "status": "committed", "effects": {"quota_spent": True}},
+        result={"result_kind": "validated_completion", "summary": "ok"},
+        journal={"request": req1, "writeback": {"ok": True, "completion": {"event_id": "evt1"}}},
+        plan=plan,
+        journal_path=jp,
+        goal_id="g1",
+        agent_id="a1",
+        turn_key="tk1",
+        settlement_lineage={"todo_id": "t1", "turn_instance_id": "turn1"},
+        options=opts1,
+    )
+
+    render_calls = 0
+
+    def _diverging_renderer(payload: dict[str, object]) -> str:
+        nonlocal render_calls
+        render_calls += 1
+        return f"call-{render_calls}:" + json.dumps(payload, sort_keys=True)
+
+    meta2, _ = prepare_turn_semantic_unit_context(
+        plan=plan,
+        request={"parent_prefix": prefix, "exploratory_context": [item1, {"todo_id": "t2", "step": 0, "output": "fresh"}]},
+        journal_path=jp,
+        goal_id="g1",
+        agent_id="a1",
+        turn_key="tk2-diverge",
+        settlement_lineage={"todo_id": "t2", "turn_instance_id": "turn2-diverge"},
+        options={
+            "host": "dsh",
+            "host_input_renderer": _diverging_renderer,
+            "semantic_unit_fold": {
+                "enabled": True,
+                "todo_id": "t2",
+                "context_epoch": "ep1",
+                "parent_prefix": prefix,
+                "surface_op": "replace",
+            },
+        },
+        existing_journal=None,
+        needs_host=True,
+    )
+    fold2 = (meta2 or {}).get("semantic_unit_fold") or {}
+    assert fold2.get("operator") == "KeepRaw"
+    assert fold2.get("fallback_reason") == "host_input_unmeasurable"
+    assert render_calls <= _PROMPT_GATE_STABILIZATION_MAX_ITERATIONS + 3
+
+    ep_calls = 0
+
+    def _diverging_ep_renderer(payload: dict[str, object]) -> str:
+        nonlocal ep_calls
+        ep_calls += 1
+        return f"ep-{ep_calls}:" + json.dumps(payload, sort_keys=True)
+
+    ep_out = apply_turn_epoch_prefetch_to_request(
+        {"parent_prefix": prefix, "exploratory_context": [bloat]},
+        {
+            "schema_version": "loopx_epoch_prefetch_receipt_v0",
+            "operator": "EpochReset",
+            "status": "hydrated",
+            "trust_level": "tool",
+            "context_epoch": "ep1",
+            "hydrated_text": "compact-summary",
+            "bytes_saved": 0,
+            "command_exit_code": 0,
+            "reclaim_range": [0, 1],
+        },
+        replace_exploratory_context=True,
+        epoch_prefetch={"min_net_savings_tokens": 1, "amortize_cold_prefill_ratio": 0.0},
+        host="dsh",
+        host_input_renderer=_diverging_ep_renderer,
+    )
+    assert ep_out["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert ep_out["epoch_prefetch"]["fallback_reason"] == "host_input_unmeasurable"
+    assert ep_calls <= (_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS * 2) + 4

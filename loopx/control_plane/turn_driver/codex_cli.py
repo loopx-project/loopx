@@ -47,7 +47,12 @@ from .executor import (
 from ..capability_hooks import capability_result_fields
 from .execution_profile import require_supported_reasoning_effort
 from .host_failure import BuiltInHostError, bind_recovery_native_session
-from .host_candidate import assert_turn_host_request_version, execution_profile_present
+from .host_binding import HostResultWithSessionCandidate
+from .host_candidate import (
+    PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
+    assert_turn_host_request_version,
+    execution_profile_present,
+)
 from .host_process_transport import (
     HostOutputLines,
     HostProcessInterruptionUnconfirmed,
@@ -462,6 +467,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         "Do not write LoopX state, spend quota, or apply scheduler changes; the adapter owns those effects.",
         "Return only the schema-constrained result. Use validated_completion when the selected Todo's full requirements are met; the adapter runs its declared completion validation and durably completes it before accountable writeback. Use validated_progress for partial work; progress alone never completes a Todo. Neither result proves Goal closure. For validated_progress, validated_completion, repair_required, or replan_required, fill every material field with public-safe evidence.",
         "For those material results, preserve the actual delivery_batch_scale and delivery_outcome selected from the signed execution_profile's work and outcome requirements. Return work_evidence and validation_evidence as separate non-empty arrays of short public-safe strings; name the artifact or observed work in the first and the independent command or readback in the second. For legacy requests without execution_profile, use null when evidence is not supplied. For stop results, set both evidence fields to null.",
+        PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         "For those material results, set path_delta_mode=material_replan and result_kind=replan_required only when this Turn changes a prior assumption, route, scope, acceptance rule, or stops prior work; then provide a complete bounded agent vision packet with goal_path_delta_v0 in agent_vision_json and leave vision_unchanged_reason empty.",
         "For routine continuation, retry, successor creation, or no-change replanning, explicitly set path_delta_mode=unchanged. Reuse the current checkpoint with vision_unchanged_reason and empty agent_vision_json, or record new progress/completion evidence in a fresh agent_vision_json packet with path_delta.outcome continue or no_change and empty vision_unchanged_reason.",
         "On a Todo-less autonomous_replan Turn, material results MUST set result_kind=replan_required (which may use path_delta_mode=unchanged when continuing the same Goal path via a successor, or path_delta_mode=material_replan when changing direction). When autonomous_replan_obligation or replan_action_packet requires new_runnable_successor (or resolution_mode=todo_lifecycle_settlement), supply replan_successor_json as JSON {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"create_successor\",\"text\":\"...\",\"priority\":\"P1\",\"action_kind\":\"implement|validate|research|submit|repair\",\"target_key\":\"<kebab-key>\"} (with optional \"outcome_id\" to link an uncovered Goal outcome) when useful in-scope work remains, OR {\"schema_version\":\"turn_replan_successor_v0\",\"mode\":\"settle_no_followup\"} paired with path_delta_mode=material_replan, agent_vision.state=\"no_followup\", and path_delta.outcome=\"stop\" only when all Goal acceptance requirements are satisfied or exhausted; otherwise leave replan_successor_json=\"\". Keep replan_successor_json.text concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field (vision_summary, role_scope, success_bar, non_goals), include path_delta with schema_version=\"goal_path_delta_v0\" and outcome=\"replan\" (or omit agent_vision_json and set vision_unchanged_reason when vision is unchanged).",
@@ -1093,6 +1099,17 @@ def _require_codex_session_identity(
         raise BuiltInHostError("codex_cli_resume_session_identity_changed")
 
 
+def _read_codex_cli_output(request: Mapping[str, Any], output_path: Path) -> dict[str, Any]:
+    """Read and normalize the final native Codex result object."""
+    try:
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    if not isinstance(result, dict):
+        raise BuiltInHostError("codex_cli_final_result_not_object")
+    return normalize_codex_result(request, result)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -1230,10 +1247,12 @@ def run_codex_cli_host(
         schema_path = temporary / "result-schema.json"
         output_path = temporary / "last-message.json"
         prepared_input: str | None = None
+        defer_binding = False
 
         def prepare_input() -> str:
-            nonlocal prepared_input
+            nonlocal prepared_input, defer_binding
             source = finalize_request(request) if finalize_request is not None else request
+            defer_binding = fresh_iteration and _mapping(source.get("epoch_prefetch")).get("operator") == "EpochReset"
             prompt, result_schema = prepare_codex_cli_input(source, **write_context)
             schema_path.write_text(
                 json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
@@ -1328,17 +1347,17 @@ def run_codex_cli_host(
             prompt=prepared_input,
         )
         if timed_out:
-            if observed_session:
+            if observed_session and not defer_binding:
                 store_session(observed_session[0])
             raise BuiltInHostError(
                 "codex_cli_timeout",
                 failure_kind="executor_timeout",
-                native_session_id=observed_session[0] if observed_session else None,
+                native_session_id=observed_session[0] if observed_session and not defer_binding else None,
             )
         category = failures.category(complete=not output_observation_incomplete)
         if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
-        if observed_session and (
+        if observed_session and not defer_binding and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
         ):
             store_session(observed_session[0])
@@ -1348,15 +1367,19 @@ def run_codex_cli_host(
                 failure_kind=_FAILURE_KINDS.get(category, "unknown"),
                 native_session_id=(
                     observed_session[0]
-                    if observed_session
+                    if observed_session and not defer_binding
                     and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
                     else None
                 ),
             )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+        normalized = _read_codex_cli_output(request, output_path)
+        if defer_binding and observed_session and not output_observation_incomplete:
+            return HostResultWithSessionCandidate(normalized, {
+                "lineage": lineage,
+                "session_scope": session_scope,
+                "session_id": observed_session[0],
+                "goal_ref": exact_goal_ref,
+                "session_profile_digest": profile_digest,
+                "previous_binding": selected_document,
+            })
+        return normalized

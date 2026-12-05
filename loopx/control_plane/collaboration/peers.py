@@ -24,6 +24,8 @@ from .inbox import (
     _hash,
     _now,
     _read,
+    _read_file,
+    _read_peer_return_route,
     _project_peer_entry,
     _request_lock,
     _root,
@@ -294,30 +296,19 @@ def request(
             / (request_id + ".json")
         )
         with _publication_lock(root, request_id, goal_scope, operation_path):
-            prior_operation = _read(operation_path) if operation_path.exists() else peer_mailbox.operation(operation_path)
+            legacy_operation = operation_path.exists()
+            prior_operation = _read(operation_path) if legacy_operation else peer_mailbox.operation(operation_path)
             prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
             plan = plan_request_publication(row,
                 entry=prior_entry, operation=prior_operation)
-            route = {
-                key: row[key]
-                for key in (
-                    "request_id",
-                    "goal_id",
-                    "agent_id",
-                    "source_id",
-                    "source_agent_id",
-                    "goal_ref",
-                )
-                if key in row
-            }
-            route.update(kind="peer", channel_id="peer")
+            route = peer_mailbox.route_for_request(plan["operation"])
             route_path = _root(root) / "roundtrips" / (request_id + ".json")
-            if route_path.exists() and _read(route_path) != route:
+            if route_path.exists() and _read_file(route_path) != route:
                 raise ValueError("peer return route identity conflict")
-            if not route_path.exists():
+            if legacy_operation and not route_path.exists():
                 _write(route_path, route)
-            if _read(route_path) != route:
-                raise ValueError("peer return route readback failed")
+                if _read_file(route_path) != route:
+                    raise ValueError("peer return route readback failed")
             expected_entry = plan["entry"]
             if not plan["replayed"]:
                 expected_entry = expected_entry | {"delivered_at": _now()}
@@ -326,7 +317,7 @@ def request(
                 peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
             if not path.exists():
                 _write_file(path, expected_entry)
-            elif plan["replayed"] and not operation_path.exists():
+            elif plan["replayed"] and not legacy_operation:
                 _project_peer_entry(path, expected_entry)
             if _read(path) != expected_entry:
                 raise ValueError("peer request readback failed")
@@ -523,7 +514,7 @@ def consume_return(
         raise ValueError("peer result acknowledgement requires the current Turn identity")
     if disposition not in {"accepted", "deferred", "rejected"}:
         raise ValueError("peer result acknowledgement requires accepted, deferred, or rejected disposition")
-    route = _read(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
     if "recipient" in route:
         return _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key,
             turn_instance_id=turn_instance_id, disposition=disposition, read_token=read_token)
@@ -819,7 +810,7 @@ def read_inbox(
                 peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
-    if request_id is None and not native_continuation and not outgoing_continuation:
+    if request_id is None and not native_continuation and not outgoing_continuation and not snapshot.get("peer_return_continuation"):
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
@@ -844,6 +835,11 @@ def read_inbox(
                 " Peer conclusions stay pending after this read. In a bound work Turn, use "
                 "read_peer_returns and then consume_peer_result with each evaluated result's read_token."
             )
+    if result.get("peer_returns", {}).get("next_cursor"):
+        result["followthrough"] += (
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
+            "to review later peer results."
+        )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (
             " For each native_child_result, inspect the result and its evidence, then run native-child "
@@ -895,7 +891,7 @@ def return_result(
     row = _entry(root, goal_id, agent_id, request_id, scope=scope)
     if row.get("source_kind") != "peer":
         raise ValueError("peer result requires a peer return route")
-    route = _read(_root(root) / "roundtrips" / (request_id + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (request_id + ".json"), require_local=True)
     if route.get("kind") != "peer" or any(
         route.get(k) != row.get(k)
         for k in (

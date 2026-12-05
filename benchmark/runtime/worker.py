@@ -46,6 +46,68 @@ def _turn_phase_work_budget_exhausted(
     return remaining_seconds - reserve_seconds < TURN_NATIVE_HOST_MIN_TIMEOUT_SECONDS
 
 
+def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
+    """Return True only when a pre-dispatch rejection proves zero effects."""
+    if result.get("error_code") not in {
+        "current_turn_work_changed",
+        "current_turn_selection_changed",
+        "goal_launch_not_allowed",
+    }:
+        return False
+    effects = result.get("effects")
+    if not isinstance(effects, Mapping) or "host_invoked" not in effects:
+        return False
+    # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
+    # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
+    # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
+    invoked = effects.get("host_invoked")
+    if invoked is not False and invoked is not None:
+        return False
+    if effects.get("durable_writeback") or effects.get("quota_spent"):
+        return False
+    journal_obs = result.get("journal_observation")
+    if not isinstance(journal_obs, Mapping):
+        return False
+    if journal_obs.get("available") is False:
+        return False
+    if journal_obs.get("status") != "observed" or journal_obs.get("scope") != "original_turn":
+        return False
+    if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
+        return False
+    if journal_obs.get("journal_consistent") is not True:
+        return False
+    recorded = journal_obs.get("recorded_effects")
+    if not isinstance(recorded, Mapping):
+        return False
+    state_written = (
+        recorded.get("state_written")
+        if "state_written" in recorded
+        else recorded.get("durable_writeback")
+    )
+    if any(value is not False for value in (
+        state_written, recorded.get("quota_spent"), recorded.get("scheduler_acknowledged"),
+    )):
+        return False
+    host_recorded = recorded.get("host_invoked")
+    if host_recorded is False:
+        return True
+    # When Core increments `host_attempt_count` to 1 immediately before running
+    # a pre-dispatch guard (`current_turn_work_changed`), `recorded_effects["host_invoked"]`
+    # conservatively reports `None`; only accept that on a first attempt where
+    # `effects["host_invoked"]` is explicitly `False`, `completed_phases` is `[]`,
+    # and `host_failure` confirms `contract_rejected` on `attempt == 1`.
+    host_failure = result.get("host_failure")
+    return (
+        host_recorded is None
+        and effects.get("host_invoked") is False
+        and journal_obs.get("completed_phases") == []
+        and isinstance(host_failure, Mapping)
+        and host_failure.get("kind") == "contract_rejected"
+        and type(host_failure.get("attempt")) is int
+        and host_failure["attempt"] == 1
+    )
+
+
 def read_json(text: str) -> dict:
     payload = json.loads(text)
     if not isinstance(payload, dict):
@@ -751,8 +813,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
-        **({"context_strategy_mode": execution.context_strategy_mode}
-           if execution.context_strategy_mode != "off" else {}),
+        **execution.context_strategy_receipt(),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}
@@ -1162,6 +1223,9 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                     )
                     if receipt["ok"]:
                         pending_path.unlink()
+                    elif _is_predispatch_superseded_turn_rejection(result):
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = str(result["error_code"])
                     elif frozen_postcondition_failed:
                         if recovery_decision.get("can_continue") is False:
                             pending_path.unlink(missing_ok=True)

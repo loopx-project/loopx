@@ -1283,6 +1283,9 @@ prefixes retain both candidates until informative evidence distinguishes them;
 zero compaction or otherwise indistinguishable evidence yields `undetermined`.
 Changing basis within a capture is unavailable, as is any new unique request
 after its final session-counter observation, including a zero-token request.
+Within a Turn, a checkpoint without a newly recorded request makes coverage
+unavailable. Codex can repeat the previous total when a response has no usage
+record. The independently observed session counters remain readable.
 The additive `counter_basis` field is absent on historical saved projections;
 readers keep that basis unknown without rewriting the original capture.
 A compaction's `latest_token_usage_record` is a mirror of its linked request,

@@ -138,7 +138,7 @@ test('due review launches one dated private thread with summary only, clears nex
     h.due(); await Promise.all([h.scheduler.reviews(), h.scheduler.reviews(), h.scheduler.tick()]);
     const state = h.review.status(), thread = h.store.getThread(state.lastThreadId!)!;
     assert.equal(state.nextReviewAt, null); assert.equal(state.runsToday, 1); assert.ok(state.active);
-    assert.equal(thread.title, '盘点 · 2030-03-12'); assert.equal(thread.cwd, h.cwd);
+    assert.equal(thread.title, '03-12 盘点'); assert.equal(thread.cwd, h.cwd);
     assert.equal(thread.agent, 'pi'); assert.equal(thread.model, 'fake/think');
     assert.equal(thread.permissionMode, h.adapters.get('pi')!.capabilities.defaultPermissionMode ?? 'auto_edit');
     const started = h.store.listEventsOfType(thread.id, 'turn.started')[0]; assert.equal(started.data.review, true);
