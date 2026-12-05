@@ -88,7 +88,7 @@ import { QuotaNavigation, quotaPushed } from './quota-reading';
 import { noteSource, SelectionMenu } from './components/SelectionMenu';
 import { AgentPanel } from './components/AgentPanel';
 import { memberProgress, ThreadOverview, type OverviewSection } from './components/ThreadOverview';
-import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, type GoalSection } from './loopx/goal-navigation';
+import { goalConversation, goalDestination, goalOverviewHash, goalOverviewRequest, goalsBoardTarget, resolveGoalDetailsExpanded, resolveGoalDetailsReportId, resolveGoalDetailsSection, type GoalDetailsExpandedState, type GoalDetailFocusState, type GoalSection } from './loopx/goal-navigation';
 import { extensionStorage } from './extensions/host';
 import { prepareOverview } from './overview-reading';
 import { ChangeDiffDialog } from './components/ChangeDiffDialog';
@@ -426,7 +426,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [token, authKindRead.error, onToken]);
   // A browser alert for each Goal that newly waits on the person. The first read is only the baseline.
   const alertSeen = useRef<Set<string> | null>(null);
-  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null) => void>(() => undefined);
+  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null, clearRequest?: boolean) => void>(() => undefined);
   useEffect(() => {
     if (!loopxStatus) return;
     const { now, fresh } = newlyWaiting(alertSeen.current, loopxStatus.attention);
@@ -457,7 +457,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [schedulePath, setSchedulePath] = useState(() => window.location.hash.startsWith('#/schedules/') ? window.location.hash.slice('#/schedules/'.length) : '');
   const [boardEntry, setBoardEntry] = useState(0);
   const [goalRequest, setGoalRequest] = useState(() => goalOverviewRequest(window.location.hash));
-  const [goalDetailFocus, setGoalDetailFocus] = useState<{ api: Api; threadId: string | null; goalId: string | null; section?: GoalSection | null; reportId?: string | null } | null>(null);
+  const goalFocusSeq = useRef(0);
+  const [goalDetailFocus, setGoalDetailFocus] = useState<(GoalDetailFocusState & { api: Api }) | null>(null);
   const [machinePath, setMachinePath] = useState(() => window.location.hash.startsWith('#/machines/') ? window.location.hash.slice('#/machines/'.length) : '');
   const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : window.location.hash.replace(/^#\/settings\/?/, ''));
   // `list`: the phone's thread list was open, so closing settings goes back to it.
@@ -1960,9 +1961,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setWorkerOverviewRequest(null);
     }
   }, [onSteward, api, overviewDock, workerOverviewRequest]);
-  const [goalDetailsExpanded, setGoalDetailsExpanded] = useState<{ threadId: string; expanded: boolean } | null>(null);
+  const [goalDetailsExpanded, setGoalDetailsExpanded] = useState<GoalDetailsExpandedState | null>(null);
   const onGoalDetailsChange = useCallback((threadId: string, expanded: boolean) => {
-    setGoalDetailsExpanded(current => current?.threadId === threadId && current.expanded === expanded ? current : { threadId, expanded });
+    setGoalDetailsExpanded(current => {
+      const nextSeq = goalFocusSeq.current;
+      return current?.threadId === threadId && current.expanded === expanded && (current.focusSeq ?? 0) === nextSeq
+        ? current
+        : { threadId, expanded, focusSeq: nextSeq };
+    });
   }, []);
   useEffect(() => {
     if (onSteward && (goalRequest || (goalDetailFocus?.api === api && goalDetailFocus.threadId === null))) setStewardOverviewOpen(true);
@@ -2411,9 +2417,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setBoardEntry(value => value + 1);
     setThreadLink(null); setSelectedId(null); setView('ext'); setDrawer(false);
   });
-  const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null) => {
+  const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null, clearRequest = false) => {
     const target = goalDestination(goalId, threads);
     navigate(() => {
+      if (clearRequest) setGoalRequest(null);
       setThreadLink(null);
       if (target.threadId) {
         openThread(threads.find(thread => thread.id === target.threadId)!);
@@ -2422,7 +2429,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         setSelectedId(null); setView('steward'); setDrawer(false);
         setStewardOverviewOpen(true);
       }
-      setGoalDetailFocus({ api, threadId: target.threadId, goalId, section, reportId });
+      setGoalDetailsExpanded(current => (current?.threadId === target.threadId ? null : current));
+      setGoalDetailFocus({ api, threadId: target.threadId, goalId, section, reportId, seq: ++goalFocusSeq.current });
     });
   };
   openGoalRef.current = openGoal;
@@ -2430,8 +2438,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // Bookmarks only select a reader; they never create a conversation or start Goal work.
   useEffect(() => {
     if (!goalRequest || !onSteward || !observedAt && !api.demo) return;
-    setGoalRequest(null);
-    openGoalRef.current(goalRequest.goalId, goalRequest.section, goalRequest.reportId ?? null);
+    openGoalRef.current(goalRequest.goalId, goalRequest.section, goalRequest.reportId ?? null, true);
   }, [goalRequest, onSteward, observedAt, api.demo, threads]);
   const [exploreOpen, setExploreOpen] = useState(false);
   const [setupNeeded, setSetupNeeded] = useState<boolean | null>(null);
@@ -3146,12 +3153,35 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       onOpenAll={showcase ? undefined : () => { if (!persistent) close(); openGoalsBoard(); }} />
   ) : selected && !isOptimisticThreadId(selected.id) && api && (
     <ThreadOverview key={`${hostId ?? ''}:${selected.id}:${detail ?? 'preview'}`}
-      goalExpanded={Boolean(selected.loopxInfo && !selected.loopxInfo.missing && (goalDetailsExpanded?.threadId === selected.id ? goalDetailsExpanded.expanded : goalDetailFocus?.api === api && goalDetailFocus.threadId === selected.id))}
+      goalExpanded={Boolean(selected.loopxInfo && !selected.loopxInfo.missing && resolveGoalDetailsExpanded({
+        threadId: selected.id,
+        goalId: selected.loopxInfo.goalId,
+        remembered: goalDetailsExpanded,
+        focus: goalDetailFocus,
+        focusMatchesHost: goalDetailFocus?.api === api,
+      }))}
       detail={detail} onLoadingChange={setOverviewLoading}
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
-      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} onExpandedChange={onGoalDetailsChange} threads={threads} onBrowseFiles={threadId => { if (!persistent) close(); setFilesThreadId(threadId); setFiles({ path: null, seq: ++filesSeq.current }); }} initiallyExpanded={goalDetailFocus?.api === api && goalDetailFocus.threadId === selected.id && goalDetailFocus.goalId === selected.loopxInfo.goalId} section={goalDetailFocus?.section ?? null} reportId={goalDetailFocus?.reportId ?? null} /> : undefined}
+      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} onExpandedChange={detail ? undefined : onGoalDetailsChange} threads={threads} onBrowseFiles={threadId => { if (!persistent) close(); setFilesThreadId(threadId); setFiles({ path: null, seq: ++filesSeq.current }); }} initiallyExpanded={resolveGoalDetailsExpanded({
+        threadId: selected.id,
+        goalId: selected.loopxInfo.goalId,
+        detailAll: detail === 'all',
+        remembered: goalDetailsExpanded,
+        focus: goalDetailFocus,
+        focusMatchesHost: goalDetailFocus?.api === api,
+      })} section={resolveGoalDetailsSection({
+        threadId: selected.id,
+        goalId: selected.loopxInfo.goalId,
+        focus: goalDetailFocus,
+        focusMatchesHost: goalDetailFocus?.api === api,
+      })} reportId={resolveGoalDetailsReportId({
+        threadId: selected.id,
+        goalId: selected.loopxInfo.goalId,
+        focus: goalDetailFocus,
+        focusMatchesHost: goalDetailFocus?.api === api,
+      })} /> : undefined}
       loadFile={loadFile} persistent={persistent}
       onOpenMember={(member) => { setAgentsStart(member ?? null); setAgentsOpen(true); setFiles(null); }}
       onOpenDiff={(file) => setDiffFile({ threadId: selected.id, file })}

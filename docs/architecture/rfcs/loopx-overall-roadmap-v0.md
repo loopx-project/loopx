@@ -231,6 +231,24 @@ should converge into the existing typed coordination owner, while provider
 authentication/addressing/reactions remain in its extension. Product-facing TS
 migration follows whole working journeys, not leaf-RPC counts or a rewrite gate.
 
+Under [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) (`P0-1`,
+recorded in [Session and Quota Fabric v0](session-and-quota-fabric-v0.md)), local
+interaction converges on `apps/workbench` (absorbing `apps/presentation/dashboard`
+governance and research views across six `F1`–`F6` slices before `C2`/`C4` HTTP and
+desktop slimming) while `loopx-core` retains single-writer authority. The
+[digital-worker Workbench, frontend convergence, and Feishu collaboration roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
+tracks six human–agent interaction scenarios (dual-lane chat + governed Turn, mid-run
+`Stop`/`Steer`/`Queue`, multi-role 3-tier group binding, busy concurrent `0-Token Fork -> Merge`,
+Controller async HTML reports, and progressive local-to-Goal promotion) and five end-to-end
+verification paths across [native Feishu bridge onboarding](../../integrations/feishu-native-bridge.md)
+([#9899](https://github.com/loopx-project/loopx/pull/9899)), multi-`loop` workspace isolation
+([#10072](https://github.com/loopx-project/loopx/pull/10072)) plus flat ordinary-group
+three-point collaboration and dual-mention deduplication, shared-context foreground
+chat plus governed `native_turn` / `continuous_monitor` / `/stop` execution on one
+`(Goal, Agent)` conversation, isolated-origin async HTML report review plus read-only
+`Explore` multi-arm comparison, and zero-copy migration of existing local sessions
+and attached Goals without claiming unmerged candidate PRs as active `main` behavior.
+
 ### Relationship to Existing Documents
 
 - This is the product, engineering, research and adoption roadmap. Section 2 defines S1–S13 streams; Section 3 defines G0–G5 portfolio milestones; Section 4 maps every RFC; Sections 5–6 detail the multi-Agent core path; Section 8 preserves the focused audit.

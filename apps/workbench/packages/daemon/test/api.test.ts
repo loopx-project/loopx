@@ -7,6 +7,7 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { get, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
 import { AgentRegistry, defaultInstances } from '../src/agents.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
@@ -3012,11 +3013,16 @@ test('agents: rename, hide, restore and removal leave a used instance in place',
   }
 });
 
-/** Appends events straight to the log, the way a turn would have, without running an agent. */
-function writeLog(threadId: string, turnId: string | null, entries: Array<[type: Parameters<Store['appendEvent']>[2], data: Record<string, unknown>]>) {
-  store.transaction(() => {
-    for (const [type, data] of entries) store.appendEvent(threadId, turnId, type, data);
-  });
+/** Seeds the stored log without monopolizing the event loop shared with the HTTP fixture. */
+async function writeLog(threadId: string, turnId: string | null, entries: Array<[type: Parameters<Store['appendEvent']>[2], data: Record<string, unknown>]>) {
+  const batchSize = 500;
+  for (let offset = 0; offset < entries.length; offset += batchSize) {
+    const batch = entries.slice(offset, offset + batchSize);
+    store.transaction(() => {
+      for (const [type, data] of batch) store.appendEvent(threadId, turnId, type, data);
+    });
+    await setImmediate();
+  }
 }
 
 type Logged = { seq: number; type: string; turnId: string | null; data: Record<string, any> };
@@ -3026,7 +3032,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
   const page = async (query: string) => (await (await api(`/api/threads/${thread.id}/events?${query}`)).json()) as Logged[];
 
   // A short turn, then one far longer than a page reaches back.
-  writeLog(thread.id, 'a', [
+  await writeLog(thread.id, 'a', [
     ['turn.started', { text: 'first' }],
     ['reasoning.delta', { text: 'th' }],
     ['reasoning.delta', { text: 'ink' }],
@@ -3037,7 +3043,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
     ['message.delta', { text: 'two' }],
     ['turn.done', { stopReason: 'end_turn' }],
   ]);
-  writeLog(thread.id, 'b', [
+  await writeLog(thread.id, 'b', [
     ['turn.started', { text: 'second' }],
     ...Array.from({ length: 21_000 }, (_, i): ['reasoning.delta', { text: string }] => ['reasoning.delta', { text: i % 2 ? 'b' : 'a' }]),
   ]);
@@ -3052,8 +3058,8 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
   assert.equal(running[1].seq, all[0].seq, 'the first fragment keeps its own seq and time');
   assert.equal(running.at(-1)!.seq, running[0].seq + 21_000, 'the merged rest carries the last seq, so a stream can resume after it');
 
-  writeLog(thread.id, 'b', [['turn.done', { stopReason: 'end_turn' }]]);
-  writeLog(thread.id, 'c', [
+  await writeLog(thread.id, 'b', [['turn.done', { stopReason: 'end_turn' }]]);
+  await writeLog(thread.id, 'c', [
     ['turn.started', { text: 'third' }],
     ['message.delta', { text: 'short' }],
     ['turn.done', { stopReason: 'end_turn' }],
@@ -3097,7 +3103,7 @@ test('events endpoint: a page begins where a turn begins, and streamed fragments
 test('history pages limit short turns too, and paging back preserves every event needed for replay', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   for (let i = 0; i < 8; i++) {
-    writeLog(thread.id, `turn-${i}`, [
+    await writeLog(thread.id, `turn-${i}`, [
       ['turn.started', { text: `question ${i}` }],
       ['tool.start', { id: `tool-${i}`, kind: 'execute', title: 'check', status: 'in_progress' }],
       ...Array.from({ length: 30 }, (_, n): ['tool.update', Record<string, unknown>] => ['tool.update', { id: `tool-${i}`, output: `snapshot ${n}\n${'output\n'.repeat(1000)}` }]),
@@ -3132,7 +3138,7 @@ test('history pages limit short turns too, and paging back preserves every event
 test('SSE stream replays everything after the cursor, however long, before going live', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   // More than one page of the stored log, none of it mergeable.
-  writeLog(thread.id, 'a', [
+  await writeLog(thread.id, 'a', [
     ['turn.started', { text: 'long' }],
     ...Array.from({ length: 6000 }, (_, i): ['tool.update', { id: string }] => ['tool.update', { id: `u${i}` }]),
     ['turn.done', { stopReason: 'end_turn' }],
@@ -3160,7 +3166,7 @@ test('sync: a hub turn deep in a long log is still known, and is not appended ag
     await post(`/api/threads/${thread.id}/turns`, { text: 'hello' });
     await untilIdle(thread.id);
     // A long stretch of output, then a second turn far past the first page of the log.
-    writeLog(thread.id, null, Array.from({ length: 6000 }, (): ['thread.updated', {}] => ['thread.updated', {}]));
+    await writeLog(thread.id, null, Array.from({ length: 6000 }, (): ['thread.updated', {}] => ['thread.updated', {}]));
     await post(`/api/threads/${thread.id}/turns`, { text: 'much later' });
     await untilIdle(thread.id);
     const sessionId = (await viewOf(thread.id)).agentSessionId!;
@@ -3186,14 +3192,14 @@ test('sync: a hub turn deep in a long log is still known, and is not appended ag
 
 test('restart: a turn the last daemon left running is ended as interrupted', async () => {
   const cut = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(cut.id, 'open', [
+  await writeLog(cut.id, 'open', [
     ['turn.started', { text: 'never finished' }],
     ['message.delta', { text: 'half an ans' }],
   ]);
   store.updateThread(cut.id, { status: 'running' });
   // Marked running, but its turn did end: only the mark is stale.
   const stale = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(stale.id, 'closed', [
+  await writeLog(stale.id, 'closed', [
     ['turn.started', { text: 'finished' }],
     ['turn.done', { stopReason: 'end_turn' }],
   ]);
@@ -3216,7 +3222,7 @@ test('restart: a turn the last daemon left running is ended as interrupted', asy
 
 test('a page of history collapses a tool call\'s update burst, and the payload travels gzipped', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
-  writeLog(thread.id, 'a1', [
+  await writeLog(thread.id, 'a1', [
     ['turn.started', { text: 'edit it' }],
     ['tool.start', { id: 'c1', kind: 'edit', title: 'Edit a.ts', status: 'in_progress' }],
     ...Array.from({ length: 40 }, (_, i) => [

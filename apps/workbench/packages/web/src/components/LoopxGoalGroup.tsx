@@ -21,7 +21,10 @@ export function LoopxGoalGroup({ token, thread, goal, attention, onChanged, thre
   const [read, setRead] = useState<GoalBarRead | null>(null);
   const [expanded, setExpanded] = useState(initiallyExpanded);
   useEffect(() => { setExpanded(initiallyExpanded); }, [thread.id, info?.goalId, initiallyExpanded]);
-  useEffect(() => { onExpandedChange?.(thread.id, expanded); }, [thread.id, expanded, onExpandedChange]);
+  const toggleExpanded = (next: boolean) => {
+    setExpanded(next);
+    onExpandedChange?.(thread.id, next);
+  };
   const [revision, setRevision] = useState(0);
   // A scoped effect rejects late reads from a previous conversation or lifecycle refresh.
   useEffect(() => {
@@ -64,9 +67,9 @@ export function LoopxGoalGroup({ token, thread, goal, attention, onChanged, thre
       {read?.freshness === 'unavailable' && <p className="loopx-group-note" role="status">{t('loopx.goal.stateUnavailable')}</p>}
       <div className="overview-goal-actions">
         {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={changed} />}
-        <button type="button" className="overview-more loopx-group-open" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
+        <button type="button" className="overview-more loopx-group-open" aria-expanded={expanded} onClick={() => toggleExpanded(!expanded)}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
       </div>
-      {expanded && <GoalDetails key={info.goalId} token={token} goalId={info.goalId} goal={goal} threads={threads} refreshKey={revision} onBrowseFiles={onBrowseFiles} onOpenConversation={() => setExpanded(false)} section={initiallyExpanded ? section : null} reportId={initiallyExpanded ? reportId : null} onChanged={changed} />}
+      {expanded && <GoalDetails key={info.goalId} token={token} goalId={info.goalId} goal={goal} threads={threads} refreshKey={revision} onBrowseFiles={onBrowseFiles} onOpenConversation={() => toggleExpanded(false)} section={expanded ? section : null} reportId={expanded ? reportId : null} onChanged={changed} />}
     </div>}
   </section>;
 }

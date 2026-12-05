@@ -73,3 +73,71 @@ export function hasGoalConversations(goals: Pick<LoopxGoal, 'goalId'>[], threads
   const ids = new Set(goals.map(goal => goal.goalId));
   return threadSummaries(threads, null).some(thread => thread.goal && ids.has(thread.goal.goalId));
 }
+
+export interface GoalDetailFocusState {
+  threadId: string | null;
+  goalId: string | null;
+  section?: GoalSection | null;
+  reportId?: string | null;
+  seq?: number;
+}
+
+export interface GoalDetailsExpandedState {
+  threadId: string;
+  expanded: boolean;
+  focusSeq?: number;
+}
+
+function goalFocusMatches(opts: {
+  threadId: string;
+  goalId: string;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): boolean {
+  return (
+    (opts.focusMatchesHost ?? true) &&
+    opts.focus?.threadId === opts.threadId &&
+    opts.focus?.goalId === opts.goalId
+  );
+}
+
+/** Explicit section deep links apply only to the matched host, conversation, and Goal. */
+export function resolveGoalDetailsSection(opts: {
+  threadId: string;
+  goalId: string;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): GoalSection | null {
+  return goalFocusMatches(opts) ? (opts.focus?.section ?? null) : null;
+}
+
+/** Explicit report deep links apply only to the matched host, conversation, and Goal. */
+export function resolveGoalDetailsReportId(opts: {
+  threadId: string;
+  goalId: string;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): string | null {
+  return goalFocusMatches(opts) ? (opts.focus?.reportId ?? null) : null;
+}
+
+/** Explicit Goal navigation overrides a prior remembered collapse once, while allowing later manual collapses. */
+export function resolveGoalDetailsExpanded(opts: {
+  threadId: string;
+  goalId: string;
+  detailAll?: boolean;
+  remembered: GoalDetailsExpandedState | null;
+  focus: GoalDetailFocusState | null;
+  focusMatchesHost?: boolean;
+}): boolean {
+  if (opts.detailAll) return true;
+  const focusMatches = goalFocusMatches(opts);
+  const focusSeq = opts.focus?.seq ?? 0;
+  if (
+    opts.remembered?.threadId === opts.threadId &&
+    (!focusMatches || (opts.remembered.focusSeq ?? 0) >= focusSeq)
+  ) {
+    return opts.remembered.expanded;
+  }
+  return focusMatches;
+}
