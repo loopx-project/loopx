@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -271,12 +273,13 @@ def resolve_routed_lark_inbox_config(
 
 def _scan_routed_inbox_matches(
     project: str | Path, config_path: str | Path, message_id: str
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, int]:
     if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
-        return [str(config_path)], 1
+        return [str(config_path)], 1, 0
     _, routes = _collector_routes(project=project, config_path=config_path)
     matches: list[str] = []
     available = 0
+    unreadable = 0
     for route in routes:
         inbox_path = route["inbox"].get("inbox_path")
         if inbox_path is None:
@@ -285,14 +288,30 @@ def _scan_routed_inbox_matches(
             # instead of raising on a None path.
             continue
         available += 1
-        if (inbox_path / f"{message_id}.json").is_file():
-            matches.append(str(route["event_inbox_config_ref"]))
-    return matches, available
+        candidate = inbox_path / f"{message_id}.json"
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unreadable += 1
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unreadable += 1
+            continue
+        try:
+            with candidate.open("rb"):
+                pass
+        except OSError:
+            unreadable += 1
+            continue
+        matches.append(str(route["event_inbox_config_ref"]))
+    return matches, available, unreadable
 
 
 def _message_inbox_configs(project: str | Path, config_path: str | Path, message_id: str) -> list[str]:
-    matches, _ = _scan_routed_inbox_matches(project, config_path, message_id)
-    return matches
+    matches, _, unreadable = _scan_routed_inbox_matches(project, config_path, message_id)
+    return [] if unreadable else matches
 
 
 def read_routed_material_review(*, project: str | Path, config_path: str | Path,
@@ -301,7 +320,10 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
     if route_key is None:
-        matches, available = _scan_routed_inbox_matches(project, config_path, message)
+        matches, available, unreadable = _scan_routed_inbox_matches(project, config_path, message)
+        if unreadable:
+            return {"ok": False, "schema_version": "lark_material_review_readback_v0",
+                    "status": "readback_unavailable", "write_performed": False}
         if len(matches) != 1:
             status = (
                 "ambiguous_route" if matches
