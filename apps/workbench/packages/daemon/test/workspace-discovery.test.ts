@@ -21,6 +21,11 @@ test('workspace discovery intersects Core write grants with local candidates', a
   mkdirSync(writable);
   mkdirSync(unknown);
   symlinkSync(writable, alias);
+  const nested = join(writable, 'registered');
+  const inactive = join(writable, 'inactive');
+  const launch = join(writable, 'launch');
+  const readOnlyNested = join(readonlyChild, 'registered');
+  for (const path of [nested, inactive, launch, readOnlyNested]) mkdirSync(path);
   const projects = [
     { goal_workspace_ref: workspaceRef(writable), grant: 'workspace_write' },
     { goal_workspace_ref: workspaceRef(checkout), grant: 'workspace_read' },
@@ -36,6 +41,14 @@ test('workspace discovery intersects Core write grants with local candidates', a
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const core = new URL('http://127.0.0.1:' + (server.address() as AddressInfo).port);
-  const cli = { command: [], cwd: root };
-  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [unknown, homedir(), alias, writable, parent, readonlyChild]), [writable]);
+  const goals = [
+    { repo: nested, status: 'active' }, { repo: inactive, status: 'inactive' },
+    { repo: readOnlyNested, status: 'active' }, { repo: unknown, status: 'active' },
+  ];
+  const cli = {
+    command: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify({ ok: true, goals }), '--'],
+    registry: join(root, 'registry.json'), cwd: root,
+  };
+  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [launch]), [nested]);
+  assert.deepEqual(await discoverWorkbenchRoots(cli, core, checkout, [unknown, homedir(), alias, writable, parent, readonlyChild]), [nested, writable]);
 });
