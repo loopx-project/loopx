@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Sequence
@@ -930,8 +931,9 @@ def test_cursor_fails_closed_when_provider_binding_changes(tmp_path: Path) -> No
         _catch_up(project, config, PageRunner([]), execute=True)
 
 
+@pytest.mark.parametrize("stored_route", ["requirements-a", "other-route"])
 def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
-    tmp_path: Path,
+    tmp_path: Path, stored_route: str,
 ) -> None:
     project, config = _project(tmp_path)
     ingest_routed_lark_event_inbox(
@@ -949,6 +951,10 @@ def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
         ],
         execute=True,
     )
+    snapshot = project / ".loopx/inbox/requirements-a/om_edited.json"
+    original = json.loads(snapshot.read_text())
+    original["route_key"] = stored_route
+    snapshot.write_text(json.dumps(original))
     runner = PageRunner(
         [
             {
@@ -966,6 +972,14 @@ def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
     assert receipt["status"] == "group_history_inbox_readback_failed"
     assert receipt["cursor_state_mutated"] is False
     assert receipt["readback"]["verified"] is False  # type: ignore[index]
+    if stored_route == "requirements-a":
+        digest = hashlib.sha256(b"om_edited").hexdigest()[:24]
+        assert receipt["readback"]["conflicting_message_ref"] == f"sha256:{digest}"
+    else:
+        assert "conflicting_message_ref" not in receipt["readback"]
+    assert json.loads(snapshot.read_text()) == original
+    public = json.dumps(receipt)
+    assert all(value not in public for value in ("om_edited", "old content", "new content"))
     assert not (project / ".loopx" / "inbox" / ".history").exists()
 
 
