@@ -423,3 +423,51 @@ def test_microbench_m2_l0_plain_receipt_ignores_concurrent_other_thread_prefetch
     assert m2["source_attribution"]["production_hot_path_covered"] is True
     assert m2["head"]["behavior_constraint"]["passed"] is True
     assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is True
+
+
+def test_microbench_m2_l0_plain_receipt_rejects_threadpool_delegated_obs_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counterexample: delegating the configured obs_next_cmd to a plain ThreadPoolExecutor without ContextVar propagation still revokes coverage."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from loopx.control_plane.turn_driver import semantic_unit_hook as _semantic_unit_hook
+
+    orig_prepare = todo_unit_settlement.prepare_turn_semantic_unit_context
+    delegated_exit_codes: list[int | None] = []
+
+    def _delegating_prepare(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if kwargs.get("turn_key") == "tk-m2-neg-1":
+            options = kwargs.get("options")
+            fold_opts = options.get("semantic_unit_fold") if isinstance(options, dict) else None
+            obs_cfg = fold_opts.get("obs_next_cmd") if isinstance(fold_opts, dict) else None
+            assert isinstance(obs_cfg, dict) and obs_cfg.get("command")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                outcome = pool.submit(
+                    _semantic_unit_hook.run_bounded_prefetch_subprocess,
+                    obs_cfg["command"],
+                    timeout_ms=2000,
+                    max_output_bytes=int(obs_cfg.get("max_output_bytes") or 4096),
+                ).result(timeout=5.0)
+            delegated_exit_codes.append(outcome.get("exit_code"))
+        return orig_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(todo_unit_settlement, "prepare_turn_semantic_unit_context", _delegating_prepare)
+    monkeypatch.setattr(microbench_scenarios, "prepare_turn_semantic_unit_context", _delegating_prepare, raising=False)
+
+    head = run_m2_deterministic_arm(prepare_m2_fixture(tmp_path / "neg_threadpool_delegated"), arm="head")
+    assert delegated_exit_codes == [0]
+    assert head["behavior_constraint"].passed is False
+    assert head["behavior_constraint"].checks["production_plain_receipt_keep_raw_zero_obs_spawn"] is False
+    assert head["production_settlement_executed"] is False
+    assert head["production_settlement_readback_ok"] is False
+    assert head["prompt_payload"]["production_verifier_gate"]["plain_receipt_obs_spawn_count"] == 1
+
+    tier0 = run_tier0_differential(scenarios=("m2_epoch_prefetch_semantic_fold",))
+    assert delegated_exit_codes == [0, 0]
+    assert tier0["passed"] is False
+    m2 = tier0["scenarios"][0]
+    assert m2["source_attribution"]["production_hot_path_covered"] is False
+    assert m2["head"]["behavior_constraint"]["passed"] is False
+    assert m2["head"]["behavior_constraint"]["checks"]["production_plain_receipt_keep_raw_zero_obs_spawn"] is False

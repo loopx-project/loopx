@@ -1240,13 +1240,40 @@ def run_m2_deterministic_arm(
     expected_neg_turn2_items = [copy.deepcopy(neg_todo1_item), copy.deepcopy(neg_todo2_item)]
     obs_spawn_count = 0
     spy_token = f"m2-neg-{uuid.uuid4().hex}"
+    neg_obs_argv = [str(part) for part in neg_obs_cmd["command"]]
+    neg_fixture_root_str = str(fixture.root)
+    neg_fixture_root_resolved = str(fixture.root.resolve())
+    neg_raw_path_str = str(raw_path)
+    neg_raw_path_resolved = str(raw_path.resolve())
+
+    def _obs_call_belongs_to_neg_arm(call_args: tuple[Any, ...], call_kwargs: dict[str, Any]) -> bool:
+        if _OBS_SPY_ACTIVE_TOKEN.get() == spy_token:
+            return True
+        argv = call_args[0] if call_args else call_kwargs.get("argv") or call_kwargs.get("command")
+        if isinstance(argv, (list, tuple)):
+            argv_strs = [str(part) for part in argv]
+            if argv_strs == neg_obs_argv or any(
+                neg_fixture_root_str in part
+                or neg_fixture_root_resolved in part
+                or neg_raw_path_str in part
+                or neg_raw_path_resolved in part
+                for part in argv_strs
+            ):
+                return True
+        cwd = call_kwargs.get("cwd")
+        if cwd is not None:
+            cwd_str = str(cwd)
+            if neg_fixture_root_str in cwd_str or neg_fixture_root_resolved in cwd_str:
+                return True
+        return False
+
     with _OBS_SPY_LOCK:
         orig_hook_run_prefetch = _semantic_unit_hook.run_bounded_prefetch_subprocess
         orig_epoch_run_prefetch = _epoch_prefetch.run_bounded_prefetch_subprocess
 
         def _spy_run_prefetch(*args: Any, **kwargs: Any) -> Any:
             nonlocal obs_spawn_count
-            if _OBS_SPY_ACTIVE_TOKEN.get() == spy_token:
+            if _obs_call_belongs_to_neg_arm(args, kwargs):
                 obs_spawn_count += 1
             return orig_hook_run_prefetch(*args, **kwargs)
 
