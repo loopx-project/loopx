@@ -16,6 +16,8 @@ from tests.control_plane.test_quota_settlement_cli import (
     TODO_ID,
     _append_newly_due_monitor,
     _classification_count,
+    _initialize_fixture_authority,
+    _initialize_git_checkout,
     _projected_cli_args,
     _run_cli,
     _spend_run_count,
@@ -209,6 +211,79 @@ def test_receipt_bound_advancement_allows_one_auxiliary_due_monitor_receipt(
     assert final_guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
         TODO_ID
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_open_advancement_after_auxiliary_monitor_retains_original_lease(
+    tmp_path: Path, provider: str,
+) -> None:
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_git_checkout(project)
+    leases = [
+        {
+            "schema_version": "task_lease_v0",
+            "goal_id": GOAL_ID,
+            "todo_id": task,
+            "owner": AGENT_ID,
+            "write_scopes": [],
+            "status": "active",
+            "idempotency_key": key,
+            "version": 3,
+            "lease_epoch": 2,
+            "acquired_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        for task, key in ((TODO_ID, "primary-execution"), (DUE_MONITOR_TODO_ID, "monitor-execution"))
+    ]
+    _initialize_fixture_authority(
+        project, runtime, provider=provider, handoff_mode="hard_lease", leases=leases[:1],
+    )
+    turn = "turn-open-primary-with-auxiliary-monitor"
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", turn)
+    guard = ("quota", "should-run", "--codex-app", *binding,
+             "--available-capability", "network", "--available-capability", "external_evidence_poll")
+    rc, first = _run_cli(registry, runtime, *guard)
+    assert rc == 0 and first["normal_delivery_allowed"], first
+    identity = first["heartbeat_receipt"]["settlement_identity"]
+    assert identity["todo_id"] == TODO_ID
+    assert first["execution_preparation"]["lease_proof"] == {
+        "idempotency_key": "primary-execution", "expected_version": 3,
+    }
+    _append_newly_due_monitor(project, watch_only=True)
+    _advance_monitor_fixture(project, runtime, handoff_mode="hard_lease", leases=leases)
+    rc, admitted = _run_cli(registry, runtime, *guard)
+    assert rc == 0, admitted
+    command = admitted["interaction_contract"]["cli_channel"]["auxiliary_monitor_poll"]["command"]
+    poll_args = list(_projected_cli_args(command, turn_instance_id=turn))
+    poll_args[poll_args.index("--result-hash") + 1] = "independent-observation"
+    rc, poll = _run_cli(registry, runtime, *poll_args)
+    assert rc == 0 and poll["todo_id"] == DUE_MONITOR_TODO_ID, poll
+    resume = poll["settlement_resume"]
+    assert resume["identity"] == identity
+    assert resume["grants_new_delivery"] is False
+    assert _spend_run_count(runtime) == 0
+
+    step = resume["next_step"]
+    assert step["kind"] == "durable_writeback"
+    for name in ("command_template", "semantic_closeout_command_template"):
+        assert "--task-lease-idempotency-key=primary-execution" in step[name]
+        assert "--task-lease-expected-version 3" in step[name]
+
+    substitutions = {"<validated_progress>": "fixture_delivery_validated",
+                     "<scale>": "single_surface", "<outcome>": "outcome_progress"}
+    args = tuple(substitutions.get(arg, arg) for arg in _projected_cli_args(
+        step["command_template"], turn_instance_id=turn))
+    flags = ("--delivery-workspace-path", str(project), "--no-global-sync", "--suppress-external-sinks")
+    foreign = tuple(arg.replace("primary-execution", "monitor-execution") for arg in args)
+    rc, denied = _run_cli(registry, runtime, *foreign, *flags, cwd=project)
+    assert rc == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
+    assert not denied["appended"] and _spend_run_count(runtime) == 0
+    rc, settled = _run_cli(registry, runtime, *args, *flags, cwd=project)
+    assert rc == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    rc, replay = _run_cli(registry, runtime, *args, *flags, cwd=project)
+    assert rc == 0 and replay["idempotent_replay"], replay
+    assert _classification_count(runtime, "quota_monitor_poll") == 1
+    assert _spend_run_count(runtime) == 1
 
 
 @pytest.mark.parametrize(
