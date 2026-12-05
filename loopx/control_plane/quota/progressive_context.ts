@@ -214,7 +214,8 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
   const writeback = reusableWritebackPrecondition(context);
   const fields = [...exactFields, ...(writeback ? [writeback] : [])];
   const workPath: Path = ["interaction_contract", "agent_channel", "work_context"];
-  const work = jsonObject(at(context, workPath));
+  const interaction = jsonObject(context.interaction_contract), channel = jsonObject(interaction?.agent_channel);
+  const work = jsonObject(channel?.work_context);
   const base = [...workPath, "sources"];
   const sources = work?.sources;
   if (!Array.isArray(sources)) return fields;
@@ -255,9 +256,32 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
         && typeof jsonObject(content.current)?.instructions === "string")
       return [{path: [...path, "current", "instructions"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
     if (source?.source !== "goal_acceptance") return [];
+    const acceptanceFields: ReusableReadField[] = [];
+    const identity = interaction && readySettlementIdentity(context, interaction, jsonObject(at(context, SETTLEMENT_PLAN_PATH)));
+    const identityAgent = jsonObject(context.agent_identity)?.agent_id;
+    const agent = context.agent_id ?? identityAgent;
+    const authority = content.source_authority;
+    const route = [context.registry, context.runtime_root, context.goal_id, agent, authority, source.command];
+    // Only the already observed instructions can carry forward. The current
+    // acceptance, adoption, source status and any outstanding read stay current.
+    if (identity && context.ok === true && context.should_run === true
+        && jsonObject(interaction?.user_channel)?.action_required === false
+        && context.goal_id === identity.goal_id && agent === identity.agent_id
+        && (identityAgent === undefined || identityAgent === agent)
+        && route.every((part): part is string => typeof part === "string" && part.length > 0)
+        && source.ordering === "before_work" && typeof source.reason === "string"
+        && content.ok !== false && content.status === "loaded" && content.read_complete !== false
+        && content.decision_read_from_provider === true && content.legacy_fallback_used === false
+        && sources.filter(row => jsonObject(row)?.source === "goal_acceptance").length === 1
+        && Array.isArray(channel?.required_reads) && !channel.required_reads.some(row =>
+          jsonObject(row)?.source === "goal_acceptance" || jsonObject(row)?.command === source.command)) {
+      acceptanceFields.push({path: [...base, i, "reason"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        sourceIdentity: JSON.stringify([...route, context.goal_ref ?? null])});
+    }
     const outcomesPath = [...path, "goal_acceptance_contract", "outcome_requirements", "outcomes"];
     const outcomes = at(context, outcomesPath);
-    return Array.isArray(outcomes) ? outcomes.flatMap((value, index) => {
+    if (!Array.isArray(outcomes)) return acceptanceFields;
+    return [...acceptanceFields, ...outcomes.flatMap((value, index) => {
       const outcome = jsonObject(value), path = [...outcomesPath, index];
       if (typeof outcome?.id !== "string") return [];
       const fields = [{path, freshKeys: ["id", "revision"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];
@@ -280,7 +304,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
         });
       }
       return fields;
-    }) : [];
+    })];
   })];
 }
 
