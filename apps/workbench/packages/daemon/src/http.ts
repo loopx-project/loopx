@@ -1079,6 +1079,8 @@ export function createHttpServer(deps: HttpDeps): Server {
         tasks: deps.stewardLedger.dispatch.listTasks({
           status: status || null,
           planId: url.searchParams.get('planId'),
+          goalId: url.searchParams.get('goalId'),
+          parentThreadId: url.searchParams.get('parentThreadId'),
           limit,
         }),
       });
@@ -1120,6 +1122,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         agent: typeof body.agent === 'string' ? body.agent : undefined,
         model: typeof body.model === 'string' ? body.model : null,
         effort: typeof body.effort === 'string' ? body.effort : null,
+        permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
         workspace: body.workspace,
         ownerStep: body.ownerStep ?? null,
         requireApproval: body.requireApproval === true,
@@ -1128,6 +1131,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         expectedLastTurnId: body.expectedLastTurnId,
         queue: body.queue === true,
         returnRoute: body.returnRoute ?? null,
+        clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
       }));
     }
 
@@ -1150,10 +1154,16 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'GET' && path === '/api/steward/surface') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward surface unavailable');
       const core = deps.coreUrl ?? deps.loopx?.coreEndpoint;
+      const goalId = url.searchParams.get('goalId');
+      const parentThreadId = url.searchParams.get('parentThreadId');
       return sendJson(
         res,
         200,
-        await deps.stewardLedger.inbox.surface(core !== undefined ? { coreUrl: core } : {}),
+        await deps.stewardLedger.inbox.surface({
+          ...(core !== undefined ? { coreUrl: core } : {}),
+          ...(goalId ? { goalId } : {}),
+          ...(parentThreadId ? { parentThreadId } : {}),
+        }),
       );
     }
 

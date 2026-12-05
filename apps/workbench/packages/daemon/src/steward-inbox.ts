@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
 import { coreJson } from './adapters/loopx/core.js';
+import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
@@ -441,6 +442,7 @@ export interface StewardInboxDeps {
   manager: ThreadManager;
   dispatch: StewardDispatchService;
   supervision?: StewardSupervisionService;
+  loopx?: LoopxService;
   coreUrl?: URL | null;
 }
 
@@ -448,6 +450,8 @@ export interface StewardSurfaceOptions {
   nowMs?: number;
   coreUrl?: URL | null;
   timeoutMs?: number;
+  goalId?: string | null;
+  parentThreadId?: string | null;
 }
 
 /**
@@ -658,7 +662,12 @@ export class StewardInboxService {
     return row ? rowToConcern(row) : null;
   }
 
-  listConcerns(opts: { status?: StewardConcernStatus | null; unacknowledgedOnly?: boolean; limit?: number } = {}): StewardConcernRecord[] {
+  listConcerns(opts: {
+    status?: StewardConcernStatus | null;
+    unacknowledgedOnly?: boolean;
+    threadIds?: ReadonlySet<string> | null;
+    limit?: number;
+  } = {}): StewardConcernRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const where: string[] = [];
     const args: Array<string | number> = [];
@@ -668,6 +677,12 @@ export class StewardInboxService {
     }
     if (opts.unacknowledgedOnly) {
       where.push('acknowledged_at IS NULL');
+    }
+    if (opts.threadIds) {
+      const ids = [...opts.threadIds];
+      if (ids.length === 0) return [];
+      where.push(`target_thread_id IN (${ids.map(() => '?').join(', ')})`);
+      args.push(...ids);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.deps.store.db
@@ -793,35 +808,66 @@ export class StewardInboxService {
     return row ? rowToFollowup(row) : null;
   }
 
-  listFollowups(opts: { status?: StewardFollowupStatus | null; limit?: number; nowMs?: number } = {}): StewardFollowupRecord[] {
+  listFollowups(opts: {
+    status?: StewardFollowupStatus | null;
+    threadIds?: ReadonlySet<string> | null;
+    limit?: number;
+    nowMs?: number;
+  } = {}): StewardFollowupRecord[] {
     this.promoteDueFollowups(opts.nowMs);
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    const rows = opts.status
-      ? (this.deps.store.db
-          .prepare(`SELECT * FROM steward_followups WHERE status = ? ORDER BY due_at ASC, rowid ASC LIMIT ?`)
-          .all(opts.status, limit) as unknown as FollowupRow[])
-      : (this.deps.store.db
-          .prepare(`SELECT * FROM steward_followups WHERE status != 'cancelled' ORDER BY due_at ASC, rowid ASC LIMIT ?`)
-          .all(limit) as unknown as FollowupRow[]);
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts.status) {
+      where.push('status = ?');
+      args.push(opts.status);
+    } else {
+      where.push(`status != 'cancelled'`);
+    }
+    if (opts.threadIds) {
+      const ids = [...opts.threadIds];
+      if (ids.length === 0) return [];
+      where.push(`thread_id IN (${ids.map(() => '?').join(', ')})`);
+      args.push(...ids);
+    }
+    const rows = this.deps.store.db
+      .prepare(`SELECT * FROM steward_followups WHERE ${where.join(' AND ')} ORDER BY due_at ASC, rowid ASC LIMIT ?`)
+      .all(...args, limit) as unknown as FollowupRow[];
     return rows.map(rowToFollowup);
   }
 
-  private listActiveFollowups(limit = 100): StewardFollowupRecord[] {
+  private listActiveFollowups(limit = 100, threadIds?: ReadonlySet<string> | null): StewardFollowupRecord[] {
+    const where = [`status IN ('due', 'scheduled')`];
+    const args: Array<string | number> = [];
+    if (threadIds) {
+      const ids = [...threadIds];
+      if (ids.length === 0) return [];
+      where.push(`thread_id IN (${ids.map(() => '?').join(', ')})`);
+      args.push(...ids);
+    }
     const rows = this.deps.store.db
       .prepare(
         `SELECT * FROM steward_followups
-         WHERE status IN ('due', 'scheduled')
+         WHERE ${where.join(' AND ')}
          ORDER BY CASE status WHEN 'due' THEN 0 ELSE 1 END, due_at ASC, rowid ASC
          LIMIT ?`,
       )
-      .all(limit) as unknown as FollowupRow[];
+      .all(...args, limit) as unknown as FollowupRow[];
     return rows.map(rowToFollowup);
   }
 
-  private countDueFollowups(): number {
+  private countDueFollowups(threadIds?: ReadonlySet<string> | null): number {
+    const where = [`status = 'due'`];
+    const args: string[] = [];
+    if (threadIds) {
+      const ids = [...threadIds];
+      if (ids.length === 0) return 0;
+      where.push(`thread_id IN (${ids.map(() => '?').join(', ')})`);
+      args.push(...ids);
+    }
     const row = this.deps.store.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM steward_followups WHERE status = 'due'`)
-      .get() as { cnt: number } | undefined;
+      .prepare(`SELECT COUNT(*) AS cnt FROM steward_followups WHERE ${where.join(' AND ')}`)
+      .get(...args) as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
 
@@ -885,15 +931,46 @@ export class StewardInboxService {
     const nowMs = opts.nowMs ?? Date.now();
     const effectiveCoreUrl = opts.coreUrl !== undefined ? opts.coreUrl : (this.deps.coreUrl ?? null);
     const timeoutMs = opts.timeoutMs ?? DEFAULT_CORE_ACTIONS_TIMEOUT_MS;
+    const scope = this.deps.dispatch.resolveMainScope({
+      goalId: opts.goalId,
+      parentThreadId: opts.parentThreadId,
+    });
+    const scopedGoalId = scope.goalId;
+    const scopedParentThreadId = scope.parentThreadId;
+    const scoped = scope.scoped;
 
     this.promoteDueFollowups(nowMs);
     const nowIso = new Date(nowMs).toISOString();
     const inlineCards: StewardInlineCard[] = [];
 
     const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs);
-    inlineCards.push(...coreResult.cards);
+    const coreCards = scoped
+      ? coreResult.cards.filter((card) => scopedGoalId !== null && card.goalId === scopedGoalId)
+      : coreResult.cards;
+    const coreHealth: StewardSurfaceSourceHealth =
+      coreResult.health.status === 'ok'
+        ? { status: 'ok', itemCount: coreCards.length }
+        : coreResult.health;
+    inlineCards.push(...coreCards);
 
-    const allTasks = this.deps.dispatch.listTasks({ limit: 200 });
+    const allTasks = scoped
+      ? this.deps.dispatch.listTasks({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId, limit: 200 })
+      : this.deps.dispatch.listTasks({ limit: 200 });
+    // Compute ownership sets from untruncated SQL + LoopX bindings (includes bound Goal thread(s) themselves + all owned child threads).
+    const scopedTaskIds = scoped
+      ? this.deps.dispatch.scopeTaskIds({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId })
+      : new Set<string>(allTasks.map((t) => t.id));
+    const scopedThreadIds = scoped
+      ? this.deps.dispatch.scopeThreadIds({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId })
+      : new Set<string>();
+    if (scoped) {
+      if (scopedParentThreadId) scopedThreadIds.add(scopedParentThreadId);
+      if (scopedGoalId && this.deps.loopx) {
+        for (const boundThreadId of this.deps.loopx.bindings.threadsOf(scopedGoalId)) {
+          scopedThreadIds.add(boundThreadId);
+        }
+      }
+    }
     const pendingPlans = new Map<string, StewardTaskRecord[]>();
     const taskByThread = new Map<string, StewardTaskRecord>();
     for (const task of allTasks) {
@@ -930,8 +1007,9 @@ export class StewardInboxService {
       });
     }
 
-    // 2. Live thread permission approvals across all Workbench threads
+    // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set)
     for (const approval of this.deps.manager.listPendingApprovals()) {
+      if (scoped && !scopedThreadIds.has(approval.threadId)) continue;
       const thread = this.deps.store.getThread(approval.threadId);
       inlineCards.push({
         id: `approval:${approval.approvalId}`,
@@ -946,6 +1024,7 @@ export class StewardInboxService {
 
     // 3. Live thread user questions / plan prompts
     for (const pending of this.deps.manager.inputs.listPending()) {
+      if (scoped && !scopedThreadIds.has(pending.threadId)) continue;
       const thread = this.deps.store.getThread(pending.threadId);
       inlineCards.push({
         id: `input:${pending.inputId}`,
@@ -960,9 +1039,15 @@ export class StewardInboxService {
       });
     }
 
-    // 4. Unacknowledged reported concerns (filtered in SQL before LIMIT so history cannot crowd out receipts)
-    const openConcerns = this.listConcerns({ status: 'open', limit: 100 });
-    const reportedConcerns = this.listConcerns({ status: 'reported', unacknowledgedOnly: true, limit: 50 });
+    // 4. Unacknowledged reported concerns (filtered by ownership in SQL BEFORE LIMIT so other matters cannot crowd out receipts)
+    const threadFilter = scoped ? scopedThreadIds : null;
+    const openConcerns = this.listConcerns({ status: 'open', threadIds: threadFilter, limit: 100 });
+    const reportedConcerns = this.listConcerns({
+      status: 'reported',
+      unacknowledgedOnly: true,
+      threadIds: threadFilter,
+      limit: 50,
+    });
     for (const concern of reportedConcerns) {
       inlineCards.push({
         id: `concern:${concern.id}`,
@@ -976,10 +1061,10 @@ export class StewardInboxService {
       });
     }
 
-    // 5. Due follow-ups (filtered by status = 'due' in SQL before LIMIT so fired history cannot hide due cards)
-    const dueFollowups = this.listFollowups({ status: 'due', limit: 100, nowMs });
-    const dueFollowupsCount = this.countDueFollowups();
-    const followups = this.listActiveFollowups(100);
+    // 5. Due follow-ups (filtered by ownership and status='due' in SQL BEFORE LIMIT)
+    const dueFollowups = this.listFollowups({ status: 'due', threadIds: threadFilter, limit: 100, nowMs });
+    const dueFollowupsCount = this.countDueFollowups(threadFilter);
+    const followups = this.listActiveFollowups(100, threadFilter);
     for (const fu of dueFollowups) {
       inlineCards.push({
         id: `followup:${fu.id}`,
@@ -998,6 +1083,7 @@ export class StewardInboxService {
     const scheduledRetryByThread = new Map<string, { retryCount: number; nextRetryAt: string }>();
     if (this.deps.supervision) {
       for (const q of this.deps.supervision.getPendingFreeTextQuestions()) {
+        if (scoped && !scopedThreadIds.has(q.threadId)) continue;
         supervisionThreadsInNeedsYou.add(q.threadId);
         inlineCards.push({
           id: q.id,
@@ -1012,6 +1098,7 @@ export class StewardInboxService {
         });
       }
       for (const alert of this.deps.supervision.getActiveAlerts()) {
+        if (scoped && !scopedThreadIds.has(alert.threadId)) continue;
         supervisionThreadsInNeedsYou.add(alert.threadId);
         inlineCards.push({
           id: alert.id,
@@ -1027,6 +1114,7 @@ export class StewardInboxService {
         });
       }
       for (const esc of this.deps.supervision.getEscalatedReviews()) {
+        if (scoped && !scopedTaskIds.has(esc.taskId) && !(esc.threadId && scopedThreadIds.has(esc.threadId))) continue;
         escalatedTaskIds.add(esc.taskId);
         if (esc.threadId) supervisionThreadsInNeedsYou.add(esc.threadId);
         inlineCards.push({
@@ -1044,6 +1132,7 @@ export class StewardInboxService {
         });
       }
       for (const retry of this.deps.supervision.status().scheduledRetries) {
+        if (scoped && !scopedThreadIds.has(retry.threadId)) continue;
         scheduledRetryByThread.set(retry.threadId, {
           retryCount: retry.retryCount,
           nextRetryAt: retry.nextRetryAt,
@@ -1117,6 +1206,7 @@ export class StewardInboxService {
     }
 
     for (const thread of this.deps.manager.listThreads({ archived: false })) {
+      if (scoped && !scopedThreadIds.has(thread.id)) continue;
       if (seenThreads.has(thread.id)) continue;
       if (thread.waiting || supervisionThreadsInNeedsYou.has(thread.id)) continue; // Already surfaced in inlineCards
       const linked = taskByThread.get(thread.id) ?? null;
@@ -1170,14 +1260,14 @@ export class StewardInboxService {
       supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
       counts: {
         needsYou: inlineCards.length,
-        coreActions: coreResult.cards.length,
+        coreActions: coreCards.length,
         inProgress: inProgress.length,
         stewardReviewing: stewardReviewing.length,
         openConcerns: openConcerns.length,
         dueFollowups: dueFollowupsCount,
       },
       sources: {
-        coreActions: coreResult.health,
+        coreActions: coreHealth,
       },
       inlineCards,
       inProgress,

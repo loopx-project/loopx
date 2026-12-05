@@ -673,7 +673,7 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onOpenReport }: {
+export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onOpenReport, onChanged }: {
   token: string | undefined;
   goalId: string;
   /** Bump to reload the rows after a write. */
@@ -684,6 +684,8 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   renderActions?: (task: Task) => ReactNode;
   /** Open a periodic report review inside GoalReports. */
   onOpenReport?: (todoId: string) => void;
+  /** Called after any todo creation or mutation succeeds so parent summaries refresh. */
+  onChanged?: () => void;
 }) {
   const [localRefresh, setLocalRefresh] = useState(0);
   const effectiveRefresh = refreshKey + localRefresh;
@@ -734,7 +736,10 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
   // "N more" only when nothing narrows the view: a filter hides rows on purpose, and the note would blame the core.
   const more = (g: TaskGroup, kind: 'open' | 'done') => filtered ? 0 : sumHidden(g, kind);
 
-  const triggerReload = () => setLocalRefresh(n => n + 1);
+  const triggerReload = () => {
+    setLocalRefresh(n => n + 1);
+    onChanged?.();
+  };
 
   const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
     setCardMutation({

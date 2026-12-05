@@ -181,6 +181,7 @@ async function main(): Promise<void> {
   });
   const stewardSocketServer = stewardServer(stewardLedger);
   if (!await listenPrivate(stewardSocketServer, stewardLedger.socketPath)) throw new Error('Steward socket is already in use');
+  manager.mainConversationEnv = (threadId) => stewardLedger.mainConversationEnvironment(threadId);
   // Extensions start after recovery, scheduling and collaboration, and before anything is served,
   // so the first thing they hear is a machine that is ready.
   const extensions = new ExtensionHost({
