@@ -21,6 +21,25 @@ function lookback(value: unknown): number {
   if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) throw new HttpError(400, `days must be 1–${MAX_DAYS}`);
   return days;
 }
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+function dayParts(now: Date): { day: string; year: number; month: number; date: number } {
+  const year = now.getFullYear(), month = now.getMonth() + 1, date = now.getDate();
+  return { day: `${year}-${pad2(month)}-${pad2(date)}`, year, month, date };
+}
+function parseSummaryDay(value: unknown): { day: string; year: number; month: number; date: number } | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') throw new HttpError(400, 'day must be YYYY-MM-DD');
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) throw new HttpError(400, 'day must be YYYY-MM-DD');
+  const year = Number(match[1]), month = Number(match[2]), date = Number(match[3]);
+  const check = new Date(Date.UTC(year, month - 1, date));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() + 1 !== month || check.getUTCDate() !== date) {
+    throw new HttpError(400, 'day must be a valid calendar date');
+  }
+  return { day: `${match[1]}-${match[2]}-${match[3]}`, year, month, date };
+}
 
 /**
  * What the plan page's button sends: only the `loochat` commands put together. Protocol text for the
@@ -95,18 +114,20 @@ export class SummaryService {
 
   async start(input: Record<string, unknown>) {
     const days = lookback(input.days);
+    const requestedDay = parseSummaryDay(input.day);
     const current = this.status();
     if (current.running && current.threadId) return this.manager.threadView(current.threadId);
     const text = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() && [...value].length <= 100 ? value.trim() : fallback;
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const now = new Date(), month = now.getMonth() + 1, day = now.getDate();
-    const date = `${pad(month)}-${pad(day)}`;
+    const now = new Date();
+    const targetDay = requestedDay ?? dayParts(now);
+    const month = targetDay.month, day = targetDay.date;
+    const date = `${pad2(month)}-${pad2(day)}`;
     const defaultHeading = `${date} 今日 TODO`;
     const heading = text(input.heading, defaultHeading), title = text(input.title, heading);
     const dailyHeadings = [defaultHeading, `${date} Today's TODO`, `${date} 今日の TODO`,
       `今日 TODO ${month}-${day}`, `Today's TODO ${month}/${day}`, `今日の TODO ${month}/${day}`];
-    const daily = input.dailyParent === true || dailyHeadings.includes(heading)
-      ? { day: `${now.getFullYear()}-${date}`, heading }
+    const daily = input.dailyParent === true || requestedDay !== undefined || dailyHeadings.includes(heading)
+      ? { day: targetDay.day, heading }
       : undefined;
     const settings = await this.personal.resolvedSettings(), adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
     if (!settings.directory || !adapter) throw new HttpError(409, 'personal agent is not configured');
@@ -119,7 +140,8 @@ export class SummaryService {
       // manual items that happen to share a daily heading stay untouched.
       const legacySummaries = this.store.legacySummaryThreadIds();
       if (!legacySummaries.size) return undefined;
-      const start = dayStart(0, now), end = dayStart(-1, now);
+      const targetRef = new Date(targetDay.year, targetDay.month - 1, targetDay.date);
+      const start = dayStart(0, targetRef), end = dayStart(-1, targetRef);
       const legacy = this.store.listTodos().filter(todo => {
         if (todo.parentId || todo.owner !== 'me' || todo.proposed) return false;
         if (todo.createdAt < start || todo.createdAt >= end) return false;

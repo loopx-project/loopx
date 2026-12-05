@@ -1189,6 +1189,68 @@ test('first daily summary keeps same-name manual items and their user notes inde
   } finally { await h.close(); }
 });
 
+test('daily summaries bind by the plan page local YYYY-MM-DD day across UTC/Shanghai midnight while preserving default daemon day and rejecting invalid dates', async () => {
+  const savedTz = process.env.TZ;
+  const RealDate = globalThis.Date;
+  let nowIso = '2026-12-04T15:50:00.000Z';
+  class MockDate extends RealDate {
+    constructor(...args: unknown[]) {
+      if (args.length === 0) super(nowIso);
+      else if (args.length === 1) super(args[0] as string | number | Date);
+      else super(...(args as [number, number, ...number[]]));
+    }
+    static override now(): number { return RealDate.parse(nowIso); }
+  }
+  process.env.TZ = 'UTC';
+  globalThis.Date = MockDate as DateConstructor;
+  const h = await setup();
+  try {
+    const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Midnight cross-tz work' });
+    await h.manager.startTurn(work.id, { text: 'Midnight cross-tz work' });
+    await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+    const start = async (input: Record<string, unknown>) => {
+      const response = await h.api('/api/todos/summary', 'POST', input);
+      assert.equal(response.status, 201, response.status === 201 ? undefined : await response.text());
+      const thread = await response.json();
+      await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+      return thread;
+    };
+
+    // Shanghai 23:59 (UTC 15:59 on 2026-12-04)
+    nowIso = '2026-12-04T15:59:00.000Z';
+    await start({ days: 1, title: '总结今天', heading: '12-04 今日 TODO', dailyParent: true, day: '2026-12-04' });
+    const day1Parent = h.store.summaryParent('2026-12-04');
+    assert.ok(day1Parent);
+    assert.equal(day1Parent.text, '12-04 今日 TODO');
+
+    // Shanghai 00:01 on 2026-12-05 (UTC 16:01 is STILL 2026-12-04 in UTC!)
+    nowIso = '2026-12-04T16:01:00.000Z';
+    await start({ days: 1, title: '总结今天', heading: '12-05 今日 TODO', dailyParent: true, day: '2026-12-05' });
+    const day2Parent = h.store.summaryParent('2026-12-05');
+    assert.ok(day2Parent);
+    assert.equal(day2Parent.text, '12-05 今日 TODO');
+    assert.notEqual(day2Parent.id, day1Parent.id);
+
+    const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [day1Parent.id, day2Parent.id].sort());
+
+    // Direct daemon caller omitting `day` uses the daemon's UTC calendar day (2026-12-04) and reuses day1Parent.
+    await start({ days: 1 });
+    assert.deepEqual(roots().map(todo => todo.id).sort(), [day1Parent.id, day2Parent.id].sort());
+
+    for (const badDay of ['12-05', '2026-02-30', 1205]) {
+      const bad = await h.api('/api/todos/summary', 'POST', { days: 1, day: badDay });
+      assert.equal(bad.status, 400);
+    }
+  } finally {
+    await h.close();
+    globalThis.Date = RealDate;
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+  }
+});
+
 test('subscription CLI and API validate kinds/refs, deduplicate, cap at twenty and let explicit unsubscribe win', async () => {
   const h = await setup(); try {
     const text = h.file('subscriptions.txt', 'Track a topic');

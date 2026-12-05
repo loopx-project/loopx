@@ -2014,9 +2014,9 @@ export class Api {
   delegateTodo(id: string, cwd?: string): Promise<Thread> { return this.request('POST', `/api/todos/${id}/delegate`, { cwd }); }
   /** The latest "summarize recent days" run on the plan page. */
   todoSummary(): Promise<TodoSummaryStatus> { return this.request('GET', '/api/todos/summary'); }
-  /** Starts a plan summary. The heading is the display text for a new daily parent. */
-  summarizeTodos(days: number, title: string, heading: string): Promise<Thread> {
-    return this.request('POST', '/api/todos/summary', { days, title, heading, dailyParent: true });
+  /** Starts a plan summary. The heading is the display text for a new daily parent, and `day` binds it to the caller's YYYY-MM-DD local date. */
+  summarizeTodos(days: number, title: string, heading: string, day?: string): Promise<Thread> {
+    return this.request('POST', '/api/todos/summary', { days, title, heading, dailyParent: true, ...(day ? { day } : {}) });
   }
   wishCount(): Promise<{ count: number }> { return this.request('GET', '/api/wishes?summary=true'); }
   wishes(): Promise<Wish[]> { return this.request('GET', '/api/wishes'); }
