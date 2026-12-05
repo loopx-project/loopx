@@ -883,7 +883,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
   }
   const boundReader = operation === "receiver_read" && params.turn_instance_id != null && !conversation;
-  const includeReturns = params.request_id == null && !nativeCursor;
+  // Attention request cursors advance only the request pages. Peer results
+  // are offered on the opening page and continued by their own cursor above.
+  const includeReturns = params.request_id == null && !nativeCursor
+    && (params.attention_only !== true || params.cursor == null);
   const returns = includeReturns ? await collectReturns(source,
     boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
