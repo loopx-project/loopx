@@ -66,6 +66,49 @@ test('Claude gateway discovery preserves the gateway catalog and order while hid
   ]);
 });
 
+test('Claude gateway labels retain source prefixes without changing routing, order or capabilities', async t => {
+  const gateway = await modelGateway();
+  t.after(() => gateway.close());
+  const configDir = mkdtempSync(join(tmpdir(), 'loochat-gateway-labels-'));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  gateway.state.models = [
+    { id: 'bridge/GLM-5.4', display_name: 'GLM-5.4', capabilities: { effort: { low: { supported: true } }, image_input: { supported: false } } },
+    { id: 'code/GLM-5.4', display_name: 'GLM-5.4' },
+    { id: 'relay/opensource/deepseek-flash', display_name: 'DeepSeek Flash' },
+    { id: 'auto/GLM-5.4', display_name: 'GLM-5.4' },
+    { id: 'native-model', display_name: 'Native model' },
+    { id: 'vendor/no-name' },
+    { id: 'vendor/blank-name', display_name: '  ' },
+    { id: 'vendor/raw-name', display_name: 'vendor/raw-name' },
+    { id: 'vendor/pretty-name', display_name: 'vendor / Pretty name' },
+    { id: 'vendor/model-with-slash', display_name: 'Model / variant' },
+    { id: 'ferry/custom', display_name: 'Ferry custom' },
+  ];
+  writeFileSync(join(configDir, 'settings.json'), JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: gateway.url, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1' },
+    model: 'bridge/GLM-5.4',
+  }));
+  const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
+    CLAUDE_CONFIG_DIR: configDir, FERRY_HOME: configDir, LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test',
+  });
+  const models = await adapter.models();
+  assert.deepEqual(models.map(m => m.id), gateway.state.models.filter(m => !m.id.startsWith('auto/')).map(m => m.id));
+  assert.deepEqual(models.map(m => m.label), [
+    'bridge / GLM-5.4', 'code / GLM-5.4', 'relay / DeepSeek Flash', 'Native model',
+    'vendor/no-name', 'vendor/blank-name', 'vendor/raw-name', 'vendor / Pretty name', 'vendor / Model / variant', 'ferry / Ferry custom',
+  ]);
+  assert.equal(models.at(-1)?.loadError, true, 'source prefixes are added after Ferry metadata matching');
+  assert.equal(models.at(-1)?.queuePosition, null);
+  assert.equal(models[0].isDefault, true);
+  assert.deepEqual(models[0].efforts, ['low']);
+  assert.equal(models[0].images, false);
+  assert.equal(models[1].efforts, undefined);
+  assert.equal(await adapter.models(), models, 'label decoration does not change discovery caching');
+  gateway.state.models[0].display_name = 'Renamed GLM';
+  assert.equal((await adapter.models(true))[0].label, 'bridge / Renamed GLM');
+  assert.ok(gateway.state.requests.every(r => r.path.startsWith('/v1/models')), 'labels require catalog reads only, never inference');
+});
+
 test('Claude gateway failures stay visible and are retried instead of caching an empty or native-only list', async t => {
   const gateway = await modelGateway();
   t.after(() => gateway.close());

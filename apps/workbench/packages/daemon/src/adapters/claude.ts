@@ -112,6 +112,14 @@ async function gatewayModels(url: string, headers: Record<string, string>, env: 
       if (queue) model.queueObservedAt = queue.at;
     }
   }
+  // Decorate only after metadata matching: Ferry enrichment uses the gateway's original label.
+  for (const model of models) {
+    const slash = model.id.indexOf('/');
+    if (slash <= 0) continue;
+    const source = model.id.slice(0, slash);
+    if (model.label.startsWith(`${source}/`) || model.label.startsWith(`${source} / `)) continue;
+    model.label = `${source} / ${model.label}`;
+  }
   return models;
 }
 
