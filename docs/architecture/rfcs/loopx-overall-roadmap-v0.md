@@ -231,6 +231,24 @@ should converge into the existing typed coordination owner, while provider
 authentication/addressing/reactions remain in its extension. Product-facing TS
 migration follows whole working journeys, not leaf-RPC counts or a rewrite gate.
 
+Under [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) (`P0-1`,
+recorded in [Session and Quota Fabric v0](session-and-quota-fabric-v0.md)), local
+interaction converges on `apps/workbench` (absorbing `apps/presentation/dashboard`
+governance and research views across six `F1`–`F6` slices before `C2`/`C4` HTTP and
+desktop slimming) while `loopx-core` retains single-writer authority. The
+[digital-worker Workbench, frontend convergence, and Feishu collaboration roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
+tracks six human–agent interaction scenarios (dual-lane chat + governed Turn, mid-run
+`Stop`/`Steer`/`Queue`, multi-role 3-tier group binding, busy concurrent `0-Token Fork -> Merge`,
+Controller async HTML reports, and progressive local-to-Goal promotion) and five end-to-end
+verification paths across [native Feishu bridge onboarding](../../integrations/feishu-native-bridge.md)
+([#9899](https://github.com/loopx-project/loopx/pull/9899)), multi-`loop` workspace isolation
+([#10072](https://github.com/loopx-project/loopx/pull/10072)) plus flat ordinary-group
+three-point collaboration and dual-mention deduplication, shared-context foreground
+chat plus governed `native_turn` / `continuous_monitor` / `/stop` execution on one
+`(Goal, Agent)` conversation, isolated-origin async HTML report review plus read-only
+`Explore` multi-arm comparison, and zero-copy migration of existing local sessions
+and attached Goals without claiming unmerged candidate PRs as active `main` behavior.
+
 ### Relationship to Existing Documents
 
 - This is the product, engineering, research and adoption roadmap. Section 2 defines S1–S13 streams; Section 3 defines G0–G5 portfolio milestones; Section 4 maps every RFC; Sections 5–6 detail the multi-Agent core path; Section 8 preserves the focused audit.
@@ -707,7 +725,7 @@ subsystem was not performed. Section 8 records the focused audit.
 | RFC | Stream | Current boundary | Next slice / acceptance |
 | --- | --- | --- | --- |
 | [Complete State Recovery and Controlled Reactivation v0](complete-state-recovery-v0.md) | S2/S10 | Accepted; backup create, configuration-only isolated recovery, and bounded M1 `backup-state verify` + packaged Settings/Capability Center inert File/SQLite audit (`execution_authority_granted=false`, v0 held) exist; M2 capture consistency and M3 reactivation do not | M2: capture-consistency and byte/quiescent-checkpoint invariants; M3: recover one packaged local File/SQLite Goal, continue unfinished work, and record recovered/lost work, human cost, holds, owner reuse, and zero protected duplicate operations |
-| [Composable State Machines and Recovery Verification v0](composable-state-machines-recovery-verification-v0.md) | S2/S3/S10 | Design only; local conformance is reusable evidence | P1: one typed boundary, then ownership/writeback/settlement fault sequences and conditional progress; production entrypoint and real-backend evidence |
+| [Verify Tree: Layered Verification for Semantic State Machines and System Evolution v0](verify-tree-v0.md) | S2/S3/S10 | Design only; local conformance is reusable evidence | P1: one typed boundary, then ownership/writeback/settlement fault sequences and conditional progress; production entrypoint and real-backend evidence |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.md) | S2 | Accepted; core implemented, adoption continues | P0: reuse effect/recovery, cover R1 partial commits; retain domain-local replan ACK |
 | [Controller / Executor and Unified Work Contract](controller-executor-unified-contract-v0.md) | S2/S4/S6/S7/S11 | Design only; schema cutover and dual-session behavior unimplemented | P1: C1–C9 converge one contract, exact differential context, role binding, shared lifecycle and benchmark/App adoption; require independent outcomes and complete costs before default promotion |
 | [Recoverable History Working Sets and Context Policy Extensions v0](history-working-set-context-policy-v0.md) | S2/S4/S6/S8/S11 | Proposal only; #8450 details T02, with no history policy or plugin port shipped | Coordinate with active C1; qualify one final model-input consumer and same-capture recovery, then source-bound optional history views, extension lifecycle and matched outcome/complete-cost (including control-plane tax) evidence before promotion |

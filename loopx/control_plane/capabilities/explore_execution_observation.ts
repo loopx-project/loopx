@@ -10,7 +10,11 @@ import {isExploreEvidenceRef} from "./explore_evidence_ref.ts";
 
 export const EXPLORE_EXECUTION_OBSERVATION_SCHEMA = "explore_execution_observation_v0";
 
-export type ExploreExecutionObservation = JsonObject & {verification_evidence?: CandidateVerificationEvidence};
+export type ExploreExecutionObservation = JsonObject & {
+  candidate_sha256: string; input_revision: string; planned_method_id: string; executed_method_id: string;
+  change_reason: string | null; result_ref?: string; exit_code?: number | null;
+  verification_evidence?: CandidateVerificationEvidence;
+};
 
 export function normalizeExploreExecutionObservation(params: JsonObject): ExploreExecutionObservation {
   const row = requireJsonObject(params.observation, "execution observation");

@@ -29,8 +29,27 @@ function fixture(t: TestContext) {
     store = new Store(directory);
   };
   reopen();
-  return { get store() { assert.ok(store); return store; }, database, reopen };
+  return { get store() { assert.ok(store); return store; }, directory, database, reopen };
 }
+
+test('Router receipt transitions preserve pending Workers and independent review counts', t => {
+  const { store, directory } = fixture(t);
+  const keys = ['cancelled-queue', 'withdrawn-proposal', 'interrupted-turn'];
+  const disposition: SignalDisposition = { outcome: 'unconfirmed', pending: true, matterIds: ['held', 'waiting'],
+    workerStates: [{ matterId: 'held', state: 'unconfirmed' }, { matterId: 'waiting', state: 'queued' }] };
+  for (const key of keys) store.insertSignal(key, {}, disposition, at, 'router-scope');
+  store.routerSignals.record(keys, 'router', 'queue-id', 'queued', directory);
+  store.routerSignals.withdraw([keys[0]], 'router', directory, 'queue-id');
+  store.routerSignals.record(keys.slice(1), 'router', 'turn-id', 'started', directory);
+  assert.equal(store.listSignals({ pending: true }).length, 3);
+  store.routerSignals.saveProposal(keys[1], 'proposal', 'original');
+  store.routerSignals.withdrewProposal('proposal');
+  store.routerSignals.markInterrupted('router', 'turn-id');
+  assert.equal(store.listSignals({ pending: true }).length, 3);
+  assert.deepEqual([...store.unconfirmedWorkerCounts()], [['held', 3]]);
+  assert.deepEqual(store.listSignals({ unconfirmed: true }).map(signal => signal.key), [keys[2]]);
+  assert.equal(store.unconfirmedSignalCount(), 1);
+});
 
 test('signals deduplicate, persist updated destinations, query matters and prune after ninety days', () => {
   const directory = mkdtempSync(join(tmpdir(), 'loochat-signals-'));

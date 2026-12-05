@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
 import { startDaemon, api } from '../harness.mjs';
 
-const firstText = 'journey-first-answer';
-const secondText = 'journey-second-answer';
+const firstText = 'journey-first-request';
+const secondText = 'journey-second-request';
+const firstAnswer = 'Initial result recorded.';
+const retryAnswer = 'Retried result recorded.';
 const self = fileURLToPath(import.meta.url);
 const fakeCodex = fileURLToPath(new URL('../../daemon/test/fixtures/fake-codex.mjs', import.meta.url));
 
@@ -18,7 +20,9 @@ if (process.argv[2] === '--model') {
   const marker = process.argv[3];
   // A new native session gets a new id; only thread/resume can keep the old id.
   const model = spawn(process.execPath, [fakeCodex, ...process.argv.slice(4)], {
-    stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, FAKE_CODEX_THREAD: `journey-session-${process.pid}` },
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, FAKE_CODEX_THREAD: `journey-session-${process.pid}`,
+      FAKE_CODEX_FINAL_REPLY: existsSync(marker) ? retryAnswer : firstAnswer },
   });
   model.stdout.pipe(process.stdout);
   const lines = createInterface({ input: process.stdin });
@@ -41,7 +45,9 @@ if (process.argv[2] === '--model') {
   for (const key of Object.keys(process.env)) if (/^(LOOCHAT_|CALLI_|RAH_|LIMI_|ANTHROPIC_|CLAUDE_CODE_)/.test(key)) delete process.env[key];
   const dataDir = join(options.root, 'workbench');
   mkdirSync(dataDir);
+  const rpcLog = join(dataDir, 'model-rpc.jsonl');
   const env = {
+    FAKE_CODEX_RPC_LOG: rpcLog,
     HOME: options.home, CODEX_HOME: join(options.home, '.codex'),
     LOOCHAT_DATA_DIR: dataDir, LOOCHAT_SOCKET: join(dataDir, 'daemon.sock'),
     LOOCHAT_WORKDIRS: options.project, LOOCHAT_ENV_FILE: join(options.root, 'no-env-file'),
@@ -96,7 +102,7 @@ if (process.argv[2] === '--model') {
     assert.equal(core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0].id, goalId);
     const history = () => json(`/api/threads/${threadId}/history`);
     const first = await until(history, (value) => done(value, firstTurn));
-    assert.equal(answer(first, firstTurn).split(firstText).length - 1, 1);
+    assert.equal(answer(first, firstTurn), firstAnswer);
     const session = await json(`/api/threads/${threadId}`);
     assert.ok(session.agentSessionId);
     assert.equal(session.loopx.goalId, goalId);
@@ -113,11 +119,11 @@ if (process.argv[2] === '--model') {
     const retained = await json(`/api/threads/${threadId}`);
     assert.equal(retained.agentSessionId, session.agentSessionId);
     assert.deepEqual(retained.loopx, session.loopx);
-    assert.ok(answer(await history(), firstTurn).includes(firstText));
+    assert.equal(answer(await history(), firstTurn), firstAnswer);
     const retry = await json(`/api/threads/${threadId}/turns`, { text: secondText }, 202);
     assert.notEqual(retry.turnId, second.turnId);
     const retried = await until(history, (value) => done(value, retry.turnId));
-    assert.equal(answer(retried, retry.turnId).split(secondText).length - 1, 1);
+    assert.equal(answer(retried, retry.turnId), retryAnswer);
     // A second restart proves the retry's completed result is durable as well.
     await daemon.stop(); daemon = null;
     daemon = await startDaemon(env);
@@ -126,7 +132,8 @@ if (process.argv[2] === '--model') {
     assert.equal(answer(final, retry.turnId), answer(retried, retry.turnId));
     assert.equal(answer(final, second.turnId), '');
     assert.deepEqual(final.events.filter((event) => event.type === 'turn.started').map((event) => event.turnId), [firstTurn, second.turnId, retry.turnId]);
-    assert.equal(final.events.filter((event) => event.type === 'turn.done').length, 3);
+    assert.deepEqual(final.events.filter(event => event.type === 'turn.done').map(event => [event.turnId, event.data.stopReason]),
+      [[firstTurn, 'end_turn'], [second.turnId, 'cancelled'], [retry.turnId, 'end_turn']]);
     assert.equal(final.hasOlder, false);
     assert.equal(new Set(final.events.map((event) => event.seq)).size, final.events.length);
     const threads = await json('/api/threads');
@@ -138,6 +145,23 @@ if (process.argv[2] === '--model') {
     assert.equal(state.freshness, 'fresh');
     assert.equal(state.binding.goalId, goalId);
     assert.equal(state.state.goalId, goalId);
+    // Plan against the registered Goal agent from the restored Chat binding.
+    // A read-only preview on the managed route must not start another model turn.
+    const plan = core('turn', 'plan', '--goal-id', state.binding.goalId, '--agent-id', state.binding.goalAgentId,
+      '--host', 'codex-cli', '--execution-mode', 'isolated-headless', '--scheduler-owner', 'outer_controller');
+    assert.equal(plan.work_contract.goal_id, goalId);
+    assert.equal(plan.work_contract.agent_identity.agent_id, 'codex');
+    assert.equal(plan.work_contract.agent_identity.registered, true);
+    assert.equal(plan.route.selected_todo.claimed_by, state.binding.goalAgentId);
+    assert.equal(plan.boundary.read_only, true);
+    assert.deepEqual(plan.effects, { host_invoked: false, state_written: false, scheduler_acknowledged: false, quota_spent: false });
+    // Check dispatch at the model boundary as well: history can coalesce repeated events.
+    const starts = readFileSync(rpcLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      .filter(message => message.method === 'turn/start');
+    assert.deepEqual(starts.map(message => message.params.threadId), Array(3).fill(session.agentSessionId));
+    for (const [index, request] of [firstText, secondText, secondText].entries()) {
+      assert.ok(starts[index].params.input.some(part => part.type === 'text' && part.text.includes(request)));
+    }
     const finalGoal = core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0];
     assert.equal(finalGoal.id, goalId);
     assert.equal(finalGoal.registry_member, true);

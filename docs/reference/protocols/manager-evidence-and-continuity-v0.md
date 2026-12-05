@@ -620,6 +620,32 @@ origin correlation. A delivered request remains deduplicated after worker
 acknowledgment and service restart. Full three-Goal live acceptance remains open.
 
 
+### Worker results returned to Lark
+
+Each newly published result stores `provider_delivery_id`, derived from its
+immutable request ID and result key. The Lark inbox return uses it when
+building its provider idempotency key, including the per-part keys for a split
+post. Replaying a historical result without this field retains its original
+key and allows verification against its saved receipt. Keep the matching
+reader available for in-flight deliveries during a rollback.
+
+The return verifies the selected chat and placement as well as the content.
+For a source-thread reply, an explicit parent must match the captured source
+message, and an explicit root must agree with its thread root. A readback
+that omits those IDs can establish thread membership through the native
+thread metadata and root readback. An unavailable locator or insufficient
+verification evidence must not be recorded as delivered.
+
+For a single text return, the Lark sender checks the Core dispatch checkpoint
+just before its POST and again before retrying a lost response with the same
+provider key. Exact dispatch requires the current revision, matching admission
+token and a clock inside the half-open admission interval. A provider receipt
+from an already dispatched request can still be recorded after the interval
+when the checkpoint remains current. A provider exception after dispatch with
+no locator leaves the effect unverified. A known refusal before any write can
+be retried through a fresh admission. An expired legacy-format exact admission
+with no locator remains ambiguous after restart.
+
 ### Lark receipt feedback
 
 After a routed manager message is durably captured, the synchronous ingress

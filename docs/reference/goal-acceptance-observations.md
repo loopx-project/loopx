@@ -410,15 +410,27 @@ commitment. With a retained outcome, `{"outcome_id":"...","scope":{"kind":"goal"
 uses the original requirement descriptions and needs no placeholder Todo.
 The outcome ID binds the receipt to that outcome. A standalone Goal check
 reports on the Goal as a whole. An unmet configured check cannot be satisfied
-by an Agent's self-review or local Todo completion. The outcome remains available to ordinary replanning when its
-linked work ends; permission, Stop, real blockers and the host's finite budget
-still govern execution. A scope declaration itself never runs a checker.
+by an Agent's self-review or local Todo completion. Unmet requirements return to
+replanning when the linked advancement work ends. A Todo that changes to another
+class retains its identity and status in the outcome. Only current advancement
+Todos can cover the remaining work. If every remaining advancement Todo is blocked or
+deferred, review which requirements can proceed independently. This also applies
+when open linked work awaits another Todo or a monitor change and its independent
+successor work has ended. The stored open status is preserved. A review bound
+to the current outcome and work evidence can retain a necessary wait. Changed
+evidence requires a fresh review. The host Todo read also checks pending PR
+conditions against recorded merge evidence. It selects independent available work
+first and resumes the gated Todo when its matching PR is observed. Permission, Stop and budget still govern execution. A scope declaration itself never runs a checker.
 
 `goal` 只验收整个 Goal，不给局部 Todo 加执行或完成门禁，`bindings` 必须为空。
 它适用于跨任务的独立验收承诺，可直接引用既有成果要求，无需占位 Todo。
 `outcome_id` 将检查回执绑定到对应成果。独立的 Goal 检查报告整个 Goal 的验证结果。
-局部任务完成或 Agent 自评不能替代已配置检查；未满足的成果在工作结束后仍进入
-原有重规划流程。权限、Stop、真实阻塞及宿主有限预算继续生效。
+关联推进任务结束或全部转为监控等其他类别时，未满足的要求进入重规划。关联记录
+保留任务的当前状态和变更后的类别。若剩余关联推进任务均被阻塞或延期，需核对
+哪些要求仍可独立推进。开放任务等待另一项任务完成或监控变化、其独立后续工作已结束时，
+也需复核。原任务仍保持开放。复核当前成果与任务证据后可以保留必要等待，依据变化后需重新判断。
+宿主读取任务时会核对 PR 合并凭证。独立任务可先执行，对应 PR 的合并凭证到达后再恢复受限任务。
+已配置的检查仍需独立验收，权限、Stop 和预算继续生效。
 
 Legacy persisted documents without `scope` retain their Goal-wide behavior and
 original digest. Reading or upgrading does not narrow them. A fresh configuration
@@ -494,6 +506,10 @@ action. A dirty or mismatched delivery worktree is diagnosed as a workspace
 failure, not as a stale owner association. Commands, output, local paths and
 arbitrary runner summaries are not projected. Retry under the same Turn and
 current lease after repairing the indicated execution context.
+
+`loopx delegation read` and `wait` return the same failure detail when a fresh
+check rejects an accepted delegation's artifacts. Use the reported criterion
+and validator status to recheck the original delegation.
 
 Terminal observations, including `no_followup`, do not change the work digest:
 finishing a task must not stale the binding that just admitted its completion.
@@ -805,6 +821,9 @@ claim、lease/fence、权限和后续工作要求。既有验证回执或已确�
 `goal_acceptance_validation_failure_v0`：验收项 ID、脱敏的验证状态、可得的退出码和有界
 下一步动作。工作区不干净或不匹配会明确归类为工作区失败，而非所有者关联过期；命令、输出、
 本地路径和执行器任意摘要不会投影。修复执行环境后沿原 Turn 和当前 lease 重试。
+
+`loopx delegation read` 和 `wait` 重新校验已验收的委派成果时，校验失败会返回同一结构。
+根据报告的验收项与验证状态，检查原委派的成果。
 
 终态观察不会让刚完成的任务关联过期。对既有 v0 绑定，若差异仅来自可校验的完成验证命令
 修订历史追加、后继任务链接追加，或此前不存在的 `resume_when` 调度条件新增，读出会比对

@@ -292,6 +292,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
                 "command": "loopx resolve-peer-route",
                 "purpose": "Resolve an existing peer to one exact host route before sending work.",
             },
+            {
+                "command": "loopx lark-bridge",
+                "purpose": "List and manage native Feishu/Lark connections through the running Chat service.",
+            },
             {"command": "loopx lark-kanban", "purpose": "Project LoopX state into a Feishu/Lark Base board."},
             {
                 "command": "loopx presentation",
@@ -568,6 +572,9 @@ def build_command_reference_payload(*, available_commands: Collection[str] | Non
         "summary": "Grouped LoopX command reference for operators and contributors.",
         "groups": groups,
         "more": more,
+        "features": {
+            "codex_controller_session_readback": available_commands is None or "turn" in available_commands,
+        },
     }
 
 

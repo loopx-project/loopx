@@ -43,6 +43,11 @@ const localDate = (at: Date, tz?: string | null) => {
   const p = zonedParts(at, tz);
   return `${p.year}-${pad(p.month)}-${pad(p.date)}`;
 };
+/** Compact month-day prefix for auto-created thread titles so the date stays visible in narrow sidebars. */
+const shortDate = (at: Date, tz?: string | null) => {
+  const p = zonedParts(at, tz);
+  return `${pad(p.month)}-${pad(p.date)}`;
+};
 /** Local minute identity: two fires in one minute are one fire, whatever the clock does between ticks. */
 const minuteKey = (at: Date, tz?: string | null) => {
   const p = zonedParts(at, tz);
@@ -243,7 +248,7 @@ export class Scheduler {
       const adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
       if (!adapter || !settings.agent) throw new HttpError(503, 'personal agent unavailable');
       const thread = await this.manager.createThread({ agent: settings.agent, cwd: settings.directory,
-        title: `盘点 · ${localDate(new Date())}`, permissionMode: adapter.capabilities.defaultPermissionMode,
+        title: `${shortDate(new Date())} 盘点`, permissionMode: adapter.capabilities.defaultPermissionMode,
         ...(settings.model ? { model: settings.model } : {}) });
       threadId = thread.id;
       await this.manager.startTurn(thread.id, { text: review.prompt(), scheduled: true, review: true }, undefined, false, undefined, turnId => {
@@ -362,7 +367,7 @@ export class Scheduler {
         const thread = await this.manager.createThread({
           agent: s.agent,
           cwd: s.cwd,
-          title: `${s.name} · ${localDate(at, s.timezone)}`,
+          title: `${shortDate(at, s.timezone)} ${s.name}`,
           permissionMode: s.permissionMode,
           schedule: { id: s.id, name: s.name },
         });

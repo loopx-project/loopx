@@ -180,6 +180,16 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 认证、寻址、反应和消息限制保留在扩展。产品 TS 重构按完整用户路径推进，
 不能变成逐字段 RPC 增长或全量重写前置条件。
 
+在 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852)（`P0-1`，见
+[L0 会话与额度底座 RFC](session-and-quota-fabric-v0.zh-CN.md)）单栈收敛方向下，本地交互统一收敛至
+`apps/workbench`（分 `F1`–`F6` 六模块吸收旧 `apps/presentation/dashboard` 治理与研究视图，随后推进 `C2`/`C4` 服务与桌面壳瘦身），同时保持 `loopx-core` 的单写者权威。
+[数字员工工作台、前端底座融合与飞书协作全景路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
+串联六种核心“人 × Agent”交互场景（双轨闲聊+受管 Turn、`Stop`/`Steer`/`Queue` 运行中干预、多角色入群三级通道绑定、忙时并发 `0-Token Fork -> Merge`、Controller 异步 HTML 战报与渐进式托管升级）与五条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
+（[#9899](https://github.com/loopx-project/loopx/pull/9899)）、单仓多 `loop` 目标（[#10072](https://github.com/loopx-project/loopx/pull/10072)）与普通群默认主群平铺三点静默发声及双 `@` 防重、
+同一 `(Goal, Agent)` 原会话上的日常对话与受管 `native_turn`／`continuous_monitor`／`/stop` 闭环、
+独立 Origin 异步 HTML 战报审阅与只读 `Explore` 多臂实验对比，
+以及既有本机会话与 Attached Goal 的零拷贝迁入，并严格区分已合入基线与在审候选 PR。
+
 ## 2. 全领域工作流：目标、缺口与执行切片
 
 优先级定义：P0 是当前用户旅程的正确性/连续性阻塞；P1 是可重复交付与协作基础；P2 是有证据后扩展规模、场景或采用；P3 保持设计、等待需求触发。优先级表示工作选择，不覆盖安全门槛或既有运行 quota。负责方指模块/能力 owner，不预先指定某个模型或个人。
@@ -531,7 +541,7 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | RFC | 工作流 | 当前边界 | 下一切片 / 验收要求 |
 | --- | --- | --- | --- |
 | [完整状态恢复与受控重新激活 v0](complete-state-recovery-v0.zh-CN.md) | S2/S10 | 已接受；备份创建、仅配置的隔离恢复，以及有界 M1 `backup-state verify` + 打包 Settings/Capability Center 只读 File/SQLite 审计（`execution_authority_granted=false`，v0 仍保持 hold）已存在；M2 捕获一致性与 M3 受控重新激活尚不存在 | M2：捕获一致性及字节流／静默 checkpoint 不变量；M3：恢复一个 packaged local 文件／SQLite Goal、继续未完成工作，并记录找回／丢失工作、人工成本、hold、owner 复用及零受保护重复 operation |
-| [可组合状态机与恢复验证 v0](composable-state-machines-recovery-verification-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
+| [Verify Tree：面向语义状态机与系统演化的分层验证（v0）](verify-tree-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md) | S2 | Accepted；核心已实现，继续采用 | P0：复用 effect/recovery，先补 R1 部分提交反例，保持 replan ACK domain-local |
 | [Controller / Executor 与统一工作契约](controller-executor-unified-contract-v0.zh-CN.md) | S2/S4/S6/S7/S11 | 仅设计；schema cutover 与双会话未实现 | P1：C1–C9 收敛统一契约、精确差分、角色绑定、共享生命周期与 benchmark/App 采用；独立成果和完整成本先于默认提升 |
 | [可回读历史工作集与上下文策略扩展 v0](history-working-set-context-policy-v0.zh-CN.md) | S2/S4/S6/S8/S11 | 仅提案；#8450 细化 T02，尚未交付历史策略或插件端口 | 与在审 C1 协调；先验证一个最终模型输入消费者与同 capture 恢复，再验证来源绑定的可选历史视图、扩展生命周期及含控制面税在内的可比成果/完整成本，之后才评审推广 |

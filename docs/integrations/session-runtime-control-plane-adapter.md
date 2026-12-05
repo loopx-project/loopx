@@ -38,6 +38,56 @@ progress, recovery entry points, and collaboration views. LoopX should
 explain why a card exists, whether it may run, which gate blocks it, and how it
 recovers after approval; it should not become the default end-user console.
 
+## Recovering an external dispatch (GH-C35 design)
+
+A worker appends a record and exits before its caller receives the prompt reply.
+Sending the prompt again would append a second record. Conversely, a restored
+session can say “completed” even if the record belongs to an earlier attempt.
+The proposed adapter keeps the original [Turn](../reference/protocols/loopx-turn-v0.md)
+open for reconciliation. Its next operation is a read.
+
+| Observation | Adapter decision | LoopX owner |
+| --- | --- | --- |
+| Admitted request and planned effect | Bind the selected host, session and dispatch attempt to the original Turn before sending work. | TurnEnvelope supplies the allowed work and effect scope. |
+| Session restored, history replayed, tool reports completion, or prompt reply arrives | Use these facts to locate the original dispatch. They do not establish that its planned effect committed. | Keep the original journal and selection. |
+| Effect owner confirms the original operation | Check the owner, Turn, attempt and session binding. Supply a typed candidate for that operation. | Independently validate the requested postcondition, then use the existing writeback and spend sequence. |
+| Receipt missing, stale or ambiguous | Surface the original Turn and the missing evidence for inspection. Leave its external effect unknown. | No replacement dispatch or debit. A retry needs its own admission and an established safe effect boundary. |
+| Journal already committed | Read the existing receipt. | No further host call, writeback or spend. |
+
+An explicit failed-Turn retry can invoke the adapter again. Before sending
+a prompt, look up the original dispatch binding for this Turn. If it exists,
+read its receipt only. A missing receipt leaves the original effect unknown,
+even when the Turn driver has admitted a repair attempt.
+
+For a real connector the dispatch binding must survive adapter restart outside
+the model-controlled workspace. The receipt source must identify the particular
+planned effect and be trustworthy independently of agent-authored text. A host
+with several planned effects needs evidence covering each one before reporting
+completion. Keep raw session handles, transcripts, credentials and billing in
+their owning systems. Recovery does not change host permissions.
+
+The existing external worker already checks original wake evidence, Pi gates
+visible continuation, and TraeX returns a typed candidate to the Turn driver.
+Keep those ownership boundaries when adding another transport. In ACP v1,
+[`session/load`](https://agentclientprotocol.com/protocol/v1/session-setup)
+replays history; it supplies no durable per-effect receipt. An ACP host without
+an independent receipt source can support read-only recovery only.
+
+**Executable qualification.** Run
+`python -m pytest -q tests/test_external_host_recovery.py`. The synthetic peer
+appends on every prompt, including duplicates. After a real stdio disconnect,
+a second peer serves the same session history. Only the fixture supplies an
+out-of-band receipt for the single planned append. A clean reply and a matching
+receipt after reconnect each reach settlement once. A prompt reply or replay
+alone, another Turn, attempt or session, and a matching receipt with incorrect output all
+leave the Turn unsettled. Re-reading the journal never appends again. With only history replay available,
+an explicit retry invokes the adapter twice in total but sends one prompt,
+appends one record and spends zero slots. The smoke
+uses the real ACP client, Turn executor and journal, with counting callbacks
+for writeback and quota. It qualifies transport loss while the adapter remains
+alive. A real host still needs to demonstrate crash-durable dispatch binding,
+receipt provenance and recovery under its own permissions before activation.
+
 ## Core Principle
 
 ### Managed Codex home ownership (implemented)

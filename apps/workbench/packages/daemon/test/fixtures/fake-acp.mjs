@@ -523,6 +523,36 @@ rl.on('line', (line) => {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
+      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
+      if (mainDispatchMatch) {
+        const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
+        const binDir = process.env.LOOCHAT_BIN_DIR;
+        const cliArgs = [
+          join(binDir || '', 'loochat'),
+          'main-dispatch',
+          '--agent', targetAgent.trim(),
+          '--title', rawTitle.trim(),
+          '--message', rawObjective.trim(),
+          '--permission', rawObjective.includes('approve') ? 'ask' : 'auto_edit',
+        ];
+        try {
+          const rawOut = execFileSync(process.execPath, cliArgs, { encoding: 'utf8' });
+          const parsed = JSON.parse(rawOut);
+          const taskId = parsed?.result?.task?.id ?? '';
+          const childThreadId = parsed?.result?.threadId ?? '';
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `dispatched:${taskId}:${childThreadId}` },
+          });
+        } catch (err) {
+          const msgText = (err && (err.stderr || err.message)) ? String(err.stderr || err.message).trim() : 'dispatch_failed';
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `dispatch_error:${msgText}` },
+          });
+        }
+        out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
+      }
 
       const images = blocks.filter((p) => p.type === 'image');
       if (images.length) {
@@ -579,7 +609,17 @@ rl.on('line', (line) => {
       update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
       update({ sessionUpdate: 'tool_call', toolCallId: callId('t1'), title: 'Run ls', kind: 'execute', status: 'pending', rawInput: { command: 'ls' } });
       if (!dsh || !text.includes('approve')) update({ sessionUpdate: 'tool_call_update', toolCallId: callId('t1'), status: 'completed', rawOutput: 'a.txt' });
-      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `echo:${process.env.FAKE_ACP_VISIBLE_ECHO === '1' ? text.split(/\n\n<loochat-/)[0] : text}` } });
+      let visibleReplyText = text;
+      if (process.env.FAKE_ACP_VISIBLE_ECHO === '1') {
+        const stripped = text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<loochat-/)[0].trim();
+        const delegatedObjective = stripped.includes('Acceptance criteria (done_when)') || stripped.includes('<steward_report') || stripped.startsWith('[Read-only task]')
+          ? /(?:^|\n)Task:\s*[^\n]+\n([^\n]+)/.exec(stripped)?.[1]?.trim()
+          : null;
+        visibleReplyText = delegatedObjective ? `已完成：${delegatedObjective}` : `echo:${stripped}`;
+      } else {
+        visibleReplyText = `echo:${text}`;
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: visibleReplyText } });
       if (text.includes('model?')) {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `model:${currentModel};mode:${currentMode};effort:${currentEffort}` } });
         return out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });

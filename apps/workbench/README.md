@@ -155,7 +155,7 @@ curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/work
   LOOCHAT_REF="$ref" bash -s -- --no-service
 ```
 
-**Core 单独安装。** 上述稀疏检出不包含 Python Core，安装器不会启动或升级 Core。普通 agent 会话可独立使用；Goal 功能需要运行中的 Core，以及对应注册表的 LoopX CLI。安装器会检查 Core 的 `/healthz`，不可达时打印地址和配置提示。在生成的 `.env` 中配置 `LOOCHAT_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8792`）；源码 Core 还需设置 `LOOCHAT_LOOPX_CMD`、`LOOCHAT_LOOPX_CWD`，具体见 [安装与 Core 连接](docs/install-agent.md#连接-loopx-core)。
+**Core 单独安装。** 上述稀疏检出不包含 Python Core，安装器不会启动或升级 Core。普通 agent 会话可独立使用；Goal 功能需要运行中的 Core，以及对应注册表的 LoopX CLI。安装器会检查 Core 的 `/healthz`，不可达时打印地址和配置提示。在生成的 `.env` 中配置 `LOOCHAT_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8767`）；源码 Core 还需设置 `LOOCHAT_LOOPX_CMD`、`LOOCHAT_LOOPX_CWD`，具体见 [安装与 Core 连接](docs/install-agent.md#连接-loopx-core)。
 
 **让 agent 帮你装**：把这句话发给这台机器上的 Claude Code、Codex 等：
 
@@ -166,6 +166,16 @@ curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/work
 它会先预览、再安装、确认服务在运行，最后告诉你地址和 token；装 Node.js、编译工具这类改系统的事会先问你。
 
 各家 agent CLI 要自己装好并登录，LooChat 只调用这台机器上现有的。
+
+### 查看 Goal 的宿主轮次
+
+在「LoopX 管家 → 概况」展开一个目标，打开「概览 → 宿主轮次」。列表显示 Core 最近一次观测到的 Agent、宿主、状态和最近事件时间。「未结束」表示宿主记录了轮次开始，尚未观测到结束事件。点击「刷新」可重新读取。
+
+![从管家概况进入目标的宿主轮次](docs/images/goal-host-turns.png)
+
+在手机上，展开后可逐行查看。图中的 editor 有一个未结束轮次，reviewer 空闲，coordinator 状态未知，所以摘要同时显示「1个未结束」和「观测不完整」。所有绑定的状态均已知且都已结束时显示零；缺少观测时显示「暂无宿主轮次观测」。
+
+<img src="docs/images/goal-host-turns-phone.png" alt="手机上的宿主轮次明细，含最近事件时间和未知状态" width="390" />
 
 ### 统一启动命令
 
