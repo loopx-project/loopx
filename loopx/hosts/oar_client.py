@@ -1108,8 +1108,9 @@ class OarSessionClient:
             params["token_budget"] = token_budget
         return self._call_control("oar.sync_goal", params)
 
-    def close_session(self, session_key: str) -> dict[str, object]:
-        return self._call_control("oar.close_session", {"session_key": session_key})
+    def close_session(self, session_key: str, *, existing_host_only: bool = False) -> dict[str, object]:
+        return self._exchange("oar.close_session", {"session_key": session_key},
+                              timeout=None, control_channel=True, existing_host_only=existing_host_only)
 
     def shutdown(self) -> dict[str, object]:
         try:

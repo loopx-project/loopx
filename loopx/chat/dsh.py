@@ -32,7 +32,8 @@ from ..hosts.dsh.turn_host_adapter import (
     terminal_output_budget_state,
 )
 from ..hosts.oar_client import (
-    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event, oar_execution_engine_selected,
+    OAR_TERMINAL_SESSION_REJECTIONS, OarHostError, OarSessionClient, default_oar_client,
+    is_oar_root_event, oar_execution_engine_selected,
 )
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -43,13 +44,6 @@ MANAGED_HOST_CHAT_TIMEOUT = "managed_host_chat_timeout"
 MANAGED_HOST_CHAT_FAILED = "managed_host_chat_failed"
 MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT = "managed_host_chat_segment_in_flight"
 SEGMENT_HANDOFF_GRACE_SEC = 5.0
-_OAR_TERMINAL_SESSION_ERRORS = frozenset({
-    "oar_session_not_found",
-    "oar_session_unavailable",
-    "oar_session_archived",
-    "session_released",
-    "runtime_exited",
-})
 
 
 def _segment_timeout() -> CodexChatTimeoutError:
@@ -262,8 +256,8 @@ class DshChatAdapter:
         except OarHostError as exc:
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
                 raise _segment_timeout() from exc
-            if exc.code in _OAR_TERMINAL_SESSION_ERRORS or exc.failure_kind == "transport_lost":
-                self._invalidate_oar_session(session_key)
+            if exc.code in OAR_TERMINAL_SESSION_REJECTIONS or exc.failure_kind == "transport_lost":
+                self._invalidate_oar_session(client, session_key)
             raise CodexChatAgentError(
                 "The managed host failed to run this segment.",
                 gate=None,
@@ -296,10 +290,10 @@ class DshChatAdapter:
                     "_streamed_visible": streamed_visible,
                 }
             if (
-                (res.get("kind") == "rejected" and str(res.get("code") or "") in _OAR_TERMINAL_SESSION_ERRORS)
+                (res.get("kind") == "rejected" and str(res.get("code") or "") in OAR_TERMINAL_SESSION_REJECTIONS)
                 or (outcome.get("kind") == "failed" and outcome.get("failure") == "runtime_exited")
             ):
-                self._invalidate_oar_session(session_key)
+                self._invalidate_oar_session(client, session_key)
             raise CodexChatAgentError(
                 "The managed host failed to run this segment.",
                 gate=None,
@@ -435,11 +429,17 @@ class DshChatAdapter:
             except Exception:
                 pass
 
-    def _invalidate_oar_session(self, session_key: str) -> None:
+    def _invalidate_oar_session(self, client: OarSessionClient, session_key: str) -> None:
         with self._slot_lock:
-            if self._oar_session_key == session_key:
-                self._oar_session_key = None
+            if self._oar_session_key != session_key:
+                return
+            self._oar_session_key = None
             self._oar_unhealthy = True
+        try:
+            # The executor may have exited while its session is still registered on Core.
+            client.close_session(session_key, existing_host_only=True)
+        except (OarHostError, OSError):
+            pass
 
     def close_session(self) -> None:
         with self._slot_lock:

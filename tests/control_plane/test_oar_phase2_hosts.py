@@ -517,6 +517,7 @@ function makeAgent(session, route) {{
           adapterDefaults: proposed.maxTokens === undefined ? {{ maxTokens: true }} : {{}},
         }};
         append("request/header", {{ header, reason: "initial", startsSeries: true }});
+        if (TURN_BEHAVIOR === "exit") process.exit(9);
         if (TURN_BEHAVIOR === "silent" || TURN_BEHAVIOR === "partial") {{
           if (TURN_BEHAVIOR === "partial") {{
             emit("agent/assistant-stream", {{ agent, frame: {{ attemptId: randomUUID(),
@@ -666,6 +667,30 @@ def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answ
     finally:
         controller.close()
         client.shutdown()
+        client.close_transport()
+
+
+def test_steward_releases_exited_dsh_session_on_shared_host(tmp_path: Path) -> None:
+    binary = _write_fake_oar_dsh_binary(tmp_path / "dsh", turn_behavior="exit")
+    client = _scripted_client(tmp_path)
+    observer = _scripted_client(tmp_path)
+    adapter = chat_dsh.DshChatAdapter(
+        objective="Cleanup regression", work_dir=tmp_path, provider="deepseek-official",
+        model="fixture-model", reasoning_effort="high", runtime_bin=str(binary), oar_client=client,
+    )
+    other = observer.open_session({"runtimeId": "scripted", "cwd": str(tmp_path), "permissionMode": "read_only"})
+    try:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("run", lambda *_: None)
+        assert error.value.error_code == chat_dsh.MANAGED_HOST_CHAT_FAILED
+        assert not adapter.healthcheck()
+        # The Chat controller drops unhealthy adapters immediately. The dead
+        # session must already have been released, without touching its peer.
+        assert [s["session_key"] for s in observer.list_sessions()["sessions"]] == [other["session_key"]]
+    finally:
+        adapter.close_session()
+        observer.shutdown()
+        observer.close_transport()
         client.close_transport()
 
 
