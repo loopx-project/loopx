@@ -18,7 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .quiet_turn_store import (
     atomic_write_json as _atomic_write_json,
@@ -35,6 +35,7 @@ _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
 class BoundedPrefetchRunResult(TypedDict):
     """Structured outcome of one bounded read-only prefetch command execution."""
 
+    executed: NotRequired[bool]
     exit_code: int | None
     timed_out: bool
     truncated: bool
@@ -106,18 +107,20 @@ def run_bounded_prefetch_subprocess(
     timed_out = False
     hard_overflow = False
 
-    process = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        shell=False,
-        cwd=str(cwd) if cwd is not None else None,
-        start_new_session=(os.name == "posix"),
-    )
-    assert process.stdout is not None and process.stderr is not None
-    selector = selectors.DefaultSelector()
+    process: subprocess.Popen[bytes] | None = None
+    selector: selectors.BaseSelector | None = None
     try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+            cwd=str(cwd) if cwd is not None else None,
+            start_new_session=(os.name == "posix"),
+        )
+        assert process.stdout is not None and process.stderr is not None
+        selector = selectors.DefaultSelector()
         for pipe_stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
             os.set_blocking(pipe_stream.fileno(), False)
             selector.register(pipe_stream, selectors.EVENT_READ, data=kind)
@@ -171,10 +174,31 @@ def run_bounded_prefetch_subprocess(
         else:
             process.wait()
             exit_code = None if timed_out else -1
+    except OSError as exc:
+        if process is None:
+            failure = "could not start"
+        else:
+            _terminate_process_group(process)
+            process.wait()
+            failure = "could not collect output"
+        return {
+            "executed": process is not None,
+            "exit_code": None,
+            "timed_out": timed_out,
+            "truncated": truncated,
+            "raw_bytes_read": raw_stdout_bytes,
+            "prefetched_output": "",
+            "latency_ms": max(0, int(round((time.monotonic() - start) * 1000))),
+            "error_observation": f"prefetch_command {failure} ({type(exc).__name__})",
+        }
     finally:
-        selector.close()
-        process.stdout.close()
-        process.stderr.close()
+        if selector is not None:
+            selector.close()
+        if process is not None:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
 
     latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
     output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)

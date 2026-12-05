@@ -119,7 +119,7 @@ def _run_semantic_unit_obs_command(
     obs["truncated"] = run_result["truncated"]
     obs["output"] = run_result.get("prefetched_output", "")
     obs["latency_ms"] = run_result["latency_ms"]
-    return obs, True
+    return obs, run_result.get("executed") is not False
 
 
 def _format_semantic_unit_hook_output(
