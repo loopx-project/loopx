@@ -4220,6 +4220,66 @@ def test_run_once_does_not_refuse_a_launchable_managed_executor(tmp_path):
         )
 
 
+def test_unchanged_path_delta_with_invalid_agent_vision_json_avoids_cascade_error() -> None:
+    plan = _plan()
+    result = {
+        **_host_result(plan),
+        "path_delta_mode": "unchanged",
+        "agent_vision_json": "{not-valid-json",
+        "vision_unchanged_reason": "",
+    }
+    checked = validate_loopx_turn_host_result(plan, result)
+    assert not checked["ok"]
+    joined = " | ".join(checked["errors"])
+    assert "invalid agent_vision_json:" in joined
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in joined
+
+
+def test_host_result_contract_retry_keeps_ordinary_turn_remediation(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    seen_remediations: list[str] = []
+    calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(request: Mapping[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        seen_remediations.append(str(request.get("retry_remediation") or ""))
+        if calls["host"] == 1:
+            return {
+                **_host_result(plan),
+                "path_delta_mode": "unchanged",
+                "agent_vision_json": "{bad-json",
+                "vision_unchanged_reason": "",
+            }
+        return _host_result(plan)
+
+    common = dict(
+        host_runner=host_runner,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        spend=spend,
+        scheduler=scheduler,
+    )
+    failed = run_loopx_turn_once(plan, **common)
+    assert failed["status"] == "failed"
+    assert failed["validation_stage"] == "host_result_contract"
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in failed["reason"]
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["status"] == "committed", recovered
+    assert calls == {"host": 2, "writeback": 1, "spend": 1, "scheduler": 1}
+    assert "Prior host_result_contract failed" in seen_remediations[1]
+    assert "invalid agent_vision_json" in seen_remediations[1]
+    assert "stride_control" not in seen_remediations[1]
+
+
 def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     tmp_path, monkeypatch
 ):
@@ -4270,3 +4330,177 @@ def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     time.sleep(0.15)
     assert json.loads(local.read_text()) == before
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
+
+
+def test_retry_failed_validation_injects_remediation_instruction_for_private_work_evidence(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    plan = _plan()
+    calls = {"host": 0, "writeback": 0, "completion": 0, "spend": 0, "scheduler": 0}
+    seen_requests: list[dict[str, object]] = []
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
+        calls["completion"] += 1
+        return {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "active_goal",
+            },
+        }
+
+    def host(request: dict[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        seen_requests.append(dict(request))
+        result = _host_result(plan, kind="validated_completion")
+        result["validation_evidence"] = ["uv run pytest passed"]
+        if calls["host"] == 1:
+            result["work_evidence"] = [
+                "Updated candidate implementation",
+                "/tmp/fixture-private/initial/solution-validated.py preserves candidate",
+            ]
+            return result
+        remediation = request.get("retry_remediation")
+        assert isinstance(remediation, str)
+        assert "host_result.work_evidence[1] contains a private-looking value" in remediation
+        assert "workspace-relative paths" in remediation
+        codex_prompt = _prompt(request)
+        generic_prompt = render_prompt({
+            "primary_action": "Advance one public fixture",
+            "retry_remediation": remediation,
+        })
+        for prompt in (codex_prompt, generic_prompt):
+            assert "host_result.work_evidence[1] contains a private-looking value" in prompt
+            assert "Verified ordinary public URLs required by the task are allowed." in prompt
+            assert "/tmp/fixture-private/" not in prompt
+        result["work_evidence"] = [
+            "Updated candidate implementation",
+            "initial/solution-validated.py preserves candidate",
+        ]
+        return result
+
+    common = {
+        "host_runner": host,
+        "project": tmp_path,
+        "runtime_root": tmp_path / "runtime",
+        "goal_id": "fixture-goal",
+        "timeout_seconds": 5,
+        "execute": True,
+        "task_validator": _passing_validator,
+        "writeback": writeback,
+        "completion_writeback": completion_writeback,
+        "completion_intent": lambda _result: {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+        "terminal_closeout": lambda _result: {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "no_followup",
+            },
+        },
+        "spend": spend,
+        "scheduler": scheduler,
+    }
+
+    failed = run_loopx_turn_once(plan, **common)
+    assert failed["ok"] is False
+    assert failed["status"] == "failed"
+    assert failed["result_kind"] == "validation_failed"
+    assert failed["validation_stage"] == "host_result_contract"
+    assert "work_evidence[1] contains a private-looking value" in str(failed["reason"])
+    assert "retry_remediation" not in plan
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["ok"] is True
+    assert recovered["status"] == "committed"
+    assert recovered["result_kind"] == "validated_completion"
+    assert recovered["effects"] == {
+        "host_invoked": True,
+        "state_written": True,
+        "quota_spent": True,
+        "scheduler_acknowledged": False,
+    }
+    assert calls["host"] == 2
+    assert calls["writeback"] == 0
+    assert calls["completion"] == 1
+    assert calls["spend"] == 1
+    assert len(seen_requests) == 2
+    assert "retry_remediation" not in seen_requests[0]
+
+
+def test_ordinary_public_urls_in_evidence_pass_host_result_contract_and_task_postcondition(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    result = _host_result(plan, kind="validated_completion")
+    result["summary"] = "Published https://github.com/loopx-project/loopx/pull/9572."
+    result["work_evidence"] = [
+        "Updated turn-driver prompt and retry remediation",
+        "https://github.com/loopx-project/loopx/pull/9572",
+    ]
+    result["validation_evidence"] = [
+        "Checked https://docs.python.org/3/library/re.html and pytest passed",
+    ]
+
+    validated = validate_loopx_turn_host_result(
+        plan,
+        result,
+        completion_lifecycle_configured=True,
+    )
+    assert validated["ok"] is True, validated
+    assert validated["result"]["work_evidence"] == result["work_evidence"]
+    assert validated["result"]["validation_evidence"] == result["validation_evidence"]
+
+    calls = {"host": 0, "writeback": 0, "completion": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
+        calls["completion"] += 1
+        return {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "active_goal",
+            },
+        }
+
+    settled = run_loopx_turn_once(
+        plan,
+        host_runner=lambda _request: result,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        completion_writeback=completion_writeback,
+        completion_intent=lambda _result: {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+        terminal_closeout=lambda _result: {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "no_followup",
+            },
+        },
+        spend=spend,
+        scheduler=scheduler,
+    )
+    assert settled["ok"] is True
+    assert settled["status"] == "committed"
+    assert settled["result_kind"] == "validated_completion"
+    assert calls["completion"] == 1
+    assert calls["spend"] == 1

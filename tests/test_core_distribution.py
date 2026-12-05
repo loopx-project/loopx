@@ -201,6 +201,42 @@ assert "REPOSITORY_PATTERN = " in standalone_source()
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
+def test_installed_core_meters_opt_in_folds_without_tiktoken(core_python, tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("installed offline fold metering requires Node")
+    script = """
+from importlib.metadata import distribution
+from pathlib import Path
+import sys
+
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.turn_driver.epoch_prefetch import count_verifiable_tokens
+
+sys.modules["tiktoken"] = None
+base = "loopx/control_plane/"
+entries = {str(item) for item in distribution("loopx-core").files or ()}
+for relative in ("measure-worker.cjs", "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt"):
+    assert base + relative in entries, relative
+assert count_verifiable_tokens("hello world") is None
+assert not list(Path.cwd().glob("loopx-effect-runtime-*"))
+try:
+    result = count_verifiable_tokens("hello world", allow_fold_fallback=True)
+    assert result == (2, {"name": "gpt-tokenizer", "version": "4.1.2", "encoding": "o200k_base"}), result
+    assert count_verifiable_tokens("x" * (1024 * 1024 + 1), allow_fold_fallback=True) is None
+finally:
+    effect_runtime.restart_effect_runtime(wait_for_exit=True)
+"""
+    env = _environment(core_python, {
+        "LOOPX_EFFECT_RUNTIME_TRANSPORT": "tcp",
+        "TMPDIR": str(tmp_path), "TMP": str(tmp_path), "TEMP": str(tmp_path),
+    })
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 @pytest.fixture
 def core_python(tmp_path):
     value = os.environ.get("LOOPX_CORE_TEST_PYTHON")

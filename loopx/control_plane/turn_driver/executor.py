@@ -77,6 +77,7 @@ from .journal_store import (
     TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
+    record_host_attempt_runtime,
     record_host_attempt_usage,
     turn_journal_path,
     write_turn_journal_checkpoint as _write_journal,
@@ -468,7 +469,7 @@ def _normalize_host_path_delta(
                 )
             if unchanged_reason:
                 errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
-        elif not unchanged_reason:
+        elif not agent_vision_json and not unchanged_reason:
             errors.append("unchanged path_delta_mode requires vision_unchanged_reason")
 
     return path_delta_mode, agent_vision
@@ -964,6 +965,7 @@ def _host_result_stage(
     )
     if "typed_result" not in completed_phases:
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
+        record_host_attempt_runtime(journal)
         if host_usage_readback is not None:
             journal.setdefault("host_attempt_usage", {})
         persist_journal(journal)
