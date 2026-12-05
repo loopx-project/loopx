@@ -70,3 +70,50 @@ def test_public_create_composes_scope_wait_and_monitor_once(execution_exclusion_
         monitor_metadata={'cadence': '1h', 'watch_only': 'true'})
     assert result['added'] is True
     assert calls == ['todo.creation_scope.plan']
+
+
+def test_todo_contract_diagnostics_reuses_request_runtime_revision_across_batches(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos.authoring_scope import todo_contract_diagnostics
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    rows = [
+        {
+            "todo_id": f"todo_{index:04d}",
+            "role": "user",
+            "status": "open",
+            "task_class": "user_action",
+            "bound_agent": "agent-a",
+        }
+        for index in range(513)
+    ]
+
+    first = todo_contract_diagnostics(
+        todos=rows, registered_agents=["agent-a"], terminal_statuses={"done"},
+    )
+    assert first["checked"] == 513
+    assert rpc_methods == ["todo.contract_diagnostics.evaluate", "todo.contract_diagnostics.evaluate"]
+    assert fingerprint_calls == 1
+
+    second = todo_contract_diagnostics(
+        todos=rows, registered_agents=["agent-a"], terminal_statuses={"done"},
+    )
+    assert second["checked"] == 513
+    assert rpc_methods == ["todo.contract_diagnostics.evaluate"] * 4
+    assert fingerprint_calls == 2

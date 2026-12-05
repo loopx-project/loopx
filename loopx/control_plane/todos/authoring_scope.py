@@ -1,7 +1,11 @@
 """Fact transport for TS authoring scope. Permission and commit stay with callers."""
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .contract import (
     normalize_todo_blocks_agent, normalize_todo_bound_agent,
     normalize_todo_global_gate, normalize_todo_goal_bound,
@@ -86,17 +90,18 @@ def todo_contract_diagnostics(
     rows = [{field: todo.get(field) for field in TODO_CONTRACT_DIAGNOSTIC_FIELDS} for todo in todos]
     diagnostics: list[dict[str, Any]] = []
     checked = 0
-    for offset in range(0, len(rows), 512):
-        result = effect_runtime_result("todo.contract_diagnostics.evaluate", {
-            "schema_version": "todo_contract_diagnostics_request_v0",
-            "todos": rows[offset:offset + 512], "registered_agents": registered_agents,
-            "terminal_statuses": sorted(terminal_statuses),
-        })
-        if (not isinstance(result, dict)
-                or result.get("schema_version") != "todo_contract_diagnostics_result_v0"
-                or not isinstance(result.get("diagnostics"), list)
-                or not isinstance(result.get("checked"), int)):
-            raise RuntimeError("TypeScript Todo contract diagnostics result shape mismatch")
-        checked += result["checked"]
-        diagnostics.extend(result["diagnostics"])
+    with effect_runtime_request_scope():
+        for offset in range(0, len(rows), 512):
+            result = effect_runtime_result("todo.contract_diagnostics.evaluate", {
+                "schema_version": "todo_contract_diagnostics_request_v0",
+                "todos": rows[offset:offset + 512], "registered_agents": registered_agents,
+                "terminal_statuses": sorted(terminal_statuses),
+            })
+            if (not isinstance(result, dict)
+                    or result.get("schema_version") != "todo_contract_diagnostics_result_v0"
+                    or not isinstance(result.get("diagnostics"), list)
+                    or not isinstance(result.get("checked"), int)):
+                raise RuntimeError("TypeScript Todo contract diagnostics result shape mismatch")
+            checked += result["checked"]
+            diagnostics.extend(result["diagnostics"])
     return {"checked": checked, "diagnostics": diagnostics}

@@ -407,3 +407,62 @@ def test_app_refresh_rejects_truly_oversized_reflection(
             reflection_json=json.dumps(payload),
             observed_at="2026-09-21T15:02:02+00:00",
         )
+
+
+def test_stage_codex_app_turn_outcome_candidate_reuses_request_runtime_revision_across_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    monkeypatch.setattr(
+        codex_app_outcome,
+        "_validation_declaration",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        codex_app_outcome,
+        "_goal_repo",
+        lambda *_args, **_kwargs: tmp_path,
+    )
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method: str, params: object, **kwargs: Any) -> dict[str, Any]:
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    kwargs = {
+        "registry_path": tmp_path / "registry.json",
+        "runtime_root": tmp_path / "runtime",
+        "goal_id": "goal",
+        "agent_id": "pilot",
+        "todo_id": "todo_scoped",
+        "turn_instance_id": "turn-scoped",
+        "effect_id": "effect:scoped",
+        "state_file": tmp_path / "ACTIVE_GOAL_STATE.md",
+        "validation_workspace": tmp_path,
+        "reflection_json": _reflection(),
+        "observed_at": "2026-09-21T15:02:02+00:00",
+    }
+
+    first = stage_codex_app_turn_outcome_candidate(**kwargs)
+    assert first["validation_bound"] is False
+    assert rpc_methods == ["reward_memory.app_outcome.identity", "reward_memory.app_outcome.bind"]
+    assert fingerprint_calls == 1
+
+    second = stage_codex_app_turn_outcome_candidate(**kwargs)
+    assert second["sidecar_receipt_reused"] is True
+    assert rpc_methods == ["reward_memory.app_outcome.identity", "reward_memory.app_outcome.bind"] * 2
+    assert fingerprint_calls == 2
