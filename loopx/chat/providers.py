@@ -15,6 +15,10 @@ import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, _host_tool_gate
+from ..hosts.oar_client import (
+    OAR_TERMINAL_SESSION_REJECTIONS,
+    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event, oar_execution_engine_selected,
+)
 
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -154,6 +158,8 @@ def _provider_error(label: str, next_action: str) -> CodexChatAgentError:
 
 @dataclass
 class ClaudeCodeAdapter:
+    """Read-only Claude Code Chat adapter backed by persistent ``OarSessionHost``."""
+
     claude_bin: str
     work_dir: Path
     session_id: str
@@ -162,6 +168,10 @@ class ClaudeCodeAdapter:
     model: str | None = None
     resumed: bool = False
     current_process: subprocess.Popen[str] | None = field(default=None, repr=False)
+    oar_client: OarSessionClient | None = None
+    oar_runtime_id: str = "claude"
+    _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     @property
@@ -178,8 +188,9 @@ class ClaudeCodeAdapter:
         tool_scope: str = "read_only",
         context_summary: str = "",
         model: str | None = None,
+        oar_client: OarSessionClient | None = None,
     ) -> "ClaudeCodeAdapter":
-        resolved = shutil.which(claude_bin)
+        resolved = claude_bin if Path(claude_bin).is_absolute() and Path(claude_bin).exists() else shutil.which(claude_bin)
         if not resolved:
             raise _provider_error(
                 "Claude Code",
@@ -188,13 +199,14 @@ class ClaudeCodeAdapter:
         if tool_scope not in {"read_only", "disabled"}:
             raise ValueError("Claude Code tool_scope must be read_only or disabled")
         return cls(
-            claude_bin=resolved,
+            claude_bin=str(resolved),
             work_dir=work_dir.resolve(),
             session_id=resume_thread_id or str(uuid.uuid4()),
             tool_scope=tool_scope,
             context_summary=context_summary,
             model=model,
             resumed=bool(resume_thread_id),
+            oar_client=oar_client,
         )
 
     def capabilities(self) -> dict[str, Any]:
@@ -207,7 +219,50 @@ class ClaudeCodeAdapter:
             "tool_scope": self.tool_scope,
         }
 
-    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
+    def _invalidate_oar_session(self, expected_key: str | None = None, *, mark_unhealthy: bool = True) -> None:
+        with self.lock:
+            if expected_key is None or self._oar_session_key == expected_key:
+                self._oar_session_key = None
+            if mark_unhealthy:
+                self._oar_unhealthy = True
+
+    def _ensure_oar_session(self) -> tuple[OarSessionClient, str]:
+        client = self.oar_client or default_oar_client()
+        with self.lock:
+            if self._oar_session_key is not None:
+                return client, self._oar_session_key
+            params: dict[str, object] = {
+                "runtimeId": self.oar_runtime_id,
+                "cwd": str(self.work_dir),
+                "permissionMode": "read_only",
+                "toolScope": self.tool_scope,
+                "executablePath": self.claude_bin,
+            }
+            if self.model:
+                params["model"] = self.model
+            if self.resumed and self.session_id:
+                params["resume"] = self.session_id
+            try:
+                opened = client.open_session(params)
+            except OarHostError as exc:
+                self._oar_unhealthy = True
+                if exc.failure_kind == "auth_failed":
+                    raise _provider_error(
+                        "Claude Code",
+                        "Sign in to Claude Code and retry this session.",
+                    ) from exc
+                raise _provider_error(
+                    "Claude Code",
+                    f"Claude Code OAR session failed to open ({exc.code}); retry this session.",
+                ) from exc
+            self._oar_session_key = str(opened["session_key"])
+            self._oar_unhealthy = False
+            native_id = str(opened.get("native_session_id") or "")
+            if native_id:
+                self.session_id = native_id
+            return client, self._oar_session_key
+
+    def _start_turn_legacy(self, message: str, event_sink: EventSink) -> dict[str, Any]:
         command = [
             self.claude_bin,
             "--print",
@@ -284,6 +339,110 @@ class ClaudeCodeAdapter:
         finally:
             with self.lock:
                 self.current_process = None
+        return self._finalize_turn(parts, result_text, display_filter, visible_delta_count, event_sink)
+
+    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
+        if self.oar_client is None and not oar_execution_engine_selected():
+            return self._start_turn_legacy(message, event_sink)
+        client, session_key = self._ensure_oar_session()
+        event_sink("turn.started", {"upstream_turn_id": self.session_id})
+        event_sink("agent.phase", {"label": "正在连接 Claude Code"})
+        parts: list[str] = []
+        display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
+        visible_delta_count = 0
+
+        stream_started = False
+
+        def on_stream_event(event: dict[str, object]) -> None:
+            nonlocal visible_delta_count, stream_started
+            stream_started = True
+            if not is_oar_root_event(event, self.session_id):
+                return
+            kind = str(event.get("kind") or "")
+            if kind == "tool_call_started":
+                event_sink("agent.phase", {"label": "Claude Code 正在检查上下文"})
+            elif kind == "text_delta":
+                chunk = str(event.get("text") or "")
+                parts.append(chunk)
+                visible = display_filter.feed(chunk)
+                if visible:
+                    visible_delta_count += 1
+                    event_sink("answer.delta", {"text": visible})
+
+        prompt_text = _turn_prompt(message, context_summary=self.context_summary)
+        prompt_result: dict[str, Any] | None = None
+        # The host checks the session key before dispatch. A broken connection or
+        # an exited process may have already run tools without producing any text.
+        missing_session = {"session_not_found", "oar_session_not_found", "session_released", "disposed", "oar_session_archived"}
+        for attempt in range(2):
+            try:
+                prompt_result = client.prompt_stream(
+                    {"sessionKey": session_key, "input": prompt_text},
+                    on_event=on_stream_event,
+                    timeout=600.0,
+                )
+            except OarHostError as exc:
+                terminal = (
+                    exc.code in OAR_TERMINAL_SESSION_REJECTIONS
+                    or exc.failure_kind == "transport_lost"
+                )
+                if terminal:
+                    self._invalidate_oar_session(session_key, mark_unhealthy=False)
+                    if attempt == 0 and not stream_started and exc.code in missing_session and exc.failure_kind != "transport_lost":
+                        client, session_key = self._ensure_oar_session()
+                        continue
+                    self._oar_unhealthy = True
+                    raise _provider_error(
+                        "Claude Code",
+                        f"Claude Code session was lost ({exc.code}); check the saved conversation before retrying.",
+                    ) from exc
+                if exc.failure_kind == "auth_failed":
+                    raise _provider_error(
+                        "Claude Code", "Sign in to Claude Code and retry this session.",
+                    ) from exc
+                raise _provider_error(
+                    "Claude Code", f"Claude Code turn failed ({exc.code}); retry this session.",
+                ) from exc
+
+            if (
+                prompt_result.get("kind") == "rejected"
+                and str(prompt_result.get("code") or "") in OAR_TERMINAL_SESSION_REJECTIONS
+            ):
+                rej_code = str(prompt_result.get("code") or "session_lost")
+                self._invalidate_oar_session(session_key, mark_unhealthy=False)
+                if attempt == 0 and not stream_started and rej_code in missing_session:
+                    client, session_key = self._ensure_oar_session()
+                    continue
+                self._oar_unhealthy = True
+                raise _provider_error(
+                    "Claude Code",
+                    f"Claude Code session was lost ({rej_code}); retry to resume the saved conversation.",
+                )
+            break
+
+        assert prompt_result is not None
+        native_id = str(prompt_result.get("native_session_id") or "")
+        if native_id:
+            self.session_id = native_id
+        raw_outcome = prompt_result.get("outcome")
+        outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        if (prompt_result.get("kind") in {"rejected", "handled", "interrupted"}
+                or outcome.get("kind") != "completed"):
+            if outcome.get("failure") == "runtime_exited":
+                self._invalidate_oar_session(session_key, mark_unhealthy=True)
+            if outcome.get("failure") == "auth":
+                raise _provider_error(
+                    "Claude Code", "Sign in to Claude Code and retry this session.",
+                )
+            reason = str(outcome.get("reason") or prompt_result.get("reason") or "turn did not complete")
+            raise _provider_error("Claude Code", f"Claude Code turn failed: {reason}")
+        result_text = str(prompt_result.get("text") or "")
+        return self._finalize_turn(parts, result_text, display_filter, visible_delta_count, event_sink)
+
+    def _finalize_turn(
+        self, parts: list[str], result_text: str, display_filter: VisibleResponseStreamFilter,
+        visible_delta_count: int, event_sink: EventSink,
+    ) -> dict[str, Any]:
         streamed_response = "".join(parts)
         raw_response = streamed_response if streamed_response.strip() else result_text
         if not raw_response.strip():
@@ -321,14 +480,32 @@ class ClaudeCodeAdapter:
         del turn_id
         with self.lock:
             process = self.current_process
+            session_key = self._oar_session_key
         if process is not None and process.poll() is None:
             process.terminate()
+        if session_key is not None:
+            try:
+                (self.oar_client or default_oar_client()).abort(session_key)
+            except Exception:
+                pass
 
     def close_session(self) -> None:
-        self.interrupt_turn()
+        with self.lock:
+            process = self.current_process
+            session_key = self._oar_session_key
+            self._oar_session_key = None
+        if process is not None and process.poll() is None:
+            process.terminate()
+        if session_key is not None:
+            try:
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
+            except Exception:
+                pass
 
     def healthcheck(self) -> bool:
-        return bool(shutil.which(self.claude_bin))
+        if self._oar_unhealthy:
+            return False
+        return bool(shutil.which(self.claude_bin) or Path(self.claude_bin).exists())
 
 
 @dataclass

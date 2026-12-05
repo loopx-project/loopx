@@ -126,7 +126,7 @@ invariant, independent oracle, cadence, and public-safe fixture boundary.
 LoopX needs two runtimes:
 
 - **Python 3.11+.** `uv` installs a compatible one for you.
-- **Node.js 22.22.3 or newer**, with Node.js 24 LTS recommended. `pyproject.toml`
+- **Node.js 24.21.0 or newer** (Node.js 24 LTS). `pyproject.toml`
   declares no cross-platform Python dependencies (only `tzdata; sys_platform == 'win32'`),
   but the TypeScript control plane runs on the
   system Node.js, both for `loopx` itself and for the test suite. `pip` and `uv`

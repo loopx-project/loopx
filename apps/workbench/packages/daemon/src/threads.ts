@@ -33,6 +33,7 @@ import {
   type AgentAdapter,
   type AgentSession,
   type AgentSessionSummary,
+  type OarSessionObservation,
   type ApprovalDecision,
   type ApprovalRequest,
   type EffortLevel,
@@ -1618,6 +1619,19 @@ export class ThreadManager {
       await this.updateThread(thread.id, { snoozedUntil: null, unread: true });
     }
     return due;
+  }
+
+  async threadOarStatus(id: string): Promise<OarSessionObservation | null> {
+    const thread = this.getThread(id);
+    const session = this.sessions.get(id);
+    if (!session?.oarStatus || session.agentSessionId !== thread.agentSessionId) return null;
+    try {
+      const status = await session.oarStatus();
+      return this.sessions.get(id) === session && this.store.getThread(id)?.agentSessionId === session.agentSessionId
+        ? status : null;
+    } catch {
+      throw new HttpError(503, 'Runtime status is unavailable for this conversation.');
+    }
   }
 
   threadView(id: string): ThreadView {

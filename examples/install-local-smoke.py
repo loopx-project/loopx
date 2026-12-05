@@ -325,6 +325,8 @@ def main() -> int:
         assert wrapper.resolve() != REPO_ROOT / "scripts" / "loopx", wrapper.resolve()
         assert wrapper.resolve().name == "loopx", wrapper.resolve()
         release_root = wrapper.resolve().parents[1]
+        subprocess.run(["node", "--input-type=module", "--eval", "await import('@botiverse/oar/brands')"],
+                       cwd=release_root / "loopx/control_plane/oar", env=env, check=True)
         assert fallback_wrapper.resolve() == (
             release_root / "scripts" / "loopx-apply-rrule"
         ), fallback_wrapper.resolve()

@@ -20,16 +20,35 @@ from typing import Any
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+    """Select the distribution delivering the runtime for this installation.
 
     Callers still verify that its RECORD owns their actual imported file.
     Missing metadata, redirected records and content checks keep their original
     failure behavior.
     """
     try:
-        return lookup("loopx")
+        installed = lookup("loopx")
     except PackageNotFoundError:
         return lookup("loopx-core")
+
+    # The split release's loopx wheel contains only metadata and pins its Core
+    # owner. A full loopx wheel or an editable source install owns its own code.
+    try:
+        requires = getattr(installed, "requires", None) or ()
+        if not any(requirement.replace(" ", "") == f"loopx-core=={installed.version}" for requirement in requires):
+            return installed
+        info = Path(f"loopx-{installed.version}.dist-info")
+        records = distribution_recorded_files(installed)
+        if not records or any(
+            not Path(path).is_relative_to(info) or ".." in Path(path).parts or Path(path) == info / "entry_points.txt"
+            for path, _ in records
+        ):
+            return installed
+        core = lookup("loopx-core")
+        return core if core.name == "loopx-core" and core.version == installed.version else installed
+    except (PackageNotFoundError, OSError, ValueError):
+        # Missing dependencies or unreadable metadata cannot establish ownership.
+        return installed
 
 
 def distribution_record_path(item: PackagePath) -> Path:

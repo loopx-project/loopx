@@ -4398,6 +4398,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       {statusOpen && (
         <StatusPanel
           thread={selected}
+          oarApi={api && !api.demo && activeCaps?.oarSessionStatus ? api : undefined}
           agentLabel={agentLabel(activeAgent)}
           model={modelName(models, model)}
           permission={permissionModes.length ? permission : ''}

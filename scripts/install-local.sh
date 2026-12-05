@@ -862,6 +862,7 @@ copy_path "$repo_root/LICENSE-MIT" "$release_tmp/LICENSE-MIT"
 copy_path "$repo_root/pyproject.toml" "$release_tmp/pyproject.toml"
 copy_path "$repo_root/setup.py" "$release_tmp/setup.py"
 copy_path "$repo_root/MANIFEST.in" "$release_tmp/MANIFEST.in"
+"$LOOPX_PYTHON" -I "$repo_root/loopx/hosts/oar_distribution.py" "$repo_root" "$release_tmp"
 printf '%s\n' "$LOOPX_PYTHON" >"$release_tmp/.loopx-python"
 find "$release_tmp" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$release_tmp" -name '*.pyc' -type f -delete

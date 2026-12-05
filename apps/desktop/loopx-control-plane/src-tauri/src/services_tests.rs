@@ -131,9 +131,7 @@ fn finder_runtime_path_includes_tools_without_loading_shell_profiles() {
     );
     assert!(paths.contains(&PathBuf::from("/usr/local/bin")));
     for prefix in ["/opt/homebrew", "/usr/local"] {
-        for version in ["24", "22"] {
-            assert!(paths.contains(&PathBuf::from(format!("{prefix}/opt/node@{version}/bin"))));
-        }
+        assert!(paths.contains(&PathBuf::from(format!("{prefix}/opt/node@24/bin"))));
     }
     assert!(paths.contains(&PathBuf::from("/sbin")));
     let again = runtime_search_path(Some("/fixture/user".into()), Some(path.clone()));
@@ -207,8 +205,6 @@ fn finder_runtime_path_finds_nvm_managed_node() {
         Path::new("/usr/local/bin"),
         Path::new("/opt/homebrew/opt/node@24/bin"),
         Path::new("/usr/local/opt/node@24/bin"),
-        Path::new("/opt/homebrew/opt/node@22/bin"),
-        Path::new("/usr/local/opt/node@22/bin"),
     ]);
     for existing in existing {
         assert!(
@@ -300,6 +296,43 @@ fn old_default_alias_does_not_hide_a_newer_supported_version() {
         nvm_lead,
         &nvm_root.join("versions/node/v24.22.1/bin"),
         "the first nvm entry is the qualified newer version, not the old default"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn nvm_default_22_22_3_does_not_hide_installed_24_21_0() {
+    let home = tempfile::tempdir().expect("home fixture");
+    let nvm_root = home.path().join(".nvm");
+    let v24 = nvm_root.join("versions/node/v24.21.0/bin");
+    let v22 = nvm_root.join("versions/node/v22.22.3/bin");
+    fs::create_dir_all(&v24).expect("v24 bin");
+    fs::create_dir_all(&v22).expect("v22 bin");
+    fs::create_dir_all(nvm_root.join("alias")).expect("alias dir");
+    fs::write(nvm_root.join("alias/default"), "v22.22.3\n").expect("default alias");
+    node_fixture(&v24, "24.21.0");
+    node_fixture(&v22, "22.22.3");
+
+    let discovered = discovered_nvm_directories(&nvm_root, None);
+    assert_eq!(
+        discovered.first(),
+        Some(&v24),
+        "installed Node 24.21.0 must lead over a legacy 22.22.3 default alias"
+    );
+    let path = runtime_search_path_from(
+        Some(home.path().to_path_buf().into()),
+        Some("/usr/bin:/bin".into()),
+        Some(&nvm_root),
+        None,
+    );
+    let paths: Vec<_> = env::split_paths(&path).collect();
+    let nvm_lead = paths
+        .iter()
+        .find(|candidate| candidate.starts_with(&nvm_root))
+        .expect("nvm entries present");
+    assert_eq!(
+        nvm_lead, &v24,
+        "Finder-equivalent search path must surface 24.21.0 ahead of 22.22.3 default"
     );
 }
 
@@ -610,8 +643,6 @@ fn inferred_nvm_default_cannot_shadow_an_existing_qualified_node() {
         Path::new("/usr/local/bin"),
         Path::new("/opt/homebrew/opt/node@24/bin"),
         Path::new("/usr/local/opt/node@24/bin"),
-        Path::new("/opt/homebrew/opt/node@22/bin"),
-        Path::new("/usr/local/opt/node@22/bin"),
     ]);
     for existing in existing {
         assert!(

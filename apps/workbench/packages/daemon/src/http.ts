@@ -1745,6 +1745,9 @@ export function createHttpServer(deps: HttpDeps): Server {
           return sendJson(res, 200, await collaboration.enable(threadId, body));
         }
       }
+      if (method === 'GET' && sub === 'oar-status' && parts.length === 4) {
+        return sendJson(res, 200, { ok: true, thread_id: threadId, observation: await manager.threadOarStatus(threadId) });
+      }
       if (method === 'GET' && !sub) return sendJson(res, 200, manager.threadView(threadId));
 
       if (method === 'DELETE' && !sub) {

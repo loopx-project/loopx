@@ -2,14 +2,27 @@ import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { scriptedRuntime } from '@botiverse/oar/testing';
 import type { Runtime, Event } from '@botiverse/oar/browser';
-import { OAR_AGENTS, OarAdapter, oarEnvironment, projectOarEvent } from '../src/adapters/oar.js';
+import { OAR_AGENTS, OarAdapter, isSupportedOarNodeVersion, oarEnvironment, projectOarEvent } from '../src/adapters/oar.js';
 import { AgentRegistry, SUPPORTED_AGENTS } from '../src/agents.js';
 import type { EmittedEvent } from '../src/events.js';
 import type { TurnHooks } from '../src/adapters/types.js';
 import { fileURLToPath } from 'node:url';
 
-// The optional OAR path requires Node 24; native-adapter tests still run on Node 22.
-const test = Number(process.versions.node.split('.')[0]) >= 24 ? nodeTest : nodeTest.skip;
+// Keep the capability and discovery boundary covered even on a native-only Workbench.
+const test = isSupportedOarNodeVersion(process.versions.node) ? nodeTest : nodeTest.skip;
+
+nodeTest('discovery advertises the same minimum Node version required to open an OAR session', () => {
+  for (const meta of OAR_AGENTS) {
+    const minimum = meta.installGuide.match(/^Node\.js (\d+\.\d+\.\d+)\+/)?.[1];
+    assert.ok(minimum);
+    assert.ok(isSupportedOarNodeVersion(minimum));
+  }
+  assert.equal(isSupportedOarNodeVersion('24.20.9'), false);
+  assert.equal(isSupportedOarNodeVersion('24.21.0'), true);
+  assert.equal(isSupportedOarNodeVersion('v24.21.0-rc.1'), false);
+  assert.equal(isSupportedOarNodeVersion('24.21.0+build.1'), true);
+  assert.equal(isSupportedOarNodeVersion('25.0.0-rc.1'), true);
+});
 
 const expected = ['cursor', 'codebuddy', 'devin', 'factory', 'grok', 'kimi', 'opencode', 'qoder', 'qwen'];
 const hooks = (events: EmittedEvent[]): TurnHooks => ({ emit: event => events.push(event), requestApproval: async () => ({ cancelled: true }) });
@@ -124,6 +137,9 @@ test('native models keep opaque ids, default and supported efforts; login refusa
 test('OAR environment removes inherited hub authority and retains explicitly scoped tools', () => {
   const env = oarEnvironment({}, { LOOCHAT_TOOLS_KEY: 'scoped-test-key', LOOCHAT_TOOLS_SOCKET: '/tmp/test.sock' });
   assert.equal(env.LOOCHAT_TOKEN, null);
+  assert.equal(env.LOOCHAT_HUB_TOKEN, null);
+  assert.equal(env.CALLI_HUB_TOKEN, null);
+  assert.equal(env.LOOPX_OAR_HOST_TOKEN, null);
   assert.equal(env.LOOCHAT_TEAM_KEY, null);
   assert.equal(env.LOOCHAT_TOOLS_KEY, 'scoped-test-key');
 });

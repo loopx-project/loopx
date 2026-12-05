@@ -163,6 +163,32 @@ def resolve_turn_host_execution_binding(
                 ))
 
             session_binding_resolver = resolve_dsh_session
+    elif args.host == "oar":
+        from ..control_plane.turn_driver.oar_turn_host import (
+            build_oar_turn_host_runner,
+            oar_turn_session_file,
+        )
+
+        host_runner = build_oar_turn_host_runner(
+            args,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            project=project,
+            goal_ref=goal_ref,
+            goal_admission=goal_admission,
+            current_launch_decision=current_launch_decision,
+        )
+
+        def resolve_oar_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            return cast(dict[str, str] | None, run_once_module.codex_cli_session_binding(
+                runtime_root, goal_admission=goal_admission, host="oar",
+                session_file=oar_turn_session_file(args.oar_runtime),
+                include_native_session_digest=True,
+                **({"work_contract": payload["work_contract"]} if "work_contract" in payload
+                   else {"turn_envelope": envelope}),
+            ))
+
+        session_binding_resolver = resolve_oar_session
 
     return host_runner, session_binding_resolver, dispatch_operation
 
@@ -503,6 +529,27 @@ def build_turn_run_once_exception_payload(
         execution_started=execution_started,
         journal_readback=journal_readback,
     )
+    recovery = err_payload.get("unsettled_host_turn_recovery")
+    instance = getattr(args, "turn_instance_id", None)
+    if (instance and isinstance(recovery, Mapping) and recovery.get("scope") == "current_turn"
+            and recovery.get("turn_instance_id") == instance and recovery.get("binding_kind") == "todo"
+            and isinstance(recovery.get("binding_id"), str) and recovery["binding_id"]):
+        from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+
+        # A quota receipt can exist without a Turn journal. Offer journal
+        # replay only when the unique journal at this wake belongs to the
+        # receipt's Todo and Goal lifetime.
+        try:
+            original = find_loopx_turn_key_by_instance(
+                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, turn_instance_id=instance,
+                receipt_todo_id=recovery["binding_id"], receipt_goal_ref=payload.get("goal_ref"),
+            )
+        except Exception:  # noqa: BLE001 - preserve the bounded recovery action and original error
+            original = None
+        if original is not None:
+            err_payload["resume_turn_instance_id"] = instance
+            err_payload["resume_turn_key"] = original
+            err_payload["error"] += f". Use --resume-turn-key {original} to read the original Turn journal."
     if "staged_replan_successor" in writeback_abort_metadata:
         err_payload["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]
     if "cleanup_diagnostics" in writeback_abort_metadata:

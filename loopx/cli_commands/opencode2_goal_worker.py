@@ -35,7 +35,7 @@ def _materialized_worker_path() -> Path:
 
 
 def register_opencode2_goal_worker_command(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "opencode2-goal-worker",
@@ -74,27 +74,91 @@ def register_opencode2_goal_worker_command(
     parser.add_argument(
         "--force-resume",
         action="store_true",
-        help="Restart the loop even when worker state is paused.",
+        help=(
+            "Restart a paused loop. For --engine oar, an unverified in-flight dispatch "
+            "is still checked against durable session records first and stays paused if uncertain."
+        ),
+    )
+    parser.add_argument(
+        "--discard-uncertain-dispatch",
+        action="store_true",
+        help=(
+            "OAR only: after verifying durable records cannot confirm an unverified in-flight "
+            "dispatch, discard it and explicitly authorize re-execution."
+        ),
     )
     parser.add_argument(
         "--state-dir",
         help="Override the worker state directory.",
     )
+    parser.add_argument(
+        "--engine",
+        choices=("api", "oar"),
+        default="api",
+        help="Execution engine: 'api' (default OpenCode 2 HTTP API attach) or 'oar' (unified OAR Goal Worker).",
+    )
+    parser.add_argument(
+        "--runtime",
+        help="OAR runtime. New workers default to Codex with workspace-write. Resume uses the saved runtime.",
+    )
+    parser.add_argument("--model", help="Optional model override when --engine oar is selected.")
+    parser.add_argument(
+        "--reasoning-effort",
+        help="Optional reasoning effort override when --engine oar is selected.",
+    )
     return parser
+
+
+def _oar_goal_worker_script() -> Path:
+    return Path(__file__).resolve().parents[1] / "control_plane" / "oar" / "goal_worker.ts"
 
 
 def handle_opencode2_goal_worker_command(
     args: argparse.Namespace, print_payload: PrintPayload
 ) -> int:
-    worker_path = _materialized_worker_path()
-    node_args = [
-        "node",
-        str(worker_path),
-        "--goal-id",
-        args.goal_id,
-        "--directory",
-        args.directory,
-    ]
+    engine = str(getattr(args, "engine", "api") or "api").strip().lower()
+    discard_uncertain = bool(getattr(args, "discard_uncertain_dispatch", False))
+    if discard_uncertain and engine != "oar":
+        payload: dict[str, object] = {
+            "ok": False,
+            "schema_version": "loopx_opencode2_worker_error_v0",
+            "error_kind": "invalid_argument",
+            "reason": "--discard-uncertain-dispatch is only supported with --engine oar.",
+        }
+        print_payload(payload, args.format, _render_worker_markdown)
+        return 1
+    if engine == "oar":
+        node_args = [
+            "node",
+            "--no-warnings",
+            "--experimental-sqlite",
+            "--experimental-strip-types",
+            str(_oar_goal_worker_script()),
+            "--goal-id",
+            args.goal_id,
+            "--directory",
+            args.directory,
+        ]
+        if runtime := getattr(args, "runtime", None):
+            node_args += ["--runtime", runtime]
+        model = getattr(args, "model", None)
+        if model:
+            node_args += ["--model", str(model)]
+        reasoning_effort = getattr(args, "reasoning_effort", None)
+        if reasoning_effort:
+            node_args += ["--reasoning-effort", str(reasoning_effort)]
+        if discard_uncertain:
+            node_args.append("--discard-uncertain-dispatch")
+    else:
+        worker_path = _materialized_worker_path()
+        node_args = [
+            "node",
+            str(worker_path),
+            "--goal-id",
+            args.goal_id,
+            "--directory",
+            args.directory,
+        ]
     if args.agent_id:
         node_args += ["--agent-id", args.agent_id]
     if args.registry:
@@ -105,9 +169,9 @@ def handle_opencode2_goal_worker_command(
         node_args += ["--session-id", args.session_id]
     if args.task_body:
         node_args += ["--task-body", args.task_body]
-    if args.max_turns:
+    if args.max_turns is not None:
         node_args += ["--max-turns", str(args.max_turns)]
-    if args.max_duration_minutes:
+    if args.max_duration_minutes is not None:
         node_args += ["--max-duration-minutes", str(args.max_duration_minutes)]
     if args.force_resume:
         node_args.append("--force-resume")
@@ -122,7 +186,7 @@ def handle_opencode2_goal_worker_command(
             text=True, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError:
-        payload = {
+        payload: dict[str, object] = {
             "ok": False,
             "schema_version": "loopx_opencode2_worker_error_v0",
             "error_kind": "node_unavailable",
@@ -172,7 +236,7 @@ def handle_opencode2_goal_worker_command(
     except json.JSONDecodeError:
         parsed = None
     if not isinstance(parsed, dict) or parsed.get("operation") != "opencode2_goal_worker":
-        payload: dict[str, object] = {
+        payload = {
             "ok": False,
             "schema_version": "loopx_opencode2_worker_result_v0",
             "operation": "opencode2_goal_worker",
@@ -191,7 +255,7 @@ def handle_opencode2_goal_worker_command(
         print_payload(payload, args.format, _render_worker_markdown)
         return 1
     ok = process.returncode == 0 and parsed.get("ok", True) is not False
-    payload: dict[str, object] = {
+    payload = {
         "schema_version": "loopx_opencode2_worker_result_v0",
         "operation": "opencode2_goal_worker",
     }
@@ -206,8 +270,8 @@ def handle_opencode2_goal_worker_command(
 
 
 def _render_worker_markdown(payload: dict[str, object]) -> str:
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    kind = result.get("kind", "error")
+    result = payload.get("result")
+    kind = result.get("kind", "error") if isinstance(result, dict) else "error"
     lines = [
         "# LoopX OpenCode 2 goal worker",
         "",

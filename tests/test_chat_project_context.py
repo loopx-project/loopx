@@ -65,3 +65,23 @@ def test_steward_and_collaboration_preserve_the_same_receiver_source_boundaries(
     assert "Measurements support that explanation" in collaboration
     assert "Preparation, saving, delivery, adoption, execution and acceptance are distinct" in steward
     assert "Preserve the original author, audience and facts" in steward
+
+
+def test_project_model_discovery_uses_the_selected_workspace(ordinary, monkeypatch):  # noqa: F811
+    store, runtime, contexts, request, _, _, workspace = ordinary
+    ref = contexts.available()[0]["project_ref"]
+    calls = []
+
+    def discover(agent_id, *, work_dir):
+        calls.append((agent_id, work_dir))
+        return {"agent_id": agent_id, "supported": True}
+
+    monkeypatch.setattr(runtime, "inspect_agent_model_options", discover)
+    path = "/api/chat/agent-model-options"
+    body = {"agent_id": "grok", "project_ref": ref}
+    status, response = request(path, body)
+    assert status == 200, response
+    assert request(path, {**body, "project_ref": "unknown-project"})[0] == 400
+    assert request(path, {**body, "goal_id": "goal"})[0] == 400
+    assert calls == [("grok", workspace)]
+    assert not store.list_sessions()

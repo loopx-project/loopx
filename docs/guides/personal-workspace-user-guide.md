@@ -14,8 +14,8 @@
 
 ## 🚀 1. 快速启动与访问
 
-先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 22.22.3+
-（推荐 24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
+先按[安装指南](installing-loopx.md)准备 LoopX、Python 3.11+ 和 Node.js 24.21.0+
+（24 LTS）。普通使用不需要克隆源码或启动前端开发服务器。
 在你要使用的项目目录打开终端，执行：
 
 ```bash

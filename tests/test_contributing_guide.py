@@ -17,9 +17,14 @@ CONTRIBUTING = REPO_ROOT / "CONTRIBUTING.md"
 NODE_REQUIREMENT_SURFACES = (
     "README.md",
     "README.zh-CN.md",
+    "README.ja.md",
     "CONTRIBUTING.md",
     "pyproject.toml",
     "docs/guides/installing-loopx.md",
+    "docs/reference/protocols/host-integration-surface-v0.md",
+    "docs/development/frontend-delivery.md",
+    "apps/desktop/loopx-control-plane/README.md",
+    "packages/loopx-core/README.md",
     "loopx/entrypoint.py",
 )
 

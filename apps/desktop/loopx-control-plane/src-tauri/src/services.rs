@@ -1205,7 +1205,7 @@ fn nvm_bin_agrees_with_inherited_node(nvm_bin: &Path, inherited: Option<&std::ff
 // recorded `default` alias is not chosen over a newer installed version that
 // meets the supported floor.
 #[cfg(unix)]
-const MINIMUM_SUPPORTED_NODE: (u64, u64, u64) = (22, 22, 3);
+const MINIMUM_SUPPORTED_NODE: (u64, u64, u64) = (24, 21, 0);
 
 // `.../versions/node/<version>/bin` -> `<version>` as a comparable tuple.
 #[cfg(unix)]
@@ -1343,8 +1343,6 @@ fn runtime_search_path_from(
                 // services it starts; Core still qualifies the actual version.
                 PathBuf::from("/opt/homebrew/opt/node@24/bin"),
                 PathBuf::from("/usr/local/opt/node@24/bin"),
-                PathBuf::from("/opt/homebrew/opt/node@22/bin"),
-                PathBuf::from("/usr/local/opt/node@22/bin"),
             ],
         );
     }

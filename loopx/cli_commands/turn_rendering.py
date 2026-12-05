@@ -382,7 +382,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
             *_turn_start_observation_lines(payload),
             *([f"- error: {payload['error']}"] if payload.get("error") else []),
             *([f"- resume original Turn with `--resume-turn-instance-id {shlex.quote(prior_instance)}`"]
-              if isinstance(prior_instance, str) and prior_instance else []),
+              if isinstance(prior_instance, str) and prior_instance and not payload.get("resume_turn_key") else []),
             *([f"- {action}" for action in next_actions if isinstance(action, str)]
               if isinstance(next_actions, list) else []),
             *(

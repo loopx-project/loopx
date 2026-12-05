@@ -32,6 +32,31 @@ they do not become archive installs. Stable PyPI wheels already contain Chat's
 frontend. Node is needed for the TypeScript runtime described below, but npm
 and a local frontend build are not part of a normal package upgrade.
 
+Wheels also carry OAR's locked JavaScript bridge dependencies. They are prepared
+by the distribution build, including their published resources and licenses;
+the installed session host never invokes npm or downloads packages. Node.js
+24.21.0 or later and the selected agent's native CLI/account remain prerequisites.
+Optional agent SDKs are not bundled: Pi/Bottega can use their separately installed
+CLI, and hosted or optional SDK runtimes retain their explicit setup requirements.
+
+Building a wheel or source distribution from a checkout requires Node and npm.
+The existing build hook uses the repository's exact `package.json` and
+`package-lock.json` in a temporary directory, with development/optional packages
+and install scripts disabled. It does not copy a developer's `node_modules`.
+The source distribution retains both npm inputs and the verified dependency
+bundle, so a wheel rebuilt from that source archive does not need npm or network
+access. Changed inputs or missing/modified bundled files stop that rebuild.
+Promoting a source checkout into a local release uses the same locked build.
+Installers verify the existing OAR bundle when installing a prebuilt snapshot.
+
+中文：wheel 已携带锁定的 OAR JavaScript 桥接依赖、资源和许可证；运行时不执行
+npm 或下载依赖。仍需 Node.js 24.21.0+ 及所选 Agent 的原生 CLI／账户，按需 SDK
+保持单独配置。从 checkout 构建需要 Node/npm，构建钩子只在临时目录安装锁定的
+必需依赖，不执行安装脚本、不复制开发者的 node_modules。sdist 同时保留 npm
+输入和已校验的 bundle，离线重建 wheel 时拒绝过期或损坏的依赖。
+从源码 checkout 提升为本地默认版本时，安装器使用同一套锁定依赖构建流程；
+从预构建快照安装时，安装器校验其中已打包的 OAR 依赖。
+
 Managed snapshots inherit their recorded repo and ref, including a pinned SHA.
 New snapshots default to stable. Stable snapshots use the runtime attached to
 the latest stable release; main uses the latest **qualified** main snapshot,
@@ -138,8 +163,8 @@ phase timings are release evidence. A 20 MiB runtime is an evaluation target,
 not a waived dependency check or a global p50/p95 promise.
 
 LoopX's Effect Program core runs in a managed, idle-exiting TypeScript runtime
-and requires Node.js 22.22.3 or later; Node.js 24 LTS is the recommended primary
-runtime. LoopX starts and reuses that local runtime automatically; users do not
+and requires Node.js 24.21.0 or later (Node.js 24 LTS is the primary supported
+runtime). LoopX starts and reuses that local runtime automatically; users do not
 run a daemon manually. The runtime binds only to loopback, authenticates
 requests with a user-private token, rotates when the packaged Effect core
 changes, and exits after an idle period. `loopx doctor`
@@ -183,14 +208,11 @@ loopback 端点与 token 仍能认证相同 PID 和源码修订，则复用现�
 启动第二个 daemon；否则下一次请求冷启动，同时 doctor 保留 locator 诊断供回读。
 
 The CI and release lanes use Node.js 24 LTS. Node.js 26 remains a non-blocking
-forward-compatibility probe and is not a supported-version promise. After the
-Node.js 22 maintenance window ends, a separate policy change will raise the
-minimum to Node.js 24.12 or newer and remove no-longer-needed experimental
-flags.
+forward-compatibility probe and is not a supported-version promise.
 
 ```bash
 node --version
-# v22.22.3 or newer
+# v24.21.0 or newer
 ```
 
 Use `loopx doctor --deep` after installation to start the managed runtime and
