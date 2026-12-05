@@ -399,6 +399,19 @@ export function referenceExploreGuidance(payload: JsonObject): JsonObject {
 
 const VISION_AUDIT_PATH = CLI_VISION_AUDIT_REFERENCE.projection_ref;
 
+/** Resolve the same named view the selection reader presents. This view is
+ * only for planning a model read; the signed capture remains the source. */
+export function expandCliVisionAuditForRead(payload: JsonObject): JsonObject {
+  if (payload.schema_version !== COMPLETE_TURN_DECISION_VERSION) return payload;
+  const interaction = object(payload.interaction_contract), cli = object(interaction.cli_channel);
+  const audit = object(cli.vision_continuation_audit);
+  if (audit.projection_view !== "cli_channel") return payload;
+  requireVisionAuditReferences(payload);
+  const view = cliVisionAuditView(object(payload.vision_continuation_audit));
+  if (!view) throw new EffectRuntimeRequestError("CLI Vision audit view requires its inline owner");
+  return {...payload, interaction_contract: {...interaction, cli_channel: {...cli, vision_continuation_audit: view}}};
+}
+
 /** Exact copies use the complete root as their projection. */
 function visionAuditReference(audit: JsonObject): JsonObject {
   const reference: JsonObject = {

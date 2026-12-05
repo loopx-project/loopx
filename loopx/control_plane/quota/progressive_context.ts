@@ -217,12 +217,43 @@ function reusableSettlementReadFields(context: JsonObject): ReusableReadField[] 
   return fields;
 }
 
+/** Keep the current audit decision and reason in the opening. Repeat the
+ * original guidance when the audit, source or admission no longer matches. */
+function reusableVisionGapJudge(context: JsonObject): ReusableReadField | undefined {
+  const interaction = jsonObject(context.interaction_contract);
+  const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+  const identity = interaction && readySettlementIdentity(context, interaction, plan);
+  const auditPath: Path = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const audit = jsonObject(at(context, auditPath)), judge = jsonObject(audit?.vision_gap_judge);
+  const freshKeys = ["done", "decision", "reason"];
+  const instructions = ["agent_judge_instruction", "evidence_read_instruction", "registry_read_instruction", "otherwise"];
+  const criteria = ["done_only_when", "continue_when"];
+  if (!identity || context.schema_version !== COMPLETE_TURN_DECISION_VERSION ||
+      interaction?.mode !== "bounded_delivery" || plan?.schema_version !== "quota_settlement_plan_v2" ||
+      jsonObject(interaction.user_channel)?.action_required !== false ||
+      context.autonomous_replan_obligation != null || context.replan_action_packet != null ||
+      context.goal_id !== identity.goal_id || jsonObject(context.agent_identity)?.agent_id !== identity.agent_id ||
+      typeof context.registry !== "string" || !context.registry ||
+      typeof context.runtime_root !== "string" || !context.runtime_root ||
+      audit?.required !== true || !judge || typeof judge.done !== "boolean" ||
+      typeof judge.decision !== "string" || typeof judge.reason !== "string" ||
+      !known(audit, ["required", "required_before_closeout", "recommended_action", "vision_gap_judge"]) ||
+      !known(judge, [...freshKeys, ...instructions, ...criteria]) ||
+      !instructions.every(key => typeof judge[key] === "string") ||
+      !criteria.every(key => Array.isArray(judge[key]) && judge[key].every(value => typeof value === "string"))) return undefined;
+  return {path: [...auditPath, "vision_gap_judge"], freshKeys, minimumBytes: MIN_REUSABLE_BODY_BYTES,
+    sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
+      identity.goal_id, identity.agent_id, identity.todo_id])};
+}
+
 /** One registry for bodies eligible for observed reuse, regardless of whether
  * the reader delivered the body itself or packaged it in a complete parent. */
-function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactBody): ReusableReadField[] {
+function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactBody,
+    includeVisionDetail = false): ReusableReadField[] {
   const exactFields = exactBody && at(context, exactBody.path) !== undefined
     ? [{...exactBody, freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}] : [];
-  const fields = [...exactFields, ...reusableSettlementReadFields(context)];
+  const visionJudge = includeVisionDetail ? undefined : reusableVisionGapJudge(context);
+  const fields = [...exactFields, ...reusableSettlementReadFields(context), ...(visionJudge ? [visionJudge] : [])];
   const workPath: Path = ["interaction_contract", "agent_channel", "work_context"];
   const work = jsonObject(at(context, workPath));
   const base = [...workPath, "sources"];
@@ -512,7 +543,8 @@ function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: 
   const context = contextWithCliVisionAudit(requireJsonObject(request.context, "current first read"));
   const seen = requireJsonObject(request.consumed_pointers, "observed sections");
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
-  const fields = new Map(reusableFirstReadFields(context, exactBody).map(field => [pointer(field.path), field]));
+  const fields = new Map(reusableFirstReadFields(context, exactBody, request.include_vision_detail === true)
+    .map(field => [pointer(field.path), field]));
   const parents = new Set([...fields.values()].flatMap(({path}) => path.map((_, i) => pointer(path.slice(0, i)))));
   const identity = contextSourceIdentity(request, request.source_number_tokens);
   const reused: JsonObject = {};
@@ -1069,7 +1101,8 @@ function nativeContextContinuity(codec: JsonObject): JsonObject {
  * back through Python. Capture publication and native locking remain Host IO. */
 export function prepareProgressiveContextDelivery(request: JsonObject, legacyFields: readonly string[],
     decisionFields: readonly string[], plan = contextProjectionPlan(request),
-    exactBody?: ReusableExactBody, inlineOpening?: JsonObject): JsonObject {
+    exactBody?: ReusableExactBody, inlineOpening?: JsonObject,
+    resolveObservedView?: (context: JsonObject) => JsonObject): JsonObject {
   if (request.include_initial_read_plan !== undefined)
     requireBoolean(request.include_initial_read_plan, "include_initial_read_plan");
   const options = jsonObject(request.native_projection);
@@ -1104,7 +1137,9 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   // Full native delivery can use that copy; delta still carries its own edits.
   if (request.source_edits === true && delivery.mode === "full") delete delivery.context;
   const observed = observe && pointers.length
-    ? withLinkedObservedRemainder(observedFirstRead(codec, pointers, exactBody), initial, openingSplit?.details) : undefined;
+    ? withLinkedObservedRemainder(observedFirstRead({...codec,
+      context: resolveObservedView?.(required.context) ?? required.context,
+    }, pointers, exactBody), initial, openingSplit?.details) : undefined;
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   const detail = initial?.initial && request.include_vision_detail !== true && options?.progressive_enabled !== false
     ? pendingInboxSettlementSelectors(requireJsonObject(request.context, "current projection")) : undefined;
