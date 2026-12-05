@@ -533,6 +533,17 @@ export const IconSettings = (p: { size?: number }) => (
     <path d="M12 3.5l1.6 2.3 2.7-.6.8 2.7 2.6 1-1 2.6 1 2.6-2.6 1-.8 2.7-2.7-.6L12 20.5l-1.6-2.3-2.7.6-.8-2.7-2.6-1 1-2.6-1-2.6 2.6-1 .8-2.7 2.7.6z" />
   </Svg>
 );
+/** Two fine horizontal sliders: quiet settings trigger. */
+export const IconSliders = ({ size = 16 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.55} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <line x1="4" y1="8.5" x2="11.5" y2="8.5" />
+    <circle cx="13.8" cy="8.5" r="2.3" />
+    <line x1="16.1" y1="8.5" x2="20" y2="8.5" />
+    <line x1="4" y1="15.5" x2="7.9" y2="15.5" />
+    <circle cx="10.2" cy="15.5" r="2.3" />
+    <line x1="12.5" y1="15.5" x2="20" y2="15.5" />
+  </svg>
+);
 /** A git worktree: the fork's branch, ending in a checkout of its own. */
 export const IconWorktree = (p: { size?: number }) => (
   <Svg {...p}>

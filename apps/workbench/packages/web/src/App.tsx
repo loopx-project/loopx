@@ -123,9 +123,12 @@ import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
 import type { CreatedLoop } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
-import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { ComposerOptionsPopover, LoopComposerFooter, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { LoopSupervisionBar } from './components/LoopSupervisionBar';
 import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
+import { LoopCycleIcon } from './components/LoopCycleIcon';
+import { LoopRightRail, type RightRailTab } from './components/LoopRightRail';
+import { GoalTasks } from './components/GoalTasks';
 import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
 import { defaultGoalPermission, fetchGoalCapabilities, goalOf, type GoalAgentCapability, type GoalPermission } from './loopx/launch';
@@ -1610,11 +1613,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setAtBottom(isNearBottom(el));
   }, [onSettings, selectedId]);
 
-  // Keep the view pinned to the bottom while the user has not scrolled up.
+  // Keep the view pinned to the bottom for active threads; empty/new-loop views always start at the top.
   useEffect(() => {
     const el = scrollerRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [displayEvents, selected?.autoHandover?.state]);
+    if (!el) return;
+    if (!selected) {
+      el.scrollTop = 0;
+      return;
+    }
+    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [displayEvents, selected?.id, selected?.autoHandover?.state, draftMain]);
 
   // Screenshots and slow-rendering blocks grow the thread after the scroll above, which used to
   // leave a reopened thread parked at the top. Watching the thread's height keeps it pinned. The
@@ -1952,7 +1960,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // conversation on a wide one. Ordinary threads remember their switch and start open; the steward
   // stays calm and chat-first until opened on demand or targeted by a Goal deep link.
   const overviewDock = useMinWidth(OVERVIEW_DOCK_MIN_WIDTH) && (!onPage || onSteward);
-  const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, true);
+  const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);
+  const [rightRailTab, setRightRailTab] = useState<RightRailTab | null>(null);
+  useEffect(() => { setRightRailTab(null); }, [selectedId, onPage]);
   const [stewardOverviewOpen, setStewardOverviewOpen] = useState(() => Boolean(goalRequest));
   const activeOverviewOpen = onSteward ? stewardOverviewOpen : overviewOpen;
   const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setOverviewOpen;
@@ -2837,25 +2847,31 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   // The top bar names a thread's agent and directory, so the composer does not repeat them: its
   // strip is only for choosing them, before the thread exists.
+  const draftAgentPicker = (
+    <AgentPicker api={api} agents={agents} teams={draftMain ? [] : teamDefinitions} value={draftTeam ? `team:${draftTeam}` : draftAgent} onChange={value => { const id = teamRecipient(value); setDraftTeam(id); if (id) { setDraftScratch(false); setDraftWorktree(false); setDraftCollaboration(false); } else pickAgent(value); }} accounts={accounts} onAddAccount={addAccount} />
+  );
+  const draftProjectPicker = (
+    <ProjectPicker
+      projects={projectOptions}
+      machineLabel={host?.label ?? (hostId ? t('app.remoteMachine') : t('hosts.local'))}
+      remote={Boolean(hostId)}
+      cwd={draftCwd}
+      scratch={draftScratch && !draftMain}
+      scratchAvailable={scratchAvailable && !draftTeam && !draftMain}
+      onPick={(cwd) => {
+        setDraftCwd(cwd);
+        setDraftScratch(false);
+      }}
+      onScratch={() => setDraftScratch(true)}
+      onBrowse={() => setShowDirPicker(true)}
+      onNewProject={() => setProjectDialog('new')}
+      onManageRoots={() => setProjectDialog('roots')}
+    />
+  );
   const header = selected || threadPending ? null : (
     <>
-      <AgentPicker api={api} agents={agents} teams={draftMain ? [] : teamDefinitions} value={draftTeam ? `team:${draftTeam}` : draftAgent} onChange={value => { const id = teamRecipient(value); setDraftTeam(id); if (id) { setDraftScratch(false); setDraftWorktree(false); setDraftCollaboration(false); } else pickAgent(value); }} accounts={accounts} onAddAccount={addAccount} />
-      <ProjectPicker
-        projects={projectOptions}
-        machineLabel={host?.label ?? (hostId ? t('app.remoteMachine') : t('hosts.local'))}
-        remote={Boolean(hostId)}
-        cwd={draftCwd}
-        scratch={draftScratch && !draftMain}
-        scratchAvailable={scratchAvailable && !draftTeam && !draftMain}
-        onPick={(cwd) => {
-          setDraftCwd(cwd);
-          setDraftScratch(false);
-        }}
-        onScratch={() => setDraftScratch(true)}
-        onBrowse={() => setShowDirPicker(true)}
-        onNewProject={() => setProjectDialog('new')}
-        onManageRoots={() => setProjectDialog('roots')}
-      />
+      {draftAgentPicker}
+      {draftProjectPicker}
       {onHost && <MachinePicker
         hosts={hosts}
         current={hostId}
@@ -3060,6 +3076,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   loopMatterRef.current = loopMatter;
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
   selectedMainGoalIdRef.current = selectedMainGoalId;
+  const selectedAttention = useMemo(
+    () => (selectedMainGoalId ? loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId) : undefined),
+    [loopxStatus, selectedMainGoalId],
+  );
+  const showRightRail = Boolean(!compact && !onPage && hostUp && !showcase && selected);
+  const openRightRailDrawer = useCallback((tab: RightRailTab | null) => {
+    setRightRailTab(tab);
+    if (tab === 'supervision') loopMatterRef.current.setSupervisionPanelOpen(true);
+    if (tab === 'overview' && api && selected) {
+      void prepareOverview(api, selected.id, selected.updatedAt);
+    }
+  }, [api, selected]);
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
@@ -3068,43 +3096,43 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const canCompact = activeCaps?.compact ?? (commandsByKey[commandsKey] ?? []).some((command) => command.name === 'compact' && command.kind !== 'skill');
   // The agent's own context breakdown command, when its list has one (Claude Code's /context).
   const hasContextCommand = (commandsByKey[commandsKey] ?? []).some((command) => command.name === 'context' && command.kind !== 'skill');
+  const usageSlot = selected && !controller.turn && (timeline.usage || canCompact) ? (
+    <UsageMeter
+      key={selected.id}
+      usage={timeline.usage}
+      sample={timeline.lastSample}
+      api={api}
+      threadId={selected.id}
+      onCompact={canCompact ? () => send('/compact', []) : undefined}
+      onContext={hasContextCommand ? () => send('/context', []) : undefined}
+      running={running}
+      compactQueued={selected.queued?.some((message) => message.text.trim() === '/compact')}
+      compactDisabled={(selected.queued?.length ?? 0) >= MAX_QUEUED}
+    />
+  ) : null;
 
-  const right = (
-    <>
-      {selected && (timeline.usage || canCompact) && <UsageMeter
-        key={selected.id}
-        usage={timeline.usage}
-        sample={timeline.lastSample}
-        api={api}
-        threadId={selected.id}
-        onCompact={canCompact ? () => send('/compact', []) : undefined}
-        onContext={hasContextCommand ? () => send('/context', []) : undefined}
-        running={running}
-        compactQueued={selected.queued?.some((message) => message.text.trim() === '/compact')}
-        compactDisabled={(selected.queued?.length ?? 0) >= MAX_QUEUED}
-      />}
-      <ModelPicker
-        preferenceStatus={!selected ? modelPreferences.status : undefined}
-        onRetryPreference={() => void modelPreferences.refresh()}
-        catalog={activeCaps?.modelCatalog}
-        models={models}
-        model={model}
-        efforts={effortLevels}
-        effort={effort}
-        speed={speed}
-        onSpeed={activeCaps?.speed ? v => selected ? updateSelected({ speed: v }) : modelPreferences.change(draftAgent, { model: draftModel, speed: v }) : undefined}
-        onDiagnose={() => openObservability('diagnostics', activeAgent)}
-        openSignal={modelSignal}
-        onOpen={() => refreshActiveModels(true)}
-        onModel={(v) => {
-          if (selected) return updateSelected({ model: v });
-          modelPreferences.change(draftAgent, { model: v });
-        }}
-        onEffort={(v) => selected ? updateSelected({ effort: v }) : modelPreferences.change(draftAgent, { model: draftModel, effort: v })}
-      />
+  const modelPickerProps = {
+    preferenceStatus: !selected ? modelPreferences.status : undefined,
+    onRetryPreference: () => void modelPreferences.refresh(),
+    catalog: activeCaps?.modelCatalog,
+    models,
+    model,
+    efforts: effortLevels,
+    effort,
+    speed,
+    onSpeed: activeCaps?.speed ? (v: string | null) => selected ? updateSelected({ speed: v }) : modelPreferences.change(draftAgent, { model: draftModel, speed: v }) : undefined,
+    onDiagnose: () => openObservability('diagnostics', activeAgent),
+    openSignal: modelSignal,
+    onOpen: () => refreshActiveModels(true),
+    onModel: (v: string | null) => {
+      if (selected) return updateSelected({ model: v });
+      modelPreferences.change(draftAgent, { model: v });
+    },
+    onEffort: (v: string | null) => selected ? updateSelected({ effort: v }) : modelPreferences.change(draftAgent, { model: draftModel, effort: v }),
+  };
 
-    </>
-  );
+  const right = <ModelPicker {...modelPickerProps} />;
+  const footerModelSlot = <ModelPicker {...modelPickerProps} footerMode />;
 
   const settingsGroups: SettingsGroup[] = [
     { label: t('settings.preferences'), entries: [
@@ -3407,7 +3435,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
             <div className="topbar-title-pill">
-              {placeShown && !compact && <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} />}
+              {placeShown && !compact && selected?.cwd && (
+                <span className="topbar-breadcrumb-wrap">
+                  <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{folderName(selected.cwd)}</span>} />
+                  <span className="topbar-breadcrumb-sep" aria-hidden="true">/</span>
+                </span>
+              )}
               {threadPending && !viewTitle && !compact && <div className="pop" aria-hidden="true"><span className="icon-btn place-icon"><IconFolder size={16} /></span></div>}
               {compact && placeShown ? (
                 <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={onRouterThread ? routerTitle : selected!.title} />
@@ -3434,7 +3467,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           </div>
-          {(selected || onSteward) && (
+          {(selected || onSteward) && (!showRightRail || onSteward || compact) && (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
               {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
                   and the files. On the steward, quiet glass circles keep the chat unobstructed. */}
@@ -3510,15 +3543,141 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           )}
         </header>}
 
-        {!onPage && !(host && !hostUp) && selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && (
-          <LoopSupervisionBar
-            goalId={selectedMainGoalId}
-            state={loopMatter}
-            attention={loopxStatus?.attention.find((a) => a.goalId === selectedMainGoalId)}
-            onOpenGeneralSettings={() => openSettings('general')}
-            onOpenApprovals={() => setMainDockTab('approvals')}
+        {showRightRail && (
+          <LoopRightRail
+            isLoop={Boolean(selected && selectedMainGoalId && !controllerSuppressed)}
+            activeDrawer={rightRailTab}
+            onSelectDrawer={openRightRailDrawer}
+            onOpenFiles={
+              selected && api
+                ? () => {
+                    setRightRailTab(null);
+                    setFilesThreadId(selected.id);
+                    setFiles((cur) => (cur ? null : { path: null, seq: ++filesSeq.current }));
+                  }
+                : undefined
+            }
+            filesOpen={Boolean(files)}
+            onOpenSchedules={
+              !showcase
+                ? () => {
+                    setRightRailTab(null);
+                    openSchedules('');
+                  }
+                : undefined
+            }
+            schedulesOpen={onSchedules}
+            onOpenTerminal={
+              selected || draftCwd
+                ? () => {
+                    setRightRailTab(null);
+                    setTermOpen((v) => !v);
+                  }
+                : undefined
+            }
+            terminalOpen={termOpen}
+            onOpenMore={
+              selected
+                ? (x, y) => threadActions.openPageMenu(selected, x, y)
+                : undefined
+            }
+            drawerTitle={
+              rightRailTab === 'overview'
+                ? selected
+                  ? `${selected.title} · ${t('rail.goalAndTodos')}`
+                  : t('rail.goalAndTodos')
+                : rightRailTab === 'subtasks'
+                  ? t('rail.subtasks')
+                  : rightRailTab === 'todos'
+                    ? t('mainConv.dock.todos')
+                    : rightRailTab === 'supervision'
+                      ? t('rail.supervision')
+                      : undefined
+            }
+            drawerBody={
+              rightRailTab === 'overview' ? (
+                selected ? (
+                  overviewBody(() => setRightRailTab(null), false)
+                ) : (
+                  <p className="goal-empty">{t('overview.empty')}</p>
+                )
+              ) : rightRailTab === 'subtasks' && selected && selectedMainGoalId ? (
+                <div className="wb-drawer-subtasks">
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                    <button
+                      type="button"
+                      className="main-dock-link-btn is-primary"
+                      onClick={() => {
+                        setRightRailTab(null);
+                        setMainDockTab('dispatch');
+                      }}
+                    >
+                      + {t('mainConv.decision.footerDispatch')}
+                    </button>
+                  </div>
+                  {loopMatter.classifiedTasks.length === 0 ? (
+                    <p className="main-dock-empty">{t('mainConv.dock.noInProgress')}</p>
+                  ) : (
+                    <ul className="wb-drawer-subtasks-list">
+                      {loopMatter.classifiedTasks.map((item) => {
+                        const agentLbl = agents.find((a) => a.id === item.task.agent)?.label ?? item.task.agent;
+                        return (
+                          <li key={item.task.id} className="wb-drawer-subtask-item">
+                            <div className="main-dock-task-head">
+                              <span className="main-dock-task-title">{item.task.title}</span>
+                              <span className={`main-dock-pill is-${item.tone}`}>
+                                {t(`mainConv.dock.status.${item.stateKey}`)}
+                              </span>
+                            </div>
+                            <div className="main-dock-task-meta">
+                              <span className="main-dock-agent-chip">{agentLbl}</span>
+                              {item.task.threadId && (
+                                <button
+                                  type="button"
+                                  className="main-dock-link-btn"
+                                  onClick={() => {
+                                    setRightRailTab(null);
+                                    pick(item.task.threadId!);
+                                  }}
+                                >
+                                  {t('mainConv.dock.openChild')} ↗
+                                </button>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              ) : rightRailTab === 'todos' && selectedMainGoalId ? (
+                <GoalTasks
+                  key={selectedMainGoalId}
+                  token={token}
+                  goalId={selectedMainGoalId}
+                  refreshKey={todosKey}
+                  readOnly={false}
+                  onChanged={goalsChanged}
+                />
+              ) : rightRailTab === 'supervision' && selectedMainGoalId && !controllerSuppressed ? (
+                <LoopSupervisionBar
+                  goalId={selectedMainGoalId}
+                  state={loopMatter}
+                  attention={selectedAttention}
+                  onOpenGeneralSettings={() => {
+                    setRightRailTab(null);
+                    openSettings('general');
+                  }}
+                  onOpenApprovals={() => {
+                    setRightRailTab(null);
+                    setMainDockTab('approvals');
+                  }}
+                />
+              ) : null
+            }
           />
         )}
+
         {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
             build to load, a just-archived thread to bring back. */}
         {api && !api.demo && hostUp && !showcase && (onSteward || (view === 'thread' && !selectedId && !threadPending)) && (
@@ -3818,9 +3977,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <div className={`empty${draftMain ? ' empty-loop-start' : ''}`}>
               {draftMain ? (
                 <>
-                  <span className="empty-main-mark" aria-hidden="true"><LooMark size={28} /></span>
-                  <h2>{t('mainConv.emptyHeading')}</h2>
-                  {draftCwd && <p className="empty-sub">{t('mainConv.emptySub', folderName(draftCwd))}</p>}
+                  <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
+                  <h2>{t('mainConv.emptyHeadingShort')}</h2>
                   <LoopStarters api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
                     onCreated={created => { setCreatedLoop({ ...created, nonce: Date.now() }); goalsChanged(); }}
@@ -3831,14 +3989,33 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
-          {selected && selectedMainGoalId && !controllerSuppressed && (
-            <LoopInlineTaskCards
-              tasks={loopMatter.classifiedTasks}
-              agents={agents}
-              onOpenThread={pick}
-              onOpenApprovals={() => setMainDockTab('approvals')}
-            />
-          )}
+          {selected && selectedMainGoalId && !controllerSuppressed && (() => {
+            const excludeTaskIds = new Set<string>();
+            const excludeThreadIds = new Set<string>();
+            for (const card of loopMatter.approvalCards) {
+              if (card.kind === 'review_escalated') {
+                excludeTaskIds.add(card.taskId);
+                if (card.threadId) excludeThreadIds.add(card.threadId);
+              } else if (
+                card.kind === 'thread_approval' ||
+                card.kind === 'thread_input' ||
+                card.kind === 'free_text_question' ||
+                card.kind === 'supervision_alert'
+              ) {
+                excludeThreadIds.add(card.threadId);
+              }
+            }
+            return (
+              <LoopInlineTaskCards
+                tasks={loopMatter.classifiedTasks}
+                agents={agents}
+                excludeTaskIds={excludeTaskIds}
+                excludeThreadIds={excludeThreadIds}
+                onOpenThread={pick}
+                onOpenApprovals={() => setMainDockTab('approvals')}
+              />
+            );
+          })()}
           {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
@@ -3867,6 +4044,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             sharedState={loopMatter}
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
+            inlineDecision
             onOpenThread={pick}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}
@@ -3899,13 +4077,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         /> : <Composer
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
+          surfaceClean={Boolean(selected || draftMain)}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
           sendDisabled={controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
-          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftMain ? t('mainConv.placeholder', folderName(draftCwd)) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
           onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
@@ -3934,7 +4113,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }}
           mentionDirectories={coordination?.directories ?? (collaborationDirectories.length ? collaborationDirectories : [activeCwd])}
           onStop={stop}
-          header={header}
+          header={draftMain ? null : header}
           writingMode={draftTeam || controller.turn ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
           takeover={!controller.turn && outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
           banner={controller.turn || controller.unavailable ? <ControllerTurnNotice token={token} {...controller} /> : <>{!selected && draftMain && goalCap && !goalCap.available && <p className="main-draft-hint" role="status">{t('mainConv.agentHint', goalCap.reason ?? '')}</p>}{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
@@ -3943,8 +4122,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             onCheckHabits={() => void checkWritingHabits()}
             onOpenHabits={path => void openFileLink(path).catch(handleError)} />}</>}
           planMode={!controller.turn && !draftTeam && !draftMain && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
-          left={draftTeam || controller.turn ? undefined : left}
-          right={draftTeam || controller.turn ? undefined : right}
+          left={draftTeam || selected || draftMain || controller.turn ? undefined : left}
+          right={draftTeam || selected || draftMain || controller.turn ? undefined : right}
           composerActions={controller.turn ? undefined : <>
             {(canVoice || canVoiceDraft) && !voice.state.active && (
             <button
@@ -3983,6 +4162,134 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             ? { threadId, turnId, elsewhere: true } : undefined}
           lastSent={selected ? lastSent : null}
         />}
+        {selected && !voice.state.active && !handoffActive && (() => {
+          const selectedAgentInfo = agents.find((a) => a.id === selected.agent);
+          const selectedAgentSlot = !controller.turn && !selected.archivedAt ? (
+            <AgentPicker
+              api={api}
+              agents={agents}
+              value={selected.agent}
+              onChange={(nextAgent) => {
+                if (nextAgent === selected.agent) return;
+                void threadActions.forkContinue(selected, { agent: nextAgent }).catch(() => undefined);
+              }}
+              accounts={accounts}
+              onAddAccount={addAccount}
+            />
+          ) : (
+            <span className="wb-foot-agent-static">
+              {selectedAgentInfo?.icon && <AgentMark path={selectedAgentInfo.icon} size={13} />}
+              <span className="wb-foot-agent-label">{selectedAgentInfo?.label ?? agentLabel(selected.agent)}</span>
+            </span>
+          );
+
+          if (selectedMainGoalId && !controllerSuppressed) {
+            return (
+              <LoopComposerFooter
+                state={loopMatter}
+                attention={selectedAttention}
+                agentSlot={selectedAgentSlot}
+                modelSlot={footerModelSlot}
+                usageSlot={usageSlot}
+                workspaceLabel={selected.cwd ? folderName(selected.cwd) : undefined}
+                onOpenSupervision={() => openRightRailDrawer('supervision')}
+                onOpenSubtasks={() => openRightRailDrawer('subtasks')}
+                onOpenTodos={() => openRightRailDrawer('todos')}
+              />
+            );
+          }
+
+          if (!selectedMainGoalId) {
+            const canShowPerm = !controller.turn && !draftTeam && permissionModes.length > 0 && !goalOf(selected);
+            const hasOptions = Boolean(canShowPerm || usageSlot);
+            return (
+              <div className="wb-composer-foot" data-testid="wb-composer-foot">
+                <div className="wb-foot-items">
+                  <span className="wb-foot-item wb-foot-agent">{selectedAgentSlot}</span>
+                  <span className="wb-foot-item">{footerModelSlot}</span>
+                  {selected.cwd && (
+                    <span className="wb-foot-item">
+                      <span className="wb-foot-ws">{folderName(selected.cwd)}</span>
+                    </span>
+                  )}
+                </div>
+                <ComposerOptionsPopover
+                  openSignal={canShowPerm ? permissionSignal : undefined}
+                  hasRows={hasOptions}
+                  rows={({ openedBySignal }) => [
+                    canShowPerm && {
+                      key: 'permission',
+                      label: t('statusPanel.permission'),
+                      control: (
+                        <PermissionPicker
+                          modes={permissionModes}
+                          value={permission}
+                          canAsk={activeCaps?.approvals ?? true}
+                          quietFor=""
+                          openSignal={openedBySignal ? permissionSignal : 0}
+                          onChange={(m) => updateSelected({ permissionMode: m })}
+                        />
+                      ),
+                    },
+                    Boolean(usageSlot) && {
+                      key: 'usage',
+                      label: t('pickers.contextUsage'),
+                      control: <span className="wb-foot-usage">{usageSlot}</span>,
+                    },
+                  ]}
+                />
+              </div>
+            );
+          }
+
+          return null;
+        })()}
+        {!selected && draftMain && !voice.state.active && !handoffActive && (() => {
+          const hasDraftOptions = Boolean(goalCap || onHost || (offer && !draftScratch && !draftTeam));
+          return (
+            <div className="wb-composer-foot is-draft-loop" data-testid="wb-composer-foot">
+              <div className="wb-foot-items">
+                <span className="wb-foot-item wb-foot-agent">{draftAgentPicker}</span>
+                <span className="wb-foot-item">{footerModelSlot}</span>
+                <span className="wb-foot-item">
+                  <span className="wb-foot-project">{draftProjectPicker}</span>
+                </span>
+              </div>
+              <ComposerOptionsPopover
+                openSignal={goalCap ? permissionSignal : undefined}
+                hasRows={hasDraftOptions}
+                rows={() => [
+                  Boolean(goalCap) && {
+                    key: 'permission',
+                    label: t('statusPanel.permission'),
+                    control: (
+                      <GoalPermissionPicker capability={goalCap} value={draftGoalLevel} onChange={setDraftGoalPermission} />
+                    ),
+                  },
+                  Boolean(onHost) && {
+                    key: 'machine',
+                    label: t('mainConv.footer.machine'),
+                    control: (
+                      <MachinePicker
+                        hosts={hosts}
+                        current={hostId}
+                        onPick={(id) => { if (id !== hostId) onHost?.(id); }}
+                        onManage={() => openSettings('machines')}
+                      />
+                    ),
+                  },
+                  Boolean(offer && !draftScratch && !draftTeam) && offer && {
+                    key: 'workspace',
+                    label: t('mainConv.footer.workspace'),
+                    control: (
+                      <WorkspacePicker branch={offer.branch} changes={offer.changes} worktree={draftWorktree} onChange={setDraftWorktree} />
+                    ),
+                  },
+                ]}
+              />
+            </div>
+          );
+        })()}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
         {waitingOn && selected && !controllerSuppressed && (!showcase || waitingOn.target.kind !== 'hub-plan') && (

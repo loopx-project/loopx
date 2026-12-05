@@ -236,7 +236,7 @@
 .goal-task-details dd { margin: 0; overflow-wrap: anywhere; }
 .goal-task-empty, .goal-task-more { margin: 4px 4px; color: var(--muted); font-size: 13px; }
 
-/* Steward S1 unified entry: calm Calli/Alma 2-row composer, @ session popover, and frameless local rows. */
+/* Steward S1 unified entry: calm 2-row composer, @ session popover, and frameless local rows. */
 .steward-composer .composer-anchor { position: relative; }
 .steward-composer .composer-box { border-radius: 22px; }
 .steward-mention-btn {
@@ -964,7 +964,7 @@
   .goal-report-frame { min-height: 380px; }
 }
 
-/* Compact Alma-style sidebar navigation, unified top-bar create button, on-demand kind filter & real-data status groups */
+/* Compact sidebar navigation, unified top-bar create button, on-demand kind filter & real-data status groups */
 .sidebar-top-actions .sidebar-new-btn {
   background: var(--hover);
   color: var(--text);
