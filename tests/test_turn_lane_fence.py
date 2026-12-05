@@ -61,14 +61,26 @@ def _execute(tmp_path: Path, *, execute: bool = True, plan: dict | None = None) 
 
 
 def test_a_second_executing_turn_refuses_while_one_holds_the_lane(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    resolve = lane_fence.turn_lane_agent_id
+    resolved_agents = []
+
+    def observe_agent(plan):
+        agent = resolve(plan)
+        resolved_agents.append(agent)
+        return agent
+
+    monkeypatch.setattr(lane_fence, "turn_lane_agent_id", observe_agent)
     with turn_lane_singleflight(
         runtime_root=tmp_path / "runtime", goal_id=GOAL_ID, plan=_plan()
     ) as held:
         assert held is not None
+        assert resolved_agents == [AGENT_ID]
+        resolved_agents.clear()
         payload = _execute(tmp_path)
 
+    assert resolved_agents == [AGENT_ID]
     assert payload["ok"] is False
     assert payload["status"] == "unavailable"
     assert payload["reason"] == TURN_LANE_IN_FLIGHT

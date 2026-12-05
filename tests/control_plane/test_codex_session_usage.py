@@ -23,6 +23,7 @@ import loopx.state_refresh as state_refresh_module
 from loopx.control_plane.quota.codex_session_usage import (
     CodexSessionUsageError,
     book_codex_session_usage,
+    read_captured_codex_session_usage,
     read_codex_session_usage,
     session_usage_baseline,
 )
@@ -120,6 +121,37 @@ def _fixture_rollout(tmp_path: Path) -> Path:
         ),
     ]
     return _write_rollout(tmp_path / "rollout-fixture.jsonl", lines)
+
+
+def test_bound_usage_capture_uses_one_cumulative_snapshot(tmp_path: Path) -> None:
+    path = _fixture_rollout(tmp_path)
+    resumed = json.loads(_rollout_event(
+        "2026-08-26T01:06:00.000Z", input_tokens=1650, cached_input_tokens=440, output_tokens=332,
+    ))
+    delta = {"input_tokens": 450, "cached_input_tokens": 240, "output_tokens": 32}
+    resumed["payload"]["info"]["last_token_usage"] = delta
+    request = {"type": "token_usage_record", "payload": {"usage": delta}}
+    capture = path.read_bytes() + b"".join(
+        (json.dumps(row) + "\n").encode() for row in (request, resumed, resumed)
+    )
+    usage = read_captured_codex_session_usage(path, capture, expected_session_id=SESSION_ID)
+    assert usage is not None
+    assert (usage["input_tokens"], usage["cache_tokens"], usage["output_tokens"]) == (1650, 440, 332)
+    reset = capture + (_rollout_event(
+        "2026-08-26T01:06:01.000Z", input_tokens=10, cached_input_tokens=2, output_tokens=4,
+    ) + "\n").encode()
+    assert read_captured_codex_session_usage(path, reset, expected_session_id=SESSION_ID) is None
+
+    with pytest.raises(CodexSessionUsageError, match="different session"):
+        read_captured_codex_session_usage(path, capture, expected_session_id=OTHER_SESSION_ID)
+    for bad_tail in (b'{"type":\n', b'{"type":"event_msg"}'):
+        with pytest.raises(CodexSessionUsageError):
+            read_captured_codex_session_usage(path, capture + bad_tail, expected_session_id=SESSION_ID)
+
+    capture_without_usage = ("\n".join(_rollout_header()) + "\n").encode()
+    assert read_captured_codex_session_usage(
+        path, capture_without_usage, expected_session_id=SESSION_ID,
+    ) is None
 
 
 def test_read_codex_session_usage_extracts_cumulative_totals(tmp_path: Path) -> None:
