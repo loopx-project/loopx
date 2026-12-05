@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -96,6 +97,27 @@ def test_deep_readiness_keeps_non_node_runtime_recovery(tmp_path, monkeypatch):
     assert result["runtime_lifecycle"]["diagnostic_code"] == "runtime_start_failed"
     assert "concurrent startup" in result["recommended_action"]
     assert "reinstall LoopX" in result["recommended_action"]
+
+
+def test_node_resolution_prefers_path(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: "/external/node" if name == "node" else None)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _: pytest.fail("PATH already provided Node"))
+
+    assert node_probe.resolve_node_executable() == "/external/node"
+
+
+@pytest.mark.parametrize(("system", "name"), [("darwin", "node"), ("win32", "node.exe")])
+def test_node_resolution_checks_python_environment_scripts(tmp_path, monkeypatch, system, name):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(sysconfig, "get_path", lambda key: {"scripts": str(tmp_path)}[key])
+    monkeypatch.setattr(node_probe, "sys", SimpleNamespace(platform=system))
+    script = tmp_path / name
+    script.mkdir()
+    assert node_probe.resolve_node_executable() is None
+
+    script.rmdir()
+    script.touch(mode=0o755)
+    assert node_probe.resolve_node_executable() == str(script)
 
 
 def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):

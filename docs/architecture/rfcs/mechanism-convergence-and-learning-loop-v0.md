@@ -223,7 +223,29 @@ regression switches providers after settlement and replays the original
 lifecycle receipts while a later lease retains its own generation.
 [Linked lease recovery](../../../tests/control_plane/test_task_lease_argument_recovery.py)
 
-**Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
+**Subtraction Gate compliance.** Follow the
+[Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate)
+and the [small-kernel rules](monorepo-distribution-split-v0.md#subtraction-gate).
+Retire duplicate producers of normal work, including any `v0` projection
+that still creates decisions alongside its replacement, and consolidate
+duplicate Python/TypeScript wrappers in the same slice.
+[C9 planning](https://github.com/loopx-project/loopx/pull/10024) accepts the
+Complete Turn source alone on the current path. Saved attempts and supported
+rollback still use the historical envelope reader.
+
+`--context-delivery off` selects full inline presentation from the same
+decision source. Keep it for ordinary machine consumers and for
+[Codex recovery of an original prepared capture](../../../loopx/control_plane/turn_driver/codex_execution_preparation.py),
+which uses `quota context-project` with both delivery layers off.
+For each transitional adapter, mode, or `legacy_fallback` path, name its
+active consumer and retirement milestone. Use observed usage, replay and
+rollback evidence to qualify its replacement before removal.
+
+The verification matrix should share invariant checks across modes and keep
+ledgers bounded (see the audit of `main@f15ebdd16b` and PR `#8266`).
+Retirement must preserve exclusive leases and fencing, default-deny authority
+and ACL isolation, exactly-once settlement, same-origin counterfactual
+checkpoints, and the existing failure counterexamples.
 
 ### 5.6 Complete example: budget changes should change the method
 
@@ -816,8 +838,21 @@ attempt in the existing Turn journal and exposes scoped inspection. Independent
 validation and replay use the original result and debit. A failed or unknown
 Host attempt retains its source observations for reconciliation. The CLI
 continuation candidate exercises a new admission with the original role pair on
-canonical Goals. Automatic reconnection of a lost attempt, packaged Workbench
-adoption, and complete-cost qualification remain open.
+canonical Goals. The local Workbench build, with matching Core and Workspace
+wheels, attaches to that native Controller on File and SQLite. In the
+[C1 product regression](controller-executor-unified-contract-v0.md#9-validation-and-acceptance),
+the Owner sent five follow-ups before the original Worker returned. The
+accepted order survived daemon restart, and the next Controller decision
+used the correction to produce an independently validated artifact. Automatic
+reconnection of a lost attempt, release adoption, and complete-cost
+qualification remain open.
+
+The installed Core regression also reads the original Worker return while a
+Controller reply is still pending. Both local providers record the return and
+then finish the accepted follow-ups before assessing the original artifact.
+This qualifies the direct owner's interaction boundary. Router revision
+delivery still needs a running Goal profile with the existing exact source
+authority. The current exact source-session profile is lifecycle-only.
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)

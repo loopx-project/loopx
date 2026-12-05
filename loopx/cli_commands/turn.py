@@ -89,6 +89,13 @@ def _handle_turn_command_scoped(
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
 ) -> int | None:
+    if args.turn_command == "submit-controller-input":
+        from .turn_controller_input import handle_controller_input
+
+        return handle_controller_input(
+            args, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+            output_format=output_format, print_payload=print_payload,
+        )
     inspection_result = handle_turn_journal_inspection(
         args,
         registry_path=registry_path,

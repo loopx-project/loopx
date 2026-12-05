@@ -13,10 +13,12 @@ import pytest
 from loopx.cli import main as cli_main
 from loopx.control_plane.goals.goal_vision import normalize_goal_vision_packet
 from loopx.control_plane.goals import goal_vision_wait
+from loopx.control_plane.goals.goal_vision_read_model import VISION_ACCEPTANCE_GAP_TRIGGER
 from loopx.control_plane.scheduler.execution_context import (
     scheduler_execution_context_for_runtime_profile,
 )
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
+from loopx.control_plane.todos import quota_summary
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.work_items.semantic_replan_writeback import (
     ReplanWritebackRejected,
@@ -103,18 +105,68 @@ def fallback_state(metadata: str) -> str:
     )
 
 
-def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch) -> None:
+@pytest.mark.parametrize("has_active_vision", [False, True])
+def test_vision_wait_composition_uses_one_runtime_crossing(monkeypatch, has_active_vision: bool) -> None:
     methods = []
+    prepared = []
     original = goal_vision_wait.effect_runtime_result
+    project_wires = quota_summary._project_quota_wires
 
     def counted(method, request, **kwargs):
         methods.append(method)
         return original(method, request, **kwargs)
 
+    def capture_basis(requests, *, error):
+        wires = project_wires(requests, error=error)
+        prepared.extend(
+            "vision_wait_basis" in wire
+            for request, wire in zip(requests, wires, strict=True)
+            if request["summary_request"].get("consume_display_views")
+        )
+        return wires
+
     monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", counted)
-    decision()
+    monkeypatch.setattr(quota_summary, "_project_quota_wires", capture_basis)
+    decision(runs=[vision_run()] if has_active_vision else [])
 
     assert methods == ["goal.vision_wait.project"]
+    assert prepared == [has_active_vision]
+
+
+@pytest.mark.parametrize(
+    "gap_kinds,selectable_count",
+    [
+        ([], 0),
+        (["vision_checkpoint_missing"], 0),
+        ([VISION_ACCEPTANCE_GAP_TRIGGER, "vision_checkpoint_missing"], 0),
+        ([VISION_ACCEPTANCE_GAP_TRIGGER], 1),
+    ],
+)
+def test_vision_wait_omits_unused_todo_facts(monkeypatch, gap_kinds, selectable_count: int) -> None:
+    requests = []
+    original = goal_vision_wait.effect_runtime_result
+
+    def capture(method, request, **kwargs):
+        requests.append(request)
+        return original(method, request, **kwargs)
+
+    monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", capture)
+    gaps = [{"kind": kind, "vision_todo_ids": ["todo_0"]} for kind in gap_kinds]
+    rows = [{"todo_id": f"todo_{i}", "status": "deferred"} for i in range(64)]
+    result = goal_vision_wait.build_goal_vision_wait_state(
+        agent_todo_summary=None,
+        agent_id=AGENT,
+        acceptance_gaps=gaps,
+        selectable_advancement_count=selectable_count,
+        source_items=rows,
+    )
+
+    assert result is None
+    assert requests == [{
+        "agent_id": AGENT,
+        "acceptance_gaps": gaps,
+        "selectable_advancement_count": selectable_count,
+    }]
 
 
 @pytest.mark.parametrize(
@@ -264,6 +316,53 @@ def test_cli_wait_coverage_is_independent_of_display_size(
     assert (
         waiting["scheduler_hint"]["goal_runtime_continuation"]["disposition"] == "defer"
     )
+
+    if extra_count == 0 and not declared:
+        # A scoped wait still holds for the old Todo. The incoming request
+        # supplies an independent planning input without a new vision requirement.
+        from loopx.control_plane.collaboration.peers import request
+
+        scope = args[:args.index("quota")]
+        held_request = request(
+            runtime, registry, GOAL, "observer", AGENT, "await-second-artifact",
+            {"schema_version": "collaboration_brief_v0", "purpose": "Inspect a separate artifact",
+             "context": "The second artifact will arrive later", "constraints": [], "inputs": [],
+             "acceptance": ["Review both artifacts"], "return_requirement": "Report the findings"},
+        )
+        held_subject = ["--goal-id", GOAL, "--agent-id", AGENT, "--request-id", held_request["request_id"]]
+        assert cli_main([*scope, "manager-inbox", "acknowledge", *held_subject,
+                         "--decision", "adopt", "--reason", "Review both artifacts"]) == 0
+        capsys.readouterr()
+        assert cli_main([*scope, "manager-inbox", "report", *held_subject, "--phase", "conclusion",
+                         "--reply-text", "The first artifact has been checked.",
+                         "--remaining-work", "Check the second artifact",
+                         "--resume-when", "The requester sends the second artifact"]) == 0
+        capsys.readouterr()
+        assert cli_main(args) == 0
+        after_partial = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert after_partial["execution_obligation"]["must_attempt_work"] is False
+        assert after_partial["scheduler_hint"]["goal_runtime_continuation"]["disposition"] == "defer"
+
+        receipt = request(
+            runtime, registry, GOAL, "observer", AGENT, "inspect-evidence",
+            {"schema_version": "collaboration_brief_v0", "purpose": "Inspect existing measurements",
+             "context": "Independent evidence", "constraints": [], "inputs": [], "acceptance": ["Trace the source"],
+             "return_requirement": "Return findings to the requester"})
+        assert cli_main(args) == 0
+        replanned = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert replanned["effective_action"] == "autonomous_replan_required"
+        assert any(t.get("frontier_revision") == f"{receipt['request_id']}:1"
+                   for t in replanned["autonomous_replan_obligation"]["triggers"])
+        assert cli_main([*scope, "todo", "add", "--goal-id", GOAL, "--role", "agent",
+                         "--claimed-by", AGENT, "--priority", "P1", "--action-kind", "verify",
+                         "--text", "Inspect the independent measurements."]) == 0
+        todo_id = json.loads(capsys.readouterr().out)["todo_id"]
+        assert cli_main([*scope, "manager-inbox", "link", "--goal-id", GOAL, "--agent-id", AGENT,
+                         "--request-id", receipt["request_id"], "--related-todo-id", todo_id]) == 0
+        capsys.readouterr()
+        assert cli_main(args) == 0
+        selected = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
+        assert selected["selected_todo"]["todo_id"] == todo_id
 
 
 @pytest.mark.parametrize(
