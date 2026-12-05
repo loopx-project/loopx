@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 DecisionScope = tuple[str, str, str]
@@ -126,6 +126,7 @@ class TransitionPlan:
     idempotent: bool = False
 
 
+@effect_runtime_request_scope()
 def write_scopes_overlap(
     left: tuple[str, ...] | list[str],
     right: tuple[str, ...] | list[str],
@@ -212,6 +213,7 @@ def _lease_fact_from_payload(value: Any) -> LeaseSnapshot | None:
     )
 
 
+@effect_runtime_request_scope()
 def _typescript_todo_decision(
     snapshot: CoordinationSnapshot,
     command: TodoMutationCommand,
@@ -308,6 +310,7 @@ def _typescript_todo_decision(
     )
 
 
+@effect_runtime_request_scope()
 def ownership_gate_requirement(
     *,
     handoff_mode: HandoffMode,
@@ -335,6 +338,7 @@ def ownership_gate_requirement(
     return OwnershipGate(payload["ownership_gate"])
 
 
+@effect_runtime_request_scope()
 def decide(
     snapshot: CoordinationSnapshot,
     command: TodoMutationCommand,

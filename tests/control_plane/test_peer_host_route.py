@@ -19,6 +19,8 @@ from loopx.control_plane.agents.host_thread_activity import (
     HostThreadState,
     HostThreadUnknownReason,
 )
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.collaboration import peer_host_route
 from loopx.control_plane.collaboration.peer_host_route import resolve_peer_host_route
 
 
@@ -508,3 +510,29 @@ def test_peer_request_requires_exact_observed_task_before_inbox_write(
     returned = inbox("builder", "read")["peer_returns"]["items"]
     assert len(returned) == 1
     assert returned[0]["request_id"] == recorded["request_id"]
+
+
+def test_resolve_peer_host_route_enters_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"status": "unavailable", "reason": "host_observation_failed"}
+
+    monkeypatch.setattr(peer_host_route, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    registry = _registry(tmp_path, [_binding("thread-1")])
+    result = resolve_peer_host_route(
+        registry,
+        goal_id="goal",
+        agent_id="reviewer",
+        observers=_observer(HostThreadState.IDLE),
+    )
+
+    assert result["status"] == "unavailable"
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

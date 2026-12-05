@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..runtime.time import now_utc_iso
 from ..runtime.document_io import atomic_write_state_text, verify_state_text_durable
 
@@ -101,12 +101,13 @@ class SupervisorEventStore:
         if events and requested["goal_id"] != events[0]["goal_id"]:
             raise SupervisorEventConflictError("supervisor log belongs to another Goal")
         prior = next((item for item in events if item["event_id"] == requested["event_id"]), None)
-        plan = effect_runtime_result("agent.supervisor.plan_append", {
-            "schema_version": "loopx_supervisor_event_append_plan_v0",
-            "last_sequence": len(events),
-            "existing": {**event_identity(prior), "append_sequence": prior["append_sequence"]} if prior else None,
-            "event": event_identity(requested),
-        })
+        with effect_runtime_request_scope():
+            plan = effect_runtime_result("agent.supervisor.plan_append", {
+                "schema_version": "loopx_supervisor_event_append_plan_v0",
+                "last_sequence": len(events),
+                "existing": {**event_identity(prior), "append_sequence": prior["append_sequence"]} if prior else None,
+                "event": event_identity(requested),
+            })
         if plan.get("status") != "planned":
             raise SupervisorEventConflictError(str(plan.get("reason_code") or "invalid supervisor append plan"))
         requested["append_sequence"] = plan["append_sequence"]

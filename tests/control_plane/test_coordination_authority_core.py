@@ -4,6 +4,8 @@ from dataclasses import fields, replace
 
 import pytest
 
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.coordination import authority_core
 from loopx.control_plane.coordination.authority_core import (
     CoordinationSnapshot,
     DecisionOutcome,
@@ -17,6 +19,7 @@ from loopx.control_plane.coordination.authority_core import (
     TodoSnapshot,
     decide,
     ownership_gate_requirement,
+    write_scopes_overlap,
 )
 
 
@@ -495,3 +498,48 @@ def test_ownership_gate_requirement_is_the_single_routing_rule(
         )
         is expected
     )
+
+
+def test_authority_core_entrypoints_enter_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[object | None] = []
+
+    def stub(method: str, _params: dict[str, object]) -> object:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "task_lease.write_scopes.overlap":
+            return {"overlap": False}
+        if method == "todo.ownership_gate.decide":
+            return {"ownership_gate": OwnershipGate.NOT_REQUIRED.value}
+        return {
+            "schema_version": "loopx_coordination_todo_mutation_decision_result_v0",
+            "outcome": DecisionOutcome.NO_CHANGE.value,
+            "ownership_gate": OwnershipGate.NOT_REQUIRED.value,
+            "lease_fence": LeaseFence.NOT_REQUIRED.value,
+            "code": "unchanged",
+            "idempotent": False,
+        }
+
+    monkeypatch.setattr(authority_core, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert write_scopes_overlap(("a",), ("b",)) is False
+    assert (
+        ownership_gate_requirement(
+            handoff_mode=HandoffMode.LEGACY,
+            ownership_mutation=False,
+            authority_mode=None,
+        )
+        is OwnershipGate.NOT_REQUIRED
+    )
+    assert (
+        decide(
+            CoordinationSnapshot(todo=todo()),
+            TodoMutationCommand(action=TodoAction.UPDATE, actor_agent_id=AGENT_A),
+        ).outcome
+        is DecisionOutcome.NO_CHANGE
+    )
+
+    assert len(seen) == 3
+    assert all(token is not None for token in seen)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
