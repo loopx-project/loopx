@@ -3362,6 +3362,7 @@ export const en: Messages = {
   'loopx.monitors.dueNow': 'Due now',
   'loopx.monitors.unscheduled': 'Unscheduled',
   'loopx.monitors.noChangeCount': 'No-change checks',
+  'loopx.monitors.runNow': 'Run now',
   'loopx.monitors.summaryLine': (count: number, nextWhen: string) => `${count} monitor(s) · next wakeup ${nextWhen}`,
   'loopx.hostTurns.liveBadge': (n: number) => `${n} live turn`,
   'loopx.hostTurns.idleBadge': (n: number) => `${n} idle`,

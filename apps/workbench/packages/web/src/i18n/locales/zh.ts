@@ -3360,6 +3360,7 @@ export const zh = {
   'loopx.monitors.dueNow': '已到期',
   'loopx.monitors.unscheduled': '未排期',
   'loopx.monitors.noChangeCount': '无变化次数',
+  'loopx.monitors.runNow': '立即运行',
   'loopx.monitors.summaryLine': (count: number, nextWhen: string) => `${count} 项巡检 · 下次唤醒 ${nextWhen}`,
   'loopx.hostTurns.liveBadge': (n: number) => `${n} 个运行中回合`,
   'loopx.hostTurns.idleBadge': (n: number) => `${n} 个空闲`,
