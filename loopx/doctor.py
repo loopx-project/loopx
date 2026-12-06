@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 
 from datetime import datetime, timezone
@@ -760,6 +761,95 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
     return latest
 
 
+def _oar_runtime_from_effect_readiness(
+    typescript_control_plane: Mapping[str, object],
+) -> dict[str, object]:
+    """Derive OAR runtime readiness from the single Node observation made for Effect."""
+    from .control_plane.runtime.node_probe import (
+        OAR_MIN_NODE,
+        OAR_MIN_NODE_TEXT,
+        is_supported_node_version,
+    )
+    from .hosts.oar_client import (
+        oar_execution_engine_selected,
+        oar_package_manifest_path,
+    )
+
+    has_detected_key = "detected_node_version" in typescript_control_plane
+    raw_detected = typescript_control_plane.get("detected_node_version")
+    detected_node_version = (
+        raw_detected if isinstance(raw_detected, str) and raw_detected else None
+    )
+    raw_status = str(typescript_control_plane.get("status") or "")
+    if detected_node_version is not None:
+        if is_supported_node_version(detected_node_version, min_version=OAR_MIN_NODE):
+            node_status = "ready"
+            node_ready = True
+        else:
+            node_status = "unsupported"
+            node_ready = False
+    elif not has_detected_key and raw_status == "ready":
+        node_status = "ready"
+        node_ready = True
+    elif raw_status in {"missing", "unsupported", "probe_failed"}:
+        node_status = raw_status
+        node_ready = False
+    else:
+        node_status = "probe_failed" if raw_status else "missing"
+        node_ready = False
+
+    pkg_path = oar_package_manifest_path()
+    oar_version: str | None = None
+    if pkg_path.is_file():
+        try:
+            oar_version = (
+                str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "")
+                or None
+            )
+        except (OSError, json.JSONDecodeError):
+            oar_version = None
+
+    return {
+        "schema_version": "loopx_oar_readiness_v0",
+        "ready": node_ready and oar_version is not None,
+        "engine_selected": oar_execution_engine_selected(),
+        "node_status": node_status,
+        "detected_node_version": detected_node_version,
+        "minimum_node_version": OAR_MIN_NODE_TEXT,
+        "oar_package_installed": oar_version is not None,
+        "oar_version": oar_version,
+        "process_containment": (
+            "windows_job_object" if os.name == "nt" else "posix_process_group"
+        ),
+    }
+
+
+def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, object]:
+    if oar_runtime.get("ready"):
+        detail = (
+            f"ready (node={oar_runtime.get('detected_node_version')}, "
+            f"@botiverse/oar={oar_runtime.get('oar_version')})"
+        )
+    else:
+        parts: list[str] = []
+        min_node = str(oar_runtime.get("minimum_node_version") or "24.21.0")
+        if oar_runtime.get("node_status") != "ready":
+            detected = oar_runtime.get("detected_node_version")
+            if detected:
+                parts.append(f"node {detected} < {min_node} ({oar_runtime.get('node_status')})")
+            else:
+                parts.append(f"node {oar_runtime.get('node_status')} (requires >={min_node})")
+        if not oar_runtime.get("oar_package_installed"):
+            parts.append("@botiverse/oar not installed")
+        detail = "; ".join(parts) or "unavailable"
+    return {
+        "id": "oar_runtime",
+        "required": True,
+        "ok": bool(oar_runtime.get("ready")),
+        "detail": detail,
+    }
+
+
 def collect_doctor(
     *,
     deep: bool = False,
@@ -1091,6 +1181,7 @@ def collect_doctor(
 
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
+    oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
     typescript_runtime_required = True
     deep_validation = None
     if deep:
@@ -1250,6 +1341,8 @@ def collect_doctor(
             "detail": str(typescript_control_plane.get("status")),
         },
     ]
+    if oar_runtime.get("engine_selected"):
+        checks.append(_oar_runtime_doctor_check(oar_runtime))
     from .desktop_installation import desktop_installation_status
 
     desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))
@@ -1314,6 +1407,7 @@ def collect_doctor(
         "decision_context_capture": decision_context_capture,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
+        "oar_runtime": oar_runtime,
         "install_freshness": install_freshness,
         "upgrade_hint": install_freshness,
         "skill": {
@@ -1536,6 +1630,9 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",
+        f"- oar_runtime: `ready={(payload.get('oar_runtime') or {}).get('ready')}`"
+        f" (version=`{(payload.get('oar_runtime') or {}).get('oar_version')}`,"
+        f" engine_selected=`{(payload.get('oar_runtime') or {}).get('engine_selected')}`)",
         f"- typescript_runtime_state: `{typescript_runtime_lifecycle.get('state')}`",
         f"- typescript_runtime_diagnostic: `{typescript_runtime_lifecycle.get('diagnostic_code')}`",
         "- typescript_runtime_locator_state: "

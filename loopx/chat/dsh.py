@@ -1,91 +1,109 @@
-"""The steward channel's managed-host transport: one bounded segment per turn.
+"""The steward channel's managed-host transport backed by OAR ``dshRuntime``.
 
-The managed host runs one bounded DeepSeek Harness work segment per request and
-does not promise an interactive or cross-turn host session, so this adapter does
-not pretend to hold one. Every Chat turn starts one segment on the resolved
-managed execution profile, hands it the channel's bounded history plus the
-current message, and returns the final assistant message as the answer.
-
-What this transport deliberately does **not** claim, because a caller must not
-infer it:
-
-* no partial streaming: the answer arrives as one final message;
-* no cross-turn host session: the visible history is Chat-side context, and each
-  segment is a fresh one;
-* no tool authority: the segment is pinned read-only (see
-  ``STEWARD_SEGMENT_ENV``), so a model that reaches for a tool is refused by the
-  dsh sandbox itself, and the answer must come from the evidence LoopX supplies.
-
-The managed host cannot cancel a segment once it has started, so this adapter
-holds **one** executor slot per binding: a segment start while the previous
-segment is still running is refused with a typed error instead of quietly
-starting a second executor, and an interrupted segment's answer is discarded
-rather than folded back into the channel's visible history.
+Every Chat turn runs on the resolved managed execution profile pinned strictly
+read-only (``DSH_PERMISSION_MODE=read-only`` enforced by
+``buildLoopxSessionOptions``). When no custom ``runner`` seam is supplied,
+turns run on LoopX's persistent ``OarSessionHost`` with live event streaming
+and real native ``oar.abort`` cancellation.
 """
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-import threading
+import os
 from pathlib import Path
+import shutil
+import threading
+import time
 from typing import Any
 import uuid
 
-from ..chat import _turn_prompt, parse_agent_response
+from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError
-from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
+from ..control_plane.turn_driver.host_binding import (
+    MANAGED_RUNTIME_PROBE_SCHEMA_VERSION, MANAGED_TURN_HOST, dsh_output_token_budget, managed_executor_binding,
+)
 from ..hosts.dsh.turn_host_adapter import (
+    build_oar_dsh_session_params,
     normalize_runner_outcome,
     resolve_dsh_home,
     run_dsh_turn,
+    terminal_error_reason,
     terminal_output_budget_state,
 )
+from ..hosts.oar_deadline import OarTurnDeadline
+from ..hosts.oar_client import (
+    OAR_TERMINAL_SESSION_REJECTIONS, OarHostError, OarSessionClient, default_oar_client,
+    is_oar_root_event, oar_execution_engine_selected,
+)
+from .oar_turn import OarChatTurn
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
-# The visible history a segment may see. It is Chat context, never a host
-# session: the adapter sends the same bounded window the CLI endpoints send.
 HISTORY_LIMIT = 12
-
-# An interactive channel answers from the evidence LoopX supplies and delegates
-# work; it does not get write or shell authority of its own. dsh composes its
-# sandbox from `DSH_PERMISSION_MODE` (its `read-only` preset), so pinning that
-# variable is what makes the boundary machine-enforced instead of polite. A
-# segment that tries a write is refused by the sandbox, exactly like the
-# read-only Codex steward the channel ran on before it had this transport.
 STEWARD_SEGMENT_ENV = {"DSH_PERMISSION_MODE": "read-only"}
-
 MANAGED_HOST_CHAT_TIMEOUT = "managed_host_chat_timeout"
 MANAGED_HOST_CHAT_FAILED = "managed_host_chat_failed"
-# A second executor for one binding is refused, not queued or run in parallel:
-# the managed host has no cancel, so the previous segment can only be waited
-# out. The code names the state the channel is in, not a user mistake.
 MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT = "managed_host_chat_segment_in_flight"
-
-# How long a new segment waits for the previous one to exit before it refuses.
-# It is a hand-off window for a segment that is already finishing, not a
-# deadline: a segment that is still running past it stays the binding's single
-# executor, and the caller reads one typed refusal.
 SEGMENT_HANDOFF_GRACE_SEC = 5.0
+
+
+def _segment_timeout() -> CodexChatTimeoutError:
+    return CodexChatTimeoutError(
+        "The managed host did not finish this segment within the channel timeout.",
+        gate=None, error_code=MANAGED_HOST_CHAT_TIMEOUT,
+    )
+
+
+def managed_dsh_chat_binding(
+    environ: dict[str, str] | None = None, *, verify_installation: bool = False,
+    module_probe: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Project the managed profile and the installation of its selected Chat engine."""
+    uses_oar = oar_execution_engine_selected(environ)
+    binding = managed_executor_binding(
+        MANAGED_TURN_HOST, environ=environ, ordinary_dsh_uses_oar=uses_oar, module_probe=module_probe,
+    )
+    if uses_oar and binding["available"] is None:
+        # Inventory (also read while opening other Agents' model menus) only
+        # looks up the executable. Verify its native identity/version on admission.
+        env = os.environ if environ is None else environ
+        command = env.get("OAR_DSH_BIN", "").strip() or "dsh"
+        executable = shutil.which(command, path=env.get("PATH"))
+        available = executable is not None
+        scope = "oar_executable"
+        if verify_installation and executable is not None:
+            scope = "oar_runtime"
+            try:
+                probe = default_oar_client().probe_runtime("dsh", executable_path=executable)
+                available = probe.get("runtime_id") == "dsh" and probe.get("available") is True
+            except (OarHostError, OSError, ValueError):
+                available = False
+        binding["available"] = available
+        if not available:
+            binding["unavailable_reason"] = "oar_dsh_runtime_unavailable"
+        binding["runtime_probe"] = {
+            "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
+            "scope": scope, "runtime_id": "dsh", "available": available,
+        }
+    return binding
 
 
 @dataclass
 class _SegmentSlot:
-    """The binding's single managed-executor slot.
-
-    The slot is occupied until the segment's thread actually exits, including
-    after a channel timeout: the segment keeps running in the host, so the next
-    start must still see one executor as long as that is true.
-    """
-
+    oar_turn: OarChatTurn | None = None
     thread: threading.Thread | None = None
+    active: bool = False
+    done: threading.Event = field(default_factory=threading.Event)
     interrupted: bool = False
+
+    def is_active(self) -> bool:
+        return self.active or (self.thread is not None and self.thread.is_alive())
 
 
 @dataclass
 class DshChatAdapter:
-    """Chat transport for the managed host, one bounded segment per turn."""
+    """Chat transport for the managed DSH host, strictly read-only."""
 
     objective: str
     work_dir: Path
@@ -99,40 +117,35 @@ class DshChatAdapter:
     cordis: Path | None = None
     runtime_bin: str | None = None
     runner: Callable[..., Any] | None = None
-    # Only the operator credential pair the segment authenticates with, already
-    # resolved from the machine store and the service environment by the channel
-    # that owns the runtime root. A segment runs as its own process, so the pair
-    # has to be handed to it rather than read again there -- and nothing else
-    # travels with it, because the segment has no authority beyond its answer.
     credential: Mapping[str, str] | None = None
+    oar_client: OarSessionClient | None = None
+    _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     _slot: _SegmentSlot | None = field(default=None, init=False, repr=False)
-    _slot_lock: threading.Lock = field(
-        default_factory=threading.Lock, init=False, repr=False
-    )
+    _slot_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def upstream_thread_id(self) -> str:
         return self.session_id
 
+    def _uses_oar(self) -> bool:
+        return self.runner is None and (
+            self.oar_client is not None or oar_execution_engine_selected()
+        )
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "adapter_kind": "deepseek_harness_segment",
-            "streaming": False,
+            "streaming": self._uses_oar(),
             "resume": True,
-            "interrupt": False,
-            # No tool authority is granted by the channel. The segment answers
-            # from the evidence LoopX supplies and delegates work back.
+            "interrupt": self._uses_oar(),
             "tool_calls": False,
             "trust_scope": "read_only",
         }
 
-    def _prompt(self, message: str) -> str:
-        """Compose the segment input: objective, visible history, Turn prompt.
-
-        A segment is fresh, so the visible history is part of its input rather
-        than something the host remembers. Only the bounded window is sent.
-        """
-
+    def _prompt(self, message: str, *, include_history: bool = True) -> str:
+        if not include_history:
+            return _turn_prompt(message)
         history_lines = [
             f"{item.get('role', 'user')}: {str(item.get('content') or '').strip()}"
             for item in self.history[-HISTORY_LIMIT:]
@@ -145,102 +158,209 @@ class DshChatAdapter:
         )
         return f"{self.objective.strip()}{history_block}\n\n{_turn_prompt(message)}"
 
-    def _run_segment(self, prompt: str) -> dict[str, Any]:
-        budget = dsh_output_token_budget(self.max_tokens)
-        if not budget["valid"]:
-            raise CodexChatAgentError(
-                "The managed host requires a positive per-request output-token limit.",
-                gate=None,
-                error_code="invalid_output_token_limit",
+    def _claim_segment_slot(self, turn_deadline: OarTurnDeadline | None) -> _SegmentSlot:
+        deadline = time.monotonic() + SEGMENT_HANDOFF_GRACE_SEC
+        if turn_deadline is not None and turn_deadline.expires_at is not None:
+            deadline = min(deadline, turn_deadline.expires_at)
+        while True:
+            with self._slot_lock:
+                previous = self._slot
+                if previous is None or not previous.is_active():
+                    slot = _SegmentSlot(active=True, oar_turn=OarChatTurn() if turn_deadline is not None else None)
+                    self._slot = slot
+                    return slot
+                prev_thread = previous.thread
+                prev_done = previous.done
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if turn_deadline is not None and deadline == turn_deadline.expires_at:
+                    raise _segment_timeout()
+                raise CodexChatAgentError(
+                    "The managed host is still running the previous segment; "
+                    "a second executor for this binding is refused.",
+                    gate=None,
+                    error_code=MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT,
+                )
+            if prev_thread is not None and prev_thread.is_alive():
+                prev_thread.join(remaining)
+            else:
+                prev_done.wait(remaining)
+
+    def _run_oar_turn(
+        self,
+        message: str,
+        budget: Mapping[str, Any],
+        event_sink: EventSink,
+        slot: _SegmentSlot,
+        deadline: OarTurnDeadline,
+    ) -> dict[str, Any]:
+        client = self.oar_client or default_oar_client()
+        segment_env = {**dict(self.credential or {}), **STEWARD_SEGMENT_ENV}
+        dsh_home = resolve_dsh_home(self.work_dir)
+        dsh_home.mkdir(parents=True, exist_ok=True)
+        with self._slot_lock:
+            session_key = self._oar_session_key
+        reusing_session = session_key is not None
+        if session_key is None:
+            open_params = build_oar_dsh_session_params(
+                provider=self.provider,
+                model=self.model,
+                reasoning_effort=self.reasoning_effort,
+                workspace=self.work_dir,
+                dsh_home=dsh_home,
+                max_tokens=budget["max_tokens"],
+                cordis=self.cordis,
+                runtime_bin=self.runtime_bin,
+                env=segment_env,
             )
-        runner = self.runner or run_dsh_turn
-        # The dsh sandbox's own setting wins, so a caller cannot widen the
-        # segment's authority by passing a credential mapping that also carries
-        # DSH_PERMISSION_MODE.
-        segment_env = dict(self.credential or {})
-        segment_env.update(STEWARD_SEGMENT_ENV)
-        outcome = runner(
-            prompt=prompt,
-            session_id=self.session_id,
-            workspace=self.work_dir,
-            session_root=resolve_dsh_home(self.work_dir),
-            provider=self.provider,
-            model=self.model,
-            reasoning_effort=self.reasoning_effort,
-            max_tokens=budget["max_tokens"],
-            cordis=self.cordis,
-            runtime_bin=self.runtime_bin,
-            request_timeout_seconds=self.timeout_sec,
-            env=segment_env,
-        )
-        if isinstance(outcome, str):
-            return {"final_response": outcome, "finish_reason": None, "events": []}
-        if not isinstance(outcome, dict):
+            opened = deadline.open(client, open_params, startup_timeout=65)
+            session_key = str(opened["session_key"])
+            native_id = str(opened.get("native_session_id") or "")
+            with self._slot_lock:
+                self._oar_session_key = session_key
+                self._oar_unhealthy = False
+                if native_id:
+                    self.session_id = native_id
+                already_interrupted = slot.interrupted
+            if already_interrupted:
+                return {
+                    "final_response": "",
+                    "finish_reason": "interrupted",
+                    "events": [],
+                    "_streamed_visible": False,
+                }
+        # Only prepend objective + prior visible history when opening a fresh
+        # or recovered OAR session; reused persistent sessions already hold the
+        # conversation transcript natively.
+        prompt = self._prompt(message, include_history=not reusing_session)
+
+        display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
+        streamed_visible = False
+
+        def on_stream_event(event: dict[str, object]) -> None:
+            nonlocal streamed_visible
+            if slot.interrupted or not is_oar_root_event(event, self.session_id):
+                return
+            kind = str(event.get("kind") or "")
+            if kind == "text_delta":
+                delta = str(event.get("text") or "")
+                visible = display_filter.feed(delta)
+                if visible and not slot.interrupted:
+                    streamed_visible = True
+                    event_sink("answer.delta", {"text": visible})
+            elif kind == "reasoning":
+                event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在分析问题"})
+
+        prepared = False
+
+        def prepare_prompt() -> dict[str, object]:
+            nonlocal prepared
+            payload = deadline.prompt_params({"sessionKey": session_key, "input": prompt})
+            prepared = True
+            return payload
+
+        try:
+            assert slot.oar_turn is not None
+            res = slot.oar_turn.prompt(client, session_key, prepare_prompt, on_event=on_stream_event, timeout=deadline.remaining())
+            deadline.remaining()
+        except OarHostError as exc:
+            if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":
+                if not reusing_session and not prepared:
+                    # A fresh session never received the visible history. Reopen
+                    # it on retry so the first submitted prompt still carries it.
+                    self._invalidate_oar_session(client, session_key, deadline=deadline)
+                raise
+            if exc.code in OAR_TERMINAL_SESSION_REJECTIONS or exc.failure_kind == "transport_lost":
+                self._invalidate_oar_session(client, session_key)
             raise CodexChatAgentError(
-                "The managed host returned an unreadable segment result.",
+                "The managed host failed to run this segment.",
+                gate=None,
+                error_code=MANAGED_HOST_CHAT_FAILED,
+            ) from exc
+
+        raw_outcome = res.get("outcome")
+        outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+        if not slot.interrupted and res.get("kind") == "interrupted" and res.get("interrupted_by") == "timeout":
+            raise _segment_timeout()
+        if slot.interrupted or res.get("kind") == "interrupted" or outcome.get("kind") in {"aborted", "interrupted"}:
+            with self._slot_lock:
+                slot.interrupted = True
+            return {
+                "final_response": str(res.get("text") or ""),
+                "finish_reason": "interrupted",
+                "events": [],
+                "_streamed_visible": streamed_visible,
+            }
+        tail = display_filter.finish()
+        if tail and not slot.interrupted:
+            streamed_visible = True
+            event_sink("answer.delta", {"text": tail})
+        if res.get("kind") in {"rejected", "handled"} or outcome.get("kind") != "completed":
+            if outcome.get("failure") == "limit_reached":
+                return {
+                    "final_response": str(res.get("text") or ""),
+                    "finish_reason": "max-tokens",
+                    "events": [],
+                    "_streamed_visible": streamed_visible,
+                }
+            if (
+                (res.get("kind") == "rejected" and str(res.get("code") or "") in OAR_TERMINAL_SESSION_REJECTIONS)
+                or (outcome.get("kind") == "failed" and outcome.get("failure") == "runtime_exited")
+            ):
+                self._invalidate_oar_session(client, session_key)
+            raise CodexChatAgentError(
+                "The managed host failed to run this segment.",
                 gate=None,
                 error_code=MANAGED_HOST_CHAT_FAILED,
             )
-        return normalize_runner_outcome(outcome)
+        return {
+            "final_response": str(res.get("text") or ""),
+            "finish_reason": "stop",
+            "events": [],
+            "_streamed_visible": streamed_visible,
+        }
 
-    def _claim_segment_slot(self) -> _SegmentSlot:
-        """Reserve the binding's one executor slot, or refuse a second executor.
-
-        Only the slot hand-off is serialized, not the segment itself: the caller
-        blocks in ``start_turn`` while its own segment runs, so holding a lock
-        here would make the second caller wait on the lock instead of reading the
-        typed refusal. A previous segment that exited frees the slot; one that is
-        still running after the hand-off window keeps it.
-        """
-
-        with self._slot_lock:
-            previous = self._slot
-            thread = previous.thread if previous is not None else None
-            if thread is not None and thread.is_alive():
-                thread.join(SEGMENT_HANDOFF_GRACE_SEC)
-                if thread.is_alive():
-                    raise CodexChatAgentError(
-                        "The managed host is still running the previous segment; "
-                        "a second executor for this binding is refused.",
-                        gate=None,
-                        error_code=MANAGED_HOST_CHAT_SEGMENT_IN_FLIGHT,
-                    )
-            slot = _SegmentSlot()
-            self._slot = slot
-            return slot
-
-    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
-        slot = self._claim_segment_slot()
-        event_sink("turn.started", {"upstream_turn_id": self.session_id})
-        event_sink(
-            "agent.phase",
-            {"phase": "managed_host_segment", "label": "正在托管宿主上处理"},
-        )
-        prompt = self._prompt(message)
+    def _run_custom_runner(self, prompt: str, budget: Mapping[str, Any], slot: _SegmentSlot) -> dict[str, Any]:
+        runner = self.runner or run_dsh_turn
+        segment_env = {**dict(self.credential or {}), **STEWARD_SEGMENT_ENV}
         outcome: dict[str, Any] = {}
         failure: list[BaseException] = []
 
         def run() -> None:
             try:
-                outcome.update(self._run_segment(prompt))
-            except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+                raw_out = runner(
+                    prompt=prompt,
+                    session_id=self.session_id,
+                    workspace=self.work_dir,
+                    session_root=resolve_dsh_home(self.work_dir),
+                    provider=self.provider,
+                    model=self.model,
+                    reasoning_effort=self.reasoning_effort,
+                    max_tokens=budget["max_tokens"],
+                    cordis=self.cordis,
+                    runtime_bin=self.runtime_bin,
+                    request_timeout_seconds=self.timeout_sec,
+                    env=segment_env,
+                )
+                if isinstance(raw_out, str):
+                    outcome.update({"final_response": raw_out, "finish_reason": None, "events": []})
+                elif isinstance(raw_out, dict):
+                    outcome.update(normalize_runner_outcome(raw_out))
+                else:
+                    raise CodexChatAgentError(
+                        "The managed host returned an unreadable segment result.",
+                        gate=None,
+                        error_code=MANAGED_HOST_CHAT_FAILED,
+                    )
+            except BaseException as exc:  # noqa: BLE001
                 failure.append(exc)
 
-        worker = threading.Thread(
-            target=run, name="loopx-dsh-chat-segment", daemon=True
-        )
+        worker = threading.Thread(target=run, name="loopx-dsh-chat-segment", daemon=True)
         slot.thread = worker
         worker.start()
         worker.join(self.timeout_sec)
         if worker.is_alive():
-            # The segment is bounded by the caller's deadline, not by the host's
-            # willingness to stop: the channel reports a typed timeout instead of
-            # waiting on the steward forever.
-            raise CodexChatTimeoutError(
-                "The managed host did not finish this segment within the channel timeout.",
-                gate=None,
-                error_code=MANAGED_HOST_CHAT_TIMEOUT,
-            )
+            raise _segment_timeout()
         if failure:
             error = failure[0]
             if isinstance(error, CodexChatAgentError):
@@ -250,60 +370,110 @@ class DshChatAdapter:
                 gate=None,
                 error_code=MANAGED_HOST_CHAT_FAILED,
             ) from error
-        budget_state = terminal_output_budget_state(outcome)
-        if budget_state is not None:
-            raise CodexChatAgentError(
-                "The managed host exhausted its per-request output budget. "
-                "No answer was accepted; inspect the session before a bounded recovery.",
-                gate=None,
-                error_code=f"dsh_output_budget_exhausted_{budget_state}",
+        return outcome
+
+    def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
+        deadline = OarTurnDeadline(self.timeout_sec) if self._uses_oar() else None
+        slot = self._claim_segment_slot(deadline)
+        try:
+            budget = dsh_output_token_budget(self.max_tokens)
+            if not budget["valid"]:
+                raise CodexChatAgentError(
+                    "The managed host requires a positive per-request output-token limit.",
+                    gate=None,
+                    error_code="invalid_output_token_limit",
+                )
+            event_sink("turn.started", {"upstream_turn_id": slot.oar_turn.id if slot.oar_turn else self.session_id})
+            event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
+            outcome = (
+                self._run_oar_turn(message, budget, event_sink, slot, deadline)
+                if deadline is not None
+                else self._run_custom_runner(self._prompt(message), budget, slot)
             )
-        raw = str(outcome.get("final_response") or "").strip()
-        if not raw:
-            # An empty final message after a terminal provider error is the
-            # provider's verdict, not an answer: the channel fails closed.
-            raise CodexChatAgentError(
-                "The managed host returned no answer for this segment.",
-                gate=None,
-                error_code=MANAGED_HOST_CHAT_FAILED,
+            if terminal_error_reason(outcome) is not None:
+                raise CodexChatAgentError(
+                    "The managed host failed to run this segment.",
+                    gate=None, error_code=MANAGED_HOST_CHAT_FAILED,
+                )
+            budget_state = terminal_output_budget_state(outcome)
+            if budget_state is not None:
+                raise CodexChatAgentError(
+                    "The managed host exhausted its per-request output budget. "
+                    "No answer was accepted; inspect the session before a bounded recovery.",
+                    gate=None,
+                    error_code=f"dsh_output_budget_exhausted_{budget_state}",
+                )
+            raw = str(outcome.get("final_response") or "").strip()
+            if not raw:
+                raise CodexChatAgentError(
+                    "The managed host returned no answer for this segment.",
+                    gate=None,
+                    error_code=MANAGED_HOST_CHAT_FAILED,
+                )
+            response = parse_agent_response(
+                raw,
+                protected_paths=[self.work_dir],
+                team_plan_context=getattr(self, "team_plan_context", None),
             )
-        response = parse_agent_response(
-            raw,
-            protected_paths=[self.work_dir],
-            team_plan_context=getattr(self, "team_plan_context", None),
-        )
-        if slot.interrupted:
-            # The channel discarded this turn, so its answer never happened: the
-            # segment still exits as the binding's executor, but folding its
-            # text into the visible history would let an abandoned answer read
-            # as the steward's most recent statement.
-            return response
-        self.history.extend(
-            [
+            if slot.interrupted:
+                return response
+            self.history.extend([
                 {"role": "user", "content": message},
                 {"role": "assistant", "content": str(response.get("message") or "")},
-            ]
-        )
-        del self.history[:-HISTORY_LIMIT]
-        event_sink("answer.delta", {"text": str(response.get("message") or "")})
-        event_sink("answer.final", {"response": response})
-        return response
+            ])
+            del self.history[:-HISTORY_LIMIT]
+            if not outcome.get("_streamed_visible"):
+                event_sink("answer.delta", {"text": str(response.get("message") or "")})
+            event_sink("answer.final", {"response": response})
+            return response
+        except OarHostError as exc:
+            if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":
+                raise _segment_timeout() from exc
+            raise
+        finally:
+            with self._slot_lock:
+                slot.active = False
+                slot.done.set()
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
-        # The segment owns its own runtime and exits on its request timeout, so
-        # there is no retained session to interrupt and no host-side cancel to
-        # call. What the channel can do is mark the running segment as
-        # abandoned, so its later answer is discarded instead of becoming the
-        # channel's newest visible statement. The slot stays occupied until the
-        # segment exits, because it is still the binding's one executor.
-        del turn_id
         with self._slot_lock:
             slot = self._slot
-            if slot is not None and slot.thread is not None and slot.thread.is_alive():
-                slot.interrupted = True
+            if slot is None or not slot.is_active():
+                return
+            turn = slot.oar_turn
+            if turn is not None and turn_id is not None and turn.id != turn_id:
+                return
+            slot.interrupted = True
+        if turn is not None:
+            turn.interrupt()
+
+    def _invalidate_oar_session(
+        self, client: OarSessionClient, session_key: str, *, deadline: OarTurnDeadline | None = None,
+    ) -> None:
+        with self._slot_lock:
+            if self._oar_session_key != session_key:
+                return
+            self._oar_session_key = None
+            self._oar_unhealthy = True
+        try:
+            # The executor may have exited while its session is still registered on Core.
+            if deadline is None:
+                client.close_session(session_key, existing_host_only=True)
+            else:
+                deadline.close(client, session_key)
+        except (OarHostError, OSError):
+            pass
 
     def close_session(self) -> None:
-        return None
+        with self._slot_lock:
+            session_key = self._oar_session_key
+            self._oar_session_key = None
+        if session_key is not None:
+            try:
+                (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)
+            except Exception:
+                pass
 
     def healthcheck(self) -> bool:
-        return True
+        with self._slot_lock:
+            return not self._oar_unhealthy

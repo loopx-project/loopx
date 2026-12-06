@@ -22,7 +22,7 @@ from loopx.control_plane.runtime import node_probe
         (subprocess.TimeoutExpired("node", 15), "node_probe_timeout", "host load"),
         (OSError("private executable path"), "node_probe_launch_failed", "launcher"),
         (PermissionError("private executable path"), "runtime_host_permission_denied", "host-approved"),
-        (SimpleNamespace(returncode=1, stdout="v24.0.0\n"), "node_probe_exit_failed", "launcher"),
+        (SimpleNamespace(returncode=1, stdout="v24.21.0\n"), "node_probe_exit_failed", "launcher"),
         (SimpleNamespace(returncode=0, stdout="private malformed output"), "node_probe_invalid_version", "launcher"),
     ],
 )
@@ -126,7 +126,7 @@ def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):
 
     def run(*_args, **kwargs):
         observed.append(kwargs["timeout"])
-        return SimpleNamespace(returncode=0, stdout="v22.22.3\n")
+        return SimpleNamespace(returncode=0, stdout="v24.21.0\n")
 
     monkeypatch.setattr(effect_runtime.subprocess, "run", run)
     assert effect_runtime._node_executable() == "node"
@@ -153,6 +153,56 @@ def test_node_probe_uses_prerelease_precedence_at_minimum_version(
 
     assert probe.outcome is expected_outcome
     assert probe.version == expected_version
+
+
+@pytest.mark.parametrize(
+    ("reported_version", "expected_outcome", "expected_version"),
+    [
+        ("v22.22.3", node_probe.NodeProbeOutcome.UNSUPPORTED, "22.22.3"),
+        ("v24.21.0-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.21.0-rc.1"),
+        ("v24.21.0", node_probe.NodeProbeOutcome.READY, "24.21.0"),
+        ("v24.21.1-rc.1", node_probe.NodeProbeOutcome.READY, "24.21.1-rc.1"),
+        ("v24.21.0+build.1", node_probe.NodeProbeOutcome.READY, "24.21.0"),
+    ],
+)
+def test_oar_node_probe_enforces_24_21_0_floor_and_remediation(
+    monkeypatch, reported_version, expected_outcome, expected_version,
+):
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    monkeypatch.setattr(node_probe.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(
+        returncode=0, stdout=f"{reported_version}\n",
+    ))
+
+    probe = node_probe.probe_oar_node()
+
+    assert probe.outcome is expected_outcome
+    assert probe.version == expected_version
+    assert probe.min_version == node_probe.OAR_MIN_NODE
+    if not probe.ready:
+        assert "24.21.0" in probe.failure_message
+        assert "24.21.0" in str(probe.recommended_action)
+        assert "22.22.3" not in probe.failure_message
+
+
+def test_node_probe_re_evaluates_capability_floors_without_respawning(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+
+    def fake_run(args, **_kwargs):
+        calls.append(list(args))
+        return SimpleNamespace(returncode=0, stdout="v22.22.3\n")
+
+    monkeypatch.setattr(node_probe.subprocess, "run", fake_run)
+    effect_probe = node_probe.probe_node()
+    oar_probe = effect_probe.with_min_version(node_probe.OAR_MIN_NODE)
+
+    assert len(calls) == 1
+    assert effect_probe.ready is True
+    assert effect_probe.version == "22.22.3"
+    assert oar_probe.ready is False
+    assert oar_probe.outcome is node_probe.NodeProbeOutcome.UNSUPPORTED
+    assert "24.21.0" in oar_probe.failure_message
+    assert "24.21.0" in str(oar_probe.recommended_action)
 
 
 @pytest.mark.parametrize("failure", [
@@ -386,3 +436,147 @@ def test_stdio_and_server_runtime_launch_include_linux_x86_wasm_flags(tmp_path: 
     assert effect_runtime._start_runtime(fingerprint="f" * 64, info_path=info) == {"ready": True}
     assert server_launches and server_launches[0][:6] == launched[0][:6]
     assert "--import" in server_launches[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX nvm/Finder PATH fixture")
+def test_desktop_nvm_floor_matches_core_and_recovers_24_21_0_over_22_22_3_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    match = re.search(
+        r"const MINIMUM_SUPPORTED_NODE:\s*\(u64,\s*u64,\s*u64\)\s*=\s*\((\d+),\s*(\d+),\s*(\d+)\);",
+        services_rs,
+    )
+    assert match is not None, "MINIMUM_SUPPORTED_NODE constant not found in Desktop services.rs"
+    desktop_floor = tuple(int(part) for part in match.groups())
+    assert desktop_floor == node_probe.OAR_MIN_NODE
+    assert "/opt/homebrew/opt/node@22/bin" not in services_rs
+    assert "/usr/local/opt/node@22/bin" not in services_rs
+
+    # Finder-equivalent nvm fixture: default points to legacy 22.22.3 while 24.21.0 is installed.
+    nvm_v22 = tmp_path / ".nvm" / "versions" / "node" / "v22.22.3" / "bin"
+    nvm_v24 = tmp_path / ".nvm" / "versions" / "node" / "v24.21.0" / "bin"
+    nvm_v22.mkdir(parents=True)
+    nvm_v24.mkdir(parents=True)
+    for bin_dir, ver in ((nvm_v22, "v22.22.3"), (nvm_v24, "v24.21.0")):
+        node_bin = bin_dir / "node"
+        node_bin.write_text(f"#!/bin/sh\necho {ver}\n", encoding="utf-8")
+        node_bin.chmod(0o755)
+
+    # Putting 22.22.3 first satisfies Effect Core (22.22.3+) but fails OAR (24.21.0+).
+    monkeypatch.setenv("PATH", f"{nvm_v22}:{nvm_v24}:/usr/bin:/bin")
+    effect_probe = node_probe.probe_node()
+    assert effect_probe.ready is True
+    assert effect_probe.version == "22.22.3"
+    stale_oar_probe = node_probe.probe_oar_node()
+    assert stale_oar_probe.status == "unsupported"
+    assert stale_oar_probe.version == "22.22.3"
+    assert "24.21.0" in stale_oar_probe.failure_message
+
+    # Desktop's synchronized 24.21.0 floor promotes 24.21.0 ahead of the 22.22.3 default -> ready for both.
+    monkeypatch.setenv("PATH", f"{nvm_v24}:{nvm_v22}:/usr/bin:/bin")
+    recovered_probe = node_probe.probe_oar_node()
+    assert recovered_probe.ready is True
+    assert recovered_probe.status == "ready"
+    assert recovered_probe.version == "24.21.0"
+
+
+def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    effect_tuple = node_probe.EFFECT_MIN_NODE
+    effect_text = node_probe.EFFECT_MIN_NODE_TEXT
+    oar_tuple = node_probe.OAR_MIN_NODE
+    oar_text = node_probe.OAR_MIN_NODE_TEXT
+    assert node_probe.MINIMUM_NODE_VERSION == effect_tuple
+    assert node_probe.MINIMUM_NODE_VERSION_TEXT == effect_text
+
+    # 1. Core TS node_version.ts matches Python node_probe.py capability split.
+    node_version_ts = (
+        repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
+    ).read_text(encoding="utf-8")
+    effect_ts_match = re.search(
+        r"EFFECT_MIN_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts
+    )
+    oar_ts_match = re.search(
+        r"OAR_MIN_NODE_VERSION\s*=\s*\[(\d+),\s*(\d+),\s*(\d+)\]", node_version_ts
+    )
+    assert effect_ts_match is not None
+    assert oar_ts_match is not None
+    assert tuple(int(part) for part in effect_ts_match.groups()) == effect_tuple
+    assert tuple(int(part) for part in oar_ts_match.groups()) == oar_tuple
+
+    # 2. Desktop services.rs matches Python OAR_MIN_NODE (24.21.0).
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    rs_match = re.search(
+        r"const MINIMUM_SUPPORTED_NODE:\s*\(u64,\s*u64,\s*u64\)\s*=\s*\((\d+),\s*(\d+),\s*(\d+)\);",
+        services_rs,
+    )
+    assert rs_match is not None
+    assert tuple(int(part) for part in rs_match.groups()) == oar_tuple
+
+    # 3. Public Host Integration protocol, install docs, and Desktop docs state accurate floors.
+    for relative, expected_versions in (
+        ("docs/reference/protocols/host-integration-surface-v0.md", {effect_text}),
+        ("docs/development/frontend-delivery.md", {effect_text}),
+        ("packages/loopx-core/README.md", {effect_text}),
+        ("apps/desktop/loopx-control-plane/README.md", {oar_text}),
+        ("docs/guides/installing-loopx.md", {effect_text, oar_text}),
+    ):
+        text = (repo_root / relative).read_text(encoding="utf-8")
+        versions = set(re.findall(r"Node\.js (\d+\.\d+\.\d+)", text))
+        assert versions == expected_versions, (
+            f"{relative} declared Node.js {sorted(versions)}, expected {sorted(expected_versions)}"
+        )
+
+    # 4. Shared probe and readiness diagnostics enforce 22.22.3 for Effect and 24.21.0 for OAR.
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    for raw_version, expected_status, expected_ready in (
+        ("v22.22.2\n", "unsupported", False),
+        (f"v{effect_text}\n", "ready", True),
+    ):
+        monkeypatch.setattr(
+            node_probe.subprocess,
+            "run",
+            lambda *_args, _out=raw_version, **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+        )
+        probe = node_probe.probe_node()
+        assert probe.status == expected_status
+        assert probe.ready is expected_ready
+        assert probe.version == raw_version.strip().lstrip("v")
+
+        readiness = effect_runtime.collect_effect_runtime_readiness(deep=False)
+        assert readiness["status"] == expected_status
+        assert readiness["ready"] is expected_ready
+        assert readiness["minimum_node_version"] == effect_text
+        assert readiness["detected_node_version"] == raw_version.strip().lstrip("v")
+        if not expected_ready:
+            assert readiness["runtime_lifecycle"]["diagnostic_code"] == "node_unavailable"
+            assert effect_text in str(readiness["recommended_action"])
+
+    for raw_version, expected_status, expected_ready in (
+        (f"v{effect_text}\n", "unsupported", False),
+        (f"v{oar_text}\n", "ready", True),
+    ):
+        monkeypatch.setattr(
+            node_probe.subprocess,
+            "run",
+            lambda *_args, _out=raw_version, **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+        )
+        oar_probe = node_probe.probe_oar_node()
+        assert oar_probe.status == expected_status
+        assert oar_probe.ready is expected_ready
+        assert oar_probe.version == raw_version.strip().lstrip("v")
+        if not expected_ready:
+            assert oar_text in oar_probe.failure_message
+            assert oar_text in str(oar_probe.recommended_action)

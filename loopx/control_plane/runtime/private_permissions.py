@@ -206,11 +206,17 @@ def _require_windows_private_path(path: Path, *, descriptor: int | None) -> None
 if __name__ == "__main__":
     # Fixed, package-owned OS IO helper for Node on Windows; no Goal decisions.
     import sys
-    if len(sys.argv) != 3 or sys.argv[1] != "--verify-snapshot":
+    if len(sys.argv) != 3 or sys.argv[1] not in {"--verify-snapshot", "--protect-locator"}:
         raise SystemExit(2)
     try:
         leaf = Path(sys.argv[2])
         require_private_path(leaf.parent, directory=True)
+        if sys.argv[1] == "--protect-locator":
+            # The publisher exclusively created an empty temporary leaf inside
+            # the verified private directory; protect it before writing a token.
+            if leaf.lstat().st_nlink != 1:
+                raise OSError("private locator must have exactly one link")
+            protect_private_path(leaf)
         with leaf.open("rb") as handle:
             require_private_path(leaf, descriptor=handle.fileno())
     except OSError:

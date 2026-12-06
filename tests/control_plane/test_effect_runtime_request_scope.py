@@ -397,7 +397,7 @@ def test_scan_runtime_source_snapshot_matches_walk_and_skips_pycache(tmp_path: P
     real_root = effect_runtime._control_plane_root().resolve()
     reference: list[tuple[str, int, int, int]] = []
     for directory, child_directories, filenames in os.walk(real_root):
-        child_directories[:] = [name for name in sorted(child_directories) if name != "__pycache__"]
+        child_directories[:] = [name for name in sorted(child_directories) if name not in {"__pycache__", "node_modules"}]
         relative_directory = os.path.relpath(directory, real_root)
         relative_prefix = "" if relative_directory == "." else relative_directory.replace(os.sep, "/") + "/"
         for filename in sorted(filenames):
@@ -430,6 +430,8 @@ def test_scan_runtime_source_snapshot_matches_walk_and_skips_pycache(tmp_path: P
     (root / "runtime").mkdir()
     (root / "__pycache__").mkdir()
     (root / "__pycache__" / "cached.json").write_text("{}", encoding="utf-8")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "types.d.ts").write_text("export {};\n", encoding="utf-8")
     (root / "runtime" / "private_permissions.py").write_text("pass\n", encoding="utf-8")
     (root / "runtime" / "other.py").write_text("pass\n", encoding="utf-8")
     (root / "meter_assets" / "cjs").mkdir(parents=True)

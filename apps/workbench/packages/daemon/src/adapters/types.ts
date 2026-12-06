@@ -88,10 +88,24 @@ export interface TurnResult {
   refused?: string[];
 }
 
+/** Public display fields shared with the Core Chat OAR status response. */
+export interface OarSessionObservation {
+  kind: 'idle' | 'running';
+  phase?: 'waiting_model' | 'thinking' | 'responding' | 'compacting' | 'tool';
+  last_outcome?: 'completed' | 'aborted' | 'failed';
+  context_percent?: number;
+  model?: string;
+  effort?: string;
+  persistence_degraded?: true;
+  failed_record_count?: number;
+}
+
 /** A live agent session bound to one thread. */
 export interface AgentSession {
   /** Stable id on the agent side, used to resume the session after a restart. */
   readonly agentSessionId: string;
+  /** Reads the already-open session without creating, resuming or prompting a runtime. */
+  oarStatus?(): OarSessionObservation | null | Promise<OarSessionObservation | null>;
   /** Changes the permission level of a live session. Only called when the adapter lists modes. */
   setPermissionMode?(mode: PermissionMode): Promise<void>;
   setWorkMode?(mode: WorkMode): Promise<void>;
@@ -335,6 +349,7 @@ export interface AgentAdapter {
    *  any preparation inside prompt). Otherwise the manager emits it just before calling prompt. */
   readonly reportsPromptSent?: boolean;
   readonly capabilities: {
+    oarSessionStatus?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;
     workModes?: readonly WorkMode[];
@@ -544,6 +559,8 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LOOPX_WORKBENCH_STEWARD_CREDENTIAL: undefined, LOOCHAT_STEWARD_SOCKET: undefined,
     LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     ...context,
+    LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
   };
   if (context?.LOOCHAT_BIN_DIR) env.PATH = `${context.LOOCHAT_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
   return env;
