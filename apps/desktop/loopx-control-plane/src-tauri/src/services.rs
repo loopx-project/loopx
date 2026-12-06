@@ -1,4 +1,4 @@
-use crate::service_endpoints::ServiceEndpoints;
+use crate::service_endpoints::{ServiceEndpoints, WorkspaceSurface};
 use command_group::{CommandGroup, GroupChild};
 use std::{
     env,
@@ -188,6 +188,8 @@ pub struct ServiceSet {
     /// True when a stale LoopX service was restarted so the running frontend
     /// was transparently moved onto the current installed release.
     pub healed: bool,
+    workspace_launch_url: Option<tauri::Url>,
+    isolated_workbench_state: Option<tempfile::TempDir>,
 }
 
 /// Freeze one selected artifact for both concurrently started services.
@@ -197,11 +199,11 @@ pub(crate) struct SelectedRuntime {
     pub identity: Option<serde_json::Value>,
 }
 
-/// A qualified installation is reusable only when both existing listeners
+/// A qualified installation is reusable only when its required listeners
 /// answer with its exact identity. Observation starts/stops no service.
 pub(crate) fn runtime_ready(runtime: &SelectedRuntime, endpoints: &ServiceEndpoints) -> bool {
     runtime.identity.is_some()
-        && SERVICE_KINDS.iter().all(|kind| {
+        && endpoints.required_services().iter().all(|kind| {
             probe_on_port(*kind, endpoints.port(*kind), runtime.identity.as_ref())
                 == Probe::Matching
         })
@@ -216,6 +218,10 @@ impl ServiceSet {
         self.runtime.identity.as_ref()
     }
 
+    pub(crate) fn workspace_launch_url(&self) -> Option<&tauri::Url> {
+        self.workspace_launch_url.as_ref()
+    }
+
     pub(crate) fn start(
         runtime: &SelectedRuntime,
         endpoints: &ServiceEndpoints,
@@ -223,23 +229,46 @@ impl ServiceSet {
     ) -> Result<Self, ServiceError> {
         #[cfg(target_os = "macos")]
         if !endpoints.isolated {
-            align_managed_runtime(runtime)?;
+            align_managed_runtime(runtime, endpoints)?;
         }
-        Self::collect(
-            connect_all(
-                SERVICE_KINDS,
-                |kind| connect(kind, runtime, endpoints),
-                progress,
-            ),
-            runtime.clone(),
-        )
+        let mut services = match endpoints.surface {
+            WorkspaceSurface::Workbench => Self::collect(
+                connect_all(
+                    [ServiceKind::Chat],
+                    |kind| connect(kind, runtime, endpoints),
+                    progress,
+                ),
+                runtime.clone(),
+            )?,
+            WorkspaceSurface::LegacyDashboard => Self::collect(
+                connect_all(
+                    SERVICE_KINDS,
+                    |kind| connect(kind, runtime, endpoints),
+                    progress,
+                ),
+                runtime.clone(),
+            )?,
+        };
+        if endpoints.surface == WorkspaceSurface::Workbench {
+            match start_workbench(runtime, endpoints) {
+                Ok((launch_url, isolated_state)) => {
+                    services.workspace_launch_url = Some(launch_url);
+                    services.isolated_workbench_state = isolated_state;
+                }
+                Err(error) => {
+                    services.stop();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(services)
     }
 
     /// Fold finished connection attempts into one owned set. Every outcome
     /// surrenders its child here, so a set that fails still stops the
     /// processes its successful peers started.
-    fn collect(
-        outcomes: [ServiceOutcome; SERVICE_KINDS.len()],
+    fn collect<const N: usize>(
+        outcomes: [ServiceOutcome; N],
         runtime: SelectedRuntime,
     ) -> Result<Self, ServiceError> {
         let mut services = Self {
@@ -247,6 +276,8 @@ impl ServiceSet {
             runtime,
             last_recovery_attempt: None,
             healed: false,
+            workspace_launch_url: None,
+            isolated_workbench_state: None,
         };
         let mut failure = None;
         for outcome in outcomes {
@@ -314,6 +345,17 @@ impl ServiceSet {
     }
 
     pub fn stop(&mut self) {
+        if let Some(state_dir) = self.isolated_workbench_state.take() {
+            let mut command = Command::new(&self.runtime.executable);
+            configure_runtime_environment(&mut command);
+            command
+                .args(["workbench", "stop", "--force", "--state-dir"])
+                .arg(state_dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = timed_output_with_timeout(command, Duration::from_secs(10));
+        }
         for service in self.owned.iter_mut().rev() {
             service.stop();
         }
@@ -321,18 +363,100 @@ impl ServiceSet {
     }
 }
 
+fn start_workbench(
+    runtime: &SelectedRuntime,
+    endpoints: &ServiceEndpoints,
+) -> Result<(tauri::Url, Option<tempfile::TempDir>), ServiceError> {
+    let mut command = Command::new(&runtime.executable);
+    configure_runtime_environment(&mut command);
+    if env::var_os("LOOPX_RUNTIME_ROOT").is_none() {
+        if let Some(home) = env::var_os("HOME") {
+            let preferred = PathBuf::from(home).join(".loopx");
+            if preferred.join("registry.global.json").is_file() {
+                command.arg("--runtime-root").arg(&preferred);
+            }
+        }
+    }
+    command.args(["--format", "json", "workbench", "start"]);
+    let isolated_state = if endpoints.isolated {
+        let state_dir = tempfile::tempdir().map_err(|error| {
+            ServiceError(format!(
+                "could not create isolated Workbench state directory: {error}"
+            ))
+        })?;
+        command
+            .arg("--state-dir")
+            .arg(state_dir.path())
+            .arg("--port")
+            .arg(endpoints.workbench_port().to_string())
+            .arg("--core-port")
+            .arg(endpoints.port(ServiceKind::Chat).to_string());
+        Some(state_dir)
+    } else {
+        None
+    };
+    let output = timed_output_with_timeout(command, Duration::from_secs(60)).ok_or_else(|| {
+        ServiceError("LoopX Workbench did not answer start within 60 seconds".to_string())
+    })?;
+    let launch_url = parse_workbench_launch_url(
+        &String::from_utf8_lossy(&output.stdout),
+        endpoints.workbench_port(),
+    )?;
+    Ok((launch_url, isolated_state))
+}
+
+pub(crate) fn parse_workbench_launch_url(
+    stdout: &str,
+    expected_port: u16,
+) -> Result<tauri::Url, ServiceError> {
+    let payload: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|_| {
+        ServiceError("LoopX Workbench returned an unreadable start response".to_string())
+    })?;
+    if payload["ok"] != serde_json::Value::Bool(true) {
+        let reason = payload["error"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("LoopX Workbench failed to start");
+        return Err(ServiceError(reason.to_string()));
+    }
+    let raw = payload["access_url"]
+        .as_str()
+        .or_else(|| payload["url"].as_str())
+        .ok_or_else(|| ServiceError("LoopX Workbench start response omitted its URL".to_string()))?;
+    let parsed: tauri::Url = raw
+        .parse()
+        .map_err(|_| ServiceError("LoopX Workbench returned an invalid URL".to_string()))?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port_or_known_default() != Some(expected_port)
+    {
+        return Err(ServiceError(format!(
+            "LoopX Workbench URL did not match expected loopback port {expected_port}"
+        )));
+    }
+    Ok(parsed)
+}
+
 #[cfg(target_os = "macos")]
-fn align_managed_runtime(runtime: &SelectedRuntime) -> Result<(), ServiceError> {
-    let managed = SERVICE_KINDS
+fn align_managed_runtime(
+    runtime: &SelectedRuntime,
+    endpoints: &ServiceEndpoints,
+) -> Result<(), ServiceError> {
+    let required = endpoints.required_services();
+    let managed = required
         .iter()
         .any(|kind| platform_managed_service_declared(env::var_os("HOME").as_deref(), *kind));
     if !managed
-        || SERVICE_KINDS
+        || required
             .iter()
             .all(|kind| probe(*kind, runtime.identity.as_ref()) == Probe::Matching)
     {
         return Ok(());
     }
+    let service_arg = match required {
+        [ServiceKind::Chat] => "chat",
+        _ => "all",
+    };
     let mut command = Command::new(&runtime.executable);
     configure_runtime_environment(&mut command);
     command.args([
@@ -341,7 +465,7 @@ fn align_managed_runtime(runtime: &SelectedRuntime) -> Result<(), ServiceError> 
         "update",
         "activate",
         "--service",
-        "all",
+        service_arg,
         "--runtime-executable",
         &runtime.executable,
     ]);
@@ -401,6 +525,8 @@ pub(crate) fn owned_set_for_test(children: Vec<GroupChild>) -> ServiceSet {
         },
         last_recovery_attempt: None,
         healed: false,
+        workspace_launch_url: None,
+        isolated_workbench_state: None,
     }
 }
 
