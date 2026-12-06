@@ -462,6 +462,65 @@ def test_merge_readiness_preserves_sibling_block_boundaries_inline_code_and_quot
     ]
 
 
+def test_merge_readiness_handles_link_titles_gfm_table_cells_inline_raw_html_and_duplicate_src() -> None:
+    # Zero-image bodies that must fail closed (ready=False, missing_ui_visual_evidence_in_pr_body):
+    zero_image_bodies = [
+        '[click](https://example.com/page "![Fake](https://example.com/fake.png)")\n',
+        '[click](https://example.com/page \'<img src="https://example.com/fake.png">\')\n',
+        '[click](<https://example.com/![fake](https://example.com/fake.png)>)\n',
+        '<https://example.com/![fake](https://example.com/fake.png)>\n',
+        'Intro <![CDATA[ ![Fake](https://example.com/fake.png) <img src="https://example.com/fake2.png"> ]]> tail\n',
+        'Intro <?xml ![Fake](https://example.com/fake.png) <img src="https://example.com/fake2.png"> ?> tail\n',
+        'Intro <!DOCTYPE ![Fake](https://example.com/fake.png) <img src="https://example.com/fake2.png"> > tail\n',
+        '<img src="" src="https://example.com/second.png">\n',
+        '<img src="   " src="https://example.com/second.png">\n',
+        '<img src src="https://example.com/second.png">\n',
+    ]
+    for body in zero_image_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is False, f"Expected ready=False for zero-image body={body!r}"
+        assert "missing_ui_visual_evidence_in_pr_body" in packet["blocking_reasons"]
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 0
+
+    # Paired valid bodies (visible image inside link label, GFM table cells with sibling backticks,
+    # and duplicate `src` where the first `src` is valid):
+    valid_bodies = [
+        '[click ![Real](https://example.com/real.png)](https://example.com/page "![Fake](https://example.com/fake.png)")\n',
+        "| A | B | C |\n| --- | --- | --- |\n| `left | ![Real](https://example.com/real.png) | `right |\n",
+        "| A | B |\n| --- | --- |\n| `a \\| b` | ![Real](https://example.com/real.png) |\n",
+        "| `head | ![Real](https://example.com/real.png) |\n| --- | --- |\n| x | `foot |\n",
+        '<img src="https://example.com/first.png" src="https://example.com/second.png">\n',
+    ]
+    for body in valid_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True, f"Expected ready=True for valid body={body!r}"
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 1
+
+
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
         (

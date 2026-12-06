@@ -14,8 +14,11 @@ import re
 from .review_body import FENCE_CLOSE, FENCE_OPEN
 
 _HTML_TAG_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+_HTML_CLOSE_TAG_PATTERN = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t\r\n]*>")
 _HTML_ATTR_NAME_PATTERN = re.compile(r"[A-Za-z_:][A-Za-z0-9_.:-]*")
 _HTML_UNQUOTED_VALUE_PATTERN = re.compile(r"""[^\s"'=<>`]+""")
+_AUTOLINK_PATTERN = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>")
+_GFM_TABLE_DELIM_CELL_PATTERN = re.compile(r"^:?-{1,}:?$")
 _HTML_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup"
     "|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset"
@@ -346,6 +349,7 @@ def _parse_html_open_tag(text: str, start: int) -> tuple[str, str | None, int] |
     tag_name = name_match.group(0).lower()
     pos = name_match.end()
     src_url: str | None = None
+    seen_src = False
     while pos < n:
         ws_start = pos
         while pos < n and text[pos] in " \t\r\n":
@@ -385,8 +389,13 @@ def _parse_html_open_tag(text: str, start: int) -> tuple[str, str | None, int] |
                     return None
                 val = val_match.group(0)
                 pos = val_match.end()
-            if tag_name == "img" and attr_name == "src" and src_url is None and val.strip():
-                src_url = val.strip()
+            if tag_name == "img" and attr_name == "src" and not seen_src:
+                seen_src = True
+                src_url = val.strip() or None
+        elif tag_name == "img" and attr_name == "src" and not seen_src:
+            # HTML5 uses the first `src` attribute even when boolean/empty; later duplicates are ignored.
+            seen_src = True
+            src_url = None
     return None
 
 
@@ -654,6 +663,11 @@ def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
             while i < n and text[i] == "`":
                 i += 1
             continue
+        if ch == "<":
+            scanned = _scan_inline_angle(text, i)
+            if scanned is not None:
+                i = scanned[1]
+                continue
         if ch == "[":
             depth += 1
         elif ch == "]":
@@ -664,19 +678,181 @@ def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
     return None
 
 
+def _scan_inline_angle(text: str, start: int) -> tuple[str | None, int] | None:
+    """Scan CommonMark §6.5 autolinks and §6.6 inline raw HTML starting at ``text[start] == '<'``.
+
+    Returns ``(img_src_or_none, end_pos)`` or ``None`` if ``<`` is literal text.
+    """
+    n = len(text)
+    if start >= n or text[start] != "<":
+        return None
+    if text.startswith("<!--", start):
+        comment_end = text.find("-->", start + 4)
+        return (None, comment_end + 3) if comment_end >= 0 else None
+    if text.startswith("<![CDATA[", start):
+        cdata_end = text.find("]]>", start + 9)
+        return (None, cdata_end + 3) if cdata_end >= 0 else None
+    if text.startswith("<?", start):
+        pi_end = text.find("?>", start + 2)
+        return (None, pi_end + 2) if pi_end >= 0 else None
+    if start + 2 < n and text[start + 1] == "!" and text[start + 2].isascii() and text[start + 2].isalpha():
+        decl_end = text.find(">", start + 3)
+        return (None, decl_end + 1) if decl_end >= 0 else None
+    close_match = _HTML_CLOSE_TAG_PATTERN.match(text, start)
+    if close_match is not None:
+        return None, close_match.end()
+    autolink_match = _AUTOLINK_PATTERN.match(text, start)
+    if autolink_match is not None:
+        return None, autolink_match.end()
+    parsed_tag = _parse_html_open_tag(text, start)
+    if parsed_tag is not None:
+        tag_name, src_url, tag_end = parsed_tag
+        return (src_url if tag_name == "img" else None), tag_end
+    return None
+
+
+def _parse_inline_link_tail(text: str, open_paren: int) -> tuple[str, int] | None:
+    """Parse ``( [dest] [title] )`` starting at ``open_paren``; return ``(dest, end_pos)``."""
+    n = len(text)
+    if open_paren >= n or text[open_paren] != "(":
+        return None
+    pos = open_paren + 1
+    while pos < n and text[pos] in " \t\n":
+        pos += 1
+    if pos < n and text[pos] == ")":
+        return "", pos + 1
+    parsed_dest = _parse_link_destination(text, pos)
+    if parsed_dest is None:
+        return None
+    dest, pos = parsed_dest
+    ws_start = pos
+    while pos < n and text[pos] in " \t\n":
+        pos += 1
+    if pos > ws_start and pos < n and text[pos] in ('"', "'", "("):
+        title_end = _parse_link_title(text, pos)
+        if title_end is None:
+            return None
+        pos = title_end
+        while pos < n and text[pos] in " \t\n":
+            pos += 1
+    if pos < n and text[pos] == ")":
+        return dest, pos + 1
+    return None
+
+
+def _split_gfm_table_row(line: str) -> list[str]:
+    """Split a GFM §4.10 table row on unescaped ``|`` and unescape ``\\|`` inside cells."""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    # Strip a single unescaped trailing pipe.
+    if stripped.endswith("|"):
+        bs = 0
+        k = len(stripped) - 2
+        while k >= 0 and stripped[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 0:
+            stripped = stripped[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\" and i + 1 < n and stripped[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _gfm_table_delimiter_cols(line: str) -> int | None:
+    """Return column count if ``line`` is a valid GFM §4.10 table delimiter row, else ``None``."""
+    stripped = line.strip()
+    if not stripped or "-" not in stripped:
+        return None
+    cells = _split_gfm_table_row(stripped)
+    if not cells:
+        return None
+    if len(cells) == 1 and "|" not in stripped:
+        return None
+    if all(_GFM_TABLE_DELIM_CELL_PATTERN.match(cell) for cell in cells):
+        return len(cells)
+    return None
+
+
+def _split_markdown_block_into_inline_segments(block_text: str) -> list[str]:
+    """Split GFM tables inside a Markdown leaf block into per-cell inline segments."""
+    lines = block_text.split("\n")
+    if len(lines) < 2:
+        return [block_text]
+    segments: list[str] = []
+    para_buf: list[str] = []
+    i = 0
+    while i < len(lines):
+        if i + 1 < len(lines):
+            delim_cols = _gfm_table_delimiter_cols(lines[i + 1])
+            if delim_cols is not None:
+                header_cells = _split_gfm_table_row(lines[i])
+                if len(header_cells) == delim_cols and (delim_cols > 1 or "|" in lines[i]):
+                    if para_buf:
+                        segments.append("\n".join(para_buf))
+                        para_buf.clear()
+                    segments.extend(header_cells)
+                    i += 2
+                    while i < len(lines) and lines[i].strip():
+                        row_cells = _split_gfm_table_row(lines[i])
+                        # GFM §4.10: excess body cells beyond header column count are ignored.
+                        segments.extend(row_cells[:delim_cols])
+                        i += 1
+                    continue
+        para_buf.append(lines[i])
+        i += 1
+    if para_buf:
+        segments.append("\n".join(para_buf))
+    return segments
+
+
 def _extract_raw_html_block_images(text: str) -> list[str]:
     """Extract rendered ``<img src=...>`` URLs from a raw HTML block in document order."""
     found: list[str] = []
     n = len(text)
     i = 0
     while i < n:
-        if text.startswith("<!--", i):
-            end = text.find("-->", i + 4)
-            if end < 0:
-                break
-            i = end + 3
-            continue
         if text[i] == "<":
+            if text.startswith("<!--", i):
+                end = text.find("-->", i + 4)
+                if end < 0:
+                    break
+                i = end + 3
+                continue
+            if text.startswith("<![CDATA[", i):
+                end = text.find("]]>", i + 9)
+                if end < 0:
+                    break
+                i = end + 3
+                continue
+            if text.startswith("<?", i):
+                end = text.find("?>", i + 2)
+                if end < 0:
+                    break
+                i = end + 2
+                continue
+            if i + 2 < n and text[i + 1] == "!" and text[i + 2].isascii() and text[i + 2].isalpha():
+                end = text.find(">", i + 3)
+                if end < 0:
+                    break
+                i = end + 1
+                continue
             parsed_tag = _parse_html_open_tag(text, i)
             if parsed_tag is not None:
                 tag_name, src_url, tag_end = parsed_tag
@@ -689,7 +865,7 @@ def _extract_raw_html_block_images(text: str) -> list[str]:
 
 
 def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> list[str]:
-    """Scan a single Markdown leaf block left-to-right per CommonMark §6 inline precedence."""
+    """Scan a single Markdown inline segment left-to-right per CommonMark §6 precedence."""
     found: list[str] = []
     n = len(text)
     i = 0
@@ -707,19 +883,12 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                 i += 1
             continue
         if ch == "<":
-            if text.startswith("<!--", i):
-                comment_end = text.find("-->", i + 4)
-                if comment_end >= 0:
-                    i = comment_end + 3
-                    continue
-                i += 1
-                continue
-            parsed_tag = _parse_html_open_tag(text, i)
-            if parsed_tag is not None:
-                tag_name, src_url, tag_end = parsed_tag
-                if tag_name == "img" and src_url:
-                    found.append(src_url)
-                i = tag_end
+            scanned = _scan_inline_angle(text, i)
+            if scanned is not None:
+                img_src, angle_end = scanned
+                if img_src:
+                    found.append(img_src)
+                i = angle_end
                 continue
         if ch == "!" and i + 1 < n and text[i + 1] == "[":
             close_alt = _find_image_alt_end(text, i + 1)
@@ -729,26 +898,13 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
             alt_text = text[i + 2 : close_alt]
             after = close_alt + 1
             if after < n and text[after] == "(":
-                pos = after + 1
-                while pos < n and text[pos] in " \t\n":
-                    pos += 1
-                parsed_dest = _parse_link_destination(text, pos)
-                if parsed_dest is not None:
-                    dest, pos = parsed_dest
-                    ws_start = pos
-                    while pos < n and text[pos] in " \t\n":
-                        pos += 1
-                    if pos > ws_start and pos < n and text[pos] in ('"', "'", "("):
-                        title_end = _parse_link_title(text, pos)
-                        if title_end is not None:
-                            pos = title_end
-                            while pos < n and text[pos] in " \t\n":
-                                pos += 1
-                    if pos < n and text[pos] == ")":
-                        if dest:
-                            found.append(dest)
-                        i = pos + 1
-                        continue
+                parsed_tail = _parse_inline_link_tail(text, after)
+                if parsed_tail is not None:
+                    dest, tail_end = parsed_tail
+                    if dest:
+                        found.append(dest)
+                    i = tail_end
+                    continue
             if after < n and text[after] == "[":
                 parsed_ref = _parse_link_label_bracket(text, after)
                 if parsed_ref is not None:
@@ -766,6 +922,28 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                     continue
             i += 2
             continue
+        if ch == "[":
+            close_label = _find_image_alt_end(text, i)
+            if close_label is not None:
+                label_text = text[i + 1 : close_label]
+                after = close_label + 1
+                if after < n and text[after] == "(":
+                    parsed_tail = _parse_inline_link_tail(text, after)
+                    if parsed_tail is not None:
+                        _, tail_end = parsed_tail
+                        # CommonMark §6.3: scan only visible link content; skip destination and title.
+                        found.extend(_extract_inline_block_images(label_text, definitions))
+                        i = tail_end
+                        continue
+                if after < n and text[after] == "[":
+                    parsed_ref = _parse_link_label_bracket(text, after)
+                    if parsed_ref is not None:
+                        ref_label, ref_end = parsed_ref
+                        lookup = _normalize_link_label(label_text if not ref_label else ref_label)
+                        if lookup and lookup in definitions:
+                            found.extend(_extract_inline_block_images(label_text, definitions))
+                            i = ref_end
+                            continue
         i += 1
     return found
 
@@ -780,11 +958,12 @@ def extract_markdown_image_refs(body: object) -> list[str]:
     refs: list[str] = []
     seen: set[str] = set()
     for block_text, is_raw_html in blocks:
-        block_urls = (
-            _extract_raw_html_block_images(block_text)
-            if is_raw_html
-            else _extract_inline_block_images(block_text, definitions)
-        )
+        if is_raw_html:
+            block_urls = _extract_raw_html_block_images(block_text)
+        else:
+            block_urls = []
+            for segment in _split_markdown_block_into_inline_segments(block_text):
+                block_urls.extend(_extract_inline_block_images(segment, definitions))
         for url in block_urls:
             if url not in seen:
                 seen.add(url)
