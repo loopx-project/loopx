@@ -37,8 +37,11 @@ Decisions:
    launch but cannot stop the current one.
 3. Unmeasured or corrupt spend is not zero. If a ceiling is configured and
    observed spend cannot be proven, admission denies with
-   `spend_measurement_unreadable` unless the scope explicitly records
-   `unknown_spend: "admit_with_warning"`.
+   `spend_measurement_unreadable` (partial token history denies with
+   `spend_measurement_incomplete`). Only a soft scope may record
+   `unknown_spend: "admit_with_warning"` to admit with a visible warning; hard
+   mode never honors that override, because a bound on the next launch says
+   nothing about spend that was never measured.
 4. USD ceilings require an observed `cost_usd`. Where a provider does not
    report cost, a USD ceiling denies with `spend_price_unknown`; it never
    assumes zero and never substitutes an operator-retrofitted price.
@@ -278,22 +281,22 @@ represent spend.
 
 ## 9. Validation and acceptance
 
-| Claim | Test or evidence | Required result | Boundary |
-| --- | --- | --- | --- |
-| Unconfigured parity | Existing quota/settlement suites plus a File and SQLite fixture with no ceiling | Identical decisions, state bytes and receipts | Does not prove performance |
-| Token ceiling stops the next launch | Two readable turns under a 24h token ceiling, then a third preview | Third decision is `deny` with `spend_ceiling_exceeded`, remaining headroom reported | Uses synthetic usage rows |
-| Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
-| Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
-| Hard mode ignores the warning override | A hard scope with `admit_with_warning`, unreadable history and a valid launch bound | `deny` with `spend_measurement_unreadable`; partial token history denies with `spend_measurement_incomplete` | Uses synthetic usage rows |
-| Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
-| Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
-| In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
-| Rollback preserves in-flight headroom | Reserve 60 of 100, disable and re-enable after the window rolls, then request another 60 | Second launch still denies until terminal evidence releases the first reservation | Clock and policy revision are trusted |
-| Late settlement is not double counted | Settle the in-flight launch after the rollover | Usage booked once under the run timestamp; reservation becomes `settled` | — |
-| USD ceiling requires observed cost | Scope with `unit = "usd"` and a provider that omits `cost_usd` | `deny` with `spend_price_unknown` | Codex cost coverage only |
-| Window rollover restores headroom | Advance the clock past `window` | Prior spend stops counting; the launch admits | Clock is trusted |
-| Replay is idempotent | Repeat one admit with the same `request_id` | Same decision, no second reservation, no extra spend event | — |
-| Explicit override is visible | Soft scope with `admit_with_warning` and unreadable spend | Admits and the warning appears in the typed result | Not a default; hard mode still denies |
+| ID | Claim | Test or evidence | Required result | Boundary |
+| --- | --- | --- | --- | --- |
+| PARITY | Unconfigured parity | Existing quota/settlement suites plus a File and SQLite fixture with no ceiling | Identical decisions, state bytes and receipts | Does not prove performance |
+| STOP-NEXT | Token ceiling stops the next launch | Two readable turns under a 24h token ceiling, then a third preview | Third decision is `deny` with `spend_ceiling_exceeded`, remaining headroom reported | Uses synthetic usage rows |
+| CONCURRENCY | Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
+| UNREADABLE | Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
+| HARD-WARNING | Hard mode ignores the warning override | A hard scope with `admit_with_warning`, unreadable history and a valid launch bound | `deny` with `spend_measurement_unreadable`; partial token history denies with `spend_measurement_incomplete` | Uses synthetic usage rows |
+| HARD-BOUND | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
+| BREACH | Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
+| IN-FLIGHT | In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
+| ROLLBACK | Rollback preserves in-flight headroom | Reserve 60 of 100, disable and re-enable after the window rolls, then request another 60 | Second launch still denies until terminal evidence releases the first reservation | Clock and policy revision are trusted |
+| LATE-SETTLE | Late settlement is not double counted | Settle the in-flight launch after the rollover | Usage booked once under the run timestamp; reservation becomes `settled` | — |
+| USD-COST | USD ceiling requires observed cost | Scope with `unit = "usd"` and a provider that omits `cost_usd` | `deny` with `spend_price_unknown` | Codex cost coverage only |
+| ROLLOVER | Window rollover restores headroom | Advance the clock past `window` | Prior spend stops counting; the launch admits | Clock is trusted |
+| REPLAY | Replay is idempotent | Repeat one admit with the same `request_id` | Same decision, no second reservation, no extra spend event | — |
+| SOFT-WARNING | Explicit override is visible | Soft scope with `admit_with_warning` and unreadable spend | Admits and the warning appears in the typed result | Not a default; hard mode still denies |
 
 All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 
@@ -315,9 +318,9 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 | Milestone | Shipped behavior | Entry gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
 | M0 | Policy record, preview and status readback; no admission effect | RFC accepted | Additive schema and CLI readback tests on both providers | Disable scope; delete only with no outstanding reservation |
-| M1 | Token ceiling admission for the managed turn, hard mode only with a provider-enforced bound and settlement check | M0 | Rows 1–4, 6–12 | Disable scope |
-| M2 | USD ceiling where cost is observed and a USD or token-price bound is enforceable | M1 | Rows 1, 4, 5, 9–12 | Disable scope |
-| M3 | Host profile declarations and stale-reservation recovery | M1 | Concurrency and recovery rows | Disable scope; delete only with no outstanding reservation |
+| M1 | Token ceiling admission for the managed turn, hard mode only with a provider-enforced bound and settlement check | M0 | `PARITY`, `STOP-NEXT`, `CONCURRENCY`, `UNREADABLE`, `SOFT-WARNING`, `HARD-WARNING`, `HARD-BOUND`, `BREACH`, `IN-FLIGHT`, `ROLLBACK`, `LATE-SETTLE`, `ROLLOVER`, `REPLAY` | Disable scope |
+| M2 | USD ceiling where cost is observed and a USD or token-price bound is enforceable | M1 | `PARITY`, `STOP-NEXT`, `CONCURRENCY`, `UNREADABLE`, `HARD-WARNING`, `HARD-BOUND`, `BREACH`, `USD-COST`, `ROLLBACK`, `LATE-SETTLE`, `ROLLOVER`, `REPLAY` | Disable scope |
+| M3 | Host profile declarations and stale-reservation recovery | M1 | `CONCURRENCY`, `IN-FLIGHT`, `ROLLBACK`, `LATE-SETTLE` | Disable scope; delete only with no outstanding reservation |
 
 Promotion beyond M0 requires a default-off parity run and maintainer approval;
 accepting this RFC does not authorize a default.

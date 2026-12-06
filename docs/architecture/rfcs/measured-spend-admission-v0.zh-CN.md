@@ -28,8 +28,10 @@
    不是上界。硬上限下缺少可执行上界的启动以 `spend_launch_bound_unavailable` 拒绝；该
    scope 也可以显式声明为软模式——软模式只叫停下一次启动，不能叫停正在进行的那次。
 3. 未测量或损坏的花费不等于零。配置上限后，若已观测花费无法证明，准入以
-   `spend_measurement_unreadable` 拒绝；除非该 scope 显式记录
-   `unknown_spend: "admit_with_warning"`。
+   `spend_measurement_unreadable` 拒绝（token 历史仅部分覆盖时为
+   `spend_measurement_incomplete`）。只有软模式 scope 可以记录
+   `unknown_spend: "admit_with_warning"` 并带着可见告警放行；硬模式永不接受该覆盖，
+   因为对下一次启动的上界无法证明从未被测量的花费。
 4. 美元上限要求已观测的 `cost_usd`。provider 不上报花费时，美元上限以
    `spend_price_unknown` 拒绝；绝不假定为零，也不用运维补录的价格代替。
 5. 未结清的预留不是已观测花费，但在拿到权威终态证据之前持续占用余量。窗口滚动只老化
@@ -210,22 +212,22 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 
 ## 9. 验收
 
-| 断言 | 测试或证据 | 要求结果 | 边界 |
-| --- | --- | --- | --- |
-| 未配置时行为一致 | 现有 quota/结算套件，加上无上限的 File 与 SQLite 夹具 | 决策、状态字节与回执完全一致 | 不证明性能 |
-| token 上限叫停下一次启动 | 上限 24h token，先有两轮可读用量，再预览第三次 | 第三次为 `deny`，原因 `spend_ceiling_exceeded`，并报告剩余余量 | 使用合成 usage 行 |
-| 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
-| 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
-| 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
-| 美元上限要求已观测花费 | `unit = "usd"` 且 provider 缺 `cost_usd` | `deny`，原因 `spend_price_unknown` | 仅 Codex 成本覆盖 |
-| 硬模式要求可执行上界 | 硬模式 scope，启动方只给出配置估算 | `deny`，原因 `spend_launch_bound_unavailable`；同一数字在软模式只作提示 | 使用桩启动方 |
-| 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
-| 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
-| 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |
-| 迟到结算不重复计数 | 滚动后结算在途启动 | 按 run 时间戳只记一次；预转变为 `settled` | — |
-| 窗口滚动恢复余量 | 把时钟推进超过 `window` | 旧花费不再计入，启动被准入 | 时钟可信 |
-| 重放幂等 | 相同 `request_id` 重复准入 | 同一决策，无第二次预留，无额外花费事件 | — |
-| 显式覆盖可见 | 软模式 scope 配置 `admit_with_warning` 且花费不可读 | 放行且类型化结果中带告警 | 非默认；硬模式仍拒绝 |
+| ID | 断言 | 测试或证据 | 要求结果 | 边界 |
+| --- | --- | --- | --- | --- |
+| PARITY | 未配置时行为一致 | 现有 quota/结算套件，加上无上限的 File 与 SQLite 夹具 | 决策、状态字节与回执完全一致 | 不证明性能 |
+| STOP-NEXT | token 上限叫停下一次启动 | 上限 24h token，先有两轮可读用量，再预览第三次 | 第三次为 `deny`，原因 `spend_ceiling_exceeded`，并报告剩余余量 | 使用合成 usage 行 |
+| CONCURRENCY | 预留阻止并发超用 | 对同一剩余边界并发两次准入 | 恰有一次准入，另一次拒绝或重放 | 单宿主 |
+| UNREADABLE | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
+| HARD-WARNING | 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
+| HARD-BOUND | 硬模式要求可执行上界 | 硬模式 scope，启动方只给出配置估算 | `deny`，原因 `spend_launch_bound_unavailable`；同一数字在软模式只作提示 | 使用桩启动方 |
+| BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
+| IN-FLIGHT | 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
+| ROLLBACK | 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |
+| LATE-SETTLE | 迟到结算不重复计数 | 滚动后结算在途启动 | 按 run 时间戳只记一次；预转变为 `settled` | — |
+| USD-COST | 美元上限要求已观测花费 | `unit = "usd"` 且 provider 缺 `cost_usd` | `deny`，原因 `spend_price_unknown` | 仅 Codex 成本覆盖 |
+| ROLLOVER | 窗口滚动恢复余量 | 把时钟推进超过 `window` | 旧花费不再计入，启动被准入 | 时钟可信 |
+| REPLAY | 重放幂等 | 相同 `request_id` 重复准入 | 同一决策，无第二次预留，无额外花费事件 | — |
+| SOFT-WARNING | 显式覆盖可见 | 软模式 scope 配置 `admit_with_warning` 且花费不可读 | 放行且类型化结果中带告警 | 非默认；硬模式仍拒绝 |
 
 所有行都必须在 File 与 SQLite 上用真实 CLI 入口通过，不能只用 mock。
 
@@ -245,9 +247,9 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 | 里程碑 | 交付行为 | 进入门槛 | 退出证据 | 回滚 |
 | --- | --- | --- | --- | --- |
 | M0 | 策略记录、预览与状态回读；不改变准入 | RFC 已接受 | 两种 provider 上的增量 schema 与 CLI 回读测试 | 停用 scope；无未结清预留时才删除记录 |
-| M1 | managed turn 的 token 上限准入；硬模式必须由 provider 强制边界并做结算核对 | M0 | 第 1–4、6–12 行 | 停用 scope |
-| M2 | 已观测花费且可强制美元或 token 价格上界时的美元上限 | M1 | 第 1、4、5、9–12 行 | 停用 scope |
-| M3 | 宿主 profile 声明与陈旧预留恢复 | M1 | 并发与恢复行 | 停用 scope；无未结清预留时才删除记录 |
+| M1 | managed turn 的 token 上限准入；硬模式必须由 provider 强制边界并做结算核对 | M0 | `PARITY`、`STOP-NEXT`、`CONCURRENCY`、`UNREADABLE`、`SOFT-WARNING`、`HARD-WARNING`、`HARD-BOUND`、`BREACH`、`IN-FLIGHT`、`ROLLBACK`、`LATE-SETTLE`、`ROLLOVER`、`REPLAY` | 停用 scope |
+| M2 | 已观测花费且可强制美元或 token 价格上界时的美元上限 | M1 | `PARITY`、`STOP-NEXT`、`CONCURRENCY`、`UNREADABLE`、`HARD-WARNING`、`HARD-BOUND`、`BREACH`、`USD-COST`、`ROLLBACK`、`LATE-SETTLE`、`ROLLOVER`、`REPLAY` | 停用 scope |
+| M3 | 宿主 profile 声明与陈旧预留恢复 | M1 | `CONCURRENCY`、`IN-FLIGHT`、`ROLLBACK`、`LATE-SETTLE` | 停用 scope；无未结清预留时才删除记录 |
 
 M0 之后推广需要默认关闭的一致性运行与维护者批准；接受本 RFC 不授权修改默认。
 
