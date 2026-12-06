@@ -9,9 +9,13 @@ import { configuredOarSessionOwner } from '../src/adapters/oar-core.js';
 
 test('lifecycle reports the owner used by the OAR adapter and rejects incomplete Core configuration', () => {
   assert.equal(configuredOarSessionOwner({}), 'standalone');
-  const bridge = { LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py' };
+  const bridge = { LOOPX_WORKBENCH_OAR_CORE_PYTHON: '/core/python', LOOPX_WORKBENCH_OAR_CORE_ENTRY: '/core/bridge.py' };
   assert.throws(() => configuredOarSessionOwner(bridge), /launch environment/);
-  assert.equal(configuredOarSessionOwner({ ...bridge, LOOCHAT_OAR_CORE_ENV: '{}' }), 'core');
+  assert.equal(configuredOarSessionOwner({ ...bridge, LOOPX_WORKBENCH_OAR_CORE_ENV: '{}' }), 'core');
+  // Legacy LOOCHAT_OAR_CORE_* bridge env vars remain accepted for compatibility.
+  assert.equal(configuredOarSessionOwner({
+    LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py', LOOCHAT_OAR_CORE_ENV: '{}',
+  }), 'core');
 });
 
 test('private lifecycle fences replacement, refuses busy stop and issues links only on demand', async () => {

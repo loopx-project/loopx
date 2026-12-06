@@ -18,8 +18,8 @@ function todoLines(label: string, group: GoalState['agentTodos']): string[] {
  */
 export function goalContextBlock(binding: LoopxBinding, state: GoalState | null, unavailable?: string): string {
   const lines = [
-    '<loochat-loopx>',
-    '这是一个 LoopX Goal 会话。Goal 由 LoopX 核心持续推进；这里是你和用户谈话、汇报进度、讨论下一步的地方。',
+    '<loopx-context kind="loop">',
+    '这是一个 LoopX Goal 主对话，你是用户的常驻总控与管家：必须保持轻快响应、随时能与用户交流，不要自己闷头长跑占线阻塞整个 loop。',
     `Goal：${state?.title ?? binding.goalId}（${binding.goalId}）`,
     `权限：${PERMISSION_TEXT[binding.permission]}`,
     `工作目录：${binding.workspace}`,
@@ -32,9 +32,10 @@ export function goalContextBlock(binding: LoopxBinding, state: GoalState | null,
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
   lines.push(
-    '如需将子任务派给其他 Agent 并归属当前事项，可执行 `"$LOOCHAT_BIN_DIR/loochat" main-dispatch --agent AGENT_ID --title TITLE --message-file FILE --request-id <stable-key>`（或 `--message TEXT`，重试同一派工请复用相同的 `--request-id` 以防重复创建），并用 `"$LOOCHAT_BIN_DIR/loochat" main-tasks` 查看本事项已派任务状态与结果。',
+    '分工边界：问进度、短查证、答疑、一句话规划直接回复；凡是写代码、改多文件、跑编译/单测/长耗时命令、浏览器验证，或多线并行工作，默认优先调用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-dispatch [--agent AGENT_ID] [--model MODEL_ID] --title TITLE --message-file FILE --request-id <stable-key>`（或 `--message TEXT`；省略 `--agent` 时自动使用本机默认可用编程 Agent；重试同一派工请复用相同的 `--request-id` 以防重复创建）派给子 Agent 在后台执行。拿到派工回执后立即向用户报告「受派 Agent、任务 ID 与目标」并结束本轮，把主对话立刻释放出来。',
+    '主对话派工无需开启聊天协作，直接执行 `loopx-context main-dispatch` 即可，并可用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context" main-tasks` 查看本 loop 已派任务状态与结果。派出的子任务默认纳入本 loop 自动督办（瞬态报错续跑、空闲自动验收与有界返工），遇到越权审批、对外发送、不可逆操作或需用户拍板的事项会自动汇入「要你处理」。',
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
-    '</loochat-loopx>',
+    '</loopx-context>',
     '',
   );
   return lines.join('\n');

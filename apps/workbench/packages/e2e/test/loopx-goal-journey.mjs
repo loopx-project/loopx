@@ -65,11 +65,11 @@ if (process.argv[2] === '--model') {
   const env = {
     FAKE_CODEX_RPC_LOG: rpcLog,
     HOME: options.home, CODEX_HOME: join(options.home, '.codex'),
-    LOOCHAT_DATA_DIR: dataDir, LOOCHAT_SOCKET: join(dataDir, 'daemon.sock'),
-    LOOCHAT_WORKDIRS: options.project, LOOCHAT_ENV_FILE: join(options.root, 'no-env-file'),
-    LOOCHAT_LOOPX_CORE_URL: options.core, LOOCHAT_LOOPX_REGISTRY: options.registry,
-    LOOCHAT_LOOPX_CMD: `${options.python} -m loopx.cli`, LOOCHAT_LOOPX_CWD: options.repository,
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex',
+    LOOPX_WORKBENCH_DATA_DIR: dataDir, LOOPX_WORKBENCH_SOCKET: join(dataDir, 'daemon.sock'),
+    LOOPX_WORKBENCH_WORKDIRS: options.project, LOOPX_WORKBENCH_ENV_FILE: join(options.root, 'no-env-file'),
+    LOOPX_WORKBENCH_LOOPX_CORE_URL: options.core, LOOPX_WORKBENCH_LOOPX_REGISTRY: options.registry,
+    LOOPX_WORKBENCH_LOOPX_CMD: `${options.python} -m loopx.cli`, LOOPX_WORKBENCH_LOOPX_CWD: options.repository,
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex',
       command: [process.execPath, self, '--model', join(dataDir, 'model-second-attempt')] }] }),
   };
   let daemon;

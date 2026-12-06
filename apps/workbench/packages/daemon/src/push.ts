@@ -79,8 +79,8 @@ export class PushService {
   }
   private run(args: string[], input = ''): Promise<string> {
     const env = { ...(this.options.env ?? process.env) };
-    const executable = this.options.executable ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
-    for (const key of Object.keys(env)) if (key === 'LOOCHAT_TOKEN' || key.startsWith('LOOCHAT_')) delete env[key];
+    const executable = this.options.executable ?? env.LOOPX_WORKBENCH_LARK_CLI ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
+    for (const key of Object.keys(env)) if (key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) delete env[key];
     return new Promise((resolve, reject) => {
       const child = execFile(executable, args, { env, timeout: this.options.timeoutMs ?? 15000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal: this.abort.signal }, (error, stdout) => {
         // Never expose CLI output or the execFile error message: either may contain credentials.

@@ -22,7 +22,7 @@
 |---|---|---|
 | 创建与绑定 Goal | `LoopxService`（`/api/loopx/launch/{preview,apply}`）、`LoopxBindings`、`<GoalConfirm>`、`<GoalPermissionPicker>` | 入口改为「开始一件事」直入 `draftMain`，退休 `<LoopxToggle>` |
 | 主对话派工（用户 + 模型） | `StewardDispatchService`（`steward_tasks` SQLite 表、`/api/steward/handoff`、`/api/steward/tasks`）、`stewardServer` Unix Socket | 增加 `parent_goal_id`、`parent_thread_id`、`permission_mode`、`client_request_id`、`result_summary` 列（幂等迁移）；`returnRoute` 支持 `{ channel: 'main_conversation', goalId, parentThreadId, originId }`；按 `goalId` / `parentThreadId` 过滤；子任务结轮后回写 `resultSummary` 并触发父线程 `thread.updated` |
-| 模型自主派工鉴权 | `StewardLedgerService` + `stewardServer`（`<dataDir>/steward/calli.sock`）+ `bin/loochat` + `goalContextBlock` | 仅向绑定了 LoopX Goal 的主对话进程注入作用域令牌 `LOOCHAT_MAIN_SOCKET` / `LOOCHAT_MAIN_TOKEN`；Socket ACL 强制锁定其 `returnRoute` 为自身 `(goalId, threadId)`，仅开放本事项的 `steward_session_handoff` / `steward_task_list` / `steward_surface` / `steward_agent_{send,interrupt}`，子 Agent 与普通线程无令牌且调用返回 `403` |
+| 模型自主派工鉴权 | `StewardLedgerService` + `stewardServer`（`<dataDir>/steward/calli.sock`）+ `bin/loopx-context` + `goalContextBlock` | 仅向绑定了 LoopX Goal 的主对话进程注入作用域令牌 `LOOPX_WORKBENCH_MAIN_SOCKET` / `LOOPX_WORKBENCH_MAIN_TOKEN`；Socket ACL 强制锁定其 `returnRoute` 为自身 `(goalId, threadId)`，仅开放本事项的 `steward_session_handoff` / `steward_task_list` / `steward_surface` / `steward_agent_{send,interrupt}`，子 Agent 与普通线程无令牌且调用返回 `403` |
 | 权限审核汇聚与跳转 | `StewardInboxService.surface()`（`/api/steward/surface`）、`ThreadManager.listPendingApprovals()`、`POST /api/approvals/:id`、`<ActionSheet>`、`<CoreActionProposalCard>` | `surface({ goalId, parentThreadId })` 严格按所属 Goal、受管子任务与子线程集合过滤 `thread_approval`、`thread_input`、`plan_approval`、`core_action_proposal`；主对话横幅与审核抽屉支持一键 **「前往审核」** 抵达子线程既有 `<ActionSheet>`，并在子线程顶栏提供 **「← 主对话」** 返回入口；也支持内联裁决 |
 | 持久待办 | Core Goal Todos（`<GoalTasks>`、`/api/loopx/status.json?goal_id=`、`/api/loopx/api/chat/todo/{dry-run,apply}`、`/api/loopx/api/actions/*`） | 在主对话下方 Dock 的 **「待办」** 抽屉直接嵌入 `<GoalTasks key={goalId} />`，变更回调刷新主对话计数，不建第二套待办存储 |
 
@@ -56,11 +56,11 @@
   - 过滤先于截断：`scopeThreadIds` / `scopeTaskIds` 无 `LIMIT` 查询所属子会话，并联合 `loopx.bindings.threadsOf(goalId)` 涵盖被绑定 Goal 线程本身与全部合法子会话；`StewardInboxService` 的 `listConcerns` / `listFollowups` / `countDueFollowups` 与 `StewardDispatchService.listTasks` 均在 SQL `WHERE` 归属过滤后再 `LIMIT` 截断，其他事项或历史普通线程数据绝不串入或挤占。
   - 前端：`useLoopMatterState` 以 `(thread.id, goalId)` 为键同步投影作用域快照（切换 `loop` 当帧即刻清零旧事项数据，避免 1 帧跨事项闪现），并对 `supervise`/`revoke` 引入按作用域单调序号防乱序回写覆盖；`MainConversationDock` 使用 `AbortController` + 作用域 ref 丢弃过期响应并将派工选项与提案忽略动作纳入作用域隔离；`<GoalTasks key={goalId} />` 强制重建。
 - **权限边界与服务端 Binding 权威**：
-  - 主对话 model-side dispatch 经 `LOOCHAT_MAIN_TOKEN` 访问 `stewardServer` 时，**完全由服务端 `LoopxBinding` 决定** `parentThreadId`、`goalId`、`workspace` 边界与父权限上限：
+  - 主对话 model-side dispatch 经 `LOOPX_WORKBENCH_MAIN_TOKEN` 访问 `stewardServer` 时，**完全由服务端 `LoopxBinding` 决定** `parentThreadId`、`goalId`、`workspace` 边界与父权限上限：
     - 忽略客户端自报的 `returnRoute` / `repo`；`cwd` 必须落在 `binding.workspace` 目录树内，越界返回 `403 cwd_outside_goal_workspace`。
     - 父 Goal 为 `read_only` 时，一律强制派发只读任务（`readonly=true`、`workspace='none'`），禁止申请 `auto_edit` / `full_access` / `readonly=false` 或可写工作区（`403 permission_escalation_denied`）。
     - 父 Goal 为 `workspace_auto` 时，禁止自行提权为 `full_access`（`403 permission_escalation_denied`）。
-    - 子 Agent 进程启动时 `sessionEnvironment` 主动清理 `LOOCHAT_MAIN_SOCKET` / `LOOCHAT_MAIN_TOKEN`，防止权限逃逸。
+    - 子 Agent 进程启动时 `sessionEnvironment` 主动清理 `LOOPX_WORKBENCH_MAIN_SOCKET` / `LOOPX_WORKBENCH_MAIN_TOKEN`（及历史 `LOOCHAT_MAIN_*`），防止权限逃逸。
   - **Fail-Closed 权限校验**：`StewardDispatchService.permissionModeFor` 在 `readonly`、显式 `read_only` 或 `ask` 模式下，若目标 adapter 不支持相应权限级别，直接以 `400 unsupported_permission_mode` 拒绝，绝不回退为 `auto_edit` / `full_access` / `undefined`；在 `taskPlan` / `sessionHandoff(spawn)` / `sessionHandoff(continue)` 三处单独传入 `permissionMode: 'read_only'` 时均等价于 `readonly: true`（强制 `workspacePolicy: 'none'`、不建可写 worktree、不占目录写锁）。
 - **并发与重复操作**：
   - 派工幂等与并发去重：`sessionHandoff` 在进入任意 `await` 之前同步注册 `inflightClientRequests`，确保并发同 `clientRequestId` 请求只执行一次（意图不同返 `409 client_request_id_conflict`）；`mode: 'continue'` 先执行幂等命中检查再核验 `expectedLastTurnId`，避免已成功请求重试被误判为 `409 user_intervened`；`goalContextBlock` 指导模型派工携带稳定 `--request-id`。

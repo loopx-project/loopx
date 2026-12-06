@@ -43,9 +43,9 @@ function resolveTimeouts(overrides?: CoreOarSessionTimeouts): ResolvedTimeouts {
 
 /** Supplied by the Core launcher on the execution machine. A partial deployment must fail closed. */
 export function coreOarBridge(env: NodeJS.ProcessEnv = process.env): BridgeCommand | undefined {
-  const python = env.LOOCHAT_OAR_CORE_PYTHON;
-  const entry = env.LOOCHAT_OAR_CORE_ENTRY;
-  const snapshot = env.LOOCHAT_OAR_CORE_ENV;
+  const python = env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? env.LOOCHAT_OAR_CORE_PYTHON;
+  const entry = env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? env.LOOCHAT_OAR_CORE_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
   if (python === undefined && entry === undefined && snapshot === undefined) return undefined;
   if (!python || !entry || !isAbsolute(python) || !isAbsolute(entry)) {
     throw new Error('The managed OAR bridge requires absolute Core Python and entry paths.');

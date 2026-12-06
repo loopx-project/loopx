@@ -46,8 +46,8 @@ test('session locations belong to the configured instance and only report files 
     const cases = [
       ['pi', 'PI_CODING_AGENT_DIR', PiRpcAdapter],
       ['codex', 'CODEX_HOME', CodexAppServerAdapter],
-      ['agy', 'LOOCHAT_AGY_HOME', AgyAdapter],
-      ['traex', 'LOOCHAT_TRAEX_HOME', TraexAcpAdapter],
+      ['agy', 'LOOPX_WORKBENCH_AGY_HOME', AgyAdapter],
+      ['traex', 'LOOPX_WORKBENCH_TRAEX_HOME', TraexAcpAdapter],
     ] as const;
     for (const [kind, key, Adapter] of cases) {
       const configDir = join(root, kind);

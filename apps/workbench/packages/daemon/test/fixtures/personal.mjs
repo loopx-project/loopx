@@ -4,21 +4,22 @@ import { join } from 'node:path';
 let router = false;
 /** A portable coding agent needs only shell execution, its scoped env and the prompt. */
 export function personalFixture(text) {
-  if (process.env.FAKE_PI_INBOUND_RECEIPTS && /^<loochat-lark-signals>$/m.test(text)) {
+  if (process.env.FAKE_PI_INBOUND_RECEIPTS && /^(?:<loopx-context kind="lark-signals">|<loochat-lark-signals>)$/m.test(text)) {
     if (process.env.FAKE_PI_HOLD_INBOUND === '1') return '__hold__';
-    text = text.slice(text.indexOf('<loochat-lark-signals>'));
+    const idx = text.indexOf('<loopx-context kind="lark-signals">');
+    text = text.slice(idx >= 0 ? idx : text.indexOf('<loochat-lark-signals>'));
     router = true;
   }
-  const context = text.match(/^<loochat-context>\n([\s\S]*?)\n<\/loochat-context>\n\n/);
+  const context = text.match(/^<(?:loopx-context|loochat-context)>\n([\s\S]*?)\n<\/(?:loopx-context|loochat-context)>\n\n/);
   const command = text.slice(context?.[0].length ?? 0).split('\n')[0];
-  if (text.includes('<loochat-personal-router>')) router = true;
+  if (text.includes('<loopx-context kind="personal-router">') || text.includes('<loochat-personal-router>')) router = true;
   if (command.startsWith('dispatch-worker-')) {
     if (!text.includes('不推远端、不给别人发消息、不删除、不付款')) throw new Error('missing dispatch boundary');
     if (command === 'dispatch-worker-review') return '结果已整理，等你检查。\n[进度] 待验收：请检查测试结果';
     if (command === 'dispatch-worker-answer') return '请选择 A 还是 B？\n[进度] 需要你：请选择 A 还是 B？';
     return '已查清第一部分，下一轮继续。\n[进度] 进行中：继续核对';
   }
-  if (router && command === 'router-fixture-fail' && existsSync('.loochat/router-retry-ready')) return JSON.stringify({ intro: text.includes('<loochat-personal-router>'), profile: text.includes('<loochat-personal-profile>') });
+  if (router && command === 'router-fixture-fail' && (existsSync('.loopx-workbench/router-retry-ready') || existsSync('.loochat/router-retry-ready'))) return JSON.stringify({ intro: text.includes('<loopx-context kind="personal-router">') || text.includes('<loochat-personal-router>'), profile: text.includes('<loopx-context kind="personal-profile">') || text.includes('<loochat-personal-profile>') });
   if (router && ['router-fixture-slow', 'router-fixture-fail'].includes(command)) return null;
   if (command === '由 LoopX 发起的推进分流。') {
     if (text.includes('advance-invalid')) return 'not JSON';
@@ -39,7 +40,7 @@ export function personalFixture(text) {
   const explore = command === '由 LoopX 发起的一键配置探索。';
   const clarification = process.env.FAKE_PERSONAL_DELEGATE_CLARIFY === '1' && command.startsWith('这是一件新交给你的事，不是交接');
   const review = process.env.FAKE_PERSONAL_REVIEW && (command === '由 LoopX 发起的私人事项盘点。' || command.startsWith('开始 '));
-  const forkContinue = command === '接着上面的事情继续做' && text.includes('<loochat-todo>');
+  const forkContinue = command === '接着上面的事情继续做' && (text.includes('<loopx-context kind="todo">') || text.includes('<loochat-todo>'));
   if (!router && !review && !clarification && !proactive && !explore && !forkContinue && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 LoopX 发起的事项跟进。', '由 LoopX 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
   // A handover first turn, in the old coordinate format or the clean brief, carrying open todos.
   if ((command === '# 交接信息' || command === '# 接手') && !text.includes('## 关联事项与接续说明')) return null;
@@ -51,7 +52,7 @@ export function personalFixture(text) {
     if (mode === 'invalid') return '抱歉，我没能按格式回答。';
     return process.env.FAKE_PI_EXPLORE_REPLY ?? JSON.stringify({ peopleRoles: [], why: {}, profileDraft: '' });
   }
-  const cli = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loochat'), ...args], { input, encoding: 'utf8' }));
+  const cli = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], { input, encoding: 'utf8' }));
   if (proactive) {
     const id = text.match(/^ID：(.+)$/m)?.[1];
     if (!id) throw new Error('missing proactive matter id');
@@ -70,19 +71,19 @@ export function personalFixture(text) {
       cli(['todo', 'update', id, '--rev', String(todo.rev), '--note-file', '-'], `${todo.note.text}\n${plan ? '已备好 拆解与第一步方案' : '已备好会前提纲。'}`);
       return plan ? '已备好 拆解与第一步方案。' : '已备好会前提纲，列出目标和待决策问题。';
     }
-    for (const instruction of [`LooChat-Proactive: ${id}`, '跑该仓库测试', '不动主工作区', '不推送远端']) {
+    for (const instruction of [`LoopX-Proactive: ${id}`, '跑该仓库测试', '不动主工作区', '不推送远端']) {
       if (!text.includes(instruction)) throw new Error(`missing sandbox instruction: ${instruction}`);
     }
     writeFileSync('proactive-fixture.txt', 'sandbox change\n');
     const git = args => execFileSync('git', args, { encoding: 'utf8' });
     git(['add', '--', 'proactive-fixture.txt']);
-    git(['-c', 'user.name=LoopX', '-c', 'user.email=loochat@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', `Prepare fixture\n\nLooChat-Proactive: ${id}`]);
+    git(['-c', 'user.name=LoopX', '-c', 'user.email=loopx@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', `Prepare fixture\n\nLoopX-Proactive: ${id}`]);
     return '## 改动摘要\n补好沙盒示例。\n## 测试结果\nfixture check: passed';
   }
   if (router) {
     if (command.startsWith('router-fixture-markdown ')) return JSON.parse(command.slice('router-fixture-markdown '.length));
     if (process.env.FAKE_PERSONAL_BOARD_LINKS === '1' && text.includes('#/thread/')) return [...text.matchAll(/\[[^\]]+\]\(#\/thread\/[^)]+\)/g)].map(match => match[0]).join('\n');
-    if (command === '<loochat-worker-report>') { const report = JSON.parse(text.split('\n').find(line => line.startsWith('{"matterId"'))); if (report.stage !== 'progress' && !report.notified && !report.pushed) cli(['notify', '--text-file', '-'], `「${report.title}」要你看一下`); return `「${report.title}」要你看一下`; }
+    if (command === '<loopx-context kind="worker-report">' || command === '<loochat-worker-report>') { const report = JSON.parse(text.split('\n').find(line => line.startsWith('{"matterId"'))); if (report.stage !== 'progress' && !report.notified && !report.pushed) cli(['notify', '--text-file', '-'], `「${report.title}」要你看一下`); return `「${report.title}」要你看一下`; }
     if (command === 'router-fixture-context') return JSON.stringify({ context: context?.[1] ?? null });
     if (command.startsWith('router-fixture-plan')) return JSON.stringify(cli(['plan', '--range', command.split(' ')[1] || 'day']));
     if (command.startsWith('router-fixture-say ')) {
@@ -96,7 +97,7 @@ export function personalFixture(text) {
       if (input.now) flags.push('--now');
       return JSON.stringify(cli(flags, input.task));
     }
-    if (command === 'router-fixture-inspect') return JSON.stringify({ intro: text.includes('<loochat-personal-router>'), profile: text.includes('<loochat-personal-profile>') });
+    if (command === 'router-fixture-inspect') return JSON.stringify({ intro: text.includes('<loopx-context kind="personal-router">') || text.includes('<loochat-personal-router>'), profile: text.includes('<loopx-context kind="personal-profile">') || text.includes('<loochat-personal-profile>') });
     if (command === '把早报改到八点半') {
       if (!text.includes('只有人在当前对话里开口要求，才能改')) throw new Error('missing settings permission rule');
       if (!text.includes('不主动建议改设置')) throw new Error('missing settings restraint rule');
@@ -108,15 +109,15 @@ export function personalFixture(text) {
       const list = cli(['settings']);
       return `当前关注：${list.lark.people.map(person => person.name).join('、') || '无'}。`;
     }
-    if (command === '<loochat-lark-signals>') {
+    if (command === '<loopx-context kind="lark-signals">' || command === '<loochat-lark-signals>') {
       const signals = text.split('\n').filter(line => line.startsWith('{"summary":')).map(line => JSON.parse(line));
       // Let fake-pi's normal failure protocol run until the retry fixture is released.
-      if (signals.some(signal => signal.source.ref === 'router-fixture-fail') && !existsSync('.loochat/router-retry-ready')) return null;
+      if (signals.some(signal => signal.source.ref === 'router-fixture-fail') && !existsSync('.loopx-workbench/router-retry-ready') && !existsSync('.loochat/router-retry-ready')) return null;
       let count = 0;
       for (const signal of signals) {
         if (cli(['todo']).some(todo => todo.source?.ref === signal.source.ref)) continue;
-        mkdirSync('.loochat', { recursive: true });
-        const file = join('.loochat', 'fixture-source.json');
+        mkdirSync('.loopx-workbench', { recursive: true });
+        const file = join('.loopx-workbench', 'fixture-source.json');
         writeFileSync(file, JSON.stringify(signal.source));
         try {
           const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;
@@ -169,7 +170,7 @@ export function personalFixture(text) {
     const todo = cli(['todo', 'show', id]);
     if (todo.note.text.trim()) throw new Error('clarification fixture expects no continuation note');
     if (todo.threads.filter(thread => thread.self).length !== 1) throw new Error('current work thread must be marked self');
-    for (const instruction of ['1～3 个具体问题', '默认选项', 'waiting', '等你说明目标', 'loochat notify', '然后结束本轮', '不要翻本地会话文件']) {
+    for (const instruction of ['1～3 个具体问题', '默认选项', 'waiting', '等你说明目标', 'loopx-context notify', '然后结束本轮', '不要翻本地会话文件']) {
       if (!text.includes(instruction)) throw new Error(`missing clarification instruction: ${instruction}`);
     }
     cli(['todo', 'update', id, '--rev', String(todo.rev), '--state', 'waiting', '--waiting-on', '等你说明目标', '--note-file', '-'],
@@ -179,8 +180,8 @@ export function personalFixture(text) {
   }
   if (command === '由 LoopX 发起的近期总结。') {
     // Follows the summary prompt with the generic commands only, grouping threads by directory.
-    const since = text.match(/loochat threads --since ([0-9T:.Z+-]+)/)[1];
-    const existingParent = text.match(/loochat todo show ([\w-]+) 读取本次总结的父项/)?.[1];
+    const since = text.match(/loopx-context threads --since ([0-9T:.Z+-]+)/)[1];
+    const existingParent = text.match(/loopx-context todo show ([\w-]+) 读取本次总结的父项/)?.[1];
     const newParent = text.match(/创建本次总结的父项，文字就是「([^」]+)」/)?.[1];
     const oldHeading = text.match(/文字是「([^」]+)」的事项/)?.[1];
     const recent = cli(['threads', '--since', since]).threads.filter(thread => !thread.self);

@@ -18,13 +18,13 @@ const skip = !isSupportedOarNodeVersion(process.versions.node) ? 'Managed Core r
 
 test('managed Workbench uses the same Core-owned Grok session for streaming, status, cancellation and native resume',
   { skip, timeout: 45_000 }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'loochat-shared-oar-'));
+    const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-shared-oar-'));
     const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
     const coreEnv = { HOME: process.env.HOME, PATH: process.env.PATH, LOOPX_OAR_HOST_DIR: dir,
       LOOPX_OAR_SESSIONS_DB: '', LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR: '' };
     const openLog = join(dir, 'opens');
-    const env = { LOOPX_FIXTURE_OPEN_LOG: openLog, LOOCHAT_OAR_CORE_ENV: JSON.stringify(coreEnv), LOOPX_FIXTURE_ACCOUNT: 'workbench',
-      LOOCHAT_HUB_TOKEN: 'hub-test-value', LOOPX_FIXTURE_WORKBENCH_ONLY: 'yes', LOOPX_OAR_HOST_DIR: dir, LOOCHAT_OAR_CORE_PYTHON: python, LOOCHAT_OAR_CORE_ENTRY: entry,
+    const env = { LOOPX_FIXTURE_OPEN_LOG: openLog, LOOPX_WORKBENCH_OAR_CORE_ENV: JSON.stringify(coreEnv), LOOPX_FIXTURE_ACCOUNT: 'workbench',
+      LOOPX_WORKBENCH_HUB_TOKEN: 'hub-test-value', LOOPX_FIXTURE_WORKBENCH_ONLY: 'yes', LOOPX_OAR_HOST_DIR: dir, LOOPX_WORKBENCH_OAR_CORE_PYTHON: python, LOOPX_WORKBENCH_OAR_CORE_ENTRY: entry,
       LOOPX_OAR_SESSIONS_DB: '', LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR: '' };
     const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
     Object.assign(process.env, env);
@@ -132,7 +132,7 @@ async function waitForPidFile(path: string, timeoutMs = 3_000): Promise<number> 
 test('openCoreOarSession SIGTERM/SIGKILLs hung or rejected bridge processes without leaking', {
   timeout: 15_000,
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-core-kill-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-oar-core-kill-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
 
@@ -176,7 +176,7 @@ test('openCoreOarSession SIGTERM/SIGKILLs hung or rejected bridge processes with
 test('CoreOarSession bounds cancel/close timeouts, force-kills hung bridges, and notifies on unexpected exit', {
   timeout: 15_000,
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-core-session-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-oar-core-session-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
 

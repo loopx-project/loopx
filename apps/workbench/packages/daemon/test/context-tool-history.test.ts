@@ -82,7 +82,7 @@ test('context tool commands read full input and final output from the right turn
     const reference = await h.post('/api/context-references', { kind: 'thread', sourceId: source.id, pointer: true });
     const accepted = JSON.parse(await h.send(recipient.id, 'CONTEXT_READ full tools', [reference.id]));
     assert.ok(accepted.reads.length);
-    const page = await h.execute(recipient.id, `loochat references ${reference.id}`);
+    const page = await h.execute(recipient.id, `loopx-context references ${reference.id}`);
     assert.ok(!JSON.stringify(page).includes('FULL_BEGIN'), 'overview does not read or transfer full output');
     const command = page.turns.find((turn: { turnId: string }) => turn.turnId === 'wanted-turn').tools[0].command;
     const tool = dataOf(await h.whole(recipient.id, command));
@@ -106,13 +106,13 @@ test('a reader snapshot pins the tool version before collapse, including later c
     h.store.appendEvent(source.id, 'live-turn', 'tool.update', { id: 'live-tool', output: firstOutput });
     const reference = await h.post('/api/context-references', { kind: 'thread', sourceId: source.id, pointer: true });
     await h.send(recipient.id, 'accept live pointer', [reference.id]);
-    const page = await h.execute(recipient.id, `loochat references ${reference.id}`);
+    const page = await h.execute(recipient.id, `loopx-context references ${reference.id}`);
     const command = page.turns[0].tools[0].command;
     h.store.appendEvent(source.id, 'live-turn', 'tool.end', { id: 'live-tool', status: 'completed', output: 'NEW_LIVE_OUTPUT' });
     h.store.appendEvent(source.id, 'live-turn', 'turn.done', {});
     const tool = dataOf(await h.whole(recipient.id, command));
     assert.equal(tool.output, firstOutput, 'read the pinned update, not the later end or its preview');
-    const fresh = await h.execute(recipient.id, `loochat references ${reference.id}`);
+    const fresh = await h.execute(recipient.id, `loopx-context references ${reference.id}`);
     assert.equal(dataOf(await h.whole(recipient.id, fresh.turns[0].tools[0].command)).output, 'NEW_LIVE_OUTPUT');
   } finally { await h.close(); }
 });
@@ -129,7 +129,7 @@ test('a fixed reference keeps full tool content from its creation boundary', asy
     const reference = await h.post('/api/context-references', { kind: 'thread', sourceId: source.id });
     h.store.appendEvent(source.id, 'fixed-turn', 'tool.end', { id: 'fixed-tool', output: 'AFTER_FIXED_REFERENCE' });
     await h.send(recipient.id, 'fixed pointer', [reference.id]);
-    const page = await h.execute(recipient.id, `loochat references ${reference.id}`);
+    const page = await h.execute(recipient.id, `loopx-context references ${reference.id}`);
     assert.equal(dataOf(await h.whole(recipient.id, page.turns[0].tools[0].command)).output, output);
   } finally { await h.close(); }
 });

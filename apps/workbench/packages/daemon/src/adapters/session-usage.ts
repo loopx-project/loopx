@@ -78,7 +78,7 @@ export function agyLiveUsage(
   emit: (s: UsageSample) => void,
   onThinking?: (text: string) => void,
 ): LiveUsage {
-  const root = configDirectory(env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+  const root = configDirectory(env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
   const validId = /^[a-z0-9_-]+$/i.test(id);
   const logsDir = validId ? join(root, 'brain', id, '.system_generated', 'logs') : '';
   const fullPath = validId ? join(logsDir, 'transcript_full.jsonl') : '';

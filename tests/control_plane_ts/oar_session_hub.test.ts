@@ -1352,10 +1352,14 @@ test("buildLoopxSessionOptions enforces fail-closed writeDirectory, toolScope, C
   assert.equal(dshInheritYolo.securityBoundary.permission_enforced, false);
 });
 
-test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
+test("token isolation strips LoopX/Workbench/legacy secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
   const prevEntries: Record<string, string | undefined> = {};
   const secretFixtures: Record<string, string> = {
     LOOPX_OAR_HOST_TOKEN: "secret-host-token",
+    LOOPX_WORKBENCH_HUB_TOKEN: "secret-workbench-hub",
+    LOOPX_WORKBENCH_TOKEN: "secret-workbench",
+    LOOPX_WORKBENCH_OAR_CORE_TOKEN: "secret-workbench-oar-core",
+    LOOPX_WORKBENCH_OAR_CORE_URL: "http://127.0.0.1:9998",
     LOOCHAT_HUB_TOKEN: "secret-loochat-hub",
     CALLI_HUB_TOKEN: "secret-calli-hub",
     LOOCHAT_TOKEN: "secret-loochat",
@@ -1375,13 +1379,15 @@ test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironmen
   });
 
   const masked = oarProcessEnvironment(
-    { PATH: "/usr/bin", LOOCHAT_TOKEN: "snap", LOOCHAT_OAR_CORE_FOO: "snap" },
-    { CALLI_TOKEN: "override", LOOCHAT_OAR_CORE_BAR: "override", SAFE_VAR: "ok" },
+    { PATH: "/usr/bin", LOOPX_WORKBENCH_TOKEN: "snap", LOOCHAT_TOKEN: "snap", LOOPX_WORKBENCH_OAR_CORE_FOO: "snap", LOOCHAT_OAR_CORE_FOO: "snap" },
+    { CALLI_TOKEN: "override", LOOPX_WORKBENCH_OAR_CORE_BAR: "override", LOOCHAT_OAR_CORE_BAR: "override", SAFE_VAR: "ok" },
   );
   assert.equal(masked.SAFE_VAR, "ok");
   assert.equal(masked.PATH, "/usr/bin");
   for (const key of [
     ...Object.keys(secretFixtures),
+    "LOOPX_WORKBENCH_OAR_CORE_FOO",
+    "LOOPX_WORKBENCH_OAR_CORE_BAR",
     "LOOCHAT_OAR_CORE_FOO",
     "LOOCHAT_OAR_CORE_BAR",
   ]) {
@@ -1424,12 +1430,18 @@ test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironmen
     runtimeId: "codex",
     cwd: "/tmp",
     permissionMode: "read_only",
-    env: { CUSTOM_OK: "1", LOOCHAT_TOKEN: "attempt-inject", LOOCHAT_OAR_CORE_EXTRA: "attempt-inject" },
+    env: {
+      CUSTOM_OK: "1",
+      LOOPX_WORKBENCH_TOKEN: "attempt-inject",
+      LOOPX_WORKBENCH_OAR_CORE_EXTRA: "attempt-inject",
+      LOOCHAT_TOKEN: "attempt-inject",
+      LOOCHAT_OAR_CORE_EXTRA: "attempt-inject",
+    },
   });
   for (const observed of [probeEnvSeen, sessionEnvSeen]) {
     assert.ok(observed, "process runtime must always receive deny-overlay env");
     assert.equal(observed.CUSTOM_OK, "1");
-    for (const key of [...Object.keys(secretFixtures), "LOOCHAT_OAR_CORE_EXTRA"]) {
+    for (const key of [...Object.keys(secretFixtures), "LOOPX_WORKBENCH_OAR_CORE_EXTRA", "LOOCHAT_OAR_CORE_EXTRA"]) {
       assert.equal(observed[key], null, `${key} must be stripped even without clientEnvironment`);
     }
   }

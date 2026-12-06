@@ -17,7 +17,7 @@ test('OAR status reads only an existing session on the authenticated thread', {
   skip: !isSupportedOarNodeVersion(process.versions.node),
   timeout: 15_000,
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-status-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-oar-status-'));
   const store = new Store(dir);
   const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
@@ -117,7 +117,7 @@ test('Workbench exposes a persistence warning only with the bound session’s ty
 test('dead OAR bridge session evicts itself from ThreadManager so status returns null and next turn resumes', {
   timeout: 15_000,
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-evict-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-oar-evict-'));
   const store = new Store(dir);
   const startedResumes: Array<string | undefined> = [];
   let triggerCrash: (() => void) | undefined;
@@ -212,7 +212,7 @@ test('ThreadManager.shutdown parallelizes cancelTurn and session.close with boun
   timeout: 15_000,
 }, async t => {
   await t.test('multiple active sessions cancel and close concurrently', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'loochat-shutdown-par-'));
+    const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-shutdown-par-'));
     const store = new Store(dir);
     let activeCancels = 0;
     let maxConcurrentCancels = 0;
@@ -285,7 +285,7 @@ test('ThreadManager.shutdown parallelizes cancelTurn and session.close with boun
   });
 
   await t.test('hung session cannot exceed bounded shutdown budget', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'loochat-shutdown-bound-'));
+    const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-shutdown-bound-'));
     const store = new Store(dir);
     let sessionSeq = 0;
     let healthyClosed = false;

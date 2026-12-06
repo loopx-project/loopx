@@ -126,11 +126,11 @@ function configuredCoreUrl(state: string, options: Options): string {
   if (existsSync(envPath)) {
     try {
       const cfg = parseEnv(readFileSync(envPath, 'utf8'));
-      const raw = cfg.LOOCHAT_LOOPX_CORE_URL || cfg.CALLI_LOOPX_CORE_URL;
+      const raw = cfg.LOOPX_WORKBENCH_LOOPX_CORE_URL || cfg.LOOCHAT_LOOPX_CORE_URL || cfg.CALLI_LOOPX_CORE_URL;
       if (raw) return new URL(raw).origin;
     } catch { /* ignore */ }
   }
-  return new URL(process.env.LOOCHAT_LOOPX_CORE_URL || DEFAULT_CORE_URL).origin;
+  return new URL(process.env.LOOPX_WORKBENCH_LOOPX_CORE_URL || process.env.LOOCHAT_LOOPX_CORE_URL || DEFAULT_CORE_URL).origin;
 }
 
 async function coreSummary(state: string, options: Options, reported?: { url?: unknown; reachable?: unknown }): Promise<CoreSummary> {
@@ -190,8 +190,8 @@ async function ensureManagedCore(
     );
   }
   if (await probeCoreHealth(url)) return { url, port: corePort, createdRecord: false };
-  const dataDir = launch.env.LOOCHAT_DATA_DIR!;
-  const registry = launch.env.LOOCHAT_LOOPX_REGISTRY;
+  const dataDir = launch.env.LOOPX_WORKBENCH_DATA_DIR!;
+  const registry = launch.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
   // Core defaults to its own scan root when no path is passed. Use a private
   // scratch directory when the user hasn't selected a static project.
   const scanRoots = [...launch.coreScanRoots];
@@ -330,8 +330,10 @@ function appDirectory(options: Options, saved: SavedLaunch) {
   const keepSaved = saved.appDirPinned ?? !legacyBundle;
   const explicit = options.appDir || process.env.LOOPX_WORKBENCH_DIR || (keepSaved ? saved.appDir : undefined);
   const candidates = explicit ? [explicit] : [
+    ...(process.env.LOOPX_WORKBENCH_HOME ? [join(process.env.LOOPX_WORKBENCH_HOME, 'apps/workbench')] : []),
     ...(process.env.LOOCHAT_HOME ? [join(process.env.LOOCHAT_HOME, 'apps/workbench')] : []),
     join(options.sourceRoot, 'apps/workbench'),
+    join(homedir(), '.local/share/loopx-workbench/apps/workbench'),
     join(homedir(), '.local/share/loochat/apps/workbench'),
   ];
   const app = candidates.find(path => existsSync(join(path, 'packages/daemon/package.json')));
@@ -358,23 +360,23 @@ export function oarHostEnvironment(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (/^(LOOCHAT_|CALLI_|RAH_|LIMI_|WORKBENCH_)/.test(key) ||
+    if (/^(LOOPX_WORKBENCH_|LOOCHAT_|CALLI_|RAH_|LIMI_|WORKBENCH_)/.test(key) ||
         ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_EXECPATH', 'CLAUDECODE'].includes(key)) delete env[key];
   }
   Object.assign(env, config);
   // Explicit .env settings can retain providers, credentials, ports and data.
   // These paths identify the daemon controlled by this state directory.
-  env.LOOCHAT_LIFECYCLE_SOCKET = join(state, 'lifecycle.sock');
-  env.LOOCHAT_SOCKET = join(state, 'daemon.sock');
-  env.LOOCHAT_WEB_DIR = join(app, 'packages/web/dist');
-  env.LOOCHAT_DATA_DIR = resolve(app, 'packages/daemon', config.LOOCHAT_DATA_DIR || join(state, 'data'));
-  env.LOOCHAT_WORKDIRS = config.LOOCHAT_WORKDIRS || dirname(dirname(app));
-  for (const path of [env.LOOCHAT_LIFECYCLE_SOCKET, env.LOOCHAT_SOCKET,
-    ...['personal', 'coordination', 'tools', 'steward'].map(name => join(env.LOOCHAT_DATA_DIR!, name, 'calli.sock'))]) {
+  env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET = join(state, 'lifecycle.sock');
+  env.LOOPX_WORKBENCH_SOCKET = join(state, 'daemon.sock');
+  env.LOOPX_WORKBENCH_WEB_DIR = join(app, 'packages/web/dist');
+  env.LOOPX_WORKBENCH_DATA_DIR = resolve(app, 'packages/daemon', config.LOOPX_WORKBENCH_DATA_DIR || config.LOOCHAT_DATA_DIR || join(state, 'data'));
+  env.LOOPX_WORKBENCH_WORKDIRS = config.LOOPX_WORKBENCH_WORKDIRS || config.LOOCHAT_WORKDIRS || dirname(dirname(app));
+  for (const path of [env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET, env.LOOPX_WORKBENCH_SOCKET,
+    ...['personal', 'coordination', 'tools', 'steward'].map(name => join(env.LOOPX_WORKBENCH_DATA_DIR!, name, 'calli.sock'))]) {
     if (Buffer.byteLength(path!) > 103)
-      throw new Error('Workbench Unix socket path is too long; use a shorter --state-dir or LOOCHAT_DATA_DIR.');
+      throw new Error('Workbench Unix socket path is too long; use a shorter --state-dir or LOOPX_WORKBENCH_DATA_DIR.');
   }
-  env.LOOCHAT_ENV_FILE = '/dev/null'; // config was loaded explicitly, never cwd/.env
+  env.LOOPX_WORKBENCH_ENV_FILE = '/dev/null'; // config was loaded explicitly, never cwd/.env
   return env;
 }
 
@@ -411,57 +413,68 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
   if (!existsSync(envFile)) {
     if (!initialize || options.envFile) throw new Error('The selected Workbench environment file does not exist.');
-    writeFileSync(envFile, `LOOCHAT_TOKEN=${randomBytes(24).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(envFile, `LOOPX_WORKBENCH_TOKEN=${randomBytes(24).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
   }
   const config = parseEnv(readFileSync(envFile, 'utf8'));
   const { adoptLegacyEnv } = await import(pathToFileURL(join(app, 'packages/daemon/dist/config.js')).href);
   adoptLegacyEnv(config);
-  const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOCHAT_PORT || 8796);
+  const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOPX_WORKBENCH_PORT || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
   if (!options.pythonExecutable || !isAbsolute(options.pythonExecutable) || !isAbsolute(options.sourceRoot))
     throw new Error('Managed Workbench requires the Core interpreter and source location from the loopx workbench CLI.');
   const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
-  env.LOOCHAT_OAR_CORE_PYTHON = options.pythonExecutable;
-  env.LOOCHAT_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
-  env.LOOCHAT_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
+  delete env.LOOCHAT_OAR_CORE_PYTHON;
+  delete env.LOOCHAT_OAR_CORE_ENTRY;
+  delete env.LOOCHAT_OAR_CORE_ENV;
+  env.LOOPX_WORKBENCH_OAR_CORE_PYTHON = options.pythonExecutable;
+  env.LOOPX_WORKBENCH_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
+  env.LOOPX_WORKBENCH_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
   const registry = options.registry || saved.registry;
   const defaultRegistry = options.defaultRegistry || saved.defaultRegistry;
   const workdirs = options.workdirs?.length ? options.workdirs : saved.workdirs;
   const discoveryCwd = options.discoveryCwd || saved.discoveryCwd || process.cwd();
-  const configuredRegistry = config.LOOCHAT_LOOPX_REGISTRY && resolve(app, 'packages/daemon',
-    config.LOOCHAT_LOOPX_CWD || '.', config.LOOCHAT_LOOPX_REGISTRY);
+  const configuredRegistryValue = config.LOOPX_WORKBENCH_LOOPX_REGISTRY || config.LOOCHAT_LOOPX_REGISTRY;
+  const configuredRegistry = configuredRegistryValue && resolve(app, 'packages/daemon',
+    config.LOOPX_WORKBENCH_LOOPX_CWD || config.LOOCHAT_LOOPX_CWD || '.', configuredRegistryValue);
   const selectedRegistry = registry || configuredRegistry ||
     (defaultRegistry && existsSync(defaultRegistry) ? defaultRegistry : undefined);
-  if (selectedRegistry) env.LOOCHAT_LOOPX_REGISTRY = selectedRegistry;
+  if (selectedRegistry) env.LOOPX_WORKBENCH_LOOPX_REGISTRY = selectedRegistry;
+  delete env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY;
   delete env.LOOCHAT_WORKDIR_DISCOVERY;
+  const configuredWorkdirs = config.LOOPX_WORKBENCH_WORKDIRS || config.LOOCHAT_WORKDIRS;
   if (workdirs?.length) {
-    env.LOOCHAT_WORKDIRS = [...new Set(workdirs.map(projectDirectory))].join(',');
-  } else if (!config.LOOCHAT_WORKDIRS) {
+    env.LOOPX_WORKBENCH_WORKDIRS = [...new Set(workdirs.map(projectDirectory))].join(',');
+  } else if (!configuredWorkdirs) {
     const checkout = dirname(dirname(app));
     const discoveryModule = join(app, 'packages/daemon/dist/adapters/loopx/core.js');
     const candidates = [discoveryCwd, ...(process.env.LOOPX_GOAL_WORKSPACES || '').split(',').filter(Boolean)];
     const cli = { command: [join(options.sourceRoot, 'scripts/loopx')], registry: selectedRegistry, cwd: options.sourceRoot };
     const collect = existsSync(discoveryModule) ? (await import(pathToFileURL(discoveryModule).href)).workbenchCandidates : undefined;
-    if (collect) env.LOOCHAT_WORKDIR_DISCOVERY = JSON.stringify(await collect(cli, checkout, candidates));
-    const scratch = join(env.LOOCHAT_DATA_DIR!, 'scratch');
+    if (collect) env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY = JSON.stringify(await collect(cli, checkout, candidates));
+    const scratch = join(env.LOOPX_WORKBENCH_DATA_DIR!, 'scratch');
     mkdirSync(scratch, { recursive: true, mode: 0o700 });
-    env.LOOCHAT_WORKDIRS = scratch;
+    env.LOOPX_WORKBENCH_WORKDIRS = scratch;
   }
   // Auto-discovery consumes Core grants. Only explicitly configured directories
   // can independently grant a managed Core a static scan path.
-  const coreScanRoots = configuredScanRoots(workdirs?.length ? env.LOOCHAT_WORKDIRS! : config.LOOCHAT_WORKDIRS || '');
+  const coreScanRoots = configuredScanRoots(workdirs?.length ? env.LOOPX_WORKBENCH_WORKDIRS! : configuredWorkdirs || '');
   const preferences = { registry, defaultRegistry, workdirs, discoveryCwd };
-  env.LOOCHAT_PORT = String(port);
-  env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
+  env.LOOPX_WORKBENCH_PORT = String(port);
+  env.LOOPX_WORKBENCH_HOST = config.LOOPX_WORKBENCH_HOST || config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';
   return { app, entry, envFile, port, env, oarHostEnv, preferences, coreScanRoots };
 }
 
 export async function workbench(options: Options, deps: WorkbenchDeps = {}): Promise<Report> {
   if (!isSupportedOarNodeVersion(process.versions.node)) throw new Error('Node.js 24.21.0 or newer is required.');
   if (process.platform === 'win32') throw new Error('Workbench currently supports Linux and macOS.');
-  const state = resolve(options.stateDir || process.env.WORKBENCH_STATE_DIR ||
-    join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'loochat-workbench'));
+  const defaultState = (() => {
+    const base = process.env.XDG_STATE_HOME || join(homedir(), '.local/state');
+    const primary = join(base, 'loopx-workbench');
+    const legacy = join(base, 'loochat-workbench');
+    return !existsSync(primary) && existsSync(legacy) ? legacy : primary;
+  })();
+  const state = resolve(options.stateDir || process.env.WORKBENCH_STATE_DIR || defaultState);
   const socket = join(state, 'lifecycle.sock');
   const log = join(state, 'daemon.log');
   const native = deps.native ?? new WorkbenchAutostart(state);
@@ -633,7 +646,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     }
     await legacy();
     // Check configured data too, before recovery can touch live threads.
-    if (await socketAlive(join(env.LOOCHAT_DATA_DIR!, 'coordination/calli.sock')))
+    if (await socketAlive(join(env.LOOPX_WORKBENCH_DATA_DIR!, 'coordination/calli.sock')))
       throw new Error('The selected data directory is already in use; no action taken.');
     if (existsSync(socket)) {
       if (!lstatSync(socket).isSocket()) throw new Error('Lifecycle socket path contains a non-socket file; no action taken.');
@@ -645,13 +658,13 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
       corePort = managedCore.port;
       coreChild = managedCore.spawned;
       createdCoreRecord = managedCore.createdRecord;
-      env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
+      env.LOOPX_WORKBENCH_LOOPX_CORE_URL = managedCore.url;
     }
     const launchRecord = { appDir: app, appDirPinned, envFile, port, corePort, ...launch.preferences,
       sourceRoot: options.sourceRoot, pythonExecutable: options.pythonExecutable, oarHostEnv: launch.oarHostEnv };
     if (managed) {
       privateWrite(savedPath, JSON.stringify(launchRecord) + '\n');
-      if (options.autostart) await native.install(env.LOOCHAT_HOST!);
+      if (options.autostart) await native.install(env.LOOPX_WORKBENCH_HOST!);
       await native.start(Boolean(options.autostart));
       const readyDeadline = Date.now() + readyTimeoutMs;
       while (Date.now() < readyDeadline) {

@@ -175,8 +175,10 @@ export function readControllerTurn(
 }
 
 export function cliFromEnv(env: NodeJS.ProcessEnv = process.env): LoopxCli {
-  const command = (env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);
-  return { command, ...(env.LOOCHAT_LOOPX_CWD ? { cwd: env.LOOCHAT_LOOPX_CWD } : {}), ...(env.LOOCHAT_LOOPX_REGISTRY ? { registry: env.LOOCHAT_LOOPX_REGISTRY } : {}) };
+  const command = (env.LOOPX_WORKBENCH_LOOPX_CMD || env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);
+  const cwd = env.LOOPX_WORKBENCH_LOOPX_CWD || env.LOOCHAT_LOOPX_CWD;
+  const registry = env.LOOPX_WORKBENCH_LOOPX_REGISTRY || env.LOOCHAT_LOOPX_REGISTRY;
+  return { command, ...(cwd ? { cwd } : {}), ...(registry ? { registry } : {}) };
 }
 
 function group(todos: any): TodoGroup {

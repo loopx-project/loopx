@@ -83,12 +83,14 @@ _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_STARTUP_STDERR_BYTES = 8 * 1024
 _PRIVATE_HOST_ENV_KEYS = frozenset({
     "LOOPX_OAR_HOST_TOKEN",
+    "LOOPX_WORKBENCH_HUB_TOKEN",
+    "LOOPX_WORKBENCH_TOKEN",
     "LOOCHAT_HUB_TOKEN",
     "CALLI_HUB_TOKEN",
     "LOOCHAT_TOKEN",
     "CALLI_TOKEN",
 })
-_PRIVATE_HOST_ENV_PREFIX = "LOOCHAT_OAR_CORE_"
+_PRIVATE_HOST_ENV_PREFIXES = ("LOOPX_WORKBENCH_OAR_CORE_", "LOOCHAT_OAR_CORE_")
 
 StreamEventCallback = Callable[[dict[str, object]], None]
 
@@ -309,7 +311,7 @@ def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, s
     return {
         key: value
         for key, value in source.items()
-        if key not in _PRIVATE_HOST_ENV_KEYS and not key.startswith(_PRIVATE_HOST_ENV_PREFIX)
+        if key not in _PRIVATE_HOST_ENV_KEYS and not key.startswith(_PRIVATE_HOST_ENV_PREFIXES)
     }
 
 

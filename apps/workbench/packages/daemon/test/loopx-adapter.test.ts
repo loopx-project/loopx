@@ -82,7 +82,7 @@ test('bindings survive a restart and are found again by the proposal that made t
 test('the Goal context names the boundary and says so when the state could not be read', () => {
   const binding: LoopxBinding = { goalId: 'g1', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null, workspace: '/w', permission: 'workspace_auto' };
   const withState = goalContextBlock(binding, projectGoalState(payload(), 'g1'));
-  assert.match(withState, /<loochat-loopx>/);
+  assert.match(withState, /<loopx-context kind="loop">/);
   assert.match(withState, /工作区内自动/);
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');

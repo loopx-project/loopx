@@ -66,10 +66,11 @@ export async function copyAgyAccount(source: string, home: string, target: strin
   await copyJson(join(source, 'settings.json'), join(config, 'settings.json'),
     ['colorScheme', 'useTerminalCursor', 'seasonalThemesOff', 'toolFormatterType', 'model', 'effort', 'permissions']);
   await copyJson(join(home, '.gemini', 'config', 'mcp_config.json'), join(target, '.gemini', 'config', 'mcp_config.json'), ['mcpServers']);
-  // Print mode ignores LOOCHAT_AGY_HOME: native CLI and its sidecars need their own actual home.
-  return withHostGitEnv({ ...env, ...Object.fromEntries(AGY_AUTH_ENV.map(key => [key, ''])), HOME: target,
+  // Print mode ignores LOOPX_WORKBENCH_AGY_HOME: native CLI and its sidecars need their own actual home.
+  const { LOOCHAT_AGY_HOME: _legacyAgyHome, ...baseEnv } = env;
+  return withHostGitEnv({ ...baseEnv, ...Object.fromEntries(AGY_AUTH_ENV.map(key => [key, ''])), HOME: target,
     XDG_CONFIG_HOME: join(target, '.config'), XDG_DATA_HOME: join(target, '.local', 'share'), XDG_CACHE_HOME: join(target, '.cache'),
-    LOOCHAT_AGY_HOME: config }, home);
+    LOOPX_WORKBENCH_AGY_HOME: config }, home);
 }
 
 export function startAgyLogin(command: string[], extraEnv: Record<string, string>, onSuccess: (account?: string) => Promise<void>, timeoutMs = 10 * 60_000): LoginSession {
@@ -78,7 +79,7 @@ export function startAgyLogin(command: string[], extraEnv: Record<string, string
     url => url.hostname === 'accounts.google.com' && url.pathname === '/o/oauth2/auth' &&
       url.searchParams.get('redirect_uri') === 'https://antigravity.google/oauth-callback',
     async () => {
-      const path = join(configDirectory(extraEnv, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd()), 'antigravity-oauth-token');
+      const path = join(configDirectory(extraEnv, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd()), 'antigravity-oauth-token');
       const credentials = JSON.parse(await readFile(path, 'utf8'));
       if (typeof credentials.token?.access_token !== 'string' || !credentials.token.access_token ||
           typeof credentials.token.refresh_token !== 'string' || !credentials.token.refresh_token ||

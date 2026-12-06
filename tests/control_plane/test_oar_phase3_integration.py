@@ -510,7 +510,7 @@ def _write_fake_direct_codex_app_server(
         "import json, os, sys\n"
         f"LOG = {str(log_path)!r}\n"
         f"ITEMS = {answer_items!r}\n"
-        f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
+        f"private_keys = {(*OPENVIKING_SCRUB_ENV_KEYS, 'LOOPX_WORKBENCH_TOKEN', 'CALLI_HUB_TOKEN', 'LOOCHAT_TOKEN')!r}\n"
         "def record(method, params=None):\n"
         "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
         "        print(json.dumps({'method': method, 'params': params, 'home': os.getenv('CODEX_HOME'),\n"
@@ -738,6 +738,7 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     for key in OPENVIKING_SCRUB_ENV_KEYS:
         monkeypatch.setenv(key, "private-test-marker")
     if home_variable is None:
+        monkeypatch.setenv("LOOPX_WORKBENCH_TOKEN", "private-test-marker")
         monkeypatch.setenv("CALLI_HUB_TOKEN", "private-test-marker")
         monkeypatch.setenv("LOOCHAT_TOKEN", "private-test-marker")
     home = tmp_path / (".codex" if home_variable is None else "isolated-account")

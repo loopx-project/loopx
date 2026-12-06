@@ -844,6 +844,10 @@ def test_daemon_environment_strips_host_and_hub_secrets(tmp_path: Path) -> None:
         environ={
             "PATH": "/usr/bin",
             "LOOPX_OAR_HOST_TOKEN": "stale-token",
+            "LOOPX_WORKBENCH_HUB_TOKEN": "workbench-hub-secret",
+            "LOOPX_WORKBENCH_TOKEN": "workbench-secret",
+            "LOOPX_WORKBENCH_OAR_CORE_TOKEN": "workbench-core-secret",
+            "LOOPX_WORKBENCH_OAR_CORE_ENDPOINT": "http://127.0.0.1:9998",
             "LOOCHAT_HUB_TOKEN": "hub-secret",
             "CALLI_HUB_TOKEN": "calli-hub-secret",
             "LOOCHAT_TOKEN": "loochat-secret",
@@ -858,6 +862,10 @@ def test_daemon_environment_strips_host_and_hub_secrets(tmp_path: Path) -> None:
     assert env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] == "1"
     assert env["SAFE_VAR"] == "keep-me"
     for secret_key in (
+        "LOOPX_WORKBENCH_HUB_TOKEN",
+        "LOOPX_WORKBENCH_TOKEN",
+        "LOOPX_WORKBENCH_OAR_CORE_TOKEN",
+        "LOOPX_WORKBENCH_OAR_CORE_ENDPOINT",
         "LOOCHAT_HUB_TOKEN",
         "CALLI_HUB_TOKEN",
         "LOOCHAT_TOKEN",
@@ -900,6 +908,8 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
         captured_popen.update(kwargs)
         return _ImmediateExitProc(kwargs["stderr"])
 
+    monkeypatch.setenv("LOOPX_WORKBENCH_HUB_TOKEN", "leaked-workbench-hub-token")
+    monkeypatch.setenv("LOOPX_WORKBENCH_OAR_CORE_SECRET", "leaked-workbench-core-secret")
     monkeypatch.setenv("LOOCHAT_HUB_TOKEN", "leaked-hub-token")
     monkeypatch.setenv("CALLI_TOKEN", "leaked-calli-token")
     monkeypatch.setenv("LOOCHAT_OAR_CORE_SECRET", "leaked-core-secret")
@@ -921,6 +931,8 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
         assert captured_popen["close_fds"] is True
         spawn_env = captured_popen["env"]
         assert isinstance(spawn_env, dict)
+        assert "LOOPX_WORKBENCH_HUB_TOKEN" not in spawn_env
+        assert "LOOPX_WORKBENCH_OAR_CORE_SECRET" not in spawn_env
         assert "LOOCHAT_HUB_TOKEN" not in spawn_env
         assert "CALLI_TOKEN" not in spawn_env
         assert "LOOCHAT_OAR_CORE_SECRET" not in spawn_env
