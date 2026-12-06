@@ -118,16 +118,28 @@ export function Popover({
       setPosition(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
     };
     place();
-    const observer = new ResizeObserver(place);
-    if (panelRef.current) observer.observe(panelRef.current);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(place) : null;
+    if (observer && panelRef.current) observer.observe(panelRef.current);
     const at = anchorRef?.current ?? rootRef.current;
-    if (at) observer.observe(at);
-    window.addEventListener('resize', place);
-    window.addEventListener('scroll', place, true);
-    window.visualViewport?.addEventListener('resize', place);
-    const focusable = matchMedia('(hover: none)').matches ? '[role^="menuitem"]:not(:disabled), button:not(:disabled)' : 'input:not(:disabled), [role^="menuitem"]:not(:disabled), button:not(:disabled)';
+    if (observer && at) observer.observe(at);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', place);
+      window.addEventListener('scroll', place, true);
+      window.visualViewport?.addEventListener('resize', place);
+    }
+    const focusable =
+      typeof matchMedia !== 'undefined' && matchMedia('(hover: none)').matches
+        ? '[role^="menuitem"]:not(:disabled), button:not(:disabled)'
+        : 'input:not(:disabled), [role^="menuitem"]:not(:disabled), button:not(:disabled)';
     panelRef.current?.querySelector<HTMLElement>(focusable)?.focus({ preventScroll: true });
-    return () => { observer.disconnect(); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true); window.visualViewport?.removeEventListener('resize', place); };
+    return () => {
+      observer?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', place);
+        window.removeEventListener('scroll', place, true);
+        window.visualViewport?.removeEventListener('resize', place);
+      }
+    };
   }, [open, placement, align, anchorRef]);
 
   useEffect(() => {
@@ -140,7 +152,7 @@ export function Popover({
   }, [open, onOpen]);
 
   useEffect(() => {
-    if (!open && !preparing) return;
+    if ((!open && !preparing) || typeof document === 'undefined') return;
     // composedPath is captured at dispatch, so it still works if the clicked node is removed by the handler.
     const onDown = (e: MouseEvent | TouchEvent) => {
       if (suspendDismissal) return;
@@ -175,7 +187,13 @@ export function Popover({
     </div>
   </>;
 
-  if (anchorRef) return open ? createPortal(panel, document.body) : null;
+  const canPortal =
+    typeof document !== 'undefined' &&
+    typeof HTMLElement !== 'undefined' &&
+    document.body instanceof HTMLElement;
+  const renderPanel = () => (canPortal ? createPortal(panel, document.body) : panel);
+
+  if (anchorRef) return open ? renderPanel() : null;
   return (
     <div className="pop" ref={rootRef}>
       <button
@@ -194,7 +212,7 @@ export function Popover({
       >
         {trigger}
       </button>
-      {open && createPortal(panel, document.body)}
+      {open && renderPanel()}
     </div>
   );
 }

@@ -676,13 +676,17 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
   assert.equal(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-name' })), 'Claude 深度');
   assert.match(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-detail' })), /Claude.*Claude Sonnet 4\.5/);
 
-  // Pick custom-claude for task 0, switch to task 1 tab inside sheet and set workspace to readonly, then apply ('完成').
+  // Pick custom-claude for task 0, switch to task 1 tab inside sheet and set workspace to readonly via composer-style Popover, then apply ('完成').
+  assert.equal(renderer.root.findAllByType('select').length, 0, 'PlanEditSheet must use LoopX composer Popover/ModelPicker instead of raw <select>');
   await act(async () => { customClaudeOpt.props.onClick(); });
   const taskTabs = renderer.root.findAllByProps({ 'data-testid': 'plan-edit-task-tab' });
   assert.equal(taskTabs.length, 2);
   await act(async () => { taskTabs[1]!.props.onClick(); });
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onChange({ target: { value: 'readonly' } });
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onClick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-workspace': 'readonly' }).props.onClick();
   });
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
@@ -693,13 +697,16 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
   const updatedPresetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
   assert.match(textOf(updatedPresetChips[0]!), /Claude.*Claude Sonnet 4\.5/);
 
-  // Opening sheet via Edit button and clicking Cancel discards uncommitted edits cleanly.
+  // Opening sheet via Edit button, switching Agent via Popover, and clicking Cancel discards uncommitted edits cleanly.
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
   });
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onChange({ target: { value: 'codex' } });
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-agent-id': 'codex' }).props.onClick();
   });
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'plan-edit-cancel' }).props.onClick();
@@ -868,18 +875,29 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
   assert.equal((roSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'none');
 
   // 2. Open PlanEditSheet via Edit button, switch from read_only claude -> traex (no read_only/ask):
-  //    permission normalizes to auto_edit & workspace to new; select dropdowns only expose supported modes.
+  //    permission normalizes to auto_edit & workspace to new; composer-style Popovers only expose supported modes.
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-preset-id': 'p-traex-ro' }).props.onClick();
   });
-  const permSelect = roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' });
-  const permOptionValues = permSelect.findAllByType('option').map((opt) => opt.props.value);
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' }).props.onClick();
+  });
+  const permOptionValues = roRenderer.root
+    .findAllByProps({ 'data-testid': 'plan-edit-permission-option' })
+    .map((opt) => opt.props['data-permission']);
   assert.deepEqual(permOptionValues, ['auto_edit', 'full_access']);
-  const wsSelect = roRenderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' });
-  const wsOptionValues = wsSelect.findAllByType('option').map((opt) => opt.props.value);
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onClick();
+  });
+  const wsOptionValues = roRenderer.root
+    .findAllByProps({ 'data-testid': 'plan-edit-workspace-option' })
+    .map((opt) => opt.props['data-workspace']);
   assert.deepEqual(wsOptionValues, ['new', 'shared']);
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
@@ -887,14 +905,15 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
   // Now writable -> remember checkbox appears on card.
   assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
 
-  // 3. Switch to OAR (only supports full_access, no effort selector) via workspace chip -> sheet -> apply, check global remember.
+  // 3. Switch to OAR (only supports full_access) via workspace chip -> sheet -> apply, check global remember.
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-workspace-chip' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-preset-id': 'p-oar' }).props.onClick();
   });
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-effort' }).length, 0);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-composer-bar' }).length, 1);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-model-picker' }).length, 1);
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
   });
@@ -928,12 +947,15 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.readonly, false);
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.workspace, 'new');
 
-  // 4. Switch to Pi via permission chip -> Agent dropdown (empty permissionModes -> normalizes full_access to auto_edit).
+  // 4. Switch to Pi via permission chip -> Agent Popover (empty permissionModes -> normalizes full_access to auto_edit).
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-permission-chip' }).props.onClick();
   });
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onChange({ target: { value: 'pi' } });
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-agent-id': 'pi' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();

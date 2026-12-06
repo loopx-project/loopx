@@ -29,7 +29,8 @@ import { clockLabel } from '../timeline';
 import type { DispatchPresetSaveScope } from './DispatchPresetDialog';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
-import { effortsForModel } from './Pickers';
+import { effortsForModel, ModelPicker } from './Pickers';
+import { Popover } from './Popover';
 import {
   AgentMark,
   IconAgent,
@@ -38,8 +39,11 @@ import {
   IconClose,
   IconEye,
   IconFolder,
+  IconHand,
   IconList,
   IconPlus,
+  IconShield,
+  IconShieldAlert,
   IconWorktree,
 } from './icons';
 
@@ -184,6 +188,8 @@ export function PlanEditSheet({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        // Let an open anchored Popover (Agent/Model/Workspace/Permission) consume Escape first.
+        if (document.querySelector('.pop-panel:not(.overview-dock)')) return;
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
@@ -265,21 +271,7 @@ export function PlanEditSheet({
       ];
 
   const activeModels = modelsByAgent[activeRow.agent] ?? [];
-  const selectableModels = activeModels.filter((m) => m.id !== 'default');
-  const defaultAlias = activeModels.find((m) => m.id === 'default');
-  const defaultModelOptionLabel = defaultAlias?.description
-    ? `${t('dispatchPreset.primaryModel')} (${defaultAlias.description})`
-    : t('dispatchPreset.primaryModel');
-  const hasUnlistedModel =
-    Boolean(activeRow.model) &&
-    activeRow.model !== 'default' &&
-    !selectableModels.some((m) => m.id === activeRow.model);
-
-  const activeEfforts = effortsForModel(
-    activeModels,
-    activeRow.model,
-    activeAgentInfo?.capabilities?.effortLevels ?? [],
-  );
+  const activeEffortFallback = activeAgentInfo?.capabilities?.effortLevels ?? [];
   const supportedPerms = supportedDispatchPermissionModes(activeAgentInfo);
   const supportsReadOnly = supportedPerms.includes('read_only');
   const workspaceOptions: ReadonlyArray<'new' | 'shared' | 'readonly'> = supportsReadOnly
@@ -305,12 +297,25 @@ export function PlanEditSheet({
     onNeedModels?.(nextAgent);
   };
 
-  const handleModelChange = (rawValue: string) => {
-    const nextModel = rawValue || null;
-    const nextEfforts = effortsForModel(activeModels, nextModel, activeAgentInfo?.capabilities?.effortLevels ?? []);
+  const handleModelChange = (nextModel: string | null) => {
+    const nextEfforts = effortsForModel(activeModels, nextModel, activeEffortFallback);
     const nextEffort = activeRow.effort && nextEfforts.includes(activeRow.effort) ? activeRow.effort : null;
     updateActiveRow({ presetId: null, model: nextModel, effort: nextEffort });
   };
+
+  const renderWorkspaceIcon = (ws: 'new' | 'shared' | 'readonly', size = 14) =>
+    ws === 'new' ? <IconWorktree size={size} /> : ws === 'readonly' ? <IconEye size={size} /> : <IconFolder size={size} />;
+
+  const renderPermissionIcon = (perm: StewardTaskPermissionMode, size = 14) =>
+    perm === 'read_only' ? (
+      <IconEye size={size} />
+    ) : perm === 'ask' ? (
+      <IconHand size={size} />
+    ) : perm === 'full_access' ? (
+      <IconShieldAlert size={size} />
+    ) : (
+      <IconShield size={size} />
+    );
 
   const handleWorkspaceChange = (ws: PlanCardTaskDraft['workspace']) => {
     if (ws === 'readonly') {
@@ -507,109 +512,208 @@ export function PlanEditSheet({
           )}
 
           <div className="plan-edit-fields">
-            <div className={`plan-edit-grid${activeEfforts.length > 0 ? ' is-two' : ''}`}>
-              <div className="plan-edit-field">
-                <label htmlFor={`${titleId}-agent`} className="plan-edit-label">
-                  {t('planCard.agentLabel')}
-                </label>
-                <select
-                  id={`${titleId}-agent`}
-                  className="plan-edit-control"
-                  data-testid="plan-edit-agent"
-                  value={activeRow.agent}
-                  onChange={(e) => handleAgentChange(e.target.value)}
-                >
-                  {selectableAgents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>
-                      {agent.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {activeEfforts.length > 0 && (
-                <div className="plan-edit-field">
-                  <label htmlFor={`${titleId}-effort`} className="plan-edit-label">
-                    {t('planCard.effortLabel')}
-                  </label>
-                  <select
-                    id={`${titleId}-effort`}
-                    className="plan-edit-control"
-                    data-testid="plan-edit-effort"
-                    value={activeRow.effort ?? ''}
-                    onChange={(e) => updateActiveRow({ presetId: null, effort: e.target.value || null })}
-                  >
-                    <option value="">{t('planCard.effortDefault')}</option>
-                    {activeEfforts.map((level) => (
-                      <option key={level} value={level}>
-                        {EFFORT_LABELS[level] ?? level}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </div>
-
             <div className="plan-edit-field">
-              <label htmlFor={`${titleId}-model`} className="plan-edit-label">
-                {t('planCard.modelLabel')}
-              </label>
-              <select
-                id={`${titleId}-model`}
-                className="plan-edit-control"
-                data-testid="plan-edit-model"
-                value={activeRow.model === 'default' ? '' : (activeRow.model ?? '')}
-                onChange={(e) => handleModelChange(e.target.value)}
-              >
-                <option value="">{defaultModelOptionLabel}</option>
-                {selectableModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                {hasUnlistedModel && activeRow.model && (
-                  <option value={activeRow.model}>{activeRow.model}</option>
-                )}
-              </select>
+              <span className="plan-edit-label">
+                {t('planCard.agentLabel')} · {t('planCard.modelLabel')}
+              </span>
+              <div className="plan-edit-composer-bar" data-testid="plan-edit-composer-bar">
+                <Popover
+                  label={t('planCard.agentLabel')}
+                  align="start"
+                  placement="below"
+                  panelClassName="plan-edit-pop-panel"
+                  triggerClassName="context-btn agent-btn plan-edit-agent-trigger"
+                  triggerTestId="plan-edit-agent"
+                  trigger={
+                    <>
+                      {activeAgentInfo?.icon ? (
+                        <AgentMark path={activeAgentInfo.icon} size={14} />
+                      ) : (
+                        <IconAgent size={14} />
+                      )}
+                      <span>{activeAgentInfo?.label ?? activeRow.agent}</span>
+                      <IconChevron size={12} open />
+                    </>
+                  }
+                >
+                  {(close) => (
+                    <>
+                      <div className="pop-title">{t('pickers.whichAgent')}</div>
+                      {selectableAgents.map((agent) => {
+                        const checked = agent.id === activeRow.agent;
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={checked}
+                            className="pop-item compact"
+                            data-testid="plan-edit-agent-option"
+                            data-agent-id={agent.id}
+                            onClick={() => {
+                              handleAgentChange(agent.id);
+                              close();
+                            }}
+                          >
+                            <span className="pop-item-icon">
+                              {agent.icon ? <AgentMark path={agent.icon} size={15} /> : <IconAgent size={15} />}
+                            </span>
+                            <span className="pop-item-text">
+                              <span className="pop-item-label">{agent.label}</span>
+                            </span>
+                            {checked && (
+                              <span className="pop-item-check">
+                                <IconCheck size={15} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </Popover>
+
+                <div className="plan-edit-model-slot" data-testid="plan-edit-model-picker">
+                  <ModelPicker
+                    catalog={activeAgentInfo?.capabilities?.modelCatalog}
+                    models={activeModels}
+                    model={activeRow.model === 'default' ? null : activeRow.model}
+                    efforts={activeEffortFallback}
+                    effort={activeRow.effort}
+                    quietFor={activeAgentInfo?.label ?? activeRow.agent}
+                    onOpen={() => onNeedModels?.(activeRow.agent)}
+                    onModel={handleModelChange}
+                    onEffort={(nextEffort) => updateActiveRow({ presetId: null, effort: nextEffort })}
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="plan-edit-grid is-two">
               <div className="plan-edit-field">
-                <label htmlFor={`${titleId}-workspace`} className="plan-edit-label">
-                  {t('planCard.workspaceLabel')}
-                </label>
-                <select
-                  id={`${titleId}-workspace`}
-                  className="plan-edit-control"
-                  data-testid="plan-edit-workspace"
-                  value={workspaceOptions.includes(activeRow.workspace) ? activeRow.workspace : workspaceOptions[0]}
-                  onChange={(e) => handleWorkspaceChange(e.target.value as PlanCardTaskDraft['workspace'])}
+                <span className="plan-edit-label">{t('planCard.workspaceLabel')}</span>
+                <Popover
+                  label={t('planCard.workspaceLabel')}
+                  align="start"
+                  placement="below"
+                  panelClassName="plan-edit-pop-panel"
+                  triggerClassName="plan-edit-select-trigger"
+                  triggerTestId="plan-edit-workspace"
+                  trigger={
+                    <>
+                      <span className="plan-edit-trigger-main">
+                        <span className="plan-edit-trigger-icon" aria-hidden="true">
+                          {renderWorkspaceIcon(
+                            workspaceOptions.includes(activeRow.workspace) ? activeRow.workspace : workspaceOptions[0]!,
+                          )}
+                        </span>
+                        <span className="plan-edit-trigger-text">
+                          {workspaceChipLabel(
+                            workspaceOptions.includes(activeRow.workspace) ? activeRow.workspace : workspaceOptions[0]!,
+                          )}
+                        </span>
+                      </span>
+                      <IconChevron size={12} open />
+                    </>
+                  }
                 >
-                  {workspaceOptions.map((ws) => (
-                    <option key={ws} value={ws}>
-                      {workspaceChipLabel(ws)}
-                    </option>
-                  ))}
-                </select>
+                  {(close) => (
+                    <>
+                      <div className="pop-title">{t('planCard.workspaceLabel')}</div>
+                      {workspaceOptions.map((ws) => {
+                        const checked = activeRow.workspace === ws;
+                        return (
+                          <button
+                            key={ws}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={checked}
+                            className="pop-item compact"
+                            data-testid="plan-edit-workspace-option"
+                            data-workspace={ws}
+                            onClick={() => {
+                              handleWorkspaceChange(ws);
+                              close();
+                            }}
+                          >
+                            <span className="pop-item-icon">{renderWorkspaceIcon(ws, 15)}</span>
+                            <span className="pop-item-text">
+                              <span className="pop-item-label">{workspaceChipLabel(ws)}</span>
+                            </span>
+                            {checked && (
+                              <span className="pop-item-check">
+                                <IconCheck size={15} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </Popover>
               </div>
 
               <div className="plan-edit-field">
-                <label htmlFor={`${titleId}-permission`} className="plan-edit-label">
-                  {t('planCard.permissionLabel')}
-                </label>
-                <select
-                  id={`${titleId}-permission`}
-                  className="plan-edit-control"
-                  data-testid="plan-edit-permission"
-                  value={supportedPerms.includes(activeRow.permissionMode) ? activeRow.permissionMode : supportedPerms[0]}
-                  onChange={(e) => handlePermissionChange(e.target.value as StewardTaskPermissionMode)}
+                <span className="plan-edit-label">{t('planCard.permissionLabel')}</span>
+                <Popover
+                  label={t('planCard.permissionLabel')}
+                  align="end"
+                  placement="below"
+                  panelClassName="plan-edit-pop-panel"
+                  triggerClassName="plan-edit-select-trigger"
+                  triggerTestId="plan-edit-permission"
+                  trigger={
+                    <>
+                      <span className="plan-edit-trigger-main">
+                        <span className="plan-edit-trigger-icon" aria-hidden="true">
+                          {renderPermissionIcon(
+                            supportedPerms.includes(activeRow.permissionMode) ? activeRow.permissionMode : supportedPerms[0]!,
+                          )}
+                        </span>
+                        <span className="plan-edit-trigger-text">
+                          {permissionChipLabel(
+                            supportedPerms.includes(activeRow.permissionMode) ? activeRow.permissionMode : supportedPerms[0]!,
+                          )}
+                        </span>
+                      </span>
+                      <IconChevron size={12} open />
+                    </>
+                  }
                 >
-                  {supportedPerms.map((perm) => (
-                    <option key={perm} value={perm}>
-                      {permissionChipLabel(perm)}
-                    </option>
-                  ))}
-                </select>
+                  {(close) => (
+                    <>
+                      <div className="pop-title">{t('planCard.permissionLabel')}</div>
+                      {supportedPerms.map((perm) => {
+                        const checked = activeRow.permissionMode === perm;
+                        return (
+                          <button
+                            key={perm}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={checked}
+                            className="pop-item compact"
+                            data-testid="plan-edit-permission-option"
+                            data-permission={perm}
+                            onClick={() => {
+                              handlePermissionChange(perm);
+                              close();
+                            }}
+                          >
+                            <span className="pop-item-icon">{renderPermissionIcon(perm, 15)}</span>
+                            <span className="pop-item-text">
+                              <span className="pop-item-label">{permissionChipLabel(perm)}</span>
+                            </span>
+                            {checked && (
+                              <span className="pop-item-check">
+                                <IconCheck size={15} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </Popover>
               </div>
             </div>
           </div>

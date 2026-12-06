@@ -3900,7 +3900,7 @@
 .plan-edit-scrim {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 75;
   background: rgba(15, 23, 42, 0.36);
   display: flex;
   align-items: center;
@@ -4253,19 +4253,139 @@
   transition: border-color 0.14s ease;
 }
 
-select.plan-edit-control {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 28px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a96' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 10px center;
-  cursor: pointer;
-}
-
 .plan-edit-control:focus {
   border-color: var(--border-strong);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--wb-link, #2563eb) 18%, transparent);
+}
+
+/* Composer-style Agent + Model/Effort inline picker bar */
+.plan-edit-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 42px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.plan-edit-composer-bar > .pop {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.plan-edit-agent-trigger {
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  max-width: 100%;
+  cursor: pointer;
+}
+
+.plan-edit-agent-trigger > svg:last-child {
+  color: var(--muted);
+  flex: none;
+}
+
+.plan-edit-model-slot {
+  min-width: 0;
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+}
+
+.plan-edit-model-slot > .pop {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.plan-edit-model-slot .member-model {
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--user-bg, var(--hover));
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 450;
+  gap: 6px;
+}
+
+.plan-edit-model-slot .member-model:hover,
+.plan-edit-model-slot .member-model[aria-expanded='true'] {
+  background: var(--active);
+  color: var(--text);
+}
+
+.plan-edit-field > .pop {
+  width: 100%;
+  min-width: 0;
+}
+
+.plan-edit-select-trigger {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+@media (hover: hover) {
+  .plan-edit-select-trigger:hover {
+    background: var(--hover);
+    border-color: var(--border-strong);
+  }
+}
+
+.plan-edit-select-trigger[aria-expanded='true'] {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.plan-edit-select-trigger > svg:last-child {
+  color: var(--muted);
+  flex: none;
+}
+
+.plan-edit-trigger-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plan-edit-trigger-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  flex: none;
+}
+
+.plan-edit-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-edit-pop-panel {
+  min-width: 196px;
 }
 
 .plan-edit-foot {
