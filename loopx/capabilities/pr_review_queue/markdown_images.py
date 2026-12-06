@@ -13,11 +13,9 @@ import re
 
 from .review_body import FENCE_CLOSE, FENCE_OPEN
 
-_HTML_IMG_TAG_PATTERN = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
-_HTML_IMG_SRC_ATTR_PATTERN = re.compile(
-    r"""\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
-    re.IGNORECASE,
-)
+_HTML_TAG_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+_HTML_ATTR_NAME_PATTERN = re.compile(r"[A-Za-z_:][A-Za-z0-9_.:-]*")
+_HTML_UNQUOTED_VALUE_PATTERN = re.compile(r"""[^\s"'=<>`]+""")
 _HTML_BLOCK_TAGS = (
     "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup"
     "|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset"
@@ -264,36 +262,39 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
             in_paragraph = False
             entries.append((len(stack), "", entered_new_container, False))
             continue
-        if not comment_open:
-            if not in_paragraph and (rest.startswith("    ") or rest.startswith("\t")):
-                entries.append((len(stack), "", False, False))
-                continue
-            opening = FENCE_OPEN.match(rest)
-            if opening and (opening[1][0] == "~" or "`" not in opening[2]):
-                fence = (opening[1][0], len(opening[1]), len(stack))
+        if comment_open:
+            # An unclosed block-level Type 2 HTML comment (`<!--` without `-->`) suppresses
+            # subsequent rendered HTML in GitHub's sanitizer until a matching `-->` appears.
+            visible_line, comment_open = _strip_html_comments_line(rest, comment_open)
+            if not visible_line.strip():
                 in_paragraph = False
                 entries.append((len(stack), "", entered_new_container, False))
                 continue
-            matched_html, end_pat, suppress_img = _match_html_block_start(rest)
-            if matched_html:
-                closed_here = end_pat is not None and bool(end_pat.search(rest))
-                emitted = ""
-                if not suppress_img:
-                    emitted, comment_open = _strip_html_comments_line(rest, comment_open)
-                if not closed_here:
-                    html_block = (end_pat, len(stack), suppress_img)
-                in_paragraph = False
-                entries.append((len(stack), emitted, entered_new_container, True))
-                continue
-        visible_line, comment_open = _strip_html_comments_line(rest, comment_open)
-        if not visible_line.strip():
+            rest = visible_line
+        if not in_paragraph and (rest.startswith("    ") or rest.startswith("\t")):
+            entries.append((len(stack), "", False, False))
+            continue
+        opening = FENCE_OPEN.match(rest)
+        if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+            fence = (opening[1][0], len(opening[1]), len(stack))
             in_paragraph = False
             entries.append((len(stack), "", entered_new_container, False))
             continue
-        if _ATX_HEADING_PATTERN.match(visible_line) or _THEMATIC_BREAK_PATTERN.match(visible_line):
+        matched_html, end_pat, suppress_img = _match_html_block_start(rest)
+        if matched_html:
+            closed_here = end_pat is not None and bool(end_pat.search(rest))
+            emitted = ""
+            if not suppress_img:
+                emitted, comment_open = _strip_html_comments_line(rest, comment_open)
+            if not closed_here:
+                html_block = (end_pat, len(stack), suppress_img)
+            in_paragraph = False
+            entries.append((len(stack), emitted, entered_new_container, True))
+            continue
+        if _ATX_HEADING_PATTERN.match(rest) or _THEMATIC_BREAK_PATTERN.match(rest):
             in_paragraph = False
         elif (
-            _SETEXT_UNDERLINE_PATTERN.match(visible_line)
+            _SETEXT_UNDERLINE_PATTERN.match(rest)
             and in_paragraph
             and not entered_new_container
             and matched == prev_stack_len
@@ -301,64 +302,92 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
             in_paragraph = False
         else:
             in_paragraph = True
-        entries.append((len(stack), visible_line, entered_new_container, False))
+        entries.append((len(stack), rest, entered_new_container, False))
     return entries
-
-
-def _is_escaped(text: str, pos: int) -> bool:
-    backslashes = 0
-    idx = pos - 1
-    while idx >= 0 and text[idx] == "\\":
-        backslashes += 1
-        idx -= 1
-    return (backslashes % 2) == 1
 
 
 def _normalize_link_label(label: str) -> str:
     return re.sub(r"[ \t\r\n]+", " ", label.strip()).casefold()
 
 
-def _strip_inline_code_spans(text: str) -> str:
-    """Replace CommonMark inline code spans (including multi-backtick spans) with whitespace."""
-    out: list[str] = []
+def _find_code_span_end(text: str, open_pos: int) -> int | None:
+    """Return index immediately after matching closing backtick run, or ``None`` if unmatched."""
     n = len(text)
-    i = 0
-    while i < n:
-        if text[i] == "`" and not _is_escaped(text, i):
-            tick_end = i
-            while tick_end < n and text[tick_end] == "`":
-                tick_end += 1
-            tick_len = tick_end - i
-            j = tick_end
-            close_start = -1
-            while j < n:
-                if text[j] == "\n":
-                    k = j + 1
-                    while k < n and text[k] in " \t":
-                        k += 1
-                    if k < n and text[k] == "\n":
-                        break
-                if text[j] == "`":
-                    run_end = j
-                    while run_end < n and text[run_end] == "`":
-                        run_end += 1
-                    if run_end - j == tick_len:
-                        close_start = j
-                        break
-                    j = run_end
-                    continue
-                j += 1
-            if close_start >= 0:
-                close_end = close_start + tick_len
-                out.append("".join("\n" if ch == "\n" else " " for ch in text[i:close_end]))
-                i = close_end
-                continue
-            out.append(text[i:tick_end])
-            i = tick_end
+    tick_end = open_pos
+    while tick_end < n and text[tick_end] == "`":
+        tick_end += 1
+    tick_len = tick_end - open_pos
+    j = tick_end
+    while j < n:
+        if text[j] == "`":
+            run_end = j
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            if run_end - j == tick_len:
+                return run_end
+            j = run_end
             continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+        j += 1
+    return None
+
+
+def _parse_html_open_tag(text: str, start: int) -> tuple[str, str | None, int] | None:
+    """Parse a CommonMark §6.6 HTML open tag starting at ``text[start] == '<'``.
+
+    Returns ``(lower_tag_name, img_src_or_none, end_pos)`` or ``None`` if not a valid open tag.
+    Handles ``>`` inside quoted attribute values without premature truncation.
+    """
+    n = len(text)
+    if start + 1 >= n or text[start] != "<":
+        return None
+    name_match = _HTML_TAG_NAME_PATTERN.match(text, start + 1)
+    if name_match is None:
+        return None
+    tag_name = name_match.group(0).lower()
+    pos = name_match.end()
+    src_url: str | None = None
+    while pos < n:
+        ws_start = pos
+        while pos < n and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n:
+            return None
+        if text[pos] == ">":
+            return tag_name, src_url, pos + 1
+        if text[pos : pos + 2] == "/>":
+            return tag_name, src_url, pos + 2
+        if pos == ws_start:
+            return None
+        attr_match = _HTML_ATTR_NAME_PATTERN.match(text, pos)
+        if attr_match is None:
+            return None
+        attr_name = attr_match.group(0).lower()
+        pos = attr_match.end()
+        eq_pos = pos
+        while eq_pos < n and text[eq_pos] in " \t\r\n":
+            eq_pos += 1
+        if eq_pos < n and text[eq_pos] == "=":
+            pos = eq_pos + 1
+            while pos < n and text[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n:
+                return None
+            if text[pos] in ('"', "'"):
+                quote = text[pos]
+                close_quote = text.find(quote, pos + 1)
+                if close_quote < 0:
+                    return None
+                val = text[pos + 1 : close_quote]
+                pos = close_quote + 1
+            else:
+                val_match = _HTML_UNQUOTED_VALUE_PATTERN.match(text, pos)
+                if val_match is None:
+                    return None
+                val = val_match.group(0)
+                pos = val_match.end()
+            if tag_name == "img" and attr_name == "src" and src_url is None and val.strip():
+                src_url = val.strip()
+    return None
 
 
 def _parse_link_destination(text: str, start: int) -> tuple[str, int] | None:
@@ -525,31 +554,51 @@ def _try_parse_reference_definition(
 
 def _extract_reference_definitions(
     visible_entries: list[tuple[int, str, bool, bool]],
-) -> tuple[dict[str, str], str, str]:
-    """Return ``(definitions, markdown_text, html_block_text)`` per CommonMark §4.6/§4.7/§5."""
+) -> tuple[dict[str, str], list[tuple[str, bool]]]:
+    """Return ``(definitions, leaf_blocks)`` preserving real block/container boundaries.
+
+    Each item in ``leaf_blocks`` is ``(block_text, is_raw_html)`` so inline parsing never
+    bleeds across sibling list items, blockquotes, headings, or separate paragraphs.
+    """
     definitions: dict[str, str] = {}
-    md_lines: list[str] = []
-    html_lines: list[str] = []
+    blocks: list[tuple[str, bool]] = []
+    md_buf: list[str] = []
+    html_buf: list[str] = []
+
+    def flush_md() -> None:
+        if md_buf:
+            blocks.append(("\n".join(md_buf), False))
+            md_buf.clear()
+
+    def flush_html() -> None:
+        if html_buf:
+            blocks.append(("\n".join(html_buf), True))
+            html_buf.clear()
+
     in_paragraph = False
     prev_depth = 0
     i = 0
     while i < len(visible_entries):
         depth, plain, entered_new_container, raw_html_only = visible_entries[i]
         if raw_html_only:
+            flush_md()
+            if entered_new_container:
+                flush_html()
             in_paragraph = False
             prev_depth = depth
-            md_lines.append("")
-            html_lines.append(plain)
+            if plain:
+                html_buf.append(plain)
             i += 1
             continue
+        flush_html()
         if not plain.strip():
+            flush_md()
             in_paragraph = False
             prev_depth = depth
-            md_lines.append("")
-            html_lines.append("")
             i += 1
             continue
         if entered_new_container:
+            flush_md()
             in_paragraph = False
         if not in_paragraph:
             parsed = _try_parse_reference_definition(visible_entries, i)
@@ -557,26 +606,38 @@ def _extract_reference_definitions(
                 norm_label, dest, consumed = parsed
                 definitions.setdefault(norm_label, dest)
                 prev_depth = visible_entries[i + consumed - 1][0]
-                for _ in range(consumed):
-                    md_lines.append("")
-                    html_lines.append("")
                 i += consumed
                 continue
-        md_lines.append(plain)
-        html_lines.append("")
-        if _ATX_HEADING_PATTERN.match(plain) or _THEMATIC_BREAK_PATTERN.match(plain):
+        if _ATX_HEADING_PATTERN.match(plain):
+            flush_md()
+            blocks.append((plain, False))
             in_paragraph = False
-        elif _SETEXT_UNDERLINE_PATTERN.match(plain) and in_paragraph and not entered_new_container and depth == prev_depth:
+            prev_depth = depth
+            i += 1
+            continue
+        if _THEMATIC_BREAK_PATTERN.match(plain):
+            flush_md()
             in_paragraph = False
-        else:
-            in_paragraph = True
+            prev_depth = depth
+            i += 1
+            continue
+        if _SETEXT_UNDERLINE_PATTERN.match(plain) and in_paragraph and not entered_new_container and depth == prev_depth:
+            flush_md()
+            in_paragraph = False
+            prev_depth = depth
+            i += 1
+            continue
+        md_buf.append(plain)
+        in_paragraph = True
         prev_depth = depth
         i += 1
-    return definitions, "\n".join(md_lines), "\n".join(html_lines)
+    flush_md()
+    flush_html()
+    return definitions, blocks
 
 
 def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
-    """Find matching `]` for image alt text starting at `[` (supporting nested brackets)."""
+    """Find matching `]` for image alt text starting at `[` (respecting escapes and code spans)."""
     n = len(text)
     depth = 1
     i = open_bracket + 1
@@ -585,12 +646,14 @@ def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "\n":
-            k = i + 1
-            while k < n and text[k] in " \t":
-                k += 1
-            if k < n and text[k] == "\n":
-                return None
+        if ch == "`":
+            code_end = _find_code_span_end(text, i)
+            if code_end is not None:
+                i = code_end
+                continue
+            while i < n and text[i] == "`":
+                i += 1
+            continue
         if ch == "[":
             depth += 1
         elif ch == "]":
@@ -601,12 +664,64 @@ def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
     return None
 
 
-def _extract_markdown_images(text: str, definitions: Mapping[str, str]) -> list[tuple[int, str]]:
-    found: list[tuple[int, str]] = []
+def _extract_raw_html_block_images(text: str) -> list[str]:
+    """Extract rendered ``<img src=...>`` URLs from a raw HTML block in document order."""
+    found: list[str] = []
     n = len(text)
     i = 0
-    while i < n - 1:
-        if text[i] == "!" and text[i + 1] == "[" and not _is_escaped(text, i):
+    while i < n:
+        if text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
+            if end < 0:
+                break
+            i = end + 3
+            continue
+        if text[i] == "<":
+            parsed_tag = _parse_html_open_tag(text, i)
+            if parsed_tag is not None:
+                tag_name, src_url, tag_end = parsed_tag
+                if tag_name == "img" and src_url:
+                    found.append(src_url)
+                i = tag_end
+                continue
+        i += 1
+    return found
+
+
+def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> list[str]:
+    """Scan a single Markdown leaf block left-to-right per CommonMark §6 inline precedence."""
+    found: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            code_end = _find_code_span_end(text, i)
+            if code_end is not None:
+                i = code_end
+                continue
+            while i < n and text[i] == "`":
+                i += 1
+            continue
+        if ch == "<":
+            if text.startswith("<!--", i):
+                comment_end = text.find("-->", i + 4)
+                if comment_end >= 0:
+                    i = comment_end + 3
+                    continue
+                i += 1
+                continue
+            parsed_tag = _parse_html_open_tag(text, i)
+            if parsed_tag is not None:
+                tag_name, src_url, tag_end = parsed_tag
+                if tag_name == "img" and src_url:
+                    found.append(src_url)
+                i = tag_end
+                continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
             close_alt = _find_image_alt_end(text, i + 1)
             if close_alt is None:
                 i += 2
@@ -631,7 +746,7 @@ def _extract_markdown_images(text: str, definitions: Mapping[str, str]) -> list[
                                 pos += 1
                     if pos < n and text[pos] == ")":
                         if dest:
-                            found.append((i, dest))
+                            found.append(dest)
                         i = pos + 1
                         continue
             if after < n and text[after] == "[":
@@ -640,13 +755,13 @@ def _extract_markdown_images(text: str, definitions: Mapping[str, str]) -> list[
                     ref_label, ref_end = parsed_ref
                     lookup = _normalize_link_label(alt_text if not ref_label else ref_label)
                     if lookup and lookup in definitions:
-                        found.append((i, definitions[lookup]))
+                        found.append(definitions[lookup])
                         i = ref_end
                         continue
             elif after >= n or text[after] != "[":
                 lookup = _normalize_link_label(alt_text)
                 if lookup and lookup in definitions:
-                    found.append((i, definitions[lookup]))
+                    found.append(definitions[lookup])
                     i = after
                     continue
             i += 2
@@ -661,27 +776,17 @@ def extract_markdown_image_refs(body: object) -> list[str]:
     if not text.strip():
         return []
     visible_entries = _visible_lines_with_block_breaks(text)
-    definitions, md_text, html_block_text = _extract_reference_definitions(visible_entries)
-    unquoted_md = _strip_inline_code_spans(md_text)
-    # Recombine unquoted Markdown lines with raw HTML-block lines (where backticks are literal HTML)
-    # so HTML <img> tags are found in exact document order across both regions.
-    combined_for_html = "\n".join(
-        html_line if html_line else md_line
-        for md_line, html_line in zip(unquoted_md.split("\n"), html_block_text.split("\n"), strict=True)
-    )
-    located: list[tuple[int, str]] = _extract_markdown_images(unquoted_md, definitions)
-    for tag_match in _HTML_IMG_TAG_PATTERN.finditer(combined_for_html):
-        src_match = _HTML_IMG_SRC_ATTR_PATTERN.search(tag_match.group(0))
-        if src_match is None:
-            continue
-        url = (src_match.group(1) or src_match.group(2) or src_match.group(3) or "").strip()
-        if url:
-            located.append((tag_match.start(), url))
-    located.sort(key=lambda item: item[0])
+    definitions, blocks = _extract_reference_definitions(visible_entries)
     refs: list[str] = []
     seen: set[str] = set()
-    for _, url in located:
-        if url not in seen:
-            seen.add(url)
-            refs.append(url)
+    for block_text, is_raw_html in blocks:
+        block_urls = (
+            _extract_raw_html_block_images(block_text)
+            if is_raw_html
+            else _extract_inline_block_images(block_text, definitions)
+        )
+        for url in block_urls:
+            if url not in seen:
+                seen.add(url)
+                refs.append(url)
     return refs

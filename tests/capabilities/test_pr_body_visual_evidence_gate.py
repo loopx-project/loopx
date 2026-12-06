@@ -406,6 +406,62 @@ def test_merge_readiness_passes_ui_pr_with_list_item_nested_blockquote_reference
     assert extract_pr_body_image_refs("- Item:\n\n      ![Code](https://example.com/code.png)\n") == []
 
 
+def test_merge_readiness_preserves_sibling_block_boundaries_inline_code_and_quoted_html_attrs() -> None:
+    # 1. Split image syntax across sibling list items must NOT merge into a phantom image.
+    split_across_items = "- > ![half\n- > ](https://example.com/phantom.png)\n"
+    split_packet = build_pr_merge_readiness_packet(
+        pull_request=_base_pr(
+            files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+            body=split_across_items,
+        ),
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert split_packet["ready"] is False
+    assert "missing_ui_visual_evidence_in_pr_body" in split_packet["blocking_reasons"]
+    assert split_packet["pr_body_visual_evidence"]["embedded_image_count"] == 0
+
+    # 2. Unmatched backticks in sibling list items must NOT swallow a real screenshot between them.
+    # 3. Literal `<!--` inside an inline code span must NOT swallow a subsequent screenshot.
+    # 4. Quoted `>` inside HTML `<img alt="a > b" src="...">` must NOT truncate the tag before `src`.
+    valid_bodies = [
+        "- `unmatched\n- ![Real](https://example.com/real.png)\n- `also unmatched\n",
+        "Use `<!--` before ![After](https://example.com/after-code-comment.png)\n",
+        '<img alt="before > after" src="https://example.com/quoted-gt.png">\n',
+        '<div>\n<img alt="a > b" src="https://example.com/div-quoted-gt.png">\n</div>\n',
+        "- ![Before\n  Desktop](https://example.com/multiline-same-item.png)\n",
+    ]
+    for body in valid_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True, f"Expected ready=True for body={body!r}"
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 1
+
+    # Fake <img> or ![...] inside another HTML tag's quoted attribute must NOT count as evidence.
+    assert extract_pr_body_image_refs('<span title="<img src=\'https://example.com/fake.png\'>">hi</span>\n') == []
+    assert extract_pr_body_image_refs('<span title="![Fake](https://example.com/fake.png)">hi</span>\n') == []
+    # Inline unclosed `<!--` is escaped literal text in GFM, unlike block-level Type 2 comments.
+    assert extract_pr_body_image_refs("Intro <!-- unclosed\n![Shown](https://example.com/shown.png)\n") == [
+        "https://example.com/shown.png"
+    ]
+
+
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
         (
