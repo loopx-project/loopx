@@ -148,7 +148,20 @@ _TODO_ADD_UNSUPPORTED_FIELDS = (
 _TODO_OPTION_FLAGS = {field: flag for flag, field in TODO_OPTION_FIELDS}
 
 # Read/claim subsets share validation and help. Update help reuses the mutable
-# field owner; other lifecycle commands retain full help until centralized.
+# field owner. Lifecycle help lists the options consumed by each action,
+# including conditional options; the existing lifecycle validators remain
+# authoritative for accepted combinations and their diagnostics.
+_TODO_SUCCESSOR_FIELDS = frozenset({
+    "successor_todo_ids", "next_agent_todo", "next_user_todo", "next_user_task_class",
+    "next_claimed_by", "next_task_class", "next_action_kind", "next_task_repository",
+    "next_required_capabilities", "next_continuation_policy", "next_excluded_agents",
+})
+_TODO_LIFECYCLE_PATH_FIELDS = frozenset({"role", "project", "state_file", "dry_run"})
+_TODO_SETTLEMENT_FIELDS = frozenset({
+    "todo_id", "agent_id", "authority_reason", "claim_operation_id",
+    "task_lease_idempotency_key", "task_lease_expected_version", "turn_instance_id",
+    "goal_instance_id",
+})
 TODO_ACTION_FIELDS = {
     "list": frozenset({"role", "todo_id", "status", "agent_id", "todo_limit", "todo_thin", "todo_summary", "include_archived", "state_file", "project", "dry_run"}),
     "receipt": frozenset({"operation_id"}),
@@ -159,6 +172,34 @@ TODO_ACTION_FIELDS = {
     "claim": frozenset({"role", "todo_id", "claimed_by", "agent_id", "state_file",
                         "claim_operation_id", "ttl_seconds", "task_lease_idempotency_key",
                         "task_lease_expected_version", "project", "dry_run", "todo_thin"}),
+    "add": _TODO_LIFECYCLE_PATH_FIELDS | frozenset({
+        "text", "priority", "operation_id", "replan_obligation_id",
+        "turn_instance_id", "goal_instance_id", "status", "note", "evidence",
+        "task_class", "action_kind", "task_domain", "capability_binding_ref",
+        "task_repository", "continuation_policy", "required_write_scopes",
+        "required_capabilities", "target_capabilities", "capability_gap_status",
+        "explore_result_node_refs", "decision_scope", "required_decision_scopes",
+        "claimed_by", "bound_agent", "goal_bound", "blocks_agent", "excluded_agents",
+        "global_gate", "agent_id", "unblocks_todo_id", "resume_when",
+        "validation_command", "validation_command_json", "validation_label",
+        "validation_timeout_seconds", "monitor_target_key", "cadence",
+        "next_due_at", "expires_at", "watch_only",
+    }),
+    "complete": (
+        _TODO_LIFECYCLE_PATH_FIELDS | _TODO_SETTLEMENT_FIELDS |
+        _TODO_SUCCESSOR_FIELDS | frozenset({
+            "decision_outcome", "evidence", "result_file", "note", "no_follow_up",
+            "completion_identity_key", "claimed_by", "clear_claim", "recover_execution",
+            "self_merged", "target_capabilities", "capability_gap_status",
+        })
+    ),
+    "supersede": (
+        _TODO_LIFECYCLE_PATH_FIELDS | _TODO_SETTLEMENT_FIELDS |
+        _TODO_SUCCESSOR_FIELDS | frozenset({"reason"})
+    ),
+    "archive-completed": _TODO_LIFECYCLE_PATH_FIELDS | frozenset({
+        "max_active_done", "execute",
+    }),
     "update": frozenset(_TODO_UPDATE_MUTABLE_FIELDS) | frozenset({
         "role", "todo_id", "agent_id", "state_file", "project", "dry_run", "authority_reason",
         "claim_operation_id", "update_operation_id", "update_expected_provider_revision",
