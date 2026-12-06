@@ -334,9 +334,10 @@ for raw in sys.stdin:
         request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_native_1"
         event_file.write_text(json.dumps(items), encoding="utf-8")
         if attempt > 1 and reported_resume_thread_id != "parent-1":
-            with pytest.raises(BuiltInHostError, match="codex_cli_resume_session_identity_changed"):
+            with pytest.raises(BuiltInHostError, match="codex_cli_session_missing") as raised:
                 codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
                     codex_bin=str(fake_codex))
+            assert raised.value.failure_kind == "session_missing"
         else:
             assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
                 codex_bin=str(fake_codex)) == {"parent_work": "preserved"}

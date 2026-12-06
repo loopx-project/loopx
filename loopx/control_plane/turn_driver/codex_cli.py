@@ -968,7 +968,7 @@ def _run_codex_exec(
     return observation
 
 
-_OAR_CODEX_BINARY_CACHE: set[tuple[str, int]] = set()
+_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int], bool] = {}
 _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
 
 
@@ -985,7 +985,7 @@ def _require_codex_oar_binary(
             "oar_runtime_unavailable", "Codex executable is unavailable", failure_kind="contract_rejected",
         ) from exc
     with _OAR_CODEX_BINARY_CACHE_LOCK:
-        if cache_key in _OAR_CODEX_BINARY_CACHE:
+        if _OAR_CODEX_BINARY_CACHE.get(cache_key) is True:
             return
     probe = default_oar_client().probe_runtime(
         "codex", executable_path=resolved, client_environment=client_environment,
@@ -1000,7 +1000,7 @@ def _require_codex_oar_binary(
     if probe.get("available") is not True:
         raise OarHostError("oar_probe_failed", "Invalid Codex probe result", failure_kind="transport_lost")
     with _OAR_CODEX_BINARY_CACHE_LOCK:
-        _OAR_CODEX_BINARY_CACHE.add(cache_key)
+        _OAR_CODEX_BINARY_CACHE[cache_key] = True
 
 
 def _codex_binary_supports_oar(resolved: str, *, client_environment: Mapping[str, str] | None = None) -> bool:
