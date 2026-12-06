@@ -3,8 +3,7 @@ import { t } from '../i18n';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
-import brandIconLight from '../assets/loo-icon-paper.svg';
-import brandIconDark from '../assets/loo-icon-dark.svg';
+import { LoopCycleIcon } from './LoopCycleIcon';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
 import { IconSend, IconStop } from './icons';
@@ -509,8 +508,7 @@ export function StewardConversation({
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
-        <img className="loo-light" src={brandIconLight} alt="" width="44" height="44" />
-        <img className="loo-dark" src={brandIconDark} alt="" width="44" height="44" />
+        <LoopCycleIcon state="running" size={44} />
       </span>
       <h2>{t('loopx.stewardHelloTitle')}</h2>
       <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>

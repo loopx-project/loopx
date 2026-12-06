@@ -113,7 +113,6 @@ interface ModelProps {
    */
   quietFor?: string;
   /** Render as a quiet 11.5px borderless text trigger inside the compact footer status strip. */
-  footerMode?: boolean;
 }
 
 /** The id some agents use for "whatever you would pick yourself". */
@@ -288,24 +287,6 @@ export function ModelPicker(props: ModelProps) {
       </Popover>
     );
   }
-  if (props.footerMode) {
-    const label = [modelName(models, model), shownEffort ? (EFFORT_LABELS[shownEffort] ?? shownEffort) : ''].filter(Boolean).join(' · ');
-    return (
-      <Popover
-        label={t('pickers.modelAndEffort')}
-        openSignal={openSignal}
-        onOpen={props.onOpen}
-        align="start"
-        panelClassName="model-control-panel"
-        triggerClassName="wb-foot-btn wb-foot-model"
-        triggerTitle={label || t('statusPanel.model')}
-        triggerLabel={t('pickers.modelAndEffortIs', label || t('statusPanel.model'))}
-        trigger={<span>{label || t('statusPanel.model')}</span>}
-      >
-        {() => (models.length === 0 && efforts.length === 0 ? <p className="member-model-empty">{t('pickers.nothingToChoose')}</p> : <ModelControl {...props} />)}
-      </Popover>
-    );
-  }
   const summary = [modelName(models, model), shownEffort ? (EFFORT_LABELS[shownEffort] ?? shownEffort) : t('pickers.defaultEffort')].filter(Boolean).join(' · ');
   return (
     <Popover
@@ -411,7 +392,6 @@ function ModelLoad({ percent }: { percent: number }) {
   return <span className={`model-inline-load${percent >= 100 ? ' high' : ''}`} title={label} aria-hidden="true">{label}</span>;
 }
 
-/** Which agent a new thread uses. Existing threads show the agent as plain text instead. */
 /** A CLI on PATH that looks like another copy of a known agent, as the picker offers it. */
 export interface DiscoveredAgent {
   id: string;
@@ -432,6 +412,11 @@ interface AgentProps {
   api: Api;
   teams?: import('../api').TeamSummary[];
   agents: AgentInfo[];
+  /**
+   * What the mode the new thread starts in asks of an agent on top of being installed here (a loop
+   * needs one that can carry a goal). An agent without it is not offered either.
+   */
+  supports?: (agent: AgentInfo) => boolean;
   value: string;
   onChange: (id: string) => void;
   /** Signed-in accounts found on this host; picking one links it as a new instance. */
@@ -439,15 +424,40 @@ interface AgentProps {
   onAddAccount?: (account: DiscoveredAccount) => Promise<void>;
 }
 
+/** Whether the new-thread picker offers an agent: it is not hidden from the picker, and this host can start it. */
+export function agentOffered(agent: AgentInfo): boolean {
+  return !agent.hidden && agent.available === true;
+}
+
+/**
+ * The agents the new-thread picker offers, in catalog order: those this host can start and that
+ * the mode the thread starts in can use (`supports`, where it has a say). An uninstalled or
+ * otherwise unavailable instance is left out of the list altogether, not listed as a greyed row:
+ * the picker shows what can be used, and the agent settings say why the rest cannot.
+ */
+export function offeredAgents(agents: AgentInfo[], supports?: (agent: AgentInfo) => boolean): AgentInfo[] {
+  return agents.filter((a) => agentOffered(a) && (!supports || supports(a)));
+}
+
+/**
+ * The agent a new thread starts with: the chosen one while the picker still offers it, else the
+ * first one it offers, so a choice this host has lost (an uninstalled CLI, an agent the mode
+ * cannot use) never reaches the hub as an agent id. Empty when nothing is offered.
+ */
+export function offeredAgent(agents: AgentInfo[], value: string, supports?: (agent: AgentInfo) => boolean): string {
+  const offered = offeredAgents(agents, supports);
+  return offered.some((a) => a.id === value) ? value : offered[0]?.id ?? '';
+}
+
 /**
  * Agents grouped the way the picker shows them: instances of one adapter belong together, and a
  * group with several of them folds into one row that opens to the accounts. An agent whose
- * adapter is not told stands as a group of its own, the way it always listed.
+ * adapter is not told stands as a group of its own, the way it always listed. Only offered agents
+ * are grouped, so a group with none of them is not shown at all.
  */
-export function agentGroups(agents: AgentInfo[]): AgentInfo[][] {
+export function agentGroups(agents: AgentInfo[], supports?: (agent: AgentInfo) => boolean): AgentInfo[][] {
   const groups = new Map<string, AgentInfo[]>();
-  for (const a of agents) {
-    if (a.hidden) continue;
+  for (const a of offeredAgents(agents, supports)) {
     const key = a.adapter ?? `_${a.id}`;
     groups.set(key, [...(groups.get(key) ?? []), a]);
   }
@@ -461,31 +471,26 @@ function groupLabel(group: AgentInfo[]): string {
 }
 
 /**
- * One agent or account in the picker. The quota sits beside the select button, not inside it,
- * so opening the quota details never picks the account.
+ * One offered agent or account in the picker: every row here can be picked. The quota sits beside
+ * the select button, not inside it, so opening the quota details never picks the account.
  */
 function AgentRow({ api, agent, marks, checked, hint, onPick }: {
   api: Api; agent: AgentInfo; marks: boolean; checked: boolean; hint?: string; onPick: () => void;
 }) {
-  const quota = agent.available && agent.capabilities.quota;
+  const quota = agent.capabilities.quota;
   return (
-    <div className={`agent-picker-row${marks ? ' has-mark' : ''}${agent.available ? '' : ' disabled'}`} role="none">
+    <div className={`agent-picker-row${marks ? ' has-mark' : ''}`} role="none">
       <button
         type="button"
         role="menuitemradio"
         aria-checked={checked}
         className="pop-item compact agent-picker-item"
-        disabled={!agent.available}
         onClick={onPick}
       >
         {marks && <span className="pop-item-icon">{agent.icon && <AgentMark path={agent.icon} size={16} />}</span>}
         <span className="pop-item-text">
           <span className="pop-item-label">{agent.label}</span>
-          {hint ? (
-            <span className="pop-item-hint">{hint}</span>
-          ) : (
-            !agent.available && <span className="pop-item-hint">{t('pickers.notFound')}</span>
-          )}
+          {hint && <span className="pop-item-hint">{hint}</span>}
         </span>
         <span className="pop-item-check">{checked && <IconCheck size={16} />}</span>
       </button>
@@ -494,16 +499,20 @@ function AgentRow({ api, agent, marks, checked, hint, onPick }: {
   );
 }
 
-export function AgentPicker({ api, agents, value, onChange, accounts = [], onAddAccount, teams = [] }: AgentProps) {
-  const current = agents.find((a) => a.id === value && !a.hidden);
+/**
+ * Which agent a new thread uses; existing threads show the agent as plain text instead. The menu
+ * offers only the agents this host can start and the mode can use, and the trigger names the choice
+ * or, while nothing is offered, asks which agent to use.
+ */
+export function AgentPicker(props: AgentProps) {
+  const { agents, supports, value, teams = [] } = props;
+  // Only what this host can start and the mode can use is listed; the rest is not a greyed row.
+  const offered = useMemo(() => offeredAgents(agents, supports), [agents, supports]);
+  const current = offered.find((a) => a.id === value);
   const team = teams.find(t => `team:${t.id}` === value);
   const [adding, setAdding] = useState<string | null>(null);
   /** The group whose accounts are on screen, drilled in from the list of agents. */
   const [openGroup, setOpenGroup] = useState<string | null>(null);
-  const groups = useMemo(() => agentGroups(agents), [agents]);
-  const drilled = groups.find((g) => g.some((a) => a.id === openGroup)) ?? null;
-  // The marks the thread list shows in place of names are introduced here, next to the names.
-  const marks = groups.some((group) => group.some((a) => a.icon));
   return (
     <Popover
       label="Agent"
@@ -517,90 +526,118 @@ export function AgentPicker({ api, agents, value, onChange, accounts = [], onAdd
         </>
       }
     >
-      {(close) =>
-        drilled ? (
-          <>
-            <button type="button" className="pop-back" onClick={() => setOpenGroup(null)}>
-              <IconChevron size={12} /> {groupLabel(drilled)}
-            </button>
-            {drilled.map((a) => (
-              <AgentRow key={a.id} api={api} agent={a} marks={marks} checked={a.id === value} hint={a.account ?? undefined}
-                onPick={() => {
+      {(close) => <AgentPickerMenu {...props} close={close} openGroup={openGroup} onOpenGroup={setOpenGroup} adding={adding} onAdding={setAdding} />}
+    </Popover>
+  );
+}
+
+interface AgentMenuProps extends AgentProps {
+  close: () => void;
+  /** The group whose accounts are on screen, drilled in from the list of agents; null shows the list. */
+  openGroup: string | null;
+  onOpenGroup: (id: string | null) => void;
+  /** The account being linked, while a link is in progress. */
+  adding: string | null;
+  onAdding: (id: string | null) => void;
+}
+
+/**
+ * What the agent menu shows once open: the teams, then the offered agents grouped the way the
+ * picker lists them (several accounts of one adapter fold into a row that opens to them), then the
+ * signed-in accounts that can be linked. An agent this host cannot start, or the mode cannot use,
+ * has no row here at all, and a group left empty by that is not shown either.
+ */
+export function AgentPickerMenu({ api, agents, supports, value, onChange, accounts = [], onAddAccount, teams = [], close, openGroup, onOpenGroup, adding, onAdding }: AgentMenuProps) {
+  const offered = useMemo(() => offeredAgents(agents, supports), [agents, supports]);
+  const groups = useMemo(() => agentGroups(offered), [offered]);
+  const drilled = groups.find((g) => g.some((a) => a.id === openGroup)) ?? null;
+  // The marks the thread list shows in place of names are introduced here, next to the names.
+  const marks = groups.some((group) => group.some((a) => a.icon));
+  if (drilled) {
+    return (
+      <>
+        <button type="button" className="pop-back" onClick={() => onOpenGroup(null)}>
+          <IconChevron size={12} /> {groupLabel(drilled)}
+        </button>
+        {drilled.map((a) => (
+          <AgentRow key={a.id} api={api} agent={a} marks={marks} checked={a.id === value} hint={a.account ?? undefined}
+            onPick={() => {
+              onChange(a.id);
+              onOpenGroup(null);
+              close();
+            }} />
+        ))}
+      </>
+    );
+  }
+  return (
+    <>
+      {teams.length > 0 && <><div className="pop-title">{t('teams.title')}</div>{teams.map(team => <button key={team.id} type="button" className="pop-item compact" role="menuitemradio" aria-checked={value === `team:${team.id}`} onClick={() => { onChange(`team:${team.id}`); close(); }}>{team.name}{value === `team:${team.id}` && <IconCheck size={16} />}</button>)}</>}
+      <div className="pop-title">{t('pickers.whichAgent')}</div>
+      {groups.length === 0 && <p className="member-model-empty">{t('pickers.noAgents')}</p>}
+      {groups.map((group) => {
+        const solo = group.length === 1 ? group[0] : null;
+        if (solo)
+          return (
+            <AgentRow key={solo.id} api={api} agent={solo} marks={marks} checked={solo.id === value}
+              onPick={() => {
+                onChange(solo.id);
+                close();
+              }} />
+          );
+        // Several accounts of one agent: the row stands for the agent, says which account is
+        // in use, and opens to the choice.
+        const active = group.find((a) => a.id === value) ?? group[0];
+        return (
+          <button
+            key={active.id}
+            type="button"
+            className="pop-item compact"
+            onClick={() => onOpenGroup(active.id)}
+          >
+            {marks && <span className="pop-item-icon">{active.icon && <AgentMark path={active.icon} size={16} />}</span>}
+            <span className="pop-item-text">
+              <span className="pop-item-label">{groupLabel(group)}</span>
+              <span className="pop-item-hint">{active.account ?? active.label}</span>
+            </span>
+            <span className="pop-item-check">
+              <IconChevron size={13} />
+            </span>
+          </button>
+        );
+      })}
+      {onAddAccount && accounts.length > 0 && (
+        <>
+          <div className="pop-sep">{t('pickers.accounts')}</div>
+          {accounts.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className="pop-item compact"
+              disabled={adding !== null}
+              onClick={async () => {
+                onAdding(a.id);
+                try {
+                  await onAddAccount(a);
                   onChange(a.id);
-                  setOpenGroup(null);
                   close();
-                }} />
-            ))}
-          </>
-        ) : (
-          <>
-          {teams.length > 0 && <><div className="pop-title">{t('teams.title')}</div>{teams.map(team => <button key={team.id} type="button" className="pop-item compact" role="menuitemradio" aria-checked={value === `team:${team.id}`} onClick={() => { onChange(`team:${team.id}`); close(); }}>{team.name}{value === `team:${team.id}` && <IconCheck size={16} />}</button>)}</>}
-          <div className="pop-title">{t('pickers.whichAgent')}</div>
-          {groups.map((group) => {
-            const solo = group.length === 1 ? group[0] : null;
-            if (solo)
-              return (
-                <AgentRow key={solo.id} api={api} agent={solo} marks={marks} checked={solo.id === value}
-                  onPick={() => {
-                    onChange(solo.id);
-                    close();
-                  }} />
-              );
-            // Several accounts of one agent: the row stands for the agent, says which account is
-            // in use, and opens to the choice.
-            const active = group.find((a) => a.id === value) ?? group[0];
-            return (
-              <button
-                key={active.id}
-                type="button"
-                className="pop-item compact"
-                onClick={() => setOpenGroup(active.id)}
-              >
-                {marks && <span className="pop-item-icon">{active.icon && <AgentMark path={active.icon} size={16} />}</span>}
-                <span className="pop-item-text">
-                  <span className="pop-item-label">{groupLabel(group)}</span>
-                  <span className="pop-item-hint">{active.account ?? active.label}</span>
-                </span>
-                <span className="pop-item-check">
-                  <IconChevron size={13} />
-                </span>
-              </button>
-            );
-          })}
-          {onAddAccount && accounts.length > 0 && (
-            <>
-              <div className="pop-sep">{t('pickers.accounts')}</div>
-              {accounts.map((a) => (
-                <button
-                  key={a.id}
-                  type="button"
-                  className="pop-item compact"
-                  disabled={adding !== null}
-                  onClick={async () => {
-                    setAdding(a.id);
-                    try {
-                      await onAddAccount(a);
-                      onChange(a.id);
-                      close();
-                    } finally {
-                      setAdding(null);
-                    }
-                  }}
-                >
-                  <span className="pop-item-text">
-                    <span className="pop-item-label">{a.email}</span>
-                    <span className="pop-item-hint">{t('pickers.addAccount', a.label)}</span>
-                  </span>
-                  <span className="pop-item-check">
-                    {adding === a.id ? <IconSparkle size={13} /> : <IconPlus size={14} />}
-                  </span>
-                </button>
-              ))}
-            </>
-          )}
+                } finally {
+                  onAdding(null);
+                }
+              }}
+            >
+              <span className="pop-item-text">
+                <span className="pop-item-label">{a.email}</span>
+                <span className="pop-item-hint">{t('pickers.addAccount', a.label)}</span>
+              </span>
+              <span className="pop-item-check">
+                {adding === a.id ? <IconSparkle size={13} /> : <IconPlus size={14} />}
+              </span>
+            </button>
+          ))}
         </>
       )}
-    </Popover>
+    </>
   );
 }
 
@@ -697,7 +734,7 @@ export function UsageMeter({ usage, sample, api, threadId, onCompact, onContext,
         )}
       </div>
     )}
-    {(onCompact || onContext) && (
+    {(onCompact || onContext || api) && (
       <div className="usage-foot">
         {onCompact && <button type="button" className="usage-act context-compact" disabled={compacting || compactDisabled || compactQueued}
           onClick={async () => {

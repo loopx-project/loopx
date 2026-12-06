@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loochat-icon.png" alt="LoopX：浅色圆角底上的蓝紫渐变无限循环轨道标志" width="160" />
+  <img src="packages/web/public/loochat-icon.png" alt="LoopX：纯白圆角底上的 3D 莫比乌斯 ∞ 立体蓝环标志" width="160" />
 </p>
 
 <h1 align="center">LooChat</h1>
