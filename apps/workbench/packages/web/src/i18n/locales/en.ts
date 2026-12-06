@@ -3850,6 +3850,8 @@ export const en: Messages = {
   'sidebar.statusRunningShort': 'Running',
   'sidebar.modeChat': 'Chat',
   'sidebar.modeLoop': 'loop',
+  'sidebar.emptyLoop': 'No loops yet. Start one from the New menu above.',
+  'sidebar.emptyLoopPhone': 'No loops yet. Tap “New” above to start one.',
   'rail.label': 'Context rail',
   'rail.expand': 'Show tools',
   'rail.collapse': 'Hide tools',

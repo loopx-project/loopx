@@ -7,7 +7,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
@@ -67,6 +67,8 @@ interface Props {
   /** Starts a new LoopX Goal main conversation. */
   onNewMain?: () => void;
   mainDraftActive?: boolean;
+  /** One-shot draft navigation intent from shared App entrypoints (Command Palette, topbar, shortcuts). */
+  draftNav?: { seq: number; kind: SidebarTabKind } | null;
   /** Starts a new thread with a directory or section pre-filled, from a group's "+". */
   onNewIn: (opts: { cwd?: string; sectionId?: string; scratch?: boolean }) => void;
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
@@ -171,6 +173,7 @@ export function Sidebar({
   onNew,
   onNewMain,
   mainDraftActive = false,
+  draftNav = null,
   onNewIn,
   onThreadMenu,
   onSectionMenu,
@@ -241,12 +244,12 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
-  const [kindFilter, setKindFilter] = useState<SidebarKindFilter>(() => {
+  const [storedKind, setStoredKind] = useState<SidebarTabKind | null>(() => {
     try {
       const saved = localStorage.getItem(`${storagePrefix}.kindFilter`);
-      return saved === 'main' || saved === 'ordinary' ? saved : 'all';
+      return saved === 'main' || saved === 'ordinary' ? saved : null;
     } catch {
-      return 'all';
+      return null;
     }
   });
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
@@ -254,8 +257,8 @@ export function Sidebar({
   // on ask: a conversation just talked with must not be torn apart across a dozen folder headings.
   // The choice sticks per device; "by time" is where every device starts.
   const [byActivity, setByActivity] = useStoredFlag(`${storagePrefix}.activity`, true);
-  const chooseKindFilter = (next: SidebarKindFilter) => {
-    setKindFilter(next);
+  const chooseKindFilter = (next: SidebarTabKind) => {
+    setStoredKind(next);
     try { localStorage.setItem(`${storagePrefix}.kindFilter`, next); } catch { /* ignore storage errors */ }
   };
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -264,7 +267,61 @@ export function Sidebar({
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
   const everyRow = merged ? threads : withExternalSessions(threads, external);
-  const kindFilteredRows = filterThreadsByKind(everyRow, kindFilter);
+  const mergedForksByHost = merged ? new Map(merged.map((s) => [s.hostId, forkGroupsByRoot(s.threads)])) : null;
+  const mergedMembersByHost = merged ? new Map(merged.map((s) => [s.hostId, teamMembersByRoot(s.threads)])) : null;
+  const candidateRows = merged ? merged.flatMap((s) => ownRows(s.threads)) : everyRow;
+  const selectedKind: SidebarTabKind | null = merged
+    ? (() => {
+        for (const source of merged) {
+          const hit = threadSidebarKind(selectedId, ownRows(source.threads), {
+            forks: mergedForksByHost?.get(source.hostId),
+            members: mergedMembersByHost?.get(source.hostId),
+          });
+          if (hit) return hit;
+        }
+        return null;
+      })()
+    : threadSidebarKind(selectedId, everyRow, { forks, members, dispatchedChildren });
+  const syncedDraftSeqRef = useRef<number>(0);
+  const pendingDraftKind: SidebarTabKind | null =
+    draftNav && draftNav.seq !== syncedDraftSeqRef.current ? draftNav.kind : null;
+  const effectiveKind = pendingDraftKind ?? resolveSidebarTabKind({
+    stored: storedKind,
+    mainDraftActive,
+    selectedKind,
+    rows: candidateRows,
+  });
+  const syncedSelectedIdRef = useRef<string | null>(selectedKind !== null ? selectedId : null);
+  const prevMainDraftRef = useRef<boolean>(mainDraftActive);
+  useEffect(() => {
+    if (draftNav && draftNav.seq !== syncedDraftSeqRef.current) {
+      syncedDraftSeqRef.current = draftNav.seq;
+      chooseKindFilter(draftNav.kind);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftNav?.seq, draftNav?.kind]);
+  useEffect(() => {
+    if (mainDraftActive && !prevMainDraftRef.current) {
+      chooseKindFilter('main');
+    }
+    prevMainDraftRef.current = mainDraftActive;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mainDraftActive]);
+  useEffect(() => {
+    if (!selectedId) {
+      syncedSelectedIdRef.current = null;
+      return;
+    }
+    if (syncedSelectedIdRef.current === selectedId || selectedKind === null) return;
+    syncedSelectedIdRef.current = selectedId;
+    if (selectedKind !== effectiveKind) {
+      chooseKindFilter(selectedKind);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, selectedKind, effectiveKind]);
+  // While searching, the tab/workspace bar is hidden, so search spans both Chat and loop across workspaces.
+  const activeKindFilter: SidebarKindFilter = search.trim() ? 'all' : effectiveKind;
+  const kindFilteredRows = filterThreadsByKind(everyRow, activeKindFilter);
   // Compact workspace chips: the project roots in the list, real projects first, so one row
   // can show the few that matter and fold the rest into a menu.
   const workspaceChips = merged ? [] : buildWorkspaceChips(kindFilteredRows, {
@@ -274,7 +331,7 @@ export function Sidebar({
     members,
     forks,
   });
-  const activeWsFilter = workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
+  const activeWsFilter = !search.trim() && workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
   // Two folders fit beside "All" when the row also carries the overflow button; a third when it does not.
   const wsHasMore = workspaceChips.length > 3;
   const wsSlots = wsHasMore ? 2 : 3;
@@ -284,18 +341,16 @@ export function Sidebar({
   const withExternal = activeWsFilter
     ? kindFilteredRows.filter((thread) => !thread.scratch && (projectDir(thread).real || projectDir(thread).cwd).replace(/\/+$/, '') === activeWsFilter)
     : kindFilteredRows;
-  const mergedForksByHost = merged ? new Map(merged.map((s) => [s.hostId, forkGroupsByRoot(s.threads)])) : null;
-  const mergedMembersByHost = merged ? new Map(merged.map((s) => [s.hostId, teamMembersByRoot(s.threads)])) : null;
   const filteredMerged = merged
     ? merged.map((source) => {
-        if (kindFilter === 'all') return source;
-        const keptRoots = new Set(filterThreadsByKind(ownRows(source.threads), kindFilter).map((item) => item.id));
+        if (activeKindFilter === 'all') return source;
+        const keptRoots = new Set(filterThreadsByKind(ownRows(source.threads), activeKindFilter).map((item) => item.id));
         return {
           ...source,
           threads: source.threads.filter((item) =>
             keptRoots.has(item.id) ||
             (item.forkGroup ? keptRoots.has(item.forkGroup) : false) ||
-            (kindFilter !== 'main' && item.coordination ? keptRoots.has(item.coordination.rootId) : false),
+            (activeKindFilter !== 'main' && item.coordination ? keptRoots.has(item.coordination.rootId) : false),
           ),
         };
       })
@@ -783,7 +838,13 @@ export function Sidebar({
 
   const empty = (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
-      {loading ? t('sidebar.loading') : search.trim() ? t('sidebar.noMatch') : compact ? t('sidebar.emptyPhone') : t('sidebar.empty')}
+      {loading
+        ? t('sidebar.loading')
+        : search.trim()
+          ? t('sidebar.noMatch')
+          : effectiveKind === 'main'
+            ? (compact ? t('sidebar.emptyLoopPhone') : t('sidebar.emptyLoop'))
+            : (compact ? t('sidebar.emptyPhone') : t('sidebar.empty'))}
     </p>
   );
 
@@ -879,7 +940,7 @@ export function Sidebar({
             <span className="group-name">{section.name}</span>,
             list,
             <span className="group-head-actions">
-              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
+              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ sectionId: section.id }); }} />
               <button
                 className="row-more"
                 aria-label={t('sidebar.sectionMore', section.name)}
@@ -900,7 +961,7 @@ export function Sidebar({
               {p.key === personalDirectory ? t('personal.private') : p.name}
             </span>,
             p.threads,
-            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
+            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ cwd: p.cwd }); }} />,
           ),
         )}
         {model.scratch.length > 0 &&
@@ -908,7 +969,7 @@ export function Sidebar({
             'scratch',
             <span className="group-name">{t('projects.none')}</span>,
             model.scratch,
-            <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+            <GroupAdd label={t('sidebar.newScratch')} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ scratch: true }); }} />,
           )}
       </>
     );
@@ -1050,6 +1111,7 @@ export function Sidebar({
                   }}
                   onClick={(e) => {
                     if (!onNewMain) {
+                      chooseKindFilter('ordinary');
                       onNew();
                       return;
                     }
@@ -1073,8 +1135,8 @@ export function Sidebar({
                 y={newMenu[1]}
                 corner="top-right"
                 items={[
-                  { id: 'new-loop', label: t('sidebar.newMain'), icon: LooMark, onSelect: onNewMain },
-                  { id: 'new-thread', label: t('sidebar.newThread'), icon: IconEdit, onSelect: onNew },
+                  { id: 'new-loop', label: t('sidebar.newMain'), icon: LooMark, onSelect: () => { chooseKindFilter('main'); onNewMain(); } },
+                  { id: 'new-thread', label: t('sidebar.newThread'), icon: IconEdit, onSelect: () => { chooseKindFilter('ordinary'); onNew(); } },
                 ]}
                 onClose={() => setNewMenu(null)}
               />
@@ -1092,19 +1154,19 @@ export function Sidebar({
             <div className="sidebar-segment" role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
               <button
                 type="button"
-                className={`sidebar-seg-btn${kindFilter !== 'main' ? ' active' : ''}`}
+                className={`sidebar-seg-btn${effectiveKind === 'ordinary' ? ' active' : ''}`}
                 data-testid="sidebar-seg-chat"
-                aria-pressed={kindFilter !== 'main'}
-                onClick={() => chooseKindFilter('all')}
+                aria-pressed={effectiveKind === 'ordinary'}
+                onClick={() => chooseKindFilter('ordinary')}
               >
                 <span>{t('sidebar.modeChat')}</span>
               </button>
               <button
                 type="button"
-                className={`sidebar-seg-btn${kindFilter === 'main' ? ' active' : ''}`}
+                className={`sidebar-seg-btn${effectiveKind === 'main' ? ' active' : ''}`}
                 data-testid="sidebar-seg-loop"
-                aria-pressed={kindFilter === 'main'}
-                onClick={() => chooseKindFilter(kindFilter === 'main' ? 'all' : 'main')}
+                aria-pressed={effectiveKind === 'main'}
+                onClick={() => chooseKindFilter('main')}
               >
                 <span>{t('sidebar.modeLoop')}</span>
               </button>
