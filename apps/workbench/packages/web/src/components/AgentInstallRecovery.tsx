@@ -13,12 +13,21 @@ export function AgentInstallRecovery({ guide, prepared, canSend, onFill, onRetry
 }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
-  const prompt = t('agentInstall.prompt', guide.name, guide.install, guide.verify);
+  const configured = 'configuredExecutable' in guide;
+  const prompt = configured
+    ? t('agentInstall.configuredPrompt', JSON.stringify(guide.configuredExecutable))
+    : t('agentInstall.prompt', guide.name, guide.install, guide.verify);
+  const initialDescription = configured ? 'agentInstall.configuredHistory' : 'agentInstall.history';
+  const draftDescription = configured
+    ? 'agentInstall.recoveryPrepared'
+    : canSend ? 'agentInstall.prepared' : 'agentInstall.noAgent';
   const retry = async () => {
     setBusy(true);
     setStatus('');
     try {
-      if (!await onRetry()) setStatus(t('agentInstall.stillMissing', guide.name));
+      if (!await onRetry()) setStatus(configured
+        ? t('agentInstall.configuredStillMissing')
+        : t('agentInstall.stillMissing', guide.name));
     } catch {
       setStatus(t('agentInstall.checkFailed'));
     } finally {
@@ -27,25 +36,24 @@ export function AgentInstallRecovery({ guide, prepared, canSend, onFill, onRetry
   };
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(`${guide.install}\n${guide.verify}`);
-      setStatus(t('agentInstall.copied'));
+      await navigator.clipboard.writeText(configured ? prompt : `${guide.install}\n${guide.verify}`);
+      setStatus(t(configured ? 'agentInstall.recoveryCopied' : 'agentInstall.copied'));
     } catch {
-      setStatus(t('agentInstall.copyFailed'));
+      setStatus(t(configured ? 'agentInstall.recoveryCopyFailed' : 'agentInstall.copyFailed'));
     }
   };
   return <section className="agent-login-recovery agent-install-recovery">
     <div className="agent-login-required">
       <div role="status">
-        <strong>{t('agentInstall.missing', guide.name)}</strong>
-        <div className="muted">{t(prepared
-          ? canSend ? 'agentInstall.prepared' : 'agentInstall.noAgent'
-          : 'agentInstall.history')}</div>
+        <strong>{configured ? t('agentInstall.configuredMissing') : t('agentInstall.missing', guide.name)}</strong>
+        {configured && <code className="agent-install-executable">{guide.configuredExecutable}</code>}
+        <div className="muted">{t(prepared ? draftDescription : initialDescription)}</div>
       </div>
       <div className="agent-install-actions">
         {!prepared && <button type="button" className="ghost" onClick={() => onFill(prompt)}>{t('agentInstall.fill')}</button>}
-        {prepared && !canSend && <button type="button" className="ghost" onClick={() => void copy()}>{t('agentInstall.copy')}</button>}
+        {prepared && !canSend && <button type="button" className="ghost" onClick={() => void copy()}>{t(configured ? 'agentInstall.copyRecovery' : 'agentInstall.copy')}</button>}
         <button type="button" className="ghost" disabled={busy} onClick={() => void retry()}>{t(busy ? 'agentInstall.checking' : 'agentInstall.recheck')}</button>
-        <a href={guide.docs} target="_blank" rel="noreferrer">{t('agentInstall.guide')}</a>
+        {!configured && <a href={guide.docs} target="_blank" rel="noreferrer">{t('agentInstall.guide')}</a>}
       </div>
     </div>
     {status && <div className="agent-install-status muted" role="status">{status}</div>}

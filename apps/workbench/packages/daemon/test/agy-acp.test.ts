@@ -17,7 +17,7 @@ test('agy model lookup distinguishes a missing CLI and recovers when the binary 
     const bin = join(root, 'agy');
     const adapter = new AgyAdapter([bin, fixture]);
     assert.equal(await adapter.available(), false);
-    assert.equal(adapter.capabilities.cliInstall.verify, 'agy --version');
+    assert.deepEqual(adapter.capabilities.cliInstall, { name: 'agy', configuredExecutable: bin });
     await assert.rejects(adapter.models(),
       error => error instanceof HttpError && error.status === 409 && error.details?.code === 'agent_cli_missing');
     symlinkSync(process.execPath, bin, 'file');

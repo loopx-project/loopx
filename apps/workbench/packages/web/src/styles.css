@@ -15792,6 +15792,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .agent-login-required button { flex: none; }
 .agent-login-recovery .agent-login-panel { margin: 8px 0 0; }
 .agent-install-recovery .agent-login-required { flex-wrap: wrap; }
+.agent-install-recovery [role="status"] { min-width: 0; }
+.agent-install-executable { display: block; overflow-wrap: anywhere; }
 .agent-install-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .agent-install-status { margin: 4px 14px 0; }
 

@@ -334,6 +334,10 @@ export interface StreamBridgeCapability {
   temporaryMegabytes: number;
 }
 
+export type CliInstallGuide =
+  | { name: string; install: string; verify: string; docs: string }
+  | { name: string; configuredExecutable: string };
+
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
@@ -361,7 +365,7 @@ export interface AgentAdapter {
     /** False when the native CLI has no model catalog; keep its defaults without a picker. */
     modelCatalog?: boolean;
     /** Installation guidance for the machine that owns the adapter. Commands are presentation only. */
-    cliInstall?: { name: string; install: string; verify: string; docs: string };
+    cliInstall?: CliInstallGuide;
     /** User-controlled experimental streaming bridge, not a native protocol capability. */
     streamBridge?: StreamBridgeCapability;
     resume: boolean;

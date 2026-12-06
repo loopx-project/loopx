@@ -1,4 +1,4 @@
-import type { WorkMode } from './types.js';
+import type { CliInstallGuide, WorkMode } from './types.js';
 import { AcpAdapter, type AcpSession } from './acp.js';
 import type { UsageSample } from '../telemetry.js';
 import { isCompaction } from './compaction.js';
@@ -321,6 +321,16 @@ export const AGY_METADATA = {
 
 const windows = process.platform === 'win32';
 
+function agyCliInstallGuide(bin = 'agy'): CliInstallGuide {
+  if (bin !== 'agy') return { name: 'agy', configuredExecutable: bin };
+  return {
+    name: 'agy',
+    install: windows ? 'irm https://antigravity.google/cli/install.ps1 | iex' : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    verify: 'agy --version',
+    docs: 'https://antigravity.google/docs/cli-getting-started',
+  };
+}
+
 /** A running daemon can discover a fresh default installation without a shell or daemon restart. */
 function agyEnvironment(bin: string, env: Record<string, string>): Record<string, string> {
   const account = env.HOME && env.XDG_CONFIG_HOME ? withHostGitEnv(env) : env;
@@ -342,12 +352,7 @@ export class AgyAdapter extends AcpAdapter {
   readonly icon = AGY_METADATA.icon;
   readonly capabilities = {
     workModes: ['execute', 'plan'] as const,
-    cliInstall: {
-      name: 'agy',
-      install: windows ? 'irm https://antigravity.google/cli/install.ps1 | iex' : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
-      verify: 'agy --version',
-      docs: 'https://antigravity.google/docs/cli-getting-started',
-    },
+    cliInstall: agyCliInstallGuide(),
     goal: { controls: [] as const, actions: ['set'] as const },
     coordination: true,
     resume: true,
@@ -381,6 +386,7 @@ export class AgyAdapter extends AcpAdapter {
     env: Record<string, string> = {},
   ) {
     super([...cliCommand, 'acp'], agyEnvironment(cliCommand[0], env));
+    if (cliCommand[0] !== 'agy') this.capabilities.cliInstall = agyCliInstallGuide(cliCommand[0]);
     const configuredIdle = Number(env.LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS ?? env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
     this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
   }
