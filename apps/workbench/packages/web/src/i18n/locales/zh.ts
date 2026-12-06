@@ -3855,6 +3855,7 @@ export const zh = {
   'sidebar.statusRunningShort': '运行中',
   'sidebar.modeChat': '对话',
   'sidebar.modeLoop': 'loop',
+  'sidebar.modeSteward': '管家',
   'rail.label': '上下文工具栏',
   'rail.expand': '展开工具栏',
   'rail.collapse': '收起工具栏',

@@ -3853,6 +3853,7 @@ export const ja: Messages = {
   'sidebar.statusRunningShort': '実行中',
   'sidebar.modeChat': '会話',
   'sidebar.modeLoop': 'loop',
+  'sidebar.modeSteward': '管家',
   'rail.label': 'コンテキストバー',
   'rail.expand': 'ツールバーを展開',
   'rail.collapse': 'ツールバーを折りたたむ',

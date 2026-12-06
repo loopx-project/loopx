@@ -3857,6 +3857,7 @@ export const en: Messages = {
   'sidebar.statusRunningShort': 'Running',
   'sidebar.modeChat': 'Chat',
   'sidebar.modeLoop': 'loop',
+  'sidebar.modeSteward': 'Steward',
   'rail.label': 'Context rail',
   'rail.expand': 'Show tools',
   'rail.collapse': 'Hide tools',

@@ -560,6 +560,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  padding-right: 10px;
+}
+.steward-tray-with-action > .steward-tray-row {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+.steward-tray-with-action > .steward-tray-stop {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .steward-tray-stop {
   padding: 3px 8px;
