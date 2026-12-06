@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, overload
 
 from ...chat_manager import MANAGER_AGENT_OBJECTIVE
 from ...control_plane.collaboration import conversation_reply_context
+from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from .manager_routing import (
     canonical_topic_event as _canonical_topic_event,
@@ -45,6 +46,7 @@ from .event_inbox import (
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
+    is_lark_event_inbox_queued,
     mark_lark_event_inbox_bot_loop_guarded,
     promote_lark_event_inbox_co_addressed_item,
 )
@@ -380,43 +382,44 @@ def poll_lark_goal_topic_profile_once(
     replied_count = 0
     event_statuses: list[str] = []
     event_reasons: list[str | None] = []
-    for event in events:
-        if _native_profile_event(snapshot, profile, event):
-            private_result = (
-                private_admitter(profile, dict(event))
-                if private_admitter
-                else {"status": "private_admission_unavailable"}
-            )
-            event_statuses.append(_str_field(private_result, "status", "unknown"))
-            event_reasons.append(None)
-            continue
-        scoped, rejection = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
-        if scoped is None:
-            event_statuses.append(rejection)
-            event_reasons.append(None)
-            continue
-        target_payload, binding_payloads, routed_event = scoped
-        peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
-        try:
-            # Persist the raw provider event, never the root inferred only for binding lookup.
-            decision = decide_lark_topic_event(
-                target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,
-                runtime_root=runtime_root, **({"peer_worker_identities": peers} if peers else {}),
-            )
-            event_result = _dispatch_topic_decision(
-                target_payload=target_payload, decision=decision, event=event,
-                runtime_root=runtime_root, goal_contexts=goal_contexts, answer=answer,
-                reply_runner=reply_runner, provider_runner=provider_runner,
-                proposal_deliverer=proposal_deliverer, mention_capture=mention_capture,
-                live_turn_capture=live_turn_capture,
-            )
-        except Exception:
-            event_statuses.append("processing_failed")
-            event_reasons.append(None)
-            continue
-        event_statuses.append(_str_field(event_result, "status", "unknown"))
-        event_reasons.append(_str_field(event_result, "reason") or None)
-        replied_count += int(event_result.get("status") == "replied_and_acknowledged")
+    with effect_runtime_request_scope():
+        for event in events:
+            if _native_profile_event(snapshot, profile, event):
+                private_result = (
+                    private_admitter(profile, dict(event))
+                    if private_admitter
+                    else {"status": "private_admission_unavailable"}
+                )
+                event_statuses.append(_str_field(private_result, "status", "unknown"))
+                event_reasons.append(None)
+                continue
+            scoped, rejection = _profile_event_route(profile=profile, snapshot=snapshot, event=event)
+            if scoped is None:
+                event_statuses.append(rejection)
+                event_reasons.append(None)
+                continue
+            target_payload, binding_payloads, routed_event = scoped
+            peers = _group_peer_worker_identities(snapshot, profile=profile, event=event)
+            try:
+                # Persist the raw provider event, never the root inferred only for binding lookup.
+                decision = decide_lark_topic_event(
+                    target_payload=target_payload, binding_payloads=binding_payloads, event=routed_event,
+                    runtime_root=runtime_root, **({"peer_worker_identities": peers} if peers else {}),
+                )
+                event_result = _dispatch_topic_decision(
+                    target_payload=target_payload, decision=decision, event=event,
+                    runtime_root=runtime_root, goal_contexts=goal_contexts, answer=answer,
+                    reply_runner=reply_runner, provider_runner=provider_runner,
+                    proposal_deliverer=proposal_deliverer, mention_capture=mention_capture,
+                    live_turn_capture=live_turn_capture,
+                )
+            except Exception:
+                event_statuses.append("processing_failed")
+                event_reasons.append(None)
+                continue
+            event_statuses.append(_str_field(event_result, "status", "unknown"))
+            event_reasons.append(_str_field(event_result, "reason") or None)
+            replied_count += int(event_result.get("status") == "replied_and_acknowledged")
     return {
         "ok": True, "status": "polled", "event_count": len(events), "replied_count": replied_count,
         "event_statuses": event_statuses, "event_reasons": event_reasons,
@@ -1023,16 +1026,17 @@ def process_lark_goal_topic_event(
 ) -> dict[str, object]:
     """Process one provider event against its supplied Goal bindings."""
 
-    decision = decide_lark_topic_event(
-        target_payload=target_payload, binding_payloads=binding_payloads,
-        event=event, runtime_root=runtime_root,
-        **({"peer_worker_identities": peer_worker_identities} if peer_worker_identities else {}),
-    )
-    return _dispatch_topic_decision(
-        target_payload=target_payload, decision=decision, event=event, runtime_root=runtime_root,
-        goal_contexts=goal_contexts, answer=answer, reply_runner=reply_runner, provider_runner=provider_runner,
-        proposal_deliverer=proposal_deliverer, mention_capture=mention_capture, live_turn_capture=live_turn_capture,
-    )
+    with effect_runtime_request_scope():
+        decision = decide_lark_topic_event(
+            target_payload=target_payload, binding_payloads=binding_payloads,
+            event=event, runtime_root=runtime_root,
+            **({"peer_worker_identities": peer_worker_identities} if peer_worker_identities else {}),
+        )
+        return _dispatch_topic_decision(
+            target_payload=target_payload, decision=decision, event=event, runtime_root=runtime_root,
+            goal_contexts=goal_contexts, answer=answer, reply_runner=reply_runner, provider_runner=provider_runner,
+            proposal_deliverer=proposal_deliverer, mention_capture=mention_capture, live_turn_capture=live_turn_capture,
+        )
 
 
 def _dispatch_topic_decision(
@@ -1199,6 +1203,19 @@ def _process_lark_goal_topic_event(
                 "status": "already_acknowledged",
                 "goal_id": goal_id,
                 "inbox_config_ref": config_ref,
+            }
+        # An async_inbox message already admitted into the inbox awaiting drain
+        # must stay queued across redeliveries even if guard decision history evicts it.
+        if ingress_mode == "async_inbox" and is_lark_event_inbox_queued(
+            project=root, config_path=config_path, message_id=source_message_id
+        ):
+            return {
+                "ok": True,
+                "status": "queued_for_agent",
+                "goal_id": goal_id,
+                "agent_id": route.get("agent_id"),
+                "inbox_config_ref": config_ref,
+                **({"reason": "async_inbox_requires_bound_session"} if route.get("native_mention") else {}),
             }
         loop_guard = _evaluate_lark_bot_loop_guard(
             shared_runtime_root,
