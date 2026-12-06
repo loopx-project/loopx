@@ -17,7 +17,6 @@ from .receipt import CleanupStatus, Receipt, Stage, ToolStage
 
 _MAX_RECEIPT_BYTES = 1_048_576
 _MAX_CANDIDATE_BYTES = 256_000
-MAX_LOOKUP_REQUEST_BYTES = 256_000
 _TURN_KEY = re.compile(r"sha256:[0-9a-f]{64}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -39,19 +38,13 @@ def _reject_constant(_token: str) -> None:
     raise ValueError("non-finite JSON constant")
 
 
-def _decode_object(raw: bytes) -> dict[str, Any]:
+def decode_strict_json_object(text: str) -> dict[str, Any]:
     data = json.loads(
-        raw.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_reject_constant,
+        text, object_pairs_hook=_json_object, parse_constant=_reject_constant,
     )
     if not isinstance(data, dict):
         raise ValueError("expected a JSON object")
     return data
-
-
-def decode_lookup_request(raw: bytes) -> dict[str, Any]:
-    if len(raw) > MAX_LOOKUP_REQUEST_BYTES:
-        raise ValueError("lookup request exceeds byte limit")
-    return _decode_object(raw)
 
 
 def _open_regular_receipt(path: Path) -> int:
@@ -77,7 +70,7 @@ def _read_snapshot(path: Path) -> dict[str, Any]:
         raw = source.read(_MAX_RECEIPT_BYTES + 1)
     if len(raw) > _MAX_RECEIPT_BYTES:
         raise ValueError("receipt exceeds size limit")
-    data = _decode_object(raw)
+    data = decode_strict_json_object(raw.decode("utf-8"))
     if data.get("schema_version") != "loopx_ark_turn_receipt_v0":
         raise ValueError("invalid receipt schema")
     return data

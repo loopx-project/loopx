@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from loopx.control_plane.turn_driver.host_candidate import complete_host_input
@@ -235,6 +236,40 @@ def test_lookup_returns_receipt_written_by_real_adapter(tmp_path, monkeypatch):
     assert snapshot(cfg.state_dir) == before
 
 
+@pytest.mark.parametrize("character", ["x", "界"], ids=["ascii", "multibyte"])
+def test_cli_execution_and_lookup_share_request_budget(tmp_path, monkeypatch, character):
+    monkeypatch.setenv("ARK_API_KEY", "public-fixture")
+    cfg = config(tmp_path, tools=False)
+    req = request()
+    req["extra"] = character * 90_000
+    payload = json.dumps(req, ensure_ascii=False)
+    assert len(payload) < 256_000
+    assert (len(payload.encode("utf-8")) > 256_000) == (character != "x")
+    command = profile_argv(tmp_path, cfg)
+    provider = Provider([])
+    volc = cli.AsyncArk.volc
+
+    def connect(**options):
+        return volc(**options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)))
+
+    monkeypatch.setattr(cli.AsyncArk, "volc", connect)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(payload.encode("utf-8")), encoding="utf-8"))
+    candidate = asyncio.run(cli.execute(cli.parser().parse_args(command[3:])))
+    receipt = Receipt(cfg.state_dir, req["turn_key"])
+    receipt.read()
+    assert receipt.data["stage"] == "finished"
+    before = snapshot(cfg.state_dir)
+    monkeypatch.delenv("ARK_API_KEY")
+
+    completed = subprocess.run(
+        [*command, "--read-result-turn-key", req["turn_key"]],
+        input=payload.encode("utf-8"), capture_output=True, timeout=15,
+    )
+    assert completed.returncode == 0, completed.stdout
+    assert json.loads(completed.stdout) == {"ok": True, "candidate": candidate}
+    assert snapshot(cfg.state_dir) == before
+
+
 @pytest.mark.parametrize("malformed", ["", None, 42])
 def test_python_lookup_rejects_malformed_key(saved, malformed):
     cfg, req, _ = saved
@@ -248,7 +283,7 @@ def test_python_lookup_rejects_nonfinite_request(saved, number):
     assert lookup_result(cfg, req["turn_key"], req) == {"ok": False, "reason": "host_receipt_invalid_request"}
 
 
-@pytest.mark.parametrize("case", ["empty", "malformed", "duplicate", "nan", "infinity", "overflow", "utf8_oversize"])
+@pytest.mark.parametrize("case", ["empty", "malformed", "duplicate", "nan", "infinity", "overflow", "oversize"])
 def test_cli_lookup_rejects_invalid_stdin(saved, tmp_path, case):
     cfg, req, _ = saved
     valid = json.dumps(req, ensure_ascii=False)
@@ -259,7 +294,7 @@ def test_cli_lookup_rejects_invalid_stdin(saved, tmp_path, case):
         "nan": '{"extra":NaN,' + valid[1:],
         "infinity": '{"extra":Infinity,' + valid[1:],
         "overflow": '{"extra":1e400,' + valid[1:],
-        "utf8_oversize": '{"extra":"' + "é" * 130_000 + '",' + valid[1:],
+        "oversize": '{"extra":"' + "é" * 256_000 + '",' + valid[1:],
     }[case]
     before = snapshot(cfg.state_dir)
     completed = subprocess.run(

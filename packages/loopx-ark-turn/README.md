@@ -148,9 +148,11 @@ subject to the outer Turn's independent validator on replay.
 ### Read a finished result without contacting Ark
 
 `loopx-ark-turn <same-options> --read-result-turn-key "$TURN_KEY"` reads
-the original Host request as a UTF-8 JSON object on stdin, up to 256,000
-bytes. Duplicate keys and non-finite numbers are refused. Supply the exact request
-from the dispatch record, using the same profile and private receipt store.
+the original Host request as a UTF-8 JSON object on stdin. Execution and lookup
+share a 256,000-character limit and bound stdin to at most four UTF-8 bytes per
+character. Lookup refuses duplicate keys and non-finite numbers. Supply the
+exact request from the dispatch record, using the same profile and private
+receipt store.
 The Python entry point is `loopx_ark_turn.receipt_lookup.lookup_result(config,
 turn_key, request)`. This is a private result read for a trusted caller.
 `--inspect-turn-key` continues to return a summary without the candidate.
