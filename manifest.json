@@ -1,0 +1,51 @@
+{
+  "base": "0b06d8a79aa0becd468d13924eef012106e2f146",
+  "candidate": "edc17509c26bc45a7ee0df08935cacb903cbb26d",
+  "subject": "Workbench Antigravity CLI recovery",
+  "browser": "Ego Lite Chromium",
+  "data": "Disposable built Workbench daemon with synthetic Antigravity desktop transcript and fixture CLI",
+  "actual_install": false,
+  "native_windows_run": false,
+  "captures": {
+    "before-1440.png": {
+      "viewport": [
+        1440,
+        900
+      ],
+      "sha256": "46f2c5784b8a7f1a218f22f2c1cef2a0e7b5e41174f1b37155f05e398070f8fa",
+      "theme": "light"
+    },
+    "after-1440.png": {
+      "viewport": [
+        1440,
+        900
+      ],
+      "sha256": "46424e54bba4620cbdd3f59ea184a48c6c1118eeade78dbc1c891aca8ee0188b",
+      "theme": "light"
+    },
+    "before-390.png": {
+      "viewport": [
+        390,
+        844
+      ],
+      "sha256": "7258a9c42c99f74d2c6bd2745113c757313a74192c695c2aa7320ff4a4ca33ae",
+      "theme": "dark"
+    },
+    "after-390.png": {
+      "viewport": [
+        390,
+        844
+      ],
+      "sha256": "e463757ffadbf95e3e304f7acd8c47e7998839c7b9af0eeeb34ce471d5a69f54",
+      "theme": "dark"
+    },
+    "prepared-390.png": {
+      "viewport": [
+        390,
+        844
+      ],
+      "sha256": "6dec8140135bdf5bf1aa79e3c21389f37b7a22f7064a9d07d8ba431fadaa7197",
+      "theme": "dark"
+    }
+  }
+}
