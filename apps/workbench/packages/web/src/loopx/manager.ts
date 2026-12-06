@@ -1,3 +1,5 @@
+import { mergeManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+
 /**
  * The LoopX steward conversation, on the Python manager service, read through the loochat proxy
  * (`/api/loopx/api/chat/*`). One session per person (context_kind "manager"), turns streamed over
@@ -30,6 +32,8 @@ export interface ManagerTurn {
   state: ManagerTurnState;
   /** Activity step labels in arrival order; the last one may still be running. */
   steps: string[];
+  /** Bounded live-only Core step details; stored history remains authoritative. */
+  workSteps?: ManagerWorkStep[];
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
@@ -245,10 +249,10 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
   switch (event.kind) {
     case 'agent.phase': {
       const label = typeof payload.label === 'string' ? payload.label : '';
-      if (!label) return turn;
+
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
-      const steps = turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label];
-      return { ...turn, steps };
+      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label];
+      return { ...turn, steps, workSteps: mergeManagerWorkStep(turn.workSteps, payload.step) };
     }
     case 'answer.delta': {
       const text = typeof payload.text === 'string' ? payload.text : '';
@@ -258,12 +262,12 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
     case 'turn.completed': {
       const response = payload.response as { message?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
-      return event.kind === 'turn.completed' ? { ...turn, state: 'idle', steps: [], answer } : { ...turn, answer };
+      return event.kind === 'turn.completed' ? { ...turn, state: 'idle', steps: [], workSteps: [], answer } : { ...turn, answer };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', steps: [] };
+      return { ...turn, state: 'idle', steps: [], workSteps: [] };
     case 'turn.failed':
-      return { ...turn, state: 'idle', steps: [], error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', steps: [], workSteps: [], error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
