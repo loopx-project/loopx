@@ -187,6 +187,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/turn_driver/chat_turn_acceptance.ts",
   "control_plane/turn_driver/controller_input.ts",
   "control_plane/turn_driver/turn_journal.ts",
+  "control_plane/turn_driver/turn_journal_query.ts",
   "control_plane/turn_driver/semantic_unit_fold_core.ts",
   "control_plane/work_items/operation_agent_handoff.ts",
   "control_plane/work_items/goal_context_source.ts",
@@ -257,6 +258,11 @@ function digestEnvelope(pattern: string): Envelope | null {
       body = body.slice(spelling.length);
       break;
     }
+  }
+  if (body.startsWith("(?:") && body.endsWith(")")) {
+    body = body.slice(3, -1);
+  } else if (body.startsWith("(") && body.endsWith(")")) {
+    body = body.slice(1, -1);
   }
   const classOnly = /^\[([^\]]*)\]\{64\}$/.exec(body);
   if (classOnly === null) return null;
@@ -708,6 +714,10 @@ test("restating the shape is the same violation in every form the constructor is
     ],
     ["flags assembled from a constant", 'const FLAGS = "u";\nconst CHECK = new RegExp("^[0-9a-f]{64}$", FLAGS);\n'],
     ["union envelope restated", "const CHECK = /^(?:sha256:)?[0-9a-f]{64}$/;\n"],
+    ["capturing group bare digest", "const CHECK = /^([0-9a-f]{64})$/u;\n"],
+    ["non-capturing group bare digest", "const CHECK = /^(?:[0-9a-f]{64})$/;\n"],
+    ["capturing group enveloped digest", "const CHECK = /^sha256:([a-f0-9]{64})$/u;\n"],
+    ["non-capturing group enveloped digest", "const CHECK = /^sha256:(?:[a-f0-9]{64})$/u;\n"],
     [
       "pattern a call cannot fold, but its class is visible",
       'const CHECK = new RegExp(compile("^[0-9a-f]{64}$"));\n',

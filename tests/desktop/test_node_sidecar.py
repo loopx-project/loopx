@@ -367,19 +367,41 @@ class NodeSidecarPropertyTests(unittest.TestCase):
                 sidecar.stage_sidecar(stage_root, target_triple=self.linux_triple, verify_only=True, skip_exec_verify=True, targets=tmap)
 
             # Matching manifest on a broken exec binary: verify_only fails closed, stage_sidecar self-heals!
-            broken_payload = b"#!/bin/sh\nprintf 'v22.22.3\\n'\n"
-            restaged.write_bytes(broken_payload)
-            restaged.chmod(0o755)
-            manifest_path.write_text(
-                json.dumps({**valid_manifest, "binary_sha256": hashlib.sha256(broken_payload).hexdigest()}),
-                encoding="utf-8",
-            )
             native_target = sidecar.detect_host_target(env={})
-            if native_target == self.linux_triple:
+            if native_target in sidecar.NODE_SIDECAR_TARGETS and os.name != "nt":
+                from dataclasses import replace
+
+                native_base_spec = sidecar.NODE_SIDECAR_TARGETS[native_target]
+                native_archive = self.root / f"native-node-{native_target}.tar.gz"
+                native_sha = _build_tar(native_archive, "w:gz", [(native_base_spec.member_relpath, tarfile.REGTYPE, payload)])
+                native_spec = replace(native_base_spec, archive_name=native_archive.name, archive_sha256=native_sha)
+                native_tmap = {**tmap, native_target: native_spec}
+                native_staged = sidecar.stage_sidecar(
+                    stage_root, target_triple=native_target, archive_override=native_archive, skip_exec_verify=False, targets=native_tmap
+                )
+                native_manifest = native_staged.parent / native_spec.manifest_filename
+                native_valid_manifest = json.loads(native_manifest.read_text(encoding="utf-8"))
+                broken_payload = b"#!/bin/sh\nprintf 'v22.22.3\\n'\n"
+                native_staged.write_bytes(broken_payload)
+                native_staged.chmod(0o755)
+                native_manifest.write_text(
+                    json.dumps({**native_valid_manifest, "binary_sha256": hashlib.sha256(broken_payload).hexdigest()}),
+                    encoding="utf-8",
+                )
                 with self.assertRaises(sidecar.SidecarStagingError):
-                    sidecar.stage_sidecar(stage_root, target_triple=self.linux_triple, verify_only=True, skip_exec_verify=False, targets=tmap)
-                healed_exec = sidecar.stage_sidecar(stage_root, target_triple=self.linux_triple, archive_override=archive, skip_exec_verify=False, targets=tmap)
+                    sidecar.stage_sidecar(stage_root, target_triple=native_target, verify_only=True, skip_exec_verify=False, targets=native_tmap)
+                healed_exec = sidecar.stage_sidecar(stage_root, target_triple=native_target, archive_override=native_archive, skip_exec_verify=False, targets=native_tmap)
                 self.assertEqual(healed_exec.read_bytes(), payload)
+
+            # Failed manifest commit rolls back binary_path so no mismatched pair is left on disk.
+            rollback_root = self.root / "rollback-repo"
+            (rollback_root / sidecar.SIDECAR_BINARIES_RELDIR).mkdir(parents=True, exist_ok=True)
+            rollback_manifest = rollback_root / sidecar.SIDECAR_BINARIES_RELDIR / spec.manifest_filename
+            rollback_binary = rollback_root / sidecar.SIDECAR_BINARIES_RELDIR / spec.staged_filename
+            rollback_manifest.mkdir()
+            with self.assertRaises(sidecar.SidecarStagingError):
+                sidecar.stage_sidecar(rollback_root, target_triple=self.linux_triple, archive_override=archive, skip_exec_verify=True, targets=tmap)
+            self.assertFalse(rollback_binary.exists())
 
             # Directory collision at staged target fails cleanly with SidecarStagingError (not raw IsADirectoryError).
             restaged.unlink()

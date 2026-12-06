@@ -767,6 +767,7 @@ def _oar_runtime_from_effect_readiness(
     """Derive OAR runtime readiness from the single Node observation made for Effect."""
     from .control_plane.runtime.node_probe import (
         MINIMUM_NODE_VERSION_TEXT,
+        _parse_node_version,
         is_supported_node_version,
     )
     from .hosts.oar_client import (
@@ -780,8 +781,14 @@ def _oar_runtime_from_effect_readiness(
         raw_detected if isinstance(raw_detected, str) and raw_detected else None
     )
     raw_status = str(typescript_control_plane.get("status") or "")
-    if detected_node_version is not None:
-        if is_supported_node_version(detected_node_version):
+    if raw_status == "probe_failed":
+        node_status = "probe_failed"
+        node_ready = False
+    elif detected_node_version is not None:
+        if _parse_node_version(detected_node_version) is None:
+            node_status = "probe_failed"
+            node_ready = False
+        elif is_supported_node_version(detected_node_version):
             node_status = "ready"
             node_ready = True
         else:
