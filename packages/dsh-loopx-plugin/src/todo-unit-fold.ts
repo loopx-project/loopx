@@ -228,8 +228,16 @@ export interface TodoUnitFoldOutcome {
   readonly anchorPrefixTokens?: number | null | undefined
   readonly coldPrefixRebuilt?: boolean | undefined
   readonly prefixCacheInvalidationReason?: string | null | undefined
+  readonly provider?: string | null | undefined
   readonly modelId?: string | null | undefined
+  readonly servingEngine?: string | null | undefined
+  readonly preFoldProvider?: string | null | undefined
+  readonly preFoldModelId?: string | null | undefined
+  readonly preFoldServingEngine?: string | null | undefined
+  readonly preFoldAssistantEventSeq?: SessionSeq | null | undefined
   readonly prefixStateReuseMode?: TodoUnitModelPrefixStateReuseMode | null | undefined
+  readonly anchorCacheBreakpointPlaced?: boolean | undefined
+  readonly semanticAnchorCheckpoints?: boolean | undefined
   readonly errorObservation: string | null
 }
 
@@ -254,6 +262,11 @@ export interface PostFoldRequestAttribution {
   readonly step?: number | undefined
   readonly provider?: string | null | undefined
   readonly modelId?: string | null | undefined
+  readonly servingEngine?: string | null | undefined
+  readonly preFoldProvider?: string | null | undefined
+  readonly preFoldModelId?: string | null | undefined
+  readonly preFoldServingEngine?: string | null | undefined
+  readonly routeChangedAfterFold?: boolean | undefined
   readonly requestId?: string | null | undefined
 }
 
@@ -291,6 +304,8 @@ export interface RecordedPostFoldCacheTelemetry {
   readonly requestEventSeq: SessionSeq
   readonly turn: number
   readonly step: number
+  readonly preFoldProvider: string | null
+  readonly preFoldModelId: string | null
   readonly provider: string | null
   readonly modelId: string | null
   readonly verification: PostFoldServerCacheVerification
@@ -557,6 +572,39 @@ function inferSessionModelContext(
   return { modelId, provider, thinkingMode }
 }
 
+function inferExecutedPreFoldModelRoute(
+  session: Pick<Session, 'snapshotEvents'>,
+  maxEventSeq?: SessionSeq | undefined,
+): {
+  readonly provider: string | null
+  readonly modelId: string | null
+  readonly assistantEventSeq: SessionSeq | null
+} {
+  const events = session.snapshotEvents()
+  const maxSeqNum = maxEventSeq !== undefined ? Number(maxEventSeq) : Number.MAX_SAFE_INTEGER
+  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+    const ev = events[idx]
+    if (!ev || Number(ev.seq) > maxSeqNum) continue
+    if (ev.type !== 'assistant/message') continue
+    const data = asObj(ev.data)
+    if (data?.interrupted === true) continue
+    const msg = asObj(data?.message)
+    const source = asObj(msg?.source)
+    const provider = typeof source?.provider === 'string' && source.provider.trim().length > 0
+      ? source.provider.trim()
+      : null
+    const modelId = typeof source?.model === 'string' && source.model.trim().length > 0
+      ? source.model.trim()
+      : null
+    return {
+      provider,
+      modelId,
+      assistantEventSeq: ev.seq,
+    }
+  }
+  return { provider: null, modelId: null, assistantEventSeq: null }
+}
+
 export function recordDshTodoUnitAnchor(
   session: Pick<Session, 'surface' | 'deriveMessages'> & {
     readonly id?: unknown
@@ -640,8 +688,16 @@ function buildKeepRawOutcome(
     readonly anchorPrefixTokens?: number | null | undefined
     readonly coldPrefixRebuilt?: boolean | undefined
     readonly prefixCacheInvalidationReason?: string | null | undefined
+    readonly provider?: string | null | undefined
     readonly modelId?: string | null | undefined
+    readonly servingEngine?: string | null | undefined
+    readonly preFoldProvider?: string | null | undefined
+    readonly preFoldModelId?: string | null | undefined
+    readonly preFoldServingEngine?: string | null | undefined
+    readonly preFoldAssistantEventSeq?: SessionSeq | null | undefined
     readonly prefixStateReuseMode?: TodoUnitModelPrefixStateReuseMode | null | undefined
+    readonly anchorCacheBreakpointPlaced?: boolean | undefined
+    readonly semanticAnchorCheckpoints?: boolean | undefined
   },
 ): TodoUnitFoldOutcome {
   return {
@@ -675,8 +731,16 @@ function buildKeepRawOutcome(
     anchorPrefixTokens: extra?.anchorPrefixTokens ?? null,
     coldPrefixRebuilt: extra?.coldPrefixRebuilt ?? false,
     prefixCacheInvalidationReason: extra?.prefixCacheInvalidationReason ?? null,
+    provider: extra?.provider ?? null,
     modelId: extra?.modelId ?? null,
+    servingEngine: extra?.servingEngine ?? null,
+    preFoldProvider: extra?.preFoldProvider ?? null,
+    preFoldModelId: extra?.preFoldModelId ?? null,
+    preFoldServingEngine: extra?.preFoldServingEngine ?? null,
+    preFoldAssistantEventSeq: extra?.preFoldAssistantEventSeq ?? null,
     prefixStateReuseMode: extra?.prefixStateReuseMode ?? null,
+    anchorCacheBreakpointPlaced: extra?.anchorCacheBreakpointPlaced,
+    semanticAnchorCheckpoints: extra?.semanticAnchorCheckpoints,
     errorObservation: status === 'disabled'
       ? null
       : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
@@ -952,6 +1016,7 @@ export function applyTodoUnitFoldAndPrefetch(
     ?? measureSessionPrefixTokens(session, anchor.prefixNodeCount, anchor.prefixSurfaceSeqs)
 
   const inferredModel = inferSessionModelContext(session, endSeq)
+  const executedPreFoldRoute = inferExecutedPreFoldModelRoute(session, endSeq)
   const reqCaps = request.modelCapabilities
   const polCaps = activePolicy.modelCapabilities
   const resolvedModelId =
@@ -986,6 +1051,19 @@ export function applyTodoUnitFoldAndPrefetch(
     intraTurnReasoningKvChain:
       reqCaps?.intraTurnReasoningKvChain ?? polCaps?.intraTurnReasoningKvChain ?? null,
   })
+  const preFoldProvider = executedPreFoldRoute.provider
+  const preFoldModelId = executedPreFoldRoute.modelId
+  const preFoldServingEngine =
+    preFoldProvider !== null && preFoldModelId !== null
+      ? preFoldProvider.toLowerCase() === 'freetoken'
+        ? 'freetoken'
+        : preFoldModelId === resolvedPrefixProfile.model_id
+          ? resolvedPrefixProfile.serving_engine
+          : null
+      : null
+  const stagedRouteSwitched =
+    (preFoldModelId !== null && resolvedPrefixProfile.model_id !== null && preFoldModelId !== resolvedPrefixProfile.model_id)
+    || (preFoldProvider !== null && inferredModel.provider !== undefined && preFoldProvider !== inferredModel.provider)
   const boundaryKind =
     request.boundaryKind
     ?? (request.quiescentBoundary === false ? 'active_hypothesis' : 'todo_settled')
@@ -1017,8 +1095,16 @@ export function applyTodoUnitFoldAndPrefetch(
         anchorPrefixTokens: parentPrefixTokens,
         coldPrefixRebuilt: false,
         prefixCacheInvalidationReason: cacheRetention.invalidationReason,
+        provider: inferredModel.provider ?? null,
         modelId: resolvedPrefixProfile.model_id,
+        servingEngine: resolvedPrefixProfile.serving_engine,
+        preFoldProvider,
+        preFoldModelId,
+        preFoldServingEngine,
+        preFoldAssistantEventSeq: executedPreFoldRoute.assistantEventSeq,
         prefixStateReuseMode: resolvedPrefixProfile.prefix_state_reuse_mode,
+        anchorCacheBreakpointPlaced: resolvedPrefixProfile.anchor_cache_breakpoint_placed,
+        semanticAnchorCheckpoints: resolvedPrefixProfile.semantic_anchor_checkpoints,
       },
     )
   }
@@ -1059,7 +1145,7 @@ export function applyTodoUnitFoldAndPrefetch(
     status: 'committed',
     fallbackReason: null,
     preservesRawState: false,
-    preservesPrefixKv: prefixPreserved && !cacheRetention.coldPrefixRebuilt,
+    preservesPrefixKv: prefixPreserved && !cacheRetention.coldPrefixRebuilt && !stagedRouteSwitched,
     clientPrefixDigestMatched: prefixPreserved,
     todoId: request.todoId,
     turnInstanceId: request.turnInstanceId,
@@ -1084,8 +1170,16 @@ export function applyTodoUnitFoldAndPrefetch(
     anchorPrefixTokens: parentPrefixTokens,
     coldPrefixRebuilt: cacheRetention.coldPrefixRebuilt,
     prefixCacheInvalidationReason: cacheRetention.invalidationReason,
+    provider: inferredModel.provider ?? null,
     modelId: resolvedPrefixProfile.model_id,
+    servingEngine: resolvedPrefixProfile.serving_engine,
+    preFoldProvider,
+    preFoldModelId,
+    preFoldServingEngine,
+    preFoldAssistantEventSeq: executedPreFoldRoute.assistantEventSeq,
     prefixStateReuseMode: resolvedPrefixProfile.prefix_state_reuse_mode,
+    anchorCacheBreakpointPlaced: resolvedPrefixProfile.anchor_cache_breakpoint_placed,
+    semanticAnchorCheckpoints: resolvedPrefixProfile.semantic_anchor_checkpoints,
     errorObservation: null,
   }
 }
@@ -1119,6 +1213,19 @@ function nonNegativeSafeInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
+function cleanNonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+function normalizeServingEngineForRoute(
+  engine: string | null | undefined,
+  provider: string,
+): string | null {
+  const cleaned = cleanNonEmptyString(engine)
+  if (cleaned !== null) return cleaned.toLowerCase()
+  return provider.toLowerCase() === 'freetoken' ? 'freetoken' : null
+}
+
 export function verifyPostFoldServerCacheUsage(
   outcome: Pick<
     TodoUnitFoldOutcome,
@@ -1129,6 +1236,15 @@ export function verifyPostFoldServerCacheUsage(
     readonly anchorSha256?: string | null | undefined
     readonly foldedEventSeq?: SessionSeq | null | undefined
     readonly coldPrefixRebuilt?: boolean | undefined
+    readonly provider?: string | null | undefined
+    readonly modelId?: string | null | undefined
+    readonly servingEngine?: string | null | undefined
+    readonly preFoldProvider?: string | null | undefined
+    readonly preFoldModelId?: string | null | undefined
+    readonly preFoldServingEngine?: string | null | undefined
+    readonly prefixStateReuseMode?: TodoUnitModelPrefixStateReuseMode | null | undefined
+    readonly anchorCacheBreakpointPlaced?: boolean | undefined
+    readonly semanticAnchorCheckpoints?: boolean | undefined
   },
   usage: Record<string, unknown> | null | undefined,
   options: VerifyPostFoldServerCacheOptions,
@@ -1376,7 +1492,64 @@ export function verifyPostFoldServerCacheUsage(
       hitRatio,
     )
   }
-  if (outcome.coldPrefixRebuilt === true) {
+
+  const expectedProvider = cleanNonEmptyString(
+    attr.preFoldProvider ?? outcome.preFoldProvider ?? outcome.provider,
+  )
+  const expectedModelId = cleanNonEmptyString(
+    attr.preFoldModelId ?? outcome.preFoldModelId ?? outcome.modelId,
+  )
+  const observedProvider = cleanNonEmptyString(attr.provider)
+  const observedModelId = cleanNonEmptyString(attr.modelId)
+  if (!expectedProvider || !expectedModelId || !observedProvider || !observedModelId) {
+    return buildUnverified(
+      'missing_model_route_binding',
+      'missing_model_route_binding',
+      cachedTokens,
+      totalInput,
+      sourceField,
+      hitRatio,
+    )
+  }
+
+  const expectedEngine = normalizeServingEngineForRoute(
+    attr.preFoldServingEngine ?? outcome.preFoldServingEngine ?? outcome.servingEngine,
+    expectedProvider,
+  )
+  const observedEngine = attr.servingEngine !== undefined
+    ? normalizeServingEngineForRoute(attr.servingEngine, observedProvider)
+    : expectedProvider === observedProvider && expectedModelId === observedModelId
+      ? expectedEngine
+      : normalizeServingEngineForRoute(undefined, observedProvider)
+
+  if (
+    attr.routeChangedAfterFold === true
+    || expectedProvider !== observedProvider
+    || expectedModelId !== observedModelId
+    || expectedEngine !== observedEngine
+  ) {
+    return buildUnverified(
+      'model_route_changed_after_fold',
+      'model_route_changed_after_fold',
+      cachedTokens,
+      totalInput,
+      sourceField,
+      hitRatio,
+    )
+  }
+
+  const postFoldProfile = resolveSharedModelPrefixStateCapabilities({
+    modelId: observedModelId,
+    servingEngine: observedEngine,
+    prefixStateReuseMode:
+      outcome.modelId === undefined || outcome.modelId === null || outcome.modelId === observedModelId
+        ? (outcome.prefixStateReuseMode ?? null)
+        : null,
+    semanticAnchorCheckpoints: outcome.semanticAnchorCheckpoints ?? null,
+    anchorCacheBreakpointPlaced: outcome.anchorCacheBreakpointPlaced ?? null,
+  })
+  const postFoldRetention = evaluateSpanFoldPrefixCacheRetention(postFoldProfile, 'todo_settled')
+  if (outcome.coldPrefixRebuilt === true || postFoldRetention.coldPrefixRebuilt) {
     return buildUnverified(
       'model_prefix_state_not_reusable_across_fold',
       'model_prefix_state_not_reusable_across_fold',

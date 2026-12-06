@@ -73,7 +73,12 @@ async function createRealSessionHarness(cwd: string) {
   }
 }
 
-function appendPrefixQ(session: Session): SessionSeq[] {
+function appendPrefixQ(
+  session: Session,
+  route: { readonly provider?: string; readonly model?: string } = {},
+): SessionSeq[] {
+  const provider = route.provider ?? 'mock'
+  const model = route.model ?? 'mock-1'
   session.append('system/message', {
     turn: 1,
     step: 1,
@@ -107,7 +112,7 @@ function appendPrefixQ(session: Session): SessionSeq[] {
       id: 'asst-q-1' as MessageId,
       role: 'assistant',
       content: [{ type: 'tool-call', id: callId, name: 'read_file', arguments: '{"path":"README.md"}' } as unknown as { type: 'text'; text: string }],
-      source: { kind: 'model', provider: 'mock', model: 'mock-1' },
+      source: { kind: 'model', provider, model },
     },
     stream: [],
   }, { surfaceOp: 'append' })
@@ -126,7 +131,14 @@ function appendPrefixQ(session: Session): SessionSeq[] {
   return [...session.surface.nodes]
 }
 
-function appendTodoExploratorySuffix(session: Session, suffixTag: string, turn = 2): SessionSeq[] {
+function appendTodoExploratorySuffix(
+  session: Session,
+  suffixTag: string,
+  turn = 2,
+  route: { readonly provider?: string; readonly model?: string } = {},
+): SessionSeq[] {
+  const provider = route.provider ?? 'mock'
+  const model = route.model ?? 'mock-1'
   const before = session.surface.nodes.length
   const callId = `call-${suffixTag}-1` as ToolCallId
   const bloat = `exploratory search output for ${suffixTag} `.repeat(80)
@@ -150,7 +162,7 @@ function appendTodoExploratorySuffix(session: Session, suffixTag: string, turn =
       id: `asst-${suffixTag}-1` as MessageId,
       role: 'assistant',
       content: [{ type: 'tool-call', id: callId, name: 'search', arguments: '{"q":"loopx"}' } as unknown as { type: 'text'; text: string }],
-      source: { kind: 'model', provider: 'mock', model: 'mock-1' },
+      source: { kind: 'model', provider, model },
     },
     stream: [],
   }, { surfaceOp: 'append' })
@@ -172,7 +184,7 @@ function appendTodoExploratorySuffix(session: Session, suffixTag: string, turn =
       id: `asst-${suffixTag}-2` as MessageId,
       role: 'assistant',
       content: [{ type: 'text', text: `Completed analysis for ${suffixTag}.` }],
-      source: { kind: 'model', provider: 'mock', model: 'mock-1' },
+      source: { kind: 'model', provider, model },
     },
     stream: [],
   }, { surfaceOp: 'append' })
@@ -1941,6 +1953,8 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       prefixDigest: 'd'.repeat(64),
       foldedEventSeq: 8 as SessionSeq,
       coldPrefixRebuilt: false,
+      preFoldProvider: 'deepseek',
+      preFoldModelId: 'deepseek-chat',
     }
     const validAttribution = {
       sessionId: 'session-fold-1',
@@ -1953,6 +1967,8 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       step: 1,
       provider: 'deepseek',
       modelId: 'deepseek-chat',
+      preFoldProvider: 'deepseek',
+      preFoldModelId: 'deepseek-chat',
     }
 
     // 1. Client prefix digest mismatch with generic server cached tokens (900 / 1500 vs 1000 expected):
@@ -2010,6 +2026,60 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
     expect(preFoldRequest.reason).toBe('request_not_after_fold')
     expect(preFoldRequest.serverCacheHitVerified).toBe(false)
 
+    const missingRouteBinding = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 18400, prompt_cache_hit_tokens: 16000, prompt_cache_miss_tokens: 2400 },
+      {
+        expectedAnchorPrefixTokens: 16000,
+        attribution: { ...validAttribution, provider: null },
+      },
+    )
+    expect(missingRouteBinding.status).toBe('unverified_telemetry')
+    expect(missingRouteBinding.reason).toBe('missing_model_route_binding')
+    expect(missingRouteBinding.requestCacheHitObserved).toBe(true)
+    expect(missingRouteBinding.anchorReuseVerified).toBe(false)
+    expect(missingRouteBinding.serverCacheHitVerified).toBe(false)
+
+    const routeSwitched = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 18400, cached_tokens: 16000 },
+      {
+        expectedAnchorPrefixTokens: 16000,
+        attribution: { ...validAttribution, provider: 'other-provider', modelId: 'qwen3.6' },
+      },
+    )
+    expect(routeSwitched.status).toBe('unverified_telemetry')
+    expect(routeSwitched.reason).toBe('model_route_changed_after_fold')
+    expect(routeSwitched.requestCacheHitObserved).toBe(true)
+    expect(routeSwitched.cachedInputTokens).toBe(16000)
+    expect(routeSwitched.anchorReuseVerified).toBe(false)
+    expect(routeSwitched.serverCacheHitVerified).toBe(false)
+    expect(routeSwitched.attributedAnchorCachedTokens).toBeNull()
+
+    const evolvingWithoutAnchor = verifyPostFoldServerCacheUsage(
+      {
+        ...committedOutcome,
+        preFoldProvider: 'other-provider',
+        preFoldModelId: 'qwen3.6',
+      },
+      { prompt_tokens: 18400, cached_tokens: 16000 },
+      {
+        expectedAnchorPrefixTokens: 16000,
+        attribution: {
+          ...validAttribution,
+          preFoldProvider: 'other-provider',
+          preFoldModelId: 'qwen3.6',
+          provider: 'other-provider',
+          modelId: 'qwen3.6',
+        },
+      },
+    )
+    expect(evolvingWithoutAnchor.status).toBe('unverified_telemetry')
+    expect(evolvingWithoutAnchor.reason).toBe('model_prefix_state_not_reusable_across_fold')
+    expect(evolvingWithoutAnchor.requestCacheHitObserved).toBe(true)
+    expect(evolvingWithoutAnchor.anchorReuseVerified).toBe(false)
+    expect(evolvingWithoutAnchor.serverCacheHitVerified).toBe(false)
+
     // 3. Bound post-fold request with matching session, anchor digest, and usage verifies hit / miss cleanly.
     const dsHit = verifyPostFoldServerCacheUsage(
       committedOutcome,
@@ -2052,11 +2122,16 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
     expect(overflow.status).toBe('unverified_telemetry')
     expect(overflow.reason).toBe('cached_tokens_exceed_total_input')
 
-    // 4. End-to-end real Driver post-fold session telemetry emission on subsequent assistant/message event.
+    // 4. End-to-end real Driver post-fold session telemetry emission on subsequent assistant/message event:
+    //    (a) same `(provider, model)` route -> `verified_hit`, `anchorReuseVerified=true`.
+    //    (b) cross-provider / cross-model switch (`deepseek/deepseek-chat` -> `other-provider/qwen3.6` or `deepseek/deepseek-reasoner`)
+    //        with reported `cacheReadTokens` -> `unverified_telemetry` (`model_route_changed_after_fold`), `anchorReuseVerified=false`.
     const cwdLive = await mkdtemp(join(tmpdir(), 'dsh-fold-telemetry-live-'))
     const harnessLive = await createRealSessionHarness(cwdLive)
+    const harnessSwitch = await createRealSessionHarness(cwdLive)
+    const harnessSameProviderSwitch = await createRealSessionHarness(cwdLive)
     try {
-      const prefixSeqs = appendPrefixQ(harnessLive.session)
+      const prefixSeqs = appendPrefixQ(harnessLive.session, { provider: 'deepseek', model: 'deepseek-chat' })
       const observedRecords: unknown[] = []
       const driver = new LoopXContinuationDriver({
         isLiveAgent: () => true,
@@ -2073,7 +2148,10 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
         anchorStepIndex: 2,
       })
       expect(anchor).not.toBeNull()
-      appendTodoExploratorySuffix(harnessLive.session, 'live-telemetry')
+      appendTodoExploratorySuffix(harnessLive.session, 'live-telemetry', 2, {
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+      })
 
       const foldOutcome = await driver.onTodoUnitSettled(harnessLive.agent, {
         todoId: VALID_RECEIPT.todoId,
@@ -2083,9 +2161,11 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
         completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-live-telemetry' },
       })
       expect(foldOutcome.operator).toBe('FoldToReceipt')
+      expect(foldOutcome.preFoldProvider).toBe('deepseek')
+      expect(foldOutcome.preFoldModelId).toBe('deepseek-chat')
       expect(driver.getPostFoldCacheVerifications(harnessLive.agent)).toHaveLength(0)
 
-      // Next real turn appends a post-fold assistant/message carrying DSH TokenUsage (`cacheReadTokens`).
+      // Next real turn on the SAME `(provider, model)` appends a post-fold assistant/message carrying `cacheReadTokens`.
       const expectedPrefixTokens = foldOutcome.anchorPrefixTokens ?? 0
       expect(expectedPrefixTokens).toBeGreaterThan(0)
       const postFoldAssistantEvent = harnessLive.session.append('assistant/message', {
@@ -2115,14 +2195,130 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       expect(rec.anchorSha256).toBe(anchor?.anchorSha256)
       expect(rec.anchorPrefixNodeCount).toBe(prefixSeqs.length)
       expect(Number(rec.requestEventSeq)).toBeGreaterThan(Number(rec.foldedEventSeq))
+      expect(rec.preFoldProvider).toBe('deepseek')
+      expect(rec.preFoldModelId).toBe('deepseek-chat')
       expect(rec.modelId).toBe('deepseek-chat')
       expect(rec.provider).toBe('deepseek')
       expect(rec.verification.status).toBe('verified_hit')
       expect(rec.verification.anchorReuseVerified).toBe(true)
       expect(rec.verification.serverCacheHitVerified).toBe(true)
       expect(rec.verification.sourceField).toBe('cacheReadTokens')
+
+      // (b) Cross-provider / cross-model switch (`deepseek/deepseek-chat` -> `other-provider/qwen3.6`) with reported `cacheReadTokens`
+      appendPrefixQ(harnessSwitch.session, { provider: 'deepseek', model: 'deepseek-chat' })
+      const driverSwitch = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+      })
+      driverSwitch.anchorTodoUnit(harnessSwitch.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-switch-telemetry',
+        contextEpoch: 'epoch-switch-telemetry',
+        anchorStepIndex: 2,
+      })
+      appendTodoExploratorySuffix(harnessSwitch.session, 'switch-telemetry', 2, {
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+      })
+      const switchFold = await driverSwitch.onTodoUnitSettled(harnessSwitch.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-switch-telemetry',
+        contextEpoch: 'epoch-switch-telemetry',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-switch-telemetry' },
+      })
+      expect(switchFold.operator).toBe('FoldToReceipt')
+      const switchSelectionEvent = harnessSwitch.session.append('model/selection', {
+        provider: 'other-provider',
+        model: 'qwen3.6',
+      } as never)
+      driverSwitch.onSessionEvent(harnessSwitch.agent, switchSelectionEvent)
+      const switchExpectedPrefix = switchFold.anchorPrefixTokens ?? 0
+      const switchPostFoldEvent = harnessSwitch.session.append('assistant/message', {
+        turn: 3,
+        step: 1,
+        message: {
+          id: 'asst-post-fold-switch' as MessageId,
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Switched to qwen3.6 after fold.' }],
+          source: { kind: 'model', provider: 'other-provider', model: 'qwen3.6' },
+        },
+        stream: [],
+        usage: {
+          inputTokens: 120,
+          outputTokens: 45,
+          cacheReadTokens: switchExpectedPrefix,
+        },
+      }, { surfaceOp: 'append' })
+      driverSwitch.onSessionEvent(harnessSwitch.agent, switchPostFoldEvent)
+
+      const switchRecords = driverSwitch.getPostFoldCacheVerifications(harnessSwitch.agent)
+      expect(switchRecords).toHaveLength(1)
+      const switchRec = switchRecords[0]!
+      expect(switchRec.preFoldProvider).toBe('deepseek')
+      expect(switchRec.preFoldModelId).toBe('deepseek-chat')
+      expect(switchRec.provider).toBe('other-provider')
+      expect(switchRec.modelId).toBe('qwen3.6')
+      expect(switchRec.verification.status).toBe('unverified_telemetry')
+      expect(switchRec.verification.reason).toBe('model_route_changed_after_fold')
+      expect(switchRec.verification.attributionReason).toBe('model_route_changed_after_fold')
+      expect(switchRec.verification.requestCacheHitObserved).toBe(true)
+      expect(switchRec.verification.cachedInputTokens).toBe(switchExpectedPrefix)
+      expect(switchRec.verification.anchorReuseVerified).toBe(false)
+      expect(switchRec.verification.serverCacheHitVerified).toBe(false)
+      expect(switchRec.verification.attributedAnchorCachedTokens).toBeNull()
+
+      // (c) Same provider, different model (`deepseek/deepseek-chat` -> `deepseek/deepseek-reasoner`) with `cacheReadTokens`
+      appendPrefixQ(harnessSameProviderSwitch.session, { provider: 'deepseek', model: 'deepseek-chat' })
+      const driverSameProv = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+      })
+      driverSameProv.anchorTodoUnit(harnessSameProviderSwitch.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-same-prov-switch',
+        contextEpoch: 'epoch-same-prov-switch',
+        anchorStepIndex: 2,
+      })
+      appendTodoExploratorySuffix(harnessSameProviderSwitch.session, 'same-prov-switch', 2, {
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+      })
+      const sameProvFold = await driverSameProv.onTodoUnitSettled(harnessSameProviderSwitch.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-same-prov-switch',
+        contextEpoch: 'epoch-same-prov-switch',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-same-prov-switch' },
+      })
+      expect(sameProvFold.operator).toBe('FoldToReceipt')
+      const sameProvPostEvent = harnessSameProviderSwitch.session.append('assistant/message', {
+        turn: 3,
+        step: 1,
+        message: {
+          id: 'asst-post-fold-reasoner' as MessageId,
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Switched to deepseek-reasoner after fold.' }],
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner' },
+        },
+        stream: [],
+        usage: {
+          inputTokens: 120,
+          outputTokens: 45,
+          cacheReadTokens: sameProvFold.anchorPrefixTokens ?? 200,
+        },
+      }, { surfaceOp: 'append' })
+      driverSameProv.onSessionEvent(harnessSameProviderSwitch.agent, sameProvPostEvent)
+      const sameProvRec = driverSameProv.getPostFoldCacheVerifications(harnessSameProviderSwitch.agent)[0]!
+      expect(sameProvRec.verification.status).toBe('unverified_telemetry')
+      expect(sameProvRec.verification.reason).toBe('model_route_changed_after_fold')
+      expect(sameProvRec.verification.requestCacheHitObserved).toBe(true)
+      expect(sameProvRec.verification.anchorReuseVerified).toBe(false)
+      expect(sameProvRec.verification.serverCacheHitVerified).toBe(false)
     } finally {
       await harnessLive.dispose()
+      await harnessSwitch.dispose()
+      await harnessSameProviderSwitch.dispose()
       await rm(cwdLive, { recursive: true, force: true })
     }
   })
