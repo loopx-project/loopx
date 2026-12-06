@@ -20,6 +20,7 @@ from loopx.capabilities.context_strategy.turn_hooks import (
     context_strategy_settlement_registration,
     context_strategy_turn_registration,
     evaluate_and_commit_turn_context_strategy,
+    resolve_host_supported_capabilities,
 )
 from loopx.control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -1548,3 +1549,102 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
         rc, next_turn = run("dsh-epoch-next", "off", 0)
         assert rc == 0 and next_turn["status"] == "committed", next_turn
         assert opens[-1]["resume"] == expected
+
+
+def test_dsh_vs_dsh_plugin_host_capabilities_and_model_prefix_reuse_gate(tmp_path: Path) -> None:
+    # Outer `dsh` Turn runner declares `epoch_reset` without claiming `in_tree_span_fold`,
+    # whereas `@deepseek-ai/dsh-loopx-plugin` (`dsh-loopx-plugin` / `dsh_loopx_plugin`) declares both.
+    dsh_caps = resolve_host_supported_capabilities("dsh")
+    assert "epoch_reset" in dsh_caps
+    assert "in_tree_span_fold" not in dsh_caps
+
+    plugin_caps = resolve_host_supported_capabilities("dsh-loopx-plugin")
+    assert "epoch_reset" in plugin_caps
+    assert "in_tree_span_fold" in plugin_caps
+    assert resolve_host_supported_capabilities("dsh_loopx_plugin") == plugin_caps
+
+    outer_dsh_exec = resolve_host_context_strategy_execution(
+        proposed_operator="FoldToReceipt",
+        boundary_kind="todo_settled",
+        host_id="dsh",
+        supported_capabilities=dsh_caps,
+        model_id="deepseek-chat",
+    )
+    assert outer_dsh_exec["effective_operator_candidate"] == "EpochReset"
+    assert outer_dsh_exec["cold_prefix_rebuilt"] is True
+
+    plugin_v3_exec = resolve_host_context_strategy_execution(
+        proposed_operator="FoldToReceipt",
+        boundary_kind="todo_settled",
+        host_id="dsh-loopx-plugin",
+        supported_capabilities=plugin_caps,
+        model_id="deepseek-chat",
+    )
+    assert plugin_v3_exec["effective_operator_candidate"] == "FoldToReceipt"
+    assert plugin_v3_exec["cold_prefix_rebuilt"] is False
+
+    # End-to-end `evaluate_and_commit_turn_context_strategy` threads `host.model` / `serving_engine`
+    # into cold-prefix amortization so hybrid evolving-state models without semantic-anchor checkpoints
+    # reject negative-net folds while FreeToken semantic-anchor serving adopts them.
+    proposal = _proposal_json(operator="FoldToReceipt", boundary="todo_settled")
+    plan_base = {
+        "transaction": {"turn_key": "sha256:" + "1" * 64},
+        "route": {"selected_todo": {"todo_id": "todo_1"}},
+        "session": {"context_policy": {"binding_scope": "todo", "mode": "resume"}},
+        "host": {"kind": "dsh-loopx-plugin", "model": "deepseek-v4-1-flash-260910"},
+    }
+    result_payload = {
+        "result_kind": "validated_completion",
+        "summary": "Completed Todo 1 slice.",
+        "context_strategy_proposal_json": proposal,
+    }
+
+    standard_receipt = evaluate_and_commit_turn_context_strategy(
+        plan=plan_base,
+        result=result_payload,
+        evidence={"writeback": {"ok": True}, "task_validation": {"ok": True}},
+        runtime_root=tmp_path / "rt-standard",
+        goal_id="g-hybrid",
+        agent_id="a1",
+        project=tmp_path,
+        strategy_config={
+            "mode": "auto",
+            "exploratory_history_text": "x " * 900,
+            "parent_prefix_tokens": 40000,
+        },
+        token_counter=lambda text: max(1, len(text.split())),
+    )
+    assert standard_receipt["host_execution"]["cold_prefix_rebuilt"] is True
+    assert (
+        standard_receipt["host_execution"]["prefix_cache_invalidation_reason"]
+        == "evolving_state_without_semantic_anchor"
+    )
+    assert standard_receipt["core_adoption"]["adopted_operator"] == "KeepRaw"
+    assert standard_receipt["core_adoption"]["fallback_reason"] == "insufficient_amortized_net_savings"
+
+    freetoken_receipt = evaluate_and_commit_turn_context_strategy(
+        plan={
+            **plan_base,
+            "transaction": {"turn_key": "sha256:" + "2" * 64},
+            "host": {
+                "kind": "dsh-loopx-plugin",
+                "model": "deepseek-v4-1-flash-260910",
+                "serving_engine": "freetoken",
+            },
+        },
+        result=result_payload,
+        evidence={"writeback": {"ok": True}, "task_validation": {"ok": True}},
+        runtime_root=tmp_path / "rt-freetoken",
+        goal_id="g-hybrid",
+        agent_id="a1",
+        project=tmp_path,
+        strategy_config={
+            "mode": "auto",
+            "exploratory_history_text": "x " * 900,
+            "parent_prefix_tokens": 40000,
+        },
+        token_counter=lambda text: max(1, len(text.split())),
+    )
+    assert freetoken_receipt["host_execution"]["cold_prefix_rebuilt"] is False
+    assert freetoken_receipt["core_adoption"]["adopted_operator"] == "FoldToReceipt"
+

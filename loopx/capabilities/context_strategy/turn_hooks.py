@@ -47,7 +47,7 @@ from ...control_plane.turn_driver.epoch_prefetch import (
 from ...control_plane.turn_driver.post_settlement import PostSettlementHookRegistration
 from ...control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
 from ...file_lock import exclusive_file_lock
-from ...hosts.capabilities import DEFAULT_HOST_CAPABILITIES_REGISTRY, builtin_native_session_file
+from ...hosts.capabilities import builtin_native_session_file, get_host_capabilities
 
 CONTEXT_STRATEGY_MODES = ("off", "auto")
 CONTEXT_STRATEGY_CAPABILITY_ID = "context-strategy"
@@ -80,7 +80,7 @@ def _ensure_builtin_host_descriptors_loaded(host_id: str) -> None:
     normalized = host_id.strip()
     if normalized.startswith("codex"):
         from ...hosts import codex_capabilities as _codex_caps  # noqa: F401
-    elif normalized == "dsh":
+    elif normalized in {"dsh", "dsh-loopx-plugin", "dsh_loopx_plugin"}:
         try:
             from ...hosts import dsh_capabilities as _dsh_caps  # noqa: F401
         except ImportError:
@@ -97,15 +97,33 @@ def resolve_host_supported_capabilities(
         return tuple(str(flag).strip() for flag in override if str(flag).strip())
     normalized = (host_id or "").strip() or "generic-cli"
     _ensure_builtin_host_descriptors_loaded(normalized)
-    descriptor = DEFAULT_HOST_CAPABILITIES_REGISTRY.get(normalized)
+    descriptor = get_host_capabilities(normalized)
     if descriptor is not None:
         return tuple(descriptor.supported_capabilities)
-    if normalized == "dsh":
-        # In-tree DSH supports clean epoch reset and in-tree span fold (#9503).
-        return ("epoch_reset", "in_tree_span_fold")
     if normalized == "generic-cli":
         return ("epoch_reset",)
     return ()
+
+
+def _extract_model_prefix_inputs(
+    host_info: Mapping[str, Any],
+    strategy_config: Mapping[str, Any],
+) -> tuple[str | None, str | None, bool | None, dict[str, Any] | None]:
+    raw_model = strategy_config.get("model_id") or host_info.get("model")
+    model_id = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    raw_engine = strategy_config.get("serving_engine") or host_info.get("serving_engine")
+    serving_engine = (
+        str(raw_engine).strip() if isinstance(raw_engine, str) and raw_engine.strip() else None
+    )
+    raw_thinking = strategy_config.get("thinking_mode")
+    if not isinstance(raw_thinking, bool):
+        raw_thinking = host_info.get("thinking_mode")
+    thinking_mode = raw_thinking if isinstance(raw_thinking, bool) else None
+    raw_caps = strategy_config.get("model_capabilities")
+    if not isinstance(raw_caps, Mapping):
+        raw_caps = host_info.get("model_capabilities")
+    model_caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else None
+    return model_id, serving_engine, thinking_mode, model_caps
 
 
 def resolve_context_strategy_config(
@@ -1047,7 +1065,7 @@ def evaluate_and_commit_turn_context_strategy(
 
         # Resolve active native session ID when available for rollout measurement.
         active_session_id: str | None = None
-        if host_id in {"codex-cli", "dsh"}:
+        if host_id in {"codex-cli", "dsh", "dsh-loopx-plugin", "dsh_loopx_plugin"}:
             try:
                 doc = _read_codex_cli_session_document(
                     runtime_root,
@@ -1071,6 +1089,9 @@ def evaluate_and_commit_turn_context_strategy(
             token_counter=token_counter,
         )
 
+        model_id, serving_engine, thinking_mode, model_caps = _extract_model_prefix_inputs(
+            host_info, strategy_config,
+        )
         raw_proposal_json = result.get("context_strategy_proposal_json")
         parsed_proposal = parse_context_strategy_proposal(proposal_json=raw_proposal_json)
         host_exec = resolve_host_context_strategy_execution(
@@ -1079,10 +1100,14 @@ def evaluate_and_commit_turn_context_strategy(
             host_id=host_id,
             supported_capabilities=supported_caps,
             forced_session_mode=forced_session_mode,
+            model_id=model_id,
+            serving_engine=serving_engine,
+            thinking_mode=thinking_mode,
+            model_capabilities=model_caps,
         )
 
         # Execute optional read-only Stage-then-Swap next_command only when candidate can replace history.
-        prefetch_probe: dict[str, Any] | None = None
+        prefetch_probe: Mapping[str, Any] | None = None
         safety = _as_dict(parsed_proposal.get("prefetch_safety"))
         if (
             turn_settled
@@ -1134,6 +1159,10 @@ def evaluate_and_commit_turn_context_strategy(
             host_id=host_id,
             supported_capabilities=supported_caps,
             forced_session_mode=forced_session_mode,
+            model_id=model_id,
+            serving_engine=serving_engine,
+            thinking_mode=thinking_mode,
+            model_capabilities=model_caps,
             context_epoch=active_epoch,
             next_context_epoch=next_epoch,
             result_kind=str(result.get("result_kind") or ""),

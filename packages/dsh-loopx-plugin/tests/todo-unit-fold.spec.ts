@@ -16,7 +16,10 @@ import type {
   TodoUnitCompletionReceipt,
   TodoUnitObsRunner,
 } from '../src/driver.ts'
-import { deriveMessagesPrefixDigest } from '../src/todo-unit-fold.ts'
+import {
+  deriveMessagesPrefixDigest,
+  verifyPostFoldServerCacheUsage,
+} from '../src/todo-unit-fold.ts'
 import type { TodoUnitFoldOutcome } from '../src/todo-unit-fold.ts'
 
 async function createRealSessionHarness(cwd: string) {
@@ -1701,9 +1704,77 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       expect(nativeResumeBlocked.fallbackReason).toBe('native_resume_retains_history')
       expect(nativeResumeBlocked.netSavingsTokens).toBeNull()
       expect(nativeResumeBlocked.amortizedNetSavingsTokens).toBeNull()
+
+      // Outer bare `dsh` (without in_tree_span_fold) also rejects in-place surface replace unless plugin host is active.
+      const outerDshBlocked = await driver.onTodoUnitSettled(harnessOver.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-outer-dsh-blocked',
+        contextEpoch: 'epoch-513',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-outer-dsh', failureFacts: [] },
+        hostId: 'dsh',
+        sessionAction: 'resume',
+        surfaceOp: 'replace',
+        obsNextCmd: { command: ['git', 'status', '--short'] as const },
+      })
+      expect(outerDshBlocked.operator).toBe('KeepRaw')
+      expect(outerDshBlocked.fallbackReason).toBe('native_resume_retains_history')
     } finally {
       await harnessOver.dispose()
       await rm(cwdOver, { recursive: true, force: true })
     }
+  })
+
+  it('distinguishes client prefixDigest equality from verified server-side KV/state cache hits', () => {
+    const committedOutcome = {
+      operator: 'FoldToReceipt' as const,
+      status: 'committed' as const,
+      preservesPrefixKv: true,
+      clientPrefixDigestMatched: true,
+    }
+
+    const dsHit = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 18400, prompt_cache_hit_tokens: 16000, prompt_cache_miss_tokens: 2400 },
+      { expectedAnchorPrefixTokens: 16000 },
+    )
+    expect(dsHit.status).toBe('verified_hit')
+    expect(dsHit.clientPrefixDigestMatched).toBe(true)
+    expect(dsHit.serverCacheHitVerified).toBe(true)
+    expect(dsHit.sourceField).toBe('prompt_cache_hit_tokens')
+
+    const backendMiss = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 18400, prompt_tokens_details: { cached_tokens: 0 } },
+      { expectedAnchorPrefixTokens: 16000 },
+    )
+    expect(backendMiss.status).toBe('verified_miss')
+    expect(backendMiss.clientPrefixDigestMatched).toBe(true)
+    expect(backendMiss.serverCacheHitVerified).toBe(false)
+    expect(backendMiss.reason).toBe('client_prefix_intact_but_server_cache_missed')
+
+    const anthropicHit = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { input_tokens: 1200, cache_creation_input_tokens: 400, cache_read_input_tokens: 15000 },
+      { expectedAnchorPrefixTokens: 16000, minAnchorHitRatio: 0.9 },
+    )
+    expect(anthropicHit.status).toBe('verified_hit')
+    expect(anthropicHit.totalInputTokens).toBe(16600)
+
+    const unverified = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 1000 },
+      { expectedAnchorPrefixTokens: 800 },
+    )
+    expect(unverified.status).toBe('unverified_telemetry')
+    expect(unverified.serverCacheHitVerified).toBe(false)
+
+    const overflow = verifyPostFoldServerCacheUsage(
+      committedOutcome,
+      { prompt_tokens: 1000, cached_tokens: 1200 },
+      { expectedAnchorPrefixTokens: 800 },
+    )
+    expect(overflow.status).toBe('unverified_telemetry')
+    expect(overflow.reason).toBe('cached_tokens_exceed_total_input')
   })
 })

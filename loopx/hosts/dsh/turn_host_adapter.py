@@ -49,7 +49,10 @@ from ...control_plane.turn_driver.host_candidate import (
 )
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
-from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
+from ..dsh_capabilities import (
+    DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES,
+    DSH_LOOPX_PLUGIN_HOST_CAPABILITIES as DSH_LOOPX_PLUGIN_HOST_CAPABILITIES,
+)
 from ..oar_deadline import oar_timeout_ms
 from ..oar_client import OarHostError, OarSessionClient, default_oar_client, ensure_oar_execution_engine
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason

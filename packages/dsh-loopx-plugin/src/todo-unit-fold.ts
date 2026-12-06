@@ -166,6 +166,7 @@ export interface TodoUnitFoldOutcome {
   readonly fallbackReason: string | null
   readonly preservesRawState: boolean
   readonly preservesPrefixKv: boolean
+  readonly clientPrefixDigestMatched: boolean
   readonly todoId: string
   readonly turnInstanceId: string
   readonly contextEpoch: string
@@ -190,8 +191,46 @@ export interface TodoUnitFoldOutcome {
   readonly errorObservation: string | null
 }
 
+export type PostFoldCacheTelemetrySourceField =
+  | 'prompt_cache_hit_tokens'
+  | 'prompt_tokens_details.cached_tokens'
+  | 'input_tokens_details.cached_tokens'
+  | 'cached_tokens'
+  | 'cached_input_tokens'
+  | 'cache_read_input_tokens'
+  | 'cachedContentTokenCount'
+
+export interface PostFoldServerCacheVerification {
+  readonly status: 'verified_hit' | 'verified_miss' | 'unverified_telemetry' | 'not_applicable'
+  readonly clientPrefixDigestMatched: boolean
+  readonly serverCacheHitVerified: boolean
+  readonly cachedInputTokens: number | null
+  readonly totalInputTokens: number | null
+  readonly expectedAnchorPrefixTokens: number | null
+  readonly hitRatio: number | null
+  readonly sourceField: PostFoldCacheTelemetrySourceField | null
+  readonly reason: string
+}
+
+export interface VerifyPostFoldServerCacheOptions {
+  readonly expectedAnchorPrefixTokens: number
+  readonly minAnchorHitRatio?: number | undefined
+}
+
 const DEFAULT_CAPABILITIES_BY_HOST: Readonly<Record<string, readonly string[]>> = {
-  dsh: ['local_file_pointer_read', 'session_identity_binding', 'in_tree_span_fold'],
+  dsh: ['epoch_reset', 'local_file_pointer_read', 'session_identity_binding'],
+  'dsh-loopx-plugin': [
+    'epoch_reset',
+    'local_file_pointer_read',
+    'session_identity_binding',
+    'in_tree_span_fold',
+  ],
+  dsh_loopx_plugin: [
+    'epoch_reset',
+    'local_file_pointer_read',
+    'session_identity_binding',
+    'in_tree_span_fold',
+  ],
   'codex-cli': [
     'epoch_reset',
     'quiet_turn',
@@ -389,6 +428,7 @@ function buildKeepRawOutcome(
     fallbackReason: reason,
     preservesRawState: true,
     preservesPrefixKv: true,
+    clientPrefixDigestMatched: true,
     todoId: request.todoId,
     turnInstanceId: request.turnInstanceId,
     contextEpoch: request.contextEpoch,
@@ -442,8 +482,12 @@ export function preflightTodoUnitFoldForObs(
   if (policy?.enabled !== true) {
     return failPreflight('disabled', 'disabled')
   }
-  const effectiveHostId = request.hostId ?? 'dsh'
-  const effectiveSurfaceOp = request.surfaceOp ?? (effectiveHostId === 'dsh' ? 'replace' : undefined)
+  const effectiveHostId = request.hostId ?? 'dsh-loopx-plugin'
+  const effectiveSurfaceOp =
+    request.surfaceOp
+    ?? (effectiveHostId === 'dsh-loopx-plugin' || effectiveHostId === 'dsh_loopx_plugin'
+      ? 'replace'
+      : undefined)
   const erasureSafety = evaluateHostHistoryErasureSafety({
     hostId: effectiveHostId,
     supportedCapabilities: request.supportedCapabilities ?? DEFAULT_CAPABILITIES_BY_HOST[effectiveHostId] ?? [],
@@ -711,6 +755,7 @@ export function applyTodoUnitFoldAndPrefetch(
     fallbackReason: null,
     preservesRawState: false,
     preservesPrefixKv: prefixPreserved,
+    clientPrefixDigestMatched: prefixPreserved,
     todoId: request.todoId,
     turnInstanceId: request.turnInstanceId,
     contextEpoch: request.contextEpoch,
@@ -754,6 +799,155 @@ function asObj(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined
+}
+
+function nonNegativeSafeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+export function verifyPostFoldServerCacheUsage(
+  outcome: Pick<TodoUnitFoldOutcome, 'operator' | 'status' | 'preservesPrefixKv' | 'clientPrefixDigestMatched'>,
+  usage: Record<string, unknown> | null | undefined,
+  options: VerifyPostFoldServerCacheOptions,
+): PostFoldServerCacheVerification {
+  const clientMatched = outcome.clientPrefixDigestMatched ?? outcome.preservesPrefixKv
+  const expectedPrefix = nonNegativeSafeInt(options.expectedAnchorPrefixTokens)
+  const minHitRatio = options.minAnchorHitRatio ?? 0.8
+  if (
+    expectedPrefix === null
+    || typeof minHitRatio !== 'number'
+    || !Number.isFinite(minHitRatio)
+    || minHitRatio <= 0
+    || minHitRatio > 1
+  ) {
+    return {
+      status: 'unverified_telemetry',
+      clientPrefixDigestMatched: clientMatched,
+      serverCacheHitVerified: false,
+      cachedInputTokens: null,
+      totalInputTokens: null,
+      expectedAnchorPrefixTokens: expectedPrefix,
+      hitRatio: null,
+      sourceField: null,
+      reason: 'invalid_verification_options',
+    }
+  }
+  if (outcome.operator !== 'FoldToReceipt' || outcome.status !== 'committed' || expectedPrefix === 0) {
+    return {
+      status: 'not_applicable',
+      clientPrefixDigestMatched: clientMatched,
+      serverCacheHitVerified: false,
+      cachedInputTokens: null,
+      totalInputTokens: null,
+      expectedAnchorPrefixTokens: expectedPrefix,
+      hitRatio: null,
+      sourceField: null,
+      reason: expectedPrefix === 0 ? 'empty_anchor_prefix' : 'fold_not_committed',
+    }
+  }
+  const usageObj = asObj(usage)
+  if (!usageObj) {
+    return {
+      status: 'unverified_telemetry',
+      clientPrefixDigestMatched: clientMatched,
+      serverCacheHitVerified: false,
+      cachedInputTokens: null,
+      totalInputTokens: null,
+      expectedAnchorPrefixTokens: expectedPrefix,
+      hitRatio: null,
+      sourceField: null,
+      reason: 'missing_usage_telemetry',
+    }
+  }
+
+  const promptDetails = asObj(usageObj.prompt_tokens_details)
+  const inputDetails = asObj(usageObj.input_tokens_details)
+  let cachedTokens: number | null = null
+  let sourceField: PostFoldCacheTelemetrySourceField | null = null
+
+  const dsHit = nonNegativeSafeInt(usageObj.prompt_cache_hit_tokens)
+  const promptDetailCached = nonNegativeSafeInt(promptDetails?.cached_tokens)
+  const inputDetailCached = nonNegativeSafeInt(inputDetails?.cached_tokens)
+  const directCached = nonNegativeSafeInt(usageObj.cached_tokens)
+  const codexCached = nonNegativeSafeInt(usageObj.cached_input_tokens)
+  const anthropicCached = nonNegativeSafeInt(usageObj.cache_read_input_tokens)
+  const geminiCached = nonNegativeSafeInt(usageObj.cachedContentTokenCount)
+
+  if (dsHit !== null) {
+    cachedTokens = dsHit
+    sourceField = 'prompt_cache_hit_tokens'
+  } else if (promptDetailCached !== null) {
+    cachedTokens = promptDetailCached
+    sourceField = 'prompt_tokens_details.cached_tokens'
+  } else if (inputDetailCached !== null) {
+    cachedTokens = inputDetailCached
+    sourceField = 'input_tokens_details.cached_tokens'
+  } else if (directCached !== null) {
+    cachedTokens = directCached
+    sourceField = 'cached_tokens'
+  } else if (codexCached !== null) {
+    cachedTokens = codexCached
+    sourceField = 'cached_input_tokens'
+  } else if (anthropicCached !== null) {
+    cachedTokens = anthropicCached
+    sourceField = 'cache_read_input_tokens'
+  } else if (geminiCached !== null) {
+    cachedTokens = geminiCached
+    sourceField = 'cachedContentTokenCount'
+  }
+
+  let totalInput: number | null =
+    nonNegativeSafeInt(usageObj.prompt_tokens)
+    ?? nonNegativeSafeInt(usageObj.input_tokens)
+    ?? nonNegativeSafeInt(usageObj.promptTokenCount)
+
+  if (sourceField === 'cache_read_input_tokens' && anthropicCached !== null) {
+    const uncachedInput = nonNegativeSafeInt(usageObj.input_tokens)
+    const cacheCreation = nonNegativeSafeInt(usageObj.cache_creation_input_tokens) ?? 0
+    if (uncachedInput !== null) {
+      totalInput = uncachedInput + cacheCreation + anthropicCached
+    }
+  } else if (sourceField === 'prompt_cache_hit_tokens' && dsHit !== null && totalInput === null) {
+    const dsMiss = nonNegativeSafeInt(usageObj.prompt_cache_miss_tokens)
+    if (dsMiss !== null) {
+      totalInput = dsHit + dsMiss
+    }
+  }
+
+  if (cachedTokens === null || totalInput === null || totalInput <= 0 || cachedTokens > totalInput) {
+    return {
+      status: 'unverified_telemetry',
+      clientPrefixDigestMatched: clientMatched,
+      serverCacheHitVerified: false,
+      cachedInputTokens: cachedTokens,
+      totalInputTokens: totalInput,
+      expectedAnchorPrefixTokens: expectedPrefix,
+      hitRatio: null,
+      sourceField,
+      reason: cachedTokens !== null && totalInput !== null && cachedTokens > totalInput
+        ? 'cached_tokens_exceed_total_input'
+        : 'incomplete_cache_breakdown',
+    }
+  }
+
+  const hitRatio = cachedTokens / expectedPrefix
+  const threshold = Math.ceil(expectedPrefix * minHitRatio)
+  const verifiedHit = cachedTokens >= threshold
+  return {
+    status: verifiedHit ? 'verified_hit' : 'verified_miss',
+    clientPrefixDigestMatched: clientMatched,
+    serverCacheHitVerified: verifiedHit,
+    cachedInputTokens: cachedTokens,
+    totalInputTokens: totalInput,
+    expectedAnchorPrefixTokens: expectedPrefix,
+    hitRatio,
+    sourceField,
+    reason: verifiedHit
+      ? 'server_prefix_cache_hit_verified'
+      : clientMatched
+        ? 'client_prefix_intact_but_server_cache_missed'
+        : 'client_and_server_prefix_missed',
+  }
 }
 
 export function extractTodoIdFromQuotaAndHeartbeat(

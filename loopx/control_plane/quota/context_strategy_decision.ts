@@ -30,7 +30,17 @@ export const CONTEXT_STRATEGY_BOUNDARY_KINDS = [
 
 export type ContextStrategyBoundaryKind = (typeof CONTEXT_STRATEGY_BOUNDARY_KINDS)[number];
 
+export const MODEL_PREFIX_STATE_REUSE_MODES = [
+  "token_prefix_kv",
+  "semantic_anchor_checkpoint",
+  "append_only_evolving_state",
+  "explicit_breakpoint_required",
+] as const;
+
+export type ModelPrefixStateReuseMode = (typeof MODEL_PREFIX_STATE_REUSE_MODES)[number];
+
 const BOUNDARY_KIND_SET = new Set<string>(CONTEXT_STRATEGY_BOUNDARY_KINDS);
+const MODEL_PREFIX_REUSE_MODE_SET = new Set<string>(MODEL_PREFIX_STATE_REUSE_MODES);
 const OPERATOR_SET = new Set<string>(CONTEXT_POLICY_OPERATORS);
 const MAX_FAILURE_FACTS = 32;
 const MAX_OPEN_OBLIGATIONS = 64;
@@ -270,6 +280,178 @@ export function parseContextStrategyProposal(input: JsonObject): JsonObject {
   };
 }
 
+function isHybridEvolvingStateModelId(normalizedModelId: string): boolean {
+  return (
+    normalizedModelId.startsWith("deepseek-v4") ||
+    normalizedModelId.includes("/deepseek-v4") ||
+    normalizedModelId.startsWith("qwen3.6") ||
+    normalizedModelId.includes("/qwen3.6") ||
+    normalizedModelId.startsWith("kimi-k3") ||
+    normalizedModelId.includes("/kimi-k3")
+  );
+}
+
+function isDeepSeekReasoningModelId(normalizedModelId: string, thinkingMode: boolean): boolean {
+  if (
+    normalizedModelId.startsWith("deepseek-reasoner") ||
+    normalizedModelId.includes("/deepseek-reasoner")
+  ) {
+    return true;
+  }
+  return (
+    thinkingMode &&
+    (normalizedModelId.startsWith("deepseek-v3") ||
+      normalizedModelId.includes("/deepseek-v3") ||
+      normalizedModelId.startsWith("deepseek-chat") ||
+      normalizedModelId.includes("/deepseek-chat"))
+  );
+}
+
+export interface ResolvedModelPrefixStateProfile {
+  readonly model_id: string | null;
+  readonly serving_engine: string | null;
+  readonly prefix_state_reuse_mode: ModelPrefixStateReuseMode;
+  readonly intra_turn_reasoning_kv_chain: boolean;
+  readonly semantic_anchor_checkpoints: boolean;
+  readonly anchor_cache_breakpoint_placed: boolean;
+  readonly source: "explicit_capability" | "model_family_default" | "baseline_default";
+}
+
+export function resolveModelPrefixStateCapabilities(
+  input: JsonObject,
+): ResolvedModelPrefixStateProfile {
+  const rawCaps =
+    input.model_capabilities &&
+    typeof input.model_capabilities === "object" &&
+    !Array.isArray(input.model_capabilities)
+      ? (input.model_capabilities as JsonObject)
+      : {};
+  const modelId =
+    optionalNonEmptyString(rawCaps.model_id, "model_capabilities.model_id") ??
+    optionalNonEmptyString(input.model_id, "model_id");
+  const normalizedModelId = modelId ? modelId.toLowerCase() : "";
+  const servingEngine =
+    optionalNonEmptyString(rawCaps.serving_engine, "model_capabilities.serving_engine") ??
+    optionalNonEmptyString(input.serving_engine, "serving_engine");
+  const normalizedEngine = servingEngine ? servingEngine.toLowerCase() : "";
+  const explicitMode = optionalNonEmptyString(
+    rawCaps.prefix_state_reuse_mode,
+    "model_capabilities.prefix_state_reuse_mode",
+  );
+  if (explicitMode !== null && !MODEL_PREFIX_REUSE_MODE_SET.has(explicitMode)) {
+    throw new EffectRuntimeRequestError(
+      `model_capabilities.prefix_state_reuse_mode must be one of ${MODEL_PREFIX_STATE_REUSE_MODES.join(", ")}`,
+    );
+  }
+  const thinkingMode = rawCaps.thinking_mode === true || input.thinking_mode === true;
+  const semanticAnchorCheckpoints =
+    rawCaps.semantic_anchor_checkpoints === true ||
+    normalizedEngine === "freetoken" ||
+    explicitMode === "semantic_anchor_checkpoint";
+  const anchorBreakpointPlaced = rawCaps.anchor_cache_breakpoint_placed === true;
+  const explicitReasoningChain =
+    typeof rawCaps.intra_turn_reasoning_kv_chain === "boolean"
+      ? rawCaps.intra_turn_reasoning_kv_chain
+      : null;
+
+  if (explicitMode !== null) {
+    return {
+      model_id: modelId,
+      serving_engine: servingEngine,
+      prefix_state_reuse_mode: explicitMode as ModelPrefixStateReuseMode,
+      intra_turn_reasoning_kv_chain:
+        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
+      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+      source: "explicit_capability",
+    };
+  }
+
+  if (normalizedModelId) {
+    if (isHybridEvolvingStateModelId(normalizedModelId)) {
+      return {
+        model_id: modelId,
+        serving_engine: servingEngine,
+        prefix_state_reuse_mode: semanticAnchorCheckpoints
+          ? "semantic_anchor_checkpoint"
+          : "append_only_evolving_state",
+        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+        semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+        source: "model_family_default",
+      };
+    }
+    if (normalizedModelId.startsWith("claude-") || normalizedModelId.includes("/claude-")) {
+      return {
+        model_id: modelId,
+        serving_engine: servingEngine,
+        prefix_state_reuse_mode: "explicit_breakpoint_required",
+        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+        semantic_anchor_checkpoints: false,
+        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+        source: "model_family_default",
+      };
+    }
+    return {
+      model_id: modelId,
+      serving_engine: servingEngine,
+      prefix_state_reuse_mode: "token_prefix_kv",
+      intra_turn_reasoning_kv_chain:
+        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
+      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+      source: "model_family_default",
+    };
+  }
+
+  return {
+    model_id: null,
+    serving_engine: servingEngine,
+    prefix_state_reuse_mode: "token_prefix_kv",
+    intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+    semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+    anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+    source: "baseline_default",
+  };
+}
+
+function evaluateSpanFoldPrefixCacheRetention(
+  profile: ResolvedModelPrefixStateProfile,
+  boundaryKind: string,
+): {readonly coldPrefixRebuilt: boolean; readonly invalidationReason: string | null} {
+  if (profile.prefix_state_reuse_mode === "append_only_evolving_state") {
+    return {
+      coldPrefixRebuilt: true,
+      invalidationReason: "evolving_state_without_semantic_anchor",
+    };
+  }
+  if (profile.prefix_state_reuse_mode === "explicit_breakpoint_required") {
+    if (!profile.anchor_cache_breakpoint_placed) {
+      return {
+        coldPrefixRebuilt: true,
+        invalidationReason: "missing_explicit_anchor_cache_breakpoint",
+      };
+    }
+    return {coldPrefixRebuilt: false, invalidationReason: null};
+  }
+  if (profile.prefix_state_reuse_mode === "semantic_anchor_checkpoint") {
+    if (boundaryKind === "active_hypothesis") {
+      return {
+        coldPrefixRebuilt: true,
+        invalidationReason: "non_quiescent_boundary_misses_semantic_anchor",
+      };
+    }
+    return {coldPrefixRebuilt: false, invalidationReason: null};
+  }
+  if (profile.intra_turn_reasoning_kv_chain && boundaryKind === "active_hypothesis") {
+    return {
+      coldPrefixRebuilt: true,
+      invalidationReason: "active_hypothesis_breaks_reasoning_kv_chain",
+    };
+  }
+  return {coldPrefixRebuilt: false, invalidationReason: null};
+}
+
 export function resolveHostContextStrategyExecution(input: JsonObject): JsonObject {
   const proposed = requireNonEmptyString(input.proposed_operator, "proposed_operator");
   const boundaryKind =
@@ -281,20 +463,23 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
   const capSet = new Set<string>(rawCaps);
   const forcedSessionMode =
     optionalNonEmptyString(input.forced_session_mode, "forced_session_mode") ?? "dynamic";
+  const modelProfile = resolveModelPrefixStateCapabilities(input);
 
   const supportsSpanFold =
     capSet.has("fold_and_prefetch") || capSet.has("in_tree_span_fold");
   const supportsEpochReset =
-    capSet.has("epoch_reset") || hostId === "dsh" || hostId === "generic-cli";
+    capSet.has("epoch_reset") || hostId === "generic-cli";
 
   if (proposed === "KeepRaw") {
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "append_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: null,
     };
   }
@@ -304,27 +489,32 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "retain_native_keep_raw",
         effective_operator_candidate: "KeepRaw",
         replaces_prior_history: false,
         cold_prefix_rebuilt: false,
+        prefix_cache_invalidation_reason: null,
         host_downgrade_reason: "native_resume_retains_history",
       };
     }
     if (supportsSpanFold) {
+      const cacheRetention = evaluateSpanFoldPrefixCacheRetention(modelProfile, boundaryKind);
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "span_fold_to_receipt",
         effective_operator_candidate: "FoldToReceipt",
         replaces_prior_history: true,
-        cold_prefix_rebuilt: false,
+        cold_prefix_rebuilt: cacheRetention.coldPrefixRebuilt,
+        prefix_cache_invalidation_reason: cacheRetention.invalidationReason,
         host_downgrade_reason: null,
       };
     }
-    // Boundary CLIs (e.g. codex-cli without hooks) retain native rollout history on
-    // resume (#9711) and cannot delete mid-session spans, so settled FoldToReceipt
-    // can only replace input by promoting to a fresh-session EpochReset at a settled boundary.
+    // Boundary CLIs (e.g. codex-cli without hooks, or outer dsh without dsh-loopx-plugin)
+    // retain native history on resume (#9711) and cannot delete mid-session spans, so settled
+    // FoldToReceipt can only replace input by promoting to a fresh-session EpochReset at a settled boundary.
     if (
       supportsEpochReset &&
       forcedSessionMode !== "resume_locked" &&
@@ -335,20 +525,24 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "promote_settled_fold_to_epoch_reset",
         effective_operator_candidate: "EpochReset",
         replaces_prior_history: true,
         cold_prefix_rebuilt: true,
+        prefix_cache_invalidation_reason: "fresh_session_epoch_reset",
         host_downgrade_reason: "boundary_cli_lacks_span_fold_promoted_to_epoch_reset",
       };
     }
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "retain_native_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: "host_lacks_span_fold_and_native_resume_retains_history",
     };
   }
@@ -358,10 +552,12 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "retain_native_keep_raw",
         effective_operator_candidate: "KeepRaw",
         replaces_prior_history: false,
         cold_prefix_rebuilt: false,
+        prefix_cache_invalidation_reason: null,
         host_downgrade_reason: "native_resume_retains_history",
       };
     }
@@ -369,20 +565,24 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "fresh_session_epoch_reset",
         effective_operator_candidate: "EpochReset",
         replaces_prior_history: true,
         cold_prefix_rebuilt: true,
+        prefix_cache_invalidation_reason: "fresh_session_epoch_reset",
         host_downgrade_reason: null,
       };
     }
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "retain_native_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: "host_lacks_epoch_reset",
     };
   }
@@ -406,6 +606,10 @@ export function adjudicateContextStrategyAdoption(input: JsonObject): JsonObject
     host_id: hostId,
     supported_capabilities: input.supported_capabilities,
     forced_session_mode: input.forced_session_mode,
+    model_id: input.model_id,
+    serving_engine: input.serving_engine,
+    thinking_mode: input.thinking_mode,
+    model_capabilities: input.model_capabilities,
   });
 
   const policyObj = input.policy && typeof input.policy === "object" && !Array.isArray(input.policy)
