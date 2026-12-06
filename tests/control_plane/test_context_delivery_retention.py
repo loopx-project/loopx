@@ -3300,3 +3300,24 @@ def test_mid_checkpoint_rotating_digest_only_and_new_capture_protection(
         registry, runtime, "quota", "context-read", "--reference-file", orig_ref, cwd=project
     )
     assert rc_read_orig == 0 and read_orig["ok"] is True, read_orig
+
+
+def test_capture_context_recovery_triggers_opportunistic_recovery_pruning(
+    tmp_path: Path,
+) -> None:
+    from loopx.cli_commands.context_machine import capture_context_recovery
+
+    runtime_root = tmp_path / "runtime"
+    root = runtime_root / "context-delivery"
+    root.mkdir(parents=True, mode=0o700)
+    old_base = time.time() - 200_000.0
+    for index in range(70):
+        _make_dir(root, f"recovery-aged-{index:03d}", mtime=old_base + index)
+
+    published = capture_context_recovery({"ok": True, "items": []}, runtime_root=runtime_root)
+    assert Path(str(published["path"])).is_file()
+    # 70 aged recovery-* -> newest 64 kept, 6 oldest pruned pre-allocation while new recovery-* stays intact.
+    for index in range(6):
+        assert not (root / f"recovery-aged-{index:03d}").exists()
+    for index in range(6, 70):
+        assert (root / f"recovery-aged-{index:03d}").exists()

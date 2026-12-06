@@ -71,6 +71,12 @@ def capture_context_recovery(value: dict[str, Any], *, runtime_root: Path,
                 raise ValueError("machine context transport requires a private physical directory owned by this user") from error
         else:
             protect_private_path(root, directory=True)
+        try:
+            from .context_delivery_retention import maybe_prune_context_delivery_root
+
+            maybe_prune_context_delivery_root(root, runtime_root=runtime_root)
+        except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+            pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
         protect_private_path(directory, directory=True)
         reference = capture_context_projection(value, directory=directory, filename="required-context.json")
