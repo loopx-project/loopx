@@ -937,6 +937,71 @@ def test_unprepared_turn_does_not_become_admitted_after_deferral(tmp_path, provi
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recover_execution", [False, True])
+def test_claim_required_turn_settles_after_its_own_completion(tmp_path, provider, recover_execution):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    if recover_execution:
+        execution = ("--recover-execution",)
+    else:
+        code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                                   "--claimed-by", cli.AGENT_ID, cwd=project)
+        assert code == 0 and claim["ok"], claim
+        execution = ("--claim-operation-id", claim["claim_operation_id"])
+    # Complete without rerunning the guard: the Turn never records a prepared lease.
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", cli.TURN_ID, *execution,
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+    readback = read_heartbeat_settlement(runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+        todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry)
+    assert readback is not None and readback.prepared_lease_required and readback.prepared_lease is None
+
+    closeout = ("--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
+    code, after = _guard(project, runtime, registry)
+    assert code == 0 and after.get("effective_action") != "unsettled_host_turn_recovery", after
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_claim_required_turn_cannot_borrow_another_turns_completion(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID}",
+    )
+    code, pending = _guard(project, runtime, registry)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope,
+                               "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    other_turn = f"{cli.TURN_ID}-later"
+    code, later = _guard(project, runtime, registry, turn_id=other_turn)
+    assert code == 0 and later["execution_preparation"]["state"] == "ready", later
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--turn-instance-id", other_turn,
+                                   "--claim-operation-id", claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["ok"], completed
+
+    code, denied = _refresh(project, runtime, registry, "--settle-turn", "--settlement-receipt")
+    assert code == 1 and denied["error_code"] == "refresh_task_lease_unavailable", denied
+    assert not denied["appended"]
+    assert cli._spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_open_todo_with_committed_run_only_recovers_its_receipt(tmp_path, provider):
     project, runtime, registry = cli._write_fixture(tmp_path)
     cli._initialize_fixture_authority(project, runtime, provider=provider)
