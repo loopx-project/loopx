@@ -255,6 +255,51 @@ def test_merge_readiness_passes_ui_pr_with_top_level_and_blockquoted_fenced_log_
         assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
 
 
+def test_merge_readiness_passes_ui_pr_when_blockquote_interrupts_paragraph() -> None:
+    with_blank = (
+        "Summary overview paragraph.\n\n"
+        "> [before]: https://example.com/before.png\n"
+        "> [after]: https://example.com/after.png\n"
+        ">\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    without_blank = (
+        "Summary overview paragraph.\n"
+        "> [before]: https://example.com/before.png\n"
+        "> [after]: https://example.com/after.png\n"
+        ">\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    for body in (with_blank, without_blank):
+        pr = _base_pr(
+            files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+            body=body,
+        )
+        packet = build_pr_merge_readiness_packet(
+            pull_request=pr,
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
+    # Lazy continuation exiting a blockquote still does NOT start a link reference definition.
+    assert (
+        extract_pr_body_image_refs(
+            "> Quoted paragraph\n[before]: https://example.com/lazy.png\n\n![Before][before]\n"
+        )
+        == []
+    )
+
+
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
         (
