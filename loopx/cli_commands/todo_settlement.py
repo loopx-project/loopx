@@ -37,7 +37,7 @@ from ..control_plane.turn_driver.journal_store import turn_journal_observed_capa
 from ..control_plane.work_items.replan_history_codec import (
     effective_turn_cadence_context,
 )
-from ..control_plane.work_items.replan_semantics_codec import project_replan_semantics
+from ..control_plane.work_items.replan_semantics_codec import receipt_bound_successor_review
 from ..control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
@@ -145,7 +145,7 @@ def _todo_settlement_plan(
     )
 
 
-def _original_vision_successor_obligation(
+def _original_successor_obligation(
     args: argparse.Namespace,
     *,
     registry_path: Path,
@@ -177,27 +177,13 @@ def _original_vision_successor_obligation(
         or identity.replan_obligation_id != requested
         or guard.get("scope") != "turn_guard"
         or guard.get("selected_obligation_id") != requested
-        or not isinstance(review, dict)
-        or review.get("kind") != "vision_acceptance_gap"
     ):
         return None
-    # A live frontier can omit a receipt-bound review after the caller adopts
-    # its source. The same policy that qualifies writeback restores the review
-    # without selecting a different obligation or granting execution authority.
-    result = project_replan_semantics({
-        "operation": "receipt_bound_obligation",
-        "guard_scoped": True,
-        "selected_obligation_id": requested,
-        "agent_id": identity.agent_id,
-        "goal_id": identity.goal_id,
-        "guard_turn_instance_id": identity.turn_instance_id,
-        "guard_recorded_at": receipt.admission_recorded_at,
-        "replay_phase": "open",
-        "current_obligation": None,
-        "transition_candidates": [],
-        "receipt_review": review,
-    })
-    return result["obligation"]
+    return receipt_bound_successor_review(
+        obligation_id=requested,
+        agent_id=identity.agent_id,
+        review=review if isinstance(review, dict) else None,
+    )
 
 
 def _validated_replan_successor_obligation(
@@ -289,8 +275,8 @@ def _validated_replan_successor_obligation(
         ),
     )
     expected_provider_revision = None
-    if obligation is None:
-        recovered = _original_vision_successor_obligation(
+    if (obligation or {}).get("obligation_id") != requested:
+        recovered = _original_successor_obligation(
             args,
             registry_path=registry_path,
             runtime_root=runtime_root,
