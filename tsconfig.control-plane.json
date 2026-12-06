@@ -14,7 +14,7 @@
   },
   "include": [
     "loopx/control_plane/**/*.ts",
-    "loopx/zcode_goal_mode/**/*.ts",
+    "loopx/hosts/zcode/**/*.ts",
     "loopx/capabilities/manager_context/discovery_projection.ts",
     "examples/nokv-authority-store/live-qualification.ts",
     "examples/coordination/*.ts",
