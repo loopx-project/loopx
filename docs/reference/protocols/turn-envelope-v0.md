@@ -28,6 +28,17 @@ saved source retains original work, acceptance, Stop, required reads and
 permission facts. When progressive or Delta delivery returns navigation,
 follow its pinned reader for the same admission.
 
+The Codex App heartbeat passes its caller-supplied scopes and rules to
+`quota should-run` through `--heartbeat-guidance`. The initial work read and
+the private capture expose them at `interaction_contract.agent_channel.work_context.caller_guidance`.
+Same-Turn Todo selection carries the current inputs forward. A new invocation
+without those inputs omits the field. Admission, Stop and settlement continue
+to use their existing owners.
+
+Codex App 心跳将本次调用的作用域、权限说明和材料处理规则传给普通调度入口。
+首次工作读取和私有捕获都可回读这些内容。同轮选择待办时沿用本次输入，
+新调用省略输入时该字段也随之省略。准入、停止和结算仍由原控制面判断。
+
 ```bash
 loopx --format json quota should-run --goal-id <goal-id> --agent-id <agent-id> \
   --turn-instance-id <turn-id> --decision-output-dir ./complete-001

@@ -2,11 +2,33 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION
 from ..control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
+
+
+def _attach_heartbeat_guidance(payload: dict[str, object], guidance: dict) -> dict[str, object]:
+    """Attach invocation-local guidance after admission, before private capture."""
+    from ..control_plane.heartbeat.agent import heartbeat_guidance_argument
+
+    interaction = payload.get("interaction_contract")
+    if not isinstance(interaction, dict):
+        return payload
+    channels = dict(interaction)
+    agent = channels.get("agent_channel")
+    if isinstance(agent, dict) and isinstance(work := agent.get("work_context"), dict):
+        channels["agent_channel"] = {**agent, "work_context": {**work, "caller_guidance": guidance}}
+    cli = channels.get("cli_channel")
+    if isinstance(cli, dict) and isinstance(selection := cli.get("selection_command"), dict):
+        template = selection.get("command_args_template")
+        if isinstance(template, str):
+            argument = shlex.quote(heartbeat_guidance_argument(guidance))
+            channels["cli_channel"] = {**cli, "selection_command": {
+                **selection, "command_args_template": f"{template} {argument}"}}
+    return {**payload, "interaction_contract": channels}
 
 
 def compose_quota_work_contract(payload: dict[str, object], args: argparse.Namespace, *,
@@ -23,6 +45,10 @@ def compose_quota_work_contract(payload: dict[str, object], args: argparse.Names
     from ..control_plane.quota.error_codes import QuotaDecisionTransportError
     from ..control_plane.quota.turn_envelope import compose_turn_decision
     from .quota_request import quota_detail_sections_from_args
+
+    guidance = getattr(args, "caller_guidance", None)
+    if guidance:
+        payload = _attach_heartbeat_guidance(payload, guidance)
 
     detail_sections = quota_detail_sections_from_args(args)
     capture_reference_file = (
