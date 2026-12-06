@@ -62,7 +62,7 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
     from types import SimpleNamespace
 
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
     from loopx.hosts import oar_client, oar_deadline
     from tests.test_loopx_turn_codex_cli import _request
 
@@ -76,9 +76,9 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
 
     def startup_lock(path, **kwargs):
         startup_limits.append(kwargs["timeout_seconds"])
-        return exclusive_file_lock(path, **kwargs)
+        return exclusive_cross_runtime_file_lock(path, **kwargs)
 
-    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_file_lock", startup_lock)
+    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_cross_runtime_file_lock", startup_lock)
     request = _request()
     with exclusive_file_lock(runtime_dir / locator):
         with pytest.raises(BuiltInHostError) as timed_out:

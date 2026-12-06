@@ -26,6 +26,7 @@ import { SessionEnricher } from './session-enrich.js';
 import { MachineUsageMeter } from './machine-usage.js';
 import { claudeConfigDirs, codexHomes, transcriptHome } from './adapters/transcript-usage.js';
 import { sessionStoreKey } from './adapters/types.js';
+import { closeSharedCoreOarHostClients } from './adapters/oar-core.js';
 import { Scheduler } from './scheduler.js';
 import { Store } from './store.js';
 import { TerminalManager } from './terminals.js';
@@ -335,6 +336,7 @@ async function main(): Promise<void> {
     workerReports.stop();
     await larkEvents.dispose();
     await manager.shutdown();
+    closeSharedCoreOarHostClients();
     await manager.personal.proactive.flush();
     terminals.dispose();
     desktop.dispose();

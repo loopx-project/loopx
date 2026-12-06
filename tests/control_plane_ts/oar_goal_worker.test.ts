@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,8 +9,10 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import {
   buildGoalQuotaArgs,
   computeGoalWaitPlan,
+  consumeGoalQuotaBridgeFromEnv,
   createGoalWorkerStateStore,
   createGoalQuotaProbe,
+  createLoopbackQuotaProbe,
   GoalWorkerLeaseLostError,
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
@@ -22,6 +25,7 @@ import {
   type GoalWorkerLock,
   type GoalWorkerStateStore,
 } from "../../loopx/control_plane/oar/goal_worker.ts";
+import { oarSecretDenyOverlay } from "../../loopx/control_plane/oar/runtime_loader.ts";
 import { OarSessionHub } from "../../loopx/control_plane/oar/session_hub.ts";
 import { OarSessionSqliteStore } from "../../loopx/control_plane/oar/session_sqlite_store.ts";
 
@@ -1413,4 +1417,196 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
       store3.close();
     }
   }
+});
+
+test("consumeGoalQuotaBridgeFromEnv scrubs bridge credentials and rejects non-loopback or partial config", () => {
+  const cleanEnv: NodeJS.ProcessEnv = {
+    LOOPX_OAR_QUOTA_BRIDGE_HOST: "127.0.0.1",
+    LOOPX_OAR_QUOTA_BRIDGE_PORT: "45123",
+    LOOPX_OAR_QUOTA_BRIDGE_TOKEN: "secret-bridge-token",
+    OTHER_VAR: "keep",
+  };
+  const parsed = consumeGoalQuotaBridgeFromEnv(cleanEnv);
+  assert.deepEqual(parsed, { host: "127.0.0.1", port: 45123, token: "secret-bridge-token" });
+  assert.equal(cleanEnv.LOOPX_OAR_QUOTA_BRIDGE_HOST, undefined);
+  assert.equal(cleanEnv.LOOPX_OAR_QUOTA_BRIDGE_PORT, undefined);
+  assert.equal(cleanEnv.LOOPX_OAR_QUOTA_BRIDGE_TOKEN, undefined);
+  assert.equal(cleanEnv.OTHER_VAR, "keep");
+
+  assert.equal(consumeGoalQuotaBridgeFromEnv({}), null);
+  assert.throws(
+    () =>
+      consumeGoalQuotaBridgeFromEnv({
+        LOOPX_OAR_QUOTA_BRIDGE_HOST: "example.com",
+        LOOPX_OAR_QUOTA_BRIDGE_PORT: "45123",
+        LOOPX_OAR_QUOTA_BRIDGE_TOKEN: "secret",
+      }),
+    /loopback/,
+  );
+  assert.throws(
+    () => consumeGoalQuotaBridgeFromEnv({ LOOPX_OAR_QUOTA_BRIDGE_PORT: "45123" }),
+    /non-empty/,
+  );
+
+  const denied = oarSecretDenyOverlay({
+    LOOPX_OAR_QUOTA_BRIDGE_TOKEN: "secret",
+    LOOPX_OAR_QUOTA_BRIDGE_PORT: "45123",
+  });
+  assert.equal(denied.LOOPX_OAR_QUOTA_BRIDGE_TOKEN, null);
+  assert.equal(denied.LOOPX_OAR_QUOTA_BRIDGE_PORT, null);
+});
+
+test("runOarGoalWorker reuses one persistent loopback quota bridge connection across cycles without spawning loopx CLI", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-quota-bridge-"));
+  const stateDir = path.join(dir, "state");
+  const prevAllow = process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+  process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = "1";
+
+  const expectedToken = "bridge-secret-123";
+  let connectionCount = 0;
+  const receivedRequests: Array<Record<string, unknown>> = [];
+  const decisions: GoalQuotaDecision[] = [
+    runNowDecision(),
+    runNowDecision(),
+    terminalDecision(),
+  ];
+  const openSockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    connectionCount += 1;
+    openSockets.add(socket);
+    socket.setNoDelay(true);
+    socket.setEncoding("utf8");
+    let raw = "";
+    socket.on("data", (chunk: string) => {
+      raw += chunk;
+      while (true) {
+        const nl = raw.indexOf("\n");
+        if (nl < 0) break;
+        const line = raw.slice(0, nl);
+        raw = raw.slice(nl + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as Record<string, unknown>;
+        receivedRequests.push(req);
+        assert.equal(req.token, expectedToken);
+        const decision = decisions[Math.min(receivedRequests.length - 1, decisions.length - 1)]!;
+        socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision })}\n`);
+      }
+    });
+    socket.on("close", () => openSockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const hub = new OarSessionHub();
+  t.after(async () => {
+    if (prevAllow === undefined) delete process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+    else process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = prevAllow;
+    await hub.disposeAll();
+    for (const sock of openSockets) sock.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const result = await runOarGoalWorker({
+    hub,
+    runtimeId: "scripted",
+    goalId: "goal-bridge-e2e",
+    directory: dir,
+    agentId: "agent-bridge",
+    registryPath: path.join(dir, "registry.json"),
+    availableCapabilities: ["cap_x"],
+    stateDir,
+    quotaBridge: { host: "127.0.0.1", port, token: expectedToken },
+    scriptedTurns: [{ text: "Bridge turn 1" }, { text: "Bridge turn 2" }],
+  });
+
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 2);
+  assert.equal(result.lastText, "Bridge turn 2");
+  assert.equal(receivedRequests.length, 3);
+  assert.equal(connectionCount, 1, "all quota probes must reuse ONE persistent loopback socket");
+  assert.equal(receivedRequests[0]?.goal_id, "goal-bridge-e2e");
+  assert.equal(receivedRequests[0]?.agent_id, "agent-bridge");
+  assert.deepEqual(receivedRequests[0]?.available_capabilities, ["cap_x"]);
+});
+
+test("quota probes reconnect after idle EOF, propagate cancellation, and never replay a submitted poll", async (t) => {
+  let reqNum = 0;
+  const openSockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    openSockets.add(socket);
+    socket.setEncoding("utf8");
+    let raw = "";
+    socket.on("data", (chunk: string) => {
+      raw += chunk;
+      const nl = raw.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(raw.slice(0, nl)) as Record<string, unknown>;
+      raw = raw.slice(nl + 1);
+      reqNum += 1;
+      if (reqNum === 1) {
+        // Respond then close the socket after the reply to simulate idle EOF.
+        socket.end(`${JSON.stringify({ ok: true, request_id: req.request_id, decision: runNowDecision() })}\n`);
+      } else if (reqNum === 2) {
+        // Second call arrives over a fresh reconnected socket.
+        socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision: terminalDecision() })}\n`);
+      } else if (reqNum === 3) {
+        // The quota authority recorded this poll, but its reply was lost.
+        socket.destroy();
+      } else if (reqNum === 4) {
+        socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision: runNowDecision() })}\n`);
+      } else if (reqNum === 5) {
+        socket.write(`${JSON.stringify({ ok: false, request_id: req.request_id, error: { message: "quota evaluation failed" } })}\n`);
+      }
+      // The final call intentionally hangs so AbortSignal cancels it.
+    });
+    socket.on("close", () => openSockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const probe = createLoopbackQuotaProbe({ host: "127.0.0.1", port, token: "tok" });
+  t.after(async () => {
+    probe.close?.();
+    for (const sock of openSockets) sock.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const baseState = {
+    schemaVersion: "loopx_oar_goal_worker_v0",
+    goalId: "goal-abort",
+    runtimeId: "scripted",
+    directory: "/tmp",
+    agentId: null,
+    registryPath: null,
+    availableCapabilities: [],
+    nativeSessionId: null,
+    startedAt: Date.now(),
+    turns: 0,
+    initialTaskDelivered: false,
+    pendingTaskBody: null,
+    schedulerToken: "",
+    unchangedPolls: 0,
+    probeRetryCount: 0,
+    paused: false,
+    pausedReason: null,
+    updatedAt: Date.now(),
+  };
+
+  assert.equal((await probe(baseState, { directory: "/tmp" })).should_run, true);
+  // Wait briefly for the server's FIN to close the idle socket, then confirm transparent reconnect.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal((await probe(baseState, { directory: "/tmp" })).effective_action, "terminal_no_followup");
+
+  await assert.rejects(probe(baseState, { directory: "/tmp" }), /closed/);
+  assert.equal(reqNum, 3, "a lost response must not issue a second host poll");
+  assert.equal((await probe(baseState, { directory: "/tmp" })).should_run, true);
+  await assert.rejects(probe(baseState, { directory: "/tmp" }), /quota evaluation failed/);
+  assert.equal(reqNum, 5, "an explicit evaluation error must reach the worker without replay");
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new Error("budget-expired")), 40);
+  await assert.rejects(
+    probe(baseState, { directory: "/tmp", signal: controller.signal }),
+    /budget-expired/,
+  );
 });

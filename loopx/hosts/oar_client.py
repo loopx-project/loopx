@@ -47,7 +47,7 @@ from ..control_plane.runtime.private_permissions import (
     protect_private_path,
     require_private_path,
 )
-from ..file_lock import exclusive_file_lock
+from ..file_lock import exclusive_cross_runtime_file_lock
 
 if TYPE_CHECKING:
     from .oar_deadline import OarTurnDeadline
@@ -90,7 +90,11 @@ _PRIVATE_HOST_ENV_KEYS = frozenset({
     "LOOCHAT_TOKEN",
     "CALLI_TOKEN",
 })
-_PRIVATE_HOST_ENV_PREFIXES = ("LOOPX_WORKBENCH_OAR_CORE_", "LOOCHAT_OAR_CORE_")
+_PRIVATE_HOST_ENV_PREFIXES = (
+    "LOOPX_WORKBENCH_OAR_CORE_",
+    "LOOCHAT_OAR_CORE_",
+    "LOOPX_OAR_QUOTA_BRIDGE_",
+)
 
 StreamEventCallback = Callable[[dict[str, object]], None]
 
@@ -799,7 +803,7 @@ class OarSessionClient:
                 _reap_exited_daemon_pid(existing.pid)
 
         startup_lock_target = info_path.with_name(f"{info_path.name}.startup")
-        with exclusive_file_lock(
+        with exclusive_cross_runtime_file_lock(
             startup_lock_target,
             timeout_seconds=_rpc_timeout(STARTUP_WAIT_SECONDS + 5.0, deadline),
             operation="oar_host_startup",

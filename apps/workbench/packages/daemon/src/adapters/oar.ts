@@ -4,9 +4,17 @@ import type { AgentAdapter, AgentSession, LoginSession, LoginState, ModelOption,
 import { EFFORT_LEVELS, sessionEnvironment } from './types.js';
 import { agentLoginRequired } from './diagnostics.js';
 import { oarSessionObservation } from './oar-status.js';
-import { coreOarBridge, openCoreOarSession } from './oar-core.js';
+import {
+  CoreOarHostBackend,
+  coreOarHostConfig,
+  sharedCoreOarHostClient,
+  type OarManagedSession,
+  type OarOpenSessionRequest,
+  type OarSessionBackend,
+} from './oar-core.js';
 import { oarImages, oarTurnResult, projectOarEvent } from './oar-events.js';
 export { projectOarEvent } from './oar-events.js';
+export type { OarManagedSession, OarOpenSessionRequest, OarSessionBackend } from './oar-core.js';
 
 const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
 
@@ -82,11 +90,27 @@ export class OarAdapter implements AgentAdapter {
   private runtime?: Promise<Runtime>;
   private probe?: { at: number; value: Promise<AvailableInstallation | null> };
 
-  constructor(readonly id: OarAgentId, private readonly command: string[] = [], private readonly env: Record<string, string> = {},
-    private readonly runtimeLoader: (id: OarAgentId) => Promise<Runtime> = loadRuntime) {
+  constructor(
+    readonly id: OarAgentId,
+    private readonly command: string[] = [],
+    private readonly env: Record<string, string> = {},
+    private readonly runtimeLoader: (id: OarAgentId) => Promise<Runtime> = loadRuntime,
+    private readonly customBackend?: OarSessionBackend,
+  ) {
     const meta = OAR_AGENTS.find(agent => agent.adapter === id)!;
     this.label = meta.label;
     this.installGuide = meta.installGuide;
+  }
+
+  private resolveSessionBackend(installed: AvailableInstallation): OarSessionBackend {
+    if (this.customBackend) return this.customBackend;
+    if (this.runtimeLoader === loadRuntime) {
+      const config = coreOarHostConfig();
+      if (config) {
+        return new CoreOarHostBackend(sharedCoreOarHostClient(config));
+      }
+    }
+    return new LocalOarBackend(() => this.engine(), installed);
   }
 
   private engine(): Promise<Runtime> {
@@ -197,28 +221,22 @@ export class OarAdapter implements AgentAdapter {
     if (opts.speed) throw new Error('OAR service tiers are not exposed by this adapter.');
     const installed = await this.installation();
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
-    const options = {
-      cwd: opts.cwd, resume: opts.resumeId, model: opts.model, effort: opts.effort,
+    const request: OarOpenSessionRequest = {
+      runtimeId: this.id,
+      cwd: opts.cwd,
+      permissionMode: 'unrestricted_explicit',
+      resume: opts.resumeId,
+      model: opts.model,
+      effort: opts.effort,
       env: this.environment(opts.coordinationEnv),
       ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
       retainedBytes: 8 * 1024 * 1024,
+      ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
+      ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
     };
-    const bridge = coreOarBridge();
-    let session: AgentSession & { readonly agentSessionId: string };
-    if (bridge) {
-      const managed = await openCoreOarSession(bridge, {
-        ...options, runtimeId: this.id, permissionMode: 'unrestricted_explicit',
-        ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
-        ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
-      });
-      this.capabilities.images = managed.images;
-      session = managed;
-    } else {
-      const runtime = await this.engine();
-      const native = await runtime.session(installed, options);
-      this.capabilities.images = native.capabilities.images;
-      session = new OarSession(native);
-    }
+    const backend = this.resolveSessionBackend(installed);
+    const session = await backend.openSession(request);
+    this.capabilities.images = session.images;
     try {
       opts.onSessionId?.(session.agentSessionId);
       return session;
@@ -230,9 +248,33 @@ export class OarAdapter implements AgentAdapter {
   }
 }
 
-class OarSession implements AgentSession {
+export class LocalOarBackend implements OarSessionBackend {
+  readonly owner = 'standalone' as const;
+
+  constructor(
+    private readonly loadEngine: () => Promise<Runtime>,
+    private readonly installed: AvailableInstallation,
+  ) {}
+
+  async openSession(params: OarOpenSessionRequest): Promise<OarManagedSession> {
+    const runtime = await this.loadEngine();
+    const native = await runtime.session(this.installed, {
+      cwd: params.cwd,
+      resume: params.resume,
+      model: params.model,
+      effort: params.effort,
+      env: params.env,
+      ...(params.launchArgs?.length ? { launchArgs: [...params.launchArgs] } : {}),
+      retainedBytes: params.retainedBytes,
+    });
+    return new OarSession(native);
+  }
+}
+
+class OarSession implements OarManagedSession {
   constructor(private readonly session: Session) {}
   get agentSessionId() { return this.session.id; }
+  get images() { return this.session.capabilities.images; }
 
   oarStatus(): OarSessionObservation | null {
     const status = this.session.status().value;

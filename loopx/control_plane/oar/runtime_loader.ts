@@ -370,11 +370,18 @@ const STRIPPED_OAR_SECRET_KEYS = new Set<string>([
   "LOOCHAT_TOKEN",
   "CALLI_TOKEN",
 ]);
-const STRIPPED_OAR_SECRET_PREFIXES = ["LOOPX_WORKBENCH_OAR_CORE_", "LOOCHAT_OAR_CORE_"] as const;
+const STRIPPED_OAR_SECRET_PREFIXES = [
+  "LOOPX_WORKBENCH_OAR_CORE_",
+  "LOOCHAT_OAR_CORE_",
+  "LOOPX_OAR_QUOTA_BRIDGE_",
+] as const;
 
 function isStrippedOarSecretKey(key: string): boolean {
   const upper = key.toUpperCase();
-  return STRIPPED_OAR_SECRET_KEYS.has(upper) || STRIPPED_OAR_SECRET_PREFIXES.some((prefix) => upper.startsWith(prefix));
+  return (
+    STRIPPED_OAR_SECRET_KEYS.has(upper) ||
+    STRIPPED_OAR_SECRET_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
 }
 
 /** Build an env deny-overlay masking LoopX/Workbench/legacy bearer secrets from child processes. */
