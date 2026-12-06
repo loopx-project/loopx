@@ -144,9 +144,9 @@ test("ordinary completion is conditional on deliverable acceptance, not Turn acc
   assert.match(plan.steps[0].precondition, /Todo done does not settle the Turn/);
   assert.match(plan.steps[0].precondition, /unfinished Todo open with its original declaration/);
   assert.doesNotMatch(plan.steps[0].precondition, /Prior-feedback|semantic_closeout/);
-  assert.match(plan.steps[1].precondition, /new evidence produced or obtained by this admitted work.*artifact\/input/);
-  assert.match(plan.steps[1].precondition, /Prior-feedback readback.*deterministic repetition without new information are context/);
-  assert.match(plan.steps[1].precondition, /not this Turn's progress; use them to advance the task first/);
+  assert.match(plan.steps[1].precondition, /new evidence from this admitted work.*artifact\/input/);
+  assert.match(plan.steps[1].precondition,
+    /prior-feedback readback, bookkeeping and deterministic repetition without new information to advance work before claiming progress/);
   assert.match(plan.steps[1].precondition, /Follow the remaining plan.*yield for freshly guarded continuation/);
   assert.doesNotMatch(plan.steps[0].precondition, /spend before the next decision/);
   assert.match(plan.steps[1].precondition, /--agent-vision-json/);

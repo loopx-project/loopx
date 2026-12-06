@@ -276,8 +276,29 @@ test("ready work defers exact settlement authoring to the original capture", () 
       {kind: "operator_inbox", capability_id: "manager-context", ordering: "before_work",
         source: "turn_start_capability_hook", hook_id: "manager.context_inbox", command: "read inbox"}]}}};
   const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
-  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
-    detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  const steady = {host_surface: "codex_app", host_action: "none",
+    host_action_contract: "skip_automation_update_when_apply_needed_false",
+    stateful_backoff: {schema_version: "app_automation_stateful_backoff_v0", apply_needed: false, ack_needed: false}};
+  const hostAction = "/scheduler_hint/app_automation/host_action";
+  const ackFields = [hostAction, "/scheduler_hint/app_automation/ack_hint"];
+  const visionField = detailRoot + "/vision_authoring";
+  const attachmentField = detailRoot + "/optional_attachments";
+  const pendingCli = pending.interaction_contract.cli_channel;
+  for (const [app, schedulerFields] of [[observed, ackFields], [steady, [hostAction]]] as const) {
+    const current = {...pending, scheduler_hint: {app_automation: app}};
+    assert.deepEqual(pendingInboxSettlementSelectors(current), [visionField, ...schedulerFields]);
+    for (const optional_attachments of [[{...explore, required: true}], [{...explore, future_obligation: "Read before use."}]]) {
+      const otherStep = {...step, optional_attachments};
+      const other = {...current, interaction_contract: {...current.interaction_contract, cli_channel: {
+        ...pendingCli, settlement_plan: {...pendingCli.settlement_plan, ordered_steps: [otherStep]},
+      }}};
+      assert.deepEqual(pendingInboxSettlementSelectors(other), [visionField, attachmentField, ...schedulerFields]);
+    }
+  }
+  for (const app of [{...steady, host_surface: "other"}, {...steady, ack_hint: observed.ack_hint},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, apply_needed: true}},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, ack_needed: true}}])
+    assert.equal(pendingInboxSettlementSelectors({...pending, scheduler_hint: {app_automation: app}}), undefined);
   for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
     {...pending, interaction_contract: payload.interaction_contract},
     {...pending, selected_todo: {todo_id: "different"}},
