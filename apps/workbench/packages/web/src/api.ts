@@ -1562,9 +1562,9 @@ export interface SkillLocation {
   agents: string[];
 }
 
-/** One skill as it stands in one folder. */
+/** One skill as it stands in one folder, or in a runtime's read-only inventory. */
 export interface SkillPlace {
-  /** The folder the skill sits in, not the skill's own folder. */
+  /** The folder the skill sits in, or the runtime's read-only path/source label. */
   path: string;
   mtime: string;
   sizeBytes: number;
@@ -1572,6 +1572,12 @@ export interface SkillPlace {
   /** sha256 of the layout plus the SKILL.md: how two machines tell they hold the same. */
   digest: string;
   agents: string[];
+  readOnly?: boolean;
+  description?: string;
+  scope?: string;
+  source?: string;
+  plugin?: string;
+  enabled?: boolean;
 }
 
 /** A skill merged across the folders it sits in, newest first. */
@@ -1586,6 +1592,7 @@ export interface SkillEntry extends SkillPlace {
 export interface SkillsListing {
   locations: SkillLocation[];
   skills: SkillEntry[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillEntry {
@@ -1616,6 +1623,7 @@ export interface McpServer {
   name: string;
   config: Record<string, unknown>;
   sourcePath: string;
+  readOnly?: boolean;
 }
 
 /** One agent instance's MCP servers, as the machine this client is for reads them. */
@@ -1623,6 +1631,7 @@ export interface McpAgentListing {
   agent: string;
   writable: boolean;
   servers: McpServer[];
+  partial?: boolean;
   error?: string;
 }
 

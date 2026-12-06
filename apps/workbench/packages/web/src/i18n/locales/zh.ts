@@ -2002,6 +2002,8 @@ export const zh = {
   'diag.copy': (agent: string) => `复制 ${agent} 诊断`,
   'diag.version': 'CLI / 桥接程序版本',
   'diag.versionUnknown': '原生 CLI 未报告',
+  'diag.updateAvailable': (latest: string) => `可更新至 ${latest}`,
+  'diag.updateCurrent': '已是最新',
   'diag.protocol': '接入协议',
   'diag.protocolUnknown': '未获取',
   'diag.models': '可选模型',
@@ -2235,6 +2237,8 @@ export const zh = {
   'skills.clearSearch': '清除搜索',
   'skills.reload': '重新读取',
   'skills.unreachable': '连不上',
+  'inventory.agentPartial': (machine: string, agent: string) => `${machine} 的 ${agent} 仅返回了部分清单。`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${machine} 的 ${agent} 读取失败：${error}`,
   'skills.readFailed': (machine: string) => `${machine}：读取失败，点击重新读取重试。`,
   'skills.loading': '正在读取各台机器的技能…',
   'skills.noMatch': '没有匹配的技能。',
@@ -2242,6 +2246,7 @@ export const zh = {
   'skills.differsHint': '各处的副本内容不一样',
   'skills.differs': '版本不同',
   'skills.files': (n: number) => `${n} 个文件`,
+  'skills.readOnly': '只读',
   'skills.installedHere': (n: number) => `装在这台机器，${n} 个 agent 可用`,
   'skills.installedOn': (machine: string) => `装在 ${machine}`,
   'skills.syncToMachine': (machine: string) => `同步到 ${machine}`,
@@ -2525,6 +2530,7 @@ export const zh = {
 
   // MCP
   'mcp.unknownConfig': '未知配置',
+  'mcp.readOnlyConfig': '只读发现',
   'mcp.noConfig': '没有登记配置。',
   'mcp.details': '查看详情',
   'mcp.editNote': '编辑标注',

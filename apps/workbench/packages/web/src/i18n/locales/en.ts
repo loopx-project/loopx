@@ -2002,6 +2002,8 @@ export const en: Messages = {
   'diag.copy': (agent: string) => `Copy ${agent} diagnostics`,
   'diag.version': 'CLI / bridge version',
   'diag.versionUnknown': 'Not reported by the native CLI',
+  'diag.updateAvailable': (latest: string) => `Update available: ${latest}`,
+  'diag.updateCurrent': 'Up to date',
   'diag.protocol': 'Protocol',
   'diag.protocolUnknown': 'Not known',
   'diag.models': 'Models',
@@ -2237,6 +2239,8 @@ export const en: Messages = {
   'skills.clearSearch': 'Clear search',
   'skills.reload': 'Reload',
   'skills.unreachable': 'Unreachable',
+  'inventory.agentPartial': (machine: string, agent: string) => `${agent} on ${machine} returned an incomplete inventory.`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${agent} on ${machine} could not be read: ${error}`,
   'skills.readFailed': (machine: string) => `${machine}: could not read. Click Reload to try again.`,
   'skills.loading': 'Reading skills on every machine…',
   'skills.noMatch': 'No matching skills.',
@@ -2244,6 +2248,7 @@ export const en: Messages = {
   'skills.differsHint': 'The copies differ between places',
   'skills.differs': 'Differs',
   'skills.files': (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`,
+  'skills.readOnly': 'Read-only',
   'skills.installedHere': (n: number) => `Installed on this machine, available to ${n} ${n === 1 ? 'agent' : 'agents'}`,
   'skills.installedOn': (machine: string) => `Installed on ${machine}`,
   'skills.syncToMachine': (machine: string) => `Sync to ${machine}`,
@@ -2527,6 +2532,7 @@ export const en: Messages = {
 
   // MCP
   'mcp.unknownConfig': 'Unknown config',
+  'mcp.readOnlyConfig': 'Read-only discovery',
   'mcp.noConfig': 'No config registered.',
   'mcp.details': 'View details',
   'mcp.editNote': 'Edit note',

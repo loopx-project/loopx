@@ -2000,6 +2000,8 @@ export const ja: Messages = {
   'diag.copy': (agent: string) => `${agent} の診断をコピー`,
   'diag.version': 'CLI / ブリッジのバージョン',
   'diag.versionUnknown': 'ネイティブ CLI から報告なし',
+  'diag.updateAvailable': (latest: string) => `アップデート可能: ${latest}`,
+  'diag.updateCurrent': '最新',
   'diag.protocol': '接続プロトコル',
   'diag.protocolUnknown': '未取得',
   'diag.models': '選択できるモデル',
@@ -2233,6 +2235,8 @@ export const ja: Messages = {
   'skills.clearSearch': '検索をクリア',
   'skills.reload': '再読み込み',
   'skills.unreachable': '接続できません',
+  'inventory.agentPartial': (machine: string, agent: string) => `${machine} の ${agent} からは一部の項目のみ取得できました。`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${machine} の ${agent} を読み込めませんでした：${error}`,
   'skills.readFailed': (machine: string) => `${machine}：読み込みに失敗しました。再読み込みでやり直してください。`,
   'skills.loading': '各マシンのスキルを読み込み中…',
   'skills.noMatch': '一致するスキルはありません。',
@@ -2240,6 +2244,7 @@ export const ja: Messages = {
   'skills.differsHint': '場所によってコピーの内容が異なります',
   'skills.differs': 'バージョンが異なる',
   'skills.files': (n: number) => `${n} 個のファイル`,
+  'skills.readOnly': '読み取り専用',
   'skills.installedHere': (n: number) => `このマシンにインストール済み。${n} 件のエージェントで利用可能`,
   'skills.installedOn': (machine: string) => `${machine} にインストール済み`,
   'skills.syncToMachine': (machine: string) => `${machine} に同期`,
@@ -2523,6 +2528,7 @@ export const ja: Messages = {
 
   // MCP
   'mcp.unknownConfig': '不明な設定',
+  'mcp.readOnlyConfig': '読み取り専用',
   'mcp.noConfig': '登録された設定はありません。',
   'mcp.details': '詳細を見る',
   'mcp.editNote': 'メモを編集',
