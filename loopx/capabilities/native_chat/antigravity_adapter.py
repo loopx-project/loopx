@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -23,7 +24,11 @@ from .antigravity_activity import AntigravityActivity
 from . import antigravity_cascade as _cascade
 from . import antigravity_discovery as _discovery
 from . import antigravity_observations as _obs
-from .manager_input import manager_input_matches as manager_input_matches
+from .manager_input import (
+    extract_manager_user_message as _extract_manager_user_message,
+    manager_input_matches as manager_input_matches,
+    manager_turn_input as _manager_turn_input,
+)
 from .rollover_history import (
     MAX_MESSAGES as ANTIGRAVITY_ROLLOVER_MAX_MESSAGES,
     MAX_ITEM_CHARS as ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS,
@@ -308,6 +313,8 @@ class AntigravityAdapter:
         self._system_primed = False
         self.workspace_instructions_loaded = workspace_instructions_loaded
         self._primed_turn_prompt_mode: str | None = None
+        self._manager_context_delta_baseline: object | None = None
+        self._pending_context_delta_state: object | None = None
         self._closed = False
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
@@ -519,6 +526,7 @@ class AntigravityAdapter:
             self._active_turn_id = None
             self._active_cascade_id = None
             self._read_only_review = False
+            self._pending_context_delta_state = None
 
     def _run_turn(
         self, message: str, event_sink: EventSink | None = None, *,
@@ -562,7 +570,30 @@ class AntigravityAdapter:
                 start_step_index = 0
                 self._system_primed = False
                 self._primed_turn_prompt_mode = None
+                self._manager_context_delta_baseline = None
                 self._pending_history = list(self._recent_history)
+        pending_delta = self._pending_context_delta_state
+        if (
+            pending_delta is not None
+            and (
+                getattr(pending_delta, "delta_applied", False)
+                or getattr(pending_delta, "read_instruction_was_primed", False)
+            )
+            and (
+                isolated_cascade
+                or self._read_only_review
+                or target_cascade_id != getattr(pending_delta, "cascade_id", None)
+            )
+        ):
+            original_user_message = _extract_manager_user_message(message)
+            full_ctx = getattr(pending_delta, "full_offloaded_context", None)
+            if original_user_message is not None and isinstance(full_ctx, dict):
+                message = _manager_turn_input(
+                    self,
+                    original_user_message,
+                    json.dumps(full_ctx, ensure_ascii=False),
+                    force_full_read_instruction=True,
+                )
         full_prompt = self._build_turn_prompt(
             message, isolated_cascade=isolated_cascade, raw_prompt=raw_prompt,
         )
@@ -898,6 +929,15 @@ class AntigravityAdapter:
         )
         if not isolated_cascade and not self._read_only_review:
             self._primed_turn_prompt_mode = self.runtime_profile
+            pending_delta = self._pending_context_delta_state
+            baseline = getattr(pending_delta, "baseline", None)
+            if baseline is not None:
+                self._manager_context_delta_baseline = replace(
+                    baseline,
+                    cascade_id=target_cascade_id,
+                    read_instruction_primed=True,
+                )
+                self._pending_context_delta_state = None
             self._recent_history = _rollover_history([
                 *self._recent_history,
                 {"role": "user", "content": message},
