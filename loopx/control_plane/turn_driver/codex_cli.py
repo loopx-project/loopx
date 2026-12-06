@@ -1159,6 +1159,12 @@ def _run_codex_via_oar(
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
+    if "LOOPX_TURN_KEY" in mcp_env:
+        # @botiverse/oar's sessionCredentialRedactor treats any *_KEY MCP env
+        # var as a secret and would replace the public turn_key in Codex output
+        # with "[redacted]". collaboration_mcp reads LOOPX_TURN_KEY_ID first.
+        mcp_env = {**mcp_env, "LOOPX_TURN_KEY_ID": mcp_env["LOOPX_TURN_KEY"]}
+        mcp_env.pop("LOOPX_TURN_KEY", None)
     capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
     open_params = build_oar_codex_session_params(
         project=project,
