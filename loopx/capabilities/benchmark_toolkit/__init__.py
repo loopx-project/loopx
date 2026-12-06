@@ -48,6 +48,14 @@ if TYPE_CHECKING:
         release_benchmark_case as release_benchmark_case,
         render_benchmark_concurrency_markdown as render_benchmark_concurrency_markdown,
     )
+    from .resource_headroom import (
+        parse_darwin_memory_pressure_free_percent as parse_darwin_memory_pressure_free_percent,
+        parse_darwin_swapusage as parse_darwin_swapusage,
+        parse_darwin_vm_stat_reclaimable_bytes as parse_darwin_vm_stat_reclaimable_bytes,
+        parse_linux_meminfo as parse_linux_meminfo,
+        probe_benchmark_resource_headroom as probe_benchmark_resource_headroom,
+        render_benchmark_resource_headroom_markdown as render_benchmark_resource_headroom_markdown,
+    )
     from .container_binding import (
         BENCHMARK_EXACT_CONTAINER_BINDING_SCHEMA_VERSION as BENCHMARK_EXACT_CONTAINER_BINDING_SCHEMA_VERSION,
         DockerContainerBinding as DockerContainerBinding,
@@ -442,8 +450,13 @@ _EXPORTS = {
     "normalize_benchmark_upload_envelope": "study_projection",
     "observe_native_goal_event": "native_codex_goal",
     "observe_benchmark_token_usage": "token_capacity",
+    "parse_darwin_memory_pressure_free_percent": "resource_headroom",
+    "parse_darwin_swapusage": "resource_headroom",
+    "parse_darwin_vm_stat_reclaimable_bytes": "resource_headroom",
+    "parse_linux_meminfo": "resource_headroom",
     "preview_benchmark_experiment_board_reconcile": "experiment_board",
     "preview_benchmark_experiment_board_upsert": "experiment_board",
+    "probe_benchmark_resource_headroom": "resource_headroom",
     "probe_native_goal_process": "native_codex_goal",
     "read_benchmark_concurrency_envelope": "concurrency_envelope",
     "read_benchmark_experiment_board_rows": "experiment_board",
@@ -457,6 +470,7 @@ _EXPORTS = {
     "release_benchmark_token_capacity": "token_capacity",
     "render_benchmark_concurrency_markdown": "concurrency_envelope",
     "render_benchmark_rebalance_plan_markdown": "rebalance_plan",
+    "render_benchmark_resource_headroom_markdown": "resource_headroom",
     "render_benchmark_token_capacity_markdown": "token_capacity",
     "render_benchmark_experiment_board_markdown": "experiment_board",
     "render_native_codex_goal_prompt": "native_codex_profile",

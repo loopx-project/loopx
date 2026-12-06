@@ -34,7 +34,10 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES,
     native_context_page_budget as native_context_page_budget,
 )
-from .context_delivery_retention import maybe_prune_context_delivery_root
+from .context_delivery_retention import (
+    maybe_prune_context_delivery_root,
+    protected_context_delivery_names,
+)
 from .quota_context_reader import (
     budgeted_ready_opening,
     _capture_selection_transport_template,
@@ -516,6 +519,13 @@ def _progressive_context_capture_view_with_initial_reference(
             maybe_prune_context_delivery_root(
                 root,
                 runtime_root=runtime_root.expanduser().resolve(),
+                protected_names=protected_context_delivery_names(
+                    root,
+                    captured_decision,
+                    getattr(args, "capture_file", None),
+                    getattr(args, "reference_file", None),
+                    payload,
+                ),
             )
         except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             pass
@@ -770,7 +780,11 @@ def budgeted_settlement_result(
                 or metadata.st_mode & 0o077):
             raise ValueError("result capture requires a private physical directory owned by this user")
         try:
-            maybe_prune_context_delivery_root(root, runtime_root=resolved_runtime)
+            maybe_prune_context_delivery_root(
+                root,
+                runtime_root=resolved_runtime,
+                protected_names=protected_context_delivery_names(root, payload),
+            )
         except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             pass
         directory = Path(tempfile.mkdtemp(prefix="settlement-", dir=root))

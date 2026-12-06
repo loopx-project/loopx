@@ -13,6 +13,7 @@ from .benchmark_boundary import (
 )
 from .benchmark_concurrency import (
     BENCHMARK_CONCURRENCY_COMMANDS,
+    BENCHMARK_CONCURRENCY_PROJECT_COMMANDS,
     handle_benchmark_concurrency_command,
     register_benchmark_concurrency_commands,
 )
@@ -56,7 +57,7 @@ OutputFormat = Callable[..., str]
 PrintPayload = Callable[..., None]
 
 BENCHMARK_PROJECT_COMMANDS = (
-    BENCHMARK_CONCURRENCY_COMMANDS
+    BENCHMARK_CONCURRENCY_PROJECT_COMMANDS
     | BENCHMARK_EXPERIMENT_BOARD_COMMANDS
     | BENCHMARK_TOKEN_CAPACITY_COMMANDS
 )
