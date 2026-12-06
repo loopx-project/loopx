@@ -9,28 +9,29 @@ from ..control_plane.turn_driver.host_binding import dsh_operation_module_path
 
 def register_dsh_turn_options(parser: argparse.ArgumentParser) -> None:
     """Register the existing DSH options in the public run-once parser."""
-    parser.add_argument(
+    options = parser.add_argument_group("DeepSeek Harness")
+    options.add_argument(
         "--dsh-provider",
         help=(
             "Provider for the built-in dsh host; defaults to the managed "
             "execution profile (LOOPX_TURN_PROVIDER)."
         ),
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-model",
         help=(
             "Model for the built-in dsh host; defaults to the managed "
             "execution profile (LOOPX_TURN_MODEL)."
         ),
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-reasoning-effort",
         help=(
             "Reasoning effort for the built-in dsh host; defaults to the "
             "managed execution profile (LOOPX_TURN_REASONING_EFFORT)."
         ),
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-max-tokens",
         type=int,
         help=(
@@ -38,29 +39,29 @@ def register_dsh_turn_options(parser: argparse.ArgumentParser) -> None:
             "managed-host value. This is not a whole-Turn or tool-call budget."
         ),
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-home",
         help=(
             "Explicit DeepSeek Harness home; defaults to DSH_HOME or "
             "<project>/.local/.dsh-sessions."
         ),
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-cordis",
         help="cordis.yml used by the built-in dsh host runtime.",
     )
-    parser.add_argument("--dsh-runtime-bin")
-    parser.add_argument(
+    options.add_argument("--dsh-runtime-bin")
+    options.add_argument(
         "--dsh-context-pages",
         action="store_true",
         help="Use the built-in DSH read tool for line-sized pages of the original Turn context. "
         "Available on the ordinary DSH SDK route. Omit to use the existing reader.",
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-operation-module",
         help="Select an absolute compiled native-operation module for the DSH SDK, or 'oar' for built-in OAR tools. Custom --dsh-cordis patches require a native module.",
     )
-    parser.add_argument(
+    options.add_argument(
         "--dsh-runner",
         help=(
             "Explicit runner hook intended for hermetic tests; this is not a "
