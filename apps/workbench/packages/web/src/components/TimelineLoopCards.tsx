@@ -9,7 +9,6 @@ import {
   supportedDispatchPermissionModes,
   type DispatchPreset,
   type DispatchPresetSettings,
-  type OrderedDispatchPreset,
 } from '../../../daemon/src/dispatch-presets';
 import type {
   AgentInfo,
@@ -129,7 +128,6 @@ export interface PlanEditSheetProps {
   agents: readonly AgentInfo[];
   availableAgents: readonly AgentInfo[];
   modelsByAgent: Record<string, ModelOption[]>;
-  orderedPresets: readonly OrderedDispatchPreset[];
   defaultPreset: DispatchPreset | null;
   onNeedModels?: (agentId: string) => void;
   onApply: (nextRows: PlanCardTaskDraft[]) => void;
@@ -137,8 +135,10 @@ export interface PlanEditSheetProps {
 }
 
 /**
- * Standalone lightweight dispatch settings editor rendered in a top-level Portal overlay:
- * centered compact dialog on desktop (`max-width: 460px`), smooth bottom sheet on mobile.
+ * Standalone lightweight task editor rendered in a top-level Portal overlay:
+ * centered compact dialog on desktop (`max-width: 440px`), smooth bottom sheet on mobile.
+ * Focused strictly on editing this task's execution parameters (Agent, Model/Effort, Workspace, Permission)
+ * using LoopX's composer picker controls — separate from saved default configuration in Settings.
  */
 export function PlanEditSheet({
   mode,
@@ -147,7 +147,6 @@ export function PlanEditSheet({
   agents,
   availableAgents,
   modelsByAgent,
-  orderedPresets,
   defaultPreset,
   onNeedModels,
   onApply,
@@ -211,25 +210,6 @@ export function PlanEditSheet({
 
   const updateActiveRow = (patch: Partial<PlanCardTaskDraft>) => {
     setDraftRows((prev) => prev.map((row, i) => (i === safeIdx ? { ...row, ...patch } : row)));
-  };
-
-  const applyPresetToActive = (preset: DispatchPreset) => {
-    const normalizedPerm = normalizePerm(preset.permissionMode, preset.agent);
-    const nextWorkspace: PlanCardTaskDraft['workspace'] =
-      normalizedPerm === 'read_only'
-        ? 'readonly'
-        : activeRow.workspace === 'readonly'
-          ? 'new'
-          : activeRow.workspace;
-    updateActiveRow({
-      presetId: preset.id,
-      agent: preset.agent,
-      model: preset.model,
-      effort: preset.effort,
-      permissionMode: normalizedPerm,
-      workspace: nextWorkspace,
-    });
-    onNeedModels?.(preset.agent);
   };
 
   const addDraftRow = () => {
@@ -452,62 +432,6 @@ export function PlanEditSheet({
                 value={activeRow.title}
                 onChange={(e) => updateActiveRow({ title: e.target.value, objective: e.target.value })}
               />
-            </div>
-          )}
-
-          {orderedPresets.length > 0 && (
-            <div className="plan-edit-section">
-              <span className="plan-edit-label">{t('planCard.presetsLabel')}</span>
-              <div
-                className="plan-edit-presets"
-                role="listbox"
-                aria-label={t('planCard.presetsLabel')}
-                data-testid="plan-edit-presets"
-              >
-                {orderedPresets.map((entry) => {
-                  const presetPerm = normalizePerm(entry.preset.permissionMode, entry.preset.agent);
-                  const selected =
-                    entry.preset.id === activeRow.presetId ||
-                    (activeRow.presetId === null &&
-                      entry.preset.agent === activeRow.agent &&
-                      (entry.preset.model ?? null) === (activeRow.model ?? null) &&
-                      (entry.preset.effort ?? null) === (activeRow.effort ?? null) &&
-                      presetPerm === activeRow.permissionMode);
-                  const pAgent = agents.find((a) => a.id === entry.preset.agent);
-                  const display = formatPresetOptionDisplay(entry.preset, agents, modelsByAgent);
-                  return (
-                    <button
-                      key={entry.preset.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className={`plan-edit-preset-item${selected ? ' is-selected' : ''}`}
-                      data-testid="plan-edit-preset-option"
-                      data-preset-id={entry.preset.id}
-                      onClick={() => applyPresetToActive(entry.preset)}
-                    >
-                      <span className="plan-edit-preset-left">
-                        <span className="plan-edit-preset-icon" aria-hidden="true">
-                          {pAgent?.icon ? <AgentMark path={pAgent.icon} size={13} /> : <IconAgent size={13} />}
-                        </span>
-                        <span className="plan-edit-preset-name" data-testid="plan-edit-preset-name">
-                          {display.primary}
-                        </span>
-                        {display.detail && (
-                          <span className="plan-edit-preset-detail" data-testid="plan-edit-preset-detail">
-                            {display.detail}
-                          </span>
-                        )}
-                      </span>
-                      {selected && (
-                        <span className="plan-edit-preset-check" aria-hidden="true">
-                          <IconCheck size={14} />
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
             </div>
           )}
 
@@ -1222,7 +1146,6 @@ export function TimelinePlanCard({
           agents={agents}
           availableAgents={availableAgents}
           modelsByAgent={modelsByAgent}
-          orderedPresets={orderedPresets}
           defaultPreset={defaultPreset}
           onNeedModels={onNeedModels}
           onApply={(nextRows) => {

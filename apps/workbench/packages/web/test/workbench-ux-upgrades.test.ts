@@ -13,6 +13,8 @@ import {
   TimelinePlanCard,
   type TimelinePlanCardSubmit,
 } from '../src/components/TimelineLoopCards.js';
+import { DispatchSettingsSection } from '../src/components/DispatchSettingsSection.js';
+import { ModelPicker } from '../src/components/Pickers.js';
 import { MainConversationDock } from '../src/components/MainConversationDock.js';
 import {
   classifyLoopTask,
@@ -659,26 +661,27 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-count' }).length, 1);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-num' }).length, 2);
 
-  // Click preset chip on task 0 -> opens standalone PlanEditSheet (zero inline chooser inside card).
+  // Click preset chip on task 0 -> opens standalone PlanEditSheet (zero inline chooser, zero preset list wall, zero raw <select>).
   const presetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
   await act(async () => { presetChips[0]!.props.onClick(); });
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chooser' }).length, 0);
-
-  // Preset option deduplication: built-in presets with name === detail render ONLY one text node (zero duplicate detail),
-  // whereas custom short-name preset ('Claude 深度') shows both name and muted detail once.
-  const builtinCodexOpt = renderer.root.findByProps({ 'data-preset-id': 'builtin:codex' });
-  assert.equal(builtinCodexOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-name' }).length, 1);
-  assert.equal(builtinCodexOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-detail' }).length, 0);
-  const customClaudeOpt = renderer.root.findByProps({ 'data-preset-id': 'custom-claude' });
-  assert.equal(customClaudeOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-name' }).length, 1);
-  assert.equal(customClaudeOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-detail' }).length, 1);
-  assert.equal(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-name' })), 'Claude 深度');
-  assert.match(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-detail' })), /Claude.*Claude Sonnet 4\.5/);
-
-  // Pick custom-claude for task 0, switch to task 1 tab inside sheet and set workspace to readonly via composer-style Popover, then apply ('完成').
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-presets' }).length, 0, 'PlanEditSheet must NOT mix a preset list into task editing');
   assert.equal(renderer.root.findAllByType('select').length, 0, 'PlanEditSheet must use LoopX composer Popover/ModelPicker instead of raw <select>');
-  await act(async () => { customClaudeOpt.props.onClick(); });
+
+  // Switch task 0 Agent -> Claude via Agent Popover, set Model & Effort via real ModelPicker,
+  // switch to task 1 tab inside sheet and set workspace to readonly via Workspace Popover, then apply ('完成').
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-agent-id': 'claude' }).props.onClick();
+  });
+  const modelPicker = renderer.root.findByType(ModelPicker);
+  await act(async () => {
+    modelPicker.props.onModel('claude-sonnet-4-5');
+    modelPicker.props.onEffort('high');
+  });
   const taskTabs = renderer.root.findAllByProps({ 'data-testid': 'plan-edit-task-tab' });
   assert.equal(taskTabs.length, 2);
   await act(async () => { taskTabs[1]!.props.onClick(); });
@@ -880,7 +883,10 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
   });
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-preset-id': 'p-traex-ro' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-agent-id': 'traex' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' }).props.onClick();
@@ -905,12 +911,15 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
   // Now writable -> remember checkbox appears on card.
   assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
 
-  // 3. Switch to OAR (only supports full_access) via workspace chip -> sheet -> apply, check global remember.
+  // 3. Switch to OAR (only supports full_access) via workspace chip -> Agent Popover -> apply, check global remember.
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-workspace-chip' }).props.onClick();
   });
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-preset-id': 'p-oar' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-agent-id': 'oar' }).props.onClick();
   });
   assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-composer-bar' }).length, 1);
   assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-model-picker' }).length, 1);
@@ -966,6 +975,125 @@ test('TimelinePlanCard hides single-task count/number clutter, hides remember ch
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.agent, 'pi');
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.permissionMode, 'auto_edit');
   roRenderer.unmount();
+});
+
+test('DispatchSettingsSection edits remembered global defaults, toggles auto-dispatch, and clears per-thread overrides in Settings', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const agents: AgentInfo[] = [
+    {
+      id: 'claude',
+      label: 'Claude Code',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: ['medium', 'high'], permissionModes: ['ask', 'auto_edit', 'full_access'] },
+    } as unknown as AgentInfo,
+    {
+      id: 'codex',
+      label: 'Codex',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: ['medium', 'high'], permissionModes: ['ask', 'auto_edit', 'full_access'] },
+    } as unknown as AgentInfo,
+  ];
+  const modelsByAgent: Record<string, ModelOption[]> = {
+    claude: [{ id: 'claude-opus-4-6', label: 'Claude Opus 4.6', isDefault: true }],
+    codex: [{ id: 'gpt-5.4', label: 'GPT-5.4', isDefault: true }],
+  };
+  const patches: unknown[] = [];
+  let current: DispatchPresetSettings = {
+    customPresets: [],
+    globalDefaultPresetId: 'builtin:claude',
+    builtinSnapshots: {
+      'builtin:claude': { agent: 'claude', model: 'claude-opus-4-6', effort: 'medium', permissionMode: 'auto_edit' },
+    },
+    threadDefaults: { 'th-1': 'builtin:claude' },
+    autoDispatchByThread: { 'th-1': true },
+    autoDispatchWithPreset: false,
+  };
+  const fakeApi = {
+    patchDispatchPresets: async (patch: Record<string, unknown>) => {
+      patches.push(patch);
+      if (patch.upsertPreset) {
+        const up = patch.upsertPreset as { id: string; name: string; agent: string; model: string | null; effort: string | null; permissionMode: 'auto_edit' };
+        current = {
+          ...current,
+          customPresets: [{ ...up, builtin: false }],
+          globalDefaultPresetId: (patch.globalDefaultPresetId as string | null) ?? current.globalDefaultPresetId,
+        };
+      }
+      if ('autoDispatchWithPreset' in patch) {
+        current = { ...current, autoDispatchWithPreset: Boolean(patch.autoDispatchWithPreset) };
+      }
+      if (patch.globalDefaultPresetId === null) {
+        current = { ...current, globalDefaultPresetId: null };
+      }
+      if (patch.threadDefault && (patch.threadDefault as { presetId: string | null }).presetId === null) {
+        const tid = (patch.threadDefault as { threadId: string }).threadId;
+        const nextThreadDefaults = { ...current.threadDefaults };
+        delete nextThreadDefaults[tid];
+        const nextAuto = { ...(current.autoDispatchByThread ?? {}) };
+        delete nextAuto[tid];
+        current = { ...current, threadDefaults: nextThreadDefaults, autoDispatchByThread: nextAuto };
+      }
+      return current;
+    },
+  } as unknown as Api;
+
+  let renderer!: ReactTestRenderer;
+  const renderSection = (settings: DispatchPresetSettings) =>
+    createElement(DispatchSettingsSection, {
+      api: fakeApi,
+      agents,
+      modelsByAgent,
+      threads: [{ id: 'th-1', title: 'Mobile PlanCard Polish' } as unknown as Thread],
+      settings,
+      onSettingsChange: (next) => {
+        current = next;
+        renderer.update(renderSection(next));
+      },
+    });
+
+  await act(async () => {
+    renderer = create(renderSection(current));
+  });
+
+  // Switch global default agent -> codex
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'dispatch-settings-agent' }).props.onClick();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-agent-id': 'codex' }).props.onClick();
+  });
+  assert.equal(current.globalDefaultPresetId, 'global_dispatch_default');
+  assert.equal(current.customPresets[0]?.agent, 'codex');
+
+  // Enable auto-dispatch globally via native switch toggle
+  const autoSwitch = renderer.root.findByProps({ 'data-testid': 'dispatch-settings-auto-dispatch' });
+  assert.equal(autoSwitch.props['aria-checked'], false);
+  await act(async () => {
+    autoSwitch.props.onClick();
+  });
+  assert.equal(current.autoDispatchWithPreset, true);
+  assert.equal(
+    renderer.root.findByProps({ 'data-testid': 'dispatch-settings-auto-dispatch' }).props['aria-checked'],
+    true,
+  );
+
+  // Clear per-thread override
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'dispatch-settings-thread-row' }).length, 1);
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'dispatch-settings-clear-thread' }).props.onClick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'dispatch-settings-thread-row' }).length, 0);
+
+  // Reset global default back to ask-before-dispatch
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'dispatch-settings-reset' }).props.onClick();
+  });
+  assert.equal(current.globalDefaultPresetId, null);
+  assert.equal(current.autoDispatchWithPreset, false);
+  assert.ok(patches.length >= 4);
+  renderer.unmount();
 });
 
 test('MainConversationDock deduplicates pending plan_approval cards already rendered inline as TimelinePlanCard while keeping summary pill and non-inline approvals', async () => {

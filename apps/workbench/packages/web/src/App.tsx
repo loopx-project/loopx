@@ -127,9 +127,9 @@ import type { GoalPrefill } from './loopx/starter-templates';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
-import { DispatchPresetDialog, type DispatchPresetSelection } from './components/DispatchPresetDialog';
+import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import type { TimelinePlanCardSubmit } from './components/TimelineLoopCards';
-import { EMPTY_DISPATCH_PRESET_SETTINGS, resolvePersistedDispatchPreset, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
@@ -164,7 +164,7 @@ import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE, type DraftModelPreference } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
-import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconGauge, IconGlobe, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
+import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
@@ -3308,10 +3308,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
-  const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false);
-  const [dispatchDialogMode, setDispatchDialogMode] = useState<'dispatch' | 'presets'>('presets');
-  const [dispatchBusy, setDispatchBusy] = useState(false);
-  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [draftPlan, setDraftPlan] = useState<{ threadId: string; id: string; initialTitle: string; createdAt: string } | null>(null);
   const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
 
@@ -3375,46 +3371,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     }
     return ids;
   }, [loopMatter.surface]);
-
-  const handleDispatchWithPreset = useCallback(async (selection: DispatchPresetSelection) => {
-    if (!api || !selected || !selectedMainGoalId) return;
-    if (dispatchDialogMode === 'presets') {
-      setDispatchDialogOpen(false);
-      return;
-    }
-    const binding = goalOf(selected);
-    const title = selection.objective.split('\n')[0]!.slice(0, 60);
-    const clientRequestId = `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    setDispatchBusy(true);
-    setDispatchError(null);
-    try {
-      await api.stewardHandoff({
-        mode: 'spawn',
-        agent: selection.agent,
-        model: selection.model,
-        effort: selection.effort,
-        cwd: binding?.workspace ?? selected.cwd,
-        title,
-        objective: selection.objective,
-        readonly: selection.permissionMode === 'read_only',
-        permissionMode: selection.permissionMode,
-        clientRequestId,
-        returnRoute: {
-          channel: 'main_conversation',
-          goalId: selectedMainGoalId,
-          parentThreadId: selected.id,
-          originId: selected.id,
-        },
-      });
-      setDispatchDialogOpen(false);
-      loopMatterRef.current.reloadNow();
-      void refreshThreads();
-    } catch (err) {
-      setDispatchError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDispatchBusy(false);
-    }
-  }, [api, dispatchDialogMode, selected, selectedMainGoalId, refreshThreads]);
 
   const handlePlanCardConfirm = useCallback(async (payload: TimelinePlanCardSubmit) => {
     if (!api || !selected || !selectedMainGoalId) return;
@@ -3534,12 +3490,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setDraftPlan(null);
   }, [api, refreshThreads]);
 
-  const activeDispatchPresetHint = useMemo(() => {
-    if (!selected || !selectedMainGoalId) return null;
-    const preset = resolvePersistedDispatchPreset(dispatchPresets, selected.id);
-    if (!preset) return null;
-    return preset.name;
-  }, [dispatchPresets, selected, selectedMainGoalId]);
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
   selectedMainGoalIdRef.current = selectedMainGoalId;
   const selectedAttention = useMemo(
@@ -3610,6 +3560,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         { id: 'loopx-notify', label: t('loopx.notify.title'), icon: IconBell, render: () => <LoopxNotifySettings token={token} goals={loopxStatus?.goals ?? []} notifications={loopxStatus?.notifications ?? []} failed={loopxRead.failure !== null} onChanged={loopxRead.reload} /> },
         { id: 'loopx-lark-bridge', label: t('loopx.bridge.title'), icon: IconGlobe, render: () => <LoopxLarkBridgeSettings token={token} failed={loopxRead.failure !== null} /> },
         { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
+        { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} modelsByAgent={modelsByAgent} threads={threads} settings={dispatchPresets} onSettingsChange={setDispatchPresets} onNeedModels={(agentId) => needModels(agentId)} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
       ] : []),
     ] },
@@ -4379,7 +4330,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             inlineDecision
             inlinePlanIds={inlinePlanIds}
             onFocusInlinePlan={focusInlinePlanCard}
-            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogMode('presets'); setDispatchDialogOpen(true); }}
+            onOpenDispatchDialog={() => openSettings('dispatch')}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={openThreadById}
@@ -4488,16 +4439,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 }
               : undefined
           }
-          onOpenDispatchPresets={
-            selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
-              ? () => {
-                  setDispatchError(null);
-                  setDispatchDialogMode('presets');
-                  setDispatchDialogOpen(true);
-                }
-              : undefined
-          }
-          dispatchPresetHint={activeDispatchPresetHint}
           commands={controller.turn ? [] : commandsByKey[commandsKey] ?? []}
           goal={controller.turn ? undefined : activeCaps?.goal}
           goalState={controller.turn ? undefined : goalView}
@@ -4689,21 +4630,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             loopMatterRef.current.reloadNow();
             goalsChanged();
           }}
-        />
-      )}
-      {dispatchDialogOpen && selected && selectedMainGoalId && api && (
-        <DispatchPresetDialog
-          api={api}
-          threadId={selected.id}
-          agents={agents}
-          modelsByAgent={modelsByAgent}
-          settings={dispatchPresets}
-          onSettingsChange={setDispatchPresets}
-          requireObjective={dispatchDialogMode === 'dispatch'}
-          busy={dispatchBusy}
-          error={dispatchError}
-          onConfirm={handleDispatchWithPreset}
-          onClose={() => { if (!dispatchBusy) setDispatchDialogOpen(false); }}
         />
       )}
       {externalPeek && <StewardExternalPeek
