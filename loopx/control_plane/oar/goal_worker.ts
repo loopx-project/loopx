@@ -579,7 +579,7 @@ export function createLoopbackQuotaProbe(
   };
 
   const openSocket = (signal?: AbortSignal): Promise<Socket> => {
-    if (persistentSocket && !persistentSocket.destroyed && persistentSocket.writable) {
+    if (persistentSocket && !persistentSocket.destroyed && !persistentSocket.readableEnded && persistentSocket.writable) {
       return Promise.resolve(persistentSocket);
     }
     resetSocket();
@@ -631,12 +631,12 @@ export function createLoopbackQuotaProbe(
     });
   };
 
-  const exchangeOnce = async (
-    state: GoalWorkerState,
-    directory: string,
-    signal?: AbortSignal,
-  ): Promise<GoalQuotaDecision> => {
+  const probe: GoalQuotaProbeHandle = async (state, { directory, signal }) => {
+    signal?.throwIfAborted();
     const conn = await openSocket(signal);
+    signal?.throwIfAborted();
+    // A host poll records a receipt. Once sent, its outcome may be unknown
+    // even when the connection drops; only the worker owns the next poll.
     const requestId = randomUUID();
     const wire = `${JSON.stringify({
       request_id: requestId,
@@ -734,18 +734,6 @@ export function createLoopbackQuotaProbe(
     });
   };
 
-  const probe: GoalQuotaProbeHandle = async (state, { directory, signal }) => {
-    signal?.throwIfAborted();
-    const hadSocket = persistentSocket !== null;
-    try {
-      return await exchangeOnce(state, directory, signal);
-    } catch (error) {
-      if (signal?.aborted || !hadSocket) throw error;
-      // Retry once when an idle keep-alive socket was closed between poll cycles.
-      resetSocket();
-      return await exchangeOnce(state, directory, signal);
-    }
-  };
   probe.close = resetSocket;
   return probe;
 }

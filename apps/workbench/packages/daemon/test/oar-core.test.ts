@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +40,41 @@ test('computeOarHostFingerprint matches Python OarSessionClient._source_fingerpr
   ).trim();
   const nodeFingerprint = computeOarHostFingerprint(root);
   assert.equal(nodeFingerprint, pyFingerprint);
+});
+
+test('Workbench and a concurrently starting Python client publish one Core host', { skip, timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-startup-race-'));
+  const env = { ...process.env, LOOPX_OAR_HOST_DIR: dir, LOOPX_OAR_HOST_IDLE_MS: '2000' };
+  // Stop Python after it acquired its production startup lock and before it
+  // starts Node, so Workbench sees an empty locator while Python owns startup.
+  const python = spawn('python3', ['-u', '-c', [
+    'from loopx.hosts import oar_client',
+    'probe = oar_client.probe_oar_node',
+    'def wait_for_workbench(**kwargs):',
+    '    print("locked")',
+    '    input()',
+    '    return probe(**kwargs)',
+    'oar_client.probe_oar_node = wait_for_workbench',
+    'client = oar_client.OarSessionClient()',
+    'print(client.health()["pid"])',
+    'input()',
+    'client.shutdown()',
+  ].join('\n')], { cwd: root, env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const lines = createInterface({ input: python.stdout })[Symbol.asyncIterator]();
+  const client = new OarHostClient({ sourceRoot: root, hostEntry, hostEnv: env });
+  t.after(async () => {
+    client.closeTransport();
+    python.stdin.end('done\n');
+    for await (const _line of lines) { /* wait for Python shutdown */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  assert.equal((await lines.next()).value, 'locked');
+  const fromWorkbench = client.request('oar.health');
+  await delay(200);
+  python.stdin.write('start\n');
+  const fromPython = Number((await lines.next()).value);
+  assert.ok(Number.isInteger(fromPython) && fromPython > 0);
+  assert.equal((await fromWorkbench).result.pid, fromPython);
 });
 
 test('managed Workbench connects directly to session_host_server.ts without Python bridge and shares the same host with Core CLI', {

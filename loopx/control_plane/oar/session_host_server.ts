@@ -38,6 +38,11 @@ const STARTUP_ERROR_SCHEMA = "loopx_oar_session_host_startup_error_v0";
 const DEFAULT_IDLE_MS = 10 * 60 * 1_000;
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_INFLIGHT_PER_SOCKET = 64;
+const RESERVED_CONTROL_SLOTS = 8;
+const CONTROL_METHODS = new Set([
+  "oar.abort", "oar.answer_question", "oar.close_session", "oar.shutdown",
+  "oar.steer_or_queue", "oar.stop_task", "oar.withdraw",
+]);
 const MAX_STREAM_BACKPRESSURE_BYTES = 64 * 1024 * 1024;
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 5_000;
 
@@ -406,6 +411,7 @@ function writeSocketFrame(socket: Socket, frame: string): boolean {
 async function processLine(
   rawLine: string,
   socket: Socket,
+  budget: { active: number },
 ): Promise<{ frame: string; keepAlive: boolean }> {
   let requestId: string | null = null;
   let keepAlive = false;
@@ -427,6 +433,18 @@ async function processLine(
       ? (req.params as JsonObject)
       : ({} as JsonObject);
     keepAlive = req.keep_alive === true && method !== "oar.shutdown";
+    // Keep reading at saturation so an abort behind another prompt can run.
+    // Excess work gets a correlated error without entering the hub.
+    const limit = MAX_INFLIGHT_PER_SOCKET + (CONTROL_METHODS.has(method) ? RESERVED_CONTROL_SLOTS : 0);
+    // Each owner can release its own sessions even during a burst of closes.
+    // handleMethod synchronously detaches the key before awaiting disposal, so
+    // a given owned session can bypass this budget only once.
+    const sessionKey = params.session_key ?? params.sessionKey;
+    const releasingOwnedSession = method === "oar.close_session" && typeof sessionKey === "string" &&
+      workbenchSessionSockets.get(sessionKey) === socket;
+    if (budget.active >= limit && !releasingOwnedSession) {
+      throw new EffectRuntimeRequestError("Too many concurrent OAR requests on this socket", "oar_host_busy");
+    }
     let streamEnded = false;
     const streamSink: StreamEventSink | undefined =
       method === "oar.prompt_stream"
@@ -439,9 +457,11 @@ async function processLine(
           }
         : undefined;
     let result: Record<string, unknown>;
+    budget.active += 1;
     try {
       result = await handleMethod(method, params, socket, keepAlive, streamSink);
     } finally {
+      budget.active -= 1;
       streamEnded = true;
     }
     return {
@@ -461,6 +481,7 @@ async function dispatch(
   server: ReturnType<typeof createServer>,
   socket: Socket,
   line: string,
+  budget: { active: number },
   onDone: (keepAlive: boolean, frame: string | null) => void,
 ): Promise<void> {
   pendingRequests += 1;
@@ -471,7 +492,7 @@ async function dispatch(
   let frame: string | null = null;
   try {
     await publicationReady;
-    const outcome = await processLine(line, socket);
+    const outcome = await processLine(line, socket, budget);
     persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
     frame = outcome.frame;
   } catch {
@@ -506,10 +527,10 @@ const server = createServer((socket) => {
   let inFlightCount = 0;
   let closedByPeer = false;
   let closingAfterDrain = false;
-  let pausedForBackpressure = false;
+  const budget = { active: 0 };
 
   const drainLines = (): void => {
-    while (!socket.destroyed && !shutdownRequested && !closingAfterDrain && inFlightCount < MAX_INFLIGHT_PER_SOCKET) {
+    while (!socket.destroyed && !shutdownRequested && !closingAfterDrain) {
       const nl = raw.indexOf("\n");
       if (nl < 0) break;
       const line = raw.slice(0, nl);
@@ -517,7 +538,7 @@ const server = createServer((socket) => {
       receivedBytes = Buffer.byteLength(raw, "utf8");
       inFlightCount += 1;
       socket.setTimeout(0);
-      void dispatch(server, socket, line, (keepAlive, frame) => {
+      void dispatch(server, socket, line, budget, (keepAlive, frame) => {
         if (!keepAlive || shutdownRequested) {
           closingAfterDrain = true;
           socket.removeAllListeners("data");
@@ -548,18 +569,7 @@ const server = createServer((socket) => {
         if (inFlightCount === 0) {
           socket.setTimeout(hasActiveWorkbenchOwnership(socket) ? 0 : idleMs);
         }
-        if (pausedForBackpressure && inFlightCount < MAX_INFLIGHT_PER_SOCKET) {
-          pausedForBackpressure = false;
-          socket.resume();
-        }
-        if (raw.includes("\n")) {
-          drainLines();
-        }
       });
-    }
-    if (!socket.destroyed && !closingAfterDrain && inFlightCount >= MAX_INFLIGHT_PER_SOCKET && !pausedForBackpressure) {
-      pausedForBackpressure = true;
-      socket.pause();
     }
   };
 

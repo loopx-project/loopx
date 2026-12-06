@@ -235,6 +235,39 @@ test("session_host_server multiplexes prompt_stream, telemetry, and abort on one
   await client.request("oar.close_session", { session_key: sessionKey });
 });
 
+test("a saturated Workbench socket can abort and close its owned sessions behind excess work", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-mux-full-"));
+  const { child, locator } = await startHostServer(dir);
+  const client = await connectClient(locator);
+  t.after(async () => {
+    client.close();
+    child.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sessions = await Promise.all(Array.from({ length: 64 }, () => client.request("oar.open_session", {
+    runtimeId: "scripted", cwd: dir, permissionMode: "unrestricted_explicit", workbenchEnvironment: true, env: {},
+    scriptedTurns: [{ delayMs: 20_000, text: "slow turn" }],
+  })));
+  const prompts = sessions.map(({ session_key }) =>
+    client.request("oar.prompt_stream", { session_key, input: "wait" }));
+  // The remaining prompts settle on teardown. Observe them before closing the socket.
+  void Promise.allSettled(prompts);
+  await assert.rejects(client.request("oar.health"), { code: "oar_host_busy" });
+  const aborted = await client.request("oar.abort", { session_key: sessions[0]!.session_key });
+  assert.equal((aborted.outcome as Record<string, unknown>).kind, "accepted");
+  assert.equal((await prompts[0]!).kind, "interrupted");
+  assert.equal((await client.request("oar.health")).ok, true);
+
+  // One frame burst fills the reserved control slots before the pending native
+  // disposals resolve. Every owned handle must still be released.
+  client.socket.cork();
+  const closing = sessions.map(({ session_key }) => client.request("oar.close_session", { session_key }));
+  client.socket.uncork();
+  assert.ok((await Promise.all(closing)).every(result => result.closed === true));
+  assert.equal((await client.request("oar.list_sessions")).active_sessions, 0);
+});
+
 test("session_host_server supports multiple Workbench-owned sessions on one multiplexed socket and disposes only them on disconnect", async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-mux-wb-"));
   const { child, locator } = await startHostServer(dir);

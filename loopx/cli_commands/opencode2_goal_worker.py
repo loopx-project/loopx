@@ -13,7 +13,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext
 from pathlib import Path
 from typing import Any, Self
 
@@ -80,43 +80,28 @@ def evaluate_goal_quota_in_process(
         if capability:
             quota_argv += ["--available-capability", capability]
 
-    with _QUOTA_EVAL_LOCK:
-        saved_cwd: str | None = None
-        if directory and os.path.isdir(directory):
-            try:
-                current = os.getcwd()
-                if os.path.abspath(current) != os.path.abspath(directory):
-                    os.chdir(directory)
-                    saved_cwd = current
-            except OSError:
-                saved_cwd = None
-        try:
-            parsed_args = _build_selected_parser("quota").parse_args(quota_argv)
-            resolved_registry, _ = resolve_cli_registry(parsed_args, quota_argv)
-            captured: dict[str, object] = {}
+    # Match the CLI subprocess cwd and propagate missing/inaccessible worktrees.
+    with _QUOTA_EVAL_LOCK, chdir(directory) if directory else nullcontext():
+        parsed_args = _build_selected_parser("quota").parse_args(quota_argv)
+        resolved_registry, _ = resolve_cli_registry(parsed_args, quota_argv)
+        captured: dict[str, object] = {}
 
-            def _capture_payload(
-                payload: dict[str, object], *_rest: object
-            ) -> None:
-                captured.clear()
-                captured.update(payload)
+        def _capture_payload(
+            payload: dict[str, object], *_rest: object
+        ) -> None:
+            captured.clear()
+            captured.update(payload)
 
-            handle_quota_command(
-                parsed_args,
-                registry_path=resolved_registry,
-                runtime_root_arg=getattr(parsed_args, "runtime_root", None),
-                print_payload=_capture_payload,
-                append_cli_rollout_event=append_cli_rollout_event,
-            )
-            if not captured:
-                raise RuntimeError("in-process quota should-run produced no payload")
-            return captured
-        finally:
-            if saved_cwd is not None:
-                try:
-                    os.chdir(saved_cwd)
-                except OSError:
-                    pass
+        handle_quota_command(
+            parsed_args,
+            registry_path=resolved_registry,
+            runtime_root_arg=getattr(parsed_args, "runtime_root", None),
+            print_payload=_capture_payload,
+            append_cli_rollout_event=append_cli_rollout_event,
+        )
+        if not captured:
+            raise RuntimeError("in-process quota should-run produced no payload")
+        return captured
 
 
 class _GoalQuotaLoopbackServer(socketserver.ThreadingTCPServer):

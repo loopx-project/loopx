@@ -1530,7 +1530,7 @@ test("runOarGoalWorker reuses one persistent loopback quota bridge connection ac
   assert.deepEqual(receivedRequests[0]?.available_capabilities, ["cap_x"]);
 });
 
-test("createLoopbackQuotaProbe honors AbortSignal immediately and recovers from idle EOF", async (t) => {
+test("quota probes reconnect after idle EOF, propagate cancellation, and never replay a submitted poll", async (t) => {
   let reqNum = 0;
   const openSockets = new Set<Socket>();
   const server = createServer((socket) => {
@@ -1550,8 +1550,15 @@ test("createLoopbackQuotaProbe honors AbortSignal immediately and recovers from 
       } else if (reqNum === 2) {
         // Second call arrives over a fresh reconnected socket.
         socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision: terminalDecision() })}\n`);
+      } else if (reqNum === 3) {
+        // The quota authority recorded this poll, but its reply was lost.
+        socket.destroy();
+      } else if (reqNum === 4) {
+        socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision: runNowDecision() })}\n`);
+      } else if (reqNum === 5) {
+        socket.write(`${JSON.stringify({ ok: false, request_id: req.request_id, error: { message: "quota evaluation failed" } })}\n`);
       }
-      // reqNum === 3 intentionally hangs so AbortSignal cancels it.
+      // The final call intentionally hangs so AbortSignal cancels it.
     });
     socket.on("close", () => openSockets.delete(socket));
   });
@@ -1589,6 +1596,12 @@ test("createLoopbackQuotaProbe honors AbortSignal immediately and recovers from 
   // Wait briefly for the server's FIN to close the idle socket, then confirm transparent reconnect.
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal((await probe(baseState, { directory: "/tmp" })).effective_action, "terminal_no_followup");
+
+  await assert.rejects(probe(baseState, { directory: "/tmp" }), /closed/);
+  assert.equal(reqNum, 3, "a lost response must not issue a second host poll");
+  assert.equal((await probe(baseState, { directory: "/tmp" })).should_run, true);
+  await assert.rejects(probe(baseState, { directory: "/tmp" }), /quota evaluation failed/);
+  assert.equal(reqNum, 5, "an explicit evaluation error must reach the worker without replay");
 
   const controller = new AbortController();
   setTimeout(() => controller.abort(new Error("budget-expired")), 40);

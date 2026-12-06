@@ -407,6 +407,17 @@ def test_oar_goal_worker_uses_parent_loopback_quota_bridge_without_loopx_cli_for
     assert calls[0]["available_capabilities"] == ["cap_one"]
 
 
+def test_parent_quota_probe_requires_the_worker_directory(tmp_path: Path) -> None:
+    reg = tmp_path / "registry.json"
+    reg.write_text('{"version":1,"goals":[]}\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        evaluate_goal_quota_in_process(
+            goal_id="test-goal",
+            registry_path=str(reg),
+            directory=str(tmp_path / "removed-worktree"),
+        )
+
+
 def test_evaluate_goal_quota_in_process_invokes_real_quota_authority(
     tmp_path: Path,
 ) -> None:

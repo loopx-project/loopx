@@ -21,11 +21,11 @@ import {
   realpathSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export const OAR_HOST_INFO_SCHEMA = 'loopx_oar_session_host_info_v0';
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -304,61 +304,20 @@ function readLocator(infoPath: string, expectedFingerprint: string): OarHostEndp
   };
 }
 
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+// Load the lock from the same Core installation as the host. Standalone
+// Workbench installations do not have a Core checkout.
+async function withStartupLock<T>(sourceRoot: string, infoPath: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
+  const moduleUrl = pathToFileURL(join(sourceRoot, 'loopx/control_plane/effect_runtime_io.ts'));
+  const { withFileMutationLock } = await import(moduleUrl.href) as {
+    withFileMutationLock<T>(target: string, operation: () => Promise<T>, timeoutMs: number): Promise<T>;
+  };
   try {
-    process.kill(pid, 0);
-    return true;
+    return await withFileMutationLock(`${infoPath}.startup`, fn, timeoutMs);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-async function withStartupLock<T>(lockPath: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  const token = randomUUID();
-  let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, token }) + '\n');
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      try {
-        const owner = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-        if (typeof owner.pid === 'number' && !pidAlive(owner.pid)) {
-          try { unlinkSync(lockPath); } catch { /* raced */ }
-          continue;
-        }
-      } catch {
-        // Lock may be mid-write or stale; check age before reclaiming.
-        try {
-          const info = statSync(lockPath);
-          if (Date.now() - info.mtimeMs > 10_000) {
-            try { unlinkSync(lockPath); } catch { /* raced */ }
-            continue;
-          }
-        } catch { /* vanished */ }
-      }
-      await new Promise(resolve => setTimeout(resolve, 25));
+    if ((error as { code?: string }).code === 'mutation_lock_timeout') {
+      throw new OarHostError('oar_host_startup_timeout', 'Timed out waiting for OAR Session Host startup lock');
     }
-  }
-  if (!acquired) {
-    throw new OarHostError('oar_host_startup_timeout', 'Timed out waiting for OAR Session Host startup lock');
-  }
-  try {
-    return await fn();
-  } finally {
-    try {
-      const owner = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown };
-      if (owner.token === token) unlinkSync(lockPath);
-    } catch { /* ignore */ }
+    throw error;
   }
 }
 
@@ -468,6 +427,7 @@ export class OarHostClient {
   private connecting: Promise<{ socket: Socket; endpoint: OarHostEndpoint; token: symbol }> | null = null;
   private buffer = '';
   private readonly pending = new Map<string, PendingRpc>();
+  private activeRequests = 0;
   private readonly disconnectListeners = new Map<symbol, Set<() => void>>();
 
   constructor(private readonly options: OarHostClientOptions) {
@@ -482,6 +442,12 @@ export class OarHostClient {
     return this.socket && !this.socket.destroyed && this.socket.writable ? this.connectionToken : null;
   }
 
+  private unrefIdleSocket(): void {
+    if (this.activeRequests === 0 && this.connectionToken && !this.disconnectListeners.has(this.connectionToken)) {
+      this.socket?.unref();
+    }
+  }
+
   onConnectionLost(connectionToken: symbol, listener: () => void): () => void {
     if (this.activeConnectionToken !== connectionToken) {
       try { listener(); } catch { /* listener failure must not break cleanup */ }
@@ -493,10 +459,12 @@ export class OarHostClient {
       this.disconnectListeners.set(connectionToken, set);
     }
     set.add(listener);
+    this.socket?.ref();
     return () => {
       const listeners = this.disconnectListeners.get(connectionToken);
       listeners?.delete(listener);
       if (listeners && listeners.size === 0) this.disconnectListeners.delete(connectionToken);
+      this.unrefIdleSocket();
     };
   }
 
@@ -545,8 +513,8 @@ export class OarHostClient {
       }
     }
 
-    const lockPath = `${resolved.infoPath}.startup.node.lock`;
-    return withStartupLock(lockPath, Math.min(STARTUP_LOCK_WAIT_MS, Math.max(timeoutMs, STARTUP_WAIT_MS)), async () => {
+    const lockTimeout = Math.min(STARTUP_LOCK_WAIT_MS, Math.max(timeoutMs, STARTUP_WAIT_MS));
+    return withStartupLock(this.options.sourceRoot, resolved.infoPath, lockTimeout, async () => {
       const raced = readLocator(resolved.infoPath, this.fingerprintValue);
       if (raced) {
         try {
@@ -676,6 +644,7 @@ export class OarHostClient {
     this.endpoint = endpoint;
     this.connectionToken = token;
     this.buffer = '';
+    socket.unref();
 
     const handleDisconnect = (reason: string): void => {
       if (this.socket !== socket) return;
@@ -819,6 +788,8 @@ export class OarHostClient {
 
     options.beforeSend?.();
 
+    socket.ref();
+    this.activeRequests++;
     const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const entry: PendingRpc = {
         resolve,
@@ -848,6 +819,9 @@ export class OarHostClient {
         clearTimeout(entry.timer);
         reject(error as Error);
       }
+    }).finally(() => {
+      this.activeRequests--;
+      this.unrefIdleSocket();
     });
 
     return { result, connectionToken: token };
