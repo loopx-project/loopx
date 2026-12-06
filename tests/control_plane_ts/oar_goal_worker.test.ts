@@ -1766,3 +1766,45 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
   const logged = (await readFile(invocationLog, "utf8")).trim().split("\n");
   assert.deepEqual(logged, invocations);
 });
+
+test("runOarGoalWorker handles external termination signal by closing session and releasing lease cleanly", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-signal-"));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  const runtime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(() => hub.disposeAll());
+  const controller = new AbortController();
+  const workerPromise = runOarGoalWorker({
+    hub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-cleanup",
+    directory: dir,
+    taskBody: "Wait for signal",
+    stateDir,
+    signal: controller.signal,
+    quotaProbe: async (_state, { signal }) => {
+      setTimeout(() => controller.abort(new Error("Received SIGTERM")), 30);
+      await new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      throw new Error("unreachable");
+    },
+  });
+  const res = await workerPromise;
+  assert.equal(res.kind, "paused");
+  assert.equal(res.reason, "worker_terminated");
+  assert.equal(hub.activeSessionCount, 0);
+  // Lease must be released so a second owner can acquire immediately.
+  const store = createGoalWorkerStateStore({ root: stateDir });
+  const acquired = await store.acquireLease("goal-sigterm-cleanup", "other-owner");
+  assert.equal(acquired.acquired, true, "external termination must release the goal worker lease");
+  await store.releaseLease("goal-sigterm-cleanup", "other-owner");
+});

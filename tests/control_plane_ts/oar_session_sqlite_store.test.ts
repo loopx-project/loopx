@@ -782,3 +782,50 @@ test("migration preserves an older unverified open session until its original wr
     }
   } finally { legacy.close(); }
 });
+
+test("OarSessionSqliteStore enforces WAL journal_size_limit, allowExtension=false, drops redundant index, and preserves 0400 read-only files", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-hardening-");
+  const file = path.join(dir, "sessions.sqlite");
+  const store = new OarSessionSqliteStore(file);
+  t.after(() => store.close());
+
+  store.upsertSession({
+    sessionKey: "s-harden",
+    runtimeId: "scripted",
+    nativeSessionId: "nat-1",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  store.appendRecord("s-harden", "nat-1", {
+    seq: 1,
+    sessionId: "nat-1",
+    kind: "event",
+    direction: "fromRuntime",
+    agentPath: [],
+    body: { kind: "text_delta", text: "atomic-txn-record" },
+  } as unknown as Parameters<OarSessionSqliteStore["appendRecord"]>[2]);
+
+  const internalDb = (store as unknown as { db: DatabaseSync }).db;
+  assert.equal(Number(internalDb.prepare("PRAGMA journal_size_limit").get()?.journal_size_limit), 67_108_864);
+  assert.equal(Number(internalDb.prepare("PRAGMA temp_store").get()?.temp_store), 2);
+  assert.throws(() => internalDb.enableLoadExtension(true));
+  const redundantIdx = internalDb
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_oar_records_session_seq'")
+    .get();
+  assert.equal(redundantIdx, undefined, "redundant index duplicating PRIMARY KEY must not exist");
+
+  if (process.platform !== "win32") {
+    store.close();
+    const { chmodSync, statSync } = await import("node:fs");
+    chmodSync(file, 0o400);
+    // Reopening a 0400 database must NOT silently add write bits back via preparePrivateDatabase.
+    const readonlyCheck = new OarSessionSqliteStore(file);
+    try {
+      try { readonlyCheck.getSession("s-harden"); } catch { /* read-only sqlite write open fails cleanly */ }
+      assert.equal(statSync(file).mode & 0o7777, 0o400, "preparePrivateDatabase must preserve 0400 mode");
+    } finally {
+      readonlyCheck.close();
+      chmodSync(file, 0o600);
+    }
+  }
+});

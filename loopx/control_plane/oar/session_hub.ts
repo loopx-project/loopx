@@ -9,7 +9,7 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -184,6 +184,7 @@ interface ManagedSessionEntry {
   readonly mcpAttached: boolean;
   readonly unsubscribe: () => void;
   readonly records: RawEvent[];
+  recordHead: number;
   readonly maxBufferedRecords: number;
   view: SessionView;
   tasks: TaskState;
@@ -730,6 +731,22 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
  * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
  * readback confirmation only for `writeDirectory` custom profiles.
  */
+function canonicalizeBoundaryPath(baseDir: string, target: string): string {
+  let cursor = path.resolve(baseDir, target);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return path.resolve(baseDir, target);
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
 function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
   if (params.resume === undefined
     || params.permissionMode === "inherit"
@@ -743,12 +760,21 @@ function assertCodexResumePermissions(params: OpenOarSessionParams, session: Ses
     if (!isPlainRecord(body) || !["thread/resume", "thread/fork"].includes(String(body.type))) continue;
     if (isPlainRecord(body.native) && isPlainRecord(body.native.sandbox)) sandbox = body.native.sandbox;
   }
+  if (sandbox?.networkAccess === true) {
+    throw new EffectRuntimeRequestError(
+      "Codex resume reported networkAccess enabled outside the requested sandbox; start a new session with the intended permissionMode",
+      "oar_unsupported_session_option",
+    );
+  }
   if (sandbox?.type === "readOnly") return;
   if (params.permissionMode !== "read_only" && !params.writeDirectory && sandbox?.type === "workspaceWrite") {
-    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) => path.resolve(params.cwd, dir));
+    const allowed = [params.cwd, ...(params.additionalDirectories ?? [])].map((dir) =>
+      canonicalizeBoundaryPath(params.cwd, dir),
+    );
     const roots = sandbox.writableRoots;
     if (Array.isArray(roots) && roots.every((root) => typeof root === "string" && allowed.some((dir) => {
-      const relative = path.relative(dir, path.resolve(params.cwd, root));
+      const canonicalRoot = canonicalizeBoundaryPath(params.cwd, root);
+      const relative = path.relative(dir, canonicalRoot);
       return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
     }))) return;
   }
@@ -880,6 +906,7 @@ export function extractSanitizedNativeChildItem(
 export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
+  private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
@@ -973,7 +1000,7 @@ export class OarSessionHub {
       mcp_attached: entry.mcpAttached,
       opened_at_ms: entry.openedAtMs,
       last_activity_ms: entry.lastActivityMs,
-      buffered_records: entry.records.length,
+      buffered_records: entry.records.length - entry.recordHead,
     }));
     return {
       schema_version: "loopx_oar_session_list_v0",
@@ -1032,6 +1059,10 @@ export class OarSessionHub {
     const sessionKey = (params.sessionKey ?? `oar_${randomUUID().replaceAll("-", "")}`).trim();
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
+    }
+    const inflightClose = this.closingSessions.get(sessionKey);
+    if (inflightClose) {
+      await inflightClose;
     }
     if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
@@ -1202,6 +1233,7 @@ export class OarSessionHub {
         mcpAttached,
         unsubscribe: () => {},
         records,
+        recordHead: 0,
         maxBufferedRecords: this.maxBufferedRecords,
         view: initialSessionView(session.id),
         tasks: initialTaskState(),
@@ -1243,8 +1275,12 @@ export class OarSessionHub {
           }
           const sanitized = redactRecord(record);
           entry.records.push(sanitized);
-          if (entry.records.length > entry.maxBufferedRecords) {
-            entry.records.splice(0, entry.records.length - entry.maxBufferedRecords);
+          if (entry.records.length - entry.recordHead > entry.maxBufferedRecords) {
+            entry.recordHead = entry.records.length - entry.maxBufferedRecords;
+            if (entry.recordHead >= entry.maxBufferedRecords) {
+              entry.records.splice(0, entry.recordHead);
+              entry.recordHead = 0;
+            }
           }
           entry.view = reduceSessionView(entry.view, sanitized, session.id);
           entry.tasks = reduceTaskState(entry.tasks, sanitized);
@@ -1292,7 +1328,7 @@ export class OarSessionHub {
       persistedSessionRow = false;
 
       const snapshotRecords =
-        typeof session.records === "function" ? session.records() : entry.records;
+        typeof session.records === "function" ? session.records() : entry.records.slice(entry.recordHead);
       const acpMeta = extractAcpHandshakeMetadata(snapshotRecords);
 
       return {
@@ -1372,7 +1408,7 @@ export class OarSessionHub {
     entry.activeTurnAbortOutcome = abortOutcomePromise;
     entry.activeTurnId = turnId;
     const normalizedInputId = normalizeOarInputId(params.inputId);
-    const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const startSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
     // The lifetime sample is bounded and may already be full before this turn.
     const turnPersistence = { count: 0, seqs: [] as number[] };
     entry.activeTurnPersistence = turnPersistence;
@@ -1471,7 +1507,7 @@ export class OarSessionHub {
           turnAbort.abort(new Error("turn_timeout"));
           abortGraceTimer = setTimeout(() => {
             abortGraceTimer = undefined;
-            void entry.session.dispose().catch(() => {});
+            void this.closeSession(entry.sessionKey).catch(() => {});
           }, this.abortGraceMs);
           abortGraceTimer.unref?.();
         }, params.timeoutMs);
@@ -1812,11 +1848,14 @@ export class OarSessionHub {
   }
 
   private *liveRecordStream(entry: ManagedSessionEntry, afterSeq: number): Iterable<string | RawEvent> {
-    const first = entry.records[0];
+    const first = entry.recordHead < entry.records.length ? entry.records[entry.recordHead] : undefined;
     if (this.sessionStore && first && afterSeq < first.seq - 1) {
       yield* this.sessionStore.recordJsonBetween(entry.sessionKey, afterSeq, first.seq - 1);
     }
-    for (const record of entry.records) if (record.seq > afterSeq) yield record;
+    for (let i = entry.recordHead; i < entry.records.length; i += 1) {
+      const record = entry.records[i]!;
+      if (record.seq > afterSeq) yield record;
+    }
   }
 
   readRecords(params: ReadRecordsParams, responseBudget?: number) {
@@ -1863,7 +1902,7 @@ export class OarSessionHub {
       );
     }
     entry.lastActivityMs = Date.now();
-    const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const lastSeq = entry.records.length > entry.recordHead ? entry.records[entry.records.length - 1]!.seq : -1;
     const metadata = {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
@@ -1950,6 +1989,10 @@ export class OarSessionHub {
   async closeSession(sessionKey: string): Promise<Record<string, unknown>> {
     const entry = this.sessions.get(sessionKey);
     if (!entry) {
+      const inflight = this.closingSessions.get(sessionKey);
+      if (inflight) {
+        await inflight;
+      }
       return {
         schema_version: "loopx_oar_session_closed_v0",
         session_key: sessionKey,
@@ -1959,22 +2002,31 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
-    try {
-      await entry.session.dispose();
-    } finally {
-      entry.unsubscribe();
-      entry.cleanupOverlay?.();
-      if (entry.mcpBridge) {
-        await entry.mcpBridge.close();
-      }
+    const closeTask = (async () => {
       try {
-        if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
-          this.degradedPersistenceBySession.delete(sessionKey);
+        await entry.session.dispose();
+      } finally {
+        entry.unsubscribe();
+        entry.cleanupOverlay?.();
+        if (entry.mcpBridge) {
+          await entry.mcpBridge.close();
         }
-      } catch {
-        // Best-effort status update during session disposal.
+        try {
+          if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
+            this.degradedPersistenceBySession.delete(sessionKey);
+          }
+        } catch {
+          // Best-effort status update during session disposal.
+        }
       }
-    }
+    })();
+    const trackedClose = closeTask.finally(() => {
+      if (this.closingSessions.get(sessionKey) === trackedClose) {
+        this.closingSessions.delete(sessionKey);
+      }
+    });
+    this.closingSessions.set(sessionKey, trackedClose);
+    await closeTask;
     return {
       schema_version: "loopx_oar_session_closed_v0",
       session_key: sessionKey,
@@ -1986,6 +2038,9 @@ export class OarSessionHub {
     const keys = [...this.sessions.keys()];
     for (const key of keys) {
       await this.closeSession(key).catch(() => {});
+    }
+    if (this.closingSessions.size > 0) {
+      await Promise.allSettled([...this.closingSessions.values()]);
     }
     return keys.length;
   }

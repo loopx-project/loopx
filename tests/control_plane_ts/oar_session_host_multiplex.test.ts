@@ -773,3 +773,105 @@ test("multiplexed socket framing matrix accepts unaligned multi-line valid near-
   assert.equal(survivorResult.text, "survivor-after-bursts");
   await client.request("oar.close_session", { session_key: survivorKey });
 });
+
+test("session_host_server rejects pipelined frames after unauthorized/keep_alive=false/shutdown and closes half-open peers", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oar-host-pipeline-"));
+  const host = await startHostServer(dir);
+  t.after(async () => {
+    if (host.child.exitCode === null && host.child.signalCode === null) host.child.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  });
+  const locator = host.locator;
+
+  // 1. Pipelined request after unauthorized in the SAME TCP chunk must NOT execute.
+  const badChunkReplies = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+    const sock = createConnection({ host: locator.host, port: locator.port });
+    sock.setEncoding("utf8");
+    let raw = "";
+    sock.on("error", reject);
+    sock.on("connect", () => {
+      const f1 = JSON.stringify({ request_id: "bad-1", token: "wrong-token", method: "oar.health", params: {}, keep_alive: true });
+      const f2 = JSON.stringify({
+        request_id: "smuggled-1",
+        token: locator.token,
+        method: "oar.open_session",
+        params: { runtimeId: "scripted", cwd: dir, permissionMode: "read_only", sessionKey: "smuggled-unauth" },
+        keep_alive: true,
+      });
+      sock.write(`${f1}\n${f2}\n`);
+    });
+    sock.on("data", (chunk: string) => { raw += chunk; });
+    sock.on("end", () => {
+      const frames = raw.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+      resolve(frames);
+    });
+  });
+  assert.equal(badChunkReplies.length, 1, "pipelined frame after unauthorized must not run");
+  assert.equal(badChunkReplies[0]?.request_id, "bad-1");
+  assert.equal((badChunkReplies[0]?.error as Record<string, unknown>)?.code, "unauthorized");
+
+  // 2. Pipelined request after keep_alive=false in the SAME TCP chunk must NOT execute.
+  const noKeepAliveReplies = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+    const sock = createConnection({ host: locator.host, port: locator.port });
+    sock.setEncoding("utf8");
+    let raw = "";
+    sock.on("error", reject);
+    sock.on("connect", () => {
+      const f1 = JSON.stringify({ request_id: "oneshot-1", token: locator.token, method: "oar.health", params: {}, keep_alive: false });
+      const f2 = JSON.stringify({
+        request_id: "smuggled-2",
+        token: locator.token,
+        method: "oar.open_session",
+        params: { runtimeId: "scripted", cwd: dir, permissionMode: "read_only", sessionKey: "smuggled-oneshot" },
+        keep_alive: true,
+      });
+      sock.write(`${f1}\n${f2}\n`);
+    });
+    sock.on("data", (chunk: string) => { raw += chunk; });
+    sock.on("end", () => {
+      const frames = raw.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+      resolve(frames);
+    });
+  });
+  assert.equal(noKeepAliveReplies.length, 1, "pipelined frame after keep_alive=false must not run");
+  assert.equal(noKeepAliveReplies[0]?.request_id, "oneshot-1");
+  assert.equal(noKeepAliveReplies[0]?.ok, true);
+
+  // Confirm neither smuggled session was opened.
+  const client = await connectClient(locator);
+  try {
+    assert.equal((await client.request("oar.list_sessions")).active_sessions, 0);
+  } finally {
+    client.close();
+  }
+
+  // 3. Half-open peer sending oar.shutdown WITHOUT closing its own write half must NOT hang host shutdown.
+  const halfOpen = createConnection({ host: locator.host, port: locator.port });
+  halfOpen.setEncoding("utf8");
+  t.after(() => halfOpen.destroy());
+  await new Promise<void>((resolve, reject) => {
+    let raw = "";
+    halfOpen.once("error", reject);
+    halfOpen.once("connect", () => {
+      halfOpen.write(
+        `${JSON.stringify({ request_id: "sd-1", token: locator.token, method: "oar.shutdown", params: {}, keep_alive: false })}\n` +
+        `${JSON.stringify({ request_id: "smuggled-sd", token: locator.token, method: "oar.health", params: {}, keep_alive: false })}\n`,
+      );
+    });
+    halfOpen.on("data", (chunk: string) => {
+      raw += chunk;
+      if (raw.includes("\n")) resolve();
+    });
+  });
+  // Intentionally do NOT call halfOpen.end() — the server's drain force-close guard must still let the process exit!
+  if (host.child.exitCode === null && host.child.signalCode === null) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("session_host_server hung on half-open shutdown peer")), 8_000);
+      host.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+  assert.equal(host.child.exitCode, 0);
+});
