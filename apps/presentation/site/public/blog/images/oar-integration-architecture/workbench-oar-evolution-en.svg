@@ -83,7 +83,7 @@
   </defs>
   <rect x="0" y="0" width="1440" height="690" class="bg" />
   <text x="24" y="34" class="title">Workbench OAR Integration: 3-Stage Evolution &amp; 9+7 Convergence</text>
-  <text x="24" y="57" class="subtitle">#9854 shipped the Python bridge. #10241 proposes a direct Node connection and #10242 builds on it.</text>
+  <text x="24" y="57" class="subtitle">December 6 review at 08:20 UTC · The Python bridge had shipped. #10241 and #10242 proposed the next stages.</text>
   <rect x="1130" y="17" width="286" height="28" rx="6" class="pill-muted" />
   <text x="1273.0" y="35.5" text-anchor="middle" class="pill-muted-t">Proposed · Direct Node client</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />

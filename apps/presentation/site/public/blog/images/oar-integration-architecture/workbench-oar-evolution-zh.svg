@@ -83,7 +83,7 @@
   </defs>
   <rect x="0" y="0" width="1440" height="690" class="bg" />
   <text x="24" y="34" class="title">Workbench 对接 OAR：三阶段演进、双模架构与 9+7 收口路线</text>
-  <text x="24" y="57" class="subtitle">#9854 已合入 Python 桥接。#10241 提议让 Node 直连宿主，#10242 在直连分支上扩展运行时能力。</text>
+  <text x="24" y="57" class="subtitle">12 月 6 日 08:20 UTC 评审时点 · #9854 已合入 Python 桥接，#10241 与 #10242 提议下一阶段的改动。</text>
   <rect x="1136" y="17" width="280" height="28" rx="6" class="pill-muted" />
   <text x="1276.0" y="35.5" text-anchor="middle" class="pill-muted-t">直连客户端 · 提案</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
