@@ -76,7 +76,7 @@ import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
   nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
-  referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
+  expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
   resolveExploreGuidance, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
@@ -1987,7 +1987,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       && request.include_vision_detail === undefined ? {...request, include_vision_detail: true} : request;
     return prepareProgressiveContextDelivery(effectiveRequest, LEGACY_QUOTA_CONTEXT_FIELDS, INITIAL_CONTEXT_DECISION_FIELDS,
       checkedContextPresentationPlan(effectiveRequest), readyWriteScope(context),
-      effectiveRequest.include_initial_read_plan === true ? readyWorkOpening(context) : undefined);
+      effectiveRequest.include_initial_read_plan === true ? readyWorkOpening(context) : undefined,
+      effectiveRequest.include_vision_detail === true ? undefined : expandCliVisionAuditForRead);
   }
   if (operation === "native_context_lifecycle") {
     const journal = updateNativeContextLifecycle(request);
