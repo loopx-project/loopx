@@ -551,7 +551,8 @@ async function executeClaimAttempt(
     const claim = input.manage_execution && !input.dry_run ? {
       claim_decision: decisionFailure(decisionCode, reason, {goal_id: input.goal_id,
         todo_id: input.todo_id, actor_agent_id: input.actor_agent_id, claim_operation_id: input.operation_id,
-        ...(typeof detail.claim_owner === "string" ? {claim_owner: detail.claim_owner} : {})}),
+        ...(typeof detail.claim_owner === "string" ? {claim_owner: detail.claim_owner} : {}),
+        ...(detail.own_conflicting_lease ? {own_conflicting_lease: detail.own_conflicting_lease} : {})}),
     } : {};
     return failure(code, reason, {...detail, ...claim}, "decision_rejection");
   };
@@ -624,7 +625,8 @@ async function executeClaimAttempt(
       const prepared = await prepareClaimExecution(head.head, input, observeWorkspace);
       if ("conflict" in prepared) return rejectClaim("invalid_coordination_task_lease",
         `Task claim execution rejected: ${prepared.conflict}`,
-        {todo_id: input.todo_id, ...(prepared.holder ? {claim_owner: prepared.holder} : {})}, prepared.conflict);
+        {todo_id: input.todo_id, ...(prepared.holder ? {claim_owner: prepared.holder} : {}),
+          ...(prepared.ownConflictingLease ? {own_conflicting_lease: prepared.ownConflictingLease} : {})}, prepared.conflict);
       lease = prepared.lease;
       leaseChanged = prepared.changed;
       leaseIdempotent = !leaseChanged;
