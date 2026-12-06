@@ -1,0 +1,420 @@
+"""GFM-compatible extraction of visible rendered image references from Markdown text.
+
+Supports inline Markdown images, full/collapsed/shortcut reference-style images
+(CommonMark §4.7 & §6.4), and HTML ``<img>`` tags while ignoring HTML comments,
+fenced code blocks, and inline code spans (including multi-backtick spans).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import re
+
+from .review_body import FENCE_CLOSE, FENCE_OPEN
+
+_HTML_IMG_TAG_PATTERN = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_HTML_IMG_SRC_ATTR_PATTERN = re.compile(
+    r"""\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_BLOCKQUOTE_PREFIX_PATTERN = re.compile(r"^(?: {0,3}>[ \t]?)+")
+_NON_PARAGRAPH_LINE_PATTERN = re.compile(
+    r"^(?: {0,3}#{1,6}(?:[ \t]|$)"
+    r"| {0,3}(?:=+|-+)[ \t]*$"
+    r"| {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    r"| {0,3}</?(?:details|summary|div|p|table|thead|tbody|tr|td|th|hr|br|figure|figcaption|picture)\b)",
+    re.IGNORECASE,
+)
+_LIST_ITEM_MARKER_PATTERN = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+
+
+def _visible_lines_with_block_breaks(body: str) -> list[str]:
+    """Strip HTML comments and fenced code blocks while preserving fence block boundaries."""
+    lines: list[str] = []
+    fence: str | None = None
+    comment_open = False
+    for line in body.splitlines():
+        if fence is not None:
+            closing = FENCE_CLOSE.match(line)
+            if closing and closing[1][0] == fence[0] and len(closing[1]) >= len(fence):
+                fence = None
+                lines.append("")
+            continue
+        visible_parts: list[str] = []
+        offset = 0
+        while offset < len(line):
+            if comment_open:
+                end = line.find("-->", offset)
+                if end < 0:
+                    break
+                comment_open = False
+                offset = end + 3
+            else:
+                start = line.find("<!--", offset)
+                if start < 0:
+                    visible_parts.append(line[offset:])
+                    break
+                visible_parts.append(line[offset:start])
+                comment_open = True
+                offset = start + 4
+        visible = "".join(visible_parts)
+        opening = FENCE_OPEN.match(visible)
+        if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+            fence = opening[1]
+            lines.append("")
+            continue
+        lines.append(visible)
+    return lines
+
+
+def _is_escaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return (backslashes % 2) == 1
+
+
+def _normalize_link_label(label: str) -> str:
+    return re.sub(r"[ \t\r\n]+", " ", label.strip()).casefold()
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Replace CommonMark inline code spans (including multi-backtick spans) with whitespace."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "`" and not _is_escaped(text, i):
+            tick_end = i
+            while tick_end < n and text[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - i
+            j = tick_end
+            close_start = -1
+            while j < n:
+                if text[j] == "\n":
+                    k = j + 1
+                    while k < n and text[k] in " \t":
+                        k += 1
+                    if k < n and text[k] == "\n":
+                        break
+                if text[j] == "`":
+                    run_end = j
+                    while run_end < n and text[run_end] == "`":
+                        run_end += 1
+                    if run_end - j == tick_len:
+                        close_start = j
+                        break
+                    j = run_end
+                    continue
+                j += 1
+            if close_start >= 0:
+                close_end = close_start + tick_len
+                out.append("".join("\n" if ch == "\n" else " " for ch in text[i:close_end]))
+                i = close_end
+                continue
+            out.append(text[i:tick_end])
+            i = tick_end
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_link_destination(text: str, start: int) -> tuple[str, int] | None:
+    n = len(text)
+    if start >= n:
+        return None
+    if text[start] == "<":
+        i = start + 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("<", "\n", "\r"):
+                return None
+            if ch == ">":
+                return text[start + 1 : i].strip(), i + 1
+            i += 1
+        return None
+    i = start
+    parens = 0
+    while i < n:
+        ch = text[i]
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F:
+            break
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "(":
+            parens += 1
+        elif ch == ")":
+            if parens == 0:
+                break
+            parens -= 1
+        i += 1
+    if i == start or parens != 0:
+        return None
+    return text[start:i].strip(), i
+
+
+def _parse_link_title(text: str, start: int) -> int | None:
+    if start >= len(text) or text[start] not in ('"', "'", "("):
+        return None
+    close_ch = ")" if text[start] == "(" else text[start]
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\n":
+            k = i + 1
+            while k < n and text[k] in " \t":
+                k += 1
+            if k < n and text[k] == "\n":
+                return None
+        if ch == close_ch:
+            return i + 1
+        if close_ch == ")" and ch == "(":
+            return None
+        i += 1
+    return None
+
+
+def _parse_link_label_bracket(text: str, open_pos: int) -> tuple[str, int] | None:
+    """Parse a CommonMark link label `[...]` (no unescaped inner `[` or `]`, max 999 chars)."""
+    n = len(text)
+    if open_pos >= n or text[open_pos] != "[":
+        return None
+    i = open_pos + 1
+    limit = min(n, open_pos + 1001)
+    while i < limit:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[":
+            return None
+        if ch == "]":
+            return text[open_pos + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _try_parse_reference_definition(lines: list[str], start_idx: int) -> tuple[str, str, int] | None:
+    """Parse a CommonMark §4.7 link reference definition starting at ``lines[start_idx]``."""
+    stripped_block: list[str] = []
+    idx = start_idx
+    while idx < len(lines):
+        plain = _BLOCKQUOTE_PREFIX_PATTERN.sub("", lines[idx])
+        if not plain.strip():
+            break
+        stripped_block.append(plain)
+        idx += 1
+    if not stripped_block:
+        return None
+    first = stripped_block[0]
+    lead = len(first) - len(first.lstrip(" "))
+    if lead > 3 or lead >= len(first) or first[lead] != "[":
+        return None
+    block = "\n".join(stripped_block)
+    parsed_label = _parse_link_label_bracket(block, lead)
+    if parsed_label is None:
+        return None
+    raw_label, pos = parsed_label
+    norm_label = _normalize_link_label(raw_label)
+    if not norm_label or pos >= len(block) or block[pos] != ":":
+        return None
+    pos += 1
+    newlines = 0
+    while pos < len(block) and block[pos] in " \t\n":
+        if block[pos] == "\n":
+            newlines += 1
+            if newlines > 1:
+                return None
+        pos += 1
+    parsed_dest = _parse_link_destination(block, pos)
+    if parsed_dest is None:
+        return None
+    dest, dest_end = parsed_dest
+    if not dest:
+        return None
+    line_end = block.find("\n", dest_end)
+    if line_end < 0:
+        line_end = len(block)
+    same_line_rest = block[dest_end:line_end]
+    if same_line_rest.strip():
+        ws_end = dest_end
+        while ws_end < line_end and block[ws_end] in " \t":
+            ws_end += 1
+        if ws_end == dest_end:
+            return None
+        title_end = _parse_link_title(block, ws_end)
+        if title_end is None:
+            return None
+        after_title_eol = block.find("\n", title_end)
+        if after_title_eol < 0:
+            after_title_eol = len(block)
+        if block[title_end:after_title_eol].strip():
+            return None
+        consumed_lines = block[:after_title_eol].count("\n") + 1
+        return norm_label, dest, consumed_lines
+    consumed_lines = block[:line_end].count("\n") + 1
+    if line_end < len(block):
+        next_pos = line_end + 1
+        while next_pos < len(block) and block[next_pos] in " \t":
+            next_pos += 1
+        title_end = _parse_link_title(block, next_pos)
+        if title_end is not None:
+            after_title_eol = block.find("\n", title_end)
+            if after_title_eol < 0:
+                after_title_eol = len(block)
+            if not block[title_end:after_title_eol].strip():
+                consumed_lines = block[:after_title_eol].count("\n") + 1
+    return norm_label, dest, consumed_lines
+
+
+def _extract_reference_definitions(visible_lines: list[str]) -> tuple[dict[str, str], str]:
+    definitions: dict[str, str] = {}
+    remaining: list[str] = []
+    in_paragraph = False
+    in_list_item = False
+    i = 0
+    while i < len(visible_lines):
+        plain = _BLOCKQUOTE_PREFIX_PATTERN.sub("", visible_lines[i])
+        if not plain.strip():
+            in_paragraph = False
+            remaining.append("")
+            i += 1
+            continue
+        is_indented_code = plain.startswith("    ") or plain.startswith("\t")
+        if not in_paragraph and not in_list_item and is_indented_code:
+            remaining.append("")
+            i += 1
+            continue
+        if _LIST_ITEM_MARKER_PATTERN.match(plain):
+            in_list_item = True
+        elif not is_indented_code and not plain.startswith("  "):
+            in_list_item = False
+        if not in_paragraph:
+            parsed = _try_parse_reference_definition(visible_lines, i)
+            if parsed is not None:
+                norm_label, dest, consumed = parsed
+                definitions.setdefault(norm_label, dest)
+                i += consumed
+                continue
+        remaining.append(visible_lines[i])
+        in_paragraph = not bool(_NON_PARAGRAPH_LINE_PATTERN.match(plain))
+        i += 1
+    return definitions, "\n".join(remaining)
+
+
+def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
+    """Find matching `]` for image alt text starting at `[` (supporting nested brackets)."""
+    n = len(text)
+    depth = 1
+    i = open_bracket + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "\n":
+            k = i + 1
+            while k < n and text[k] in " \t":
+                k += 1
+            if k < n and text[k] == "\n":
+                return None
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _extract_markdown_images(text: str, definitions: Mapping[str, str]) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    n = len(text)
+    i = 0
+    while i < n - 1:
+        if text[i] == "!" and text[i + 1] == "[" and not _is_escaped(text, i):
+            close_alt = _find_image_alt_end(text, i + 1)
+            if close_alt is None:
+                i += 2
+                continue
+            alt_text = text[i + 2 : close_alt]
+            after = close_alt + 1
+            if after < n and text[after] == "(":
+                pos = after + 1
+                while pos < n and text[pos] in " \t\n":
+                    pos += 1
+                parsed_dest = _parse_link_destination(text, pos)
+                if parsed_dest is not None:
+                    dest, pos = parsed_dest
+                    ws_start = pos
+                    while pos < n and text[pos] in " \t\n":
+                        pos += 1
+                    if pos > ws_start and pos < n and text[pos] in ('"', "'", "("):
+                        title_end = _parse_link_title(text, pos)
+                        if title_end is not None:
+                            pos = title_end
+                            while pos < n and text[pos] in " \t\n":
+                                pos += 1
+                    if pos < n and text[pos] == ")":
+                        if dest:
+                            found.append((i, dest))
+                        i = pos + 1
+                        continue
+            if after < n and text[after] == "[":
+                parsed_ref = _parse_link_label_bracket(text, after)
+                if parsed_ref is not None:
+                    ref_label, ref_end = parsed_ref
+                    lookup = _normalize_link_label(alt_text if not ref_label else ref_label)
+                    if lookup and lookup in definitions:
+                        found.append((i, definitions[lookup]))
+                        i = ref_end
+                        continue
+            elif after >= n or text[after] != "[":
+                lookup = _normalize_link_label(alt_text)
+                if lookup and lookup in definitions:
+                    found.append((i, definitions[lookup]))
+                    i = after
+                    continue
+            i += 2
+            continue
+        i += 1
+    return found
+
+
+def extract_markdown_image_refs(body: object) -> list[str]:
+    """Extract visible rendered image URLs from a GFM Markdown document in document order."""
+    text = body if isinstance(body, str) else str(body or "")
+    if not text.strip():
+        return []
+    visible_lines = _visible_lines_with_block_breaks(text)
+    definitions, remaining_text = _extract_reference_definitions(visible_lines)
+    unquoted = _strip_inline_code_spans(remaining_text)
+    located: list[tuple[int, str]] = _extract_markdown_images(unquoted, definitions)
+    for tag_match in _HTML_IMG_TAG_PATTERN.finditer(unquoted):
+        src_match = _HTML_IMG_SRC_ATTR_PATTERN.search(tag_match.group(0))
+        if src_match is None:
+            continue
+        url = (src_match.group(1) or src_match.group(2) or src_match.group(3) or "").strip()
+        if url:
+            located.append((tag_match.start(), url))
+    located.sort(key=lambda item: item[0])
+    refs: list[str] = []
+    seen: set[str] = set()
+    for _, url in located:
+        if url not in seen:
+            seen.add(url)
+            refs.append(url)
+    return refs
