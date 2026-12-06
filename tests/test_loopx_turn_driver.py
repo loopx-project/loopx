@@ -3511,7 +3511,7 @@ def test_builtin_dsh_session_selection_after_failed_start(tmp_path, monkeypatch,
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "missing", "changed", "wrong_turn"])
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "marker_reclaimed", "marker_replaced", "missing", "changed", "wrong_turn"])
 def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode, provider):
     from hashlib import sha256
     from shlex import split
@@ -3549,6 +3549,22 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
             source.unlink()
         elif mode == "changed":
             source.write_bytes(checked["original"] + b" ")
+        elif mode in {"marker_reclaimed", "marker_replaced"}:
+            from loopx import file_lock
+
+            original_open = file_lock._open_lock_descriptor
+
+            def open_before_reclaim(path, *, flags):
+                descriptor = original_open(path, flags=flags)
+                if path.parent == source.parent / ".dsh-context" and flags & os.O_CREAT:
+                    context_pages.reclaim_abandoned_context_pages(source.parent)
+                    assert not path.exists()
+                    checked["marker"] = path
+                    if mode == "marker_replaced":
+                        path.write_text("replacement")
+                return descriptor
+
+            monkeypatch.setattr(file_lock, "_open_lock_descriptor", open_before_reclaim)
         try:
             return original_host(
                 request, config=config, prepare_session=prepare_session, before_prompt=before_prompt,
@@ -3586,6 +3602,15 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
             assert reader[reader.index("--page-bytes") + 1] == "22000"
             assert reader[reader.index("--max-page-output-bytes") + 1] == "22000"
             assert "with --select '<pointer>'" in prompt
+        if mode in {"marker_reclaimed", "marker_replaced"}:
+            selected = subprocess.run(
+                [*reader, "--select", "/goal_id"], check=True, capture_output=True, text=True,
+            )
+            page = json.loads(selected.stdout)
+            assert page["eof"]
+            assert json.loads(page["content"])["selections"] == [
+                {"pointer": "/goal_id", "value": "loopx-turn-fixture"},
+            ]
         if mode in {"active", "epoch"}:
             reference = detail["dsh_read"]
             path = checked["pages"] = Path(reference["file_path"])
@@ -3654,6 +3679,12 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         return
     assert code == 0 and result["status"] == "stopped", json.dumps(result, ensure_ascii=False)
     assert result["effects"]["quota_spent"] is False
+    if mode in {"marker_reclaimed", "marker_replaced"}:
+        marker = checked["marker"]
+        assert checked["source"].read_bytes() == checked["original"]
+        if mode == "marker_replaced":
+            assert marker.read_text() == "replacement"
+        assert list(marker.parent.iterdir()) == ([marker] if mode == "marker_replaced" else [])
     if mode in {"active", "epoch"}:
         assert not checked["pages"].exists()
     if mode == "epoch":
