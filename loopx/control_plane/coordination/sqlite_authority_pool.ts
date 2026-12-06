@@ -89,13 +89,23 @@ function ensureExitHook(): void {
   });
 }
 
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
 export function configureSqliteAuthorityPool(
   update: Partial<SqliteAuthorityPoolConfig>,
 ): SqliteAuthorityPoolConfig {
+  const nextMaxEntries =
+    update.maxEntries !== undefined && Number.isFinite(update.maxEntries)
+      ? Math.max(0, Math.floor(update.maxEntries))
+      : config.maxEntries;
+  const nextIdleTtlMs =
+    update.idleTtlMs !== undefined && Number.isFinite(update.idleTtlMs)
+      ? Math.min(MAX_SAFE_TIMER_MS, Math.max(0, Math.floor(update.idleTtlMs)))
+      : config.idleTtlMs;
   config = {
     enabled: update.enabled ?? config.enabled,
-    maxEntries: update.maxEntries !== undefined ? Math.max(0, Math.floor(update.maxEntries)) : config.maxEntries,
-    idleTtlMs: update.idleTtlMs !== undefined ? Math.max(0, Math.floor(update.idleTtlMs)) : config.idleTtlMs,
+    maxEntries: nextMaxEntries,
+    idleTtlMs: nextIdleTtlMs,
   };
   if (config.enabled) {
     ensureExitHook();
@@ -234,12 +244,16 @@ export function acquireSqliteAuthorityHandle(
       closeQuietly(existing.db);
     }
   }
+  // Capture the existing inode BEFORE openFresh() so a path rename between open
+  // and stat cannot tag a handle open on the old inode with the replacement inode.
+  const preOpenInode = statInode(resolvedPath);
   const db = openFresh();
   if (!db) return null;
   if (config.enabled) misses += 1;
+  const borrowedInode = preOpenInode ?? statInode(resolvedPath);
   return {
     db,
     reused: false,
-    release: makeRelease(key, resolvedPath, db, statInode(resolvedPath)),
+    release: makeRelease(key, resolvedPath, db, borrowedInode),
   };
 }
