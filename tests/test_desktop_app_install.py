@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import desktop_app_install as installer
+from scripts import desktop_app_install as installer  # noqa: E402
 
 
 def _make_fake_desktop_dir(tmp_path: Path) -> Path:

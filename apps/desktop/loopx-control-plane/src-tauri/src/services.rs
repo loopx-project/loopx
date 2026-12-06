@@ -1377,7 +1377,9 @@ fn is_valid_semver_identifiers(raw: &str) -> bool {
         })
 }
 
-fn parse_node_version_parts(raw: &str) -> Option<((u64, u64, u64), Option<&str>)> {
+type NodeVersionNumbers = (u64, u64, u64);
+
+fn parse_node_version_parts(raw: &str) -> Option<(NodeVersionNumbers, Option<&str>)> {
     let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
     let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let without_build = match without_v.split_once('+') {
@@ -1408,7 +1410,7 @@ fn parse_node_version_parts(raw: &str) -> Option<((u64, u64, u64), Option<&str>)
     Some(((major, minor, patch), prerelease))
 }
 
-fn parse_node_version(raw: &str) -> Option<((u64, u64, u64), bool)> {
+fn parse_node_version(raw: &str) -> Option<(NodeVersionNumbers, bool)> {
     parse_node_version_parts(raw).map(|(triple, prerelease)| (triple, prerelease.is_some()))
 }
 
