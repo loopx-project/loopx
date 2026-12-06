@@ -17,9 +17,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ...control_plane.collaboration import (
-    conversation_bot_loop_guard,
-    conversation_trigger,
+from ...control_plane.collaboration import conversation_bot_loop_guard
+from ...control_plane.runtime.effect_client_errors import (
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
 )
 from ...file_lock import exclusive_file_lock
 from .goal_channel_contracts import LarkTopicEventDecisionReason
@@ -33,10 +34,17 @@ from .private_json import write_private_json_atomic
 
 BOT_LOOP_STATE_DIR = ".loopx/state/lark-goal-topic-bot-loops"
 _THREAD_ID_PATTERN = re.compile(r"omt_[A-Za-z0-9_-]{1,120}")
+_MAX_MESSAGE_ID_LEN = 200
+_PRUNE_THRESHOLD_FILES = 128
+_PRUNE_STALE_AGE_SECONDS = 7 * 24 * 3600
 
 
 def resolve_bot_loop_thread_scope(event: Mapping[str, object]) -> str:
-    """Resolve a deterministic provider thread scope from verified event fields."""
+    """Resolve a deterministic provider thread scope from verified event fields.
+
+    Flat-chat quoted replies carry only ``parent_id`` and belong to ``chat_root``;
+    scoping by ``parent_id`` would spawn a fresh state file on every quote hop.
+    """
 
     root_id = str(event.get("root_id") or "").strip()
     if MESSAGE_ID_PATTERN.fullmatch(root_id):
@@ -44,9 +52,6 @@ def resolve_bot_loop_thread_scope(event: Mapping[str, object]) -> str:
     thread_id = str(event.get("thread_id") or "").strip()
     if _THREAD_ID_PATTERN.fullmatch(thread_id):
         return f"thread:{thread_id}"
-    parent_id = str(event.get("parent_id") or "").strip()
-    if MESSAGE_ID_PATTERN.fullmatch(parent_id):
-        return f"parent:{parent_id}"
     return "chat_root"
 
 
@@ -58,7 +63,7 @@ def bot_loop_state_path(
     if not CHAT_ID_PATTERN.fullmatch(chat_id):
         return None
     raw_scope = thread_scope.strip()
-    if raw_scope.startswith(("root:", "thread:", "parent:")) or raw_scope == "chat_root":
+    if raw_scope.startswith(("root:", "thread:")) or raw_scope == "chat_root":
         normalized_scope = raw_scope
     elif MESSAGE_ID_PATTERN.fullmatch(raw_scope):
         normalized_scope = f"root:{raw_scope}"
@@ -88,7 +93,9 @@ def bot_loop_recipient_key(route: Mapping[str, object] | None) -> str | None:
     return "r_" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
 
 
-def _event_sender_kind(event: Mapping[str, object]) -> str:
+def classify_lark_event_sender(event: Mapping[str, object]) -> str:
+    """Classify one Lark event sender consistently across routing and loop guard."""
+
     raw_sender = event.get("sender")
     sender = raw_sender if isinstance(raw_sender, Mapping) else {}
     sender_type = str(
@@ -102,6 +109,9 @@ def _event_sender_kind(event: Mapping[str, object]) -> str:
     return "other"
 
 
+_event_sender_kind = classify_lark_event_sender
+
+
 def _utc_iso(now: datetime | None) -> str:
     current = datetime.now(UTC) if now is None else now
     if current.tzinfo is None:
@@ -109,26 +119,41 @@ def _utc_iso(now: datetime | None) -> str:
     return current.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _epoch_to_utc_iso(value: float) -> str | None:
+    if not (value == value) or value in {float("inf"), float("-inf")} or value < 0:
+        return None
+    if value >= 1e14:
+        seconds = value / 1_000_000.0
+    elif value >= 1e11:
+        seconds = value / 1_000.0
+    else:
+        seconds = value
+    # Guard against corrupt epochs far outside realistic wall-clock bounds.
+    if seconds > 4_102_444_800.0:  # 2100-01-01T00:00:00Z
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, tz=UTC).isoformat().replace("+00:00", "Z")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _normalize_event_at(event: Mapping[str, object]) -> str | None:
     raw = event.get("create_time")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        seconds = float(raw) / 1000.0 if float(raw) > 1e11 else float(raw)
-        try:
-            return datetime.fromtimestamp(seconds, tz=UTC).isoformat().replace("+00:00", "Z")
-        except (OverflowError, OSError, ValueError):
-            return None
+        return _epoch_to_utc_iso(float(raw))
     if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
         return None
     if text.isdigit():
-        num = int(text)
-        seconds = num / 1000.0 if num > 10**11 else float(num)
-        try:
-            return datetime.fromtimestamp(seconds, tz=UTC).isoformat().replace("+00:00", "Z")
-        except (OverflowError, OSError, ValueError):
-            return None
+        return _epoch_to_utc_iso(float(int(text)))
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        return _epoch_to_utc_iso(numeric)
     candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         parsed = datetime.fromisoformat(candidate)
@@ -159,14 +184,67 @@ def _load_raw_state(path: Path) -> tuple[dict[str, object] | None, str]:
     return loaded, "ok"
 
 
-def _blocked_cooldown_result() -> dict[str, object]:
+def _guard_result(
+    *,
+    allowed: bool,
+    reason: str,
+    hop_limit: bool = False,
+    cooldown: bool = False,
+    hops: int = 0,
+) -> dict[str, object]:
     return {
-        "allowed": False,
-        "reason": LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value,
-        "bot_loop_hop_limit_reached": False,
-        "bot_loop_cooldown_active": True,
-        "consecutive_bot_hops": 0,
+        "allowed": allowed,
+        "reason": reason,
+        "bot_loop_hop_limit_reached": hop_limit,
+        "bot_loop_cooldown_active": cooldown,
+        "consecutive_bot_hops": hops,
     }
+
+
+def _blocked_cooldown_result() -> dict[str, object]:
+    return _guard_result(
+        allowed=False,
+        reason=LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value,
+        cooldown=True,
+    )
+
+
+def _prune_stale_state_files(state_dir: Path, *, current_path: Path, now_epoch: float) -> None:
+    """Opportunistically garbage-collect expired guard files when directory grows large."""
+
+    try:
+        entries = [entry for entry in os.scandir(state_dir) if entry.name.endswith(".json")]
+    except OSError:
+        return
+    if len(entries) <= _PRUNE_THRESHOLD_FILES:
+        return
+    cutoff = now_epoch - _PRUNE_STALE_AGE_SECONDS
+    for entry in entries:
+        entry_path = Path(entry.path)
+        if entry_path == current_path:
+            continue
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            entry_path.unlink(missing_ok=True)
+            Path(f"{entry.path}.lock").unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _validate_policy_bounds(
+    *,
+    max_bot_hops: int | None,
+    hop_window_seconds: int | None,
+    cooldown_seconds: int | None,
+) -> None:
+    for value, limit, label in (
+        (max_bot_hops, 10, "max_bot_hops"),
+        (hop_window_seconds, 3600, "hop_window_seconds"),
+        (cooldown_seconds, 3600, "cooldown_seconds"),
+    ):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > limit):
+            raise ValueError(f"{label} must be an integer between 1 and {limit}")
 
 
 def evaluate_lark_bot_loop_guard(
@@ -191,56 +269,44 @@ def evaluate_lark_bot_loop_guard(
     per receiving binding so retries and redeliveries remain stable.
     """
 
+    sender_kind = classify_lark_event_sender(event)
     if event.get("historical_context_only") is True:
-        return {
-            "allowed": True,
-            "reason": LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value,
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
-    sender_kind = _event_sender_kind(event)
+        return _guard_result(
+            allowed=sender_kind != "bot",
+            reason=LarkTopicEventDecisionReason.HISTORICAL_CONTEXT_ONLY.value,
+        )
     if sender_kind == "other":
-        return {
-            "allowed": True,
-            "reason": "non_bot_passthrough",
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
+        return _guard_result(allowed=True, reason="non_bot_passthrough")
     if sender_kind == "bot" and not turn_authorized:
-        return {
-            "allowed": True,
-            "reason": "not_turn_authorized",
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
+        return _guard_result(allowed=True, reason="not_turn_authorized")
+    _validate_policy_bounds(
+        max_bot_hops=max_bot_hops,
+        hop_window_seconds=hop_window_seconds,
+        cooldown_seconds=cooldown_seconds,
+    )
     chat_id = str(event.get("chat_id") or "")
     thread_scope = resolve_bot_loop_thread_scope(event)
     path = bot_loop_state_path(
         runtime_root, chat_id=chat_id, thread_scope=thread_scope
     )
-    if path is None or not MESSAGE_ID_PATTERN.fullmatch(message_id):
-        return {
-            "allowed": True,
-            "reason": "scope_unbounded",
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
+    if path is None or not MESSAGE_ID_PATTERN.fullmatch(message_id) or len(message_id) > _MAX_MESSAGE_ID_LEN:
+        return _guard_result(allowed=True, reason="scope_unbounded")
     event_at = _normalize_event_at(event)
+    unavailable = (
+        _blocked_cooldown_result()
+        if sender_kind == "bot"
+        else _guard_result(allowed=True, reason="guard_state_unavailable")
+    )
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(path.parent, 0o700)
     except OSError:
-        return _blocked_cooldown_result() if sender_kind == "bot" else {
-            "allowed": True,
-            "reason": "guard_state_unavailable",
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
+        return unavailable
+    effective_trigger = (
+        turn_trigger
+        if sender_kind == "bot" and turn_trigger in {"addressed", "human_messages"}
+        else None
+    )
     try:
         with exclusive_file_lock(path, operation="lark_bot_loop_guard"):
             # Sample wall clock inside the lock so concurrent writers preserve
@@ -248,13 +314,7 @@ def evaluate_lark_bot_loop_guard(
             now_iso = _utc_iso(now)
             existing_state, load_status = _load_raw_state(path)
             if load_status == "io_error":
-                return _blocked_cooldown_result() if sender_kind == "bot" else {
-                    "allowed": True,
-                    "reason": "guard_state_unavailable",
-                    "bot_loop_hop_limit_reached": False,
-                    "bot_loop_cooldown_active": False,
-                    "consecutive_bot_hops": 0,
-                }
+                return unavailable
             corrupted = load_status == "corrupted"
             if corrupted:
                 if sender_kind == "human":
@@ -270,6 +330,7 @@ def evaluate_lark_bot_loop_guard(
                     recipient_key=recipient_key,
                     event_at=event_at,
                     historical=False,
+                    turn_trigger=effective_trigger,
                     max_bot_hops=max_bot_hops,
                     hop_window_seconds=hop_window_seconds,
                     cooldown_seconds=cooldown_seconds,
@@ -291,46 +352,18 @@ def evaluate_lark_bot_loop_guard(
                         cooldown_seconds=cooldown_seconds,
                     )
                     write_private_json_atomic(path, evaluated["state"])
-                    return {
-                        "allowed": True,
-                        "reason": "human_reset",
-                        "bot_loop_hop_limit_reached": False,
-                        "bot_loop_cooldown_active": False,
-                        "consecutive_bot_hops": 0,
-                    }
+                    return _guard_result(allowed=True, reason="human_reset")
                 return _blocked_cooldown_result()
             if evaluated.get("mutated") is True or (corrupted and sender_kind == "human"):
                 write_private_json_atomic(path, evaluated["state"])
-    except OSError:
-        return _blocked_cooldown_result() if sender_kind == "bot" else {
-            "allowed": True,
-            "reason": "guard_state_unavailable",
-            "bot_loop_hop_limit_reached": False,
-            "bot_loop_cooldown_active": False,
-            "consecutive_bot_hops": 0,
-        }
-    hop_limit = bool(evaluated.get("bot_loop_hop_limit_reached"))
-    cooldown = bool(evaluated.get("bot_loop_cooldown_active"))
-    hops = int(evaluated.get("consecutive_bot_hops") or 0)
-    if sender_kind == "bot" and turn_trigger in {"addressed", "human_messages"}:
-        verdict = conversation_trigger(
-            turn_trigger,
-            addressed=True,
-            bot_message=True,
-            bot_loop_hop_limit_reached=hop_limit,
-            bot_loop_cooldown_active=cooldown,
-        )
-        return {
-            "allowed": bool(verdict["authorized"]),
-            "reason": str(verdict["reason"]),
-            "bot_loop_hop_limit_reached": hop_limit,
-            "bot_loop_cooldown_active": cooldown,
-            "consecutive_bot_hops": hops,
-        }
-    return {
-        "allowed": bool(evaluated.get("allowed")),
-        "reason": str(evaluated.get("reason") or ""),
-        "bot_loop_hop_limit_reached": hop_limit,
-        "bot_loop_cooldown_active": cooldown,
-        "consecutive_bot_hops": hops,
-    }
+                now_dt = datetime.now(UTC) if now is None else (now if now.tzinfo else now.replace(tzinfo=UTC))
+                _prune_stale_state_files(path.parent, current_path=path, now_epoch=now_dt.timestamp())
+    except (OSError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+        return unavailable
+    return _guard_result(
+        allowed=bool(evaluated.get("allowed")),
+        reason=str(evaluated.get("reason") or ""),
+        hop_limit=bool(evaluated.get("bot_loop_hop_limit_reached")),
+        cooldown=bool(evaluated.get("bot_loop_cooldown_active")),
+        hops=int(evaluated.get("consecutive_bot_hops") or 0),
+    )

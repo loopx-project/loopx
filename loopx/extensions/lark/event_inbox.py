@@ -264,6 +264,9 @@ def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
     }
 
 
+BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown"})
+
+
 def _event_from_payload(
     payload: object,
     *,
@@ -484,7 +487,7 @@ def _event_from_payload(
         # context so subsequent authorized Turns can read it without reply urgency.
         event["bot_loop_guarded"] = True
         guard_reason = str(payload.get("bot_loop_guard_reason") or "").strip()
-        if guard_reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}:
+        if guard_reason in BOT_LOOP_GUARD_REASONS:
             event["bot_loop_guard_reason"] = guard_reason
         event["addressed_to_bot"] = False
         event["reply_to_bot"] = False
@@ -1377,6 +1380,26 @@ def is_lark_event_inbox_processed(
     return message_id in _load_processed(inbox / "processed.json")
 
 
+def is_lark_event_inbox_queued(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+) -> bool:
+    """Return True when ``message_id`` is already persisted in the inbox awaiting agent drain."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return False
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return False
+    return _event_from_file(inbox / f"{message_id}.json") is not None
+
+
 def existing_lark_event_inbox_bot_loop_guard(
     *,
     project: str | Path,
@@ -1398,11 +1421,7 @@ def existing_lark_event_inbox_bot_loop_guard(
     if event is None or event.get("bot_loop_guarded") is not True:
         return None
     reason = str(event.get("bot_loop_guard_reason") or "").strip()
-    return (
-        reason
-        if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
-        else "bot_loop_cooldown"
-    )
+    return reason if reason in BOT_LOOP_GUARD_REASONS else "bot_loop_cooldown"
 
 
 def acknowledge_lark_event_inbox(

@@ -874,3 +874,151 @@ def test_bot_loop_guard_thread_id_isolation_and_binary_corrupt_fail_closed(
     )
     assert bot_on_write_err["allowed"] is False
     assert bot_on_write_err["reason"] == "bot_loop_cooldown"
+
+
+def test_property_parent_id_quote_chains_sender_parity_and_concurrent_burst(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Property & invariant suite: parent_id chains bounded, sender parity, historical fail-closed, concurrent burst."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeStartupError
+    from loopx.extensions.lark import bot_loop_guard as guard_module
+    from loopx.extensions.lark.bot_loop_guard import (
+        _normalize_event_at,
+        classify_lark_event_sender,
+    )
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(parents=True)
+    t0 = datetime(2026, 12, 5, 11, 0, 0, tzinfo=UTC)
+
+    # 1. parent_id-only quote chain in a flat chat MUST map to chat_root and trip at hop 3.
+    prev_id = "om_quote_0"
+    outcomes: list[tuple[bool, str]] = []
+    for hop in range(1, 7):
+        msg_id = f"om_quote_{hop}"
+        ev = _event(
+            message_id=msg_id,
+            sender_type="app",
+            sender_id=WORKER_APP_ID if hop % 2 else STEWARD_APP_ID,
+            mentions=[],
+            content=f"quote hop {hop}",
+        )
+        ev["parent_id"] = prev_id
+        assert resolve_bot_loop_thread_scope(ev) == "chat_root"
+        res = evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=ev,
+            message_id=msg_id,
+            turn_authorized=True,
+            now=t0 + timedelta(seconds=hop * 2),
+            max_bot_hops=2,
+        )
+        outcomes.append((bool(res["allowed"]), str(res["reason"])))
+        prev_id = msg_id
+    assert [allowed for allowed, _ in outcomes] == [True, True, False, False, False, False]
+    assert outcomes[2][1] == "bot_loop_hop_limit"
+    assert all(reason == "bot_loop_cooldown" for _, reason in outcomes[3:])
+
+    # 2. Historical bot event fails closed (aligned with TS), and sender classification handles case/nested shapes.
+    hist_bot = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_hist_bot",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="backfill bot msg",
+            historical=True,
+        ),
+        message_id="om_hist_bot",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert hist_bot["allowed"] is False
+    assert hist_bot["reason"] == "historical_context_only"
+
+    for ev_shape, expected in (
+        ({"sender_type": "app"}, "bot"),
+        ({"sender_type": "APP"}, "bot"),
+        ({"sender_type": "bot"}, "bot"),
+        ({"sender": {"sender_type": "bot", "id": "cli_x"}}, "bot"),
+        ({"sender_type": "user", "sender_id": "ou_123"}, "human"),
+        ({"sender": {"sender_type": "USER", "id": "ou_123"}}, "human"),
+        ({"sender_type": "user", "sender_id": "   "}, "other"),
+        ({"sender_type": ""}, "other"),
+    ):
+        assert classify_lark_event_sender(ev_shape) == expected
+
+    # 3. create_time boundary & microsecond/float normalization never produce year-5000+ timestamps.
+    assert _normalize_event_at({"create_time": 100_000_000_000}) is not None
+    assert _normalize_event_at({"create_time": 100_000_000_000})[:4] == "1973"
+    assert _normalize_event_at({"create_time": 1_764_928_200_000_000})[:4] == "2025"
+    assert _normalize_event_at({"create_time": "1764928200.5"})[:4] == "2025"
+    assert _normalize_event_at({"create_time": float("nan")}) is None
+
+    # 4. Concurrent burst across 8 threads admits at most max_bot_hops=2 with zero state corruption.
+    concurrent_chat = "oc_concurrent_burst_test"
+    def _submit(idx: int) -> bool:
+        ev = {
+            "chat_id": concurrent_chat,
+            "message_id": f"om_conc_{idx}",
+            "root_id": "om_conc_root",
+            "sender_type": "app",
+            "sender_id": WORKER_APP_ID,
+            "create_time": str(int((t0 + timedelta(seconds=idx)).timestamp() * 1000)),
+        }
+        res = evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=ev,
+            message_id=f"om_conc_{idx}",
+            turn_authorized=True,
+            now=t0 + timedelta(seconds=idx),
+            max_bot_hops=2,
+        )
+        return bool(res["allowed"])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        admitted_flags = list(pool.map(_submit, range(12)))
+    assert sum(admitted_flags) == 2
+
+    # 5. EffectRuntimeStartupError fails closed for bots and open for humans instead of crashing uncaught.
+    def _raise_startup(**_kwargs: object) -> dict[str, object]:
+        raise EffectRuntimeStartupError("daemon restarting", diagnostic_code="runtime_startup_failed")
+
+    monkeypatch.setattr(guard_module, "conversation_bot_loop_guard", _raise_startup)
+    bot_on_rpc_err = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_bot_rpc_err",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[],
+            content="bot during rpc outage",
+            thread_id="omt_rpc_err",
+        ),
+        message_id="om_bot_rpc_err",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=40),
+    )
+    assert bot_on_rpc_err["allowed"] is False
+    assert bot_on_rpc_err["reason"] == "bot_loop_cooldown"
+
+    human_on_rpc_err = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_human_rpc_err",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="human during rpc outage",
+            thread_id="omt_rpc_err",
+        ),
+        message_id="om_human_rpc_err",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=41),
+    )
+    assert human_on_rpc_err["allowed"] is True
+    assert human_on_rpc_err["reason"] == "guard_state_unavailable"
