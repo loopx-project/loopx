@@ -31,7 +31,7 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
 3. For this repository, resolve and verify `PR_BASE_REF` against the current
    PR's actual target branch, verify local `HEAD` matches the remote reviewed
    head, and run
-   `: "${PR_BASE_REF:?set the verified PR target ref}" && uv run --extra test python scripts/check_rfc_bilingual.py --base "$PR_BASE_REF" --head HEAD`
+   `PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test python scripts/check_rfc_bilingual.py --base "$PR_BASE_REF" --head HEAD`
    from that exact reviewed checkout before merge. The source-checkout
    `loopx canary premerge` includes the same direct blocking check. A failed
    check holds merge regardless of CI waiting or authorized admin bypass.
@@ -50,6 +50,23 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
    no Goal, registration or binding; its readiness check performs no Goal write.
 
 A rebase or head update restarts review and readiness qualification.
+
+Use this Bash helper for both base-dependent commands. Set `PR_URL` to the PR
+under review and fetch its head and target if the local checkout lacks either
+commit. Each invocation reads both object IDs together.
+
+```bash
+reviewed_pr_base() (
+  refs=$(gh pr view "$1" --json headRefOid,baseRefOid --jq '[.headRefOid, .baseRefOid] | @tsv') || exit 1
+  read -r reviewed_head base_oid <<< "$refs"
+  checkout_head=$(git rev-parse --verify HEAD) || exit 1
+  if [[ "$reviewed_head" != "$checkout_head" || -z "$base_oid" ]]; then
+    echo "PR head or base does not match the reviewed checkout" >&2
+    exit 1
+  fi
+  git rev-parse --verify "$base_oid^{commit}"
+)
+```
 
 ## Configured CI Waiting
 
@@ -139,7 +156,7 @@ The existing benchmark exceptions retain these boundaries:
 
 Before any non-trivial self-merge, resolve and verify `PR_BASE_REF` against the
 current PR's actual target branch and run
-`: "${PR_BASE_REF:?set the verified PR target ref}" && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
+`PR_BASE_REF=$(reviewed_pr_base "${PR_URL:?set the reviewed PR URL}") && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
 or equivalent risk-based validation. The PR comment names changed surfaces,
 checks, failures/skips, manual holds and why coverage is sufficient. One
 hand-picked smoke is insufficient for runtime, quota/status, scheduler, todo,
@@ -164,7 +181,7 @@ continue the next safe project batch.
   deleted without breaking callers or contracts ("delete half without breaking
   anything" lens), (b) whether the diff's implicit invariants were
   boundary-proven or tested for counterexamples, and (c) whether repaired bugs
-  are locked in by property/mutation tests rather than one-off examples.
+  have a regression check that exercises the relevant boundary. Prefer property/mutation tests for reusable rules.
 
 Findings still lead. This layer decides whether a broad change should be split,
 held, self-merged with owner authorization, or followed by a focused cleanup.
@@ -175,9 +192,10 @@ Use the narrowest meaningful validation, but do not skip it:
 
 - a syntax or compile check for each changed language;
 - the capability-owned smoke or test suite for each changed surface;
-- for bug fixes or contract hardening, a property, parameterized boundary, or
-  mutation test (with retained minimal counterexample) that fails if the fix is
-  reverted or inverted;
+- for bug fixes or contract hardening, check that reverting the fix breaks a
+  relevant regression test. For reusable rules, prefer property, parameterized
+  boundary, or mutation coverage with a minimal counterexample; an existing
+  decisive test can supply the evidence;
 - a CLI or schema smoke when a command, packet, or schema changed;
 - diff hygiene: `git diff --check <base>...HEAD` or the local equivalent;
 - a public and private boundary scan when public docs, fixtures, evidence, or

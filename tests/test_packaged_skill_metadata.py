@@ -194,7 +194,7 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
                 in precondition_norm
                 and bool(
                     re.search(
-                        r': "\$\{PR_BASE_REF:\?[^"]+\}" && uv run --extra test python '
+                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && uv run --extra test python '
                         r'scripts/check_rfc_bilingual\.py --base "\$PR_BASE_REF" --head HEAD',
                         precondition,
                     )
@@ -205,7 +205,7 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
                 in self_merge_norm
                 and bool(
                     re.search(
-                        r': "\$\{PR_BASE_REF:\?[^"]+\}" && uv run --extra test loopx canary premerge '
+                        r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && uv run --extra test loopx canary premerge '
                         r'--from-git-diff --git-diff-base "\$PR_BASE_REF"',
                         self_merge,
                     )
@@ -280,7 +280,7 @@ def test_adversarial_engineering_lenses_and_guardrails_in_workflow_skills(skill_
         ),
         (
             "loopx-pr-merge",
-            r': "\$\{PR_BASE_REF:\?[^"]+\}" && (?=uv run --extra test loopx canary premerge)',
+            r'PR_BASE_REF=\$\(reviewed_pr_base "\$\{PR_URL:\?[^"]+\}"\) && (?=uv run --extra test loopx canary premerge)',
             "",
             "verified target-branch canary premerge command",
         ),
@@ -302,14 +302,22 @@ def test_pr_merge_documented_rfc_command_executes_against_non_main_target(tmp_pa
         pytest.skip("bash unavailable")
     skill_text = (REPO_ROOT / "skills" / "loopx-pr-merge" / "SKILL.md").read_text(encoding="utf-8")
     match = re.search(
-        r"`(: \"\$\{PR_BASE_REF:\?[^`]+?scripts/check_rfc_bilingual\.py --base \"\$PR_BASE_REF\" --head HEAD)`",
+        r"`(PR_BASE_REF=\$\(reviewed_pr_base [^`]+?scripts/check_rfc_bilingual\.py --base \"\$PR_BASE_REF\" --head HEAD)`",
         skill_text,
     )
     assert match, "loopx-pr-merge/SKILL.md must document the guarded RFC bilingual command"
+    helper = re.search(r"```bash\n(reviewed_pr_base\(\) \(.*?^\))\n```", skill_text, re.MULTILINE | re.DOTALL)
+    assert helper, "missing checked PR base resolver"
+    # The provider supplies the same two fields as gh. Git object checks and
+    # the RFC gate run against the participating local branches.
+    provider = """gh() {
+    [[ "$*" == 'pr view https://example.invalid/pr/7 --json headRefOid,baseRefOid --jq [.headRefOid, .baseRefOid] | @tsv' ]] || return 1
+    printf '%s\\t%s\\n' "$TEST_REMOTE_HEAD" "$TEST_REMOTE_BASE"
+}"""
     documented_cmd = match.group(1)
     # Substitute `uv run --extra test python` with the active interpreter and real repo script.
     script_path = REPO_ROOT / "scripts" / "check_rfc_bilingual.py"
-    runnable_cmd = documented_cmd.replace(
+    runnable_cmd = provider + "\n" + helper.group(1) + "\n" + documented_cmd.replace(
         "uv run --extra test python scripts/check_rfc_bilingual.py",
         f'"{sys.executable}" "{script_path}"',
     )
@@ -338,19 +346,32 @@ def test_pr_merge_documented_rfc_command_executes_against_non_main_target(tmp_pa
     en_rfc.write_text("# Example\nenglish-only change\n", encoding="utf-8")
     subprocess.run(["git", "commit", "-q", "-am", "en only"], cwd=tmp_path, check=True)
 
-    base_env = {k: v for k, v in os.environ.items() if k != "PR_BASE_REF"}
-    # 1. Unset PR_BASE_REF must fail closed before invoking the script.
+    def oid(ref: str) -> str:
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=tmp_path, text=True).strip()
+
+    base_env = {
+        **os.environ, "PR_URL": "https://example.invalid/pr/7",
+        "PR_BASE_REF": "main",  # A stale target must never mask the English-only change.
+        "TEST_REMOTE_HEAD": oid("HEAD"), "TEST_REMOTE_BASE": oid("release"),
+    }
+    # The reviewer must identify the current PR before invoking the checker.
     unset_res = subprocess.run(
-        [bash, "-c", runnable_cmd], cwd=tmp_path, env=base_env, capture_output=True, text=True, check=False
+        [bash, "-c", runnable_cmd], cwd=tmp_path, env={**base_env, "PR_URL": ""}, capture_output=True, text=True, check=False
     )
     assert unset_res.returncode != 0
-    assert "set the verified PR target ref" in unset_res.stderr
+    assert "set the reviewed PR URL" in unset_res.stderr
+    stale_head = subprocess.run(
+        [bash, "-c", runnable_cmd], cwd=tmp_path,
+        env={**base_env, "TEST_REMOTE_HEAD": oid("main")}, capture_output=True, text=True, check=False,
+    )
+    assert stale_head.returncode != 0
+    assert "does not match the reviewed checkout" in stale_head.stderr
 
     # 2. Verified PR target `release` catches the English-only RFC edit.
     release_res = subprocess.run(
         [bash, "-c", runnable_cmd],
         cwd=tmp_path,
-        env={**base_env, "PR_BASE_REF": "release"},
+        env=base_env,
         capture_output=True,
         text=True,
         check=False,
@@ -364,7 +385,7 @@ def test_pr_merge_documented_rfc_command_executes_against_non_main_target(tmp_pa
     paired_res = subprocess.run(
         [bash, "-c", runnable_cmd],
         cwd=tmp_path,
-        env={**base_env, "PR_BASE_REF": "release"},
+        env={**base_env, "TEST_REMOTE_HEAD": oid("HEAD")},
         capture_output=True,
         text=True,
         check=False,
