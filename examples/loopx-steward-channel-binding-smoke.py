@@ -111,7 +111,11 @@ def _assert_selection_moves_the_channel_to_the_managed_host() -> dict[str, objec
     """Selecting the managed host is what puts the managed profile on it."""
 
     selected = manager_channel_binding(
-        {MANAGER_ENDPOINT_ENV_VAR: "dsh", CREDENTIAL_ENV: CREDENTIAL_VALUE}
+        {
+            MANAGER_ENDPOINT_ENV_VAR: "dsh",
+            CREDENTIAL_ENV: CREDENTIAL_VALUE,
+            "LOOPX_EXECUTION_ENGINE": "legacy",
+        }
     )
     _assert(
         selected["executor_endpoint"] == MANAGER_ENDPOINT_MANAGED
@@ -152,7 +156,9 @@ def _assert_explicit_selection_and_managed_host_verdict() -> dict[str, object]:
 def _assert_managed_host_verdict() -> dict[str, object]:
     """The managed host is listed, and an unauthenticated launch is a typed gate."""
 
-    selected = manager_channel_binding({MANAGER_ENDPOINT_ENV_VAR: "dsh"})
+    selected = manager_channel_binding(
+        {MANAGER_ENDPOINT_ENV_VAR: "dsh", "LOOPX_EXECUTION_ENGINE": "legacy"}
+    )
     _assert(
         selected["executor_endpoint"] == "dsh"
         and selected["executor_endpoint_source"]
@@ -356,6 +362,7 @@ def _assert_the_machine_default_is_first_class() -> dict[str, object]:
                         MANAGER_ENDPOINT_ENV_VAR: "codex",
                         "LOOPX_MANAGER_MODEL": "env-model",
                         "LOOPX_MANAGER_REASONING_EFFORT": "low",
+                        "LOOPX_EXECUTION_ENGINE": "legacy",
                         CREDENTIAL_ENV: CREDENTIAL_VALUE,
                     },
                     machine_defaults=defaults,
@@ -418,6 +425,7 @@ def _assert_mode_readback_quotes_the_session() -> dict[str, object]:
     selected = {
         MANAGER_ENDPOINT_ENV_VAR: MANAGER_ENDPOINT_MANAGED,
         CREDENTIAL_ENV: CREDENTIAL_VALUE,
+        "LOOPX_EXECUTION_ENGINE": "legacy",
     }
     # Pin the runtime probe: this assertion is about the mode, and whether the
     # machine running the smoke has the dsh runtime installed is not the fact
@@ -463,17 +471,18 @@ def _assert_mode_readback_quotes_the_session() -> dict[str, object]:
 
 
 def main() -> int:
-    payload = {
-        "ok": True,
-        "shipped_default_probe": _assert_the_shipped_default_ignores_the_credential(),
-        "selected_managed_host": (
-            _assert_selection_moves_the_channel_to_the_managed_host()
-        ),
-        "explicit_selection": _assert_explicit_selection_and_managed_host_verdict(),
-        "mode_readback": _assert_mode_readback_quotes_the_session(),
-        "opened_endpoint": _assert_session_opens_the_resolved_endpoint(),
-        "machine_default": _assert_the_machine_default_is_first_class(),
-    }
+    with mock.patch.dict(os.environ, {"LOOPX_EXECUTION_ENGINE": "legacy"}):
+        payload = {
+            "ok": True,
+            "shipped_default_probe": _assert_the_shipped_default_ignores_the_credential(),
+            "selected_managed_host": (
+                _assert_selection_moves_the_channel_to_the_managed_host()
+            ),
+            "explicit_selection": _assert_explicit_selection_and_managed_host_verdict(),
+            "mode_readback": _assert_mode_readback_quotes_the_session(),
+            "opened_endpoint": _assert_session_opens_the_resolved_endpoint(),
+            "machine_default": _assert_the_machine_default_is_first_class(),
+        }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 

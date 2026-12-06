@@ -14,7 +14,8 @@ export type TodoMutationKind =
   | 'defer'
   | 'resolve'
   | 'archive'
-  | 'edit';
+  | 'edit'
+  | 'run_now';
 
 export type GateDecisionOutcome = 'approve' | 'reject' | 'cancel';
 
@@ -144,6 +145,15 @@ export function buildTodoMutationPayload(
       if (agentId) gateParams.agent_id = agentId;
       if (note) gateParams.note = note;
       return { action_kind: 'gate.resolve', normalized_parameters: gateParams };
+    }
+    case 'run_now': {
+      const monitorParams: Record<string, unknown> = {
+        goal_id: request.goalId,
+        todo_id: request.todoId,
+        operation: 'run_now',
+      };
+      if (agentId) monitorParams.agent_id = agentId;
+      return { action_kind: 'monitor.update', normalized_parameters: monitorParams };
     }
   }
   return { action_kind: 'todo.update', normalized_parameters: params };

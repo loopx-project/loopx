@@ -23,6 +23,7 @@ import {
   type CoreActionProposal,
 } from '../loopx/actions';
 import type { ManagerMessage } from '../loopx/manager';
+import { cleanCardDisplayText } from '../loopx/supervision';
 import { IconChevron, IconChevronRight } from './icons';
 
 export interface StewardWaitingGoalItem {
@@ -729,7 +730,7 @@ export function StewardInlineCards({
                 <span className="steward-card-badge is-warn">{t('loopx.stewardCard.verifiedQuestion')}</span>
                 <span className="steward-card-source">{card.threadTitle}</span>
               </div>
-              <div className="steward-card-title">{card.question}</div>
+              <div className="steward-card-title">{cleanCardDisplayText(card.question)}</div>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.options.map((opt) => (
@@ -740,7 +741,7 @@ export function StewardInlineCards({
                     disabled={disabled}
                     onClick={() => void runAction(card.id, () => api.stewardAnswerFreeTextQuestion(card.threadId, opt))}
                   >
-                    {opt}
+                    {cleanCardDisplayText(opt)}
                   </button>
                 ))}
                 <form
@@ -795,8 +796,8 @@ export function StewardInlineCards({
                 </span>
                 <span className="steward-card-source">{card.threadTitle}</span>
               </div>
-              <div className="steward-card-title">{card.summary}</div>
-              {card.detail && <p className="steward-card-meta">{card.detail}</p>}
+              <div className="steward-card-title">{cleanCardDisplayText(card.summary)}</div>
+              {card.detail && <p className="steward-card-meta">{cleanCardDisplayText(card.detail)}</p>}
               {err && <p className="steward-card-err" role="alert">{err}</p>}
               <div className="steward-card-actions">
                 {card.alertKind === 'no_progress' && (
@@ -840,8 +841,8 @@ export function StewardInlineCards({
                 {card.reworkCount}/{card.maxReworkRounds}
               </span>
             </div>
-            <div className="steward-card-title">{card.title}</div>
-            <p className="steward-card-body">{card.summary}</p>
+            <div className="steward-card-title">{cleanCardDisplayText(card.title)}</div>
+            <p className="steward-card-body">{cleanCardDisplayText(card.summary)}</p>
             {card.findings.length > 0 && (
               <ul className="steward-card-list">
                 {card.findings.map((f, idx) => (

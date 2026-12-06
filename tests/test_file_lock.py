@@ -751,3 +751,75 @@ def test_invalid_utf8_holder_preserves_timeout_incident_and_lock_recovery(
     with exclusive_file_lock(target, timeout_seconds=0):
         assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_LIVE
     assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_RELEASED
+
+
+def test_lock_holder_machine_id_survives_dhcp_hostname_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_lock.lock_holder_machine_id.cache_clear()
+    monkeypatch.setattr(file_lock.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        file_lock.subprocess,
+        "run",
+        lambda *a, **kw: file_lock.subprocess.CompletedProcess(
+            a[0],
+            0,
+            stdout='    "IOPlatformUUID" = "11111111-2222-3333-4444-555555555555"\n',
+            stderr="",
+        ),
+    )
+    mid = file_lock.lock_holder_machine_id()
+    assert mid is not None
+    assert len(mid) == 24
+    assert "11111111" not in mid
+
+    target = tmp_path / "turn.lock"
+    holder = lock_holder_path(target)
+    dead_pid = 2_147_483_647
+
+    # Matching opaque machine_id recovers dead local PID even when DHCP hostname drifted.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-before.example",
+                machine_id=mid,
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(file_lock, "lock_holder_host_label", lambda: "dhcp-host-after.example")
+    monkeypatch.setattr(file_lock, "process_is_alive", lambda _pid: False)
+    state, record = file_lock.lock_holder_liveness(target)
+    assert state == file_lock.LOCK_HOLDER_DEAD
+    assert record["machine_id"] == mid
+
+    # Mismatched machine_id stays foreign_host fail-closed even when hostnames collide.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-after.example",
+                machine_id="0" * 24,
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
+
+    # Legacy records without machine_id preserve fail-closed hostname comparison.
+    holder.write_text(
+        json.dumps(
+            _holder_fields(
+                host="dhcp-host-before.example",
+                pid=dead_pid,
+                acquired_at="2026-12-05T22:16:36Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
+    file_lock.lock_holder_machine_id.cache_clear()
