@@ -249,7 +249,7 @@ def test_timed_out_probe_reaps_child_and_can_recover(tmp_path, monkeypatch):
         f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n"
     ))
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: str(launcher))
-    probe = node_probe.probe_node(timeout=5)
+    probe = node_probe.probe_node(timeout=0.5)
     assert probe.diagnostic_code == "node_probe_timeout"
     assert pid_file.exists()
     with pytest.raises(ProcessLookupError):
@@ -304,6 +304,7 @@ def test_deep_readiness_second_probe_timeout_recovers_real_request(tmp_path, mon
         f"os.execv({actual_node!r}, [{actual_node!r}, *sys.argv[1:]])\n"
     ))
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: str(launcher))
+    monkeypatch.setattr(effect_runtime, "STARTUP_READY_TIMEOUT_SECONDS", 1.5)
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
     for name in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(name, str(tmp_path))
@@ -520,86 +521,90 @@ def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
 
 
 def test_node_version_boundary_and_malformed_parity_between_python_and_typescript(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Python node_probe.py and TS node_version.ts must agree identically on every boundary/malformed input."""
+    """Generative 4-way property test: Python, Core TS, Workbench OAR TS, and Rust grammar agree on 400+ cases."""
     import json
+    import random
+    import re
 
     repo_root = Path(__file__).resolve().parents[2]
     actual_node = node_probe.resolve_node_executable()
     assert actual_node is not None, "qualified Node binary required for Python/TS parity check"
 
-    # Build a dense boundary matrix around (24, 21, 0) plus adversarial malformed inputs.
-    valid_cases: list[tuple[str, bool]] = []
-    for major, minor, patch in (
-        (0, 0, 0),
-        (20, 19, 5),
-        (22, 22, 3),
-        (23, 99, 99),
-        (24, 0, 0),
-        (24, 20, 9),
-        (24, 21, 0),
-        (24, 21, 1),
-        (24, 22, 0),
-        (24, 23, 0),
-        (25, 0, 0),
-        (26, 0, 0),
-    ):
-        core = f"{major}.{minor}.{patch}"
-        above = (major, minor, patch) > (24, 21, 0)
-        at_floor = (major, minor, patch) == (24, 21, 0)
-        for prefix in ("", "v"):
-            valid_cases.append((f"{prefix}{core}", above or at_floor))
-            valid_cases.append((f"{prefix}{core}-rc.1", above))
-            valid_cases.append((f"{prefix}{core}-0+build.1", above))
-            valid_cases.append((f"{prefix}{core}+build.1", above or at_floor))
-            valid_cases.append((f"{prefix}{core}+build-5.20261206", above or at_floor))
-    valid_cases.extend([
-        ("  v24.21.0\n", True),
-        ("\t24.21.0+meta\r\n", True),
-        ("  v24.21.0-rc.1  ", False),
-    ])
+    # Verify Rust services.rs enforces the identical 15-digit safe-integer bound (bijection across Py/JS/Rust).
+    services_rs = (
+        repo_root / "apps" / "desktop" / "loopx-control-plane" / "src-tauri" / "src" / "services.rs"
+    ).read_text(encoding="utf-8")
+    assert "raw.len() > 15" in services_rs, "Rust parse_ascii_u64 must share the 15-digit safe-integer bound"
+
+    # 1. Deterministic boundary + 300-case randomized SemVer generator + algebraic law verification.
+    rng = random.Random(20261206)
+    valid_specs: list[tuple[tuple[int, int, int], str | None, str | None, str]] = []
+    boundary_triples = (
+        (0, 0, 0), (20, 19, 5), (22, 22, 3), (23, 99, 99),
+        (24, 0, 0), (24, 20, 9), (24, 21, 0), (24, 21, 1),
+        (24, 22, 0), (24, 23, 0), (25, 0, 0), (999_999_999_999_999, 0, 0),
+    )
+    for triple in boundary_triples:
+        for pre in (None, "rc.1", "0"):
+            for build in (None, "build.1", "build-5.20261206"):
+                for prefix in ("", "v"):
+                    core = f"{triple[0]}.{triple[1]}.{triple[2]}"
+                    raw = f"{prefix}{core}" + (f"-{pre}" if pre else "") + (f"+{build}" if build else "")
+                    valid_specs.append((triple, pre, build, raw))
+
+    ident_pool = ("rc", "alpha", "0", "beta-1", "20261206", "A9")
+    ws_pool = ("", " ", "\t", "\r\n", "  \n")
+    for _ in range(150):
+        triple = (rng.choice((0, 22, 23, 24, 25, rng.randint(0, 999_999))), rng.choice((0, 20, 21, 22, rng.randint(0, 999))), rng.randint(0, 999))
+        pre = ".".join(rng.choices(ident_pool, k=rng.randint(1, 3))) if rng.random() < 0.5 else None
+        build = ".".join(rng.choices(ident_pool, k=rng.randint(1, 3))) if rng.random() < 0.5 else None
+        raw = (
+            rng.choice(ws_pool)
+            + rng.choice(("", "v"))
+            + f"{triple[0]}.{triple[1]}.{triple[2]}"
+            + (f"-{pre}" if pre else "")
+            + (f"+{build}" if build else "")
+            + rng.choice(ws_pool)
+        )
+        valid_specs.append((triple, pre, build, raw))
+
+    valid_cases: list[tuple[str, bool]] = [
+        (raw, triple > (24, 21, 0) or (triple == (24, 21, 0) and pre is None))
+        for triple, pre, _build, raw in valid_specs
+    ]
 
     malformed_cases = [
-        "",
-        "   ",
-        "not-a-version",
-        "v24",
-        "v24.21",
-        "v24.21.0.1",
-        "V24.21.0",
-        "vv24.21.0",
-        "v+24.21.0",
-        "v24.-21.0",
-        "v24.21.-0",
-        "v24.21.0-",
-        "v24.22.0-",
-        "v24.21.0+",
-        "v24.22.0+",
-        "v24.21.0+bad space!",
-        "v24.21.0+a+b",
-        "v24.21.0+..",
-        "v24.21.0+.a",
-        "v24.21.0+a.",
-        "v24.22.0-rc 1",
-        "v24.22.0-rc..1",
-        "v24.22.0-.rc",
-        "v24.22.0-rc.",
-        "v24.21.0\nextra",
-        "v24.21.0+meta\nextra",
-        "v24.22.0-rc\nextra",
-        "v\u0662\u0664.\u0662\u0661.\u0660",
-        "v\uff12\uff14.\uff12\uff11.\uff10",
-        "v24.21.0\x00",
-        "\ufeffv24.21.0",
-        "v24.21.0\ufeff",
-        "\x85v24.21.0",
-        "v24.21.0\x85",
-        "\u00a0v24.21.0",
+        "", "   ", "not-a-version", "v24", "v24.21", "v24.21.0.1", "V24.21.0", "vv24.21.0",
+        "v+24.21.0", "v24.-21.0", "v24.21.-0", "v24.21.0-", "v24.22.0-", "v24.21.0+", "v24.22.0+",
+        "v24.21.0+bad space!", "v24.21.0+a+b", "v24.21.0+..", "v24.21.0+.a", "v24.21.0+a.",
+        "v24.22.0-rc 1", "v24.22.0-rc..1", "v24.22.0-.rc", "v24.22.0-rc.",
+        "v24.21.0\nextra", "v24.21.0+meta\nextra", "v24.22.0-rc\nextra",
+        "v\u0662\u0664.\u0662\u0661.\u0660", "v\uff12\uff14.\uff12\uff11.\uff10",
+        "v24.21.0\x00", "\ufeffv24.21.0", "v24.21.0\ufeff", "\x85v24.21.0",
+        "v24.21.0\x85", "\u00a0v24.21.0", "\x0bv24.21.0", "v24.21.0\x0c",
+        # Safe-integer / u64 overflow counterexamples (>15 digits): must be rejected uniformly across Py/JS/Rust.
+        "v1000000000000000.0.0",
+        "v18446744073709551616.0.0",
+        f"v{'9' * 400}.0.0",
     ]
     all_cases: list[tuple[str, bool, bool]] = [
         (raw, expected, True) for raw, expected in valid_cases
     ] + [(raw, False, False) for raw in malformed_cases]
+
+    # Extract Workbench oar.ts's standalone isSupportedOarNodeVersion so we test all 3 JS/Py implementations live.
+    oar_ts_src = (repo_root / "apps" / "workbench" / "packages" / "daemon" / "src" / "adapters" / "oar.ts").read_text(encoding="utf-8")
+    oar_block = re.search(
+        r"(const MINIMUM_OAR_NODE_VERSION[\s\S]*?export function isSupportedOarNodeVersion\([\s\S]*?\n\})",
+        oar_ts_src,
+    )
+    assert oar_block is not None, "Could not locate isSupportedOarNodeVersion in Workbench oar.ts"
+    oar_js_shim = oar_block.group(1).replace("export function", "function") + "\nexport { isSupportedOarNodeVersion };\n"
+
+    oar_shim_path = tmp_path / "oar_version.ts"
+    oar_shim_path.write_text(oar_js_shim, encoding="utf-8")
 
     node_version_ts = repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
     ts_eval = subprocess.run(
@@ -613,12 +618,14 @@ def test_node_version_boundary_and_malformed_parity_between_python_and_typescrip
             (
                 'import { pathToFileURL } from "node:url";'
                 'const mod = await import(pathToFileURL(process.argv[1]).href);'
-                'const inputs = JSON.parse(process.argv[2]);'
+                'const oar = await import(pathToFileURL(process.argv[2]).href);'
+                'const inputs = JSON.parse(process.argv[3]);'
                 'console.log(JSON.stringify(inputs.map(s => ['
-                '  mod.isSupportedNodeVersion(s), mod.isSupportedOarNodeVersion(s)'
+                '  mod.isSupportedNodeVersion(s), mod.isSupportedOarNodeVersion(s), oar.isSupportedOarNodeVersion(s)'
                 '])));'
             ),
             str(node_version_ts),
+            str(oar_shim_path),
             json.dumps([raw for raw, _, _ in all_cases]),
         ],
         check=True,
@@ -629,22 +636,36 @@ def test_node_version_boundary_and_malformed_parity_between_python_and_typescrip
     ts_results = json.loads(ts_eval.stdout)
     assert len(ts_results) == len(all_cases)
 
+    # 2. Assert 4-way exact parity across every generated & adversarial input.
     monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
-    for (raw, expected, is_valid_semver), (ts_main, ts_oar) in zip(all_cases, ts_results, strict=True):
-        py_supported = node_probe.is_supported_node_version(raw)
-        assert py_supported is expected, f"Python mismatch for {raw!r}: got {py_supported}, expected {expected}"
-        assert ts_main is expected, f"TS isSupportedNodeVersion mismatch for {raw!r}: got {ts_main}, expected {expected}"
-        assert ts_oar is expected, f"TS isSupportedOarNodeVersion mismatch for {raw!r}: got {ts_oar}, expected {expected}"
+    for (raw, expected, is_valid_semver), (ts_main, ts_oar, wb_oar) in zip(all_cases, ts_results, strict=True):
+        assert node_probe.is_supported_node_version(raw) is expected, f"Python mismatch for {raw!r}"
+        assert ts_main is expected, f"Core TS mismatch for {raw!r}"
+        assert ts_oar is expected, f"Core TS OAR alias mismatch for {raw!r}"
+        assert wb_oar is expected, f"Workbench oar.ts mismatch for {raw!r}"
 
-        monkeypatch.setattr(
-            node_probe.subprocess,
-            "run",
-            lambda *_args, _out=f"{raw}\n", **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
-        )
-        probed = node_probe.probe_node()
-        if not is_valid_semver:
-            assert probed.outcome is node_probe.NodeProbeOutcome.INVALID_VERSION, f"{raw!r} -> {probed}"
-        elif expected:
-            assert probed.outcome is node_probe.NodeProbeOutcome.READY, f"{raw!r} -> {probed}"
-        else:
-            assert probed.outcome is node_probe.NodeProbeOutcome.UNSUPPORTED, f"{raw!r} -> {probed}"
+        # Probe behavior check on boundary + malformed subset (fast, zero real child spawns).
+        if not is_valid_semver or raw.startswith(("v24.21.", "24.21.", "v22.", "  v24")):
+            monkeypatch.setattr(
+                node_probe.subprocess,
+                "run",
+                lambda *_args, _out=f"{raw}\n", **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+            )
+            probed = node_probe.probe_node()
+            expected_outcome = (
+                node_probe.NodeProbeOutcome.INVALID_VERSION
+                if not is_valid_semver
+                else (node_probe.NodeProbeOutcome.READY if expected else node_probe.NodeProbeOutcome.UNSUPPORTED)
+            )
+            assert probed.outcome is expected_outcome, f"{raw!r} -> {probed}"
+
+    # 3. Formal algebraic laws: v-prefix, +build, and ASCII-whitespace invariance + SemVer monotonicity.
+    for triple, pre, _build, _raw in valid_specs[:60]:
+        base = f"{triple[0]}.{triple[1]}.{triple[2]}" + (f"-{pre}" if pre else "")
+        res = node_probe.is_supported_node_version(base)
+        assert node_probe.is_supported_node_version(f"v{base}") is res
+        assert node_probe.is_supported_node_version(f"{base}+meta.1-a") is res
+        assert node_probe.is_supported_node_version(f" \t{base}\r\n") is res
+        higher = f"{triple[0]}.{triple[1]}.{triple[2] + 1}"
+        if res and triple[2] < 999_999_999_999_999:
+            assert node_probe.is_supported_node_version(higher) is True

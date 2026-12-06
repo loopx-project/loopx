@@ -1361,7 +1361,7 @@ fn bundled_node_candidates_for_app(app_executable: &Path, is_windows: bool) -> V
 }
 
 fn parse_ascii_u64(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+    if raw.is_empty() || raw.len() > 15 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     raw.parse::<u64>().ok()

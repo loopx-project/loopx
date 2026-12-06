@@ -3,7 +3,7 @@ export const MINIMUM_NODE_VERSION = [24, 21, 0] as const;
 export const EFFECT_MIN_NODE_VERSION = MINIMUM_NODE_VERSION;
 export const OAR_MIN_NODE_VERSION = MINIMUM_NODE_VERSION;
 const NODE_VERSION_PATTERN =
-  /^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+  /^v?([0-9]{1,15})\.([0-9]{1,15})\.([0-9]{1,15})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 const LINUX_X86_TYPESCRIPT_V8_FLAGS = [
   "--liftoff-only",
   "--no-wasm-tier-up",

@@ -36,7 +36,7 @@ HOST_PERMISSION_RECOMMENDATION = (
     "authority or spend until the guard succeeds"
 )
 _VERSION_RE = re.compile(
-    r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)"
+    r"^v?([0-9]{1,15})\.([0-9]{1,15})\.([0-9]{1,15})"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
     re.ASCII,
@@ -51,16 +51,16 @@ def _parse_node_version(version_text: str) -> tuple[tuple[int, int, int], str | 
     return version, match.group(4)
 
 
+def _meets_minimum_version(version: tuple[int, int, int], prerelease: str | None) -> bool:
+    return version > MINIMUM_NODE_VERSION or (
+        version == MINIMUM_NODE_VERSION and prerelease is None
+    )
+
+
 def is_supported_node_version(version_text: str) -> bool:
     """Return whether a version string satisfies ``MINIMUM_NODE_VERSION`` under SemVer precedence."""
     parsed = _parse_node_version(version_text)
-    if parsed is None:
-        return False
-    version, prerelease = parsed
-    return not (
-        version < MINIMUM_NODE_VERSION
-        or (version == MINIMUM_NODE_VERSION and prerelease is not None)
-    )
+    return parsed is not None and _meets_minimum_version(*parsed)
 
 
 class NodeProbeOutcome(StrEnum):
@@ -193,10 +193,11 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
     if parsed is None:
         return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable)
     version, prerelease = parsed
-    below_minimum = version < MINIMUM_NODE_VERSION or (
-        version == MINIMUM_NODE_VERSION and prerelease is not None
+    outcome = (
+        NodeProbeOutcome.READY
+        if _meets_minimum_version(version, prerelease)
+        else NodeProbeOutcome.UNSUPPORTED
     )
-    outcome = NodeProbeOutcome.UNSUPPORTED if below_minimum else NodeProbeOutcome.READY
     version_text = ".".join(str(part) for part in version)
     if prerelease is not None:
         version_text += f"-{prerelease}"

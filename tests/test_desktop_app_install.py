@@ -203,3 +203,32 @@ def test_clear_stale_managed_runtime_selection_only_drops_older_managed_releases
     )
     assert installer.clear_stale_managed_runtime_selection(release_id="20261206T105736Z", home=tmp_path) is False
     assert selection.exists()
+
+
+def test_property_corrupt_utf8_and_non_dict_json_never_crash_installer(tmp_path, monkeypatch):
+    """Property: corrupt bytes, invalid UTF-8, and non-dict JSON in receipt/config/selection fail closed safely."""
+    monkeypatch.setattr(installer.platform, "system", lambda: "Darwin")
+    desktop = _make_fake_desktop_dir(tmp_path)
+    fake_bin = tmp_path / "loopx-control-plane"
+    fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    installed = installer.install_desktop_app(
+        desktop,
+        app_dir=tmp_path / "Applications",
+        target_dir=tmp_path / "cargo-target",
+        prebuilt_binary=fake_bin,
+    )
+    app_path = Path(str(installed["app_path"]))
+    fp = str(installed["source_fingerprint"])
+    receipt_path = app_path / "Contents" / "Resources" / installer.RECEIPT_NAME
+    conf_path = desktop / "src-tauri" / "tauri.conf.json"
+    selection_path = tmp_path / "Library" / "Application Support" / installer.BUNDLE_IDENTIFIER / "runtime-selection.json"
+    selection_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for bad_payload in (b"", b"\xff\xfe\xfd", b"{not-json", b"[]", b"null", b"42", b'"string"', b"true"):
+        receipt_path.write_bytes(bad_payload)
+        assert installer.can_reuse_installed_app(app_path, fp) is False
+        conf_path.write_bytes(bad_payload)
+        assert installer._desktop_version(desktop) == "0.1.0"
+        selection_path.write_bytes(bad_payload)
+        assert installer.clear_stale_managed_runtime_selection(release_id="20261206T105736Z", home=tmp_path) is False
