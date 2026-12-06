@@ -306,6 +306,16 @@ def test_merge_readiness_passes_ui_pr_when_blockquote_interrupts_paragraph() -> 
     assert extract_pr_body_image_refs(
         "<pre>ok</pre>\n[before]: https://example.com/after-pre.png\n\n![Before][before]\n"
     ) == ["https://example.com/after-pre.png"]
+    # Multi-line Type 1 HTML blocks (e.g. <pre>) span blank lines, ignore inner fences, and preserve raw <img>.
+    assert extract_pr_body_image_refs(
+        "<pre>\nline 1\n\nline 2\n```\n</pre>\n"
+        "[before]: https://example.com/pre-before.png\n"
+        "[after]: https://example.com/pre-after.png\n\n"
+        "![Before][before]\n![After][after]\n"
+    ) == ["https://example.com/pre-before.png", "https://example.com/pre-after.png"]
+    assert extract_pr_body_image_refs('<pre>\n<img src="https://example.com/in-pre.png">\n</pre>\n') == [
+        "https://example.com/in-pre.png"
+    ]
     # Markdown image syntax inside a raw Type 6 HTML block is NOT rendered, while raw <img> IS rendered.
     assert extract_pr_body_image_refs("<div>\n![NotRendered](https://example.com/no.png)\n</div>\n") == []
     assert extract_pr_body_image_refs('<div>\n<img src="https://example.com/yes.png">\n</div>\n') == [
