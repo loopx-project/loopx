@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import stat
-import threading
 
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
+from .context_delivery_retention_checkpoint import (
+    RETENTION_PROTECTED_CACHE_NAME as RETENTION_PROTECTED_CACHE_NAME,
+    _ProtectedWitnessEntry as _ProtectedWitnessEntry,
+    cached_entry_still_unsettled as cached_entry_still_unsettled,
+    load_protected_witness_cache as load_protected_witness_cache,
+    save_protected_witness_cache as save_protected_witness_cache,
+)
 from .context_delivery_retention_scan import (
     _CONTINUITY_FILENAMES,
     _DECISION_OWNERSHIP_KEYS,
@@ -23,21 +27,16 @@ from .context_delivery_retention_scan import (
     _MeasuredEntry,
     _candidate_has_unsettled_admission,
     _candidate_is_directly_protected,
-    _expand_protected_closure,
+    _dir_witness,
     _expand_user_safe,
     _extract_admission_identity,
     _inspect_owned_capture_dir,
-    _is_admission_settled,
     _is_reader_filename,
     _measure_candidate_dir,
     _read_regular_json_object,
     _reader_reference_is_valid,
     _resolved_variants,
 )
-
-RETENTION_PROTECTED_CACHE_NAME = ".retention-protected.json"
-PROTECTED_CACHE_VERSION = 1
-MAX_PROTECTED_CACHE_ENTRIES = 512
 
 SESSION_EPHEMERAL_PREFIXES: tuple[str, ...] = (
     "context-",
@@ -105,190 +104,6 @@ def maybe_prune_for_capture_location(
         maybe_prune_context_delivery_root(prune_root, runtime_root=inferred_runtime)
     except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
         pass
-
-
-@dataclass(frozen=True, slots=True)
-class _ProtectedWitnessEntry:
-    witness: tuple[int, int, int, int]
-    admissions: tuple[_AdmissionIdentity, ...]
-
-
-def _parse_witness(raw: object) -> tuple[int, int, int, int] | None:
-    if not isinstance(raw, list) or len(raw) != 4:
-        return None
-    if not all(type(item) is int and item >= 0 for item in raw):
-        return None
-    return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
-
-
-def _parse_admissions(raw: object) -> tuple[_AdmissionIdentity, ...] | None:
-    if not isinstance(raw, list) or not raw:
-        return None
-    out: list[_AdmissionIdentity] = []
-    keys = frozenset(
-        {
-            "runtime_root",
-            "goal_id",
-            "turn_instance_id",
-            "agent_id",
-            "todo_id",
-            "replan_obligation_id",
-        }
-    )
-    for item in raw:
-        if not isinstance(item, Mapping) or not (set(item) <= keys):
-            return None
-        parsed: dict[str, str | None] = {}
-        for key in keys:
-            val = item.get(key)
-            if val is None:
-                parsed[key] = None
-            elif isinstance(val, str) and val.strip():
-                parsed[key] = val
-            else:
-                return None
-        out.append(
-            _AdmissionIdentity(
-                runtime_root=parsed["runtime_root"],
-                goal_id=parsed["goal_id"],
-                turn_instance_id=parsed["turn_instance_id"],
-                agent_id=parsed["agent_id"],
-                todo_id=parsed["todo_id"],
-                replan_obligation_id=parsed["replan_obligation_id"],
-            )
-        )
-    return tuple(out)
-
-
-def load_protected_witness_cache(
-    root: Path,
-    *,
-    uid: int | None,
-    read_json: _JsonObjectReader = _read_regular_json_object,
-) -> dict[str, _ProtectedWitnessEntry]:
-    """Load optional ``.retention-protected.json`` optimization cache; return empty on any issue."""
-    cache_path = root / RETENTION_PROTECTED_CACHE_NAME
-    try:
-        info = os.lstat(cache_path)
-    except OSError:
-        return {}
-    if (
-        stat.S_ISLNK(info.st_mode)
-        or not stat.S_ISREG(info.st_mode)
-        or (uid is not None and info.st_uid != uid)
-        or (info.st_mode & 0o077) != 0
-    ):
-        return {}
-    loaded = read_json(cache_path, uid=uid)
-    if loaded is None:
-        return {}
-    parsed, _ = loaded
-    if parsed.get("version") != PROTECTED_CACHE_VERSION:
-        return {}
-    raw_entries = parsed.get("entries")
-    if not isinstance(raw_entries, Mapping):
-        return {}
-    entries: dict[str, _ProtectedWitnessEntry] = {}
-    for name, val in raw_entries.items():
-        if not isinstance(name, str) or not name or not isinstance(val, Mapping):
-            continue
-        witness = _parse_witness(val.get("witness"))
-        admissions = _parse_admissions(val.get("admissions"))
-        if witness is not None and admissions is not None:
-            entries[name] = _ProtectedWitnessEntry(witness=witness, admissions=admissions)
-            if len(entries) >= MAX_PROTECTED_CACHE_ENTRIES:
-                break
-    return entries
-
-
-def save_protected_witness_cache(
-    root: Path,
-    *,
-    uid: int | None,
-    entries: Mapping[str, _ProtectedWitnessEntry],
-) -> None:
-    """Persist non-empty protected witness cache atomically at 0600, or unlink when empty."""
-    cache_path = root / RETENTION_PROTECTED_CACHE_NAME
-    if not entries:
-        try:
-            info = os.lstat(cache_path)
-            if (
-                not stat.S_ISLNK(info.st_mode)
-                and stat.S_ISREG(info.st_mode)
-                and (uid is None or info.st_uid == uid)
-            ):
-                os.unlink(cache_path)
-        except OSError:
-            pass
-        return
-    try:
-        info = os.lstat(cache_path)
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or not stat.S_ISREG(info.st_mode)
-            or (uid is not None and info.st_uid != uid)
-        ):
-            return
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return
-
-    bounded_items = list(entries.items())[:MAX_PROTECTED_CACHE_ENTRIES]
-    payload = {
-        "version": PROTECTED_CACHE_VERSION,
-        "entries": {
-            name: {
-                "witness": list(entry.witness),
-                "admissions": [
-                    {
-                        "runtime_root": adm.runtime_root,
-                        "goal_id": adm.goal_id,
-                        "turn_instance_id": adm.turn_instance_id,
-                        "agent_id": adm.agent_id,
-                        "todo_id": adm.todo_id,
-                        "replan_obligation_id": adm.replan_obligation_id,
-                    }
-                    for adm in entry.admissions
-                ],
-            }
-            for name, entry in sorted(bounded_items)
-        },
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > _MAX_CAPTURE_JSON_BYTES:
-        return
-    tmp_path = root / f".retention-protected.{os.getpid()}.{threading.get_ident()}.tmp"
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
-        try:
-            view = memoryview(encoded)
-            written = 0
-            while written < len(encoded):
-                written += os.write(fd, view[written:])
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, cache_path)
-    except OSError:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-
-def cached_entry_still_unsettled(
-    entry: _ProtectedWitnessEntry,
-    *,
-    runtime_root: Path | None,
-    settlement_cache: dict[tuple[str, str, str, str], bool],
-) -> bool:
-    return any(
-        not _is_admission_settled(
-            adm, runtime_root=runtime_root, settlement_cache=settlement_cache
-        )
-        for adm in entry.admissions
-    )
 
 
 def _matching_session_child_prefix(name: str) -> str | None:
@@ -401,6 +216,18 @@ def _inspect_decision_leaf_dir(
         with os.scandir(leaf_dir) as entries:
             for entry in entries:
                 ename = entry.name
+                if ename == "lock":
+                    if entry.is_symlink():
+                        return None, 0
+                    lst = entry.stat(follow_symlinks=False)
+                    if (
+                        stat.S_ISLNK(lst.st_mode)
+                        or not stat.S_ISREG(lst.st_mode)
+                        or (uid is not None and lst.st_uid != uid)
+                        or lst.st_size > 4096
+                    ):
+                        return None, 0
+                    continue
                 is_data = ename == "decision.json"
                 is_reader = _is_reader_filename(ename)
                 if not is_data and not is_reader:
@@ -631,6 +458,47 @@ def _inspect_session_child_dir(
     return None, 0
 
 
+def _session_child_witness(
+    child_path: Path, *, prefix: str, mtime_ns: int, uid: int | None
+) -> tuple[int, int, int, int] | None:
+    target = child_path
+    if prefix == "prepared-":
+        try:
+            subs = list(os.scandir(child_path))
+        except OSError:
+            return None
+        if not subs:
+            return (mtime_ns, 0, 0, mtime_ns)
+        if len(subs) != 1 or subs[0].name != "ready" or subs[0].is_symlink():
+            return None
+        target = Path(subs[0].path)
+    measured_entries: list[_MeasuredEntry] = []
+    total_bytes = 0
+    max_file_mtime_ns = 0
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    return None
+                est = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+                    return None
+                if uid is not None and est.st_uid != uid:
+                    return None
+                total_bytes += est.st_size
+                if est.st_mtime_ns > max_file_mtime_ns:
+                    max_file_mtime_ns = est.st_mtime_ns
+                measured_entries.append(
+                    _MeasuredEntry(
+                        name=entry.name, path=Path(entry.path),
+                        is_reader=False, size=est.st_size, mtime_ns=est.st_mtime_ns,
+                    )
+                )
+    except OSError:
+        return None
+    return _dir_witness(mtime_ns, measured_entries, total_bytes, max_file_mtime_ns)
+
+
 def _prune_single_session_dir(
     session_dir: Path,
     *,
@@ -642,6 +510,7 @@ def _prune_single_session_dir(
     max_delete_remaining: int,
     max_inspect_bytes_remaining: int,
     settlement_cache: dict[tuple[str, str, str, str], bool],
+    protected_cache: dict[str, _ProtectedWitnessEntry],
     read_json: _JsonObjectReader,
 ) -> tuple[int, int, int, int]:
     """Prune expired, unreferenced ``context-*`` / ``prepared-*`` / ``readiness-*`` in one session."""
@@ -700,119 +569,132 @@ def _prune_single_session_dir(
     keep_floor = min(keep_recent_per_prefix, DEFAULT_KEEP_RECENT_PER_SESSION_PREFIX)
     cutoff = current_now - min_age_seconds
     aged: list[tuple[float, int, str, Path, str]] = []
-    kept_siblings: list[tuple[float, int, str, Path, str]] = []
+    surviving_paths: list[Path] = []
     total_ephemeral = 0
     for pfx in SESSION_EPHEMERAL_PREFIXES:
         rows = by_prefix[pfx]
         total_ephemeral += len(rows)
         unprot = [r for r in rows if r[2] not in protected_names]
-        for r in rows:
-            if r[2] in protected_names:
-                kept_siblings.append((*r, pfx))
+        surviving_paths.extend(r[3] for r in rows if r[2] in protected_names)
         unprot.sort(key=lambda r: (r[0], r[2]))
         excess = len(unprot) - keep_floor
         if excess <= 0:
-            kept_siblings.extend((*r, pfx) for r in unprot)
+            surviving_paths.extend(r[3] for r in unprot)
             continue
         for r in unprot[:excess]:
             if r[0] <= cutoff:
                 aged.append((*r, pfx))
             else:
-                kept_siblings.append((*r, pfx))
-        kept_siblings.extend((*r, pfx) for r in unprot[excess:])
+                surviving_paths.append(r[3])
+        surviving_paths.extend(r[3] for r in unprot[excess:])
+
+    sess_prefix = f"{session_dir.name}/"
+    aged_names = {r[2] for r in aged}
+    for k in [k for k in protected_cache if k.startswith(sess_prefix)]:
+        if k[len(sess_prefix) :] not in aged_names:
+            protected_cache.pop(k, None)
 
     if not aged:
         return total_ephemeral, 0, 0, 0
     aged.sort(key=lambda r: (r[0], r[2]))
 
     inspected_bytes = 0
+    skipped_for_budget = 0
     candidates: list[_CandidateDirectory] = []
-    owned_by_name: dict[str, _CandidateDirectory] = {}
-    for mtime, mtime_ns, cname, cpath, pfx in aged:
+    for idx, (mtime, mtime_ns, cname, cpath, pfx) in enumerate(aged):
         if len(candidates) >= max_delete_remaining or inspected_bytes >= max_inspect_bytes_remaining:
+            surviving_paths.extend(r[3] for r in aged[idx:])
             break
+        cache_key = f"{sess_prefix}{cname}"
+        witness = _session_child_witness(cpath, prefix=pfx, mtime_ns=mtime_ns, uid=uid)
+        if witness is not None:
+            cached = protected_cache.get(cache_key)
+            if cached is not None and cached.witness == witness:
+                if cached_entry_still_unsettled(
+                    cached, runtime_root=runtime_root, settlement_cache=settlement_cache
+                ):
+                    protected_names.add(cname)
+                    surviving_paths.append(cpath)
+                    continue
+                protected_cache.pop(cache_key, None)
+        rem_budget = max_inspect_bytes_remaining - inspected_bytes
         owned, used_bytes = _inspect_session_child_dir(
-            cpath,
-            name=cname,
-            prefix=pfx,
-            mtime=mtime,
-            mtime_ns=mtime_ns,
-            uid=uid,
-            abs_session=abs_session,
-            resolved_session=resolved_session,
-            max_inspect_bytes=max_inspect_bytes_remaining - inspected_bytes,
-            read_json=read_json,
+            cpath, name=cname, prefix=pfx, mtime=mtime, mtime_ns=mtime_ns, uid=uid,
+            abs_session=abs_session, resolved_session=resolved_session,
+            max_inspect_bytes=rem_budget, read_json=read_json,
         )
-        inspected_bytes += min(used_bytes, max_inspect_bytes_remaining - inspected_bytes)
         if owned is None:
+            if used_bytes > rem_budget:
+                if skipped_for_budget < 64:
+                    skipped_for_budget += 1
+                    surviving_paths.append(cpath)
+                    continue
+                surviving_paths.extend(r[3] for r in aged[idx:])
+                break
+            protected_cache.pop(cache_key, None)
+            surviving_paths.append(cpath)
             continue
-        owned_by_name[cname] = owned
+        inspected_bytes += min(used_bytes, rem_budget)
         if _candidate_is_directly_protected(
-            owned,
-            protected=protected_names,
-            active_digests=active_digests,
-            runtime_root=runtime_root,
-            settlement_cache=settlement_cache,
+            owned, protected=protected_names, active_digests=active_digests,
+            runtime_root=runtime_root, settlement_cache=settlement_cache,
         ):
             protected_names.add(cname)
+            surviving_paths.append(cpath)
+            if witness is not None and owned.admissions and cached_entry_still_unsettled(
+                _ProtectedWitnessEntry(witness=witness, admissions=owned.admissions),
+                runtime_root=runtime_root, settlement_cache=settlement_cache,
+            ):
+                protected_cache[cache_key] = _ProtectedWitnessEntry(
+                    witness=witness, admissions=owned.admissions
+                )
             continue
+        protected_cache.pop(cache_key, None)
         candidates.append(owned)
 
     if not candidates:
         return total_ephemeral, 0, 0, inspected_bytes
 
-    # Check kept siblings inside the same session directory for intra-session references.
+    # Protect any candidate referenced anywhere in surviving intra-session siblings.
     target_names = {c.name for c in candidates}
     pfx_groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
     for spfx_str in SESSION_EPHEMERAL_PREFIXES:
-        spfx_b = spfx_str.encode("utf-8")
-        sub = frozenset(
-            name.encode("utf-8") for name in target_names if name.startswith(spfx_str)
-        )
+        sub = frozenset(n.encode("utf-8") for n in target_names if n.startswith(spfx_str))
         if sub:
-            pfx_groups.append((spfx_b, tuple(sorted({len(x) for x in sub})), sub))
-    for smtime, smtime_ns, sname, spath, spfx in kept_siblings:
+            pfx_groups.append((spfx_str.encode("utf-8"), tuple(sorted({len(x) for x in sub})), sub))
+    for spath in surviving_paths:
+        if not pfx_groups:
+            break
         try:
-            has_hit = False
             for root_dir, _, files in os.walk(spath, followlinks=False):
                 for fname in files:
                     fpath = Path(root_dir) / fname
+                    if fpath.is_symlink():
+                        continue
                     raw = fpath.read_bytes()
                     for pfx_b, lens, sub in pfx_groups:
                         pos = raw.find(pfx_b)
                         while pos != -1:
-                            if any(raw[pos : pos + length] in sub for length in lens):
-                                has_hit = True
-                                break
+                            for length in lens:
+                                hit = raw[pos : pos + length]
+                                if hit in sub:
+                                    protected_names.add(hit.decode("utf-8"))
                             pos = raw.find(pfx_b, pos + len(pfx_b))
-                        if has_hit:
-                            break
-                    if has_hit:
-                        break
-                if has_hit:
-                    break
-            if has_hit:
-                s_owned, _ = _inspect_session_child_dir(
-                    spath,
-                    name=sname,
-                    prefix=spfx,
-                    mtime=smtime,
-                    mtime_ns=smtime_ns,
-                    uid=uid,
-                    abs_session=abs_session,
-                    resolved_session=resolved_session,
-                    max_inspect_bytes=_MAX_CAPTURE_JSON_BYTES,
-                    read_json=read_json,
-                )
-                if s_owned is None:
-                    # Unverified sibling contains target needle; fail closed for this session.
-                    return total_ephemeral, 0, 0, inspected_bytes
-                owned_by_name[sname] = s_owned
-                protected_names.add(sname)
         except OSError:
             return total_ephemeral, 0, 0, inspected_bytes
 
-    protected_names.update(_expand_protected_closure(protected_names, owned_by_name=owned_by_name))
+    while True:
+        newly_ref = {
+            ref
+            for cand in candidates
+            if cand.name in protected_names
+            for ref in cand.referenced_names
+            if ref not in protected_names
+        }
+        if not newly_ref:
+            break
+        protected_names.update(newly_ref)
+
     deleted = 0
     failed = 0
     for cand in candidates:
@@ -856,6 +738,7 @@ def prune_session_and_auxiliary_captures(
     total_scanned = 0
     total_deleted = 0
     total_failed = 0
+    protected_cache = load_protected_witness_cache(root, uid=uid, read_json=read_json)
 
     abs_root, resolved_root = _resolved_variants(root)
     manager_dirs: list[tuple[float, int, str, Path]] = []
@@ -876,15 +759,10 @@ def prune_session_and_auxiliary_captures(
         if not _is_verified_native_session_dir(directory, uid=uid):
             continue
         scanned, deleted, failed, used_bytes = _prune_single_session_dir(
-            directory,
-            runtime_root=runtime_root,
-            uid=uid,
-            current_now=current_now,
-            min_age_seconds=min_age_seconds,
-            keep_recent_per_prefix=keep_recent_per_prefix,
-            max_delete_remaining=del_rem,
-            max_inspect_bytes_remaining=bytes_rem,
-            settlement_cache=settlement_cache,
+            directory, runtime_root=runtime_root, uid=uid, current_now=current_now,
+            min_age_seconds=min_age_seconds, keep_recent_per_prefix=keep_recent_per_prefix,
+            max_delete_remaining=del_rem, max_inspect_bytes_remaining=bytes_rem,
+            settlement_cache=settlement_cache, protected_cache=protected_cache,
             read_json=read_json,
         )
         total_scanned += scanned
@@ -892,6 +770,8 @@ def prune_session_and_auxiliary_captures(
         total_failed += failed
         del_rem -= deleted
         bytes_rem -= used_bytes
+
+    save_protected_witness_cache(root, uid=uid, entries=protected_cache)
 
     if manager_dirs and del_rem > 0 and bytes_rem > 0:
         manager_dirs.sort(key=lambda r: (r[0], r[2]))

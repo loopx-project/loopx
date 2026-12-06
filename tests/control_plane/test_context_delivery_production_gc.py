@@ -503,3 +503,75 @@ def test_capture_context_recovery_triggers_opportunistic_prune(
     assert Path(str(out["path"])).is_file()
     assert not expired.exists()
     assert kept.is_dir()
+
+
+def test_session_level_hol_starvation_cured_via_witness_cache(tmp_path: Path) -> None:
+    """Session-scoped `.retention-protected.json` entries prevent unsettled session children from starving later sessions."""
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(mode=0o700)
+    root = runtime_root / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = 60_000_000.0
+    very_old = now - 300_000.0
+
+    # Session A has 6 large (~300 KiB each = ~1.8 MiB) unsettled `prepared-*` children
+    # exceeding the 1 MiB auxiliary byte budget (`2 MiB // 2 = 1 MiB`).
+    s_alpha = root / ("0" * 64)
+    s_alpha.mkdir(mode=0o700)
+    _write_json(s_alpha / "session.json", {"session_id": "alpha"}, mtime=now)
+    unsettled_alpha: list[Path] = []
+    for idx in range(6):
+        pdir = s_alpha / f"prepared-unsettled-{idx:02d}"
+        (pdir / "ready").mkdir(parents=True, mode=0o700)
+        _write_json(
+            pdir / "ready" / "decision.json",
+            {
+                "ok": True,
+                "decision": "run",
+                "goal_id": "goal-a",
+                "runtime_root": str(runtime_root),
+                "heartbeat_receipt": {"turn_instance_id": f"turn-alpha-{idx}", "event_id": f"ev-{idx}"},
+                "padding": "p" * (300 * 1024),
+            },
+            mtime=very_old + idx,
+        )
+        os.utime(pdir / "ready", (very_old + idx, very_old + idx))
+        os.utime(pdir, (very_old + idx, very_old + idx))
+        unsettled_alpha.append(pdir)
+    kept_alpha = s_alpha / "prepared-kept"
+    (kept_alpha / "ready").mkdir(parents=True, mode=0o700)
+    _write_json(kept_alpha / "ready" / "decision.json", {"ok": True, "decision": "skip"}, mtime=now - 10.0)
+
+    # Session B sits behind Session A and has expired settled readiness-* (with lock file) + context-*.
+    s_beta = root / ("f" * 64)
+    s_beta.mkdir(mode=0o700)
+    _write_json(s_beta / "session.json", {"session_id": "beta"}, mtime=now)
+    expired_rdy: list[Path] = []
+    for idx in range(4):
+        rdir = s_beta / f"readiness-exp-{idx:02d}"
+        rdir.mkdir(mode=0o700)
+        (rdir / "lock").write_bytes(b"")
+        _write_json(rdir / "decision.json", {"ok": True, "decision": "skip"}, mtime=very_old + idx)
+        os.utime(rdir, (very_old + idx, very_old + idx))
+        expired_rdy.append(rdir)
+    kept_rdy = s_beta / "readiness-kept"
+    kept_rdy.mkdir(mode=0o700)
+    _write_json(kept_rdy / "decision.json", {"ok": True, "decision": "skip"}, mtime=now - 5.0)
+
+    # Sweep 1: caches unsettled children in s_alpha; Sweep 2 skips s_alpha in O(1) and reclaims s_beta!
+    for step in range(3):
+        maybe_prune_context_delivery_root(
+            root,
+            runtime_root=runtime_root,
+            min_age_seconds=86400.0,
+            keep_recent_per_prefix=1,
+            max_inspect_bytes_per_sweep=2 * 1024 * 1024,
+            min_sweep_interval_seconds=0.0,
+            now=now + step,
+        )
+
+    for pdir in unsettled_alpha:
+        assert pdir.is_dir()
+    for rdir in expired_rdy:
+        assert not rdir.exists()
+    assert kept_rdy.is_dir()
