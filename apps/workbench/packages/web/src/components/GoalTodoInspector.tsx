@@ -49,6 +49,7 @@ interface PendingActionState {
 }
 
 function actionSummary(kind: TodoMutationKind, detail: TodoDetail, decision?: string): string {
+  if (kind === 'run_now') return `Run monitor ${detail.todoId} now`;
   if (kind === 'resolve' && decision) return `Resolve user task ${detail.todoId}: ${decision}`;
   return `Update task ${detail.todoId}: ${kind}`;
 }
@@ -59,6 +60,7 @@ export function GoalTodoInspector({
   todoId,
   role,
   readOnly = false,
+  allowMonitorRunNow = false,
   availableAgents,
   hasExplicitRegisteredAgents = false,
   knownTaskIds,
@@ -71,6 +73,7 @@ export function GoalTodoInspector({
   todoId: string;
   role?: TaskRole;
   readOnly?: boolean;
+  allowMonitorRunNow?: boolean;
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
   knownTaskIds: string[];
@@ -127,11 +130,11 @@ export function GoalTodoInspector({
 
   const runPreview = async () => {
     if (!detail || !pending) return;
-    if (pending.kind === 'claim' && noRegisteredAgents && !pending.agentId.trim()) {
+    if ((pending.kind === 'claim' || pending.kind === 'run_now') && noRegisteredAgents && !pending.agentId.trim()) {
       setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
       return;
     }
-    if (pending.kind === 'claim' && !pending.agentId.trim()) {
+    if ((pending.kind === 'claim' || pending.kind === 'run_now') && !pending.agentId.trim()) {
       setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
       return;
     }
@@ -207,6 +210,12 @@ export function GoalTodoInspector({
   const stateLabel = detail
     ? (detail.role === 'user' && detail.state === 'open' ? t('loopx.tasks.needsYou') : t(`loopx.tasks.state.${detail.state}`))
     : '';
+
+  const isOpenMonitor = Boolean(
+    detail && detail.role === 'agent' && detail.taskClass === 'continuous_monitor' && detail.state === 'open',
+  );
+  const canRunMonitorNow = (!readOnly || allowMonitorRunNow) && isOpenMonitor;
+  const showActions = !readOnly || canRunMonitorNow;
 
   return (
     <aside className="goal-todo-inspector" aria-label={t('loopx.tasks.inspector.title')} data-inspector-todo={todoId}>
@@ -353,14 +362,25 @@ export function GoalTodoInspector({
             </section>
           ) : null}
 
-          {!readOnly ? (
+          {showActions ? (
             <section className="goal-todo-inspector-section goal-todo-inspector-actions">
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
-                {detail.role === 'agent' && detail.state !== 'done' ? (
+                {canRunMonitorNow ? (
+                  <button type="button" className="goal-task-btn is-primary" onClick={() => startAction('run_now')}>
+                    {t('loopx.monitors.runNow')}
+                  </button>
+                ) : null}
+                {!readOnly && detail.role === 'agent' && detail.state !== 'done' ? (
                   <>
                     {!detail.owner ? <button type="button" className="goal-task-btn" onClick={() => startAction('claim')}>{t('loopx.tasks.action.claim')}</button> : null}
-                    <button type="button" className="goal-task-btn is-primary" onClick={() => startAction('complete')}>{t('loopx.tasks.action.complete')}</button>
+                    <button
+                      type="button"
+                      className={isOpenMonitor ? 'goal-task-btn' : 'goal-task-btn is-primary'}
+                      onClick={() => startAction('complete')}
+                    >
+                      {t('loopx.tasks.action.complete')}
+                    </button>
                     {detail.state === 'open' ? (
                       <>
                         <button type="button" className="goal-task-btn" onClick={() => startAction('block')}>{t('loopx.tasks.action.block')}</button>
@@ -371,7 +391,7 @@ export function GoalTodoInspector({
                     )}
                   </>
                 ) : null}
-                {detail.role === 'user' && detail.state !== 'done' ? (
+                {!readOnly && detail.role === 'user' && detail.state !== 'done' ? (
                   isUserGateTask(detail.taskClass) ? (
                     <>
                       <button type="button" className="goal-task-btn is-primary" onClick={() => startAction('resolve', 'approve')}>{t('loopx.tasks.action.approve')}</button>
@@ -390,16 +410,16 @@ export function GoalTodoInspector({
                     </>
                   )
                 ) : null}
-                {detail.state === 'done' && detail.archiveState === 'active' ? (
+                {!readOnly && detail.state === 'done' && detail.archiveState === 'active' ? (
                   <button type="button" className="goal-task-btn" onClick={() => startAction('archive')}>{t('loopx.tasks.action.archive')}</button>
                 ) : null}
               </div>
 
               {pending ? (
                 <div className="goal-task-inline-confirm" data-inspector-action={pending.kind} data-inspector-decision={pending.decision ?? undefined}>
-                  {(pending.kind === 'claim' || (detail.role === 'user' && pending.kind !== 'archive')) ? (
+                  {(pending.kind === 'claim' || (pending.kind === 'run_now' && !detail.owner) || (detail.role === 'user' && pending.kind !== 'archive')) ? (
                     <label className="goal-task-field">
-                      <span>{pending.kind === 'claim' ? t('loopx.tasks.owner') : t('loopx.tasks.field.actorLabel')}</span>
+                      <span>{pending.kind === 'claim' || pending.kind === 'run_now' ? t('loopx.tasks.owner') : t('loopx.tasks.field.actorLabel')}</span>
                       <input
                         type="text"
                         value={pending.agentId}

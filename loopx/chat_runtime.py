@@ -59,7 +59,7 @@ from .chat.ingress_common import (
 from .control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
 from .file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
-    _lock_id, lock_holder_host_label, lock_holder_liveness, process_is_alive, try_exclusive_file_lock,
+    _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
 )
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .chat_store import (
@@ -712,7 +712,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         path = self.store.turn_execution_lock_path(session_id, turn_id)
         state, observed = lock_holder_liveness(path)
         if (state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED}
-                or observed.get("host") != lock_holder_host_label()
+                or not lock_holder_matches_local_machine(observed)
                 or type(observed.get("pid")) is not int or observed["pid"] <= 0
                 or observed.get("lock_id") != _lock_id(path)
                 or observed.get("agent_id") != "loopx-chat"
@@ -741,7 +741,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             state, current = lock_holder_liveness(path)
             if (ownership is None or current != observed
                     or state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED}
-                    or current.get("host") != lock_holder_host_label()):
+                    or not lock_holder_matches_local_machine(current)):
                 return
             session = self.store.load_session(session_id)
             turn = self.store.load_turn(session_id, turn_id)
