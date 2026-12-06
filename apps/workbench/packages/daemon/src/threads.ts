@@ -1361,7 +1361,7 @@ export class ThreadManager {
     entry.value = (async () => {
       const base = { agent, label: adapter.label, capabilities: adapter.capabilities };
       try {
-        const available = await adapter.available();
+        const available = await adapter.available(refresh);
         const unsupportedVersion = available ? undefined : adapter.unsupportedVersion;
         if (!available && unsupportedVersion === undefined) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
         const runtime = await adapter.diagnose?.().catch(() => null);
@@ -1374,7 +1374,7 @@ export class ThreadManager {
           message: 'CLI 可启动；原生接口不提供模型目录，沿用 CLI 默认设置。登录有效性以实际请求结果为准。',
         };
         try {
-          const models = await this.adapterModels(adapter, refresh);
+          const models = await this.adapterModels(adapter, refresh, { reuseInstallation: true });
           return { ...base, ...runtime, checkedAt: new Date().toISOString(), state: models.length ? 'ready' : 'empty',
             message: models.length ? '模型读取成功。登录有效性以实际请求结果为准。' : 'CLI 可启动，但未返回可选模型。请检查原生 CLI 的登录、模型配置和套餐。', models };
         } catch (error) { return { ...base, ...runtime, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
@@ -1408,7 +1408,7 @@ export class ThreadManager {
     if (split) this.rememberModelPreference(agent, { model: split.option.id, effort: (saved?.effort as EffortLevel | null) ?? split.effort });
   }
 
-  private adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
+  private adapterModels(adapter: AgentAdapter, refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
     const agent = [...this.adapters].find(([, current]) => current === adapter)?.[0];
     adapter.onModelsChanged = models => {
       // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
@@ -1419,7 +1419,7 @@ export class ThreadManager {
         ts: new Date().toISOString(), data: { agent: id, models } };
       for (const listener of this.listeners) listener(event);
     };
-    return adapter.models(refresh).then(models => {
+    return adapter.models(refresh, options).then(models => {
       if (agent && this.adapters.get(agent) === adapter) this.migrateCombinedModels(agent, models);
       return models;
     }).catch(error => { throw modelLoginFailure(error, adapter.label); });

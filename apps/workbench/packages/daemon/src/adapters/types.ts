@@ -440,12 +440,12 @@ export interface AgentAdapter {
    */
   streamBridgeEnvironment?(enabled: boolean): Promise<{ environment: Record<string, string>; incompatible?: string }>;
   memoryReader?(): MemoryReader;
-  /** Whether the agent can be started on this host. */
-  available(): Promise<boolean>;
+  /** Whether the agent can be started on this host. Refresh bypasses a cached installation result. */
+  available(refresh?: boolean): Promise<boolean>;
   /** Read-only protocol probe; account authorization is checked again when voice starts. */
   realtimeSupport?(): Promise<{ supported: boolean; reason?: string; login?: 'ready' | 'required' }>;
-  /** Models the user can pick from. May start a short-lived process to ask the agent. */
-  models(refresh?: boolean): Promise<ModelOption[]>;
+  /** Models the user can pick from. A diagnostic can reuse its already checked installation. */
+  models(refresh?: boolean, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]>;
   /** A background catalog or capability probe changed the last published list. */
   onModelsChanged?: (models: ModelOption[]) => void;
   /** Plan usage observed in-band as the agent answers (Claude Code's rate_limit_event): free and

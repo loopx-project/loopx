@@ -298,7 +298,7 @@ export class OarAdapter implements AgentAdapter {
     fork: false, forkAt: false, forkInto: false, multiAccount: false, modelSwitch: true, coordination: true, oarSessionStatus: true,
   };
   private runtime?: Promise<Runtime>;
-  private probe?: { at: number; value: Promise<AvailableInstallation | null> };
+  private probe?: { at: number; pending: boolean; value: Promise<AvailableInstallation | null> };
   private lastSnapshot: InstallationSnapshot | null = null;
 
   constructor(
@@ -359,7 +359,7 @@ export class OarAdapter implements AgentAdapter {
   }
 
   private installation(refresh = false): Promise<AvailableInstallation | null> {
-    if (!refresh && this.probe && Date.now() - this.probe.at < 30_000) return this.probe.value;
+    if (this.probe && (this.probe.pending || (!refresh && Date.now() - this.probe.at < 30_000))) return this.probe.value;
     const value = (async () => {
       try {
         const runtime = await this.engine();
@@ -380,19 +380,21 @@ export class OarAdapter implements AgentAdapter {
         return null;
       }
     })();
-    this.probe = { at: Date.now(), value };
-    return value;
+    const probe = { at: Date.now(), pending: true, value };
+    probe.value = value.finally(() => { probe.pending = false; });
+    this.probe = probe;
+    return probe.value;
   }
 
-  async available(): Promise<boolean> { return !!await this.installation(); }
+  async available(refresh = false): Promise<boolean> { return !!await this.installation(refresh); }
 
   async discoverInstallation(): Promise<{ command?: string } | null> {
     const installed = await this.installation();
     return installed ? installed.via === 'executable' ? { command: installed.command } : {} : null;
   }
 
-  async models(refresh = false): Promise<ModelOption[]> {
-    const installed = await this.installation(refresh);
+  async models(refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
+    const installed = await (options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh));
     if (!installed) return [];
     const runtime = await this.engine();
     const result = await runtime.listModels?.(installed, { env: this.environment(), timeoutMs: 15000 });
