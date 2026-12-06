@@ -152,7 +152,7 @@ D/E 为拟新增能力，不在每轮同步视图构建时临时执行模型调�
 
 #### 原子化折叠与预取：Stage-then-Swap `next_command` 装载
 
-纯回收或纯文字性作用域切换（对照 [Spine][SP1] 与 [SpineCodex][SP2] 的 `Next(μ, d)`）会让模型在唤醒时“空手接棒”——不仅要多消耗一轮模型往返去发出下一条读取或探针指令，若文字摘要压丢了精确谓词、行号或失败细节，还会引发过早压缩后的返工重读。为受回执门控的上下文回收扩展可选的 `next_command`（或类型化的 `context-read --select` 列表），即可把“弹栈折叠”与“稠密状态预取”合成为一次原子的 **Stage-then-Swap** 状态迁移（仍保持 `Proposal` 成熟度且默认关闭）：
+纯回收或纯文字性作用域切换（对照 [Spine][SP1] 与 [SpineCodex][SP2] 的 `Next(μ, d)`）会让模型在唤醒时“空手接棒”——不仅要多消耗一轮模型往返去发出下一条读取或探针指令，若文字摘要压丢了精确谓词、行号或失败细节，还会引发过早压缩后的返工重读。**Stage-then-Swap** 通用提案为受回执门控的上下文回收增加可选的 `next_command`（或类型化的 `context-read --select` 列表）。下述两种载体中，Turn 边界的 `EpochReset` 预取已在 [#9213](https://github.com/loopx-project/loopx/pull/9213) 合入，默认关闭。连续尾部的 `FoldAndPrefetch` 仍是提案。通用契约的状态迁移如下。
 
 $$
 Q \mathbin{\Vert} B_{\text{old}} \;\xrightarrow{\;\text{reclaim}(\mu,\; \text{next\_cmd})\;}\; Q \mathbin{\Vert} \mu \mathbin{\Vert} \text{Obs}(\text{next\_cmd})
@@ -162,8 +162,8 @@ $$
 
 1. **Stage-then-Swap 原子交换（先执行后回收）：** 必须在显式的 `timeout_ms` 与 `max_output_bytes` 上限下先执行 `next_command`。仅当命令在预算内成功退出**且**满足净 token 收益门控 $\text{Tokens}(B_{\text{old}}) - \text{Tokens}(\mu + \text{Obs}(\text{next\_cmd})) \ge \Delta_{\min}$（若涉及前缀重定基，还须跨过冷 prefill 回本阈值）时，才提交历史回收。若命令失败、超时、输出超限或净收益为负，则原子回退为 `KeepRaw`，完整保留 $B_{\text{old}}$ 仅在尾部追加有界错误观测。
 2. **前缀 KV-cache 局部性（两类与宿主对齐的承载形式）：** 严禁跨历史中段随机抽删工具调用，避免从最早被删位置起击穿下游 KV-cache。本规范支持两类承载形态：
-   - *可控采样栈宿主的连续尾部 `FoldAndPrefetch`（如 `DSH` / `Pi` / 自管 Agent Loop）：* 弹出 `[since_anchor..now]` 区间内的连续探索后缀，同时保持父前缀 $Q$ 字节级恒定（**100% 前缀 KV-cache 命中保持**），只对 $\mu + \text{Obs}(\text{next\_cmd})$ 做增量 prefill。
-   - *不透明外部 CLI 宿主的 `EpochReset` 预取（如 `codex-cli` / Claude Code）：* 由 `turn_driver` 在 Turn 收尾或 `EpochReset` 边界按契约先执行有界的 `prefetch_command` / `context-read --select` 列表，通过门控后把已装载的观测直接注入 `epoch + 1` 的初始 prompt，省掉冷启动后的首轮空读。
+   - *可控采样栈宿主拟采用的连续尾部 `FoldAndPrefetch`（如 `DSH` / `Pi` / 自管 Agent Loop）：* 弹出 `[since_anchor..now]` 区间内的连续探索后缀，同时保持父前缀 $Q$ 字节级恒定（**100% 前缀 KV-cache 命中保持**），只对 $\mu + \text{Obs}(\text{next\_cmd})$ 做增量 prefill。
+   - *不透明外部 CLI 宿主已实现、默认关闭的 `EpochReset` 预取（如 `codex-cli` / Claude Code）：* 启用后，`turn_driver` 在 Turn 边界执行有界的只读 `prefetch_command`，将通过校验的观测记录下来供下一个 epoch 使用。重放时直接复用该记录。
 3. **调用主体权限、副作用边界与重放幂等性（§2.4、§5.3、A7）：** `next_command` 只能由 Agent 显式发起或随 Turn 收尾请求提交——严禁被动的 `HistoryViewPolicy` 插件自行注入命令；其执行须接受与普通工具调用同等的沙箱、租约与权限检查，且默认限定为幂等的只读读取或工作区探针操作（禁止状态写入、`git push` 或配额扣费等副作用）。执行得到的 `Obs(next_command)` 须不可变地固化写入 `decision_capture` / Turn journal，崩溃恢复或重放（`A7`）时直接回填已保存输出**而不二次执行命令**，并严格维持 `tool` 观测信任层级（绝不提权为 `system` 指令）。
 4. **推理项与工具配对完整性：** 严守 OpenAI `reasoning` item 及 Anthropic `thinking` + `tool_use`/`tool_result` 的成对合法性约束；回收时须将闭合后缀 `[since_anchor..reclaim_call]` 整体规约为单组结构合法的调用/结果记录，严禁删空半边配对或把新输出嫁接到旧调用 ID 上，同时将原始 $B_{\text{old}}$ 以 `source_ref` + `sha256` 落盘保留以便按需精确回读（`A2`）。
 5. **受回执背书的防“粉饰太平”头：** Runtime 必须由控制面确定性地从 $B_{\text{old}}$ 提取客观硬事实（例如末次验证退出码、未消解失败/门禁计数及精确 `source_ref` 指针）并置入 $\mu$ 的头部，防止模型借由挑选成功的 `next_command` 掩盖既有失败验证或代理指标反转事实。
