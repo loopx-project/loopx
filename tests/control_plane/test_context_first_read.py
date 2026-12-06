@@ -22,7 +22,7 @@ from loopx.control_plane.turn_driver import codex_context
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from loopx.entrypoint import main as loopx_cli_main
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+from tests.control_plane.codex_checkpoint_fixture import selected_context_rows, selected_context_values
 from tests.managed_effect_runtime_fixture import (
     capture_disposable_effect_runtimes,
     stop_disposable_effect_runtimes,
@@ -2167,6 +2167,64 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
     ]
 
 
+def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        read_context_read_reference, write_context_read_reference, write_decision_capture,
+        write_initial_context_read_reference,
+    )
+
+    parent = "long/~ repeated source"
+    encoded_parent = "long~1~0 repeated source"
+    nested = {f"case-{i}": f"当前事实 {i}。" * 20 for i in range(35)}
+    payload = {parent: nested, "distinct": [9007199254740993, {"space": "unchanged"}]}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [
+        {"pointer": "/distinct/1/space", "path": ["distinct", 1, "space"]},
+        *[
+            {"pointer": f"/{encoded_parent}/{key}", "path": [parent, key]}
+            for key in reversed(nested)
+        ],
+        {"pointer": "/distinct/0", "path": ["distinct", 0]},
+    ]
+    legacy, flat = write_initial_context_read_reference(capture, digest, payload, selections)
+    packed, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=2000,
+    )
+    assert len(raw) < len(flat)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    assert selected_context_rows(raw) == json.loads(flat)["selections"]
+
+    def page(reference: Path, offset: int = 0, **options):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=offset, page_bytes=2000, max_page_output_bytes=3500, **options))
+
+    for reference, expected in [(legacy, flat), (packed, raw)]:
+        result = page(reference)
+        parts = []
+        while True:
+            assert result["ok"]
+            parts.append(result["content"])
+            if result["eof"]:
+                break
+            result = page(reference, result["next_offset"])
+        assert "".join(parts).encode("utf-8") == expected
+
+    _, metadata = read_context_read_reference(str(packed))
+    layout = metadata["selection_paths"]
+    altered = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths={**layout, "schema_version": "unknown"})
+    assert "layout is unsupported" in page(altered)["reason"]
+    wrong_layout = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths=layout["paths"])
+    assert "digest changed" in page(wrong_layout)["reason"]
+    full = write_context_read_reference(capture, digest)
+    recovered = page(full, select=["/distinct/0"])
+    assert recovered["ok"] and recovered["eof"]
+    assert json.loads(recovered["content"])["selections"] == [{"pointer": "/distinct/0", "value": payload["distinct"][0]}]
+
+
 @pytest.mark.parametrize("damage", ["different_path", "wrong_key_type", "view_digest", "capture_digest"])
 def test_pinned_value_page_rejects_changed_path_or_bytes(tmp_path, damage):
     from loopx.control_plane.turn_driver.decision_capture import (
@@ -2395,6 +2453,67 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
     next_read = pages(navigation("continued")["first_read_command"])
     assert prefix in next_read[0]["previously_delivered_fields"]
     assert selected_context_values("".join(page["content"] for page in next_read))[prefix + "/revision"] == 2
+
+
+@pytest.mark.parametrize("work_opening", [True, False])
+def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
+    tmp_path, monkeypatch, navigated_decision, work_opening,
+):
+    from test_codex_context_lifecycle import deliver, setup
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    event = setup(tmp_path, monkeypatch)
+    source = navigated_decision
+    source.update(effective_action="normal_run", should_run=True, normal_delivery_allowed=True)
+    source["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    source["goal_boundary"]["stop_condition"] = "Preserve every cancellation condition. " * 220
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    outcomes = work["sources"][0]["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    for outcome in outcomes[:2]:
+        outcome["requirements"][0]["description"] *= 200
+    prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
+    stable, changed = prefix + "/0", prefix + "/1"
+
+    def capture(name):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
+            capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
+            capture_id=name, include_work_opening=work_opening, progressive_enabled=True,
+            max_page_output_bytes=8000)
+        return model_context_reference(native_context_capture_view(prepared.delivery, directory,
+            context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan,
+            include_work_opening=work_opening, max_page_output_bytes=8000))
+
+    def read(command):
+        pages = []
+        while command:
+            words = shlex.split(command)
+            page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
+                "--format", "json", *words[words.index("quota"):]]))
+            assert page["ok"], page
+            pages.append(page)
+            command = page.get("next_command")
+        return pages, selected_context_values("".join(page["content"] for page in pages))
+
+    cold, cold_facts = read(capture("cold")["first_read_command"])
+    assert cold_facts[stable] == outcomes[0] and cold_facts[changed] == outcomes[1]
+    deliver(tmp_path, event, cold)
+    outcomes[1]["requirements"][0]["description"] += " Read the newly required evidence."
+    view = capture("warm")
+    warm, facts = read(view["first_read_command"])
+    assert stable in warm[0]["previously_delivered_fields"] and stable not in facts
+    assert changed not in warm[0]["previously_delivered_fields"] and facts[changed] == outcomes[1]
+    assert facts["/goal_boundary"] == source["goal_boundary"]
+
+    _, metadata = read_context_read_reference(warm[0]["reference_file"])
+    addresses = metadata["selection_paths"]
+    assert (isinstance(addresses, dict) and addresses["schema_version"] == "context_capture_selection_v2") is work_opening
+    codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+    restored, exact = read(view["first_read_command"])
+    assert "previously_delivered_fields" not in restored[0]
+    assert exact[stable] == outcomes[0] and exact[changed] == outcomes[1]
+    assert exact["/goal_boundary"] == source["goal_boundary"]
 
 
 @pytest.mark.parametrize("invalidate", ["compact", "resume", "partial", "task_switch", "off"])
@@ -3186,8 +3305,8 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
             update(TODO_ID, prefix + suffix, turn)
             guard = capture(turn)
             pages, _, wire_bytes = read(guard["first_read_command"])
-            body = json.loads("".join(page["content"] for page in pages))
-            appended = next(row for row in body["selections"] if row["pointer"] == pointer)
+            rows = selected_context_rows("".join(page["content"] for page in pages))
+            appended = next(row for row in rows if row["pointer"] == pointer)
             assert appended == {"pointer": pointer, "value": suffix,
                                 "presentation": "append_to_observed_text",
                                 "prefix_bytes": len(prefix.encode("utf-8"))}
