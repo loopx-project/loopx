@@ -5,6 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import { serveLifecycle } from '../src/workbench-lifecycle.js';
+import { configuredOarSessionOwner } from '../src/adapters/oar-core.js';
+
+test('lifecycle reports the owner used by the OAR adapter and rejects incomplete Core configuration', () => {
+  assert.equal(configuredOarSessionOwner({}), 'standalone');
+  const bridge = { LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py' };
+  assert.throws(() => configuredOarSessionOwner(bridge), /launch environment/);
+  assert.equal(configuredOarSessionOwner({ ...bridge, LOOCHAT_OAR_CORE_ENV: '{}' }), 'core');
+});
 
 test('private lifecycle fences replacement, refuses busy stop and issues links only on demand', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-life-'));
@@ -25,6 +33,7 @@ test('private lifecycle fences replacement, refuses busy stop and issues links o
     assert.equal(statSync(socketPath).mode & 0o077, 0);
     const status = await call('/status');
     assert.equal(status.state, 'running');
+    assert.equal(status.oar_session_owner, configuredOarSessionOwner());
     assert.equal(status.core.reachable, false);
     assert.equal(status.running_threads, 1);
     assert.equal(links, 0);
@@ -36,6 +45,7 @@ test('private lifecycle fences replacement, refuses busy stop and issues links o
     assert.equal(links, 1);
     running = 0;
     assert.equal((await call('/stop', 'POST', status.instance_id)).state, 'stopping');
+    assert.equal((await call('/status')).state, 'stopping');
     assert.equal(stops, 1);
     assert.equal((await call('/access', 'POST', status.instance_id)).status, 409);
   } finally {

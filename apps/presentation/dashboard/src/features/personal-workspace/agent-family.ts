@@ -24,7 +24,7 @@ export const AGENT_FAMILY_ROOTS = [
 
 export type AgentFamilyRoot = (typeof AGENT_FAMILY_ROOTS)[number];
 
-const GENERIC_ADAPTER_KINDS = new Set(["acp", "status_projection"]);
+const GENERIC_ADAPTER_KINDS = new Set(["acp", "oar_runtime", "status_projection"]);
 
 /** Return the bounded family root for an id, or the normalized id itself. */
 export function agentFamily(agentId: string): string {

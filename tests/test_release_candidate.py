@@ -1,15 +1,52 @@
 from __future__ import annotations
 
 import os
+from importlib.metadata import PathDistribution
 from pathlib import Path
 
 import pytest
 
+from loopx.python_install_owner import installed_loopx_distribution
 from loopx.release_candidate import (
     REPRESENTATIVE_DISTRIBUTION_PATHS,
     collect_deep_install_checks,
     collect_python_distribution_checks,
 )
+
+
+@pytest.mark.parametrize(("core_version", "loopx_file", "core_requirement", "expected"), [
+    ("2.0", None, "loopx-core==2.0", "loopx-core"),
+    ("1.9", None, "loopx-core==2.0", "loopx"),
+    ("2.0", None, 'loopx-core==2.0; extra == "core"', "loopx"),
+    ("2.0", "loopx/entrypoint.py", "loopx-core==2.0", "loopx"),
+    ("2.0", "loopx-2.0.dist-info/entry_points.txt", "loopx-core==2.0", "loopx"),
+    ("2.0", "different-2.0.dist-info/METADATA", "loopx-core==2.0", "loopx"),
+])
+def test_only_matched_split_metadata_delegates_runtime_ownership(
+    tmp_path: Path, core_version: str, loopx_file: str | None, core_requirement: str, expected: str,
+) -> None:
+    installed = {}
+    for name, version in (("loopx", "2.0"), ("loopx-core", core_version)):
+        info = tmp_path / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        metadata = f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n"
+        if name == "loopx":
+            metadata += f"Requires-Dist: {core_requirement}\n"
+        (info / "METADATA").write_text(metadata)
+        record = f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n"
+        if name == "loopx" and loopx_file:
+            record += f"{loopx_file},,\n"
+        (info / "RECORD").write_text(record)
+        installed[name] = PathDistribution(info)
+    assert installed_loopx_distribution(installed.__getitem__).name == expected
+
+
+def test_unreadable_metapackage_metadata_does_not_delegate_ownership(tmp_path: Path) -> None:
+    info = tmp_path / "loopx-2.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_bytes(b"\xff")
+    installed = PathDistribution(info)
+    assert installed_loopx_distribution({"loopx": installed}.__getitem__) is installed
 
 
 class _RecordedDistributionPath:

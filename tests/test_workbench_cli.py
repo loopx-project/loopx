@@ -116,6 +116,64 @@ def api(url, path, token=None, body=None):
         return response.status, response.read()
 
 
+@pytest.mark.skipif(
+    not (APP / "packages/daemon/dist/adapters/oar.js").exists()
+    or not (ROOT / "node_modules/@botiverse/oar/package.json").exists(),
+    reason="Build Workbench and install the Core OAR dependency for the native service test",
+)
+def test_upgraded_workbench_service_creates_one_session_on_the_shared_core(workbench_tmp_path):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    state = workbench_tmp_path
+    app = state / "app"
+    daemon = app / "packages/daemon"
+    dist = daemon / "dist"
+    dist.mkdir(parents=True)
+    shipped = APP / "packages/daemon/dist"
+    for name in ("adapters", "config.js", "workbench-lifecycle.js"):
+        (dist / name).symlink_to(shipped / name)
+    (app / "node_modules").symlink_to(APP / "node_modules")
+    (app / "packages/web/dist").mkdir(parents=True)
+    (app / "packages/web/dist/index.html").touch()
+    (daemon / "package.json").write_text('{"type":"module"}')
+    env_file = state / ".env"
+    env_file.write_text(f"LOOPX_OAR_HOST_DIR={state / 'wrong-account-host'}\n")
+    # Before the shared bridge, systemd and launchd registered only these three fields.
+    (state / "launch.json").write_text(json.dumps({"appDir": str(app), "envFile": str(env_file), "port": 8796}))
+
+    host_dir = state / "core-host"
+    fixture = APP / "packages/daemon/test/fixtures/fake-oar-grok.mjs"
+    inspect = (
+        "import json,sys; from pathlib import Path; from loopx.hosts.oar_client import OarSessionClient; "
+        "print(json.dumps(OarSessionClient(runtime_dir=Path(sys.argv[1])).list_sessions()))"
+    )
+    # Keep the session open while a separate Core client reads the owner's session table.
+    (dist / "index.js").write_text(
+        "import { OarAdapter } from './adapters/oar.js';\n"
+        "import { execFileSync } from 'node:child_process';\n"
+        f"const agent = new OarAdapter('grok', [{json.dumps(str(fixture))}]);\n"
+        "const session = await agent.start({cwd: process.cwd(), permissionMode: 'full_access'});\n"
+        "try {\n"
+        f"  const live = JSON.parse(execFileSync({json.dumps(sys.executable)}, "
+        f"{json.dumps(['-c', inspect, str(host_dir)])}, {{cwd: {json.dumps(str(ROOT))}}}));\n"
+        "  console.log(JSON.stringify([session.agentSessionId, live.sessions.map(s => s.native_session_id)]));\n"
+        "} finally { await session.close(); }\n"
+    )
+    try:
+        service = subprocess.run(
+            [shutil.which("node"), str(ROOT / "loopx/control_plane/runtime/workbench_service.ts"), str(state)],
+            env={**os.environ, "LOOPX_USAGE_PING": "0", "DO_NOT_TRACK": "1", "LOOPX_OAR_HOST_DIR": str(host_dir),
+                 "LOOPX_OAR_SESSIONS_DB": "", "LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR": ""},
+            cwd=state, capture_output=True, text=True, timeout=40,
+        )
+        log = (state / "daemon.log").read_text()
+        assert service.returncode == 0, service.stderr + log
+        assert json.loads(log.splitlines()[-1]) == ["public-fixture-session", ["public-fixture-session"]]
+        assert not (state / "wrong-account-host").exists()
+    finally:
+        OarSessionClient(runtime_dir=host_dir).shutdown()
+
+
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
 def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench_tmp_path):
     tmp_path = workbench_tmp_path
@@ -648,6 +706,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         code, recovered2 = cli(state, "start", "--port", str(wb_port), "--with-core", env=env)
         assert code == 0, recovered2
         assert recovered2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        assert json.loads((state / "launch.json").read_text())["corePort"] == managed_core_port2
         code, stopped2 = cli(state, "stop", env=env)
         assert code == 0, stopped2
         assert not (state / "core.json").exists()

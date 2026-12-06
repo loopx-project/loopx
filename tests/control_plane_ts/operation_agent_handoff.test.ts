@@ -227,6 +227,18 @@ test("managed binding is the existing exact Goal/Todo/session/profile owner, nev
     operation_model: "test-model", operation_reasoning_effort: "xhigh",
     goal_ref: {goal_instance_id: "instance-1", goal_id: "test-goal"}};
   assert.equal(managedOperationBindingCurrent({parameters, session}).current, true);
+  const dsh = {...session, host: "dsh", schema_version: "loopx_managed_cli_session_v1"};
+  const dshParameters = {...parameters, executor: {...parameters.executor as JsonObject, host: "dsh"}};
+  for (const [transport, codexCurrent, dshCurrent] of [
+    ["oar-codex-operation-mcp-v0", true, false],
+    ["oar-dsh-operation-mcp-v0", false, true],
+    ["dsh-native-operation-tools-v0", false, true],
+    ["app-server-operation-tools-v0", true, false],
+    ["unknown", false, false],
+  ] as const) {
+    assert.equal(managedOperationBindingCurrent({parameters, session: {...session, operation_transport: transport}}).current, codexCurrent);
+    assert.equal(managedOperationBindingCurrent({parameters: dshParameters, session: {...dsh, operation_transport: transport}}).current, dshCurrent);
+  }
   for (const changed of [{session_id: "replacement"}, {todo_id: "other"}, {agent_id: "other"},
     {operation_profile_digest: "b".repeat(64)}, {operation_transport: null}, {goal_ref: {goal_id: "test-goal", goal_instance_id: "instance-2"}},
     {schema_version: "future"}]) assert.equal(managedOperationBindingCurrent({parameters, session: {...session, ...changed}}).current, false);

@@ -24,6 +24,7 @@ from loopx.chat_server import (
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH, DEFAULT_EXTENSION_PROJECTION_PATH,
 )
 from loopx.chat_store import ChatSessionStore
+from loopx.status_server import DEFAULT_PERIODIC_REPORT_INDEX_PATH, DEFAULT_PERIODIC_REPORT_PROJECTION_PATH
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import DEFAULT_CONFIG, register_pack, inspect_pack, execute_pack
@@ -183,6 +184,7 @@ def main():
                     "/api/chat/sidebar-goal-order", "/api/chat/usage-statistics", "/api/chat/todo/detail",
                     "/api/chat/delivery-review", "/api/chat/goal-acceptance", "/api/chat/projects",
                     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH, DEFAULT_EXTENSION_PROJECTION_PATH,
+                    DEFAULT_PERIODIC_REPORT_INDEX_PATH, DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
                 } or path.startswith("/chat/"):
                     return super().do_GET()
                 self._send_error("This display fixture does not configure execution services.", status=503)

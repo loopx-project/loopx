@@ -51,7 +51,7 @@ Path(sys.argv[1]).write_text(json.dumps(dict(goal_id=goal,display_name='Syntheti
  events=[build_explore_node_event(goal_id=goal,node_id='question',title='Synthetic research question',recorded_at='2026-01-01T00:00:00Z')],analyses=analyses)))
 `, fixture], {cwd: repoRoot});
       owner = await startHistoryOwner(fixture);
-      page = await browser.newPage({viewport: {width: 1440, height: 900}});
+      page = await browser.newPage({viewport: {width: 1440, height: 900}, locale: "zh-CN"});
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(`${owner.base}/chat/?goalId=synthetic-context-reading&view=research&research_goal=synthetic-context-reading&statusUrl=%2Fstatus.json`, {waitUntil: "networkidle"});
