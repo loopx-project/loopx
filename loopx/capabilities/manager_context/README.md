@@ -386,7 +386,9 @@ output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
 bytes to EOF, then use the Inbox `--cursor` or `--operation-cursor` for the next
-Inbox page. A transport
+Inbox page. An attention read offers peer results on its opening page. Follow
+`peer_returns.next_cursor` in the same bound Turn for later results, and start
+a fresh attention read to discover new arrivals. A transport
 failure is not an empty Inbox. Reading the saved result does not record a
 second Inbox read, consume a return, or qualify context retention. Plain or JSON
 CLI reads retain the per-item fields, including the required read when context
@@ -399,7 +401,8 @@ delivery is explicitly off.
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移
 读到 EOF，再按 Inbox 的 `--cursor` 或 `--operation-cursor` 读后续请求；这两类分页
-不能混用。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
+不能混用。注意力读在首个请求页提供同伴结果。同一绑定 Turn 中沿 `peer_returns.next_cursor`
+读取后续结果，重新发起注意力读可发现新到达的结果。交付失败不表示 Inbox 为空。读回保存结果不会再次记 Inbox 读取回执、消费
 返回结果或证明模型保留了上下文。普通或 JSON CLI 读保留逐条字段；显式关闭上下文
 交付时，必读命令仍使用 JSON 视图。
 
