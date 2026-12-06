@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import shlex
 from typing import Any
@@ -33,6 +33,8 @@ from ..control_plane.quota.settlement import (
 from ..control_plane.runtime.time import chronology_key
 from ..control_plane.todos.contract import replan_successor_semantic_binding
 from ..control_plane.todos.goal_todo_projection import summary_items
+from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents, evaluate_todo_resume_conditions
+from ..control_plane.todos.todo_semantics import todo_item_is_actionable_open
 from ..control_plane.turn_driver.journal_store import turn_journal_observed_capabilities
 from ..control_plane.work_items.replan_history_codec import (
     effective_turn_cadence_context,
@@ -143,6 +145,24 @@ def _todo_settlement_plan(
     return project_settlement_attachment(
         plan, registry_path=registry_path, runtime_root=runtime_root
     )
+
+
+def require_runnable_recovered_successor(
+    preview: Mapping[str, Any], *, runtime_root: Path, goal_id: str,
+) -> None:
+    """Qualify the planned Todo before binding or committing its transition."""
+    todo = preview.get("todo")
+    if isinstance(todo, dict) and todo.get("status") == "open" and todo.get("resume_when"):
+        snapshot = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
+        if snapshot.get("provider_revision") != preview.get("provider_revision"):
+            raise ValueError("canonical Todo revision changed before successor validation")
+        condition = evaluate_todo_resume_conditions(
+            [todo], source_items=snapshot["todos"],
+            rollout_events=TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id),
+        ).get(todo["todo_id"])
+        todo = {**todo, "resume_ready": (condition or {}).get("satisfied") is True}
+    if not isinstance(todo, dict) or not todo_item_is_actionable_open(todo):
+        raise ValueError("a receipt-bound replan successor must be runnable before creation")
 
 
 def _original_successor_obligation(

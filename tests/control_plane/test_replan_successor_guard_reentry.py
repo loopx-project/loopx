@@ -177,7 +177,22 @@ def test_original_vision_review_accepts_bound_successor_after_frontier_changes(
         denied = call(*command, *attempted, expected_code=1)
         assert "no open replan obligation" in denied["error"]
 
-    accepted = call(*command, *binding, "--turn-instance-id", TURN)
+    deferred = (
+        *command, *binding, "--turn-instance-id", TURN, "--status", "deferred",
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    pending = (
+        *command, *binding, "--turn-instance-id", TURN,
+        "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+    )
+    for args in (deferred, (*deferred, "--dry-run"), pending):
+        rejected = call(*args, expected_code=1)
+        assert "must be runnable before creation" in rejected["error"]
+        assert rejected.get("replan_transition") is None
+    # Use the same operation id after denial to prove no non-runnable Todo
+    # was committed and no transition was recorded for either attempt.
+    accepted = call(*command, *binding, "--turn-instance-id", TURN,
+                    "--resume-when", "resume_at:2000-01-01T00:00:00Z")
     assert accepted["settlement_identity"] == identity
     assert accepted["replan_transition"]["outcome"] == "new_runnable_successor"
     denied = call(*command, *binding, "--turn-instance-id", TURN, expected_code=1)
