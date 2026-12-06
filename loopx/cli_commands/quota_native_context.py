@@ -417,7 +417,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
     from ..control_plane.turn_driver.codex_context import (
         CONTEXT_LIFECYCLE_HOOKS, codex_context_directory, codex_context_hook,
         native_context_event_eligible, native_execution_preparation_request,
-        record_native_execution_preparation,
+        record_native_execution_preparation, record_native_preparation_settlement,
     )
     from ..control_plane.turn_driver.codex_execution_preparation import (
         LegacyNativePreparationCapture,
@@ -426,6 +426,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
         codex_execution_preparation_context,
         codex_execution_preparation_readback_context,
         execute_codex_execution_preparation,
+        native_preparation_turn_is_settled,
     )
 
     # Context transport remains read-only.  An exact typed Host preparation
@@ -456,10 +457,13 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
                         raise LegacyNativePreparationCapture()
                     if request.get("readback_only") is True:
-                        preparation_context = codex_execution_preparation_readback_context(
-                            request, scenario=scenario, context_directory=directory,
-                            progressive_enabled=progressive_enabled,
-                        ) or ""
+                        if native_preparation_turn_is_settled(request):
+                            record_native_preparation_settlement(directory, event, request)
+                        else:
+                            preparation_context = codex_execution_preparation_readback_context(
+                                request, scenario=scenario, context_directory=directory,
+                                progressive_enabled=progressive_enabled,
+                            ) or ""
                     else:
                         capture = Path(tempfile.mkdtemp(prefix="prepared-", dir=directory)) / "ready"
                         receipt = execute_codex_execution_preparation(
