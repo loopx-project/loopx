@@ -322,6 +322,8 @@ def run_dsh_turn(
     except OarHostError as exc:
         if exc.code in {"oar_runtime_unavailable", "oar_dsh_output_token_limit_unsupported"}:
             raise BuiltInHostError(exc.code, failure_kind="contract_rejected") from exc
+        if resume_existing and exc.code == "oar_session_not_found":
+            raise BuiltInHostError("dsh_session_history_missing", failure_kind="session_missing") from exc
         if resume_existing:
             raise BuiltInHostError(
                 "dsh_session_restore_failed", failure_kind="contract_rejected",
