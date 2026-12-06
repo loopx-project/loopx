@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, normalize, resolve, relative, isAbsolute } from 'node:path';
+import { basename, dirname, join, normalize, resolve, relative, isAbsolute, sep } from 'node:path';
 import type { AgentAdapter, ReadOnlySkillInfo } from './adapters/types.js';
 import { HttpError } from './errors.js';
 
@@ -300,13 +300,29 @@ function matchWritableSkill(
   return null;
 }
 
+function isPathInsideRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
 export class SkillsManager {
-  private readonly cache = new Map<string, { at: number; value: Promise<SkillsListing> }>();
+  private readonly cache = new Map<string, { at: number; pending: boolean; value: Promise<SkillsListing> }>();
 
   constructor(
     private readonly adapters: Map<string, AgentAdapter>,
     private readonly defaultCwd?: () => string | undefined,
   ) {}
+
+  /** Fast O(adapters) map of managed writable skill root directories (no filesystem hashing). */
+  private writableRootPaths(): Set<string> {
+    const roots = new Set<string>();
+    for (const adapter of this.adapters.values()) {
+      for (const dir of adapter.skillDirs?.() ?? []) {
+        roots.add(resolve(dir.path));
+      }
+    }
+    return roots;
+  }
 
   /** Synchronous scan of writable filesystem skill folders (`adapter.skillDirs()`). */
   private scanWritable(): { locations: Map<string, LocationIndexEntry>; skills: Map<string, SkillSummary> } {
@@ -371,15 +387,24 @@ export class SkillsManager {
     // same folders within one breath. Anything that writes clears it.
     const now = Date.now();
     for (const [key, entry] of this.cache) {
-      if (now - entry.at >= 3_000) this.cache.delete(key);
+      if (!entry.pending && now - entry.at >= 3_000) this.cache.delete(key);
     }
     const hit = this.cache.get(cacheKey);
     if (hit) return hit.value;
-    const value = this.computeListing(effectiveCwd).catch((err) => {
-      if (this.cache.get(cacheKey)?.value === value) this.cache.delete(cacheKey);
-      throw err;
-    });
-    this.cache.set(cacheKey, { at: now, value });
+    const entry = { at: now, pending: true, value: null as unknown as Promise<SkillsListing> };
+    const value = this.computeListing(effectiveCwd).then(
+      (result) => {
+        entry.pending = false;
+        entry.at = Date.now();
+        return result;
+      },
+      (err) => {
+        if (this.cache.get(cacheKey) === entry) this.cache.delete(cacheKey);
+        throw err;
+      },
+    );
+    entry.value = value;
+    this.cache.set(cacheKey, entry);
     return value;
   }
 
@@ -536,9 +561,9 @@ export class SkillsManager {
   /** Takes a skill out of one folder. The folder itself, and everything else in it, stays. */
   remove(name: string, path: string | null): void {
     if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new HttpError(400, '不是技能名');
-    const entry = this.scanWritable().locations.get(resolve(path ?? ''));
-    if (!entry) throw new HttpError(404, '这个目录不在管理范围内');
-    const dir = join(entry.path, name);
+    const resolved = resolve(path ?? '');
+    if (!this.writableRootPaths().has(resolved)) throw new HttpError(404, '这个目录不在管理范围内');
+    const dir = join(resolved, name);
     if (!existsSync(join(dir, 'SKILL.md'))) throw new HttpError(404, `这里没有技能 ${name}`);
     rmSync(dir, { recursive: true, force: true });
     this.cache.clear();
@@ -656,15 +681,24 @@ export class SkillsManager {
     try {
       const lstat = lstatSync(locationPath);
       if (lstat.isSymbolicLink()) return fallback;
-      if (lstat.isFile()) return this.readBoundedRegularFile(locationPath, MAX_SKILL_MD) ?? fallback;
+      if (lstat.isFile()) {
+        // Guard against symlinked parent directories pointing outside the skill dir
+        // (O_NOFOLLOW only checks the leaf component) and restrict to markdown docs.
+        if (!basename(locationPath).toLowerCase().endsWith('.md')) return fallback;
+        const parentDir = dirname(locationPath);
+        if (lstatSync(parentDir).isSymbolicLink()) return fallback;
+        const parentReal = realpathSync(parentDir);
+        const fileReal = realpathSync(locationPath);
+        if (!isPathInsideRoot(parentReal, fileReal)) return fallback;
+        return this.readBoundedRegularFile(locationPath, MAX_SKILL_MD) ?? fallback;
+      }
       if (lstat.isDirectory()) {
         const md = join(locationPath, 'SKILL.md');
         const mdLstat = lstatSync(md);
         if (!mdLstat.isFile()) return fallback;
         const rootReal = realpathSync(locationPath);
         const mdReal = realpathSync(md);
-        const inside = relative(rootReal, mdReal);
-        if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return fallback;
+        if (!isPathInsideRoot(rootReal, mdReal)) return fallback;
         return this.readBoundedRegularFile(md, MAX_SKILL_MD) ?? fallback;
       }
     } catch {
@@ -673,10 +707,11 @@ export class SkillsManager {
     return fallback;
   }
 
-  /** The frontmatter of one copy, read where it stands. */
+  /** The frontmatter of one copy, read where it stands (bounded to maxBytes without full-file buffering). */
   private readMeta(dir: string, maxBytes = 64 * 1024): { description: string; text: string } {
     try {
-      const text = readFileSync(join(dir, 'SKILL.md')).subarray(0, maxBytes).toString('utf8');
+      const text = this.readBoundedRegularFile(join(dir, 'SKILL.md'), maxBytes);
+      if (text === null) return { description: '', text: '' };
       return { description: parseFrontmatter(text).description ?? '', text };
     } catch {
       return { description: '', text: '' };

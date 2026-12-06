@@ -545,28 +545,29 @@ export class ThreadManager {
   }
 
   async listAgents(): Promise<AgentInfo[]> {
-    const out: AgentInfo[] = [];
     const meta = new Map(this.agentMeta().map((m) => [m.id, m]));
-    for (const [id, a] of this.adapters) {
-      // The key is the instance id: a second account of the same CLI must not report the
-      // adapter's own name, or the picker could not tell the two apart.
-      const m = meta.get(id);
-      out.push({
-        id,
-        label: a.label,
-        icon: a.icon,
-        ...(m?.adapter ? { adapter: m.adapter } : {}),
-        ...(m?.account !== undefined ? { account: m.account } : {}),
-        ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
-        available: await a.available(),
-        ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
-        ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
-        ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
-        capabilities: a.capabilities,
-        ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
-      });
-    }
-    return out;
+    return Promise.all(
+      [...this.adapters.entries()].map(async ([id, a]): Promise<AgentInfo> => {
+        // The key is the instance id: a second account of the same CLI must not report the
+        // adapter's own name, or the picker could not tell the two apart.
+        const m = meta.get(id);
+        const available = await a.available();
+        return {
+          id,
+          label: a.label,
+          icon: a.icon,
+          ...(m?.adapter ? { adapter: m.adapter } : {}),
+          ...(m?.account !== undefined ? { account: m.account } : {}),
+          ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
+          available,
+          ...(a.unavailableReason ? { unavailableReason: a.unavailableReason } : {}),
+          ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
+          ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
+          capabilities: a.capabilities,
+          ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
+        };
+      }),
+    );
   }
 
   /** Invalidate only metadata; running turns keep their existing adapter until they finish. */
@@ -3043,6 +3044,10 @@ export class ThreadManager {
   async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
     if (!images.length) return;
     const adapter = this.adapters.get(agent);
+    if (adapter && !adapter.capabilities.images) {
+      // Lazy-probed OAR adapters populate `capabilities.images` during their first availability check.
+      await adapter.available();
+    }
     if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
     let option = await this.modelOption(adapter, model);
     if (adapter.modelForImages) option = await adapter.modelForImages(model);

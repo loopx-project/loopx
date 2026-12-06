@@ -153,30 +153,43 @@ export class OarSessionDriver {
   }
 }
 
-function toolInput(text: string | undefined): Record<string, unknown> | undefined {
-  if (!text) return undefined;
-  try { const value: unknown = JSON.parse(text); return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined; }
+function toolInput(text: unknown): Record<string, unknown> | undefined {
+  if (typeof text !== 'string' || !text) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined;
+  try { const value: unknown = JSON.parse(trimmed); return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined; }
   catch { return undefined; } // Partial native JSON is not a complete tool invocation yet.
 }
 
 /** Preserve child identities and only render root text as the assistant's answer. */
 export function projectOarEvent(event: Event, hooks: TurnHooks, rootSessionId: string, toolText = new Map<string, string>()): void {
+  if (!event || typeof event !== 'object') return;
   const emit = hooks.emit;
-  const id = 'callId' in event ? JSON.stringify([event.sessionId, event.agentPath, event.callId]) : '';
+  const agentPath = Array.isArray((event as { agentPath?: unknown }).agentPath) ? event.agentPath : [];
+  const isRoot = event.sessionId === rootSessionId && agentPath.length === 0;
+  const id = 'callId' in event ? JSON.stringify([event.sessionId, agentPath, event.callId]) : '';
   switch (event.kind) {
-    case 'text_delta': if (event.sessionId === rootSessionId && !event.agentPath.length) emit({ type: 'message.delta', data: { text: event.text } }); break;
-    case 'reasoning': if (event.sessionId === rootSessionId && !event.agentPath.length && event.content.kind === 'text') emit({ type: 'reasoning.delta', data: { text: event.content.text } }); break;
-    case 'tool_call_started': toolText.set('input:' + id, event.input ?? ''); emit({ type: 'tool.start', data: { id, title: event.tool, input: toolInput(event.input), status: 'in_progress' } }); break;
-    case 'tool_call_input': toolText.set('input:' + id, event.input); emit({ type: 'tool.update', data: { id, input: toolInput(event.input) } }); break;
+    case 'text_delta': if (isRoot && typeof event.text === 'string') emit({ type: 'message.delta', data: { text: event.text } }); break;
+    case 'reasoning': if (isRoot && event.content?.kind === 'text' && typeof event.content.text === 'string') emit({ type: 'reasoning.delta', data: { text: event.content.text } }); break;
+    case 'tool_call_started': toolText.set('input:' + id, typeof event.input === 'string' ? event.input : ''); emit({ type: 'tool.start', data: { id, title: event.tool, input: toolInput(event.input), status: 'in_progress' } }); break;
+    case 'tool_call_input': toolText.set('input:' + id, typeof event.input === 'string' ? event.input : ''); emit({ type: 'tool.update', data: { id, input: toolInput(event.input) } }); break;
     case 'tool_call_input_delta': {
-      const input = (toolText.get('input:' + id) ?? '') + event.delta;
-      toolText.set('input:' + id, input); emit({ type: 'tool.update', data: { id, input: toolInput(input) } }); break;
+      const input = (toolText.get('input:' + id) ?? '') + (typeof event.delta === 'string' ? event.delta : '');
+      toolText.set('input:' + id, input);
+      const parsed = toolInput(input);
+      if (parsed !== undefined) emit({ type: 'tool.update', data: { id, input: parsed } });
+      break;
     }
     case 'tool_call_progress': {
-      const output = (event.output ?? toolText.get('output:' + id) ?? '') + (event.outputDelta ?? '');
+      const snapshot = typeof event.output === 'string' && event.output.length > 0 ? event.output : undefined;
+      const output = (snapshot ?? toolText.get('output:' + id) ?? '') + (typeof event.outputDelta === 'string' ? event.outputDelta : '');
       toolText.set('output:' + id, output); emit({ type: 'tool.update', data: { id, output } }); break;
     }
-    case 'tool_call_ended': emit({ type: 'tool.end', data: { id, status: event.result === 'failed' ? 'failed' : 'completed', output: event.content?.filter(part => part.type === 'text').map(part => part.text).join('\n') } }); break;
-    case 'usage': if (event.sessionId === rootSessionId && !event.agentPath.length && event.usage.context) emit({ type: 'usage.updated', data: { used: event.usage.context.tokens, size: event.usage.context.contextWindow } }); break;
+    case 'tool_call_ended':
+      toolText.delete('input:' + id);
+      toolText.delete('output:' + id);
+      emit({ type: 'tool.end', data: { id, status: event.result === 'failed' ? 'failed' : 'completed', output: Array.isArray(event.content) ? event.content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : undefined } });
+      break;
+    case 'usage': if (isRoot && event.usage?.context) emit({ type: 'usage.updated', data: { used: event.usage.context.tokens, size: event.usage.context.contextWindow } }); break;
   }
 }
