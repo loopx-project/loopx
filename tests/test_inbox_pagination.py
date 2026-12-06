@@ -256,6 +256,38 @@ def test_new_arrivals_before_cursor_are_found_by_fresh_scan(pagination_inbox):
     assert expected[0] in ids(cli(root, registry))
 
 
+def test_attention_incoming_cursor_reads_live_request_without_repeating_the_agenda(pagination_inbox):
+    root, registry, seed, brief = pagination_inbox
+    expected = seed(21)
+    first = cli(root, registry, "read", "--attention-only")
+    assert ids(first) == expected[:20]
+    assert first["unfinished_delegations"]["incoming_count"] == 21
+    assert first["next_cursor"]
+    assert read_ids(root) == set(expected[:20])
+
+    later_id = expected[-1]
+    acknowledge(root, "delivery", "receiver", later_id, "defer", "Wait for current evidence.")
+    later = cli(root, registry, "read", "--attention-only", "--cursor", first["next_cursor"])
+    assert ids(later) == [later_id]
+    item, = later["items"]
+    assert item["brief"] == brief
+    assert item["recorded_decision"] == "defer"
+    assert item["receiver_followthrough"]
+    assert "unfinished_delegations" not in later
+    assert "Restart without a cursor for a fresh agenda" in later["instruction"]
+    assert read_ids(root) == set(expected)
+
+    # Each fresh opening still reads current agenda coverage.
+    with without_pending_entry(root, later_id):
+        reopened = cli(root, registry, "read", "--attention-only")
+        assert reopened["unfinished_delegations"]["incoming_count"] == 20
+    reopened = cli(root, registry, "read", "--attention-only")
+    assert reopened["unfinished_delegations"]["incoming_count"] == 21
+    normal = cli(root, registry)
+    normal_next = cli(root, registry, "read", "--cursor", normal["next_cursor"])
+    assert normal_next["unfinished_delegations"]["incoming_count"] == 21
+
+
 def test_receipt_batch_lookahead_cannot_make_a_later_page_block_the_current_page(pagination_inbox):
     root, registry, seed, _ = pagination_inbox
     expected = seed(45)
