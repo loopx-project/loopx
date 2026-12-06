@@ -1841,9 +1841,9 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
         "schema_version": "loopx_oar_readiness_v0",
         "ready": ready,
         "engine_selected": True,
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
         "node_status": probe.status,
         "detected_node_version": probe.version,
+        "minimum_node_version": OAR_MIN_NODE_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
         "process_containment": (

@@ -39,7 +39,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -327,7 +327,11 @@ def start_oar_codex_chat_session(
 ) -> Any:
     """Open a persistent OAR session and wrap it as a ``CodexChatAgentSession``."""
     client = oar_client or default_oar_client()
+    # Fence the opening handshake and retain a handle even if its reply is lost.
+    allocated_key = f"oar_{uuid.uuid4().hex}"
     open_params: dict[str, object] = {
+        "sessionKey": allocated_key,
+        "cancelOpenOnDisconnect": True,
         "runtimeId": oar_runtime_id,
         "cwd": str(root),
         "permissionMode": _OAR_PERMISSION_MODES[selected_sandbox],
@@ -347,8 +351,16 @@ def start_oar_codex_chat_session(
 
     try:
         with launch_guard() if launch_guard is not None else nullcontext():
-            opened = client.open_session(open_params, timeout=max(30.0, response_timeout_sec),
-                                         client_environment=runtime_env)
+            try:
+                opened = client.open_session(open_params, timeout=max(30.0, response_timeout_sec),
+                                             client_environment=runtime_env)
+            except (OSError, OarHostError) as exc:
+                if isinstance(exc, OSError) or exc.failure_kind == "transport_lost":
+                    # Disconnect cancels a pending open; this closes the race where
+                    # the host already published the session but the reply was lost.
+                    with suppress(Exception):
+                        client.close_session(allocated_key, timeout=0.25)
+                raise
     except OarHostError as exc:
         raise error_cls(
             f"OAR Codex chat session could not start: {exc}",

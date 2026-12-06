@@ -814,9 +814,9 @@ def _oar_runtime_from_effect_readiness(
         "schema_version": "loopx_oar_readiness_v0",
         "ready": node_ready and oar_version is not None and legacy_error is None,
         "engine_selected": True,
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
         "node_status": node_status,
         "detected_node_version": detected_node_version,
+        "minimum_node_version": OAR_MIN_NODE_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
         "process_containment": (

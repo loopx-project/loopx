@@ -640,6 +640,47 @@ test("OarSessionHub exposes persistence degradation and failed record seqs when 
   assert.ok((replay.persistence as { failed_record_count: number }).failed_record_count > 0);
 });
 
+test("a saturated session failure sample does not hide failures in later turns", async (t) => {
+  const dir = await tempDir(t, "oar-sqlite-turn-degraded-");
+  const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
+  const failed: number[] = [];
+  t.mock.method(store, "appendRecord", (_key: string, _nativeId: string, record: RawEvent) => {
+    failed.push(record.seq);
+    throw new Error("simulated SQLITE_FULL");
+  });
+  let turnNumber = 0;
+  const runtime = scriptedRuntime({
+    turn: async (turn) => {
+      turnNumber += 1;
+      for (let i = 0; i < (turnNumber === 1 ? 1_100 : 1); i++) turn.say("answer");
+    },
+  });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store });
+  t.after(async () => { await hub.disposeAll(); store.close(); });
+  await hub.openSession({ sessionKey: "saturated", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+  type Health = {
+    failed_record_count: number;
+    failed_record_seqs: number[];
+    turn_failed_record_count: number;
+    turn_failed_record_seqs: number[];
+    turn_failed_record_seqs_truncated: boolean;
+  };
+  const firstStart = failed.length;
+  const first = (await hub.sendPrompt({ sessionKey: "saturated", input: "first" })).persistence as Health;
+  assert.ok(first.turn_failed_record_count > 1_000);
+  assert.equal(first.failed_record_seqs.length, 1_000);
+  assert.equal(first.turn_failed_record_count, failed.length - firstStart);
+  assert.deepEqual(first.turn_failed_record_seqs, failed.slice(firstStart, firstStart + 1_000));
+  assert.equal(first.turn_failed_record_seqs_truncated, true);
+  const secondStart = failed.length;
+  const second = (await hub.sendPrompt({ sessionKey: "saturated", input: "second" })).persistence as Health;
+  assert.deepEqual(second.failed_record_seqs, first.failed_record_seqs);
+  assert.ok(second.turn_failed_record_count > 0);
+  assert.equal(second.turn_failed_record_count, failed.length - secondStart);
+  assert.deepEqual(second.turn_failed_record_seqs, failed.slice(secondStart));
+  assert.equal(second.turn_failed_record_seqs_truncated, false);
+});
+
 test("a transient record failure remains visible after closing and cold-reading the archive", async (t) => {
   const dir = await tempDir(t);
   const dbPath = path.join(dir, "sessions.sqlite");
