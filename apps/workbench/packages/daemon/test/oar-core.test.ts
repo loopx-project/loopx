@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { scriptedRuntime } from '@botiverse/oar/testing';
 import { OarAdapter, isSupportedOarNodeVersion } from '../src/adapters/oar.js';
 import {
   CoreOarHostBackend,
@@ -318,6 +319,51 @@ async function createMockOarHost(
     },
   };
 }
+
+test('opening a session rejects a lost connection before publishing its native ID', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'workbench-open-'));
+  const host = await createMockOarHost(dir, (req, reply) => {
+    if (req.method === 'oar.open_session') {
+      reply({ ok: true, request_id: req.request_id, result: { session_key: 'handle', native_session_id: 'native', capabilities: {} } });
+    } else if (req.method === 'oar.close_session') {
+      reply({ ok: true, request_id: req.request_id, result: { closed: true } });
+    }
+  });
+  t.after(async () => {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const backend = new CoreOarHostBackend(host.client);
+  const lostTransport = (error: unknown) => error instanceof OarHostError && error.code === 'transport_lost';
+  const subscribe = host.client.onConnectionLost.bind(host.client);
+  const closeOnSubscribe = t.mock.method(host.client, 'onConnectionLost', (token, listener) => {
+    host.client.closeTransport();
+    return subscribe(token, listener);
+  });
+  await assert.rejects(backend.openSession({ runtimeId: 'grok', cwd: dir, permissionMode: 'unrestricted_explicit', env: {} }), lostTransport);
+  closeOnSubscribe.mock.restore();
+
+  let closeBeforeReturn = true;
+  const adapter = new OarAdapter('grok', [], {}, async () => ({
+    ...scriptedRuntime({ id: 'grok', turn() {} }),
+    installation: async () => ({ kind: 'available', via: 'executable', command: 'grok' }),
+  }), {
+    owner: 'core',
+    async openSession(request) {
+      const session = await backend.openSession(request);
+      if (closeBeforeReturn) host.client.closeTransport();
+      return session;
+    },
+  });
+  const ids: string[] = [];
+  const options = { cwd: dir, permissionMode: 'full_access' as const, onSessionId: (id: string) => { ids.push(id); } };
+  await assert.rejects(adapter.start(options), lostTransport);
+  assert.deepEqual(ids, []);
+  closeBeforeReturn = false;
+  const live = await adapter.start(options);
+  assert.deepEqual(ids, ['native']);
+  await live.close();
+});
 
 test('CoreOarHostBackend enforces handle isolation, status projection, multiplex cancel, and disconnect cleanup', {
   timeout: 15_000,

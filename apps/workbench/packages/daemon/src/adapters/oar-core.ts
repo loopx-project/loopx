@@ -53,6 +53,10 @@ export interface OarSessionBackend {
   openSession(params: OarOpenSessionRequest): Promise<OarManagedSession>;
 }
 
+export function assertOarSessionOpen(session: OarManagedSession): void {
+  if (session.isClosed) throw new OarHostError('transport_lost', 'OAR session closed while opening.');
+}
+
 const DEFAULT_OPEN_TIMEOUT_MS = 90_000;
 const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
 const DEFAULT_CANCEL_TIMEOUT_MS = 8_000;
@@ -446,7 +450,7 @@ export class CoreOarHostBackend implements OarSessionBackend {
       }
       throw new Error('OAR did not confirm the expected native session.');
     }
-    return new CoreOarSession(
+    const session = new CoreOarSession(
       this.client,
       connectionToken,
       sessionKey,
@@ -454,6 +458,8 @@ export class CoreOarHostBackend implements OarSessionBackend {
       capabilities.images === true,
       this.timeouts,
     );
+    assertOarSessionOpen(session);
+    return session;
   }
 }
 
