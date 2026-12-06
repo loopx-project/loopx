@@ -425,12 +425,16 @@ def stage_sidecar(
         native_target = None
     can_exec_verify = (not skip_exec_verify) and (native_target == spec.target_triple)
 
+    lock_path = root / ".local/desktop-node-sidecar"
     if verify_only:
-        _staged_ready(binary_path, manifest_path, spec, can_exec_verify=can_exec_verify, fail_closed=True)
+        if lock_path.parent.is_dir():
+            with exclusive_file_lock(lock_path, operation="desktop-node-sidecar"):
+                _staged_ready(binary_path, manifest_path, spec, can_exec_verify=can_exec_verify, fail_closed=True)
+        else:
+            _staged_ready(binary_path, manifest_path, spec, can_exec_verify=can_exec_verify, fail_closed=True)
         return binary_path
 
     binaries_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = root / ".local/desktop-node-sidecar"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(lock_path, operation="desktop-node-sidecar"):
         if _staged_ready(binary_path, manifest_path, spec, can_exec_verify=can_exec_verify, fail_closed=False):
@@ -464,8 +468,23 @@ def stage_sidecar(
             manifest = {**_expected_manifest_fields(spec), "binary_sha256": binary_sha}
             manifest_tmp = tmp_dir / spec.manifest_filename
             manifest_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            backup_binary = tmp_dir / f"{spec.staged_filename}.prev"
+            had_previous_binary = binary_path.is_file() and not binary_path.is_symlink()
+            if had_previous_binary:
+                shutil.copy2(binary_path, backup_binary)
             _atomic_replace(staged_tmp, binary_path)
-            _atomic_replace(manifest_tmp, manifest_path)
+            try:
+                _atomic_replace(manifest_tmp, manifest_path)
+            except BaseException:
+                # Roll back binary_path so a failed manifest commit never leaves a mismatched pair.
+                if had_previous_binary and backup_binary.is_file():
+                    try:
+                        _atomic_replace(backup_binary, binary_path)
+                    except OSError:
+                        pass
+                else:
+                    binary_path.unlink(missing_ok=True)
+                raise
 
     return binary_path
 

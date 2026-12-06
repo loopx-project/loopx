@@ -89,8 +89,25 @@ def test_workflow_skill_local_links_remain_inside_the_distributed_skill(skill_id
 
 def _markdown_h2_section(text: str, heading: str) -> str:
     capture = False
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
     lines: list[str] = []
     for line in text.splitlines():
+        stripped = line.lstrip(" ")
+        if in_fence:
+            if stripped.startswith(fence_char * fence_len) and stripped.rstrip(" ") == fence_char * len(stripped.rstrip(" ")):
+                in_fence = False
+            if capture:
+                lines.append(line)
+            continue
+        if fence_match := re.match(r"^(`{3,}|~{3,})", stripped):
+            in_fence = True
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            if capture:
+                lines.append(line)
+            continue
         if match := re.match(r"^##\s+(.+?)\s*#*\s*$", line):
             if capture:
                 break
@@ -118,7 +135,10 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
             "implicit invariants and counterexamples": (
                 "implicit invariants" in sec and "counterexample" in sec
             ),
-            "deletion pressure lens": "delete" in sec and "without breaking" in sec,
+            "deletion pressure lens": (
+                "delete half the codebase without breaking anything" in sec
+                and "never delete" not in sec
+            ),
             "property/mutation test check": "property" in sec and "mutation" in sec,
             "100x structural cost lens": "100x" in sec,
             "authority and contract guardrail": all(
@@ -135,7 +155,10 @@ def _missing_adversarial_skill_clauses(skill_id: str, text: str) -> list[str]:
         if not sec:
             return ["section: Repair Loop"]
         checks = {
-            "prefer deleting duplicate authority": "deleting duplicate authority" in sec,
+            "prefer deleting duplicate authority": (
+                "prefer deleting duplicate authority" in sec
+                or "prefer" in sec and "deleting duplicate authority" in sec and "avoid deleting duplicate authority" not in sec
+            ),
             "route rule bugs to their source instead of projections": (
                 "repair the owning skill, interaction doc, or typed policy at its source" in sec
                 and "instead of altering a correct projection" in sec
@@ -406,3 +429,28 @@ def test_required_installed_skill_phrases_and_size_budgets_hold() -> None:
     for skill_path in sorted((REPO_ROOT / "skills").glob("loopx-*/SKILL.md")):
         size = len(skill_path.read_bytes())
         assert size <= 24_000, f"{skill_path.relative_to(REPO_ROOT)} exceeds 24,000 B ({size} B)"
+
+
+def test_skill_section_extractor_ignores_fenced_headings_and_catches_modality_inversions() -> None:
+    sample = "## Repair Loop\n```md\n## Example Inside Fence\n```\nAfter fence.\n## Next\n"
+    extracted = _markdown_h2_section(sample, "Repair Loop")
+    assert "After fence." in extracted
+    assert "## Next" not in extracted
+
+    pr_review = (REPO_ROOT / "skills" / "loopx-pr-review" / "SKILL.md").read_text(encoding="utf-8")
+    mutated_review = pr_review.replace(
+        "Delete half the codebase without breaking anything",
+        "Never delete code without breaking anything",
+        1,
+    )
+    assert "deletion pressure lens" in _missing_adversarial_skill_clauses("loopx-pr-review", mutated_review)
+
+    self_repair = (REPO_ROOT / "skills" / "loopx-self-repair" / "SKILL.md").read_text(encoding="utf-8")
+    mutated_repair, count = re.subn(
+        r"prefer\s+deleting\s+duplicate\s+authority",
+        "avoid deleting duplicate authority",
+        self_repair,
+        count=1,
+    )
+    assert count == 1
+    assert "prefer deleting duplicate authority" in _missing_adversarial_skill_clauses("loopx-self-repair", mutated_repair)
