@@ -1,6 +1,7 @@
 """Bounded opportunistic retention pruning for ephemeral context-delivery directories."""
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -12,7 +13,6 @@ import stat
 import sys
 import threading
 import time
-from typing import Iterator
 
 from .context_delivery_retention_scan import (
     CONTEXT_DELIVERY_EPHEMERAL_PREFIXES as CONTEXT_DELIVERY_EPHEMERAL_PREFIXES,
@@ -408,8 +408,16 @@ def _select_fresh_cohort(
     return preliminary_reclaimable, uninspected_aged, invalid_aged
 
 
-def _build_ref_needles(frontier_names: set[str]) -> tuple[bytes, ...]:
-    return tuple(sorted({name.encode("utf-8") for name in frontier_names}))
+def _build_ref_needles(
+    frontier_names: set[str],
+    owned_by_name: Mapping[str, _CandidateDirectory] | None = None,
+) -> tuple[bytes, ...]:
+    out: set[bytes] = {name.encode("utf-8") for name in frontier_names}
+    if owned_by_name is not None:
+        for name in frontier_names:
+            if (cand := owned_by_name.get(name)) is not None:
+                out.update(d.lower().encode("ascii") for d in (cand.data_digests | cand.reader_digests))
+    return tuple(sorted(out))
 
 
 def _resume_checkpoint_cohort(
@@ -550,23 +558,18 @@ def _verify_targets_via_ref_scan(
         round_frontier = set(frontier)
         tamper_recheck_pending = False
         round_needles: tuple[bytes, ...] | None = (
-            _build_ref_needles(round_frontier) if round_frontier else None
+            _build_ref_needles(round_frontier, inspected_by_name) if round_frontier else None
         )
         full_needles = (
-            _build_ref_needles(seen_frontiers | round_frontier)
-            if seen_frontiers
-            else (round_needles or ())
+            _build_ref_needles(seen_frontiers | round_frontier, inspected_by_name)
+            if seen_frontiers else (round_needles or ())
         )
         if not full_needles:
             break
-        full_overlap = max(
-            _REF_SCAN_OVERLAP_MIN_BYTES,
-            max(len(needle) for needle in full_needles) - 1,
-        )
+        full_overlap = max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in full_needles) - 1)
         round_overlap = (
-            max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(needle) for needle in round_needles) - 1)
-            if round_needles
-            else full_overlap
+            max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in round_needles) - 1)
+            if round_needles else full_overlap
         )
         next_round_witnesses: dict[str, tuple[int, int, int, int]] = {}
         for dir_name in sorted(unscanned_dirs):
@@ -654,6 +657,12 @@ def _verify_targets_via_ref_scan(
                 unscanned_dirs.pop(dir_name, None)
                 completed_witnesses.pop(dir_name, None)
                 continue
+            match_digests = {
+                dig
+                for tname in match_targets
+                if (tc := inspected_by_name.get(tname)) is not None
+                for dig in (tc.data_digests | tc.reader_digests)
+            }
             if _candidate_is_directly_protected(
                 owned, protected=protected, active_digests=active_digests,
                 runtime_root=runtime_root, settlement_cache=settlement_cache,
@@ -663,7 +672,7 @@ def _verify_targets_via_ref_scan(
                 inspected_by_name[owned.name] = owned
                 protected.add(owned.name)
                 referrer_witnesses[owned.name] = witness
-            elif owned.referenced_names & match_targets:
+            elif (owned.referenced_names & match_targets) or (owned.referenced_digests & match_digests):
                 unscanned_dirs.pop(dir_name, None)
                 completed_witnesses.pop(dir_name, None)
                 inspected_by_name[owned.name] = owned
@@ -845,18 +854,10 @@ def _skipped_result(reason: str, *, failed: int = 0) -> ContextDeliveryPruneResu
 
 
 def _run_prune_sweep(
-    root: Path,
-    *,
-    runtime_root: Path | None,
-    effective_min_age: float,
-    effective_keep_recent: int,
-    effective_max_delete: int,
-    effective_interval: float,
-    effective_max_inspect: int,
-    effective_max_inspect_bytes: int,
-    effective_max_ref_scan_bytes: int,
-    current_now: float,
-    protected_names: frozenset[str],
+    root: Path, *, runtime_root: Path | None, effective_min_age: float,
+    effective_keep_recent: int, effective_max_delete: int, effective_interval: float,
+    effective_max_inspect: int, effective_max_inspect_bytes: int,
+    effective_max_ref_scan_bytes: int, current_now: float, protected_names: frozenset[str],
 ) -> ContextDeliveryPruneResult:
     uid = _current_uid()
 
@@ -904,6 +905,7 @@ def _run_prune_sweep(
 
         deleted = 0
         failed = 0
+        deleted_top_names: set[str] = set()
         for target in targets:
             try:
                 target_stat = os.lstat(target.path)
@@ -913,11 +915,16 @@ def _run_prune_sweep(
                     continue
                 shutil.rmtree(target.path)
                 deleted += 1
+                deleted_top_names.add(target.name)
             except FileNotFoundError:
+                deleted_top_names.add(target.name)
                 continue
             except OSError:
                 failed += 1
 
+        surviving_top_dirs = [
+            s.path for group in shallow_by_prefix.values() for s in group if s.name not in deleted_top_names
+        ]
         aux_scanned, aux_deleted, aux_failed = run_auxiliary_prune_after_top_sweep(
             non_ephemeral_dirs, root=root, runtime_root=runtime_root, uid=uid,
             current_now=current_now, min_age_seconds=effective_min_age,
@@ -927,30 +934,23 @@ def _run_prune_sweep(
             ref_scan_bytes_remaining=ref_scan_remaining,
             caller_protected_names=protected_names,
             precollected_continuity=continuity_state,
+            surviving_top_dirs=surviving_top_dirs,
             read_json=_read_regular_json_object,
         )
         scanned += aux_scanned
         deleted += aux_deleted
         failed += aux_failed
-
         return ContextDeliveryPruneResult(
             swept=True, skipped_reason=None, scanned=scanned, deleted=deleted, failed=failed
         )
 
 
 def maybe_prune_context_delivery_root(
-    root: Path,
-    *,
-    runtime_root: Path | None = None,
-    min_age_seconds: float | None = None,
-    keep_recent_per_prefix: int | None = None,
-    max_delete_per_sweep: int | None = None,
-    min_sweep_interval_seconds: float | None = None,
-    max_inspect_per_sweep: int | None = None,
-    max_inspect_bytes_per_sweep: int | None = None,
-    max_ref_scan_bytes_per_sweep: int | None = None,
-    now: float | None = None,
-    protected_names: frozenset[str] = frozenset(),
+    root: Path, *, runtime_root: Path | None = None, min_age_seconds: float | None = None,
+    keep_recent_per_prefix: int | None = None, max_delete_per_sweep: int | None = None,
+    min_sweep_interval_seconds: float | None = None, max_inspect_per_sweep: int | None = None,
+    max_inspect_bytes_per_sweep: int | None = None, max_ref_scan_bytes_per_sweep: int | None = None,
+    now: float | None = None, protected_names: frozenset[str] = frozenset(),
 ) -> ContextDeliveryPruneResult:
     """Opportunistically prune expired, settled LoopX capture dirs under ``root``.
 

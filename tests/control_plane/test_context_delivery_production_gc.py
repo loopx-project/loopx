@@ -29,6 +29,7 @@ from tests.source_cli import run_source_cli
 def _write_json(path: Path, payload: dict[str, object], *, mtime: float) -> str:
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     path.write_bytes(raw)
+    os.chmod(path, 0o600)
     os.utime(path, (mtime, mtime))
     return sha256(raw).hexdigest()
 
@@ -790,3 +791,231 @@ def test_session_sibling_refscan_respects_budget_and_streams_chunks(
     assert len(huge_chunks) >= 32
     assert max(huge_chunks) <= 65_536
     assert sum(huge_chunks) == len(huge_raw)
+
+
+def test_session_sibling_sha256_only_references_preserved_under_auto_and_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retained siblings referencing older captures by data/reader SHA-256 alone keep context-read working."""
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(mode=0o700)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"version": 1, "runtime_root": str(runtime_root), "goals": {}}),
+        encoding="utf-8",
+    )
+    root = runtime_root / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = time.time()
+    very_old = now - 300_000.0
+
+    session_name = sha256(b"session-digest-continuity").hexdigest()
+    sdir = root / session_name
+    sdir.mkdir(mode=0o700)
+    _write_json(sdir / "session.json", {"session_id": "sess-digest"}, mtime=now)
+
+    # 1. Expired prepared-* referenced ONLY by its decision.json SHA-256 (`claim_source_sha256`).
+    prep_ref = sdir / "prepared-sha-only"
+    (prep_ref / "ready").mkdir(parents=True, mode=0o700)
+    prep_dec = prep_ref / "ready" / "decision.json"
+    prep_data_sha = _write_json(
+        prep_dec, {"ok": True, "decision": "wait", "tag": "prep-target"}, mtime=very_old
+    )
+    prep_rdr = prep_ref / "ready" / "decision.reader.json"
+    _write_json(
+        prep_rdr,
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(prep_dec),
+            "sha256": prep_data_sha,
+        },
+        mtime=very_old,
+    )
+    os.utime(prep_ref / "ready", (very_old, very_old))
+    os.utime(prep_ref, (very_old, very_old))
+
+    # 2. Expired context-* referenced ONLY by its `.reader.json` file's own SHA-256 (in uppercase
+    # across the 65,536-byte chunk split!).
+    ctx_rdr_ref = sdir / "context-reader-sha"
+    ctx_rdr_ref.mkdir(mode=0o700)
+    ctx_proj = ctx_rdr_ref / "projection.json"
+    ctx_proj_sha = _write_json(ctx_proj, {"ok": True, "tag": "reader-target"}, mtime=very_old + 1)
+    ctx_rdr = ctx_rdr_ref / "projection.reader.json"
+    ctx_rdr_file_sha = _write_json(
+        ctx_rdr,
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(ctx_proj),
+            "sha256": ctx_proj_sha,
+        },
+        mtime=very_old + 1,
+    )
+    os.utime(ctx_rdr_ref, (very_old + 1, very_old + 1))
+
+    # 3. Two-hop SHA-256-only chain: kept sibling -> prepared-hop1 (data sha) -> context-hop2 (data sha).
+    ctx_hop2 = sdir / "context-hop2-leaf"
+    ctx_hop2.mkdir(mode=0o700)
+    hop2_proj = ctx_hop2 / "projection.json"
+    hop2_sha = _write_json(hop2_proj, {"ok": True, "tag": "hop2"}, mtime=very_old + 2)
+    _write_json(
+        ctx_hop2 / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(hop2_proj),
+            "sha256": hop2_sha,
+        },
+        mtime=very_old + 2,
+    )
+    os.utime(ctx_hop2, (very_old + 2, very_old + 2))
+
+    prep_hop1 = sdir / "prepared-hop1-mid"
+    (prep_hop1 / "ready").mkdir(parents=True, mode=0o700)
+    hop1_dec = prep_hop1 / "ready" / "decision.json"
+    hop1_sha = _write_json(
+        hop1_dec,
+        {"ok": True, "decision": "wait", "opaque_nested": {"upstream": hop2_sha}},
+        mtime=very_old + 3,
+    )
+    _write_json(
+        prep_hop1 / "ready" / "decision.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(hop1_dec),
+            "sha256": hop1_sha,
+        },
+        mtime=very_old + 3,
+    )
+    os.utime(prep_hop1 / "ready", (very_old + 3, very_old + 3))
+    os.utime(prep_hop1, (very_old + 3, very_old + 3))
+
+    # 4. Unreferenced expired siblings (must be reclaimed once budget suffices).
+    prep_unref = sdir / "prepared-unref-del"
+    (prep_unref / "ready").mkdir(parents=True, mode=0o700)
+    unref_dec = prep_unref / "ready" / "decision.json"
+    unref_sha = _write_json(unref_dec, {"ok": True, "decision": "wait", "tag": "drop"}, mtime=very_old + 4)
+    _write_json(
+        prep_unref / "ready" / "decision.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(unref_dec),
+            "sha256": unref_sha,
+        },
+        mtime=very_old + 4,
+    )
+    os.utime(prep_unref / "ready", (very_old + 4, very_old + 4))
+    os.utime(prep_unref, (very_old + 4, very_old + 4))
+    ctx_unref = _make_small_settled_capture(sdir, "context-unref-del", mtime=very_old + 5)
+
+    # 5. Retained sibling referencing prep_data_sha, hop1_sha, and uppercase ctx_rdr_file_sha across 64 KiB split,
+    # with ZERO directory names in its payload!
+    kept_prep = sdir / "prepared-kept-recent"
+    (kept_prep / "ready").mkdir(parents=True, mode=0o700)
+    _write_json(kept_prep / "ready" / "decision.json", {"ok": True, "decision": "wait"}, mtime=now - 1.0)
+    os.utime(kept_prep / "ready", (now - 1.0, now - 1.0))
+    os.utime(kept_prep, (now - 1.0, now - 1.0))
+
+    kept_ctx = sdir / "context-kept-recent"
+    kept_ctx.mkdir(mode=0o700)
+    kept_proj = kept_ctx / "projection.json"
+    lead = (
+        f'{{"ok":true,"claim_source_sha256":"{prep_data_sha}",'
+        f'"hop1":"{hop1_sha}","pad":"'
+    )
+    pad_a = "g" * (65_536 - len(lead) - 20)
+    kept_raw = (lead + pad_a + ctx_rdr_file_sha.upper() + "g" * 4096 + '"}').encode("utf-8")
+    for forbidden in (prep_ref.name, ctx_rdr_ref.name, prep_hop1.name, ctx_hop2.name):
+        assert forbidden.encode("utf-8") not in kept_raw
+    kept_proj.write_bytes(kept_raw)
+    os.utime(kept_proj, (now - 1.0, now - 1.0))
+    _write_json(
+        kept_ctx / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(kept_proj),
+            "sha256": sha256(kept_raw).hexdigest(),
+        },
+        mtime=now - 1.0,
+    )
+    os.utime(kept_ctx, (now - 1.0, now - 1.0))
+
+    # Baseline check: `loopx quota context-read` succeeds before pruning.
+    pre_read = run_source_cli(
+        [
+            "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+            "--format", "json", "quota", "context-read",
+            "--capture-file", str(prep_dec), "--capture-sha256", prep_data_sha,
+        ]
+    )
+    assert pre_read.returncode == 0, pre_read.stderr
+
+    # Subcase A: Tight refscan budget (1,024 bytes) fails closed and preserves even unreferenced candidates.
+    res_tight = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=1024,
+        min_sweep_interval_seconds=0.0,
+        now=now,
+    )
+    assert res_tight.swept is True
+    assert res_tight.deleted == 0
+    assert prep_unref.is_dir() and ctx_unref.is_dir()
+
+    # Subcase B: Automatic prune triggered by `capture_context_recovery` reclaims unreferenced siblings
+    # while preserving all SHA-256-referenced siblings!
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_KEEP_RECENT", "1")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
+    rec_out = capture_context_recovery({"ok": True, "trigger": "auto"}, runtime_root=runtime_root)
+    assert Path(str(rec_out["path"])).is_file()
+    assert not prep_unref.exists()
+    assert not ctx_unref.exists()
+    assert prep_ref.is_dir()
+    assert ctx_rdr_ref.is_dir()
+    assert prep_hop1.is_dir()
+    assert ctx_hop2.is_dir()
+
+    # Subcase C: Explicit `loopx quota context-prune --execute --drain` also preserves SHA-256-referenced
+    # siblings while reclaiming a newly seeded unreferenced expired readiness-* sibling.
+    rdy_unref = sdir / "readiness-unref-del"
+    rdy_unref.mkdir(mode=0o700)
+    _write_json(rdy_unref / "decision.json", {"ok": True, "decision": "wait"}, mtime=very_old + 6)
+    os.utime(rdy_unref, (very_old + 6, very_old + 6))
+    rdy_kept = sdir / "readiness-kept-recent"
+    rdy_kept.mkdir(mode=0o700)
+    _write_json(rdy_kept / "decision.json", {"ok": True, "decision": "wait"}, mtime=now - 1.0)
+    os.utime(rdy_kept, (now - 1.0, now - 1.0))
+
+    drained = run_source_cli(
+        [
+            "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+            "--format", "json", "quota", "context-prune",
+            "--execute", "--drain", "--prune-keep-recent", "1",
+        ]
+    )
+    assert drained.returncode == 0, drained.stderr
+    assert json.loads(drained.stdout)["deleted"] >= 1
+    assert not rdy_unref.exists()
+    assert prep_ref.is_dir()
+    assert ctx_rdr_ref.is_dir()
+    assert prep_hop1.is_dir()
+    assert ctx_hop2.is_dir()
+
+    # Decisive check: `loopx quota context-read` STILL exits 0 on all SHA-256-referenced captures!
+    for cfile, csha in ((prep_dec, prep_data_sha), (hop1_dec, hop1_sha), (hop2_proj, hop2_sha)):
+        post = run_source_cli(
+            [
+                "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+                "--format", "json", "quota", "context-read",
+                "--capture-file", str(cfile), "--capture-sha256", csha,
+            ]
+        )
+        assert post.returncode == 0, post.stderr
+    post_rdr = run_source_cli(
+        [
+            "--registry", str(registry_path), "--runtime-root", str(runtime_root),
+            "--format", "json", "quota", "context-read",
+            "--reference-file", str(ctx_rdr),
+        ]
+    )
+    assert post_rdr.returncode == 0, post_rdr.stderr

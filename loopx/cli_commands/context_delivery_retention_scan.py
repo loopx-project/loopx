@@ -1,7 +1,7 @@
 """Low-level ownership verification, chunked reference scan, and checkpoint IO."""
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 from typing import Protocol
@@ -56,7 +57,7 @@ _CAPTURE_REFERENCE_LEAF_KEYS: frozenset[str] = frozenset(
         "index_command", "select_command", "read_command", "recovery_command",
         "next_command", "command_template", "selection_command_args_template",
         "command_args_template", "ready_context_command_template",
-        "full_decision", "full_packet",
+        "full_decision", "full_packet", "operation_id",
         "sha256", "capture_sha256", "source_sha256", "claim_source_sha256",
         "digest", "capture_digest", "selection_sha256", "baseline_sha256",
     }
@@ -64,24 +65,21 @@ _CAPTURE_REFERENCE_LEAF_KEYS: frozenset[str] = frozenset(
 _CAPTURE_REFERENCE_CONTAINER_KEYS: frozenset[str] = frozenset(
     {
         "baseline", "baseline_reference", "candidate", "capture",
-        "captured_decision", "captured_recovery", "cli_channel",
+        "captured_decision", "captured_recovery", "claim_binding", "cli_channel",
         "comparison_base", "context_details", "context_recovery", "detail_ref",
         "execution_preparation", "first_read", "host_execution_preparation",
         "interaction_contract", "navigation", "observed_first_read",
         "pending", "ready_capture", "recovery", "references", "required",
-        "result_details", "selection", "selection_command", "session",
-        "source_recovery",
+        "result_details", "retired_context_readback", "selection",
+        "selection_command", "session", "source_recovery",
     }
 )
+_PREFIXED_HEX64_RE = re.compile(r"(?:^|[:=])([0-9a-fA-F]{64})$")
 
 
 class _JsonObjectReader(Protocol):
     def __call__(
-        self,
-        path: Path,
-        *,
-        uid: int | None,
-        max_bytes: int = ...,
+        self, path: Path, *, uid: int | None, max_bytes: int = ...
     ) -> tuple[dict[str, object], bytes] | None: ...
 
 
@@ -166,10 +164,7 @@ def _resolved_variants(root: Path) -> tuple[Path, Path]:
 
 
 def _read_regular_json_object(
-    path: Path,
-    *,
-    uid: int | None,
-    max_bytes: int = _MAX_CAPTURE_JSON_BYTES,
+    path: Path, *, uid: int | None, max_bytes: int = _MAX_CAPTURE_JSON_BYTES,
 ) -> tuple[dict[str, object], bytes] | None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -179,9 +174,7 @@ def _read_regular_json_object(
     try:
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            if uid is not None and info.st_uid != uid:
+            if not stat.S_ISREG(info.st_mode) or (uid is not None and info.st_uid != uid):
                 return None
             if info.st_size <= 0 or info.st_size > max_bytes:
                 return None
@@ -194,28 +187,18 @@ def _read_regular_json_object(
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    if not isinstance(parsed, dict):
-        return None
-    return parsed, raw
+    return (parsed, raw) if isinstance(parsed, dict) else None
 
 
 def _is_reader_filename(name: str) -> bool:
     if name.endswith(".reader.json"):
         return len(name) > len(".reader.json")
     stem, sep, suffix = name.partition(".reader.json.")
-    return (
-        bool(sep)
-        and bool(stem)
-        and len(suffix) == 16
-        and all(ch in "0123456789abcdef" for ch in suffix)
-    )
+    return bool(sep and stem and len(suffix) == 16 and all(ch in "0123456789abcdef" for ch in suffix))
 
 
 def _reader_reference_is_valid(
-    reader_payload: Mapping[str, object],
-    *,
-    candidate_resolved: Path,
-    data_filenames: frozenset[str],
+    reader_payload: Mapping[str, object], *, candidate_resolved: Path, data_filenames: frozenset[str],
 ) -> bool:
     if reader_payload.get("schema_version") != "context_capture_read_reference_v1":
         return False
@@ -234,10 +217,7 @@ def _reader_reference_is_valid(
         resolved_target = target.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         return False
-    return (
-        resolved_target.parent == candidate_resolved
-        and resolved_target.name in data_filenames
-    )
+    return resolved_target.parent == candidate_resolved and resolved_target.name in data_filenames
 
 
 def _prefix_ownership_summary_matches(
@@ -277,10 +257,7 @@ def _prefix_ownership_summary_matches(
 
 
 def _extract_dir_name_from_path_token(
-    token: str,
-    *,
-    abs_root: Path,
-    resolved_root: Path,
+    token: str, *, abs_root: Path, resolved_root: Path,
 ) -> str | None:
     if not token:
         return None
@@ -304,22 +281,15 @@ def _extract_dir_name_from_path_token(
 
 
 def _extract_from_leaf_string(
-    raw: str,
-    *,
-    names: set[str],
-    digests: set[str],
-    abs_root: Path,
-    resolved_root: Path,
+    raw: str, *, names: set[str], digests: set[str], abs_root: Path, resolved_root: Path,
 ) -> None:
     text = raw.strip()
     if not text:
         return
-    if BARE_SHA256_PATTERN.fullmatch(text) is not None:
-        digests.add(text)
+    if (m_direct := _PREFIXED_HEX64_RE.search(text)) is not None:
+        digests.add(m_direct.group(1).lower())
         return
-    direct = _extract_dir_name_from_path_token(
-        text, abs_root=abs_root, resolved_root=resolved_root
-    )
+    direct = _extract_dir_name_from_path_token(text, abs_root=abs_root, resolved_root=resolved_root)
     if direct is not None:
         names.add(direct)
     if any(sep in text for sep in (" ", "\t", "\n")):
@@ -328,21 +298,16 @@ def _extract_from_leaf_string(
         except ValueError:
             tokens = text.split()
         for token in tokens:
-            if BARE_SHA256_PATTERN.fullmatch(token) is not None:
-                digests.add(token)
+            if (m_tok := _PREFIXED_HEX64_RE.search(token)) is not None:
+                digests.add(m_tok.group(1).lower())
                 continue
-            found = _extract_dir_name_from_path_token(
-                token, abs_root=abs_root, resolved_root=resolved_root
-            )
+            found = _extract_dir_name_from_path_token(token, abs_root=abs_root, resolved_root=resolved_root)
             if found is not None:
                 names.add(found)
 
 
 def _extract_capture_names_and_digests(
-    value: object,
-    *,
-    abs_root: Path,
-    resolved_root: Path,
+    value: object, *, abs_root: Path, resolved_root: Path,
 ) -> tuple[set[str], set[str]]:
     """Extract capture directory names and digests from reference/path/command fields."""
     names: set[str] = set()
@@ -436,9 +401,7 @@ def _extract_admission_identity(payload: Mapping[str, object]) -> _AdmissionIden
 
 
 def _is_admission_settled(
-    admission: _AdmissionIdentity,
-    *,
-    runtime_root: Path | None,
+    admission: _AdmissionIdentity, *, runtime_root: Path | None,
     settlement_cache: dict[tuple[str, str, str, str], bool],
 ) -> bool:
     if runtime_root is None or admission.runtime_root is None:
@@ -458,10 +421,8 @@ def _is_admission_settled(
         return False
 
     cache_key = (
-        admission.goal_id,
-        admission.turn_instance_id,
-        admission.agent_id or "",
-        admission.todo_id or "",
+        admission.goal_id, admission.turn_instance_id,
+        admission.agent_id or "", admission.todo_id or "",
     )
     cached = settlement_cache.get(cache_key)
     if cached is not None:
@@ -471,14 +432,10 @@ def _is_admission_settled(
 
     try:
         readback = read_heartbeat_settlement(
-            resolved_target,
-            goal_id=admission.goal_id,
-            agent_id=admission.agent_id,
-            todo_id=admission.todo_id,
-            turn_instance_id=admission.turn_instance_id,
+            resolved_target, goal_id=admission.goal_id, agent_id=admission.agent_id,
+            todo_id=admission.todo_id, turn_instance_id=admission.turn_instance_id,
             replan_obligation_id=admission.replan_obligation_id,
-            include_record_bodies=False,
-            tolerate_malformed_history=True,
+            include_record_bodies=False, tolerate_malformed_history=True,
         )
     except Exception:
         settlement_cache[cache_key] = False
@@ -499,25 +456,19 @@ def _is_admission_settled(
 
 
 def _candidate_has_unsettled_admission(
-    candidate: _CandidateDirectory,
-    *,
-    runtime_root: Path | None,
+    candidate: _CandidateDirectory, *, runtime_root: Path | None,
     settlement_cache: dict[tuple[str, str, str, str], bool],
 ) -> bool:
     return any(
         not _is_admission_settled(
-            admission,
-            runtime_root=runtime_root,
-            settlement_cache=settlement_cache,
+            admission, runtime_root=runtime_root, settlement_cache=settlement_cache
         )
         for admission in candidate.admissions
     )
 
 
 def _measure_candidate_dir(
-    candidate_path: Path,
-    *,
-    uid: int | None,
+    candidate_path: Path, *, uid: int | None,
 ) -> tuple[list[_MeasuredEntry], int, int] | None:
     """Stat candidate capture files and compute byte/mtime metadata without reading JSON."""
     entries_out: list[_MeasuredEntry] = []
@@ -580,15 +531,8 @@ def _dir_witness(
 
 
 def _inspect_owned_capture_dir(
-    candidate_path: Path,
-    *,
-    name: str,
-    prefix: str,
-    mtime: float,
-    mtime_ns: int = 0,
-    uid: int | None,
-    abs_root: Path | None = None,
-    resolved_root: Path | None = None,
+    candidate_path: Path, *, name: str, prefix: str, mtime: float, mtime_ns: int = 0,
+    uid: int | None, abs_root: Path | None = None, resolved_root: Path | None = None,
     measured: tuple[list[_MeasuredEntry], int] | None = None,
     read_json: _JsonObjectReader = _read_regular_json_object,
 ) -> _CandidateDirectory | None:
@@ -620,15 +564,20 @@ def _inspect_owned_capture_dir(
         if loaded is None:
             return None
         parsed, raw = loaded
+        extract_src = (
+            {k: v for k, v in parsed.items() if k not in ("schema_version", "path", "sha256")}
+            if item.is_reader else parsed
+        )
         found_names, found_digests = _extract_capture_names_and_digests(
-            parsed, abs_root=abs_root, resolved_root=resolved_root
+            extract_src, abs_root=abs_root, resolved_root=resolved_root
         )
         referenced_names.update(found_names)
         referenced_digests.update(found_digests)
         if item.is_reader:
+            reader_digests.add(hashlib.sha256(raw).hexdigest())
             sha = parsed.get("sha256")
-            if isinstance(sha, str) and BARE_SHA256_PATTERN.fullmatch(sha) is not None:
-                reader_digests.add(sha)
+            if isinstance(sha, str) and BARE_SHA256_PATTERN.fullmatch(sha.lower()) is not None:
+                reader_digests.add(sha.lower())
             reader_meta.append(
                 (
                     parsed.get("schema_version") == "context_capture_read_reference_v1",
@@ -671,13 +620,8 @@ def _inspect_owned_capture_dir(
 
 
 def _collect_active_continuity_references(
-    non_ephemeral_dirs: list[Path],
-    *,
-    uid: int | None,
-    abs_root: Path,
-    resolved_root: Path,
-    max_scan_bytes: int,
-    read_json: _JsonObjectReader = _read_regular_json_object,
+    non_ephemeral_dirs: list[Path], *, uid: int | None, abs_root: Path, resolved_root: Path,
+    max_scan_bytes: int, read_json: _JsonObjectReader = _read_regular_json_object,
     on_dir_json: Callable[[Path, dict[str, object]], None] | None = None,
 ) -> tuple[set[str], set[str], int] | None:
     """Read active continuity JSONs under a strict byte budget; return None to fail closed."""
@@ -727,28 +671,48 @@ _FAST_NEEDLE_PREFIXES: tuple[bytes, ...] = (
     b"context-",
     b"prepared-",
     b"readiness-",
+    b"manager-context-",
 )
+_HEX_LOWER_BYTES: frozenset[int] = frozenset(b"0123456789abcdef")
+_HEX64_RUN_RE = re.compile(rb"[0-9a-fA-F]{64,}")
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _compile_needle_groups(
     needles: tuple[bytes, ...],
-) -> tuple[tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...], tuple[bytes, ...]]:
+) -> tuple[
+    tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...],
+    frozenset[bytes],
+    tuple[tuple[bytes, tuple[bytes, ...]], ...],
+    tuple[bytes, ...],
+]:
     groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
     covered: set[bytes] = set()
     for pfx in _FAST_NEEDLE_PREFIXES:
         sub = frozenset(n for n in needles if n.startswith(pfx))
         if sub:
             covered.update(sub)
-            lengths = tuple(sorted({len(n) for n in sub}))
-            groups.append((pfx, lengths, sub))
-    other = tuple(n for n in needles if n not in covered)
-    return tuple(groups), other
+            groups.append((pfx, tuple(sorted({len(n) for n in sub})), sub))
+    hex_map: dict[bytes, list[bytes]] = defaultdict(list)
+    hex_all: set[bytes] = set()
+    other: list[bytes] = []
+    for n in needles:
+        if n in covered:
+            continue
+        if len(n) == 64 and all(b in _HEX_LOWER_BYTES for b in n):
+            hex_all.add(n)
+            hex_map[n[:4]].append(n)
+        else:
+            other.append(n)
+    hex_buckets = tuple((pfx4, tuple(bucket)) for pfx4, bucket in hex_map.items())
+    return tuple(groups), frozenset(hex_all), hex_buckets, tuple(other)
 
 
 def _scan_window_needles(
     window: bytes,
     groups: tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...],
+    hex_set: frozenset[bytes],
+    hex_buckets: tuple[tuple[bytes, tuple[bytes, ...]], ...],
     other: tuple[bytes, ...],
     matched_out: set[bytes] | None,
 ) -> bool:
@@ -764,6 +728,24 @@ def _scan_window_needles(
                     matched_out.add(hit)
                     found = True
             pos = window.find(pfx, pos + step)
+    if hex_set:
+        for m in _HEX64_RUN_RE.finditer(window):
+            lrun = m.group(0).lower()
+            if len(lrun) == 64:
+                if lrun in hex_set:
+                    if matched_out is None:
+                        return True
+                    matched_out.add(lrun)
+                    found = True
+            else:
+                for pfx4, bucket in hex_buckets:
+                    if pfx4 in lrun:
+                        for dig in bucket:
+                            if dig in lrun:
+                                if matched_out is None:
+                                    return True
+                                matched_out.add(dig)
+                                found = True
     for needle in other:
         if needle in window:
             if matched_out is None:
@@ -804,7 +786,7 @@ def _stream_file_for_needles(
                 return "budget_exceeded", 0
             if not needles:
                 return "miss", 0
-            groups, other = _compile_needle_groups(needles)
+            groups, hex_set, hex_buckets, other = _compile_needle_groups(needles)
             tail = b""
             while True:
                 read_len = min(_REF_SCAN_CHUNK_BYTES, (budget_remaining - bytes_read) + 1)
@@ -815,7 +797,7 @@ def _stream_file_for_needles(
                 if bytes_read > budget_remaining:
                     return "budget_exceeded", bytes_read
                 window = tail + chunk
-                hit = _scan_window_needles(window, groups, other, matched_out)
+                hit = _scan_window_needles(window, groups, hex_set, hex_buckets, other, matched_out)
                 if matched_out is None and hit:
                     return "match", bytes_read
                 if matched_out is not None and all(n in matched_out for n in needles):
@@ -847,17 +829,17 @@ def _scan_file_for_needle_matches(
 
 
 def _scan_dir_entries_for_needles(
-    entries: list[_MeasuredEntry],
-    *,
-    needles: tuple[bytes, ...],
-    overlap: int,
-    uid: int | None,
-    budget_remaining: int,
+    entries: list[_MeasuredEntry], *, needles: tuple[bytes, ...], overlap: int,
+    uid: int | None, budget_remaining: int,
 ) -> tuple[str, int]:
     scanned_bytes = 0
+    reader_needles = tuple(
+        n for n in needles if not (len(n) == 64 and all(b in _HEX_LOWER_BYTES for b in n))
+    )
     for item in entries:
+        item_needles = reader_needles if item.is_reader else needles
         file_status, used = _file_contains_any_needle(
-            item.path, needles=needles, overlap=overlap, uid=uid,
+            item.path, needles=item_needles, overlap=overlap, uid=uid,
             expected_size=item.size, budget_remaining=budget_remaining - scanned_bytes,
         )
         scanned_bytes += used
@@ -907,6 +889,10 @@ def _collect_root_entries(
 def _expand_protected_closure(
     seed_names: set[str], *, owned_by_name: Mapping[str, _CandidateDirectory],
 ) -> set[str]:
+    digest_owners: dict[str, list[str]] = defaultdict(list)
+    for name, cand in owned_by_name.items():
+        for dig in cand.data_digests | cand.reader_digests:
+            digest_owners[dig].append(name)
     protected = set(seed_names)
     queue: deque[str] = deque(seed_names)
     while queue:
@@ -914,7 +900,10 @@ def _expand_protected_closure(
         candidate = owned_by_name.get(current)
         if candidate is None:
             continue
-        for ref_name in candidate.referenced_names:
+        refs = set(candidate.referenced_names)
+        for dig in candidate.referenced_digests:
+            refs.update(digest_owners.get(dig, ()))
+        for ref_name in refs:
             if ref_name not in protected:
                 protected.add(ref_name)
                 queue.append(ref_name)
