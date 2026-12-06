@@ -339,7 +339,9 @@ def test_sparse_goal_form_roundtrip_preserves_mode_intent(setup, override):
     before = settings()
     # Use the shipped form projector and writer, then the real configuration
     # handler. Neither the readback nor the submitted mode is hand-filled.
-    module = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/capability-configuration.ts"
+    from tests.legacy_dashboard_paths import legacy_dashboard_dir
+
+    module = legacy_dashboard_dir(Path(__file__).resolve().parents[2]) / "src/data/capability-configuration.ts"
     script = """
 import {goalExploreEditorValue, goalExploreWriteValue, projectEditableCapabilityConfiguration} from process.env.EDITOR_MODULE;
 """.replace("from process.env.EDITOR_MODULE", f"from {json.dumps(module.as_uri())}") + """

@@ -12,10 +12,11 @@ from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
 from loopx.global_registry import sync_project_registry_to_global
+from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DASHBOARD = ROOT / "apps/presentation/dashboard"
+DASHBOARD = legacy_dashboard_dir(ROOT)
 
 
 def test_real_lifecycle_previews_and_readback_decode(tmp_path):

@@ -18,6 +18,8 @@ import sys
 
 import pytest
 
+from tests.legacy_dashboard_paths import legacy_dashboard_dir, legacy_dashboard_relpath
+
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "scripts/chat_bundle_launcher.mjs"
 NODE = shutil.which("node")
@@ -151,10 +153,12 @@ def test_missing_interpreter_reports_the_npm_entry_to_rerun(tmp_path):
 
 
 def test_npm_entry_uses_the_portable_launcher():
+    rel = legacy_dashboard_relpath(ROOT)
+    depth = len(Path(rel).parts)
     scripts = json.loads(
-        (ROOT / "apps/presentation/dashboard/package.json").read_text(encoding="utf-8")
+        (legacy_dashboard_dir(ROOT) / "package.json").read_text(encoding="utf-8")
     )["scripts"]
-    assert scripts["build:chat"] == "node ../../../scripts/chat_bundle_launcher.mjs build"
+    assert scripts["build:chat"] == f"node {'../' * depth}scripts/chat_bundle_launcher.mjs build"
     assert "python3" not in scripts["build:chat"]
     assert scripts["build"].endswith("&& npm run build:chat")
     # The launcher only selects an interpreter; build rules stay in the builder.
