@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { LocalSessions } from '../src/local-sessions.js';
-import { goalClues, lastGoal } from '../src/session-classify.js';
+import { goalClues, isManagerWorkspaceCwd, lastGoal, readSessionEnds } from '../src/session-classify.js';
 import { SessionEnricher } from '../src/session-enrich.js';
 
 const command = (goal: string) => `loopx --format json --registry /r/registry.json heartbeat-prompt --thin --goal-id ${goal} --agent-id codex`;
@@ -207,4 +207,164 @@ test('a stopped registered Goal clears a previously mistaken deleted marker', as
   assert.deepEqual(await service.lookup().goal('stopped'), { title: 'Stopped release review' });
   assert.equal(await service.lookup().goal('missing'), 'missing');
   assert.equal(await service.lookup().goal('invalid'), null);
+});
+
+test('tool outputs, assistant replies, temp smoke registries, and manager chats never masquerade as Goal loops', () => {
+  const agyManagerAndToolOutput = [
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: "<USER_REQUEST>\nServe as the user's global LoopX manager, independent of the currently selected Goal or project.\n</USER_REQUEST>",
+    }),
+    JSON.stringify({
+      step_index: 82,
+      source: 'MODEL',
+      type: 'GENERIC',
+      content: `Command exited with code 0.\n\nCommand output:\n${bootstrap('g-from-tool-output')}`,
+    }),
+  ].join('\n');
+  assert.deepEqual(goalClues(agyManagerAndToolOutput), []);
+
+  const nativeNonPromptLines = [
+    // Antigravity tool output, planner response, background command task, and peer subagent message
+    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'GENERIC', content: bootstrap('g-agy-generic') }),
+    JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      thinking: bootstrap('g-agy-thinking'),
+      content: command('g-agy-reply'),
+      tool_calls: [{ name: 'edit_file', args: { Replacement: bootstrap('g-agy-edit') } }],
+    }),
+    JSON.stringify({
+      step_index: 3,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] sender=conv/task-3 content=Task id "conv/task-3" finished with result:\n${bootstrap('g-agy-bg-task')}\n</SYSTEM_MESSAGE>`,
+    }),
+    JSON.stringify({
+      step_index: 4,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:00Z sender=073d499f-916e-42d8-bd5f-e074ce890d21 content=${bootstrap('g-agy-peer')}\n</SYSTEM_MESSAGE>`,
+    }),
+    // Codex tool call + tool output + assistant message
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: bootstrap('g-codex-out') } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', output: bootstrap('g-codex-custom-out') } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: bootstrap('g-codex-assistant') }] } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { text: bootstrap('g-codex-event') } } }),
+    // Claude tool_result wrapped inside a `type: "user"` record
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: bootstrap('g-claude-tool-result') }] },
+    }),
+    // Ephemeral /tmp registry smoke command
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: 'loopx --registry /tmp/smoke/registry.json heartbeat-prompt --thin --goal-id g-tmp' },
+    }),
+  ].join('\n');
+  assert.deepEqual(goalClues(nativeNonPromptLines), []);
+});
+
+test('real user and scheduled heartbeat prompts across Antigravity, Codex, Claude, and Pi are recognized', () => {
+  const realPrompts = [
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>\n${bootstrap('g-agy-user')}\n</USER_REQUEST>` }),
+    JSON.stringify({
+      step_index: 5,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:00Z sender=scheduler priority=HIGH content=${bootstrap('g-agy-schedule')}\n</SYSTEM_MESSAGE>`,
+    }),
+    JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: command('g-codex-user') }] },
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'text', text: bootstrap('g-claude-user') }] },
+    }),
+    JSON.stringify({
+      type: 'message',
+      message: { role: 'user', content: [{ type: 'text', text: command('g-pi-user') }] },
+    }),
+  ].join('\n');
+  assert.deepEqual(goalClues(realPrompts), [
+    { goalId: 'g-agy-user', kind: 'bootstrap' },
+    { goalId: 'g-agy-schedule', kind: 'bootstrap' },
+    { goalId: 'g-codex-user', kind: 'activation' },
+    { goalId: 'g-claude-user', kind: 'bootstrap' },
+    { goalId: 'g-pi-user', kind: 'activation' },
+  ]);
+});
+
+test('manager-workspaces sessions stay ordinary and stale content-derived false bindings self-heal on scan', async () => {
+  const managerDir = join(root, 'runtime', 'chat', 'manager-workspaces', '3b5dae557104d32dd3c0c2ed');
+  mkdirSync(managerDir, { recursive: true });
+  assert.equal(isManagerWorkspaceCwd(managerDir), true);
+  assert.equal(isManagerWorkspaceCwd(goalRoot), false);
+
+  const { local, service, imports, threads, files } = world([
+    { id: 's-mgr', text: bootstrap('g-text'), cwd: managerDir },
+    { id: 's-stale', text: 'plain chat first', cwd: goalRoot },
+  ]);
+  // Simulate an earlier false-positive `basis: "content"` binding on an already-imported chat thread.
+  threads.set('codex/s-stale', { id: 'thread-s-stale', agent: 'codex', cwd: goalRoot });
+  service.bindings.set('thread-s-stale', {
+    goalId: 'g-text',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: goalRoot,
+    permission: 'read_only',
+    goalTitle: 'Goal text',
+    basis: 'content',
+    source: 'bootstrap',
+  });
+  // Even if tool output inside s-stale mentions heartbeat-prompt, re-scanning clears the false content binding.
+  writeFileSync(
+    files.get('s-stale')!,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: bootstrap('g-text') } }),
+    ].join('\n') + '\n',
+  );
+  // A Workbench-launched Goal binding is never evicted by content re-scanning.
+  threads.set('codex/s-wb', { id: 'thread-s-wb', agent: 'codex', cwd: goalRoot });
+  service.bindings.set('thread-s-wb', {
+    goalId: 'g-text',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: goalRoot,
+    permission: 'workspace_auto',
+    goalTitle: 'Goal text',
+    basis: 'workbench',
+    source: 'launch',
+  });
+
+  await local.scan();
+  assert.equal(local.find('s-mgr')?.loopx, undefined);
+  assert.deepEqual(imports, []);
+  assert.equal(service.bindings.get('thread-s-stale'), null);
+  assert.equal(service.info('thread-s-stale', local.find('s-stale')?.loopx), null);
+  assert.equal(service.bindings.get('thread-s-wb')?.basis, 'workbench');
+});
+
+test('readSessionEnds trims cut boundaries to whole JSONL lines when transcripts exceed head + tail budget', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-ends-'));
+  const bigPath = join(dir, 'huge.jsonl');
+  const first = JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop' } });
+  const fillerLine = JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'function_call_output', output: `${'x'.repeat(2048)} ${bootstrap('g-tool-noise')}` },
+  });
+  const count = Math.ceil((5 * 1024 * 1024) / (fillerLine.length + 1));
+  writeFileSync(bigPath, `${first}\n${Array.from({ length: count }, () => fillerLine).join('\n')}\n`);
+  const ends = await readSessionEnds(bigPath);
+  assert.ok(ends);
+  assert.equal(ends.complete, false);
+  assert.equal(ends.firstLine, first);
+  assert.deepEqual(goalClues(ends.text), []);
 });
