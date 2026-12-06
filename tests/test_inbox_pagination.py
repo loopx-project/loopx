@@ -205,6 +205,56 @@ def test_cli_page_boundaries(inbox, count):
     assert read_ids(root) == set(expected[:20])
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "legacy-file"])
+def test_attention_incoming_continuation_does_not_redeliver_peer_returns(inbox, backend):
+    root, registry, seed, brief = inbox
+    incoming = seed(21)
+    outgoing = request(root, registry, "delivery", "receiver", "sender", "return-for-receiver", brief)
+    result_id = outgoing["request_id"]
+    cli(root, registry, "acknowledge", "--request-id", result_id,
+        "--decision", "adopt", "--reason", "Check recovery parity.", agent="sender")
+    text = "Verified recovery parity across the declared cases. " * 40
+    cli(root, registry, "report", "--request-id", result_id, "--reply-text", text, agent="sender")
+    if backend == "legacy-file":
+        owner = _root(root)
+        snapshot = owner.rename(owner.with_name("sqlite-snapshot"))
+        assert convert(snapshot, owner, "file") == (22, 1)
+        assert not (owner / DATABASE).exists()
+    opening = cli(root, registry, "read", "--attention-only")
+    assert ids(opening) == incoming[:20]
+    assert [(row["request_id"], row["text"]) for row in opening["peer_returns"]["items"]] == [
+        (result_id, text.strip()),
+    ]
+    pending_cursor = opening["next_cursor"]
+    continued = cli(root, registry, "read", "--attention-only", "--cursor", pending_cursor)
+    assert ids(continued) == incoming[20:]
+    assert "peer_returns" not in continued
+    sent_page = cli(root, registry, "read", "--attention-only", "--cursor", continued["next_cursor"])
+    assert [row["request_id"] for row in sent_page["open_request_summaries"]] == [result_id]
+    assert "peer_returns" not in sent_page
+
+    unfiltered = cli(root, registry)
+    unfiltered_continuation = cli(root, registry, "read", "--cursor", unfiltered["next_cursor"])
+    assert unfiltered_continuation["peer_returns"] == unfiltered["peer_returns"]
+
+    def bound_read(cursor=None):
+        return read_inbox(root, registry, "delivery", "receiver", cursor=cursor,
+                          turn_instance_id="attention-page-turn", attention_only=True)
+
+    returned, = bound_read()["peer_returns"]["items"]
+    assert returned["request_id"] == result_id
+    assert "--turn-instance-id attention-page-turn" in returned["acknowledge_command"]
+    delivery_receipt = _root(root) / "replies" / result_id / "conclusion.delivery.json"
+    recorded_delivery = delivery_receipt.read_bytes()
+    assert "peer_returns" not in bound_read(pending_cursor)
+    assert delivery_receipt.read_bytes() == recorded_delivery
+    assert bound_read()["peer_returns"]["items"] == [returned]
+    consumed = cli(root, registry, "acknowledge-return", "--request-id", result_id,
+        "--turn-instance-id", "attention-page-turn", "--disposition", "accepted")
+    assert consumed["status"] == "consumed"
+    assert "peer_returns" not in cli(root, registry, "read", "--attention-only")
+
+
 def test_cli_resumes_cursor_issued_before_exact_goal_scoping(inbox):
     root, registry, seed, _ = inbox
     expected = seed(45)

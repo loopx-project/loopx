@@ -34,6 +34,7 @@ const INBOX_PAGE_SIZE = 20;
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
   "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
+  "Read the opening page without a cursor for current peer returns and their own continuation. " +
   "An unavailable_count above zero requires receipt recovery.";
 type InboxSource = Readonly<{root: string; goal: string; agent: string; scope: JsonObject; exact: boolean;
   recipient?: JsonObject; originalChatRoute?: JsonObject}>;
@@ -883,7 +884,9 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
   }
   const boundReader = operation === "receiver_read" && params.turn_instance_id != null && !conversation;
-  const includeReturns = params.request_id == null && !nativeCursor;
+  // The attention cursor advances incoming requests; peer returns have their own reader.
+  const includeReturns = params.request_id == null && !nativeCursor
+    && (params.attention_only !== true || params.cursor == null);
   const returns = includeReturns ? await collectReturns(source,
     boundReader ? peerReturnPage(source, {...params, cursor: null, mark_read: true}) : null) : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
