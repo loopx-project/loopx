@@ -113,10 +113,11 @@ fn finder_runtime_path_includes_tools_without_loading_shell_profiles() {
     if ambient_nvm_activation() {
         return;
     }
-    let path = runtime_search_path(
+    let path = runtime_environment(
         Some("/fixture/user".into()),
         Some("/usr/bin:/bin:/usr/sbin:/sbin".into()),
-    );
+    )
+    .path;
     let paths: Vec<_> = env::split_paths(&path).collect();
     assert_eq!(paths[0], PathBuf::from("/fixture/user/.local/bin"));
     assert!(
@@ -134,7 +135,7 @@ fn finder_runtime_path_includes_tools_without_loading_shell_profiles() {
         assert!(paths.contains(&PathBuf::from(format!("{prefix}/opt/node@24/bin"))));
     }
     assert!(paths.contains(&PathBuf::from("/sbin")));
-    let again = runtime_search_path(Some("/fixture/user".into()), Some(path.clone()));
+    let again = runtime_environment(Some("/fixture/user".into()), Some(path.clone())).path;
     assert_eq!(again, path, "tool search must be idempotent");
 }
 
@@ -811,12 +812,12 @@ fn promote_prefers_stable_over_same_version_prerelease_and_env_reports_semver_ba
         "stable 24.22.0 must outrank prerelease 24.22.0-rc.1 during promotion"
     );
     assert_eq!(
-        node_environment_in_path(Some(build_v24.as_os_str())),
+        node_environment_in_path(Some(build_v24.as_os_str()), false),
         (true, Some("24.21.0".to_string())),
         "diagnostics must accept valid +build metadata"
     );
     assert_eq!(
-        node_environment_in_path(Some(prerelease_v24.as_os_str())),
+        node_environment_in_path(Some(prerelease_v24.as_os_str()), false),
         (true, Some("24.22.0-rc.1".to_string())),
         "diagnostics must preserve valid prerelease tags"
     );
@@ -830,7 +831,7 @@ fn node_diagnostics_follow_the_first_executable_on_path() {
     fs::create_dir(&shadow).expect("shadow directory");
     fs::write(shadow.join("node"), "not executable").expect("non-executable file");
     assert_eq!(
-        node_environment_in_path(Some(shadow.as_os_str())),
+        node_environment_in_path(Some(shadow.as_os_str()), false),
         (false, None)
     );
 
@@ -845,7 +846,7 @@ fn node_diagnostics_follow_the_first_executable_on_path() {
     assert!(launched.status.success());
     assert_eq!(launched.stdout, b"v24.21.0\n");
     assert_eq!(
-        node_environment_in_path(Some(&path)),
+        node_environment_in_path(Some(&path), false),
         (true, Some("24.21.0".into()))
     );
 }
@@ -1093,7 +1094,7 @@ fn bundled_node_sidecar_takes_precedence_over_host_path_and_nvm_and_is_idempoten
         "resolved `node` must target the bundled `loopx-node` sidecar"
     );
     assert_eq!(
-        node_environment_in_path(Some(search.as_os_str())),
+        node_environment_in_path(Some(search.as_os_str()), true),
         (true, Some("24.23.0".to_string())),
         "diagnostics must observe the bundled Node 24 sidecar version"
     );
@@ -1107,6 +1108,72 @@ fn bundled_node_sidecar_takes_precedence_over_host_path_and_nvm_and_is_idempoten
         Some(host_v24.as_os_str()),
     );
     assert_eq!(again, search, "bundled Node search path must be idempotent");
+}
+
+#[test]
+#[cfg(unix)]
+fn owned_children_ignore_host_node_options_only_with_the_bundled_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+    const CASE: &str = "LOOPX_TEST_DESKTOP_NODE_ENV_CASE";
+    const HOST_OPTIONS: &str = "--experimental-default-type=module";
+    if let Some(case) = env::var_os(CASE) {
+        let host = env::var_os("PATH").unwrap();
+        assert_eq!(node_environment_in_path(Some(&host), false), (true, None));
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", "printf '%s' \"${NODE_OPTIONS-unset}\""]);
+        configure_runtime_environment(&mut child);
+        let output = child.output().unwrap();
+        assert!(output.status.success());
+        let expected = if case == "bundled" {
+            assert_eq!(node_environment(), (true, Some("24.23.0".into())));
+            "unset"
+        } else {
+            HOST_OPTIONS
+        };
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        return;
+    }
+
+    // Run the production entry points in a separate process: current_exe() is
+    // now the fixture app, and NODE_OPTIONS is inherited without affecting parallel tests.
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("LoopX");
+    let current = env::current_exe().unwrap();
+    fs::hard_link(&current, &app)
+        .or_else(|_| fs::copy(&current, &app).map(|_| ()))
+        .unwrap();
+    let host = root.path().join("host");
+    let host_node = node_fixture(&host, "24.21.0");
+    let sidecar = root.path().join("loopx-node");
+    let banner = "#!/bin/sh\n[ -z \"${NODE_OPTIONS-}\" ] || exit 9\nprintf 'v24.23.0\\n'\n";
+    fs::write(host_node, banner).unwrap();
+    fs::write(&sidecar, banner).unwrap();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for case in ["bundled", "host"] {
+        if case == "host" {
+            fs::remove_file(&sidecar).unwrap();
+        }
+        let result = Command::new(&app)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .env("NODE_OPTIONS", HOST_OPTIONS)
+            .env("HOME", root.path())
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("PATH", &host)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
 }
 
 #[test]
@@ -1428,7 +1495,7 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
                         "{case}: bundled node shim must target loopx-node"
                     );
                     assert_eq!(
-                        node_environment_in_path(Some(search.as_os_str())),
+                        node_environment_in_path(Some(search.as_os_str()), sidecar_valid),
                         (true, Some("24.23.0".to_string())),
                         "{case}: diagnostics must report bundled sidecar 24.23.0"
                     );
@@ -1493,11 +1560,12 @@ fn windows_bundled_node_shim_dir_materializes_node_exe_idempotently() {
     let host_bin = root.path().join("host-node");
     fs::create_dir_all(&host_bin).expect("host bin");
     fs::write(host_bin.join("node.exe"), b"older-host-node").expect("host node");
-    let search = runtime_search_path_with_bundled(
+    let search = runtime_environment_with_bundled(
         Some(root.path().join("home").into_os_string()),
         Some(host_bin.into_os_string()),
         Some(first.clone()),
-    );
+    )
+    .path;
     let paths: Vec<_> = env::split_paths(&search).collect();
     assert_eq!(paths[0], first, "bundled Windows Node shim must lead PATH");
     let resolved = resolve_executable_path("node", Some(search.as_os_str()))

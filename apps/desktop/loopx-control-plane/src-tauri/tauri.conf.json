@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.loopx.control-plane",
   "build": {
+    "beforeBuildCommand": "npm run stage:node",
     "beforeDevCommand": "bash scripts/dashboard.sh dev",
     "devUrl": "http://127.0.0.1:5173",
     "frontendDist": "../static"

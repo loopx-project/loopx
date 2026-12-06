@@ -8,7 +8,9 @@ import io
 import json
 import os
 import random
+import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -471,6 +473,59 @@ class NodeSidecarPropertyTests(unittest.TestCase):
 
 
 class DesktopBundlingContractTests(unittest.TestCase):
+    def test_npm_build_stages_for_tauris_effective_target(self) -> None:
+        npm = shutil.which("npm")
+        if not npm or not shutil.which("cargo") or not shutil.which("rustc"):
+            self.skipTest("requires npm and Rust tooling")
+        modules = DESKTOP_DIR / "node_modules"
+        if not (modules / "@tauri-apps/cli/package.json").is_file():
+            self.skipTest("run npm ci in the desktop package to exercise the pinned Tauri CLI")
+
+        host = sidecar.detect_host_target(env={})
+        cross = next(target for target in sidecar.NODE_SIDECAR_TARGETS if target != host)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            desktop = root / "apps/desktop/loopx-control-plane"
+            for name in ("package.json", "scripts/build.cjs", "src-tauri/tauri.conf.json"):
+                destination = desktop / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(DESKTOP_DIR / name, destination)
+            (desktop / "src-tauri/src").mkdir()
+            (desktop / "src-tauri/src/main.rs").write_text("fn main() {}")
+            (desktop / "src-tauri/Cargo.toml").write_text(
+                '[package]\nname="stage-target-test"\nversion="0.1.0"\nedition="2021"\n'
+            )
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "desktop_runtime_bundle.py").write_text("")
+            observed = root / "observed-target"
+            # End at the sidecar boundary before Cargo compilation or any network request.
+            (scripts / "desktop_node_sidecar.py").write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                f"Path({str(observed)!r}).write_text(os.environ['TAURI_ENV_TARGET_TRIPLE'])\n"
+                "sys.exit(57)\n"
+            )
+            env = os.environ.copy()
+            env["NODE_PATH"] = str(modules)
+            env.pop("CARGO_BUILD_TARGET", None)
+            env.pop("TAURI_ENV_TARGET_TRIPLE", None)
+            for args, overrides, expected in (
+                ([], {}, host),
+                (["--target", cross], {"CARGO_BUILD_TARGET": host}, cross),
+                (["-dt", cross], {"CARGO_BUILD_TARGET": host}, cross),
+                ([], {"CARGO_BUILD_TARGET": cross}, cross),
+                ([f"--target={host}"], {"TAURI_ENV_TARGET_TRIPLE": cross}, host),
+            ):
+                with self.subTest(args=args, overrides=overrides):
+                    observed.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        [npm, "run", "build", "--", *args], cwd=desktop,
+                        env={**env, **overrides}, capture_output=True, text=True, timeout=60, check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(observed.is_file(), result.stdout + result.stderr)
+                    self.assertEqual(observed.read_text(), expected)
+
     def test_tauri_config_entitlements_package_scripts_and_workflows_align(self) -> None:
         tauri_conf = json.loads((DESKTOP_DIR / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
         self.assertIn(f"binaries/{sidecar.SIDECAR_NAME}", tauri_conf["bundle"].get("externalBin", []))
@@ -482,7 +537,8 @@ class DesktopBundlingContractTests(unittest.TestCase):
 
         pkg = json.loads((DESKTOP_DIR / "package.json").read_text(encoding="utf-8"))
         self.assertIn("scripts/desktop_node_sidecar.py", pkg["scripts"]["stage:node"])
-        self.assertIn("scripts/desktop_node_sidecar.py", pkg["scripts"]["prebuild"])
+        self.assertEqual(tauri_conf["build"]["beforeBuildCommand"], "npm run stage:node")
+        self.assertNotIn("desktop_node_sidecar.py", pkg["scripts"]["prebuild"])
 
         services_rs = (DESKTOP_DIR / "src-tauri" / "src" / "services.rs").read_text(encoding="utf-8")
         self.assertIn(f'"{sidecar.SIDECAR_NAME}"', services_rs)

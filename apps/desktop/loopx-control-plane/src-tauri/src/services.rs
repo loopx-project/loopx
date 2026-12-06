@@ -1193,10 +1193,7 @@ pub(crate) fn discovered_loopx_executables() -> Vec<String> {
 // bounded tool search for installation and owned services, without sourcing
 // arbitrary shell startup files or changing the parent process environment.
 pub(crate) fn configure_runtime_environment(command: &mut Command) {
-    command.env(
-        "PATH",
-        runtime_search_path(env::var_os("HOME"), env::var_os("PATH")),
-    );
+    runtime_environment(env::var_os("HOME"), env::var_os("PATH")).apply(command);
 }
 
 // A desktop Chat service has its own account binding. An unrelated terminal's
@@ -1449,12 +1446,17 @@ fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
     }
 }
 
-fn probe_node_executable_banner(executable: &Path) -> Option<String> {
+fn configure_node_options(command: &mut Command, bundled: bool) {
+    if bundled {
+        // Host flags and preloaders belong to the host installation, not our sidecar.
+        command.env_remove("NODE_OPTIONS");
+    }
+}
+
+fn probe_node_executable_banner(executable: &Path, bundled: bool) -> Option<String> {
     let mut probe = Command::new(executable);
     probe.arg("--version");
-    // Ambient NODE_OPTIONS (e.g. IDE preloaders or legacy Node flags) must not
-    // cause a valid Node 24 binary version check to exit non-zero.
-    probe.env_remove("NODE_OPTIONS");
+    configure_node_options(&mut probe, bundled);
     let output = timed_output(probe)?;
     if !output.status.success() {
         return None;
@@ -1463,7 +1465,7 @@ fn probe_node_executable_banner(executable: &Path) -> Option<String> {
 }
 
 fn probe_node_executable_version(executable: &Path) -> Option<((u64, u64, u64), bool)> {
-    let banner = probe_node_executable_banner(executable)?;
+    let banner = probe_node_executable_banner(executable, false)?;
     parse_node_version(&banner)
 }
 
@@ -1477,8 +1479,11 @@ fn resolve_verified_bundled_node(app_executable: &Path) -> Option<PathBuf> {
         if !is_executable_file(&candidate) {
             continue;
         }
-        if probe_node_executable_version(&candidate)
-            .is_some_and(|(version, is_prerelease)| is_supported_node_version(version, is_prerelease))
+        if probe_node_executable_banner(&candidate, true)
+            .and_then(|banner| parse_node_version(&banner))
+            .is_some_and(|(version, is_prerelease)| {
+                is_supported_node_version(version, is_prerelease)
+            })
         {
             return Some(candidate);
         }
@@ -1878,10 +1883,22 @@ fn nvm_root(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     home.map(|home| PathBuf::from(home).join(".nvm"))
 }
 
-fn runtime_search_path(
+struct RuntimeEnvironment {
+    path: std::ffi::OsString,
+    bundled_node: bool,
+}
+
+impl RuntimeEnvironment {
+    fn apply(&self, command: &mut Command) {
+        command.env("PATH", &self.path);
+        configure_node_options(command, self.bundled_node);
+    }
+}
+
+fn runtime_environment(
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
-) -> std::ffi::OsString {
+) -> RuntimeEnvironment {
     let current_exe = env::current_exe().ok();
     let bundled_node_dir = resolve_bundled_node_bin_dir(
         current_exe.as_deref(),
@@ -1890,7 +1907,7 @@ fn runtime_search_path(
     );
     #[cfg(unix)]
     let nvm_root = nvm_root(home.as_deref());
-    runtime_search_path_with_bundled(
+    runtime_environment_with_bundled(
         home,
         inherited,
         bundled_node_dir,
@@ -1914,7 +1931,7 @@ fn runtime_search_path_from(
     nvm_root: Option<&Path>,
     nvm_bin: Option<&std::ffi::OsStr>,
 ) -> std::ffi::OsString {
-    runtime_search_path_with_bundled(home, inherited, None, nvm_root, nvm_bin, &[])
+    runtime_environment_with_bundled(home, inherited, None, nvm_root, nvm_bin, &[]).path
 }
 
 #[cfg(all(test, unix))]
@@ -1931,24 +1948,17 @@ fn runtime_search_path_for_bundled_app(
         home.as_deref().map(Path::new),
         Some(shim_root),
     );
-    runtime_search_path_with_bundled(
-        home,
-        inherited,
-        bundled_node_dir,
-        nvm_root,
-        nvm_bin,
-        &[],
-    )
+    runtime_environment_with_bundled(home, inherited, bundled_node_dir, nvm_root, nvm_bin, &[]).path
 }
 
-fn runtime_search_path_with_bundled(
+fn runtime_environment_with_bundled(
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
     bundled_node_dir: Option<PathBuf>,
     #[cfg(unix)] nvm_root: Option<&Path>,
     #[cfg(unix)] nvm_bin: Option<&std::ffi::OsStr>,
     #[cfg(unix)] extra_manager_dirs: &[PathBuf],
-) -> std::ffi::OsString {
+) -> RuntimeEnvironment {
     let mut paths = Vec::new();
     let has_bundled_node = bundled_node_dir.is_some();
     if let Some(bundled_dir) = bundled_node_dir {
@@ -2024,7 +2034,16 @@ fn runtime_search_path_with_bundled(
     if !has_bundled_node {
         promote_qualified_node_directory(&mut paths);
     }
-    env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default())
+    match env::join_paths(paths) {
+        Ok(path) => RuntimeEnvironment {
+            path,
+            bundled_node: has_bundled_node,
+        },
+        Err(_) => RuntimeEnvironment {
+            path: inherited.unwrap_or_default(),
+            bundled_node: false,
+        },
+    }
 }
 
 /// Resolve `python3` inside the same bounded tool search the installer and
@@ -2034,7 +2053,7 @@ fn runtime_search_path_with_bundled(
 /// version — exactly the state `install-local.sh` rejects. The version probe
 /// is bounded so the status polling path cannot hang on it.
 pub(crate) fn python3_environment() -> (bool, Option<String>) {
-    let search_path = runtime_search_path(env::var_os("HOME"), env::var_os("PATH"));
+    let search_path = runtime_environment(env::var_os("HOME"), env::var_os("PATH")).path;
     let resolved = resolve_executable_path("python3", Some(search_path.as_os_str()));
     let found = resolved.is_some();
     let version = resolved.and_then(|python| {
@@ -2048,17 +2067,17 @@ pub(crate) fn python3_environment() -> (bool, Option<String>) {
 }
 
 pub(crate) fn node_environment() -> (bool, Option<String>) {
-    let path = runtime_search_path(env::var_os("HOME"), env::var_os("PATH"));
-    node_environment_in_path(Some(path.as_os_str()))
+    let environment = runtime_environment(env::var_os("HOME"), env::var_os("PATH"));
+    node_environment_in_path(Some(&environment.path), environment.bundled_node)
 }
 
-fn node_environment_in_path(search_path: Option<&OsStr>) -> (bool, Option<String>) {
+fn node_environment_in_path(search_path: Option<&OsStr>, bundled: bool) -> (bool, Option<String>) {
     let executable = search_path.and_then(|path| {
         env::split_paths(path).find_map(|directory| node_executable_in_dir(&directory))
     });
     let found = executable.is_some();
     let version = executable.and_then(|node| {
-        let banner = probe_node_executable_banner(&node)?;
+        let banner = probe_node_executable_banner(&node, bundled)?;
         let ((major, minor, patch), prerelease) = parse_node_version_parts(&banner)?;
         Some(match prerelease {
             Some(tag) => format!("{major}.{minor}.{patch}-{tag}"),

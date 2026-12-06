@@ -522,7 +522,9 @@ meet the unified Node.js 24.21.0+ floor). Desktop resolves its bundled sidecar
 first via a private `node` shim directory at the front of `PATH`. The installer
 and owned services can still find CLIs such as Codex and Claude in host
 version-manager directories. Desktop only probes host Node versions in unpackaged
-dev runs or when the bundled sidecar is absent or fails verification.
+dev runs or when the bundled sidecar is absent or fails verification. With the
+bundled runtime selected, Desktop removes host-specific `NODE_OPTIONS` from
+both version probes and child services. Host fallback preserves those options.
 
 In unpackaged development builds (or if the bundled sidecar is unavailable),
 the App's automatic runtime installation can still fail with
@@ -1014,6 +1016,12 @@ cd ..
 ./scripts/dashboard.sh build
 npm run build
 ```
+
+For a supported cross-build, pass Tauri the target, for example
+`npm run build -- --target aarch64-apple-darwin`. Its build hook stages the
+Node sidecar for that same target. With no target argument, a configured
+`TAURI_ENV_TARGET_TRIPLE` or `CARGO_BUILD_TARGET` selects the target, otherwise
+Tauri resolves the Cargo configuration or host.
 
 The updater's real loopback HTTP/signature checks run with `cargo test`. Its
 slow-transfer regressions deliberately exceed thirty seconds and are opt-in:
