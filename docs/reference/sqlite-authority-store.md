@@ -121,7 +121,7 @@ conversion; removing a setting restores the new default. See [new-Goal creation
 and compatibility](local-authority-provider-selection.md#new-goal-authority-machine-setting).
 This candidate does not certify the gates above or activate an installed release.
 
-Both current local providers require Node >=24.21.0. SQLite uses built-in
+Both current local providers require Node >=22.22.3. SQLite uses built-in
 `node:sqlite`: it adds no database service or external SQLite package. Its
 actual embedded SQLite/finalization probe remains required, and a pre-existing
 managed runtime must be restarted on the qualified executable as documented
@@ -265,7 +265,7 @@ outside this slice's qualification boundary.
 
 Use an isolated qualification runtime and an empty, unpromoted goal. Set
 `RUNTIME_ROOT` to that runtime's absolute directory. The SQLite qualification
-reference is **Node 24.21.0 with SQLite 3.53.4**. The provider checks the actual
+reference is **Node 22.22.3 with SQLite 3.51.3**. The provider checks the actual
 embedded SQLite version and synchronous prepared-statement finalization before
 creating or opening an authority database. Record both `sqlite_version()` and
 `sqlite_source_id()`; the Node version alone is insufficient.
@@ -279,7 +279,7 @@ qualify the complete D2 profile.
 
 This intentionally rejects SQLite runtimes previously accepted by the
 statement-only probe, including vulnerable drivers shipped with older Node 22
-releases. The public Node minimum is now 24.21.0 for both File and optional
+releases. The public Node minimum is now 22.22.3 for both File and optional
 SQLite use; SQLite also checks the actual embedded driver. Provider selection
 does not change, and an explicitly selected SQLite runtime never falls back to
 File when rejected.
@@ -755,8 +755,8 @@ bytes, and `bounded_retained_state` compares them against one full copy per
 retained commit. That row stays `missing` for a rehearsal, exactly like every
 other formal budget.
 
-SQLite 资格参考使用 Node 24.21.0／SQLite 3.53.4；打开前同时检查实际 WAL 修复版本
-和 statement 关闭行为。公开 Node 最低版本已升至 24.21.0，同时适用于默认 File
+SQLite 资格参考使用 Node 22.22.3／SQLite 3.51.3；打开前同时检查实际 WAL 修复版本
+和 statement 关闭行为。公开 Node 最低版本已升至 22.22.3，同时适用于默认 File
 和可选 SQLite；SQLite 仍检查实际内嵌驱动。显式
 SQLite 选择遇到不合格 runtime 会拒绝，不会改默认 provider 或静默回退。
 

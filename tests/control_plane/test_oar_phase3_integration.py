@@ -207,6 +207,12 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
         launched.append(argv)
         return _FakeProc()
 
+    from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
+
+    monkeypatch.setattr(
+        "loopx.cli_commands.opencode2_goal_worker.probe_oar_node",
+        lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/bin/node", "24.21.0"),
+    )
     monkeypatch.setattr(
         "loopx.cli_commands.opencode2_goal_worker.subprocess.Popen", _fake_popen
     )
@@ -234,7 +240,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     )
     assert rc == 0
     assert outputs[0]["ok"] is True
-    assert launched and launched[0][0] == "node"
+    assert launched and Path(launched[0][0]).stem.lower() == "node"
     assert any(part.endswith("goal_worker.ts") for part in launched[0])
     assert "--runtime" in launched[0] and "pi" in launched[0]
     assert "--model" in launched[0] and "gpt-5" in launched[0]
@@ -589,12 +595,67 @@ def test_default_oar_goal_worker_dispatches_a_workspace_scoped_turn(tmp_path, mo
     assert json.loads(state_file.read_text())["nativeSessionId"] == result["sessionId"]
 
 
+def test_codex_chat_defaults_to_direct_app_server_without_explicit_oar_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_path = tmp_path / "direct-default.jsonl"
+    executable = _write_fake_direct_codex_app_server(tmp_path, log_path)
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.delenv("LOOPX_OAR_CODEX_CHAT", raising=False)
+    monkeypatch.setattr(
+        "loopx.chat.oar_codex_chat._codex_binary_supports_oar",
+        lambda *_args, **_kwargs: pytest.fail("default Codex chat must not probe OAR without opt-in"),
+    )
+    monkeypatch.setattr(
+        "loopx.chat.oar_codex_chat.default_oar_client",
+        lambda: pytest.fail("default Codex chat must not wake OAR daemon without opt-in"),
+    )
+    base: dict[str, object] = {
+        "resolved_binary": str(executable),
+        "selected_sandbox": "read-only",
+        "permissions_profile": None,
+        "worker_identity": None,
+        "dynamic_tools": None,
+        "api_transport": None,
+        "retain_transport": False,
+        "provider_override": "",
+        "read_only_review": False,
+        "metadata_review_context": None,
+        "answer_review_context": None,
+        "owner_git_write": False,
+        "codex_home": None,
+        "compatibility_catalog_path": None,
+        "fork_thread_id": None,
+        "account_runtime_root": None,
+        "host_config": None,
+        "execution_mode": False,
+        "has_history_import": False,
+        "oar_client": None,
+    }
+    assert is_ordinary_oar_codex_chat_eligible(**base) is False  # type: ignore[arg-type]
+    assert is_ordinary_oar_codex_chat_eligible(**{**base, "oar_scripted_turns": [{"text": "ok"}]}) is True  # type: ignore[arg-type]
+
+    session = CodexChatAgentSession.start(
+        codex_bin=str(executable),
+        work_dir=tmp_path,
+        goal_id=None,
+        objective="Default direct app-server",
+    )
+    try:
+        assert session._oar_session_key is None
+        assert session.process is not None
+        assert session.thread_id == "direct-thread-1"
+    finally:
+        session.close()
+
+
 @pytest.mark.parametrize("probe_failure", ["transport", "unavailable"])
 def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, monkeypatch, probe_failure):
     from loopx.control_plane.turn_driver import codex_cli
 
     executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "native.jsonl")
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
     monkeypatch.setattr(codex_cli, "_looks_like_python_shim", lambda _binary: False)
     client = OarSessionClient(runtime_dir=tmp_path / "oar")
     monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
@@ -640,6 +701,7 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("LOOPX_CHAT_CODEX_HOME", raising=False)
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
     for key in OPENVIKING_SCRUB_ENV_KEYS:
         monkeypatch.setenv(key, "private-test-marker")
     if home_variable is None:

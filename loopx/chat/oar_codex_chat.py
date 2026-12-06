@@ -1,14 +1,16 @@
-"""OAR-backed backend for ordinary (non-isolated) Codex Chat sessions.
+"""Opt-in OAR-backed backend for ordinary (non-isolated) Codex Chat sessions.
+
+Ordinary ``CodexChatAgentSession`` instances stay on direct ``codex app-server``
+by default until OAR-backed Codex readback and ``implicit_codex_home``
+cold-resume parity are complete. Set ``LOOPX_OAR_CODEX_CHAT=1`` (or pass an
+explicit ``oar_client`` / ``oar_scripted_turns``) to opt ordinary sessions into
+LoopX's unified :class:`OarSessionClient` runtime.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with
 ``config/read`` layer checks and ``public_source_reader``, Linux ``setpriv``
 ``worker_identity``, multi-account ``codex_auth`` overrides, ``dynamic_tools``,
-review modes, and custom ``CODEX_HOME`` — intentionally stay on the dedicated
-direct ``codex app-server`` security shell in :mod:`loopx.chat_agent`.
-
-Ordinary owner-local Codex Chat sessions delegate here so session lifecycle,
-NDJSON streaming, steering, compaction, abort, and subagent observation share
-LoopX's unified :class:`OarSessionClient` runtime.
+review modes, and custom ``CODEX_HOME`` — always stay on the dedicated direct
+``codex app-server`` security shell in :mod:`loopx.chat_agent`.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ import json
 import os
 import queue
 import tempfile
-import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -47,8 +48,10 @@ from ..hosts.oar_client import (
     is_oar_root_event,
     oar_session_is_live,
     oar_execution_engine_selected,
+    run_guarded_oar_turn,
 )
 
+OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
 
 _IMAGE_MIME_EXTENSIONS: dict[str, str] = {
@@ -115,8 +118,9 @@ def is_ordinary_oar_codex_chat_eligible(
     has_history_import: bool = False,
     requires_native_turn_options: bool = False,
     oar_client: OarSessionClient | None,
+    oar_scripted_turns: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Return True only when no Codex app-server-only security/isolation hook is active."""
+    """Return True only when explicitly opted into OAR and no app-server-only hook is active."""
     # Note: ``account_runtime_root`` is already evaluated by
     # ``codex_auth.prepare_conversation_transport()`` before this check; when
     # no operator API transport, retained transport, provider override, or
@@ -146,9 +150,13 @@ def is_ordinary_oar_codex_chat_eligible(
         )
     ):
         return False
-    if oar_client is not None:
+    if oar_client is not None or oar_scripted_turns is not None:
         return True
-    return oar_execution_engine_selected() and _codex_binary_supports_oar(resolved_binary, client_environment=runtime_env)
+    if os.environ.get(OAR_CODEX_CHAT_ENV, "").strip() != "1":
+        return False
+    return oar_execution_engine_selected() and _codex_binary_supports_oar(
+        resolved_binary, client_environment=runtime_env
+    )
 
 
 def start_oar_codex_chat_session(
@@ -355,30 +363,6 @@ def send_oar_codex_chat_turn(
             if isinstance(raw_item, dict):
                 on_native_item(raw_item)
 
-    stop_watch = threading.Event()
-    admission_error: list[BaseException] = []
-
-    def _watch_running() -> None:
-        while not stop_watch.wait(0.25):
-            if check_running is None:
-                return
-            try:
-                check_running()
-            except BaseException as exc:  # noqa: BLE001
-                admission_error.append(exc)
-                try:
-                    client.abort(session_key)
-                except Exception:
-                    pass
-                return
-
-    watcher: threading.Thread | None = None
-    if check_running is not None:
-        watcher = threading.Thread(
-            target=_watch_running, name="loopx-oar-codex-chat-watch", daemon=True
-        )
-        watcher.start()
-
     try:
         with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as attach_dir:
             if os.name == "posix":
@@ -393,17 +377,34 @@ def send_oar_codex_chat_turn(
             }
             if image_inputs:
                 prompt_payload["images"] = image_inputs
-            prompt_result = client.prompt_stream(
-                (lambda: deadline.prompt_params(prompt_payload)) if session.hard_timeout_sec is not None else prompt_payload,
-                on_event=handle_stream_event,
-                timeout=deadline.remaining(),
-                idle_timeout=session.idle_timeout_sec,
-                launch_guard=turn_start_guard,
-            )
-            deadline.remaining()
+            if isinstance(client, OarSessionClient):
+                prompt_result = client.run_guarded_turn(
+                    session_key,
+                    prompt_payload,
+                    turn_id=turn_id,
+                    deadline=deadline,
+                    on_event=handle_stream_event,
+                    idle_timeout=session.idle_timeout_sec,
+                    launch_guard=turn_start_guard,
+                    check_running=check_running,
+                    check_interval=0.25,
+                    watcher_name="loopx-oar-codex-chat-watch",
+                )
+            else:
+                prompt_result = run_guarded_oar_turn(
+                    client,
+                    session_key,
+                    prompt_payload,
+                    turn_id=turn_id,
+                    deadline=deadline,
+                    on_event=handle_stream_event,
+                    idle_timeout=session.idle_timeout_sec,
+                    launch_guard=turn_start_guard,
+                    check_running=check_running,
+                    check_interval=0.25,
+                    watcher_name="loopx-oar-codex-chat-watch",
+                )
     except OarHostError as exc:
-        if admission_error:
-            raise admission_error[0] from exc
         if exc.code == "oar_idle_timeout":
             raise timeout_error_cls(
                 "Codex Chat turn stopped producing activity.",
@@ -431,15 +432,7 @@ def send_oar_codex_chat_turn(
             ),
         ) from exc
     finally:
-        stop_watch.set()
-        if watcher is not None:
-            watcher.join(timeout=2.0)
         session.current_turn_id = ""
-
-    if admission_error:
-        raise admission_error[0]
-    if check_running is not None:
-        check_running()
 
     run_kind = str(prompt_result.get("kind") or "")
     raw_outcome = prompt_result.get("outcome")

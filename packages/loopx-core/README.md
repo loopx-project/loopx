@@ -67,7 +67,7 @@ Python 3.11+ is required. Import and help work before Node is installed.
 A fresh `status` read and governed tasks use the TypeScript runtime. The first
 task checks the caller's Node before creating Goal state, including when the
 Effect daemon is already running. If it reports `node_unavailable`, install or
-activate Node.js 24.21.0+ on PATH, run `loopx doctor --deep`, and repeat the
+activate Node.js 22.22.3+ on PATH, run `loopx doctor --deep`, and repeat the
 same start command.
 Execution also requires the existing SQLite reliability checks and the selected
 host's prerequisites.

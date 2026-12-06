@@ -288,8 +288,10 @@ def test_codex_oar_stream_respects_the_requested_turn_deadline(tmp_path, timeout
     )
     if timeout is None:
         assert client.read_timeout is None
+        assert client.prompt_timeout_ms is None
     else:
-        assert 0 < client.read_timeout <= timeout
+        assert 0 < client.prompt_timeout_ms <= int(timeout * 1000)
+        assert timeout < client.read_timeout <= timeout + 15.0
 
 
 def test_bounded_codex_native_timeout_retains_the_recoverable_session(tmp_path):
@@ -429,7 +431,7 @@ def test_acp_stream_receipt_timeout_releases_the_native_turn_for_retry(tmp_path)
 
 def test_custom_acp_arguments_retain_the_exact_stdio_invocation(tmp_path, monkeypatch):
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
-    monkeypatch.setattr(acp, "default_oar_client", lambda: pytest.fail("custom arguments were discarded"))
+    assert not hasattr(acp.ACPStdioAdapter, "_start_via_oar")
     executable = tmp_path / "opencode"
     executable.touch()
     observed = []

@@ -622,7 +622,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: "24.21.0"
+          node-version: "22.22.3"
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Qualify the public minimum Node.js runtime
@@ -1184,7 +1184,7 @@ jobs:
       - name: Set up the qualified SQLite runtime for settlement recovery
         uses: actions/setup-node@v6
         with:
-          node-version: "24.21.0"
+          node-version: "22.22.3"
 
       - name: Qualify native PowerShell settlement recovery and its immutable baseline
         run: >-

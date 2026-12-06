@@ -378,6 +378,7 @@ def test_public_project_chat_pins_codex_account_across_oar_open_and_native_resum
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("LOOPX_CHAT_CODEX_HOME", raising=False)
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
     if home_setting:
         # An explicit operator selection stays on its native transport even for the same path.
         monkeypatch.setenv(home_setting, str(home / ".codex"))

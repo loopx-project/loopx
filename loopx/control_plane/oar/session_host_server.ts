@@ -11,6 +11,7 @@
  * before the terminal `{"ok":true,"request_id":...,"result":...}\n` frame.
  */
 import { encodeOarCollection } from "./session_wire.ts";
+import { timingSafeEqual } from "node:crypto";
 import { writeSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
@@ -19,7 +20,7 @@ import type { JsonObject } from "../effect_program.ts";
 import { effectRuntimeErrorPayload, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { retireRuntime } from "../effect_runtime_compile_cache.ts";
-import { isSupportedNodeVersion } from "../runtime/node_version.ts";
+import { isSupportedOarNodeVersion } from "../runtime/node_version.ts";
 import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   OarSessionHub,
@@ -65,7 +66,7 @@ function parseIdleMs(raw: string | undefined): number {
   return parsed;
 }
 
-if (!isSupportedNodeVersion(process.versions.node)) {
+if (!isSupportedOarNodeVersion(process.versions.node)) {
   failStartup(
     "node_unsupported",
     `LoopX OAR Session Host requires Node.js 24.21.0 or newer (observed ${process.versions.node})`,
@@ -75,6 +76,15 @@ if (!isSupportedNodeVersion(process.versions.node)) {
 const infoPath = parseArg("--info");
 const fingerprint = parseArg("--fingerprint");
 const token = requireNonEmptyString(process.env.LOOPX_OAR_HOST_TOKEN, "OAR host token");
+delete process.env.LOOPX_OAR_HOST_TOKEN;
+const tokenBytes = Buffer.from(token, "utf8");
+
+function isValidToken(candidate: unknown): boolean {
+  if (typeof candidate !== "string") return false;
+  const candidateBytes = Buffer.from(candidate, "utf8");
+  if (candidateBytes.length !== tokenBytes.length) return false;
+  return timingSafeEqual(candidateBytes, tokenBytes);
+}
 const idleMs = parseIdleMs(process.env.LOOPX_OAR_HOST_IDLE_MS);
 const sessionsDbPath = process.env.LOOPX_OAR_SESSIONS_DB?.trim() || undefined;
 const legacyChatSessionsDir = process.env.LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR?.trim() || undefined;
@@ -321,7 +331,7 @@ async function processLine(
     }
     const req = parsed as Record<string, unknown>;
     requestId = typeof req.request_id === "string" ? req.request_id : null;
-    if (req.token !== token) {
+    if (!isValidToken(req.token)) {
       return {
         frame: `${JSON.stringify({ ok: false, request_id: requestId, error: { code: "unauthorized", message: "invalid runtime token" } })}\n`,
         keepAlive: false,
@@ -332,15 +342,20 @@ async function processLine(
       ? (req.params as JsonObject)
       : ({} as JsonObject);
     keepAlive = req.keep_alive === true && method !== "oar.shutdown";
+    let streamEnded = false;
     const streamSink: StreamEventSink | undefined =
       method === "oar.prompt_stream"
         ? (event: Record<string, unknown>) => {
-            if (!socket.destroyed && socket.writable) {
-              socket.write(`${JSON.stringify({ stream: true, request_id: requestId, event })}\n`);
-            }
+            if (streamEnded || socket.destroyed || !socket.writable) return;
+            socket.write(`${JSON.stringify({ stream: true, request_id: requestId, event })}\n`);
           }
         : undefined;
-    const result = await handleMethod(method, params, socket, keepAlive, streamSink);
+    let result: Record<string, unknown>;
+    try {
+      result = await handleMethod(method, params, socket, keepAlive, streamSink);
+    } finally {
+      streamEnded = true;
+    }
     return {
       frame: `${JSON.stringify({ ok: true, request_id: requestId, result }, encodeOarCollection)}\n`,
       keepAlive: keepAlive && !shutdownRequested,

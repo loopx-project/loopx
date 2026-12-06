@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OarAdapter, isSupportedOarNodeVersion } from '../src/adapters/oar.js';
+import { openCoreOarSession } from '../src/adapters/oar-core.js';
 import type { AgentSession, TurnHooks } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 
@@ -106,3 +107,138 @@ test('managed Workbench uses the same Core-owned Grok session for streaming, sta
       }
     }
   });
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+async function waitForPidFile(path: string, timeoutMs = 3_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) {
+      const raw = readFileSync(path, 'utf8').trim();
+      if (/^\d+$/.test(raw)) return Number(raw);
+    }
+    await delay(10);
+  }
+  throw new Error(`Timed out waiting for pid file ${path}`);
+}
+
+test('openCoreOarSession SIGTERM/SIGKILLs hung or rejected bridge processes without leaking', {
+  timeout: 15_000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-core-kill-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
+
+  await t.test('open timeout escalates from SIGTERM to SIGKILL', async () => {
+    const pidFile = join(dir, 'hung-open.pid');
+    const script = join(dir, 'hung-open.py');
+    writeFileSync(script, [
+      'import os, signal, time',
+      'signal.signal(signal.SIGTERM, signal.SIG_IGN)',
+      `open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))`,
+      'while True: time.sleep(1)',
+    ].join('\n'));
+    await assert.rejects(
+      openCoreOarSession({ python, entry: script, env: {} }, {}, { openMs: 150, sigkillGraceMs: 150 }),
+      /timed out during open/,
+    );
+    const pid = await waitForPidFile(pidFile);
+    assert.equal(processAlive(pid), false, 'hung open bridge process must be killed');
+  });
+
+  await t.test('invalid open acknowledgement kills bridge even if stdin EOF is ignored', async () => {
+    const pidFile = join(dir, 'bad-open.pid');
+    const script = join(dir, 'bad-open.py');
+    writeFileSync(script, [
+      'import json, os, sys, time',
+      `open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))`,
+      'req = json.loads(sys.stdin.readline())',
+      'sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"native_session_id": "wrong-id", "capabilities": {}}}) + "\\n")',
+      'sys.stdout.flush()',
+      'while True: time.sleep(1)',
+    ].join('\n'));
+    await assert.rejects(
+      openCoreOarSession({ python, entry: script, env: {} }, { resume: 'expected-id' }, { openMs: 2_000, sigkillGraceMs: 150 }),
+      /expected native session/,
+    );
+    const pid = await waitForPidFile(pidFile);
+    assert.equal(processAlive(pid), false, 'rejected open bridge process must be killed');
+  });
+});
+
+test('CoreOarSession bounds cancel/close timeouts, force-kills hung bridges, and notifies on unexpected exit', {
+  timeout: 15_000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-core-session-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
+
+  await t.test('cancel and close stay bounded and SIGKILL a bridge ignoring SIGTERM', async () => {
+    const pidFile = join(dir, 'stubborn.pid');
+    const script = join(dir, 'stubborn.py');
+    writeFileSync(script, [
+      'import json, os, signal, sys, time',
+      'signal.signal(signal.SIGTERM, signal.SIG_IGN)',
+      `open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))`,
+      'for line in sys.stdin:',
+      '    req = json.loads(line)',
+      '    if req.get("method") == "open":',
+      '        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"native_session_id": "stubborn-1", "capabilities": {}}}) + "\\n")',
+      '        sys.stdout.flush()',
+      '    else:',
+      '        time.sleep(60)',
+    ].join('\n'));
+    const session = await openCoreOarSession(
+      { python, entry: script, env: {} },
+      {},
+      { openMs: 2_000, cancelMs: 150, closeMs: 150, sigkillGraceMs: 150 },
+    );
+    const pid = await waitForPidFile(pidFile);
+    const cancelStart = Date.now();
+    await assert.rejects(session.cancel(), /timed out during abort/);
+    assert.ok(Date.now() - cancelStart < 2_000, 'cancel must obey bounded timeout');
+
+    let closedEvents = 0;
+    session.onClosed(() => { closedEvents += 1; });
+    const closeStart = Date.now();
+    await session.close();
+    assert.ok(Date.now() - closeStart < 2_000, 'close must obey bounded timeout and SIGKILL grace');
+    assert.equal(processAlive(pid), false, 'stubborn bridge must be killed by SIGKILL fallback');
+    assert.equal(session.isClosed, true);
+    assert.equal(closedEvents, 1);
+    assert.equal(await session.oarStatus(), null);
+  });
+
+  await t.test('unexpected bridge crash invokes onClosed listeners and reports null status', async () => {
+    const pidFile = join(dir, 'crash.pid');
+    const script = join(dir, 'crash.py');
+    writeFileSync(script, [
+      'import json, os, sys, time',
+      `open(${JSON.stringify(pidFile)}, "w").write(str(os.getpid()))`,
+      'req = json.loads(sys.stdin.readline())',
+      'sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"native_session_id": "crash-1", "capabilities": {}}}) + "\\n")',
+      'sys.stdout.flush()',
+      'while True: time.sleep(1)',
+    ].join('\n'));
+    const session = await openCoreOarSession({ python, entry: script, env: {} }, {}, { openMs: 2_000 });
+    const pid = await waitForPidFile(pidFile);
+    const closed = Promise.withResolvers<void>();
+    let count = 0;
+    session.onClosed(() => {
+      count += 1;
+      closed.resolve();
+    });
+    process.kill(pid, 'SIGKILL');
+    await closed.promise;
+    assert.equal(count, 1);
+    assert.equal(session.isClosed, true);
+    assert.equal(await session.oarStatus(), null);
+  });
+});

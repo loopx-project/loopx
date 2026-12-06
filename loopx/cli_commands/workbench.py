@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
-from ..control_plane.runtime.node_probe import probe_node
+from ..control_plane.runtime.node_probe import node_typescript_flags, probe_oar_node
 
 
 def register_workbench_command(subparsers, add_format) -> None:
@@ -49,8 +49,8 @@ def render_workbench(payload: dict) -> str:
 
 
 def handle_workbench_command(args, *, print_payload, output_format) -> int:
-    probe = probe_node()
-    if not probe.ready:
+    probe = probe_oar_node()
+    if not probe.ready or not probe.executable:
         payload = {"ok": False, "error": probe.failure_message, "next_action": probe.recommended_action}
     else:
         root = Path(__file__).resolve().parents[2]
@@ -71,7 +71,13 @@ def handle_workbench_command(args, *, print_payload, output_format) -> int:
         entry = root / "loopx/control_plane/runtime/workbench.ts"
         try:
             result = subprocess.run(
-                [probe.executable, "--no-warnings", "--experimental-strip-types", str(entry)],
+                [
+                    probe.executable,
+                    "--no-warnings",
+                    "--experimental-strip-types",
+                    *node_typescript_flags(),
+                    str(entry),
+                ],
                 input=json.dumps(request), capture_output=True, text=True, encoding="utf-8",
                 timeout=65, env=os.environ.copy(), check=False,
             )

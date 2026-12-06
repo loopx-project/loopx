@@ -1,12 +1,11 @@
 /**
  * Independent WAL SQLite store (`sessions.sqlite`) for OAR session metadata,
- * redacted `RecordEnvelope` streams, steering reservations, and dual-read
- * compatibility with legacy `~/.loopx/chat/sessions/` JSONL transcripts.
+ * redacted `RecordEnvelope` streams, and dual-read compatibility with legacy
+ * `~/.loopx/chat/sessions/` JSONL transcripts.
  *
  * Strictly isolated from `authority-*.sqlite` so SQLite Authority v2 commit
  * proof chains and migrations remain 100% untouched.
  */
-import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -34,16 +33,6 @@ export interface PersistedOarSession {
   readonly updated_at_ms: number;
   readonly closed_at_ms: number | null;
   readonly legacy_session_id: string | null;
-}
-
-export interface PersistedSteeringReservation {
-  readonly reservation_id: string;
-  readonly session_key: string;
-  readonly input_id: string | null;
-  readonly expected_turn_id: string | null;
-  readonly status: "pending" | "steered" | "queued" | "rejected";
-  readonly created_at_ms: number;
-  readonly settled_at_ms: number | null;
 }
 
 export interface DualReadSessionResult {
@@ -127,17 +116,6 @@ CREATE TABLE IF NOT EXISTS oar_records (
   PRIMARY KEY (session_key, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_oar_records_session_seq ON oar_records(session_key, seq);
-
-CREATE TABLE IF NOT EXISTS oar_steering_reservations (
-  reservation_id TEXT PRIMARY KEY,
-  session_key TEXT NOT NULL,
-  input_id TEXT,
-  expected_turn_id TEXT,
-  status TEXT NOT NULL CHECK(status IN ('pending', 'steered', 'queued', 'rejected')),
-  created_at_ms INTEGER NOT NULL,
-  settled_at_ms INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_oar_steering_session ON oar_steering_reservations(session_key, created_at_ms DESC);
 `;
 
 function safeOpaqueSessionId(sessionKey: string): boolean {
@@ -438,54 +416,6 @@ export class OarSessionSqliteStore {
       now,
       sessionKey,
     );
-  }
-
-  createSteeringReservation(params: {
-    readonly sessionKey: string;
-    readonly inputId?: string | null;
-    readonly expectedTurnId?: string | null;
-  }): string {
-    const db = this.ensureOpen();
-    const reservationId = `steer_${randomUUID().replaceAll("-", "")}`;
-    db.prepare(
-      `INSERT INTO oar_steering_reservations (
-        reservation_id, session_key, input_id, expected_turn_id, status, created_at_ms, settled_at_ms
-      ) VALUES (?, ?, ?, ?, 'pending', ?, NULL)`,
-    ).run(
-      reservationId,
-      params.sessionKey,
-      params.inputId ?? null,
-      params.expectedTurnId ?? null,
-      Date.now(),
-    );
-    return reservationId;
-  }
-
-  settleSteeringReservation(
-    reservationId: string,
-    status: "steered" | "queued" | "rejected",
-  ): void {
-    const db = this.ensureOpen();
-    db.prepare(
-      `UPDATE oar_steering_reservations
-       SET status = ?, settled_at_ms = ?
-       WHERE reservation_id = ?`,
-    ).run(status, Date.now(), reservationId);
-  }
-
-  listSteeringReservations(sessionKey: string, limit = 100): readonly PersistedSteeringReservation[] {
-    const db = this.ensureOpen();
-    const bounded = Math.max(1, Math.min(500, limit));
-    const rows = db
-      .prepare(
-        `SELECT reservation_id, session_key, input_id, expected_turn_id, status, created_at_ms, settled_at_ms
-         FROM oar_steering_reservations
-         WHERE session_key = ?
-         ORDER BY created_at_ms DESC
-         LIMIT ?`,
-      )
-      .all(sessionKey, bounded) as unknown as PersistedSteeringReservation[];
-    return rows;
   }
 
   getSession(sessionKey: string): PersistedOarSession | null {

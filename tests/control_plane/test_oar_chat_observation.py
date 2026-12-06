@@ -70,8 +70,9 @@ def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch
         assert result == {"ok": True, "session_id": active, "observation": {"kind": "idle", "last_outcome": "completed", "model": "scripted-1"}}
         telemetry = client.session_telemetry
         with monkeypatch.context() as patch:
-            def with_storage_failure(key, *, status_only):
+            def with_storage_failure(key, *, status_only, timeout=None):
                 assert status_only
+                assert timeout == 5.0
                 return {**telemetry(key, status_only=True), "persistence": {
                     "degraded": True, "failed_record_count": 2, "failed_record_seqs": [3, 4], "last_error": "private",
                 }}
@@ -81,10 +82,32 @@ def test_http_observation_uses_only_the_bound_chat_session(tmp_path, monkeypatch
             assert status == 200
             assert degraded["observation"] == {**result["observation"], "context_percent": percent,
                                                "persistence_degraded": True, "failed_record_count": 2}
+        for ended_payload in (
+            {"session_key": adapter._oar_session_key, "status": "closed"},
+            {"session_key": adapter._oar_session_key, "status": "released"},
+            {"session_key": adapter._oar_session_key, "status": {"kind": "idle", "released": True}},
+            {"session_key": adapter._oar_session_key, "status": {"kind": "idle"}, "exited": True},
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    client,
+                    "session_telemetry",
+                    lambda key, *, status_only, timeout=None, payload=ended_payload: (
+                        payload if (status_only and timeout == 5.0 and key == adapter._oar_session_key) else {}
+                    ),
+                )
+                assert observe(active) == (200, {"ok": True, "session_id": active, "observation": None})
         client.close_session(adapter._oar_session_key)
-        status, error = observe(active)
-        assert status == 503
-        assert adapter._oar_session_key not in json.dumps(error)
+        assert observe(active) == (200, {"ok": True, "session_id": active, "observation": None})
+        with monkeypatch.context() as patch:
+            def transport_failure(key, *, status_only, timeout=None):
+                del key, status_only, timeout
+                raise OSError(f"daemon socket dropped for {adapter._oar_session_key}")
+
+            patch.setattr(client, "session_telemetry", transport_failure)
+            status, error = observe(active)
+            assert status == 503
+            assert adapter._oar_session_key not in json.dumps(error)
         assert observe(detached)[1]["observation"] is None
     finally:
         server.shutdown()

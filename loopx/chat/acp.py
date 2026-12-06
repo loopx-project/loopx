@@ -37,9 +37,7 @@ from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
     OarHostError,
     OarSessionClient,
-    default_oar_client,
     is_oar_root_event,
-    oar_execution_engine_selected,
 )
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -202,74 +200,6 @@ class ACPStdioAdapter:
         return changed
 
     @classmethod
-    def _start_via_oar(
-        cls,
-        *,
-        runtime_id: str,
-        resolved_executable: str,
-        work_dir: Path,
-        agent_work_dir: Path,
-        resume_thread_id: str | None,
-        startup_timeout_sec: float | None,
-        idle_timeout_sec: float | None,
-        hard_timeout_sec: float | None,
-        execution_mode: bool,
-        config_values: dict[str, str] | None,
-        oar_client: OarSessionClient | None,
-    ) -> "ACPStdioAdapter":
-        client = oar_client or default_oar_client()
-        params: dict[str, object] = {
-            "runtimeId": runtime_id,
-            "cwd": str(agent_work_dir),
-            "permissionMode": "workspace_write" if execution_mode else "read_only",
-            "executablePath": resolved_executable,
-        }
-        if resume_thread_id:
-            params["resume"] = resume_thread_id
-        if config_values:
-            if config_values.get("model"):
-                params["model"] = config_values["model"]
-            if config_values.get("reasoning_effort"):
-                params["effort"] = config_values["reasoning_effort"]
-        try:
-            opened = client.open_session(
-                params,
-                timeout=startup_timeout_sec or ACP_SESSION_STARTUP_TIMEOUT_DEFAULT_SEC,
-            )
-        except OarHostError as exc:
-            if exc.code in {"oar_unsupported_session_option", "oar_model_confirmation_failed"}:
-                summary = f"OAR ACP runtime '{runtime_id}' rejected the requested configuration: {exc}"
-                raise CodexChatAgentError(
-                    summary,
-                    error_code="unsupported_configuration",
-                    gate=_host_tool_gate(summary, "Choose a supported model and reasoning effort, then retry."),
-                ) from exc
-            raise cls._provider_error(
-                f"OAR ACP runtime '{runtime_id}' could not start: {exc}",
-                "Check the local agent binary and authentication, then retry.",
-            ) from exc
-        raw_agent_caps = opened.get("agent_capabilities")
-        agent_caps: dict[str, Any] = dict(raw_agent_caps) if isinstance(raw_agent_caps, dict) else {}
-        agent_caps.setdefault("loadSession", True)
-        agent_caps["oar_runtime_id"] = runtime_id
-        return cls(
-            process=None,
-            messages=queue.Queue(),
-            session_id=str(opened.get("native_session_id") or opened["session_key"]),
-            work_dir=work_dir,
-            agent_work_dir=agent_work_dir,
-            agent_capabilities=agent_caps,
-            session_config_options=cls._oar_session_config_options(opened),
-            execution_mode=execution_mode,
-            startup_timeout_sec=startup_timeout_sec or ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC,
-            idle_timeout_sec=idle_timeout_sec,
-            hard_timeout_sec=hard_timeout_sec,
-            _oar_client=client,
-            _oar_session_key=str(opened["session_key"]),
-            _oar_runtime_id=runtime_id,
-        )
-
-    @classmethod
     def start(
         cls,
         *,
@@ -283,8 +213,9 @@ class ACPStdioAdapter:
         execution_mode: bool = False,
         config_values: dict[str, str] | None = None,
         oar_client: OarSessionClient | None = None,
-        allow_oar: bool = True,
+        allow_oar: bool = False,
     ) -> "ACPStdioAdapter":
+        del oar_client, allow_oar
         if not command:
             raise ValueError("ACP command is required")
         executable = command[0]
@@ -296,22 +227,6 @@ class ACPStdioAdapter:
             )
         resolved_work = work_dir.expanduser().resolve()
         resolved_agent_work = agent_work_dir or resolved_work
-
-        oar_runtime = resolve_oar_acp_runtime(command) if allow_oar else None
-        if oar_runtime is not None and (oar_client is not None or oar_execution_engine_selected()):
-            return cls._start_via_oar(
-                runtime_id=oar_runtime,
-                resolved_executable=str(resolved),
-                work_dir=resolved_work,
-                agent_work_dir=resolved_agent_work,
-                resume_thread_id=resume_thread_id,
-                startup_timeout_sec=startup_timeout_sec,
-                idle_timeout_sec=idle_timeout_sec,
-                hard_timeout_sec=hard_timeout_sec,
-                execution_mode=execution_mode,
-                config_values=config_values,
-                oar_client=oar_client,
-            )
 
         argv = (str(resolved), *command[1:])
         try:

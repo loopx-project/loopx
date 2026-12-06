@@ -130,7 +130,19 @@ function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): 
     const arg = args[index]!;
     const flag = arg.split("=", 1)[0]!;
     if (runtimeId === "claude") {
-      if (["--permission-mode", "--dangerously-skip-permissions", "--tools"].includes(flag)) reject();
+      if (
+        [
+          "--permission-mode",
+          "--dangerously-skip-permissions",
+          "--allow-dangerously-skip-permissions",
+          "--tools",
+          "--allowedTools",
+          "--allowed-tools",
+          "--settings",
+        ].includes(flag)
+      ) {
+        reject();
+      }
       continue;
     }
     if (runtimeId !== "codex") continue;
@@ -188,6 +200,41 @@ export function buildLoopxSessionOptions(
     rejectPermissionOverrides(runtime.id, launchArgs);
   }
 
+  let writeDirectory: string | undefined;
+  if (request.writeDirectory !== undefined) {
+    writeDirectory = request.writeDirectory.trim();
+    if (!writeDirectory) {
+      throw new EffectRuntimeRequestError("writeDirectory must be a non-empty path", "invalid_request");
+    }
+    if (runtime.id !== "codex") {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime '${runtime.id}' does not support writeDirectory scoping; only 'codex' enforces writeDirectory`,
+        "oar_unsupported_session_option",
+      );
+    }
+    if (request.permissionMode === "unrestricted_explicit" || request.permissionMode === "inherit") {
+      throw new EffectRuntimeRequestError(
+        `OAR writeDirectory cannot be combined with permissionMode '${request.permissionMode}'`,
+        "oar_unsupported_session_option",
+      );
+    }
+    if (refused.launchArgs) {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime '${runtime.id}' refuses launchArgs required to enforce writeDirectory`,
+        "oar_unsupported_session_option",
+      );
+    }
+  }
+
+  if (request.toolScope !== undefined && request.toolScope !== "default") {
+    if (runtime.id !== "claude" || request.permissionMode !== "read_only" || refused.launchArgs) {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime '${runtime.id}' cannot enforce toolScope '${request.toolScope}' with permissionMode '${request.permissionMode}'; toolScope is only enforced for Claude read_only sessions`,
+        "oar_unsupported_session_option",
+      );
+    }
+  }
+
   let nativePermissionsInherited = false;
   let yoloOverridden = false;
   let enforcementMechanism: string | null = null;
@@ -200,11 +247,11 @@ export function buildLoopxSessionOptions(
       nativePermissionsInherited = true;
     }
 
-    if (runtime.id === "codex" && !refused.launchArgs) {
-      if (request.writeDirectory) {
+    if (runtime.id === "codex" && !refused.launchArgs && request.permissionMode !== "inherit") {
+      if (writeDirectory) {
         const profile = `loopx_${randomBytes(16).toString("hex")}`;
-        const rule = `{${JSON.stringify(request.writeDirectory)}="write"}`;
-        codexSandboxMode = `directory:${request.writeDirectory}`;
+        const rule = `{${JSON.stringify(writeDirectory)}="write"}`;
+        codexSandboxMode = `directory:${writeDirectory}`;
         launchArgs.push(
           "--strict-config",
           "--ignore-rules",
@@ -248,12 +295,17 @@ export function buildLoopxSessionOptions(
         env.DSH_PERMISSION_MODE = dshPermissionMode;
         enforcementMechanism = "dsh_permission_mode_env";
       } else if (typeof env.DSH_PERMISSION_MODE === "string") {
-        dshPermissionMode = env.DSH_PERMISSION_MODE;
-        enforcementMechanism = "dsh_permission_mode_env";
+        const requested = env.DSH_PERMISSION_MODE.trim();
+        if (requested) {
+          dshPermissionMode = requested;
+          if (requested === "read-only" || requested === "plan" || requested === "workspace-write") {
+            enforcementMechanism = "dsh_permission_mode_env";
+          }
+        }
       }
     }
 
-    if (runtime.id === "claude" && !refused.launchArgs) {
+    if (runtime.id === "claude" && !refused.launchArgs && request.permissionMode !== "inherit") {
       // OAR's claudePermissionArgs switches off `--dangerously-skip-permissions`
       // only when `--permission-mode <default|dontAsk|acceptEdits|plan>` is set.
       const mode = request.permissionMode === "read_only" ? "plan" : "acceptEdits";
@@ -283,7 +335,7 @@ export function buildLoopxSessionOptions(
       enforcementMechanism = "claude_permission_mode_args";
     }
 
-    if (runtime.id === "scripted") {
+    if (runtime.id === "scripted" && request.permissionMode !== "inherit") {
       enforcementMechanism = "scripted_test_runtime";
     } else if (
       enforcementMechanism === null &&
@@ -296,19 +348,27 @@ export function buildLoopxSessionOptions(
     // Fail closed when the selected OAR runtime cannot prove enforcement of the
     // requested permissionMode on its native tools (e.g. Qwen/Grok/Kimi/OpenCode
     // refuse `nativePermissions` and have no verified read-only sandbox switch).
-    if (enforcementMechanism === null) {
+    if (request.permissionMode !== "inherit" && enforcementMechanism === null) {
       throw new EffectRuntimeRequestError(
         `OAR runtime '${runtime.id}' has no verified native enforcement for permissionMode '${request.permissionMode}'; use a runtime with verified sandbox/permission enforcement or explicitly authorize 'unrestricted_explicit'`,
         "oar_unsupported_session_option",
       );
     }
-    yoloOverridden = true;
+    yoloOverridden = enforcementMechanism !== null;
   }
 
   if (request.outputSchema !== undefined) rejectIfRefused(refused, "outputSchema", runtime.id);
   if (request.fork !== undefined) rejectIfRefused(refused, "fork", runtime.id);
   if (request.goals === true) rejectIfRefused(refused, "goals", runtime.id);
-  if (request.userQuestions === "host") rejectIfRefused(refused, "userQuestions", runtime.id);
+  if (request.userQuestions === "host") {
+    rejectIfRefused(refused, "userQuestions", runtime.id);
+    if (runtime.id === "claude" && request.permissionMode !== "unrestricted_explicit") {
+      throw new EffectRuntimeRequestError(
+        `OAR runtime 'claude' cannot combine userQuestions: "host" with permissionMode '${request.permissionMode}'; use 'unrestricted_explicit'`,
+        "oar_unsupported_session_option",
+      );
+    }
+  }
   if (request.additionalDirectories && request.additionalDirectories.length > 0) {
     rejectIfRefused(refused, "additionalDirectories", runtime.id);
   }
@@ -331,7 +391,7 @@ export function buildLoopxSessionOptions(
   const disableSessionLogUpload =
     request.sessionLogUpload === "off"
       ? (rejectIfRefused(refused, "sessionLogUpload", runtime.id), true)
-      : !refused.sessionLogUpload && runtime.id === "dsh";
+      : !refused.sessionLogUpload;
 
   const disableNativeMemory =
     request.nativeMemoryDefault === "off"
@@ -340,9 +400,8 @@ export function buildLoopxSessionOptions(
 
   const wantsEndTurnProcesses =
     request.endTurnProcessesOnAbort ??
-    (process.platform !== "win32" &&
-      !refused.endTurnProcessesOnAbort &&
-      (runtime.id === "codex" || runtime.id === "grok"));
+    (!refused.endTurnProcessesOnAbort &&
+      !(process.platform === "win32" && runtime.id === "codex"));
   if (wantsEndTurnProcesses) {
     rejectIfRefused(refused, "endTurnProcessesOnAbort", runtime.id);
   }

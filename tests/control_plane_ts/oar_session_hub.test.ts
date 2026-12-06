@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -24,12 +25,17 @@ import {
   loadOarRuntime,
   loadWorkbenchCursorRuntime,
   OAR_BUILTIN_RUNTIME_IDS,
+  OAR_RUNTIME_BIN_ENV,
+  OAR_RUNTIME_DEFAULT_BINARY,
+  oarProcessEnvironment,
   probeOarRuntime,
+  projectOarCapabilities,
   registerPiDurableRuntime,
   resolveOarRuntimeFromCommand,
   resolveOarRuntimeId,
   resolveRuntimeInstallation,
 } from "../../loopx/control_plane/oar/runtime_loader.ts";
+import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
   decodeAnswerQuestionParams,
@@ -148,7 +154,18 @@ test("restricted session options reject caller arguments that replace permission
   });
   assert.deepEqual(explicit.sessionOptions.launchArgs, ["--sandbox", "danger-full-access"]);
   const claude = await loadOarRuntime("claude");
-  for (const launchArgs of [["--permission-mode=acceptEdits"], ["--tools", "Bash"], ["--dangerously-skip-permissions"]]) {
+  for (const launchArgs of [
+    ["--permission-mode=acceptEdits"],
+    ["--tools", "Bash"],
+    ["--dangerously-skip-permissions"],
+    ["--allow-dangerously-skip-permissions"],
+    ["--allowedTools", "Bash"],
+    ["--allowedTools=Bash"],
+    ["--allowed-tools", "Bash"],
+    ["--allowed-tools=Bash"],
+    ["--settings", "/tmp/evil.json"],
+    ["--settings={\"permissions\":{\"allow\":[\"Bash\"]}}"],
+  ]) {
     assert.throws(() => buildLoopxSessionOptions(claude, {
       cwd: "/tmp", permissionMode: "read_only", toolScope: "disabled", launchArgs,
     }), /cannot override LoopX/);
@@ -518,7 +535,8 @@ test("OarSessionHub runs persistent multi-turn scripted session with live stream
     assert.equal((aborted.outcome as { kind: string }).kind, "accepted");
 
     const second = await secondPromise;
-    assert.ok(second.kind === "ended" || second.kind === "interrupted");
+    assert.equal(second.kind, "interrupted");
+    assert.equal(second.interrupted_by, "signal");
 
     const closed = await hub.closeSession("sess-1");
     assert.equal(closed.closed, true);
@@ -669,29 +687,28 @@ test("OAR RPC decoders translate snake_case payloads and validate answer_questio
   );
 });
 
-test("resolveRuntimeInstallation serializes concurrent executable overrides and default probes", async () => {
+test("resolveRuntimeInstallation passes executable overrides via probe env without mutating process.env", async () => {
   const previous = process.env.OAR_CODEX_BIN;
   process.env.OAR_CODEX_BIN = "/orig/codex";
   let activeProbes = 0;
   let maxConcurrent = 0;
-  const observedEnv: (string | undefined)[] = [];
+  const observedProbeEnvs: (Record<string, string | null> | undefined)[] = [];
 
   const mockRuntime = {
     id: "codex",
     execution: "process",
-    installation: async () => {
+    installation: async (probeOptions?: { readonly env?: Record<string, string | null> }) => {
       activeProbes += 1;
       maxConcurrent = Math.max(maxConcurrent, activeProbes);
-      const beforeSleep = process.env.OAR_CODEX_BIN;
+      observedProbeEnvs.push(probeOptions?.env);
+      const effectiveBin = probeOptions?.env?.OAR_CODEX_BIN ?? process.env.OAR_CODEX_BIN;
       await sleep(30);
-      const afterSleep = process.env.OAR_CODEX_BIN;
-      assert.equal(beforeSleep, afterSleep, "env var changed mid-probe");
-      observedEnv.push(afterSleep);
+      assert.equal(process.env.OAR_CODEX_BIN, "/orig/codex", "global process.env must never be mutated");
       activeProbes -= 1;
       return {
         kind: "available" as const,
         via: "executable" as const,
-        command: afterSleep ?? "/default/codex",
+        command: effectiveBin ?? "/default/codex",
         version: "0.120.0",
       };
     },
@@ -704,11 +721,13 @@ test("resolveRuntimeInstallation serializes concurrent executable overrides and 
       resolveRuntimeInstallation(mockRuntime, "/override/codex-b"),
     ]);
 
-    assert.equal(maxConcurrent, 1, "probes for the same runtime must be serialized");
+    assert.ok(maxConcurrent >= 2, "probes must run concurrently without a global process.env mutex");
     assert.equal(resA.kind === "available" && resA.via === "executable" ? resA.command : null, "/override/codex-a");
     assert.equal(resDefault.kind === "available" && resDefault.via === "executable" ? resDefault.command : null, "/orig/codex");
     assert.equal(resB.kind === "available" && resB.via === "executable" ? resB.command : null, "/override/codex-b");
-    assert.deepEqual(observedEnv, ["/override/codex-a", "/orig/codex", "/override/codex-b"]);
+    assert.equal(observedProbeEnvs[0]?.OAR_CODEX_BIN, "/override/codex-a");
+    assert.equal(observedProbeEnvs[1], undefined);
+    assert.equal(observedProbeEnvs[2]?.OAR_CODEX_BIN, "/override/codex-b");
     assert.equal(process.env.OAR_CODEX_BIN, "/orig/codex");
   } finally {
     if (previous === undefined) delete process.env.OAR_CODEX_BIN;
@@ -1222,4 +1241,597 @@ test("loopback callbacks never forward their payload or authentication through r
     body: { tool: "fixture", arguments: { task: "local-only" } },
   }));
   assert.equal(redirectedCalls, 0);
+});
+
+test("buildLoopxSessionOptions enforces fail-closed writeDirectory, toolScope, Claude userQuestions, and inherit semantics", async () => {
+  const codex = await loadOarRuntime("codex");
+  const claude = await loadOarRuntime("claude");
+  const dsh = await loadOarRuntime("dsh");
+
+  // 1) writeDirectory rejected on non-codex runtimes and non-enforcing permission modes.
+  for (const rt of [claude, dsh]) {
+    assert.throws(
+      () => buildLoopxSessionOptions(rt, { cwd: "/tmp/ws", permissionMode: "workspace_write", writeDirectory: "/tmp/ws/sub" }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+    );
+  }
+  for (const permissionMode of ["inherit", "unrestricted_explicit"] as const) {
+    assert.throws(
+      () => buildLoopxSessionOptions(codex, { cwd: "/tmp/ws", permissionMode, writeDirectory: "/tmp/ws/sub" }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+    );
+  }
+
+  // 2) toolScope rejected unless Claude + read_only (default allowed everywhere).
+  for (const rt of [codex, dsh]) {
+    assert.throws(
+      () => buildLoopxSessionOptions(rt, { cwd: "/tmp/ws", permissionMode: "read_only", toolScope: "read_only" }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+    );
+    const withDefault = buildLoopxSessionOptions(rt, { cwd: "/tmp/ws", permissionMode: "read_only", toolScope: "default" });
+    assert.equal(withDefault.securityBoundary.permission_enforced, true);
+  }
+  for (const permissionMode of ["workspace_write", "inherit", "unrestricted_explicit"] as const) {
+    assert.throws(
+      () => buildLoopxSessionOptions(claude, { cwd: "/tmp/ws", permissionMode, toolScope: "disabled" }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+    );
+  }
+
+  // 3) Claude userQuestions: "host" rejected whenever permissionMode !== "unrestricted_explicit".
+  for (const permissionMode of ["read_only", "workspace_write", "inherit"] as const) {
+    assert.throws(
+      () => buildLoopxSessionOptions(claude, { cwd: "/tmp/ws", permissionMode, userQuestions: "host" }),
+      (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+    );
+  }
+  const claudeQuestionsExplicit = buildLoopxSessionOptions(claude, {
+    cwd: "/tmp/ws", permissionMode: "unrestricted_explicit", userQuestions: "host",
+  });
+  assert.equal(claudeQuestionsExplicit.sessionOptions.userQuestions, "host");
+
+  // 4) permissionMode: "inherit" on Codex, Claude, and DSH.
+  const codexInherit = buildLoopxSessionOptions(codex, { cwd: "/tmp/ws", permissionMode: "inherit" });
+  assert.equal(codexInherit.sessionOptions.nativePermissions, "inherit");
+  assert.equal(codexInherit.sessionOptions.launchArgs, undefined);
+  assert.equal(codexInherit.securityBoundary.codex_sandbox_mode, null);
+  assert.equal(codexInherit.securityBoundary.native_permissions_inherited, true);
+  assert.equal(codexInherit.securityBoundary.enforcement_mechanism, "native_permissions_inherit");
+
+  const claudeInherit = buildLoopxSessionOptions(claude, { cwd: "/tmp/ws", permissionMode: "inherit" });
+  assert.equal(claudeInherit.sessionOptions.launchArgs, undefined);
+  assert.equal(claudeInherit.securityBoundary.claude_permission_mode, null);
+  assert.equal(claudeInherit.securityBoundary.yolo_overridden, false);
+  assert.equal(claudeInherit.securityBoundary.permission_enforced, false);
+
+  const dshInheritUnset = buildLoopxSessionOptions(dsh, { cwd: "/tmp/ws", permissionMode: "inherit" });
+  assert.equal(dshInheritUnset.securityBoundary.dsh_permission_mode, null);
+  assert.equal(dshInheritUnset.securityBoundary.yolo_overridden, false);
+  assert.equal(dshInheritUnset.securityBoundary.permission_enforced, false);
+
+  const dshInheritYolo = buildLoopxSessionOptions(dsh, {
+    cwd: "/tmp/ws", permissionMode: "inherit", env: { DSH_PERMISSION_MODE: "danger-full-access" },
+  });
+  assert.equal(dshInheritYolo.securityBoundary.dsh_permission_mode, "danger-full-access");
+  assert.equal(dshInheritYolo.securityBoundary.yolo_overridden, false);
+  assert.equal(dshInheritYolo.securityBoundary.permission_enforced, false);
+});
+
+test("token isolation strips LoopX/LooChat/Calli secrets in oarProcessEnvironment and direct OarSessionHub opens", async t => {
+  const prevEntries: Record<string, string | undefined> = {};
+  const secretFixtures: Record<string, string> = {
+    LOOPX_OAR_HOST_TOKEN: "secret-host-token",
+    LOOCHAT_HUB_TOKEN: "secret-loochat-hub",
+    CALLI_HUB_TOKEN: "secret-calli-hub",
+    LOOCHAT_TOKEN: "secret-loochat",
+    CALLI_TOKEN: "secret-calli",
+    LOOCHAT_OAR_CORE_TOKEN: "secret-oar-core",
+    LOOCHAT_OAR_CORE_URL: "http://127.0.0.1:9999",
+  };
+  for (const [k, v] of Object.entries(secretFixtures)) {
+    prevEntries[k] = process.env[k];
+    process.env[k] = v;
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEntries)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const masked = oarProcessEnvironment(
+    { PATH: "/usr/bin", LOOCHAT_TOKEN: "snap", LOOCHAT_OAR_CORE_FOO: "snap" },
+    { CALLI_TOKEN: "override", LOOCHAT_OAR_CORE_BAR: "override", SAFE_VAR: "ok" },
+  );
+  assert.equal(masked.SAFE_VAR, "ok");
+  assert.equal(masked.PATH, "/usr/bin");
+  for (const key of [
+    ...Object.keys(secretFixtures),
+    "LOOCHAT_OAR_CORE_FOO",
+    "LOOCHAT_OAR_CORE_BAR",
+  ]) {
+    assert.equal(masked[key], null, `${key} must be masked to null`);
+  }
+
+  let probeEnvSeen: Record<string, string | null> | undefined;
+  let sessionEnvSeen: Record<string, string | null> | undefined;
+  const fakeSession = {
+    id: "proc-secret-test",
+    placement: { kind: "isolated" },
+    capabilities: { queue: { durable: false }, attribution: "opaque" },
+    model: () => ({ seq: 0, value: "m1" }),
+    effort: () => ({ seq: 0, value: null }),
+    serviceTier: () => ({ seq: 0, value: null }),
+    status: () => ({ seq: 0, value: { kind: "idle" } }),
+    usage: () => ({ seq: 0, value: { total: null } }),
+    contextUsage: () => ({ seq: 0, value: null }),
+    graph: () => ({ root: "proc-secret-test", nodes: [] }),
+    records: () => [],
+    rawEvents: () => () => {},
+    dispose: async () => {},
+  };
+  const fakeProcessRuntime = {
+    id: "codex",
+    execution: "process",
+    installation: async (probeOpts?: { readonly env?: Record<string, string | null> }) => {
+      probeEnvSeen = probeOpts?.env;
+      return { kind: "available", via: "executable", command: "/fake/codex", version: "0.169.1" };
+    },
+    session: async (_inst: unknown, opts: { readonly env?: Record<string, string | null> }) => {
+      sessionEnvSeen = opts.env;
+      return fakeSession;
+    },
+  };
+  const hub = new OarSessionHub({ runtimeResolver: async () => fakeProcessRuntime as never });
+  t.after(() => hub.disposeAll());
+  await hub.openSession({
+    sessionKey: "direct-open-no-client-env",
+    runtimeId: "codex",
+    cwd: "/tmp",
+    permissionMode: "read_only",
+    env: { CUSTOM_OK: "1", LOOCHAT_TOKEN: "attempt-inject", LOOCHAT_OAR_CORE_EXTRA: "attempt-inject" },
+  });
+  for (const observed of [probeEnvSeen, sessionEnvSeen]) {
+    assert.ok(observed, "process runtime must always receive deny-overlay env");
+    assert.equal(observed.CUSTOM_OK, "1");
+    for (const key of [...Object.keys(secretFixtures), "LOOCHAT_OAR_CORE_EXTRA"]) {
+      assert.equal(observed[key], null, `${key} must be stripped even without clientEnvironment`);
+    }
+  }
+});
+
+test("runtime_loader fixes bottega/pi env maps and projects dynamic installation capabilities", async () => {
+  assert.equal(OAR_RUNTIME_DEFAULT_BINARY.bottega, "bottega");
+  assert.equal(OAR_RUNTIME_BIN_ENV.bottega, "OAR_BOTTEGA_BIN");
+  assert.equal(OAR_RUNTIME_BIN_ENV.pi, undefined);
+
+  const catalog = listOarRuntimeCatalog();
+  const bottega = catalog.find((entry) => entry.runtime_id === "bottega");
+  const pi = catalog.find((entry) => entry.runtime_id === "pi");
+  assert.equal(bottega?.default_binary, "bottega");
+  assert.equal(bottega?.bin_env_var, "OAR_BOTTEGA_BIN");
+  assert.equal(pi?.bin_env_var, null);
+
+  // OpenCode v2 declares manualCompaction per installation (static runtime.manualCompaction is undefined).
+  const opencode = await loadOarRuntime("opencode");
+  const v2 = projectOarCapabilities(
+    opencode,
+    { kind: "available", via: "executable", command: "/fake/opencode", version: "2.2.7" },
+    "available",
+    "2.2.7",
+    null,
+  );
+  assert.equal(v2.capabilities.manual_compaction, true);
+  const v1 = projectOarCapabilities(
+    opencode,
+    { kind: "available", via: "executable", command: "/fake/opencode", version: "1.19.5" },
+    "available",
+    "1.19.5",
+    null,
+  );
+  assert.equal(v1.capabilities.manual_compaction, false);
+
+  // Custom runtime IDs derive goals/sessionLogUpload/endTurnProcessesOnAbort purely from !refused.<opt>.
+  const customRuntime = {
+    id: "custom-next-gen",
+    execution: "process",
+    refusedSessionOptions: {},
+    sessionCapabilities: () => ({ manualCompaction: { kind: "supported", activeTurn: "reject" } }),
+  } as unknown as Parameters<typeof projectOarCapabilities>[0];
+  const customCaps = projectOarCapabilities(
+    customRuntime,
+    { kind: "available", via: "bundled" },
+    "available",
+    "1.0.0",
+    null,
+  );
+  assert.equal(customCaps.capabilities.manual_compaction, true);
+  assert.equal(customCaps.capabilities.native_goals, true);
+  assert.equal(customCaps.capabilities.session_log_upload_control, true);
+  assert.equal(customCaps.capabilities.end_turn_processes_on_abort, true);
+});
+
+test("OarSessionHub revokes MCP grant before timeout abort, eliminates double-abort, and disposes hung abort", async t => {
+  const dir = await tempDir(t, "oar-abort-timeout-");
+
+  // 1) Timeout revokes MCP grant BEFORE session.abort() fires, calls abort() ONCE, and reports interrupted_by: "timeout".
+  let abortCalls = 0;
+  let grantRevokedBeforeAbort = false;
+  let releaseAbortDrain!: () => void;
+  const abortDrainGate = new Promise<void>((resolve) => { releaseAbortDrain = resolve; });
+  let abortInvoked!: () => void;
+  const abortStarted = new Promise<void>((resolve) => { abortInvoked = resolve; });
+
+  const baseTimeoutRuntime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  let hubRef!: OarSessionHub;
+  const wrappedTimeoutRuntime = {
+    ...baseTimeoutRuntime,
+    sessionCapabilities: () => ({ steer: true, images: true, mcpTransports: ["http" as const] }),
+    session: async (...args: Parameters<typeof baseTimeoutRuntime.session>) => {
+      const real = await baseTimeoutRuntime.session(...args);
+      return new Proxy(real, {
+        get(target, prop) {
+          if (prop === "abort") {
+            return async () => {
+              abortCalls += 1;
+              const entry = (hubRef as unknown as { sessions: Map<string, { mcpBridge: LoopxControlPlaneMcpBridge | null }> })
+                .sessions.get("timeout-grant-sess");
+              grantRevokedBeforeAbort = entry?.mcpBridge?.currentGrant?.revoked === true;
+              abortInvoked();
+              await abortDrainGate;
+              return target.abort();
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  hubRef = new OarSessionHub({ runtimeResolver: async () => wrappedTimeoutRuntime as never });
+  t.after(() => hubRef.disposeAll());
+
+  await hubRef.openSession({
+    sessionKey: "timeout-grant-sess",
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "read_only",
+    attachControlPlaneMcp: true,
+  });
+  const timedPrompt = hubRef.sendPrompt({
+    sessionKey: "timeout-grant-sess",
+    input: "hang until timeout",
+    timeoutMs: 40,
+    grant: {
+      goalId: "goal-timeout",
+      turnId: "turn-timeout",
+      actorId: "worker-1",
+      allowWrite: true,
+    },
+  });
+  await abortStarted;
+  assert.equal(grantRevokedBeforeAbort, true, "MCP grant MUST be revoked before session.abort() is invoked");
+  releaseAbortDrain();
+  const timedResult = await timedPrompt;
+  assert.equal(abortCalls, 1, "timeout must call session.abort() exactly once");
+  assert.equal(timedResult.kind, "interrupted");
+  assert.equal(timedResult.interrupted_by, "timeout");
+
+  // 2) abortTurn during in-flight sendPrompt calls session.abort() ONCE (no double-abort race)
+  //    and deterministically classifies PromptRun as { kind: "interrupted", interrupted_by: "signal" }.
+  let activeAbortCalls = 0;
+  let signalTurnRunning!: () => void;
+  const turnRunning = new Promise<void>((resolve) => { signalTurnRunning = resolve; });
+  const baseSignalRuntime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      signalTurnRunning();
+      await new Promise<void>((resolve) => {
+        turn.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+  });
+  const wrappedSignalRuntime = {
+    ...baseSignalRuntime,
+    sessionCapabilities: () => ({ steer: true, images: true, mcpTransports: ["http" as const] }),
+    session: async (...args: Parameters<typeof baseSignalRuntime.session>) => {
+      const real = await baseSignalRuntime.session(...args);
+      return new Proxy(real, {
+        get(target, prop) {
+          if (prop === "abort") {
+            return async () => {
+              activeAbortCalls += 1;
+              return target.abort();
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  const signalHub = new OarSessionHub({ runtimeResolver: async () => wrappedSignalRuntime as never });
+  t.after(() => signalHub.disposeAll());
+  await signalHub.openSession({
+    sessionKey: "single-abort-sess",
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "read_only",
+    attachControlPlaneMcp: true,
+  });
+  const runningPrompt = signalHub.sendPrompt({
+    sessionKey: "single-abort-sess",
+    turnId: "turn-single-abort",
+    input: "wait for signal abort",
+    grant: { goalId: "g1", turnId: "turn-single-abort", actorId: "w1", allowWrite: true },
+  });
+  await turnRunning;
+  const abortRes = await signalHub.abortTurn("single-abort-sess", "turn-single-abort");
+  assert.equal(abortRes.grant_revoked, true);
+  assert.equal((abortRes.outcome as { kind: string }).kind, "accepted");
+  const signalPromptRes = await runningPrompt;
+  assert.equal(activeAbortCalls, 1, "abortTurn + promptAndWait must invoke session.abort() exactly once");
+  assert.equal(signalPromptRes.kind, "interrupted");
+  assert.equal(signalPromptRes.interrupted_by, "signal");
+
+  // Idle abortTurn (no sendPrompt in flight) still invokes session.abort() directly.
+  const idleAbortRes = await signalHub.abortTurn("single-abort-sess");
+  assert.equal(activeAbortCalls, 2);
+  assert.equal((idleAbortRes.outcome as { kind: string }).kind, "rejected");
+
+  // 3) Bounded post-abort grace timer calls session.dispose() when native runtime hangs on abort.
+  let disposedCount = 0;
+  let hangAbortCalls = 0;
+  const baseHangRuntime = scriptedRuntime({
+    id: "scripted",
+    turn: async () => {
+      // Intentionally ignore turn.signal to simulate a stuck runtime.
+      await sleep(10_000);
+    },
+  });
+  const wrappedHangRuntime = {
+    ...baseHangRuntime,
+    session: async (...args: Parameters<typeof baseHangRuntime.session>) => {
+      const real = await baseHangRuntime.session(...args);
+      return new Proxy(real, {
+        get(target, prop) {
+          if (prop === "abort") {
+            return async () => {
+              hangAbortCalls += 1;
+              // Acknowledge abort without ending the turn so promptAndWait stays waiting until grace dispose.
+              return { kind: "accepted" as const, requestId: "req-hang", seq: 0, request: { id: "req-hang" } };
+            };
+          }
+          if (prop === "dispose") {
+            return async () => {
+              disposedCount += 1;
+              await target.dispose();
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  const graceHub = new OarSessionHub({
+    runtimeResolver: async () => wrappedHangRuntime as never,
+    abortGraceMs: 50,
+  });
+  t.after(() => graceHub.disposeAll());
+  await graceHub.openSession({
+    sessionKey: "hung-abort-sess",
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "read_only",
+  });
+  const hungRes = await graceHub.sendPrompt({
+    sessionKey: "hung-abort-sess",
+    input: "stuck turn",
+    timeoutMs: 30,
+  });
+  assert.equal(hangAbortCalls, 1);
+  assert.ok(disposedCount >= 1, "post-abort grace timer must call session.dispose() on hung abort");
+  assert.equal(hungRes.kind, "interrupted");
+  assert.equal(hungRes.interrupted_by, "timeout");
+});
+
+test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME=1", async t => {
+  const prev = process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+  t.after(() => {
+    if (prev === undefined) delete process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+    else process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = prev;
+  });
+  const dir = await tempDir(t, "oar-scripted-gate-");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+
+  delete process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+  await assert.rejects(
+    () => hub.openSession({ runtimeId: "scripted", cwd: dir }),
+    (err: unknown) => (err as { code?: string }).code === "oar_unknown_runtime",
+  );
+
+  process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = "1";
+  const opened = await hub.openSession({
+    sessionKey: "scripted-dynamic",
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "read_only",
+    scriptedTurns: [{ text: "dynamic-ok" }],
+  });
+  assert.equal(opened.runtime_id, "scripted");
+  const res = await hub.sendPrompt({ sessionKey: "scripted-dynamic", input: "hi" });
+  assert.equal(res.text, "dynamic-ok");
+});
+
+test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
+  const dir = await tempDir(t, "oar-host-server-");
+  const infoPath = path.join(dir, "host-info.json");
+  const token = "loopx-test-host-token-9f8e7d6c5b4a";
+  const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
+  const child = spawn(
+    process.execPath,
+    [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test"],
+    {
+      env: {
+        ...process.env,
+        LOOPX_OAR_HOST_TOKEN: token,
+        LOOPX_OAR_HOST_IDLE_MS: "30000",
+        LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null) child.kill("SIGTERM");
+  });
+
+  // Wait for locator publication.
+  let info: { host: string; port: number; token: string } | null = null;
+  for (let i = 0; i < 200; i += 1) {
+    try {
+      info = JSON.parse(await readFile(infoPath, "utf8")) as { host: string; port: number; token: string };
+      break;
+    } catch {
+      await sleep(25);
+    }
+  }
+  assert.ok(info, "session_host_server did not publish locator");
+  assert.equal(info.token, token);
+
+  // 1) Wrong-length and same-length wrong tokens are rejected as unauthorized.
+  const sendOnce = (payload: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = createConnection({ host: info!.host, port: info!.port }, () => {
+        sock.write(`${JSON.stringify(payload)}\n`);
+      });
+      let buf = "";
+      sock.setEncoding("utf8");
+      sock.on("data", (chunk: string) => { buf += chunk; });
+      sock.on("end", () => resolve(JSON.parse(buf.trim()) as Record<string, unknown>));
+      sock.on("error", reject);
+    });
+
+  const shortBad = await sendOnce({ request_id: "r-short", token: "short", method: "oar.health", params: {} });
+  assert.equal(shortBad.ok, false);
+  assert.equal((shortBad.error as { code?: string }).code, "unauthorized");
+
+  const sameLenBad = await sendOnce({
+    request_id: "r-same",
+    token: `${token.slice(0, -1)}x`,
+    method: "oar.health",
+    params: {},
+  });
+  assert.equal(sameLenBad.ok, false);
+  assert.equal((sameLenBad.error as { code?: string }).code, "unauthorized");
+
+  // 2) Keep-alive socket running oar.prompt_stream receives no stray stream frames after terminal frame.
+  const keepAliveSock = createConnection({ host: info.host, port: info.port });
+  t.after(() => keepAliveSock.destroy());
+  keepAliveSock.setEncoding("utf8");
+  const frames: Record<string, unknown>[] = [];
+  let lineBuf = "";
+  let wakeWaiter: (() => void) | null = null;
+  keepAliveSock.on("data", (chunk: string) => {
+    lineBuf += chunk;
+    let nl = lineBuf.indexOf("\n");
+    while (nl >= 0) {
+      const line = lineBuf.slice(0, nl);
+      lineBuf = lineBuf.slice(nl + 1);
+      if (line.trim()) {
+        frames.push(JSON.parse(line) as Record<string, unknown>);
+        wakeWaiter?.();
+      }
+      nl = lineBuf.indexOf("\n");
+    }
+  });
+  const waitForFrame = async (predicate: (f: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
+    for (let i = 0; i < 200; i += 1) {
+      const match = frames.find(predicate);
+      if (match) return match;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { wakeWaiter = null; resolve(); }, 25);
+        wakeWaiter = () => { clearTimeout(timer); wakeWaiter = null; resolve(); };
+      });
+    }
+    throw new Error("timed out waiting for RPC frame");
+  };
+
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "open-1",
+    token,
+    keep_alive: true,
+    method: "oar.open_session",
+    params: {
+      session_key: "stream-guard-sess",
+      runtime_id: "scripted",
+      cwd: dir,
+      permission_mode: "read_only",
+      scripted_turns: [{ chunks: ["alpha", "beta"] }],
+    },
+  })}\n`);
+  const openedFrame = await waitForFrame((f) => f.request_id === "open-1" && "ok" in f);
+  assert.equal(openedFrame.ok, true);
+
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "prompt-1",
+    token,
+    keep_alive: true,
+    method: "oar.prompt_stream",
+    params: { session_key: "stream-guard-sess", input: "stream test" },
+  })}\n`);
+  const terminalFrame = await waitForFrame((f) => f.request_id === "prompt-1" && "ok" in f);
+  assert.equal(terminalFrame.ok, true);
+  const terminalIndex = frames.indexOf(terminalFrame);
+
+  // Wait past coalesceText maxHoldMs (40ms) and verify no stray stream frame arrived after terminal response.
+  await sleep(100);
+  const strayAfterTerminal = frames.slice(terminalIndex + 1).filter((f) => f.stream === true);
+  assert.deepEqual(strayAfterTerminal, []);
+
+  // 3) Verify LOOPX_OAR_HOST_TOKEN was deleted from server process.env and never reaches child executables.
+  if (process.platform !== "win32") {
+    const fakeCodexPath = path.join(dir, "fake-codex-env-check.mjs");
+    const envDumpPath = path.join(dir, "child-env.json");
+    await writeFile(
+      fakeCodexPath,
+      `#!${process.execPath}\n` +
+        `import { writeFileSync } from "node:fs";\n` +
+        `writeFileSync(${JSON.stringify(envDumpPath)}, JSON.stringify({ hasToken: "LOOPX_OAR_HOST_TOKEN" in process.env, val: process.env.LOOPX_OAR_HOST_TOKEN ?? null }));\n` +
+        `if (process.argv.includes("--version")) { console.log("codex-cli 0.169.1"); process.exit(0); }\n` +
+        `if (process.argv.includes("--help")) { console.log("Usage: codex app-server [OPTIONS]"); process.exit(0); }\n`,
+      { mode: 0o700 },
+    );
+    keepAliveSock.write(`${JSON.stringify({
+      request_id: "probe-env-1",
+      token,
+      keep_alive: true,
+      method: "oar.probe_runtime",
+      params: { runtime_id: "codex", executable_path: fakeCodexPath },
+    })}\n`);
+    const probeFrame = await waitForFrame((f) => f.request_id === "probe-env-1" && "ok" in f);
+    assert.equal(probeFrame.ok, true);
+    const childEnv = JSON.parse(await readFile(envDumpPath, "utf8")) as { hasToken: boolean; val: string | null };
+    assert.equal(childEnv.hasToken, false, "LOOPX_OAR_HOST_TOKEN must never leak into spawned probe child");
+    assert.equal(childEnv.val, null);
+  }
+
+  // Follow-up RPC on the same keep-alive socket parses cleanly.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "shutdown-1",
+    token,
+    keep_alive: false,
+    method: "oar.shutdown",
+    params: {},
+  })}\n`);
+  const shutdownFrame = await waitForFrame((f) => f.request_id === "shutdown-1" && "ok" in f);
+  assert.equal(shutdownFrame.ok, true);
 });

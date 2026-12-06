@@ -1,4 +1,4 @@
-"""Dispatch managed DSH operations to the explicitly selected transport."""
+"""Dispatch managed DSH operations to the explicitly selected native transport."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from ...hosts.dsh.native_operation import DSH_OPERATION_TRANSPORT, NativeDshOperationHost
-from .oar_operation_host import run_oar_operation_host
+from .host_binding import OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED
+from .host_failure import BuiltInHostError
 
 __all__ = [
     "DSH_OPERATION_TRANSPORT",
@@ -23,11 +24,11 @@ class OwnedDshOperationHost(NativeDshOperationHost):
             return super()._run(request, **options)
         if self.connection is not None:
             raise ValueError("an owned DSH connection cannot switch transport")
-        options.pop("operation_module", None)
-        if options.pop("cordis", None) is not None or options.pop("on_notification", None) is not None:
+        if options.get("cordis") is not None or options.get("on_notification") is not None:
             raise ValueError("custom Cordis patches and SDK callbacks require a native DSH operation module")
-        return run_oar_operation_host(
-            request, host="dsh", runtime_id=options.pop("runtime_id", "dsh"), **options,
+        raise BuiltInHostError(
+            OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED,
+            failure_kind="contract_rejected",
         )
 
 

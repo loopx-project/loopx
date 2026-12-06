@@ -1,16 +1,19 @@
 """Workbench stdio RPC owns one shared-host handle per adapter connection."""
 
+import io
 import json
 import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
-from loopx.hosts.oar_client import OarSessionClient
+from loopx.hosts import workbench_oar
+from loopx.hosts.oar_client import OarHostError, OarSessionClient
 from loopx.hosts.workbench_oar import serve
 
 OPEN = {"runtimeId": "grok", "permissionMode": "unrestricted_explicit", "env": {}}
@@ -288,3 +291,186 @@ def test_workbench_disconnect_after_host_loss_does_not_restart_it(tmp_path, monk
     finally:
         owner.close_transport()
         other.close_transport()
+
+
+def test_finally_joins_active_prompt_thread_before_close_owned_and_close_transport(client):
+    started = threading.Event()
+    order: list[str] = []
+
+    def prompt_stream(params, *, launch_guard, **kwargs):
+        with launch_guard():
+            started.set()
+        time.sleep(0.1)
+        order.append("prompt_finished")
+        return {"kind": "ended"}
+
+    client.prompt_stream.side_effect = prompt_stream
+    client.close_session.side_effect = lambda *args, **kwargs: order.append("close_owned")
+    client.close_transport.side_effect = lambda: order.append("close_transport")
+
+    with connection(client) as stream:
+        send(stream, 1, "open", **OPEN)
+        assert "result" in reply(stream, 1)
+        send(stream, 2, "prompt", input="finish")
+        assert started.wait(timeout=2)
+
+    assert order == ["prompt_finished", "close_owned", "close_transport"]
+
+
+def test_finally_bounds_prompt_thread_join_when_prompt_is_stuck(client, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    monkeypatch.setattr(workbench_oar, "_PROMPT_JOIN_TIMEOUT_SECONDS", 0.1)
+
+    def prompt_stream(params, *, launch_guard, **kwargs):
+        with launch_guard():
+            started.set()
+        release.wait(timeout=5)
+        return {"kind": "ended"}
+
+    client.prompt_stream.side_effect = prompt_stream
+    client.close_session.side_effect = lambda *args, **kwargs: (
+        order.append("close_owned"),
+        release.set(),
+    )
+    client.close_transport.side_effect = lambda: order.append("close_transport")
+
+    started_at = time.monotonic()
+    with connection(client) as stream:
+        send(stream, 1, "open", **OPEN)
+        assert "result" in reply(stream, 1)
+        send(stream, 2, "prompt", input="stuck")
+        assert started.wait(timeout=2)
+    elapsed = time.monotonic() - started_at
+
+    assert elapsed < 2.0
+    assert order == ["close_owned", "close_transport"]
+
+
+@pytest.mark.parametrize(
+    "write_error",
+    [
+        BrokenPipeError("pipe closed"),
+        OSError(9, "Bad file descriptor"),
+        ValueError("I/O operation on closed file"),
+    ],
+)
+def test_closed_stdout_errors_exit_cleanly_and_release_session(client, write_error):
+    class FailingWriter(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writes = 0
+
+        def write(self, s: str) -> int:
+            self.writes += 1
+            if self.writes >= 2:
+                raise write_error
+            return super().write(s)
+
+    client.prompt_stream.side_effect = lambda params, *, launch_guard, on_event, **kwargs: (
+        launch_guard().__enter__(),
+        on_event({"kind": "text_delta", "delta": "hi"}),
+        {"kind": "ended"},
+    )[-1]
+    reader = io.StringIO(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "open", "params": OPEN})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "prompt", "params": {"input": "hi"}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 3, "method": "unknown", "params": {}})
+        + "\n"
+    )
+    writer = FailingWriter()
+    serve(client, reader, writer)
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
+    client.close_transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "telemetry_effect",
+    [
+        {"session_key": "owned-handle", "exited": True, "status": {"kind": "idle"}},
+        {"session_key": "owned-handle", "status": {"kind": "idle", "released": True}},
+        {"session_key": "owned-handle", "status": {"kind": "closed"}},
+        {"session_key": "owned-handle", "status": {"kind": "released"}},
+        {"session_key": "owned-handle", "status": "closed"},
+        {"session_key": "owned-handle", "status": "released"},
+        OarHostError("oar_session_not_found", "Session missing"),
+    ],
+)
+def test_inactive_or_missing_session_status_returns_null_observation(client, telemetry_effect):
+    if isinstance(telemetry_effect, Exception):
+        client.session_telemetry.side_effect = telemetry_effect
+    else:
+        client.session_telemetry.return_value = telemetry_effect
+    with connection(client) as stream:
+        send(stream, 1, "open", **OPEN)
+        assert "result" in reply(stream, 1)
+        send(stream, 2, "status")
+        frame = reply(stream, 2)
+        assert "error" not in frame
+        assert frame["result"] is None
+
+
+def test_workbench_cli_uses_oar_node_probe_and_typescript_flags(monkeypatch):
+    from loopx.cli_commands import workbench as workbench_cli
+    from loopx.control_plane.runtime.node_probe import (
+        OAR_MIN_NODE,
+        NodeProbe,
+        NodeProbeOutcome,
+    )
+
+    captured_cmd: list[str] = []
+    printed: list[dict] = []
+
+    monkeypatch.setattr(
+        workbench_cli,
+        "probe_oar_node",
+        lambda: NodeProbe(NodeProbeOutcome.READY, "/opt/node24/bin/node", "24.21.0", min_version=OAR_MIN_NODE),
+    )
+    monkeypatch.setattr(
+        workbench_cli,
+        "node_typescript_flags",
+        lambda: ("--liftoff-only", "--no-wasm-tier-up", "--no-wasm-dynamic-tiering"),
+    )
+
+    def fake_run(cmd, **kwargs):
+        captured_cmd[:] = cmd
+        return SimpleNamespace(stdout=json.dumps({"ok": True, "state": "stopped"}), returncode=0)
+
+    monkeypatch.setattr(workbench_cli.subprocess, "run", fake_run)
+    args = SimpleNamespace(workbench_action="status", state_dir="/tmp/wb")
+    code = workbench_cli.handle_workbench_command(
+        args,
+        print_payload=lambda payload, fmt, renderer: printed.append(payload),
+        output_format=lambda _args: "json",
+    )
+    assert code == 0
+    assert printed == [{"ok": True, "state": "stopped"}]
+    assert captured_cmd[:6] == [
+        "/opt/node24/bin/node",
+        "--no-warnings",
+        "--experimental-strip-types",
+        "--liftoff-only",
+        "--no-wasm-tier-up",
+        "--no-wasm-dynamic-tiering",
+    ]
+    assert captured_cmd[6].endswith("loopx/control_plane/runtime/workbench.ts")
+
+    # Below 24.21.0 fails closed via probe_oar_node without launching Node.
+    printed.clear()
+    captured_cmd.clear()
+    monkeypatch.setattr(
+        workbench_cli,
+        "probe_oar_node",
+        lambda: NodeProbe(NodeProbeOutcome.UNSUPPORTED, "/opt/node22/bin/node", "22.22.3", min_version=OAR_MIN_NODE),
+    )
+    code = workbench_cli.handle_workbench_command(
+        args,
+        print_payload=lambda payload, fmt, renderer: printed.append(payload),
+        output_format=lambda _args: "json",
+    )
+    assert code == 1
+    assert captured_cmd == []
+    assert "24.21.0" in printed[0]["error"]

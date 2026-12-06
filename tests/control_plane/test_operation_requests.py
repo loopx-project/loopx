@@ -6,13 +6,9 @@ import json
 
 import pytest
 
-from urllib import error as urlerror
-from urllib import request as urlrequest
-
 from examples import operation_action_fixtures as fixtures
 from loopx.control_plane.turn_driver.managed_operation_host import operation_tool_handler
 from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
-from loopx.control_plane.turn_driver.oar_operation_host import _LoopbackOperationCallbackServer
 from loopx.control_plane.turn_driver.operation_requests import (
     OperationRequestSource, operation_request_source,
 )
@@ -150,50 +146,6 @@ def test_unconfigured_handler_preserves_inline_context_and_prepare(tmp_path):
     assert handler("loopx_operation", {"action": "prepare", "request": {"ref": bound.ref}}, native)["ok"] is False
     assert handler("loopx_operation", {"action": "prepare", "request": intent()}, native)["ok"] is True
     assert len(store.list()) == 1
-
-
-def test_oar_loopback_callback_enforces_token_and_short_ref_resolution(tmp_path, monkeypatch):
-    store, _, bound, handler, _, *_ = setup(tmp_path)
-    resolved = []
-    original = type(bound).resolve
-
-    def observe(self, value):
-        resolved.append(value)
-        return original(self, value)
-
-    monkeypatch.setattr(type(bound), "resolve", observe)
-    args = {"action": "prepare", "request": {"ref": bound.ref}}
-
-    def post(url: str, body: dict, header_value: str) -> dict:
-        req = urlrequest.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"content-type": "application/json", "x-loopx-callback-token": header_value},
-            method="POST",
-        )
-        with urlrequest.urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    with _LoopbackOperationCallbackServer(handler) as callback:
-        callback.set_native_context(thread_id="owned-dsh", host_turn_id="oar-turn-1")
-        with pytest.raises(urlerror.HTTPError) as forbidden:
-            post(callback.url, {"tool": "loopx_operation", "arguments": args}, "wrong-nonce")
-        assert forbidden.value.code == 403
-        assert resolved == [] and store.list() == []
-
-        wrong = post(
-            callback.url,
-            {"tool": "loopx_operation", "arguments": {"action": "prepare", "request": {"ref": "changed"}}},
-            callback.callback_auth,
-        )
-        assert wrong["ok"] is False and store.list() == []
-
-        first = post(callback.url, {"tool": "loopx_operation", "arguments": args}, callback.callback_auth)
-        assert first["ok"] and len(resolved) == 2  # wrong + valid attempt
-        # Replay after a lost reply reuses canonical idempotency without duplicating proposals.
-        second = post(callback.url, {"tool": "loopx_operation", "arguments": args}, callback.callback_auth)
-        assert second["proposal"]["proposal_id"] == first["proposal"]["proposal_id"]
-        assert len(store.list()) == 1
 
 
 @pytest.mark.parametrize("raw", [b'[]', b'{"action_kind":"operation.execute"} }',
@@ -377,75 +329,3 @@ def test_oar_session_resumes_only_its_recorded_operation_transport(tmp_path, hos
     assert selected.binding["session_id"] == "owned-session"
     with pytest.raises(ValueError, match="profile changed"):
         select_managed_operation_session(tmp_path, transport=other, **options)
-
-
-@pytest.mark.parametrize("returned_id", ["replacement-session", None])
-def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, returned_id):
-    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
-
-    class Client:
-        native_id = "original-session"
-
-        def __init__(self):
-            self.prompts = []
-            self.closed = []
-
-        def open_session(self, params):
-            if self.prompts:
-                assert params["resume"] == "original-session"
-            return {"session_key": "fixture-key", "native_session_id": self.native_id}
-
-        def prompt(self, params, *, timeout):
-            assert params["grant"]["allowWrite"] is False
-            self.prompts.append(params["sessionKey"])
-            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "{}"}
-
-        def close_session(self, key):
-            self.closed.append(key)
-
-    service, store = fixtures.service(tmp_path)
-    client = Client()
-    request = _managed_operation_turn_request()
-    options = dict(host="dsh", runtime_id="scripted", runtime_root=store.root.parent.parent,
-                   registry_path=service.registry_path, project=tmp_path / "project",
-                   dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
-                   model="fixture-model", reasoning_effort="high", oar_client=client, sandbox="workspace-write")
-    run_oar_operation_host(request, **options)
-    request["session"]["action"] = "resume"
-    client.native_id = returned_id
-    with pytest.raises(ValueError, match="selected native operation session"):
-        run_oar_operation_host(request, **options)
-    assert client.prompts == ["fixture-key"]
-    assert client.closed == ["fixture-key", "fixture-key"]
-
-
-@pytest.mark.parametrize("host", ["dsh", "codex-cli"])
-def test_oar_closes_opened_session_when_another_writer_wins_initialization(tmp_path, host):
-    from unittest.mock import Mock
-
-    from loopx.control_plane.turn_driver.codex_sessions import _lineage, load_codex_cli_session
-    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
-    from loopx.hosts.oar_client import OarSessionClient
-
-    service, store = fixtures.service(tmp_path)
-    runtime = store.root.parent.parent
-    request = _managed_operation_turn_request()
-    lineage = _lineage(request)
-    client = Mock(spec=OarSessionClient)
-
-    def open_then_replace(params):
-        _store_codex_cli_session(runtime, lineage=lineage, host=host, session_id="winner")
-        return {"session_key": "owned-handle", "native_session_id": "new-session"}
-
-    client.open_session.side_effect = open_then_replace
-    with pytest.raises(ValueError, match="binding changed during"):
-        run_oar_operation_host(
-            request, host=host, runtime_id="scripted" if host == "dsh" else "codex",
-            runtime_root=runtime, registry_path=service.registry_path, project=tmp_path,
-            dsh_home=tmp_path / "dsh", max_tokens=256, provider="fixture-provider",
-            model="fixture-model", reasoning_effort="high", oar_client=client,
-        )
-
-    client.close_session.assert_called_once_with("owned-handle")
-    client.prompt.assert_not_called()
-    assert load_codex_cli_session(runtime, lineage=lineage, host=host)["session_id"] == "winner"

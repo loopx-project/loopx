@@ -23,7 +23,7 @@ async function tempDir(t: test.TestContext, prefix = "oar-sqlite-"): Promise<str
   return dir;
 }
 
-test("OarSessionSqliteStore persists sessions, records, steering reservations, and dual-reads legacy JSONL", async (t) => {
+test("OarSessionSqliteStore persists sessions, records, tolerates legacy steering tables, and dual-reads legacy JSONL", async (t) => {
   const dir = await tempDir(t);
   const dbPath = path.join(dir, "state", "sessions.sqlite");
   const legacyDir = path.join(dir, "legacy-chat-sessions");
@@ -54,22 +54,28 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
     body: { type: "test/event", text: "persisted hello" },
   } as never);
 
-  const resId = store.createSteeringReservation({
-    sessionKey: "sess-wal-1",
-    inputId: "in-1",
-    expectedTurnId: "turn-1",
-  });
-  store.settleSteeringReservation(resId, "steered");
-  const reservations = store.listSteeringReservations("sess-wal-1");
-  assert.equal(reservations.length, 1);
-  assert.equal(reservations[0]?.status, "steered");
-  assert.ok(typeof reservations[0]?.settled_at_ms === "number");
-
   store.markSessionClosed("sess-wal-1");
   const persisted = store.getSession("sess-wal-1");
   assert.ok(persisted);
   assert.equal(persisted.status, "closed");
   assert.equal(persisted.model, "gpt-5.4");
+
+  // Opening an existing DB that still has a legacy oar_steering_reservations table must succeed cleanly.
+  store.close();
+  const legacyTableDb = new DatabaseSync(dbPath);
+  try {
+    legacyTableDb.exec(`
+      CREATE TABLE IF NOT EXISTS oar_steering_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+    `);
+  } finally {
+    legacyTableDb.close();
+  }
+  assert.equal(store.getSession("sess-wal-1")?.status, "closed");
 
   const readBack = store.readRecords("sess-wal-1");
   assert.equal(readBack.lastSeq, 0);
@@ -180,7 +186,7 @@ test("OarSessionSqliteStore persists sessions, records, steering reservations, a
   );
 });
 
-test("OarSessionHub persists records and steering reservations to sessions.sqlite and supports cold readback", async (t) => {
+test("OarSessionHub persists records to sessions.sqlite and supports cold readback", async (t) => {
   const dir = await tempDir(t);
   const dbPath = path.join(dir, "sessions.sqlite");
   const store1 = new OarSessionSqliteStore(dbPath);
@@ -212,11 +218,8 @@ test("OarSessionHub persists records and steering reservations to sessions.sqlit
     assert.equal(promptRes.kind, "ended");
     assert.equal((promptRes.outcome as Record<string, unknown>).kind, "completed");
 
-    // Steering on idle scripted session queues or rejects cleanly and records reservation.
+    // Steering on idle scripted session queues or rejects cleanly without writing dead reservation rows.
     await hub1.steerOrQueue({ sessionKey: "persist-1", input: "queued followup" }).catch(() => {});
-    const reservations = store1.listSteeringReservations("persist-1");
-    assert.equal(reservations.length, 1);
-    assert.notEqual(reservations[0]?.status, "pending");
 
     await hub1.closeSession("persist-1");
   } finally {
@@ -321,7 +324,7 @@ test("cold projections include records beyond the first 2,000 while the response
   }
 });
 
-test("steering reports the native delivery even when its reservation stays pending", async t => {
+test("steering reports the native delivery directly without reservation table writes", async t => {
   const dir = await tempDir(t);
   const store = new OarSessionSqliteStore(path.join(dir, "sessions.sqlite"));
   let signalActive!: () => void;
@@ -339,7 +342,6 @@ test("steering reports the native delivery even when its reservation stays pendi
   await hub.openSession({ sessionKey, runtimeId: runtime.id, cwd: dir });
   const prompt = hub.sendPrompt({ sessionKey, turnId: "turn", input: "start" });
   await active;
-  const settlement = t.mock.method(store, "settleSteeringReservation", () => { throw new Error("store busy"); });
   try {
     for (const [input, requireSteer] of [["one", true], ["two", false]] as const) {
       const response = await hub.steerOrQueue({ sessionKey, input, requireSteer, expectedTurnId: "turn" });
@@ -349,8 +351,9 @@ test("steering reports the native delivery even when its reservation stays pendi
     release();
   }
   assert.equal((await prompt).text, "one two");
-  assert.deepEqual(settlement.mock.calls.map(call => call.arguments[1]), ["steered", "steered"]);
-  assert.deepEqual(store.listSteeringReservations(sessionKey).map(row => row.status), ["pending", "pending"]);
+  const liveConversationOnly = hub.readRecords({ sessionKey, includeConversation: true });
+  assert.ok(liveConversationOnly.conversation);
+  assert.equal("view" in liveConversationOnly, false);
 });
 
 test("LoopxControlPlaneMcpBridge enforces write grants and commits claim, task lease, and terminal settlement in-process", async (t) => {

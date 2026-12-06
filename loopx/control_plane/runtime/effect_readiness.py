@@ -103,7 +103,7 @@ def sqlite_restart_recommendation(
         "The managed Effect runtime serving this revision runs Node "
         f"{identity.get('node_version')} with SQLite "
         f"{identity.get('sqlite_version')}, which lacks the WAL-reset fix. "
-        f"Install the qualified Node {MINIMUM_NODE_VERSION_TEXT}+ runtime and run "
+        f"Install the qualified Node {MINIMUM_NODE_VERSION_TEXT} runtime and run "
         "`loopx doctor --restart-runtime` so the next request starts a new "
         "runtime; the SQLite authority lane stays unavailable until then."
     )

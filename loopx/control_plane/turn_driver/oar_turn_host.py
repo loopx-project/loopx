@@ -16,12 +16,16 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import threading
 from typing import Any
 
 from ...hosts.capabilities import NativeSessionFile
 from ...hosts.oar_deadline import OarTurnDeadline
-from ...hosts.oar_client import OarHostError, OarSessionClient, default_oar_client
+from ...hosts.oar_client import (
+    OarHostError,
+    OarSessionClient,
+    default_oar_client,
+    run_guarded_oar_turn,
+)
 from ..quota.turn_envelope import turn_host_lineage
 from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -246,64 +250,52 @@ def run_oar_turn_host(
         else:
             goal_admission.accept_result(commit)
 
-    stop_watch = threading.Event()
-    admission_error: list[BaseException] = []
-
-    def _watch_admission() -> None:
-        while not stop_watch.wait(_RUNNING_GOAL_CHECK_SECONDS):
-            if goal_admission is None:
-                return
-            try:
-                goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_running")
-            except BaseException as exc:  # noqa: BLE001
-                admission_error.append(exc)
-                try:
-                    client.abort(session_key)
-                except Exception:
-                    pass
-                return
-
-    watcher: threading.Thread | None = None
-    if goal_admission is not None:
-        watcher = threading.Thread(
-            target=_watch_admission,
-            name=f"loopx-oar-turn-{resolved_runtime}-watch",
-            daemon=True,
-        )
-        watcher.start()
+    check_running_cb: Callable[[], None] | None = (
+        (lambda: goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_running"))
+        if goal_admission is not None
+        else None
+    )
 
     try:
         if resume_id and native_session_id != resume_id:
             raise BuiltInHostError("OAR did not resume the selected native session", failure_kind="contract_rejected")
         store_session(native_session_id)
         prompt: dict[str, object] = {"sessionKey": session_key, "input": prompt_text}
-        prompt_result = client.prompt_stream(
-            (lambda: deadline.prompt_params(prompt)) if timeout_seconds is not None else prompt,
-            timeout=deadline.remaining(),
-            launch_guard=launch_ctx if goal_admission is not None else None,
-        )
-        deadline.remaining()
+        if isinstance(client, OarSessionClient):
+            prompt_result = client.run_guarded_turn(
+                session_key,
+                prompt,
+                deadline=deadline,
+                launch_guard=launch_ctx if goal_admission is not None else None,
+                check_running=check_running_cb,
+                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
+            )
+        else:
+            prompt_result = run_guarded_oar_turn(
+                client,
+                session_key,
+                prompt,
+                deadline=deadline,
+                launch_guard=launch_ctx if goal_admission is not None else None,
+                check_running=check_running_cb,
+                check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+                watcher_name=f"loopx-oar-turn-{resolved_runtime}-watch",
+            )
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
-        if admission_error:
-            raise admission_error[0] from exc
         raise BuiltInHostError(
             f"OAR runtime '{resolved_runtime}' turn failed: {exc}",
             failure_kind=exc.failure_kind or "unknown",
             native_session_id=(native_session_id or None) if exc.failure_kind == "executor_timeout" else None,
         ) from exc
     finally:
-        stop_watch.set()
-        if watcher is not None:
-            watcher.join(timeout=2.0)
         try:
             deadline.close(client, session_key)
         except Exception:
             pass
 
-    if admission_error:
-        raise admission_error[0]
     if goal_admission is not None:
         goal_admission.require_running(operation=f"oar_{resolved_runtime}_turn_complete")
 

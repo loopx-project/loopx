@@ -2,6 +2,8 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,24 +88,24 @@ def test_operation_preflight_uses_one_checked_source_before_native_boundary(
             return codex_operation_host.run_codex_operation_host(
                 request, **options, codex_bin=str(executable), timeout_seconds=5)
     else:
-        from loopx.control_plane.turn_driver import oar_operation_host
+        from loopx.hosts.dsh import native_operation
 
-        monkeypatch.setattr(oar_operation_host, "default_oar_client", native_boundary)
+        monkeypatch.setitem(
+            sys.modules,
+            "deepseek_harness",
+            SimpleNamespace(DeepSeekHarness=native_boundary, DeepSeekHarnessConfig=native_boundary),
+        )
+        monkeypatch.setattr(native_operation, "_sdk_runtime_pin", native_boundary)
 
         def run():
             return dsh_operation_host.run_dsh_operation_host(
                 request, **options, dsh_home=tmp_path / 'dsh-home',
-                operation_module=None, provider='fixture-provider', max_tokens=128)
+                operation_module=executable, provider='fixture-provider', max_tokens=128)
 
     if state == 'valid':
-        if host == "dsh":
-            with pytest.raises(RuntimeError, match="oar_dsh_output_token_limit_unsupported"):
-                run()
-            assert native == []
-        else:
-            with pytest.raises(PreflightObserved):
-                run()
-            assert native == [True]
+        with pytest.raises(PreflightObserved):
+            run()
+        assert native == [True]
         assert [operation for operation, _ in calls] == ['host_dispatch_context']
         assert calls[0][1]['include_session_lineage'] is True
     else:
@@ -147,62 +149,20 @@ def test_codex_operation_rechecks_source_after_native_initialization(
     assert not prompt.exists()  # The fresh post-start check precedes turn/start.
 
 
-@pytest.mark.parametrize('wire', [False, True], ids=['executor', 'complete-wire'])
-def test_complete_dsh_operation_preflight_reaches_real_oar_mcp_context_and_result(
-    complete_host_request, tmp_path, monkeypatch, wire,
+def test_dsh_operation_host_rejects_omitted_operation_module_without_oar(
+    complete_host_request, tmp_path,
 ):
-    from loopx.control_plane.quota import turn_envelope
-    from loopx.control_plane.turn_driver.codex_sessions import _lineage, load_codex_cli_session
-    from loopx.hosts.oar_client import OarSessionClient
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
 
     internal, source = complete_host_request
-    request = complete_host_input(internal) if wire else deepcopy(internal)
-    before = deepcopy(request)
-    lineage = _lineage(request)
-    projections = []
-    projection = turn_envelope.effect_runtime_projection_result
-
-    def observe(method, arguments, **kwargs):
-        if arguments.get('operation') in {'host_dispatch_context', 'complete_host_lineage'}:
-            projections.append(arguments['operation'])
-        return projection(method, arguments, **kwargs)
-
-    monkeypatch.setattr(turn_envelope, 'effect_runtime_projection_result', observe)
     options, _executable = _options(tmp_path, source)
-    options.update(model='fixture-model', reasoning_effort='high')
-    client = OarSessionClient(
-        runtime_dir=tmp_path / 'oar-host',
-        idle_ms=30_000,
-        allow_scripted_runtime=True,
-    )
-    answer = json.dumps({
-        'result_kind': 'wait',
-        'classification': 'complete_source_context_observed',
-        'summary': 'OAR MCP context read; no domain effect',
-    })
-    try:
-        result = dsh_operation_host.run_dsh_operation_host(
-            request,
+    with pytest.raises(BuiltInHostError, match="oar_dsh_output_token_limit_unsupported") as exc_info:
+        dsh_operation_host.run_dsh_operation_host(
+            deepcopy(internal),
             **options,
-            dsh_home=tmp_path / 'oar-dsh-home',
-            provider='deepseek-official',
-            max_tokens=1024,
-            timeout_seconds=60,
-            runtime_id='scripted',
-            oar_client=client,
-            scripted_turns=[{
-                'mcpCall': {'name': 'loopx_operation', 'arguments': {'action': 'context'}},
-                'text': '\n' + answer,
-            }],
+            dsh_home=tmp_path / 'dsh-home',
+            operation_module=None,
+            provider='fixture-provider',
+            max_tokens=128,
         )
-        assert result['result_kind'] == 'wait' and result['turn_key'] == request['turn_key']
-        binding = load_codex_cli_session(options['runtime_root'], lineage=lineage, host='dsh')
-        assert binding is not None and binding['session_id']
-        assert projections == ['host_dispatch_context']
-        assert request == before
-    finally:
-        try:
-            client.shutdown()
-        except Exception:
-            pass
-        client.close_transport()
+    assert exc_info.value.failure_kind == "contract_rejected"

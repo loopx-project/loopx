@@ -112,6 +112,7 @@ export const OAR_RUNTIME_DEFAULT_BINARY: Readonly<Partial<Record<OarBuiltinRunti
   grok: "grok",
   codebuddy: "codebuddy",
   qoder: "qodercli",
+  bottega: "bottega",
 };
 
 /** Environment variable each OAR runtime uses to locate an explicit executable override. */
@@ -119,7 +120,6 @@ export const OAR_RUNTIME_BIN_ENV: Readonly<Partial<Record<OarBuiltinRuntimeId, s
   codex: "OAR_CODEX_BIN",
   claude: "OAR_CLAUDE_BIN",
   dsh: "OAR_DSH_BIN",
-  pi: "OAR_PI_BIN",
   opencode: "OAR_OPENCODE_BIN",
   antigravity: "OAR_ANTIGRAVITY_BIN",
   kimi: "OAR_KIMI_BIN",
@@ -129,34 +129,12 @@ export const OAR_RUNTIME_BIN_ENV: Readonly<Partial<Record<OarBuiltinRuntimeId, s
   grok: "OAR_GROK_BIN",
   codebuddy: "OAR_CODEBUDDY_BIN",
   qoder: "OAR_QODER_BIN",
+  bottega: "OAR_BOTTEGA_BIN",
 };
 
 const runtimeCache = new Map<OarBuiltinRuntimeId, Promise<Runtime>>();
 let registeredPiDurableOptions: PiDurableRuntimeOptions | null = null;
 let registeredPiDurableFactory: ((options: PiDurableRuntimeOptions) => Runtime) | null = null;
-const installationQueues = new Map<string, Promise<void>>();
-
-async function serializeRuntimeInstallation<T>(
-  lockKey: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const prev = installationQueues.get(lockKey) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = prev.then(() => gate);
-  installationQueues.set(lockKey, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (installationQueues.get(lockKey) === tail) {
-      installationQueues.delete(lockKey);
-    }
-  }
-}
 
 export function resolveOarRuntimeId(raw: string): OarBuiltinRuntimeId | null {
   const normalized = raw.trim().toLowerCase();
@@ -383,25 +361,57 @@ export function loadedOarRuntimeIds(): readonly OarBuiltinRuntimeId[] {
 
 export type OarEnvironment = Readonly<Record<string, string | null>>;
 
-/** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot. */
-export function oarProcessEnvironment(snapshot: OarEnvironment, overrides?: OarEnvironment): OarEnvironment {
-  return {
-    ...Object.fromEntries(Object.keys(process.env).map(key => [key, null])),
-    ...snapshot,
-    ...overrides,
+const STRIPPED_OAR_SECRET_KEYS = new Set<string>([
+  "LOOPX_OAR_HOST_TOKEN",
+  "LOOCHAT_HUB_TOKEN",
+  "CALLI_HUB_TOKEN",
+  "LOOCHAT_TOKEN",
+  "CALLI_TOKEN",
+]);
+const STRIPPED_OAR_SECRET_PREFIX = "LOOCHAT_OAR_CORE_";
+
+function isStrippedOarSecretKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return STRIPPED_OAR_SECRET_KEYS.has(upper) || upper.startsWith(STRIPPED_OAR_SECRET_PREFIX);
+}
+
+/** Build an env deny-overlay masking LoopX/LooChat/Calli bearer secrets from child processes. */
+export function oarSecretDenyOverlay(
+  ...sources: readonly (Readonly<Record<string, string | null | undefined>> | undefined)[]
+): Record<string, null> {
+  const denied: Record<string, null> = {
     LOOPX_OAR_HOST_TOKEN: null,
     LOOCHAT_HUB_TOKEN: null,
     CALLI_HUB_TOKEN: null,
+    LOOCHAT_TOKEN: null,
+    CALLI_TOKEN: null,
+  };
+  for (const source of [process.env, ...sources]) {
+    if (!source) continue;
+    for (const key of Object.keys(source)) {
+      if (isStrippedOarSecretKey(key)) {
+        denied[key] = null;
+      }
+    }
+  }
+  return denied;
+}
+
+/** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot. */
+export function oarProcessEnvironment(snapshot: OarEnvironment, overrides?: OarEnvironment): OarEnvironment {
+  return {
+    ...Object.fromEntries(Object.keys(process.env).map((key) => [key, null])),
+    ...snapshot,
+    ...overrides,
+    ...oarSecretDenyOverlay(snapshot, overrides),
   };
 }
 
 /**
  * Resolve an OAR runtime installation, optionally honoring a caller-specified
- * explicit executable path via that runtime's `OAR_*_BIN` environment hook.
- *
- * All installation probes for a given runtime (both override and default
- * lookups) are serialized per runtime env key so concurrent callers never
- * observe or corrupt each other's temporary `process.env[OAR_*_BIN]` state.
+ * explicit executable path via that runtime's `OAR_*_BIN` environment hook
+ * passed directly through OAR's per-probe `env` overlay (never mutating
+ * `process.env`).
  */
 export async function resolveRuntimeInstallation(
   runtime: Runtime,
@@ -414,24 +424,11 @@ export async function resolveRuntimeInstallation(
   }
   const trimmed = executablePath?.trim();
   const envVar = OAR_RUNTIME_BIN_ENV[runtime.id as OarBuiltinRuntimeId];
-  if (env !== undefined) {
-    // A managed account must keep its own PATH and use exactly the binary it discovered.
-    return await probe({ env: trimmed && envVar ? { ...env, [envVar]: trimmed } : env });
-  }
-  const lockKey = envVar ?? runtime.id;
-  return serializeRuntimeInstallation(lockKey, async () => {
-    if (!trimmed || !envVar) {
-      return await probe();
-    }
-    const previous = process.env[envVar];
-    process.env[envVar] = trimmed;
-    try {
-      return await probe();
-    } finally {
-      if (previous === undefined) delete process.env[envVar];
-      else process.env[envVar] = previous;
-    }
-  });
+  const probeEnv: OarEnvironment | undefined =
+    env !== undefined || (trimmed && envVar)
+      ? { ...(env ?? {}), ...(trimmed && envVar ? { [envVar]: trimmed } : {}) }
+      : undefined;
+  return await (probeEnv !== undefined ? probe({ env: probeEnv }) : probe());
 }
 
 export interface LoopxOarRuntimeCapabilityProjection {
@@ -510,12 +507,11 @@ export function projectOarCapabilities(
       mcp_transports: mcpTransports,
       http_mcp_with_headers: httpMcpWithHeaders,
       stop_task: caps.stopTask === true,
-      manual_compaction: runtime.manualCompaction?.kind === "supported",
-      native_goals: !refused.goals && (runtime.id === "codex" || runtime.id === "dsh"),
+      manual_compaction: (caps.manualCompaction ?? runtime.manualCompaction)?.kind === "supported",
+      native_goals: !refused.goals,
       end_turn_processes_on_abort:
-        process.platform !== "win32" &&
         !refused.endTurnProcessesOnAbort &&
-        (runtime.id === "codex" || runtime.id === "grok"),
+        !(process.platform === "win32" && runtime.id === "codex"),
       user_questions: !refused.userQuestions,
       output_schema: !refused.outputSchema,
       fork: !refused.fork,
@@ -541,8 +537,11 @@ export async function probeOarRuntime(
   const runtime = typeof runtimeOrId === "string"
     ? await loadOarRuntime(runtimeOrId, options.clientEnvironment)
     : runtimeOrId;
-  const env = runtime.execution === "process" && options.clientEnvironment
-    ? oarProcessEnvironment(options.clientEnvironment) : undefined;
+  const env = runtime.execution === "process"
+    ? options.clientEnvironment
+      ? oarProcessEnvironment(options.clientEnvironment)
+      : oarSecretDenyOverlay()
+    : undefined;
   const inst = await resolveRuntimeInstallation(runtime, options.executablePath, env);
 
   if (inst.kind !== "available") {

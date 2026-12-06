@@ -7,7 +7,7 @@ coherent HTML/JavaScript/CSS set. Do not concatenate competing HTML entrypoints 
 asset-retention manifests when resolving an older PR.
 
 The source launcher (`bash scripts/dashboard-dev.sh`, also used by source-mode
-`loopx dashboard`) needs Node.js 24.21.0 or newer for the control plane, even
+`loopx dashboard`) needs Node.js 22.22.3 or newer for the control plane, even
 when an older Node can run Vite. It uses the runtime's existing version rule,
 tries compatible installed NVM candidates, and rejects unsupported runtimes
 before installing frontend dependencies. For a UI-only preview, run

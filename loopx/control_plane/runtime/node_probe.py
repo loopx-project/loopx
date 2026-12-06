@@ -15,8 +15,12 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 
-MINIMUM_NODE_VERSION = (24, 21, 0)
-MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in MINIMUM_NODE_VERSION)
+EFFECT_MIN_NODE = (22, 22, 3)
+EFFECT_MIN_NODE_TEXT = ".".join(str(part) for part in EFFECT_MIN_NODE)
+OAR_MIN_NODE = (24, 21, 0)
+OAR_MIN_NODE_TEXT = ".".join(str(part) for part in OAR_MIN_NODE)
+MINIMUM_NODE_VERSION = EFFECT_MIN_NODE
+MINIMUM_NODE_VERSION_TEXT = EFFECT_MIN_NODE_TEXT
 STARTUP_READY_TIMEOUT_SECONDS = 15.0
 _LINUX_X86_MACHINES = frozenset({"x86_64", "amd64"})
 _LINUX_X86_TYPESCRIPT_V8_FLAGS = (
@@ -30,6 +34,32 @@ HOST_PERMISSION_RECOMMENDATION = (
     "authority or spend until the guard succeeds"
 )
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.*?))?(?:\+.*)?$")
+
+
+def _version_text(version: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def _runtime_label(min_version: tuple[int, int, int]) -> str:
+    if min_version == EFFECT_MIN_NODE:
+        return "LoopX Effect runtime"
+    if min_version == OAR_MIN_NODE:
+        return "LoopX OAR runtime"
+    return "LoopX runtime"
+
+
+def is_supported_node_version(
+    version_text: str,
+    *,
+    min_version: tuple[int, int, int] = MINIMUM_NODE_VERSION,
+) -> bool:
+    """Return whether a version string satisfies ``min_version`` under SemVer precedence."""
+    match = _VERSION_RE.fullmatch(version_text.strip())
+    if match is None:
+        return False
+    version = tuple(int(part) for part in match.groups()[:3])
+    prerelease = match.group(4)
+    return not (version < min_version or (version == min_version and prerelease is not None))
 
 
 class NodeProbeOutcome(StrEnum):
@@ -80,7 +110,16 @@ _REMEDIATION = {
 }
 
 
-def node_probe_remediation(diagnostic_code: str) -> str | None:
+def node_probe_remediation(
+    diagnostic_code: str,
+    *,
+    min_version: tuple[int, int, int] = MINIMUM_NODE_VERSION,
+) -> str | None:
+    if diagnostic_code == "node_unavailable":
+        return (
+            f"Install or activate Node.js {_version_text(min_version)} or newer "
+            "on PATH, then run `loopx doctor --deep`."
+        )
     return _REMEDIATION.get(diagnostic_code)
 
 
@@ -89,6 +128,7 @@ class NodeProbe:
     outcome: NodeProbeOutcome
     executable: str | None = None
     version: str | None = None
+    min_version: tuple[int, int, int] = MINIMUM_NODE_VERSION
 
     @property
     def ready(self) -> bool:
@@ -107,11 +147,33 @@ class NodeProbe:
 
     @property
     def failure_message(self) -> str:
+        if self.outcome is NodeProbeOutcome.MISSING:
+            return (
+                f"{_runtime_label(self.min_version)} requires Node.js "
+                f"{_version_text(self.min_version)} or newer on PATH "
+                "or in the current Python environment's scripts directory"
+            )
+        if self.outcome is NodeProbeOutcome.UNSUPPORTED:
+            return (
+                f"{_runtime_label(self.min_version)} requires Node.js "
+                f"{_version_text(self.min_version)} or newer"
+            )
         return _FAILURES[self.outcome][1]
 
     @property
     def recommended_action(self) -> str | None:
-        return node_probe_remediation(self.diagnostic_code or "")
+        return node_probe_remediation(self.diagnostic_code or "", min_version=self.min_version)
+
+    def with_min_version(self, min_version: tuple[int, int, int]) -> NodeProbe:
+        """Re-evaluate this observed probe against another capability floor without respawning Node."""
+        if self.outcome not in {NodeProbeOutcome.READY, NodeProbeOutcome.UNSUPPORTED} or self.version is None:
+            return NodeProbe(self.outcome, self.executable, self.version, min_version=min_version)
+        outcome = (
+            NodeProbeOutcome.READY
+            if is_supported_node_version(self.version, min_version=min_version)
+            else NodeProbeOutcome.UNSUPPORTED
+        )
+        return NodeProbe(outcome, self.executable, self.version, min_version=min_version)
 
 
 def resolve_node_executable() -> str | None:
@@ -131,7 +193,11 @@ def resolve_node_executable() -> str | None:
     return None
 
 
-def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+def probe_node(
+    *,
+    timeout: float = STARTUP_READY_TIMEOUT_SECONDS,
+    min_version: tuple[int, int, int] = MINIMUM_NODE_VERSION,
+) -> NodeProbe:
     # Pure callers import this module cold; the process transport stays
     # unselected until a probe actually launches a child (see
     # tests/test_process_runtime_loading.py).
@@ -139,7 +205,7 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
 
     executable = resolve_node_executable()
     if executable is None:
-        return NodeProbe(NodeProbeOutcome.MISSING)
+        return NodeProbe(NodeProbeOutcome.MISSING, min_version=min_version)
     try:
         # run kills and waits for the probe child on timeout/cancellation. No
         # retry, version cache, shell or semantic request is involved.
@@ -149,26 +215,31 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
             creationflags=no_console_creationflags(),
         )
     except subprocess.TimeoutExpired:
-        return NodeProbe(NodeProbeOutcome.TIMED_OUT, executable)
+        return NodeProbe(NodeProbeOutcome.TIMED_OUT, executable, min_version=min_version)
     except PermissionError:
-        return NodeProbe(NodeProbeOutcome.PERMISSION_DENIED, executable)
+        return NodeProbe(NodeProbeOutcome.PERMISSION_DENIED, executable, min_version=min_version)
     except OSError:
-        return NodeProbe(NodeProbeOutcome.LAUNCH_FAILED, executable)
+        return NodeProbe(NodeProbeOutcome.LAUNCH_FAILED, executable, min_version=min_version)
     if completed.returncode != 0:
-        return NodeProbe(NodeProbeOutcome.EXIT_FAILED, executable)
+        return NodeProbe(NodeProbeOutcome.EXIT_FAILED, executable, min_version=min_version)
     match = _VERSION_RE.fullmatch(completed.stdout.strip())
     if match is None:
-        return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable)
+        return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable, min_version=min_version)
     version = tuple(int(part) for part in match.groups()[:3])
     prerelease = match.group(4)
-    below_minimum = version < MINIMUM_NODE_VERSION or (
-        version == MINIMUM_NODE_VERSION and prerelease is not None
+    below_minimum = version < min_version or (
+        version == min_version and prerelease is not None
     )
     outcome = NodeProbeOutcome.UNSUPPORTED if below_minimum else NodeProbeOutcome.READY
     version_text = ".".join(str(part) for part in version)
     if prerelease is not None:
         version_text += f"-{prerelease}"
-    return NodeProbe(outcome, executable, version_text)
+    return NodeProbe(outcome, executable, version_text, min_version=min_version)
+
+
+def probe_oar_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
+    """Probe local Node against the OAR execution runtime floor (24.21.0+)."""
+    return probe_node(timeout=timeout, min_version=OAR_MIN_NODE)
 
 
 def node_typescript_flags(

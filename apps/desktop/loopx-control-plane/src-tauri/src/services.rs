@@ -1199,13 +1199,245 @@ fn nvm_bin_agrees_with_inherited_node(nvm_bin: &Path, inherited: Option<&std::ff
     }
 }
 
-// The App only ORDERS inferred nvm fallbacks; Core still performs the
-// authoritative qualification on the resolved `node`. This mirrors Core's
-// `MINIMUM_NODE_VERSION` (loopx/control_plane/runtime/node_probe.py) so an old
-// recorded `default` alias is not chosen over a newer installed version that
-// meets the supported floor.
-#[cfg(unix)]
+// Desktop targets the full OAR + Workbench + Core stack and mirrors Python's
+// `OAR_MIN_NODE` (loopx/control_plane/runtime/node_probe.py). When an older
+// system/Homebrew Node (e.g. 20.x/22.x) appears first on PATH, candidate
+// directories are probed against this floor so a qualifying `>= 24.21.0` Node
+// is prepended ahead of the older binary.
 const MINIMUM_SUPPORTED_NODE: (u64, u64, u64) = (24, 21, 0);
+
+fn parse_node_version(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    let trimmed = raw.trim();
+    let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = without_v.split('+').next()?;
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((base, prerelease)) => {
+            if prerelease.is_empty() {
+                return None;
+            }
+            (base, true)
+        }
+        None => (without_build, false),
+    };
+    let mut fields = core.split('.');
+    let major = fields.next()?.parse::<u64>().ok()?;
+    let minor = fields.next()?.parse::<u64>().ok()?;
+    let patch = fields.next()?.parse::<u64>().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(((major, minor, patch), is_prerelease))
+}
+
+fn is_supported_node_version(triple: (u64, u64, u64), is_prerelease: bool) -> bool {
+    triple > MINIMUM_SUPPORTED_NODE || (triple == MINIMUM_SUPPORTED_NODE && !is_prerelease)
+}
+
+fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let candidate = directory.join("node");
+        let metadata = fs::metadata(&candidate).ok()?;
+        if metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0) {
+            return Some(candidate);
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        for name in ["node.exe", "node.cmd", "node.bat", "node.com", "node"] {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+fn probe_node_version_in_dir(directory: &Path) -> Option<((u64, u64, u64), bool)> {
+    let candidate = node_executable_in_dir(directory)?;
+    let mut probe = Command::new(candidate);
+    probe.arg("--version");
+    let output = timed_output(probe)?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    parse_node_version(text)
+}
+
+// Scan candidate directories that actually contain a `node` executable. If the
+// first resolved `node` already meets `MINIMUM_SUPPORTED_NODE`, keep the
+// caller/system search order intact. Otherwise, probe all remaining candidates
+// and prepend the highest qualifying `>= MINIMUM_SUPPORTED_NODE` directory
+// (breaking ties by earliest search-path order) strictly ahead of the first
+// older `node` directory so an older system/Homebrew binary (e.g. 20.x/22.x)
+// never shadows an installed `node@24` or version-manager Node `>= 24.21.0`.
+fn promote_qualified_node_directory(paths: &mut Vec<PathBuf>) {
+    let Some(first_node_index) = paths
+        .iter()
+        .position(|directory| node_executable_in_dir(directory).is_some())
+    else {
+        return;
+    };
+    if probe_node_version_in_dir(&paths[first_node_index])
+        .is_some_and(|(version, is_prerelease)| is_supported_node_version(version, is_prerelease))
+    {
+        return;
+    }
+
+    let mut best: Option<(usize, (u64, u64, u64))> = None;
+    for (index, directory) in paths.iter().enumerate().skip(first_node_index + 1) {
+        let Some((version, is_prerelease)) = probe_node_version_in_dir(directory) else {
+            continue;
+        };
+        if !is_supported_node_version(version, is_prerelease) {
+            continue;
+        }
+        let is_better = match best {
+            None => true,
+            Some((_, best_version)) => version > best_version,
+        };
+        if is_better {
+            best = Some((index, version));
+        }
+    }
+
+    if let Some((best_index, _)) = best {
+        let promoted = paths.remove(best_index);
+        paths.insert(first_node_index, promoted);
+    }
+}
+
+#[cfg(unix)]
+fn sorted_versioned_bin_dirs(versions_root: &Path, bin_subpath: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(versions_root) else {
+        return Vec::new();
+    };
+    let mut versioned: Vec<((u64, u64, u64), PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = nvm_version(&name)?;
+            let bin_dir = entry.path().join(bin_subpath);
+            bin_dir.is_dir().then_some((version, bin_dir))
+        })
+        .collect();
+    versioned.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    versioned.into_iter().map(|(_, dir)| dir).collect()
+}
+
+#[cfg(unix)]
+fn discovered_fnm_directories(root: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for dir in sorted_versioned_bin_dirs(&root.join("node-versions"), Path::new("installation/bin"))
+    {
+        push_tool_directory(&mut directories, dir);
+    }
+    push_tool_directory(&mut directories, root.join("aliases/default/bin"));
+    directories
+}
+
+#[cfg(unix)]
+fn discovered_volta_directories(root: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for dir in sorted_versioned_bin_dirs(&root.join("tools/image/node"), Path::new("bin")) {
+        push_tool_directory(&mut directories, dir);
+    }
+    push_tool_directory(&mut directories, root.join("bin"));
+    directories
+}
+
+#[cfg(unix)]
+fn discovered_mise_directories(root: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for dir in sorted_versioned_bin_dirs(&root.join("installs/node"), Path::new("bin")) {
+        push_tool_directory(&mut directories, dir);
+    }
+    push_tool_directory(&mut directories, root.join("shims"));
+    directories
+}
+
+#[cfg(unix)]
+fn discovered_asdf_directories(root: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for dir in sorted_versioned_bin_dirs(&root.join("installs/nodejs"), Path::new("bin")) {
+        push_tool_directory(&mut directories, dir);
+    }
+    push_tool_directory(&mut directories, root.join("shims"));
+    directories
+}
+
+#[cfg(unix)]
+fn discovered_version_manager_directories(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let mut directories = Vec::new();
+    for fnm_root in [
+        home.join("Library/Application Support/fnm"),
+        home.join(".local/share/fnm"),
+        home.join(".fnm"),
+    ] {
+        extend_unique(&mut directories, discovered_fnm_directories(&fnm_root));
+    }
+    extend_unique(
+        &mut directories,
+        discovered_volta_directories(&home.join(".volta")),
+    );
+    extend_unique(
+        &mut directories,
+        discovered_mise_directories(&home.join(".local/share/mise")),
+    );
+    extend_unique(
+        &mut directories,
+        discovered_asdf_directories(&home.join(".asdf")),
+    );
+    directories
+}
+
+#[cfg(unix)]
+fn env_version_manager_directories() -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if let Some(fnm_dir) = env::var_os("FNM_DIR").filter(|value| !value.is_empty()) {
+        extend_unique(
+            &mut directories,
+            discovered_fnm_directories(&PathBuf::from(fnm_dir)),
+        );
+    }
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        let xdg_root = PathBuf::from(xdg);
+        extend_unique(
+            &mut directories,
+            discovered_fnm_directories(&xdg_root.join("fnm")),
+        );
+        extend_unique(
+            &mut directories,
+            discovered_mise_directories(&xdg_root.join("mise")),
+        );
+    }
+    if let Some(volta_home) = env::var_os("VOLTA_HOME").filter(|value| !value.is_empty()) {
+        extend_unique(
+            &mut directories,
+            discovered_volta_directories(&PathBuf::from(volta_home)),
+        );
+    }
+    if let Some(mise_dir) = env::var_os("MISE_DATA_DIR").filter(|value| !value.is_empty()) {
+        extend_unique(
+            &mut directories,
+            discovered_mise_directories(&PathBuf::from(mise_dir)),
+        );
+    }
+    if let Some(asdf_dir) = env::var_os("ASDF_DATA_DIR").filter(|value| !value.is_empty()) {
+        extend_unique(
+            &mut directories,
+            discovered_asdf_directories(&PathBuf::from(asdf_dir)),
+        );
+    }
+    directories
+}
 
 // `.../versions/node/<version>/bin` -> `<version>` as a comparable tuple.
 #[cfg(unix)]
@@ -1220,9 +1452,9 @@ fn nvm_directory_version(directory: &Path) -> Option<(u64, u64, u64)> {
 // installed version that does is promoted ahead of it (and ahead of any newer
 // aliases that still would not qualify). Everything stays behind the known
 // runtimes and the inherited PATH, so an inferred candidate never displaces a
-// Node the host already provides. A demoted `NVM_BIN` ranks last: it is an
-// explicit location the host no longer selects, so a discovered version must
-// win before it.
+// qualified Node the host already provides. A demoted `NVM_BIN` ranks last: it
+// is an explicit location the host no longer selects, so a discovered version
+// must win before it.
 #[cfg(unix)]
 fn discovered_nvm_directories(nvm_root: &Path, demoted_nvm_bin: Option<&Path>) -> Vec<PathBuf> {
     // Installed versions newest-first; the recorded default is normally one of
@@ -1296,13 +1528,17 @@ fn runtime_search_path(
     let nvm_root = nvm_root(home.as_deref());
     #[cfg(unix)]
     let nvm_bin = env::var_os("NVM_BIN").filter(|value| !value.is_empty());
-    runtime_search_path_from(
+    #[cfg(unix)]
+    let extra_manager_dirs = env_version_manager_directories();
+    runtime_search_path_with_extra_dirs(
         home,
         inherited,
         #[cfg(unix)]
         nvm_root.as_deref(),
         #[cfg(unix)]
         nvm_bin.as_deref(),
+        #[cfg(unix)]
+        &extra_manager_dirs,
     )
 }
 
@@ -1313,6 +1549,25 @@ fn runtime_search_path_from(
     inherited: Option<std::ffi::OsString>,
     #[cfg(unix)] nvm_root: Option<&Path>,
     #[cfg(unix)] nvm_bin: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
+    runtime_search_path_with_extra_dirs(
+        home,
+        inherited,
+        #[cfg(unix)]
+        nvm_root,
+        #[cfg(unix)]
+        nvm_bin,
+        #[cfg(unix)]
+        &[],
+    )
+}
+
+fn runtime_search_path_with_extra_dirs(
+    home: Option<std::ffi::OsString>,
+    inherited: Option<std::ffi::OsString>,
+    #[cfg(unix)] nvm_root: Option<&Path>,
+    #[cfg(unix)] nvm_bin: Option<&std::ffi::OsStr>,
+    #[cfg(unix)] extra_manager_dirs: &[PathBuf],
 ) -> std::ffi::OsString {
     let mut paths = Vec::new();
     if let Some(ref home) = home {
@@ -1367,10 +1622,20 @@ fn runtime_search_path_from(
             .into_iter()
             .flatten(),
     );
-    // Inferred nvm locations are the last resort: they extend the search for a
-    // host that has no other Node, and never displace one that already exists.
+    // Inferred version-manager locations extend the search without displacing
+    // an already-qualifying host Node, while still allowing version promotion
+    // below when the first host Node is older than MINIMUM_SUPPORTED_NODE.
     #[cfg(unix)]
-    extend_unique(&mut paths, discovered);
+    {
+        extend_unique(&mut paths, discovered);
+        extend_unique(&mut paths, extra_manager_dirs.iter().cloned());
+        let home_path = home.as_deref().map(Path::new);
+        extend_unique(
+            &mut paths,
+            discovered_version_manager_directories(home_path),
+        );
+    }
+    promote_qualified_node_directory(&mut paths);
     env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default())
 }
 

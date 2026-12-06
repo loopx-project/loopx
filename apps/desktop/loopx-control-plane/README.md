@@ -522,13 +522,15 @@ Effect runtime as required, and it fails closed while `node` is missing or
 older than the required minimum. The App does not bundle Node; Node.js 24.21.0
 or newer (24 LTS) is required, matching the CLI installation guide.
 
-The installer and the owned services resolve `node` through one bounded search
-path, in this order: `~/.local/bin`, an `NVM_BIN` the inherited PATH still
-selects, `/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only
-`node@24` prefix, the inherited process PATH, and last the nvm
-installations found on disk. Finder does not load the interactive shell
-profile, so a Node that only fnm or volta puts on the shell PATH stays
-invisible to the App even though it works in a terminal.
+The installer and the owned services scan candidate Node.js directories across
+`~/.local/bin`, an `NVM_BIN` the inherited PATH still selects,
+`/opt/homebrew/bin`, `/usr/local/bin`, the Homebrew keg-only `node@24` prefix,
+the inherited process PATH, and on-disk `nvm`, `fnm`, `volta`, `mise`, and
+`asdf` installations. When the first `node` on that search path is older than
+24.21.0, Desktop probes the remaining candidates and prepends the highest
+qualifying `>= 24.21.0` candidate ahead of the older binary so an older
+`/opt/homebrew/bin/node` never shadows an installed `node@24` or version-manager
+Node.js 24.21.0+.
 
 Self-service:
 
@@ -537,20 +539,17 @@ Self-service:
    `node_version`). The boot screen names the missing Node.js only when
    `node_found` is `false`, so read the version from Diagnostics.
 2. `node_found` is `false`: no `node` is reachable. Install Node.js 24.21.0+,
-   for example `brew install node` (the keg-only `brew install node@24` is
-   also covered by the search path) or via the official nodejs.org installer.
-   An fnm/volta installation needs a plain installation or a `~/.local/bin`
-   symlink the App can resolve.
-3. `node_found` is `true` with a `node_version` older than 24.21.0: the App
-   reaches a Node that is too old, and Core reports the same
-   `node_unavailable`. Installing another version does not fix this by itself.
-   The App runs the `node` from the first search path entry that holds one,
-   for example a `~/.local/bin/node` ahead of every Homebrew location, and
-   Diagnostics report the version but not the path. Check that order, then
-   update the winning entry. Point it at a supported Node you have confirmed,
-   such as `/opt/homebrew/opt/node@24/bin/node` after `brew install node@24`
-   (`/usr/local/opt/node@24/bin/node` with Intel Homebrew) or the path your own
-   supported Node is installed at, and keep the old file. Do not use `ln -sf`
+   for example `brew install node` (the keg-only `brew install node@24` and
+   standard `nvm`/`fnm`/`volta`/`mise`/`asdf` layouts are covered by the search
+   path) or via the official nodejs.org installer.
+3. `node_found` is `true` with a `node_version` older than 24.21.0: no candidate
+   in the search path satisfies 24.21.0+, so the App reaches an older Node and
+   Core reports `node_unavailable`. Install Node.js 24.21.0+ via Homebrew
+   (`brew install node@24`), `nvm`/`fnm`/`volta`/`mise`/`asdf`, or update the
+   winning entry such as `~/.local/bin/node` to point at a supported Node you
+   have confirmed, such as `/opt/homebrew/opt/node@24/bin/node` after
+   `brew install node@24` (`/usr/local/opt/node@24/bin/node` with Intel
+   Homebrew), and keep the old file. Do not use `ln -sf`
    on its own: it succeeds even when its target is missing and leaves a
    dangling link in place of the original.
 

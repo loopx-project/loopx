@@ -584,6 +584,39 @@ fn assert_demoted_nvm_bin_is_last_resort(
 ) {
     let resolved =
         resolve_executable_path("node", Some(search)).expect("the search must resolve a Node");
+    let fallback_version = fallback
+        .parent()
+        .and_then(probe_node_version_in_dir)
+        .filter(|&(version, is_prerelease)| is_supported_node_version(version, is_prerelease))
+        .map(|(version, _)| version);
+    let qualifying_hosts: Vec<(PathBuf, (u64, u64, u64))> = env::split_paths(search)
+        .filter(|directory| !directory.starts_with(nvm_root))
+        .filter_map(|directory| {
+            let (version, is_prerelease) = probe_node_version_in_dir(&directory)?;
+            is_supported_node_version(version, is_prerelease).then_some((directory, version))
+        })
+        .collect();
+    if let Some(fallback_ver) = fallback_version {
+        if qualifying_hosts
+            .iter()
+            .any(|(directory, _)| resolved == directory.join("node"))
+        {
+            return;
+        }
+        let best_host_ver = qualifying_hosts.iter().map(|(_, version)| *version).max();
+        assert_eq!(
+            resolved,
+            fallback,
+            "a demoted NVM_BIN must yield to a qualifying host Node or fallback {}",
+            fallback.display()
+        );
+        assert!(
+            best_host_ver.map_or(true, |host_ver| fallback_ver > host_ver),
+            "fallback {} ({fallback_ver:?}) must not beat a higher-or-equal qualifying host Node ({best_host_ver:?})",
+            fallback.display()
+        );
+        return;
+    }
     let host_candidate = env::split_paths(search)
         .find(|directory| !directory.starts_with(nvm_root) && directory.join("node").is_file());
     match host_candidate {
@@ -695,6 +728,170 @@ fn nvm_alias_chain_resolves_versions_and_rejects_escapes() {
     assert_eq!(nvm_version("v24.22.1"), Some((24, 22, 1)));
     assert_eq!(nvm_version("not-a-version"), None);
     assert_eq!(nvm_version("v24.22"), None);
+}
+
+#[test]
+fn node_version_parser_enforces_24_21_0_semver_prerelease_and_build_rules() {
+    assert_eq!(parse_node_version("v22.22.3\n"), Some(((22, 22, 3), false)));
+    assert!(!is_supported_node_version((22, 22, 3), false));
+    assert_eq!(
+        parse_node_version("v24.21.0-rc.1\n"),
+        Some(((24, 21, 0), true))
+    );
+    assert!(!is_supported_node_version((24, 21, 0), true));
+    assert_eq!(parse_node_version("v24.21.0\n"), Some(((24, 21, 0), false)));
+    assert!(is_supported_node_version((24, 21, 0), false));
+    assert_eq!(
+        parse_node_version("v24.21.0+build-5\n"),
+        Some(((24, 21, 0), false))
+    );
+    assert!(is_supported_node_version((24, 21, 0), false));
+    assert_eq!(
+        parse_node_version("v24.21.1-rc.1\n"),
+        Some(((24, 21, 1), true))
+    );
+    assert!(is_supported_node_version((24, 21, 1), true));
+    assert_eq!(parse_node_version("v24.21.0-"), None);
+    assert_eq!(parse_node_version("invalid"), None);
+}
+
+#[test]
+#[cfg(unix)]
+fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
+    let home = tempfile::tempdir().expect("home fixture");
+    let local_bin = home.path().join(".local/bin");
+    fs::create_dir_all(&local_bin).expect("local bin");
+    let old_homebrew_bin = home.path().join("fake-homebrew/bin");
+    let node24_bin = home.path().join("fake-homebrew/opt/node@24/bin");
+    let nvm_v24_higher = home.path().join(".nvm/versions/node/v24.22.0/bin");
+    let prerelease_bin = home.path().join("prerelease/bin");
+    node_fixture(&old_homebrew_bin, "22.22.3");
+    node_fixture(&node24_bin, "24.21.0");
+    node_fixture(&nvm_v24_higher, "24.22.0");
+    node_fixture(&prerelease_bin, "24.21.0-rc.1");
+
+    // Direct promotion test (isolated from any real /opt/homebrew/bin on the host):
+    // 1. Older 22.22.3 ahead of node@24 24.21.0 -> node@24 promoted right before 22.22.3.
+    let mut paths = vec![local_bin.clone(), old_homebrew_bin.clone(), node24_bin.clone()];
+    promote_qualified_node_directory(&mut paths);
+    assert_eq!(
+        paths,
+        vec![local_bin.clone(), node24_bin.clone(), old_homebrew_bin.clone()],
+        "qualifying node@24 must be prepended ahead of older 22.22.3 binary"
+    );
+
+    // 2. Multiple qualifying candidates -> highest version (24.22.0) wins over 24.21.0.
+    let mut multi = vec![
+        local_bin.clone(),
+        old_homebrew_bin.clone(),
+        node24_bin.clone(),
+        nvm_v24_higher.clone(),
+    ];
+    promote_qualified_node_directory(&mut multi);
+    assert_eq!(
+        multi[1], nvm_v24_higher,
+        "highest qualifying Node 24.22.0 must lead ahead of older 22.22.3 binary"
+    );
+
+    // 3. Prerelease at exact floor (24.21.0-rc.1) does not qualify -> 24.21.0 promoted ahead.
+    let mut prerelease = vec![local_bin.clone(), prerelease_bin.clone(), node24_bin.clone()];
+    promote_qualified_node_directory(&mut prerelease);
+    assert_eq!(
+        prerelease[1], node24_bin,
+        "24.21.0 release must be promoted ahead of 24.21.0-rc.1 prerelease"
+    );
+
+    // 4. First node already qualifies -> order is preserved untouched.
+    let mut already_ok = vec![local_bin.clone(), node24_bin.clone(), nvm_v24_higher.clone()];
+    promote_qualified_node_directory(&mut already_ok);
+    assert_eq!(
+        already_ok,
+        vec![local_bin.clone(), node24_bin.clone(), nvm_v24_higher.clone()],
+        "an already-qualifying leading Node must not be displaced"
+    );
+
+    // End-to-end search path with older 20.19.0 inherited PATH and nvm 24.22.0:
+    // the resolved `node` must qualify (>= 24.21.0) and never be the older 20.19.0 binary.
+    let old_20_bin = home.path().join("old-20/bin");
+    node_fixture(&old_20_bin, "20.19.0");
+    let nvm_root = home.path().join(".nvm");
+    let nvm_search = runtime_search_path_from(
+        Some(home.path().to_path_buf().into()),
+        Some(old_20_bin.clone().into_os_string()),
+        Some(&nvm_root),
+        None,
+    );
+    let resolved = resolve_executable_path("node", Some(nvm_search.as_os_str()))
+        .expect("search path must resolve a Node");
+    assert_ne!(
+        resolved,
+        old_20_bin.join("node"),
+        "older 20.19.0 system Node must never shadow installed nvm 24.22.0"
+    );
+    let (version, is_prerelease) = resolved
+        .parent()
+        .and_then(probe_node_version_in_dir)
+        .expect("resolved node must report a parseable version");
+    assert!(
+        is_supported_node_version(version, is_prerelease),
+        "resolved Node {version:?} must satisfy MINIMUM_SUPPORTED_NODE"
+    );
+    let again = runtime_search_path_from(
+        Some(home.path().to_path_buf().into()),
+        Some(nvm_search.clone()),
+        Some(&nvm_root),
+        None,
+    );
+    assert_eq!(again, nvm_search, "promoted search path must remain idempotent");
+}
+
+#[test]
+#[cfg(unix)]
+fn discovers_and_promotes_fnm_volta_mise_and_asdf_node24_over_older_system_node() {
+    for (label, relative_bin, version) in [
+        (
+            "fnm",
+            ".local/share/fnm/node-versions/v24.22.0/installation/bin",
+            "24.22.0",
+        ),
+        ("volta", ".volta/tools/image/node/24.21.0/bin", "24.21.0"),
+        ("mise", ".local/share/mise/installs/node/24.23.0/bin", "24.23.0"),
+        ("asdf", ".asdf/installs/nodejs/24.21.0/bin", "24.21.0"),
+    ] {
+        let home = tempfile::tempdir().expect("home fixture");
+        let old_bin = home.path().join("old-system/bin");
+        node_fixture(&old_bin, "22.22.3");
+        let manager_bin = home.path().join(relative_bin);
+        node_fixture(&manager_bin, version);
+
+        let search = runtime_search_path_from(
+            Some(home.path().to_path_buf().into()),
+            Some(old_bin.clone().into_os_string()),
+            None,
+            None,
+        );
+        let paths: Vec<_> = env::split_paths(&search).collect();
+        assert!(
+            paths.contains(&manager_bin),
+            "{label}: manager bin {} must be discovered in {paths:?}",
+            manager_bin.display()
+        );
+        let resolved = resolve_executable_path("node", Some(search.as_os_str()))
+            .unwrap_or_else(|| panic!("{label}: search path must resolve a Node"));
+        assert_ne!(
+            resolved,
+            old_bin.join("node"),
+            "{label}: older 22.22.3 binary must never shadow qualifying {version}"
+        );
+        let (resolved_version, is_prerelease) = resolved
+            .parent()
+            .and_then(probe_node_version_in_dir)
+            .unwrap_or_else(|| panic!("{label}: resolved node must report a parseable version"));
+        assert!(
+            is_supported_node_version(resolved_version, is_prerelease),
+            "{label}: resolved Node {resolved_version:?} must satisfy MINIMUM_SUPPORTED_NODE"
+        );
+    }
 }
 
 #[test]

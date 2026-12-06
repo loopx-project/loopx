@@ -9,11 +9,12 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
 import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
-import { isSupportedNodeVersion } from './node_version.ts';
+import { isSupportedOarNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
   envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
   oarHostEnv?: NodeJS.ProcessEnv; force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
+export type WorkbenchDeps = { native?: WorkbenchAutostart; readyTimeoutMs?: number; stopTimeoutMs?: number };
 type CoreSummary = { url: string; reachable: boolean; managed: boolean };
 type CoreRecord = { pid: number; url: string; port: number; started_at: string; log: string; managed: true };
 type Report = { ok: boolean; state?: string; service?: string; instance_id?: string; pid?: number;
@@ -22,6 +23,8 @@ type Report = { ok: boolean; state?: string; service?: string; instance_id?: str
 const DEFAULT_CORE_PORT = 8767;
 const DEFAULT_CORE_URL = `http://127.0.0.1:${DEFAULT_CORE_PORT}`;
 const CORE_CLI_MODULE = 'loopx.entrypoint';
+const DEFAULT_READY_TIMEOUT_MS = 15_000;
+const DEFAULT_STOP_TIMEOUT_MS = 25_000;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const absent = (error: unknown) => ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '');
 
@@ -413,14 +416,16 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   return { app, entry, envFile, port, env, oarHostEnv };
 }
 
-export async function workbench(options: Options): Promise<Report> {
-  if (!isSupportedNodeVersion(process.versions.node)) throw new Error('Node.js 24.21.0 or newer is required.');
+export async function workbench(options: Options, deps: WorkbenchDeps = {}): Promise<Report> {
+  if (!isSupportedOarNodeVersion(process.versions.node)) throw new Error('Node.js 24.21.0 or newer is required.');
   if (process.platform === 'win32') throw new Error('Workbench currently supports Linux and macOS.');
   const state = resolve(options.stateDir || process.env.WORKBENCH_STATE_DIR ||
     join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'loochat-workbench'));
   const socket = join(state, 'lifecycle.sock');
   const log = join(state, 'daemon.log');
-  const native = new WorkbenchAutostart(state);
+  const native = deps.native ?? new WorkbenchAutostart(state);
+  const readyTimeoutMs = deps.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const stopTimeoutMs = deps.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
   const withAutostart = async (report: Report): Promise<Report> => {
     const autostart = await native.inspect();
     return { ...report, ...((autostart.error || autostart.failure) ? { ok: false, error: autostart.error || autostart.failure } : {}), autostart };
@@ -462,15 +467,22 @@ export async function workbench(options: Options): Promise<Report> {
     if (!current && auto.running) return { ...result, ok: false, state: 'unverified', error: 'The native service is active but Workbench is not ready; inspect daemon.log.' };
     return result;
   }
-  const stopCurrent = async (target: Report | null): Promise<Report> => {
-    if (!target) { await legacy(); return stopped; }
-    const result = await localRequest(socket, options.force ? '/stop?force=1' : '/stop', 'POST', target.instance_id);
-    if (!result?.ok) return result || { ok: false, error: 'Workbench disappeared before the stop request.' };
-    for (let i = 0; i < 100; i++) {
+  const waitUntilStopped = async (timeoutMs: number): Promise<Report> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
       await delay(100);
       if (!await socketAlive(socket)) return stopped;
     }
+    if (!await socketAlive(socket)) return stopped;
     return { ok: false, state: 'stopping', error: 'Shutdown has not finished; retry status.', state_dir: state, log };
+  };
+  const stopCurrent = async (target: Report | null): Promise<Report> => {
+    if (!target) { await legacy(); return stopped; }
+    if (target.state !== 'stopping') {
+      const result = await localRequest(socket, options.force ? '/stop?force=1' : '/stop', 'POST', target.instance_id);
+      if (!result?.ok) return result || { ok: false, error: 'Workbench disappeared before the stop request.' };
+    }
+    return waitUntilStopped(stopTimeoutMs);
   };
   if (options.action === 'stop') {
     const auto = await native.inspect();
@@ -482,12 +494,23 @@ export async function workbench(options: Options): Promise<Report> {
         ? new URL((current!.core as { url: string }).url).origin
         : null) ??
       (readCoreRecord(state) ? new URL(readCoreRecord(state)!.url).origin : null);
-    const result = await stopCurrent(current);
-    if (!result.ok) return withAutostart(result);
-    if (native.registered()) await native.stop(Boolean(options.disableAutostart));
+    let result = await stopCurrent(current);
+    if (!result.ok && result.state !== 'stopping') return withAutostart(result);
+    if (native.registered()) {
+      if (result.ok) {
+        await native.stop(Boolean(options.disableAutostart));
+      } else {
+        await native.stop(false);
+        if (!await socketAlive(socket)) {
+          result = stopped;
+          if (options.disableAutostart && native.registered()) await native.stop(true);
+        }
+      }
+    }
     const coreStop = await stopManagedCore(state, Boolean(options.force));
     const targetCoreUrl = coreStop.targetUrl ?? preStopCoreUrl;
     const core = await coreSummary(state, options, targetCoreUrl ? { url: targetCoreUrl } : undefined);
+    if (!result.ok) return withAutostart({ ...result, core });
     if (coreStop.stillRunning) {
       return withAutostart({
         ok: false,
@@ -582,7 +605,8 @@ export async function workbench(options: Options): Promise<Report> {
       privateWrite(savedPath, JSON.stringify(launchRecord) + '\n');
       if (options.autostart) await native.install(env.LOOCHAT_HOST!);
       await native.start(Boolean(options.autostart));
-      for (let i = 0; i < 150; i++) {
+      const readyDeadline = Date.now() + readyTimeoutMs;
+      while (Date.now() < readyDeadline) {
         await delay(100);
         const ready = await observed();
         if (ready) {
@@ -591,8 +615,7 @@ export async function workbench(options: Options): Promise<Report> {
           return access(ready);
         }
       }
-      return withAutostart({ ok: false, state: 'unverified', state_dir: state, log,
-        error: 'The registered service has not become ready; inspect its status and daemon.log. Registration is retained for recovery.' });
+      throw new Error('The registered service has not become ready; inspect its status and daemon.log. Registration is retained for recovery.');
     }
     const fd = openSync(log, 'a', 0o600);
     try {
@@ -601,7 +624,8 @@ export async function workbench(options: Options): Promise<Report> {
     } finally { closeSync(fd); }
     let failure: Error | undefined;
     child.on('error', error => { failure = error; });
-    for (let i = 0; i < 150; i++) {
+    const readyDeadline = Date.now() + readyTimeoutMs;
+    while (Date.now() < readyDeadline) {
       await delay(100);
       if (failure || child.exitCode !== null || child.signalCode !== null) throw new Error(`Workbench failed to start; inspect ${log}.`);
       const ready = await observed();

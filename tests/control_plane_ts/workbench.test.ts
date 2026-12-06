@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { resolveTestPython } from '../../scripts/test-python.mjs';
 import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from '../../loopx/control_plane/runtime/workbench.ts';
+import { WorkbenchAutostart, servicePlan, type ServiceRun } from '../../loopx/control_plane/runtime/workbench_autostart.ts';
 
 function workbenchBuild(dir: string, lifecycle = 'export function configuredOarSessionOwner() {}') {
   const app = join(dir, 'app');
@@ -184,4 +186,234 @@ test('old PID records cannot authorize a signal; absent status and stop preserve
 test('launch rejects overlong Unix socket paths before they can be silently truncated', () => {
   assert.throws(() => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'), /socket path is too long/);
   assert.throws(() => launchEnvironment({ LOOCHAT_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
+});
+
+async function allocateLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((ready, reject) => server.once('error', reject).listen(0, '127.0.0.1', ready));
+  const port = (server.address() as { port: number }).port;
+  await new Promise<void>(done => server.close(() => done()));
+  return port;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+async function waitUntilExited(pid: number, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && processAlive(pid)) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(processAlive(pid), false, `expected process ${pid} to exit`);
+}
+
+function writeFakeCoreExecutable(scriptPath: string, pidFile: string): void {
+  writeFileSync(scriptPath, [
+    `#!${process.execPath}`,
+    "const { createServer } = require('node:http');",
+    "const { writeFileSync } = require('node:fs');",
+    "const portIndex = process.argv.indexOf('--port');",
+    "const port = Number(process.argv[portIndex + 1]);",
+    `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+    "const server = createServer((_req, res) => { res.writeHead(200); res.end('ok'); });",
+    "server.listen(port, '127.0.0.1');",
+    "process.on('SIGTERM', () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 50).unref(); });",
+  ].join('\n'), { mode: 0o700 });
+}
+
+function fakeLinuxAutostart(state: string, root: string, hooks?: { onStop?: () => void }) {
+  const options = {
+    platform: 'linux' as const,
+    arch: 'x64' as const,
+    home: root,
+    configHome: join(root, 'config'),
+    uid: 501,
+    path: '/usr/bin:/bin',
+    node: process.execPath,
+    runner: join(root, 'service.ts'),
+  };
+  const plan = servicePlan(state, options);
+  const commands: string[][] = [];
+  let loaded = false;
+  let enabled = false;
+  let active = false;
+  const run: ServiceRun = async (command, args) => {
+    commands.push([command, ...args]);
+    if (args.includes('--property=UnitPath')) return { code: 0, stdout: join(plan.file, '..') };
+    if (args.includes('--property=Version')) return { code: 0, stdout: '252\n' };
+    if (args.includes('--property=LoadState')) return { code: 0, stdout: loaded ? 'loaded\n' : 'not-found\n' };
+    if (args.includes('daemon-reload')) loaded = existsSync(plan.file);
+    if (args.includes('enable')) enabled = true;
+    if (args.includes('disable')) enabled = false;
+    if (args.includes('start')) active = true;
+    if (args.includes('stop')) {
+      active = false;
+      hooks?.onStop?.();
+    }
+    return {
+      code: 0,
+      stdout: `LoadState=loaded\nActiveState=${active ? 'active' : 'inactive'}\nUnitFileState=${enabled ? 'enabled' : 'disabled'}\nMainPID=0\nFragmentPath=${plan.file}\n`,
+    };
+  };
+  return { native: new WorkbenchAutostart(state, { ...options, run }), plan, commands };
+}
+
+test('managed startup timeout with --with-core throws and cleans up spawned Core and core.json', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-mto-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, 'st');
+  mkdirSync(state, { recursive: true });
+  const app = workbenchBuild(dir);
+  const envFile = join(dir, '.env');
+  writeFileSync(envFile, '');
+  const pidFile = join(dir, 'core.pid');
+  const fakeCore = join(dir, 'fake-core');
+  writeFakeCoreExecutable(fakeCore, pidFile);
+  const corePort = await allocateLoopbackPort();
+  const { native } = fakeLinuxAutostart(state, dir);
+
+  await assert.rejects(
+    workbench(
+      {
+        action: 'start',
+        stateDir: state,
+        sourceRoot: dir,
+        appDir: app,
+        envFile,
+        pythonExecutable: fakeCore,
+        withCore: true,
+        corePort,
+        autostart: true,
+      },
+      { native, readyTimeoutMs: 250 },
+    ),
+    /registered service has not become ready/,
+  );
+
+  assert.equal(existsSync(join(state, 'core.json')), false, 'core.json must be removed on managed startup timeout');
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  await waitUntilExited(pid);
+});
+
+test('workbench stop still runs native.stop and stopManagedCore cleanly when recovering from stopping timeout', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-stp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, 'st');
+  mkdirSync(state, { recursive: true });
+  const socketPath = join(state, 'lifecycle.sock');
+  const corePort = await allocateLoopbackPort();
+  const pidFile = join(dir, 'core.pid');
+  const fakeCore = join(dir, 'fake-core');
+  writeFakeCoreExecutable(fakeCore, pidFile);
+
+  // Start a managed Core process matching isOwnedCoreProcess().
+  const coreChild = spawn(
+    fakeCore,
+    ['-m', 'loopx.entrypoint', 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'],
+    { stdio: 'ignore' },
+  );
+  t.after(() => { try { coreChild.kill('SIGKILL'); } catch {} });
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && !existsSync(pidFile)) await new Promise(r => setTimeout(r, 20));
+  assert.equal(existsSync(pidFile), true);
+  writeFileSync(join(state, 'core.json'), JSON.stringify({
+    pid: coreChild.pid,
+    url: `http://127.0.0.1:${corePort}`,
+    port: corePort,
+    started_at: new Date().toISOString(),
+    log: join(state, 'core.log'),
+    managed: true,
+  }));
+
+  // Mock a lifecycle socket whose daemon accepts /stop and only closes when native.stop() fires.
+  let stopping = false;
+  const lifecycle = createHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && req.url === '/status') {
+      res.end(JSON.stringify({
+        ok: true,
+        service: 'loopx-workbench',
+        instance_id: 'inst-stop-test',
+        state: stopping ? 'stopping' : 'running',
+        pid: process.pid,
+        parent_pid: 0,
+        url: 'http://127.0.0.1:8796',
+        oar_session_owner: 'core',
+        core: { url: `http://127.0.0.1:${corePort}`, reachable: true },
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/stop') {
+      stopping = true;
+      res.end(JSON.stringify({ ok: true, state: 'stopping', instance_id: 'inst-stop-test' }));
+      return;
+    }
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise<void>(ready => lifecycle.listen(socketPath, ready));
+  t.after(() => { try { lifecycle.close(); } catch {} });
+
+  const { native, commands } = fakeLinuxAutostart(state, dir, {
+    onStop: () => {
+      lifecycle.close();
+      rmSync(socketPath, { force: true });
+    },
+  });
+  await native.install('127.0.0.1');
+  await native.start(true);
+  // Make inspect() agree that native service owns parent_pid = 0 (running: false would mismatch, so patch inspect).
+  const originalInspect = native.inspect.bind(native);
+  native.inspect = async () => {
+    const obs = await originalInspect();
+    return obs.configured ? { ...obs, running: existsSync(socketPath), pid: existsSync(socketPath) ? 0 : 0 } : obs;
+  };
+
+  const report = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: dir, disableAutostart: true },
+    { native, stopTimeoutMs: 150 },
+  );
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(report.state, 'stopped');
+  assert.equal(commands.some(cmd => cmd[0] === 'systemctl' && cmd.includes('stop')), true);
+  assert.equal(native.registered(), false, 'disableAutostart should unregister once stopped');
+  assert.equal(existsSync(join(state, 'core.json')), false, 'managed Core record must be removed');
+  await waitUntilExited(coreChild.pid!);
+});
+
+test('workbench_autostart includes Linux x86_64 TypeScript V8 flags and verifies service ownership', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-auto-flags-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, 'state');
+  mkdirSync(state);
+
+  const linuxX64 = servicePlan(state, { platform: 'linux', arch: 'x64', home: root, configHome: join(root, 'cfg'), node: '/opt/node', runner: '/opt/service.ts', path: '/bin' });
+  const stripIdx = linuxX64.args.indexOf('--experimental-strip-types');
+  assert.ok(stripIdx > 0);
+  assert.deepEqual(
+    linuxX64.args.slice(stripIdx + 1, stripIdx + 4),
+    ['--liftoff-only', '--no-wasm-tier-up', '--no-wasm-dynamic-tiering'],
+  );
+  assert.equal(linuxX64.args.at(-2), '/opt/service.ts');
+  assert.equal(linuxX64.args.at(-1), linuxX64.state);
+
+  const linuxArm = servicePlan(state, { platform: 'linux', arch: 'arm64', home: root, configHome: join(root, 'cfg'), node: '/opt/node', runner: '/opt/service.ts', path: '/bin' });
+  assert.equal(linuxArm.args.includes('--liftoff-only'), false);
+
+  const macX64 = servicePlan(state, { platform: 'darwin', arch: 'x64', home: root, node: '/opt/node', runner: '/opt/service.ts', path: '/bin' });
+  assert.equal(macX64.args.includes('--liftoff-only'), false);
+
+  const { native } = fakeLinuxAutostart(state, root);
+  await native.install('127.0.0.1');
+  await native.start(true);
+  const inspected = await native.inspect();
+  assert.equal(inspected.error, undefined);
+  assert.equal(inspected.configured, true);
+  await native.stop(true);
+  assert.equal(native.registered(), false);
 });

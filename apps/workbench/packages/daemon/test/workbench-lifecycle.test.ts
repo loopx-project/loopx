@@ -45,6 +45,7 @@ test('private lifecycle fences replacement, refuses busy stop and issues links o
     assert.equal(links, 1);
     running = 0;
     assert.equal((await call('/stop', 'POST', status.instance_id)).state, 'stopping');
+    assert.equal((await call('/status')).state, 'stopping');
     assert.equal(stops, 1);
     assert.equal((await call('/access', 'POST', status.instance_id)).status, 409);
   } finally {

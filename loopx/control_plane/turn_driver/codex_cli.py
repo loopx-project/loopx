@@ -23,6 +23,7 @@ from ...hosts.oar_client import (
     OarSessionClient,
     default_oar_client,
     oar_execution_engine_selected,
+    run_guarded_oar_turn,
 )
 from ..capability_hooks import capability_result_fields
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
@@ -918,35 +919,12 @@ def _run_codex_via_oar(
             deadline.close(oar_client, session_key)
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
 
-        stop_watch = threading.Event()
-        admission_error: list[BaseException] = []
-
-        def _watch_admission() -> None:
-            while not stop_watch.wait(0.25):
-                if check_running is None:
-                    return
-                try:
-                    check_running()
-                except BaseException as exc:  # noqa: BLE001
-                    admission_error.append(exc)
-                    try:
-                        oar_client.abort(session_key)
-                    except Exception:
-                        pass
-                    return
-
-        watcher: threading.Thread | None = None
-        if check_running is not None:
-            watcher = threading.Thread(target=_watch_admission, name="loopx-oar-codex-watch", daemon=True)
-            watcher.start()
-
         def _prepare_prompt_payload() -> dict[str, object]:
             nonlocal prepared_input
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input, _ = prepare_codex_cli_input(source, **write_context)
-            payload: dict[str, object] = {"sessionKey": session_key, "input": prepared_input}
-            return deadline.prompt_params(payload)
+            return {"sessionKey": session_key, "input": prepared_input}
 
         observed_child_count = 0
 
@@ -969,13 +947,29 @@ def _run_codex_via_oar(
                 _record_native_child(event["item"])
 
         try:
-            prompt_result = oar_client.prompt_stream(
-                _prepare_prompt_payload,
-                on_event=_on_oar_event if child_observer is not None else None,
-                timeout=deadline.remaining(),
-                launch_guard=launch_guard,
-            )
-            deadline.remaining()
+            if isinstance(oar_client, OarSessionClient):
+                prompt_result = oar_client.run_guarded_turn(
+                    session_key,
+                    _prepare_prompt_payload,
+                    deadline=deadline,
+                    on_event=_on_oar_event if child_observer is not None else None,
+                    launch_guard=launch_guard,
+                    check_running=check_running,
+                    check_interval=0.25,
+                    watcher_name="loopx-oar-codex-watch",
+                )
+            else:
+                prompt_result = run_guarded_oar_turn(
+                    oar_client,
+                    session_key,
+                    _prepare_prompt_payload,
+                    deadline=deadline,
+                    on_event=_on_oar_event if child_observer is not None else None,
+                    launch_guard=launch_guard,
+                    check_running=check_running,
+                    check_interval=0.25,
+                    watcher_name="loopx-oar-codex-watch",
+                )
             if child_observer is not None and observed_child_count == 0:
                 raw_children = prompt_result.get("native_child_items")
                 if isinstance(raw_children, list):
@@ -983,8 +977,6 @@ def _run_codex_via_oar(
                         if isinstance(item, Mapping):
                             _record_native_child(item)
         except OarHostError as exc:
-            if admission_error:
-                raise admission_error[0] from exc
             if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
                 stored_id = store_session(native_id) if native_id else None
                 raise BuiltInHostError(
@@ -997,18 +989,10 @@ def _run_codex_via_oar(
                 failure_kind=exc.failure_kind or "unknown",
             ) from exc
         finally:
-            stop_watch.set()
-            if watcher is not None:
-                watcher.join(timeout=2.0)
             try:
                 deadline.close(oar_client, session_key)
             except Exception:
                 pass
-
-    if admission_error:
-        raise admission_error[0]
-    if check_running is not None:
-        check_running()
 
     outcome = _mapping(prompt_result.get("outcome"))
     if prompt_result.get("kind") == "interrupted" and prompt_result.get("interrupted_by") == "timeout":

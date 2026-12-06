@@ -19,7 +19,11 @@ from uuid import uuid4
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from loopx.hosts.oar_client import OarHostError, OarSessionClient, public_oar_status
+from loopx.hosts.oar_client import (
+    OarHostError,
+    OarSessionClient,
+    read_public_oar_status,
+)
 
 _OPEN_FIELDS = {
     "runtimeId",
@@ -34,6 +38,11 @@ _OPEN_FIELDS = {
     "cursorSdkModule",
     "retainedBytes",
 }
+_PROMPT_JOIN_TIMEOUT_SECONDS = 2.0
+
+
+class _OutputClosedError(Exception):
+    """Raised when the stdio writer is closed or its peer pipe has broken."""
 
 
 def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
@@ -42,20 +51,23 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
     native_id: str | None = None
     prompt_done = threading.Event()
     prompt_done.set()
+    prompt_thread: threading.Thread | None = None
     dispatch_lock = threading.Lock()
     turn_id: str | None = None
     sent = False
     cancelled = False
     output_lock = threading.Lock()
     status_reader = ThreadPoolExecutor(max_workers=1)
-    pending_status: Future[dict[str, object]] | None = None
+    pending_status: Future[dict[str, object] | None] | None = None
 
     def write(frame: dict[str, object]) -> None:
+        payload = json.dumps({"jsonrpc": "2.0", **frame}, separators=(",", ":")) + "\n"
         with output_lock:
-            writer.write(
-                json.dumps({"jsonrpc": "2.0", **frame}, separators=(",", ":")) + "\n"
-            )
-            writer.flush()
+            try:
+                writer.write(payload)
+                writer.flush()
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                raise _OutputClosedError from exc
 
     def error(request_id: object, exc: Exception) -> None:
         code = (
@@ -74,18 +86,23 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
             }
         )
 
-    def read_status(session_key: str) -> dict[str, object]:
-        telemetry = client.session_telemetry(session_key, status_only=True, timeout=5.0)
-        return public_oar_status(telemetry, session_key)
+    def read_status(session_key: str) -> dict[str, object] | None:
+        return read_public_oar_status(client, session_key, timeout=5.0)
 
-    def return_status(request_id: int, future: Future[dict[str, object]]) -> None:
-        with suppress(BrokenPipeError):
+    def return_status(
+        request_id: int, future: Future[dict[str, object] | None]
+    ) -> None:
+        with suppress(_OutputClosedError):
             try:
                 result = future.result()
             except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 error(request_id, exc)
             else:
                 write({"id": request_id, "result": result})
+
+    def emit_event(event: dict[str, object]) -> None:
+        with suppress(_OutputClosedError):
+            write({"method": "event", "params": event})
 
     def close_owned(session_key: str) -> None:
         # Bounded control operations use a dedicated connection to the attached
@@ -140,7 +157,7 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                 {"sessionKey": session_key, **params},
                 timeout=None,
                 launch_guard=dispatch_guard,
-                on_event=lambda event: write({"method": "event", "params": event}),
+                on_event=emit_event,
             )
             response: dict[str, object] = {"id": request_id, "result": result}
         except OarHostError as exc:
@@ -168,10 +185,8 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                 "error": {"code": -32000, "message": str(exc)},
             }
         prompt_done.set()
-        try:
+        with suppress(_OutputClosedError):
             write(response)
-        except BrokenPipeError:
-            pass
 
     try:
         for line in reader:
@@ -253,11 +268,16 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                 else:
                     raise ValueError("Unknown Workbench OAR request")
                 write({"id": request_id, "result": result})
-            except BrokenPipeError:
+            except _OutputClosedError:
                 break
             except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-                error(request_id, exc)
+                try:
+                    error(request_id, exc)
+                except _OutputClosedError:
+                    break
     finally:
+        if prompt_thread is not None and prompt_thread.is_alive():
+            prompt_thread.join(timeout=_PROMPT_JOIN_TIMEOUT_SECONDS)
         try:
             if key is not None:
                 close_owned(key)
@@ -266,6 +286,8 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
             # can no longer acknowledge the explicit close.
             pass
         finally:
+            if prompt_thread is not None and prompt_thread.is_alive():
+                prompt_thread.join(timeout=0.5)
             status_reader.shutdown(wait=True)
             client.close_transport()
 

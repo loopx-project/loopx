@@ -6,7 +6,7 @@ from contextlib import suppress
 import time
 import uuid
 
-from .oar_client import OarHostError, OarSessionClient
+from .oar_client import OAR_PROMPT_SOCKET_GRACE_SECONDS, OarHostError, OarSessionClient
 
 
 def oar_timeout_ms(seconds: float) -> int:
@@ -24,6 +24,13 @@ class OarTurnDeadline:
         if seconds <= 0:
             raise OarHostError("oar_prompt_timeout", "OAR execution deadline expired", failure_kind="executor_timeout")
         return seconds
+
+    def stream_timeout(self, *, grace_seconds: float = OAR_PROMPT_SOCKET_GRACE_SECONDS) -> float | None:
+        """Return client socket timeout with a grace margin over the server prompt deadline."""
+        remaining = self.remaining()
+        if remaining is None:
+            return None
+        return remaining + max(0.0, grace_seconds)
 
     def open(self, client: OarSessionClient, params: dict[str, object], *, startup_timeout: float) -> dict[str, object]:
         remaining = self.remaining()

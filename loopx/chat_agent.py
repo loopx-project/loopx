@@ -581,7 +581,7 @@ class CodexChatAgentSession:
         workspace_instructions_loaded: bool = False,
     ) -> "CodexChatAgentSession":
         resolved = shutil.which(codex_bin)
-        if not resolved and oar_client is None:
+        if not resolved and oar_client is None and oar_scripted_turns is None:
             raise CodexChatAgentError(
                 "Codex executable is unavailable",
                 gate=_host_tool_gate(
@@ -684,6 +684,7 @@ class CodexChatAgentSession:
                 project_context is not None and policy["context"].get("audience") == "bound_owner"
             ),
             oar_client=oar_client,
+            oar_scripted_turns=oar_scripted_turns,
         ):
             return start_oar_codex_chat_session(
                 cls,

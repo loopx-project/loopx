@@ -818,3 +818,359 @@ def test_cold_archive_reconciles_a_crashed_owner_without_closing_a_live_peer(tmp
             client.shutdown()
             client.close_transport()
         first.close_transport()
+
+
+def test_daemon_environment_strips_host_and_hub_secrets(tmp_path: Path) -> None:
+    env = oar_client._daemon_environment(
+        auth_nonce="fresh-nonce",
+        idle_ms=15_000,
+        allow_scripted_runtime=True,
+        sessions_db_path=tmp_path / "sessions.sqlite",
+        legacy_chat_sessions_dir=tmp_path / "legacy",
+        environ={
+            "PATH": "/usr/bin",
+            "LOOPX_OAR_HOST_TOKEN": "stale-token",
+            "LOOCHAT_HUB_TOKEN": "hub-secret",
+            "CALLI_HUB_TOKEN": "calli-hub-secret",
+            "LOOCHAT_TOKEN": "loochat-secret",
+            "CALLI_TOKEN": "calli-secret",
+            "LOOCHAT_OAR_CORE_TOKEN": "core-secret",
+            "LOOCHAT_OAR_CORE_ENDPOINT": "http://127.0.0.1:9999",
+            "SAFE_VAR": "keep-me",
+        },
+    )
+    assert env["LOOPX_OAR_HOST_TOKEN"] == "fresh-nonce"
+    assert env["LOOPX_OAR_HOST_IDLE_MS"] == "15000"
+    assert env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] == "1"
+    assert env["SAFE_VAR"] == "keep-me"
+    for secret_key in (
+        "LOOCHAT_HUB_TOKEN",
+        "CALLI_HUB_TOKEN",
+        "LOOCHAT_TOKEN",
+        "CALLI_TOKEN",
+        "LOOCHAT_OAR_CORE_TOKEN",
+        "LOOCHAT_OAR_CORE_ENDPOINT",
+    ):
+        assert secret_key not in env
+
+
+def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+    from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
+
+    captured_popen: dict[str, object] = {}
+
+    class _ImmediateExitProc:
+        pid = 999999
+        returncode = 1
+
+        def __init__(self, stderr_file: Any) -> None:
+            self._stderr_file = stderr_file
+            stderr_file.write(b"simulated startup diagnostic tail\n")
+            stderr_file.flush()
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return self.returncode
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _ImmediateExitProc:
+        captured_popen["cmd"] = cmd
+        captured_popen.update(kwargs)
+        return _ImmediateExitProc(kwargs["stderr"])
+
+    monkeypatch.setenv("LOOCHAT_HUB_TOKEN", "leaked-hub-token")
+    monkeypatch.setenv("CALLI_TOKEN", "leaked-calli-token")
+    monkeypatch.setenv("LOOCHAT_OAR_CORE_SECRET", "leaked-core-secret")
+    monkeypatch.setattr(
+        oar_client,
+        "probe_oar_node",
+        lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/node", "24.21.0"),
+    )
+    monkeypatch.setattr(oar_client.subprocess, "Popen", _fake_popen)
+
+    client = OarSessionClient(runtime_dir=tmp_path / "spawn-check")
+    try:
+        with pytest.raises(OarHostError) as exc_info:
+            client.health()
+        assert exc_info.value.code == "oar_host_startup_failed"
+        assert "simulated startup diagnostic tail" in str(exc_info.value)
+        assert captured_popen["cwd"] == tempfile.gettempdir()
+        assert captured_popen["stderr"] is not subprocess.PIPE
+        assert captured_popen["close_fds"] is True
+        spawn_env = captured_popen["env"]
+        assert isinstance(spawn_env, dict)
+        assert "LOOCHAT_HUB_TOKEN" not in spawn_env
+        assert "CALLI_TOKEN" not in spawn_env
+        assert "LOOCHAT_OAR_CORE_SECRET" not in spawn_env
+        assert spawn_env["LOOPX_OAR_HOST_TOKEN"]
+    finally:
+        client.close_transport()
+
+
+def test_default_runtime_dir_hashes_home_without_getuid_and_windows_locator_checks_private_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    monkeypatch.delenv("LOOPX_OAR_HOST_DIR", raising=False)
+    monkeypatch.delattr(oar_client.os, "getuid", raising=False)
+    expected_hash = hashlib.sha256(str(Path.home()).encode("utf-8")).hexdigest()[:12]
+    runtime_dir = oar_client._default_runtime_dir()
+    assert runtime_dir.name == f"loopx-oar-host-{expected_hash}"
+    assert runtime_dir.name != "loopx-oar-host-0"
+
+    # Simulate win32 locator reading: require_private_path must run on parent,
+    # pre-open path, and opened descriptor.
+    locator_dir = tmp_path / "win-runtime"
+    locator_dir.mkdir(mode=0o700)
+    locator = locator_dir / "locator.json"
+    locator.write_text(
+        json.dumps({
+            "schema_version": oar_client.OAR_HOST_INFO_SCHEMA,
+            "fingerprint": "fp-win",
+            "host": "127.0.0.1",
+            "port": 12345,
+            "token": "tok",
+            "pid": 1234,
+        }),
+        encoding="utf-8",
+    )
+    checked_calls: list[tuple[Path, bool, bool]] = []
+
+    def _spy_require_private(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        checked_calls.append((path, directory, descriptor is not None))
+
+    monkeypatch.setattr(oar_client.sys, "platform", "win32")
+    monkeypatch.setattr(oar_client, "require_private_path", _spy_require_private)
+    endpoint = oar_client._read_locator(locator, "fp-win")
+    assert endpoint is not None and endpoint.port == 12345
+    assert checked_calls == [
+        (locator_dir, True, False),
+        (locator, False, False),
+        (locator, False, True),
+    ]
+
+    def _reject_locator(path: Path, *, directory: bool = False, descriptor: int | None = None) -> None:
+        del descriptor
+        if not directory and path == locator:
+            raise OSError("untrusted Windows DACL")
+
+    monkeypatch.setattr(oar_client, "require_private_path", _reject_locator)
+    with pytest.raises(OarHostError) as exc_info:
+        oar_client._read_locator(locator, "fp-win")
+    assert exc_info.value.code == "oar_locator_untrusted"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX containment test")
+def test_posix_shutdown_fallback_terminates_owned_daemon_and_avoids_reaped_pid_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. If RPC shutdown fails on POSIX, shutdown() still invokes containment fallback.
+    client = OarSessionClient(runtime_dir=tmp_path / "posix-shutdown", allow_scripted_runtime=True)
+    terminated_calls: list[bool] = []
+    orig_terminate = client._containment.terminate_and_close
+
+    def _spy_terminate(*, graceful: bool = False) -> None:
+        terminated_calls.append(graceful)
+        orig_terminate(graceful=graceful)
+
+    monkeypatch.setattr(client._containment, "terminate_and_close", _spy_terminate)
+    try:
+        client.health()
+        monkeypatch.setattr(
+            client,
+            "_call_control",
+            lambda method, *_args, **_kwargs: (_ for _ in ()).throw(
+                OarHostError("transport_lost", f"{method} failed")
+            ),
+        )
+        with pytest.raises(OarHostError, match="oar.shutdown failed"):
+            client.shutdown()
+        assert terminated_calls == [False]
+    finally:
+        client.close_transport()
+
+    # 2. If a POSIX daemon already exited, containment never calls os.killpg on a recycled PID.
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(oar_client.os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, int(sig))))
+
+    class _AlreadyExitedProc:
+        pid = 77777
+
+        def poll(self) -> int:
+            return 0
+
+    containment = oar_client._OarDaemonContainment(platform_name="posix")
+    containment.attach(_AlreadyExitedProc())  # type: ignore[arg-type]
+    containment.terminate_and_close(graceful=False)
+    assert killpg_calls == []
+
+
+def test_oar_client_is_garbage_collectible_without_atexit_leak(tmp_path: Path) -> None:
+    import gc
+    import weakref
+
+    client = OarSessionClient(runtime_dir=tmp_path / "gc-client")
+    ref = weakref.ref(client)
+    del client
+    gc.collect()
+    assert ref() is None
+
+
+def test_exchange_always_bounds_lock_wait_and_compact_scales_socket_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = OarSessionClient(runtime_dir=tmp_path / "timeouts", timeout_seconds=0.1)
+    client._endpoint = OarHostEndpoint(
+        host="127.0.0.1",
+        port=1,
+        auth_nonce="tok",
+        pid=os.getpid(),
+        fingerprint="f" * 64,
+        info_path=tmp_path / "timeouts" / "locator.json",
+    )
+    client._lock.acquire()
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="transport"):
+            client.call("oar.list_sessions")
+        assert time.monotonic() - started < 1.5
+    finally:
+        client._lock.release()
+
+    # _timed_cleanup acquires _endpoint_lock with bounded timeout.
+    client._endpoint_lock.acquire()
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="transport"):
+            client.abort("s1", timeout=0.05)
+        assert time.monotonic() - started < 1.5
+    finally:
+        client._endpoint_lock.release()
+
+    # compact() scales socket timeout to max(60.0, timeout_ms / 1000.0 + 15.0).
+    recorded_timeouts: list[float | None] = []
+    monkeypatch.setattr(
+        client,
+        "call",
+        lambda _method, _params=None, *, timeout=None, **_kw: (recorded_timeouts.append(timeout) or {}),
+    )
+    client.compact("s1")
+    client.compact("s1", timeout_ms=10_000)
+    client.compact("s1", timeout_ms=90_000)
+    assert recorded_timeouts == [60.0, 60.0, 105.0]
+    client.close_transport()
+
+
+def test_run_guarded_turn_retries_no_active_turn_with_turn_id_and_surfaces_abort_errors(
+    tmp_path: Path,
+) -> None:
+    from loopx.hosts.oar_deadline import OarTurnDeadline
+
+    # 1. Pre-allocated turn_id + no_active_turn TCP race retry -> surfaces admission error cleanly.
+    stream_released = threading.Event()
+    abort_calls: list[tuple[str, str | None]] = []
+    sent_turn_ids: list[str] = []
+
+    class _RaceClient:
+        def prompt_stream(self, params: Any, *, timeout: float | None = None, launch_guard: Any = None, **_kw: Any) -> dict[str, object]:
+            assert timeout is not None and 15.0 < timeout <= 25.0
+            with launch_guard():
+                resolved = params() if callable(params) else params
+                sent_turn_ids.append(str(resolved.get("turn_id") or ""))
+                assert 0 < int(resolved["timeoutMs"]) <= 10_000
+            stream_released.wait(5.0)
+            return {"kind": "interrupted", "outcome": {"kind": "aborted"}}
+
+        def abort(self, session_key: str, *, expected_turn_id: str | None = None, timeout: float | None = None) -> dict[str, object]:
+            del timeout
+            abort_calls.append((session_key, expected_turn_id))
+            if len(abort_calls) < 3:
+                return {"outcome": {"kind": "rejected", "code": "no_active_turn"}}
+            stream_released.set()
+            return {"outcome": {"kind": "accepted"}}
+
+    checks = 0
+
+    def _stop_on_second_check() -> None:
+        nonlocal checks
+        checks += 1
+        if checks >= 2:
+            raise RuntimeError("goal_paused_during_race")
+
+    with pytest.raises(RuntimeError, match="goal_paused_during_race"):
+        oar_client.run_guarded_oar_turn(
+            _RaceClient(),
+            "sess-race",
+            {"sessionKey": "sess-race", "input": "work"},
+            deadline=OarTurnDeadline(10.0),
+            check_running=_stop_on_second_check,
+            check_interval=0.02,
+            abort_retry_timeout=2.0,
+        )
+    assert len(sent_turn_ids) == 1 and sent_turn_ids[0].startswith("oar-turn-")
+    assert len(abort_calls) == 3
+    assert all(call == ("sess-race", sent_turn_ids[0]) for call in abort_calls)
+
+    # 2. OSError / TimeoutError from abort() is NEVER silently swallowed.
+    for abort_exc in (OSError("control socket dropped"), TimeoutError("control abort timed out")):
+        unblock = threading.Event()
+        err_checks = 0
+
+        class _BrokenAbortClient:
+            def prompt_stream(self, params: Any, *, launch_guard: Any = None, **_kw: Any) -> dict[str, object]:
+                with launch_guard():
+                    if callable(params):
+                        params()
+                unblock.wait(2.0)
+                return {"kind": "ended", "outcome": {"kind": "completed"}, "text": "stale"}
+
+            def abort(self, _key: str, *, expected_turn_id: str | None = None, timeout: float | None = None) -> dict[str, object]:
+                del expected_turn_id, timeout
+                unblock.set()
+                raise abort_exc
+
+        def _fail_second() -> None:
+            nonlocal err_checks
+            err_checks += 1
+            if err_checks >= 2:
+                raise RuntimeError("goal_stopped")
+
+        with pytest.raises(OarHostError) as caught:
+            oar_client.run_guarded_oar_turn(
+                _BrokenAbortClient(),
+                "sess-broken",
+                {"sessionKey": "sess-broken", "input": "work"},
+                check_running=_fail_second,
+                check_interval=0.02,
+            )
+        assert caught.value.code == "oar_abort_unconfirmed"
+        assert caught.value.__cause__ is abort_exc
+
+    # 3. End-to-end against real daemon: +15s socket grace margin receives structured timeout frame.
+    real_client = OarSessionClient(runtime_dir=tmp_path / "guarded-e2e", allow_scripted_runtime=True)
+    try:
+        opened = real_client.open_session({
+            "runtimeId": "scripted",
+            "cwd": str(tmp_path),
+            "scriptedTurns": [{"delayMs": 1_500, "text": "too slow"}],
+        })
+        result = real_client.run_guarded_turn(
+            str(opened["session_key"]),
+            {"sessionKey": opened["session_key"], "input": "slow task"},
+            deadline=OarTurnDeadline(0.25),
+        )
+        assert result["kind"] == "interrupted"
+        assert result.get("interrupted_by") == "timeout"
+        real_client.close_session(str(opened["session_key"]))
+    finally:
+        real_client.shutdown()
+        real_client.close_transport()

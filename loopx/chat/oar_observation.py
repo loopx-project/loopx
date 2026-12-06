@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-from ..hosts.oar_client import OarSessionClient, default_oar_client, public_oar_status
+from ..hosts.oar_client import OarSessionClient, default_oar_client, read_public_oar_status
 from .acp import ACPStdioAdapter
 from .dsh import DshChatAdapter
 from .oar_chat_adapter import OarChatAdapter
@@ -33,8 +33,8 @@ def conversation_oar_status(controller: ChatRuntimeController, session_id: str) 
     if binding is None:
         return None
     client, key = binding
-    telemetry = client.session_telemetry(key, status_only=True)
+    observation = read_public_oar_status(client, key, timeout=5.0)
     with controller.lock:
         if controller.adapters.get(session_id) is not adapter or _bound_session(adapter) != binding:
             return None
-    return public_oar_status(telemetry, key)
+    return observation

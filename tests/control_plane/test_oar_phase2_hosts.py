@@ -701,9 +701,55 @@ def test_steward_releases_exited_dsh_session_on_shared_host(tmp_path: Path) -> N
         client.close_transport()
 
 
-from test_local_delegation import service as _delegation_service  # noqa: E402
+@pytest.fixture(params=["file", "sqlite"])
+def oar_cli_service(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import sys
 
-oar_cli_service = _delegation_service
+    from managed_effect_runtime_fixture import stop_disposable_effect_runtimes
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from test_managed_research_scenario import fixture as research_fixture
+    from loopx.collaboration_mcp import Delegations
+
+    team_dir = str(Path(__file__).resolve().parents[2] / "examples" / "managed-research-team")
+    if team_dir not in sys.path:
+        sys.path.insert(0, team_dir)
+    import research_team as demo
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    original_run = subprocess.run
+
+    def retire_runtime() -> None:
+        with pytest.MonkeyPatch.context() as cleanup:
+            cleanup.setattr(subprocess, "run", original_run)
+            stop_disposable_effect_runtimes(tmp_path)
+
+    request.addfinalizer(retire_runtime)
+    root = tmp_path / "team"
+    demo.prepare(root, provider=request.param)
+    research_fixture(root)
+    config = root / "delegations.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_local_delegation_v0",
+                "bindings": [
+                    {
+                        "id": "analysis",
+                        "agent_id": "analyst",
+                        "todo_id": "todo_analyst-initial",
+                        "requesters": ["lead"],
+                        "workspace": str(root / "analyst" / "initial"),
+                        "timeout_seconds": 60,
+                        "output_refs": ["output.json"],
+                        "host_args": ["--host", "generic-cli"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root, Delegations(root / "runtime", root / "registry.json", demo.GOAL, "lead", config)
 
 
 def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
@@ -841,26 +887,7 @@ def test_ordinary_oar_dsh_cli_enforces_or_refuses_max_tokens_without_python_sdk(
 def test_acp_oar_confirmed_model_settings_and_discovery(tmp_path: Path) -> None:
     from loopx.capabilities.native_chat.model_settings import observed_model_settings
 
-    fake_kimi = tmp_path / "kimi"
-    fake_kimi.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake_kimi.chmod(0o755)
-
-    class FakeOarClient:
-        def __init__(self, response: dict[str, object] | Exception) -> None:
-            self.response = response
-            self.opened_params: list[dict[str, object]] = []
-            self.closed: list[str] = []
-
-        def open_session(self, params: dict[str, object], *, timeout: float | None = None) -> dict[str, object]:
-            del timeout
-            self.opened_params.append(dict(params))
-            if isinstance(self.response, Exception):
-                raise self.response
-            return dict(self.response)
-
-        def close_session(self, session_key: str, *, existing_host_only=False) -> dict[str, object]:
-            self.closed.append(session_key)
-            return {"closed": True}
+    assert not hasattr(chat_acp.ACPStdioAdapter, "_start_via_oar")
 
     config_options = [
         {
@@ -887,20 +914,27 @@ def test_acp_oar_confirmed_model_settings_and_discovery(tmp_path: Path) -> None:
         },
     ]
 
+    def _adapter_from_opened(opened: dict[str, object]) -> chat_acp.ACPStdioAdapter:
+        return chat_acp.ACPStdioAdapter(
+            process=None,
+            messages=queue.Queue(),
+            session_id=str(opened["native_session_id"]),
+            work_dir=tmp_path,
+            agent_work_dir=tmp_path,
+            agent_capabilities={"loadSession": True, "oar_runtime_id": "kimi"},
+            session_config_options=chat_acp.ACPStdioAdapter._oar_session_config_options(opened),
+            _oar_session_key=str(opened["session_key"]),
+            _oar_runtime_id="kimi",
+        )
+
     # 1. Supported model + reasoning effort confirmed from real OAR session readback.
-    ok_client = FakeOarClient({
+    adapter = _adapter_from_opened({
         "session_key": "oar-acp-1",
         "native_session_id": "native-acp-1",
         "model": "kimi-k2.5",
         "effort": "high",
         "config_options": config_options,
     })
-    adapter = chat_acp.ACPStdioAdapter.start(
-        command=(str(fake_kimi), "acp"),
-        work_dir=tmp_path,
-        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
-        oar_client=ok_client,  # type: ignore[arg-type]
-    )
     assert adapter.current_model_id == "kimi-k2.5"
     assert adapter.model_settings == {"agent_reasoning_effort": "high"}
     assert observed_model_settings(adapter, "high", "kimi-k2.5") == {"agent_reasoning_effort": "high"}
@@ -910,78 +944,42 @@ def test_acp_oar_confirmed_model_settings_and_discovery(tmp_path: Path) -> None:
     discovered_reasoning = adapter.reasoning_options()
     assert discovered_reasoning is not None
     assert [opt["value"] for opt in discovered_reasoning["options"]] == ["low", "high"]
-    adapter.close_session()
-    assert ok_client.closed == ["oar-acp-1"]
 
     # 2. Missing readback must never be fabricated from requested config_values.
-    missing_client = FakeOarClient({
+    missing_adapter = _adapter_from_opened({
         "session_key": "oar-acp-2",
         "native_session_id": "native-acp-2",
         "model": None,
         "effort": None,
     })
-    missing_adapter = chat_acp.ACPStdioAdapter.start(
-        command=(str(fake_kimi), "acp"),
-        work_dir=tmp_path,
-        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
-        oar_client=missing_client,  # type: ignore[arg-type]
-    )
     assert missing_adapter.current_model_id is None
     assert missing_adapter.model_settings == {"agent_reasoning_effort": None}
     with pytest.raises(CodexChatAgentError) as missing_exc:
         observed_model_settings(missing_adapter, "high", "kimi-k2.5")
     assert missing_exc.value.error_code == "unsupported_configuration"
-    missing_adapter.close_session()
 
     # 3. Mismatched model or effort readback must be rejected by observed_model_settings.
-    mismatch_model_client = FakeOarClient({
+    mismatch_model_adapter = _adapter_from_opened({
         "session_key": "oar-acp-3",
         "native_session_id": "native-acp-3",
         "model": "kimi-k2",
         "effort": "high",
     })
-    mismatch_model_adapter = chat_acp.ACPStdioAdapter.start(
-        command=(str(fake_kimi), "acp"),
-        work_dir=tmp_path,
-        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
-        oar_client=mismatch_model_client,  # type: ignore[arg-type]
-    )
     assert mismatch_model_adapter.current_model_id == "kimi-k2"
     with pytest.raises(CodexChatAgentError) as mismatch_m_exc:
         observed_model_settings(mismatch_model_adapter, "high", "kimi-k2.5")
     assert mismatch_m_exc.value.error_code == "unsupported_configuration"
-    mismatch_model_adapter.close_session()
 
-    mismatch_effort_client = FakeOarClient({
+    mismatch_effort_adapter = _adapter_from_opened({
         "session_key": "oar-acp-4",
         "native_session_id": "native-acp-4",
         "model": "kimi-k2.5",
         "effort": "low",
     })
-    mismatch_effort_adapter = chat_acp.ACPStdioAdapter.start(
-        command=(str(fake_kimi), "acp"),
-        work_dir=tmp_path,
-        config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
-        oar_client=mismatch_effort_client,  # type: ignore[arg-type]
-    )
     assert mismatch_effort_adapter.model_settings == {"agent_reasoning_effort": "low"}
     with pytest.raises(CodexChatAgentError) as mismatch_e_exc:
         observed_model_settings(mismatch_effort_adapter, "high", "kimi-k2.5")
     assert mismatch_e_exc.value.error_code == "unsupported_configuration"
-    mismatch_effort_adapter.close_session()
-
-    # 4. OAR ModelConfirmationError maps directly to unsupported_configuration.
-    refused_client = FakeOarClient(
-        OarHostError("oar_model_confirmation_failed", "model was not confirmed")
-    )
-    with pytest.raises(CodexChatAgentError) as refused_exc:
-        chat_acp.ACPStdioAdapter.start(
-            command=(str(fake_kimi), "acp"),
-            work_dir=tmp_path,
-            config_values={"model": "kimi-k2.5", "reasoning_effort": "high"},
-            oar_client=refused_client,  # type: ignore[arg-type]
-        )
-    assert refused_exc.value.error_code == "unsupported_configuration"
 
 
 def test_acp_oar_failed_outcome_never_publishes_partial_text_as_final(tmp_path: Path) -> None:
@@ -1166,105 +1164,86 @@ def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text
     assert adapter.history == []
 
 
-def test_oar_operation_host_enforces_goal_admission_and_aborts_when_goal_stops(
+def test_oar_turn_host_enforces_goal_admission_and_aborts_when_goal_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import contextmanager
-    from examples import operation_action_fixtures as fixtures
     from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
-    from loopx.control_plane.turn_driver import oar_operation_host
-    from tests.control_plane.test_operation_requests import _managed_operation_turn_request
+    from loopx.control_plane.turn_driver import oar_turn_host
+    from tests.test_dsh_goal_mode import _signed_request
 
-    monkeypatch.setattr(oar_operation_host, "_RUNNING_GOAL_CHECK_SECONDS", 0.05)
-    service, store = fixtures.service(tmp_path)
-    runtime_root = store.root.parent.parent
+    monkeypatch.setattr(oar_turn_host, "_RUNNING_GOAL_CHECK_SECONDS", 0.05)
+    runtime_root = tmp_path / "runtime"
     client = _scripted_client(tmp_path)
 
     class SpyAdmission:
-        def __init__(self, *, reject_after_checks: int | None = None, reject_final: bool = False) -> None:
+        def __init__(self, *, reject_after_checks: int | None = None, reject_complete: bool = False) -> None:
             self.launch_ops: list[str] = []
             self.running_checks = 0
             self.reject_after_checks = reject_after_checks
-            self.reject_final = reject_final
-            self.enabled = False
-            self.registry_path = service.registry_path
+            self.reject_complete = reject_complete
 
         @contextmanager
         def launch_lifetime(self, *, operation: str):
             self.launch_ops.append(operation)
             yield
 
-        def select_state(self, *, read_state, goal_ref_of=None, initialize_state=None):
-            del goal_ref_of, initialize_state
+        def select_state(self, *, read_state, goal_ref_of=None, initialize_state=None, read_only=False):
+            del goal_ref_of, initialize_state, read_only
             return read_state()
 
-        @contextmanager
-        def current_lifetime(self, *, operation: str):
-            del operation
-            yield
+        def require_current(self) -> None:
+            return None
 
         def accept_result(self, commit_result):
             return commit_result()
 
         def require_running(self, *, operation: str) -> None:
-            del operation
             self.running_checks += 1
+            if self.reject_complete and operation.endswith("_turn_complete"):
+                raise FirstPartyHostRuntimeRejected("goal_stopped")
             if self.reject_after_checks is not None and self.running_checks >= self.reject_after_checks:
                 raise FirstPartyHostRuntimeRejected("goal_paused")
-            if self.reject_final:
-                raise FirstPartyHostRuntimeRejected("goal_stopped")
 
     try:
-        # 1. Mid-turn Goal pause aborts the in-flight OAR prompt promptly and rejects returning a result.
-        mid_turn_admission = SpyAdmission(reject_after_checks=2)
+        # 1. Mid-turn Goal pause aborts the in-flight OAR prompt promptly via run_guarded_turn.
+        mid_turn_admission = SpyAdmission(reject_after_checks=3)
         started_at = time.monotonic()
         with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_paused"):
-            oar_operation_host.run_oar_operation_host(
-                _managed_operation_turn_request(),
-                host="codex-cli",
+            oar_turn_host.run_oar_turn_host(
+                _signed_request(todo_id="todo_guarded_pause"),
                 runtime_id="scripted",
                 runtime_root=runtime_root,
-                registry_path=service.registry_path,
                 project=tmp_path,
-                provider="codex",
-                model="gpt-5.4",
-                reasoning_effort="high",
                 timeout_seconds=15.0,
                 goal_admission=mid_turn_admission,  # type: ignore[arg-type]
                 oar_client=client,
-                scripted_turns=[{"delayMs": 5_000, "text": json.dumps({"result_kind": "wait", "summary": "too late"})}],
+                oar_scripted_turns=[{"delayMs": 5_000, "text": json.dumps({"result_kind": "wait", "summary": "too late"})}],
             )
         elapsed = time.monotonic() - started_at
         assert elapsed < 3.5, f"expected prompt abort well before 5s delay, took {elapsed:.2f}s"
         assert mid_turn_admission.launch_ops == [
-            "codex-cli_operation_process_launch",
-            "codex-cli_operation_turn_start",
+            "oar_scripted_turn_launch",
+            "oar_scripted_turn_launch",
         ]
-        assert mid_turn_admission.running_checks >= 2
+        assert mid_turn_admission.running_checks >= 3
 
         # 2. Final require_running check rejects returning a result even if prompt completed quickly.
-        final_admission = SpyAdmission(reject_final=True)
-        req2 = _managed_operation_turn_request()
-        req2["session"]["action"] = "start_new"
+        final_admission = SpyAdmission(reject_complete=True)
+        req2 = _signed_request(todo_id="todo_guarded_complete")
         req2["session"]["context_policy"] = {"mode": "fresh"}
-        req2["turn_key"] = "sha256:" + "c" * 64
         with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_stopped"):
-            oar_operation_host.run_oar_operation_host(
+            oar_turn_host.run_oar_turn_host(
                 req2,
-                host="codex-cli",
                 runtime_id="scripted",
                 runtime_root=runtime_root,
-                registry_path=service.registry_path,
                 project=tmp_path,
-                provider="codex",
-                model="gpt-5.4",
-                reasoning_effort="high",
                 timeout_seconds=15.0,
                 goal_admission=final_admission,  # type: ignore[arg-type]
                 oar_client=client,
-                scripted_turns=[{"text": json.dumps({"result_kind": "wait", "summary": "stale result"})}],
+                oar_scripted_turns=[{"text": json.dumps({"result_kind": "wait", "summary": "stale result"})}],
             )
-        assert final_admission.running_checks >= 1
+        assert final_admission.running_checks >= 2
     finally:
         client.shutdown()
         client.close_transport()

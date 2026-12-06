@@ -2403,6 +2403,7 @@ def test_trusted_manager_profile_reaches_app_server_and_turn_prompt(
 ):
     monkeypatch.setenv("LOOPX_CHAT_PUBLIC_SOURCE_READ", "on" if public_reader else "off")
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
     monkeypatch.setattr("loopx.chat.oar_codex_chat._codex_binary_supports_oar", lambda *a, **kw: True)
     monkeypatch.setattr("loopx.chat.oar_codex_chat.default_oar_client",
                         lambda: pytest.fail("trusted-owner Chat needs its native sandbox"))
