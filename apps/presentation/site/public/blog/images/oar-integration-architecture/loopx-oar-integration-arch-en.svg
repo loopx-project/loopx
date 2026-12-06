@@ -82,7 +82,7 @@
     <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
   </defs>
   <rect x="0" y="0" width="1440" height="718" class="bg" />
-  <text x="24" y="34" class="title">LoopX OAR architecture on main and in the open proposals</text>
+  <text x="24" y="34" class="title">LoopX OAR architecture at the December 6 review · 08:20 UTC</text>
   <text x="24" y="57" class="subtitle">#9854 shipped the shared host, policy checks and turn-scoped grants. PR numbers mark proposed changes.</text>
   <rect x="1120" y="17" width="296" height="28" rx="6" class="pill-muted" />
   <text x="1268.0" y="35.5" text-anchor="middle" class="pill-muted-t">Multiplexed · Fail-Closed · Turn Grants</text>
@@ -138,13 +138,14 @@
   <line x1="510" y1="416" x2="510" y2="432" class="wire-k" marker-end="url(#ak)" />
   <line x1="710" y1="416" x2="710" y2="432" class="wire-a" marker-end="url(#aa)" />
   <line x1="460" y1="516" x2="460" y2="558" class="wire-g" marker-end="url(#ag)" />
-  <text x="472" y="542" class="lbl lbl-g">stdio / ACP / SDK (Isolated Process per Session)</text>
+  <text x="472" y="542" class="lbl lbl-g">Process runtimes use one isolated process per session</text>
   <line x1="940" y1="558" x2="940" y2="516" class="wire-t-d" marker-end="url(#at)" />
   <text x="952" y="542" class="lbl lbl-t">127.0.0.1 HTTP MCP (Random Bearer Callback)</text>
   <rect x="24" y="560" width="456" height="94" rx="8" class="box-g" />
-  <text x="38" y="587" class="bt-g">3. @botiverse/oar · 16 Isolated Runtimes</text>
+  <text x="38" y="587" class="bt-g">3. @botiverse/oar · 16 built-in runtimes</text>
   <text x="38" y="608" class="bs">Codex Turn · Claude/DSH Chat · 10+ Runtimes</text>
   <text x="38" y="627" class="bs">Pure SessionView observe · Codex Chat opt-in (#631)</text>
+  <text x="38" y="646" class="bs">Pi Durable SDK runs in-process with a host-registered Harness</text>
   <rect x="500" y="560" width="456" height="94" rx="8" class="box-r" />
   <text x="514" y="587" class="bt-r">Native High-Isolation Escape Hatch</text>
   <text x="514" y="608" class="bs-r">setpriv + dynamic_tools + config/read audit</text>

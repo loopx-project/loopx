@@ -32,7 +32,8 @@
   <a class="back" href="../">← 全部文章</a>
   <p class="eyebrow">运行时底座 · 架构与工程实践</p>
   <h1>LoopX 如何深度集成 OAR：<span class="keep-together">能力边界</span>、架构取舍与 Workbench 对接实践</h1>
-  <p class="lead">2026 年 12 月 6 日，<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a> 将共享 <code>@botiverse/oar</code> 会话宿主和 Workbench 的 Python 桥接合入 <code>main</code>（<a href="https://github.com/loopx-project/loopx/commit/93be88db86f6d392b94208fc09920a551833fc56"><code>93be88db</code></a>）。Node 直连、Workbench 能力扩展、统一 Node 基线与清理旧执行路径仍在评审。本文梳理这些设计背后的八项工程取舍。</p>
+  <p class="lead">2026 年 12 月 6 日，<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a> 合入共享 OAR 会话宿主后，<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> 的 Workbench Node 直连和 <a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> 的旧执行路径清理也已进入主干。Workbench 能力扩展（<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>）与 Node 基线和桌面 Sidecar（<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>）仍在评审，均面向 <code>main</code>。</p>
+  <p>第 1–5 节和架构图还原当日 08:20 UTC 的评审现场。那时 <a href="https://github.com/loopx-project/loopx/commit/93be88db86f6d392b94208fc09920a551833fc56"><code>93be88db</code></a> 的 Python 桥接已合入，Node 直连和旧路径清理仍是提案。<a href="#rollout">第 6 节</a>记录随后的合入情况。</p>
   <div class="byline"><a href="https://github.com/songoow">Song (@songoow)</a><span aria-hidden="true">·</span><time datetime="2026-12-06">2026 年 12 月 6 日</time></div>
 </div>
 <div class="article-layout">
@@ -140,12 +141,12 @@
 
     <section id="rollout">
       <h2>六、PR 进展、上游联动与长期验收指标</h2>
-      <p>截至 2026 年 12 月 6 日，基础集成（<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>）已进入 <code>main</code>。其余 LoopX 提案的评审目标如下。</p>
+      <p>截至 2026 年 12 月 6 日主干 <a href="https://github.com/loopx-project/loopx/commit/e410b012e67a2fa75ff0056b16ab1362b931764d"><code>e410b012</code></a>，共享宿主（<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>）之后的四项改动进展如下。</p>
       <ul>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> 以 <code>main</code> 为目标，提议用 Node 直连客户端替换 <code>workbench_oar.py</code>。采用该改动时需要重新构建 <code>apps/workbench</code>。</li>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a> 以 #10241 的分支为目标，为直连客户端增加能力发现和共享会话驱动。</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> 已合入 <code>main</code>，用 Node 直连客户端替换 <code>workbench_oar.py</code>。采用该改动时需要重新构建 <code>apps/workbench</code>。</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a> 现以 <code>main</code> 为目标，在已合入的 #10241 上为直连客户端增加能力发现和共享会话驱动。</li>
         <li><a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a> 独立面向 <code>main</code>，提议将最低 Node 版本统一为 <code>24.21.0</code>，并为 Desktop 内嵌 Sidecar。</li>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> 也独立面向 <code>main</code>，提议清理旧执行路径。</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> 已合入 <code>main</code>，清理了旧执行路径。</li>
       </ul>
       <p>待上游 <code>@botiverse/oar@0.145.0+</code> 发版（包含已合入 <code>main</code> 的 <code>#1335–#1337</code> 与 <code>#1341–#1343</code>）后，原子升级锁文件并删空 <code>session_hub.ts</code> / <code>session_policy.ts</code> 隔离区中最后 3 处临时 shim，并推进 <code>sessions.sqlite</code>（<code>openVoyage</code>/批量事务）与 <code>goal_worker.ts</code> 生产护栏重构。</p>
 

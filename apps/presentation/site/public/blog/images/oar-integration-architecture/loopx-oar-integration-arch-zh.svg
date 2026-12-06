@@ -82,7 +82,7 @@
     <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
   </defs>
   <rect x="0" y="0" width="1440" height="718" class="bg" />
-  <text x="24" y="34" class="title">LoopX OAR 分层架构：主干实现与在审提案</text>
+  <text x="24" y="34" class="title">LoopX OAR 分层架构 · 12 月 6 日 08:20 UTC 评审时点</text>
   <text x="24" y="57" class="subtitle">#9854 已合入共享宿主、安全网关与按轮次签发的 MCP 写授权。图中以 PR 编号标注后续提案。</text>
   <rect x="1126" y="17" width="290" height="28" rx="6" class="pill-muted" />
   <text x="1271.0" y="35.5" text-anchor="middle" class="pill-muted-t">多路复用 · Fail-Closed · Turn 写隔离</text>
@@ -138,13 +138,14 @@
   <line x1="510" y1="416" x2="510" y2="432" class="wire-k" marker-end="url(#ak)" />
   <line x1="710" y1="416" x2="710" y2="432" class="wire-a" marker-end="url(#aa)" />
   <line x1="460" y1="516" x2="460" y2="558" class="wire-g" marker-end="url(#ag)" />
-  <text x="472" y="542" class="lbl lbl-g">stdio / ACP / SDK（单会话隔离进程）</text>
+  <text x="472" y="542" class="lbl lbl-g">进程型运行时为每个会话启动独立进程</text>
   <line x1="940" y1="558" x2="940" y2="516" class="wire-t-d" marker-end="url(#at)" />
   <text x="952" y="542" class="lbl lbl-t">127.0.0.1 HTTP MCP（随机 Bearer 回调）</text>
   <rect x="24" y="560" width="456" height="94" rx="8" class="box-g" />
-  <text x="38" y="587" class="bt-g">三、@botiverse/oar 16 隔离运行时</text>
+  <text x="38" y="587" class="bt-g">三、@botiverse/oar · 16 个内置运行时</text>
   <text x="38" y="608" class="bs">Codex Turn · Claude/DSH Chat · 10+ Runtime</text>
   <text x="38" y="627" class="bs">纯观测归约 SessionView · Codex Chat 暂 opt-in</text>
+  <text x="38" y="646" class="bs">Pi Durable SDK 使用宿主注册的 Harness，在宿主进程内执行</text>
   <rect x="500" y="560" width="456" height="94" rx="8" class="box-r" />
   <text x="514" y="587" class="bt-r">原生高隔离保底通道（显式拆分）</text>
   <text x="514" y="608" class="bs-r">setpriv + dynamic_tools + config/read 审计</text>

@@ -32,7 +32,8 @@
   <a class="back" href="../">← All posts</a>
   <p class="eyebrow">Runtime Foundation · Architecture &amp; Engineering</p>
   <h1>How LoopX Integrates OAR: Capabilities, Architectural Tradeoffs, and <span class="keep-together">Workbench Convergence</span></h1>
-  <p class="lead">On December 6, 2026, <a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a> brought the shared <code>@botiverse/oar</code> session host and the Workbench Python bridge to <code>main</code> at <a href="https://github.com/loopx-project/loopx/commit/93be88db86f6d392b94208fc09920a551833fc56"><code>93be88db</code></a>. Direct Node transport, Workbench capability updates, a unified Node baseline and legacy-path removal remain open proposals. This article traces the eight engineering tradeoffs behind those choices.</p>
+  <p class="lead">On December 6, 2026, <a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a> landed the shared OAR session host. The Workbench direct Node client (<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>) and legacy-path cleanup (<a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a>) have since merged. Workbench capabilities (<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>) and the Node baseline and Desktop sidecar (<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>) remain open against <code>main</code>.</p>
+  <p>Sections 1–5 and the diagrams reconstruct the 08:20 UTC review that day. The Python bridge had shipped in <a href="https://github.com/loopx-project/loopx/commit/93be88db86f6d392b94208fc09920a551833fc56"><code>93be88db</code></a>, and the direct client and legacy cleanup were still proposals. <a href="#rollout">Section 6</a> records what merged afterward.</p>
   <div class="byline"><a href="https://github.com/songoow">Song (@songoow)</a><span aria-hidden="true">·</span><time datetime="2026-12-06">December 6, 2026</time></div>
 </div>
 <div class="article-layout">
@@ -140,12 +141,12 @@
 
     <section id="rollout">
       <h2>6. Rollout status, upstream changes and ROI metrics</h2>
-      <p>As of December 6, 2026, the foundation (<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>) is on <code>main</code>. The remaining LoopX proposals have the following review targets.</p>
+      <p>On December 6, 2026, at <code>main</code> revision <a href="https://github.com/loopx-project/loopx/commit/e410b012e67a2fa75ff0056b16ab1362b931764d"><code>e410b012</code></a>, the four changes following the shared host (<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>) had these outcomes.</p>
       <ul>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> targets <code>main</code> and replaces <code>workbench_oar.py</code> with the direct Node client. Adopting this change requires rebuilding <code>apps/workbench</code>.</li>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a> targets the #10241 branch. It adds capability discovery and a shared session driver to that client.</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> merged into <code>main</code> and replaced <code>workbench_oar.py</code> with the direct Node client. Adopting this change requires rebuilding <code>apps/workbench</code>.</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a> now targets <code>main</code>. It builds on the merged #10241 client to add capability discovery and a shared session driver to that client.</li>
         <li><a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a> targets <code>main</code> independently to unify the Node floor at <code>24.21.0+</code> and package the Desktop sidecar.</li>
-        <li><a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> also targets <code>main</code> independently to retire legacy execution paths.</li>
+        <li><a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> merged into <code>main</code> and retired legacy execution paths.</li>
       </ul>
       <p>Once <code>@botiverse/oar@0.145.0+</code> publishes upstream <code>#1335–#1337</code> and <code>#1341–#1343</code>, bump lockfiles and remove the last three isolated shims in <code>session_hub.ts</code> / <code>session_policy.ts</code>, followed by the <code>sessions.sqlite</code> (<code>openVoyage</code>/batching) and <code>goal_worker.ts</code> guardrail slices.</p>
 
