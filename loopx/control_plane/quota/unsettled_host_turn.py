@@ -516,6 +516,14 @@ def apply_receipt_bound_wait_recovery(
         from ..work_items.action_selection_contract import render_cli_command_prefix
 
         assert settlement_progress is not None
+        if settlement_progress.get("state") == "settled" and settlement_progress.get("checkpoint_recovery_required") is True:
+            # attach_settlement_progress has rendered the exact bound read command.
+            cli = payload["interaction_contract"]["cli_channel"]
+            cli.pop("settlement_plan", None)
+            cli.update(next_cli_actions=[payload["settlement_progress"]["checkpoint_context_command"]],
+                       spend_after_validation=False, spend_allowed_now=False,
+                       spend_policy="The original debit is committed. Only its checkpoint supplement is owed.")
+            return True
         plan = build_turn_scoped_cli_settlement_plan(
             goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
             turn_instance_id=turn_instance_id,
@@ -567,10 +575,9 @@ def _apply_recovery_projection(
     payload.pop("selected_todo", None)
     payload.pop("todo_id", None)
     payload.pop("action_portfolio", None)
-    if recovery.get("repair") == "execution_loss_closeout":
-        # Ordinary preparation was built for potential current work. Its
-        # claim must never replace the prior Turn's administrative recovery.
-        payload.pop("execution_preparation", None)
+    # Ordinary preparation was built for potential current work. Its
+    # claim must never replace a prior or settled Turn's recovery.
+    payload.pop("execution_preparation", None)
     payload.update(
         {
             "decision": "blocked_wait" if attention else "unsettled_host_turn_recovery",

@@ -3,8 +3,7 @@ import { t } from '../i18n';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
-import brandIconLight from '../assets/loo-icon-paper.svg';
-import brandIconDark from '../assets/loo-icon-dark.svg';
+import { LoopCycleIcon } from './LoopCycleIcon';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
 import { IconSend, IconStop } from './icons';
@@ -142,6 +141,7 @@ export function StewardConversation({
   const turnRef = useRef<ManagerTurn | null>(null);
   const attemptRef = useRef(0);
   const cursorRef = useRef<string>('');
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
@@ -172,6 +172,7 @@ export function StewardConversation({
     // a later status refresh does not open another session over the one already open.
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
+      unconfirmedPost.current = null;
       attemptRef.current++;
       sendAbort.current?.abort();
       streamAbort.current?.abort();
@@ -183,7 +184,11 @@ export function StewardConversation({
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
-    if (deferSessionOpen || openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
+    if (deferSessionOpen) {
+      if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
+      return;
+    }
+    if (openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
     let alive = true;
     const controller = new AbortController();
     setError(null);
@@ -361,7 +366,11 @@ export function StewardConversation({
     }
     setError(null);
     const localId = `local-${Date.now()}-${attempt}`;
-    const clientTurnId = (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
+    const previous = unconfirmedPost.current;
+    const retry = previous?.sessionId === id && previous.message === body ? previous : null;
+    // Rejecting a retry does not resolve the original POST whose receipt was lost.
+    unconfirmedPost.current = retry;
+    const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', steps: [], answer: '', error: null });
     setDraft('');
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: null, turnId: null }]);
@@ -370,6 +379,7 @@ export function StewardConversation({
     try {
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
+      unconfirmedPost.current = null;
       showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
@@ -384,6 +394,11 @@ export function StewardConversation({
         showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
+      }
+      // A transport or gateway failure can hide a committed Core Turn. Resubmitting
+      // the restored draft must recover that receipt with its original request ID.
+      if (!(cause instanceof ManagerError) || cause.status >= 500 || cause.status === 408) {
+        unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
       }
       showTurn(null);
       const message = managerErrorText(cause);
@@ -493,8 +508,7 @@ export function StewardConversation({
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
-        <img className="loo-light" src={brandIconLight} alt="" width="44" height="44" />
-        <img className="loo-dark" src={brandIconDark} alt="" width="44" height="44" />
+        <LoopCycleIcon state="running" size={44} />
       </span>
       <h2>{t('loopx.stewardHelloTitle')}</h2>
       <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>
@@ -648,6 +662,7 @@ export function StewardConversation({
                 aria-label={t('composer.message')}
                 onChange={event => {
                   const nextValue = event.target.value;
+                  unconfirmedPost.current = null;
                   setDraft(nextValue);
                   if (canLookupSessions) {
                     const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;

@@ -401,20 +401,20 @@
  */
 [data-palette='codex'] {
   --p-bg: #ffffff;
-  --p-side: #f9f9f9;
-  --p-fg: #0d0d0d;
-  --p-dim: #6b6b6b;
-  --p-accent: #0d0d0d;
+  --p-side: #f5f4f7;
+  --p-fg: #18181b;
+  --p-dim: #6e6e78;
+  --p-accent: #18181b;
   --p-accent-fg: #ffffff;
 }
 
 [data-palette='codex'][data-theme='dark'] {
-  --p-bg: #212121;
-  --p-side: #181818;
-  --p-fg: #ececec;
-  --p-dim: #9b9b9b;
-  --p-accent: #ececec;
-  --p-accent-fg: #212121;
+  --p-bg: #1b1a1f;
+  --p-side: #1b1a1f;
+  --p-fg: #ededf0;
+  --p-dim: #93929d;
+  --p-accent: #ededf0;
+  --p-accent-fg: #1b1a1f;
 }
 
 /*
@@ -478,9 +478,32 @@
    pins three tokens to the measured values: the card surface, the hairline, and the muted
    terracotta ring a selected control wears. The :not is only there to out-rank the mixing above. */
 [data-palette='codex']:not([data-palette='paper']) {
-  --surface: #fafaf8;
-  --border: #ebebe9;
-  --shadow-selected: inset 0 0 0 1px #a98d7f;
+  --surface: #ffffff;
+  --surface-2: #f9f9fb;
+  --faint: #9898a3;
+  --border: #eae9ef;
+  --border-strong: #dcdbe3;
+  --hover: rgba(24, 24, 27, 0.04);
+  --active: #e7e6eb;
+  --user-bg: #f1f1f4;
+  --code-bg: #f9f9fb;
+  --warn: #c76b30;
+  --below: #ffffff;
+  --shadow-selected: inset 0 0 0 1px #dcdbe3;
+}
+
+[data-palette='codex'][data-theme='dark']:not([data-palette='paper']) {
+  --below: #1b1a1f;
+  --surface: #232227;
+  --surface-2: #1f1f24;
+  --faint: #64636e;
+  --border: #2a2930;
+  --border-strong: #393842;
+  --hover: rgba(255, 255, 255, 0.045);
+  --active: #29282e;
+  --user-bg: #2d2c33;
+  --code-bg: #1f1f24;
+  --warn: #d9874c;
 }
 
 /* Only the Codex light composer shares its canvas. Other palettes and dark mode
@@ -1217,11 +1240,6 @@ html.list-open body {
   flex-shrink: 0;
 }
 
-/* The brand tile follows the theme: paper ink on light, light ink on dark. */
-.brand-icon.loo-dark { display: none; }
-[data-theme='dark'] .brand-icon.loo-light { display: none; }
-[data-theme='dark'] .brand-icon.loo-dark { display: block; }
-
 .sidebar-search {
   width: 100%;
   height: 34px;
@@ -1700,10 +1718,20 @@ html.list-open body {
 }
 
 .markdown a.file-link:focus-visible,
-.markdown a.thread-link:focus-visible {
+.markdown a.thread-link:focus-visible,
+.bubble a.file-link:focus-visible {
   outline: 2px solid var(--border-strong);
   outline-offset: 2px;
   border-radius: 3px;
+}
+
+/* A path in a person's own message is the same link in words that are not Markdown: underlined as in an answer. */
+.bubble a.file-link {
+  position: relative;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
 }
 
 .file-link-note {
@@ -13711,6 +13739,14 @@ body:has(.chat-home) .pet { visibility: hidden; }
 .personal-setting-line small.personal-talk-hint, small.personal-talk-hint { display: block; margin: 2px 0 10px; color: var(--faint); font-size: 12px; line-height: 1.6; }
 .desk-signals-note { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .desk-signals-note.problem { color: var(--warn); }
+.worker-review-matters { padding: 12px 14px; }
+.topbar-chip.worker-review-entry { pointer-events: auto; cursor: pointer; }
+.worker-review-matters h3 { margin: 0 0 6px; font-size: 13px; }
+.worker-review-matters .desk-subscriptions-toggle { min-height: 38px; flex-wrap: wrap; text-align: start; color: var(--text); overflow-wrap: anywhere; }
+.worker-review-matters .desk-signals > ul { max-height: min(42dvh, 360px); overflow: auto; }
+.worker-review-matters .desk-signal-row { flex-wrap: wrap; }
+.worker-review-matters .desk-signal-summary { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
+.matter-signal-pages { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .desk-subscriptions.desk-signals > ul > li { display: block; color: var(--muted); }
 .desk-signal-row { display: flex; align-items: center; gap: 6px 10px; min-width: 0; }
 .desk-signals time { flex: none; color: var(--faint); }
@@ -15633,10 +15669,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   padding: 64px 0 calc(116px + 6vh);
   text-align: center;
 }
-.steward-greeting-mark { font-size: 0; line-height: 0; opacity: 0.92; margin-bottom: 2px; }
-.steward-greeting-mark .loo-dark { display: none; }
-[data-theme='dark'] .steward-greeting-mark .loo-light { display: none; }
-[data-theme='dark'] .steward-greeting-mark .loo-dark { display: inline; }
+.steward-greeting-mark { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px; }
 .steward-greeting h2 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.02em; }
 .steward-greeting-asks { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
 .steward-ask {
@@ -15745,8 +15778,8 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .goal-host-turns p, .goal-host-turns ul { margin: 4px 0; }
 .goal-host-turns ul { padding-inline-start: 18px; }
 .goal-details .goal-tasks-controls { min-width: 0; }
-.goal-details .goal-tasks-filters { flex-wrap: nowrap; overflow-x: auto; }
-.goal-details .goal-tasks-filters > button { flex-shrink: 0; white-space: nowrap; }
+.goal-details .goal-tasks-filters { flex-wrap: wrap; }
+.goal-details .goal-tasks-filters > button { white-space: nowrap; }
 .goal-details .goal-tasks-controls input { min-width: 0; width: 100%; }
 .goal-details .goal-files, .goal-details .goal-acceptance { min-width: 0; }
 .goal-details .goal-acceptance-head { flex-wrap: wrap; }

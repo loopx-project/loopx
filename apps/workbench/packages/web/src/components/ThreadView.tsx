@@ -9,7 +9,10 @@ import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type 
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { usePathLinks, type AskPaths } from '../path-presence';
+import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
+import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
 import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
@@ -190,6 +193,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // The thread list changes as threads come and go; the index built from it keeps a stable shape,
   // so parsed messages are not parsed again for every unrelated refresh.
   const threadLinks = useMemo(() => (threads?.length ? threadLinkIndex(threads) : null), [threads]);
+  // Where the paths a message names are asked about: this machine, this conversation. The demo has no files.
+  const pathSource = useMemo(() => historyApi && historyThreadId && !historyApi.demo && !historyThreadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+    ? { scope: `${historyApi.host ?? ''}\n${historyThreadId}`, ask: (paths: string[]) => historyApi.threadPaths(historyThreadId, paths) }
+    : null, [historyApi, historyThreadId]);
   const jump = useMemo(() => (onOpenThread ? { open: onOpenThread } : null), [onOpenThread]);
   const historyClient = useMemo(() => {
     if (!historyApi || !historyThreadId) return undefined;
@@ -370,7 +377,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                   {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
                   {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
-                  {body}
+                  <MessageText text={body} paths={pathSource} />
                 </div>
               )}
               {!body && (item.fromTerminal || item.scheduled) && (
@@ -411,7 +418,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant':
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} />;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} paths={pathSource} />;
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
@@ -1070,7 +1077,16 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   );
 }
 
-const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
+/** Wraps Markdown tables in a rounded hairline frame that scrolls cleanly on narrow screens. */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table-wrap">
+      <table {...props} />
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
 const MARKDOWN_PLUGINS = [remarkGfm, remarkLatexMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
@@ -1107,20 +1123,42 @@ interface AssistantProps {
   onOpen: (url: string, name?: string) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
+  /** Where the paths it names are asked about; `null` where none can be linked. */
+  paths?: PathSource | null;
 }
+
+/** Where the paths a message names are asked about: a machine and a conversation, and the way to ask. */
+interface PathSource { scope: string; ask: AskPaths }
+
+/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
+const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
+const addressRefs = (text: string): PathRef[] =>
+  [...text.matchAll(WEB_ADDRESS)].map(match => {
+    // A sentence's stop after it is not part of the address.
+    let end = match.index! + match[0].length;
+    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
+    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
+  });
 
 /**
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks }: AssistantProps) {
-  // Looked for once the message is complete: a path that is still being typed would not be found.
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, paths }: AssistantProps) {
+  // Looked for once the message is complete: a path that is still being typed would not be found, and it is
+  // an answer's own completed words that let the daemon show the files it names beyond the thread's folders.
+  const asked = useMemo(() => (done ? uniquePaths(findPathRefs(text)) : []), [done, text]);
+  const { linkable, key } = usePathLinks(paths?.scope, asked, paths?.ask, done);
   const plugins = useMemo(() => {
     const mentions = threadLinks ? threadMentions(threadLinks) : null;
     const places = done ? imagePlaces(text, roots) : [];
-    const list = mentions ? [...MARKDOWN_PLUGINS, mentions] : MARKDOWN_PLUGINS;
-    return places.length ? [...list, placeImages(places)] : list;
-  }, [done, text, roots, threadLinks]);
+    // A path that is a picture is shown, not linked. The paths left become links, each whole: a thread id
+    // inside the path of a stored attachment names a folder there, not a conversation. Mentions of other
+    // conversations come last, and leave a link's label alone.
+    const list = places.length ? [...MARKDOWN_PLUGINS, placeImages(places)] : MARKDOWN_PLUGINS;
+    const linked = key ? [...list, pathLinks(linkable)] : list;
+    return mentions ? [...linked, mentions] : linked;
+  }, [done, text, roots, threadLinks, linkable, key]);
   const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
@@ -1133,6 +1171,14 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
       </div>
     </div>
   );
+});
+
+/** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
+const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
+  const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
+  const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
+  const parts = useMemo(() => splitAtRefs(text, refs, ref => ref.url !== undefined || linkable(ref.path)), [text, refs, linkable]);
+  return <>{parts.map((part, index) => typeof part === 'string' ? part : <MarkdownLink key={index} href={part.url ?? `file://${part.path}`}>{part.text}</MarkdownLink>)}</>;
 });
 
 /** Text an agent wrote, read as Markdown, for places outside a thread's own timeline. */
@@ -1304,12 +1350,13 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
-/** A tool approval: allowed, or refused (which a cancellation amounts to here). */
+/** Keep the history of an approval aligned with the recorded outcome. */
 function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[]): Trace {
   const decision = item.decision;
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
-  const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if ('cancelled' in decision) return { icon: 'hand', text: t('trace.approvalCancelled', title) };
+  const allowed = item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 

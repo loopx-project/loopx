@@ -3029,8 +3029,11 @@ const larkTopicEventRejectionReasons = [
   "self_message",
   "invalid_routing_state",
   "not_addressed",
+  "worker_co_addressed",
   "historical_context_only",
   "bot_message",
+  "bot_loop_hop_limit",
+  "bot_loop_cooldown",
   "human_identity_unverified",
 ] as const;
 export type LarkTopicEventRejectionReason = typeof larkTopicEventRejectionReasons[number];

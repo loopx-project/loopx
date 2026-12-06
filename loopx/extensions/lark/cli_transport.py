@@ -41,13 +41,18 @@ def default_subprocess_runner(
     cwd: Path | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    completed = subprocess.run(
-        args,
-        cwd=str(cwd) if cwd else None,
-        timeout=timeout,
-        capture_output=True,
-        text=True, encoding="utf-8", errors="replace",
-    )
+    try:
+        completed = subprocess.run(
+            args,
+            cwd=str(cwd) if cwd else None,
+            timeout=timeout,
+            capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        if exc.filename != args[0]:
+            raise
+        return {"returncode": 1, "stdout": "", "stderr": str(exc), "spawn_failed": True}
     return {
         "returncode": completed.returncode,
         "stdout": completed.stdout,
@@ -114,12 +119,13 @@ def run_command(
     stdout = str(result.get("stdout") or "")
     stderr = str(result.get("stderr") or "")
     parsed = _parse_json(stdout)
-    ok = int(result.get("returncode") or 0) == 0 and _parsed_ok(parsed)
+    failed_to_start = result.get("spawn_failed") is True
+    ok = not failed_to_start and int(result.get("returncode") or 0) == 0 and _parsed_ok(parsed)
     return {
         "command": command,
         "executed": True,
         "ok": ok,
-        "returncode": result.get("returncode"),
+        "returncode": None if failed_to_start else result.get("returncode"),
         "stdout": stdout,
         "stderr": stderr,
         "json": parsed,

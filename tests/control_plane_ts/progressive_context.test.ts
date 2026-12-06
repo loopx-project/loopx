@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {visionAuthoringContract} from "../../loopx/control_plane/goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabilities/explore_context_delivery.ts";
-import {contextReadSectionDigests, initialContextReadPointers,
+import {contextReadSectionDigests, initialContextReadPointers, inlineNormalWorkOpening, pendingInboxSettlementSelectors,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {referenceExploreGuidance} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
@@ -265,6 +265,26 @@ test("ready work defers exact settlement authoring to the original capture", () 
     interaction_contract: {user_channel: {action_required: false}, agent_channel: {delivery_allowed: true},
       cli_channel: {execution_preparation: {state: "ready", todo_id: "t"},
         settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: [step]}}}};
+  const channel = payload.interaction_contract.agent_channel;
+  const observed = {host_action: "ack_observed_rrule_without_update",
+    host_action_contract: "quota_scheduler_ack_from_matching_host_observation",
+    ack_hint: {schema_version: "app_automation_scheduler_ack_hint_v0", after: "matching_host_rrule_observed",
+      route_binding: {registry_bound: true, runtime_root_bound: true, turn_instance_bound: true},
+      execute: true, no_spend: true, args: {...identity, host_match_observed: true}}};
+  const pending = {...payload, scheduler_hint: {app_automation: observed}, interaction_contract: {
+    ...payload.interaction_contract, agent_channel: {...channel, required_reads: [
+      {kind: "operator_inbox", capability_id: "manager-context", ordering: "before_work",
+        source: "turn_start_capability_hook", hook_id: "manager.context_inbox", command: "read inbox"}]}}};
+  const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
+  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
+    detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
+    {...pending, interaction_contract: payload.interaction_contract},
+    {...pending, selected_todo: {todo_id: "different"}},
+    {...pending, scheduler_hint: {app_automation: {...observed, host_action: "update_current_heartbeat_rrule"}}},
+    {...pending, scheduler_hint: {app_automation: {...observed, ack_hint: {...observed.ack_hint,
+      args: {...observed.ack_hint.args, turn_instance_id: "previous"}}}}}])
+    assert.equal(pendingInboxSettlementSelectors(changed), undefined);
   const before = structuredClone(payload);
   const path = ["interaction_contract", "cli_channel", "settlement_plan", "ordered_steps", 0];
   const view = progressiveContextPlan({surface: "quota_packet", payload}) as {
@@ -939,9 +959,9 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   const source = {path: "complete.json", sha256: "pinned-source"};
   const details = {...source, instruction: "Read the pinned source before dependent work.",
     unread_context_index: {source, pointers: [agendaPath + "/items"], coverage_confirmed: false, read_before_dependent_work: true}};
-  function opening(agenda: Record<string, unknown>, contextDetails = details) {
+  function opening(agenda: Record<string, unknown>, contextDetails: typeof details | null = details) {
     const channel = payload.interaction_contract.agent_channel;
-    return initialContextReadPointers({...payload, context_details: contextDetails, interaction_contract: {
+    return initialContextReadPointers({...payload, context_details: contextDetails ?? undefined, interaction_contract: {
       ...payload.interaction_contract, agent_channel: {...channel, work_context: {sources: [
         {...managerSource, content: {...managerSource.content, unfinished_delegations: agenda}}, exploreSource,
       ]}},
@@ -951,12 +971,16 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   const cue = first.indexOf(agendaPath + "/return_attention");
   assert.ok(cue >= 0 && cue < first.indexOf(agendaPath + "/incoming_count"));
   assert.ok(first.includes("/interaction_contract/agent_channel/required_reads") && !first.includes(agendaPath));
+  assert.ok(opening(compact, null).includes(agendaPath));
   for (const changed of [
     {...compact, supporting_material_pointer: agendaPath + "/other"},
     {...compact, incoming_count: -1}, {...compact, future_gate: true},
     {...compact, return_attention: {...attention, future_gate: true}},
   ]) assert.ok(opening(changed).includes(agendaPath));
   assert.ok(opening(compact, {...details, sha256: "other-source"}).includes(agendaPath));
+  assert.ok(opening(compact, {...details, unread_context_index: {
+    ...details.unread_context_index, pointers: ["/unrelated/items"],
+  }}).includes(agendaPath));
 
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
@@ -976,4 +1000,38 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     entry => "/" + entry.path.map(k => String(k)).join("/"),
   );
   assert.equal(smallDeferred.some(ptr => ptr.includes("unfinished_delegations")), false);
+});
+
+test("inline work preserves the current scoped step and omits its server-owned basis", () => {
+  const identity = {todo_id: "check", agent_id: "worker", effect_id: "effect"};
+  const selected = {todo_id: "check", text: "Qualify delivery."};
+  const context = {schema_version: "loopx_turn_envelope_v1", ok: true, should_run: true,
+    effective_action: "normal_run", normal_delivery_allowed: true, selected_todo: selected,
+    heartbeat_receipt: {settlement_identity: identity},
+    scheduler_hint: {action: "run_now", app_automation: {host_action: "none"}},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0", mode: "bounded_delivery",
+      user_channel: {action_required: false},
+      agent_channel: {delivery_allowed: true, must_attempt: true, required_reads: [],
+        work_context: {complete: true, selected_todo_text_verified: true, selected_todo_ref: "selected_todo"}},
+      cli_channel: {execution_preparation: {state: "ready", todo_id: "check"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: [
+          {kind: "durable_writeback", owner: "agent", semantic_closeout_command_template: "settle this turn"},
+        ]}}}};
+  const original = inlineNormalWorkOpening(context, {});
+  assert.ok(original);
+  const lane = {todo_id: "check", agent_id: "worker", next_step: "Verify the repaired export.",
+    next_action_basis: `sha256:${"a".repeat(64)}`};
+  const open = (row: Record<string, unknown>) => inlineNormalWorkOpening({...context, agent_lane_next_action: row}, {});
+  const result = open(lane);
+  assert.deepEqual(result?.work_opening, {effective_action: "normal_run", reason: undefined,
+    selected_todo: selected, settlement_identity: identity, settlement_command: "settle this turn",
+    next_step: lane.next_step});
+  const work = result?.work_opening as Record<string, unknown>;
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
+  assert.equal(bytes({...work, next_action_basis: lane.next_action_basis}) - bytes(work), 94);
+  const selectedPaths = initialContextReadPointers({...context, agent_lane_next_action: lane}, []);
+  assert.ok(selectedPaths.includes("/agent_lane_next_action/next_step"));
+  assert.ok(!selectedPaths.includes("/agent_lane_next_action/next_action_basis"));
+  for (const change of [{todo_id: "other"}, {agent_id: "peer"}, {next_step: " "}, {next_step: true}, {next_step: "字".repeat(800)}])
+    assert.equal(open({...lane, ...change}), undefined);
 });

@@ -17,6 +17,7 @@ import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
+import {COMPLETE_TURN_DECISION_VERSION} from "./turn_envelope_codec.ts";
 import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
@@ -81,6 +82,25 @@ function readySettlementIdentity(context: JsonObject, interaction: JsonObject,
     ? identity : undefined;
 }
 
+/** A matching cadence has a receipt-bound acknowledgement, but no host edit.
+ * Keep its original execution route in this capture alongside settlement. */
+function observedScheduleRead(app: JsonObject, identity: JsonObject): JsonObject | undefined {
+  const state = jsonObject(app.stateful_backoff), ack = jsonObject(app.ack_hint);
+  const args = jsonObject(ack?.args), binding = jsonObject(ack?.route_binding);
+  if (app.host_action !== "ack_observed_rrule_without_update" || app.host_surface !== "codex_app" ||
+      app.execution_interval_policy != null || app.failure_hint != null || app.fallback_hint != null ||
+      state?.host_update_failure != null || state?.apply_needed !== false ||
+      state.ack_needed !== true || ack?.after !== "matching_host_rrule_observed" ||
+      ack.execute !== true || ack.no_spend !== true || !Array.isArray(ack.cli_args) || !ack.cli_args.length ||
+      binding?.turn_instance_bound !== true || args?.host_match_observed !== true ||
+      !identity.turn_instance_id || args.turn_instance_id !== identity.turn_instance_id ||
+      args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id) return undefined;
+  return {host_action: app.host_action, no_spend: ack.no_spend,
+    supporting_material_pointer: "/scheduler_hint/app_automation",
+    instruction: "Read this pointer with recovery.command --select before acknowledging the observed schedule. " +
+      "Use its original ack_hint. The same read can select /interaction_contract/cli_channel/settlement_plan."};
+}
+
 /** A normal work decision can be opened inline only when its complete current
  * work sources and exact settlement route are available from the same capture. */
 export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints: JsonObject): JsonObject | undefined {
@@ -95,19 +115,32 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
   if (agent?.must_attempt !== true || !Array.isArray(agent.required_reads) || agent.required_reads.length ||
       agent.next_task_action != null || work?.complete !== true || work.selected_todo_text_verified !== true ||
       work.selected_todo_ref !== "selected_todo" || work.unavailable_context != null || user?.action_required !== false ||
-      scheduler?.action !== "run_now" || jsonObject(scheduler.app_automation)?.host_action !== "none") return undefined;
+      scheduler?.action !== "run_now") return undefined;
   const plan = jsonObject(cli?.settlement_plan), identity = readySettlementIdentity(context, interaction, plan);
   if (!identity || plan?.schema_version !== "quota_settlement_plan_v2") return undefined;
+  const app = jsonObject(scheduler.app_automation);
+  const scheduleRead = app && observedScheduleRead(app, identity);
+  if (app?.host_action !== "none" && (!scheduleRead || typeof agent.primary_action !== "string" ||
+      !agent.primary_action)) return undefined;
   const writebacks = orderedSettlementSteps(plan)?.map(jsonObject).filter(step => step?.kind === "durable_writeback");
   const writeback = writebacks?.[0];
   if (writebacks?.length !== 1 || writeback?.owner !== "agent" ||
       typeof writeback.semantic_closeout_command_template !== "string") return undefined;
+  const lane = jsonObject(context.agent_lane_next_action);
+  // A scoped recommendation can change while the Todo declaration stays fixed.
+  // On ambiguous inputs keep the full reader and its original context.
+  if (lane?.next_step != null && (lane.todo_id !== identity.todo_id || typeof lane.agent_id !== "string" ||
+      !lane.agent_id || lane.agent_id !== identity.agent_id ||
+      typeof lane.next_step !== "string" || !lane.next_step.trim())) return undefined;
   const workOpening = {effective_action: context.effective_action, reason: context.reason,
-    selected_todo: context.selected_todo, settlement_identity: identity,
+    selected_todo: context.selected_todo,
+    ...(lane?.next_step != null ? {next_step: lane.next_step} : {}),
+    settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
   const opening = {work_opening: workOpening, before_work: {
     ...envelopeConstraints,
+    ...(scheduleRead ? {primary_action: agent.primary_action, app_automation: scheduleRead} : {}),
     work_context: work, required_reads: agent.required_reads, user_channel: user,
     execution_preparation: cli?.execution_preparation, delivery_workspace_causality: cli?.delivery_workspace_causality,
   }};
@@ -319,6 +352,36 @@ function observedTextAppend(value: unknown, proof: unknown, identity: ReturnType
   const prefix = bytes.subarray(0, prefixBytes).toString("utf8");
   if (observedSectionDigest(identity(prefix, ["context", ...field.path]), field) !== parts[2]) return undefined;
   return {prefixBytes, suffix: bytes.subarray(prefixBytes).toString("utf8")};
+}
+
+/** Supplemental navigation after the required operator read, never an alternate work opening. */
+export function pendingInboxSettlementSelectors(context: JsonObject): string[] | undefined {
+  const interaction = jsonObject(context.interaction_contract), plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+  if (!interaction || plan?.schema_version !== "quota_settlement_plan_v2" || context.autonomous_replan_obligation != null
+      || context.replan_action_packet != null || !readySettlementIdentity(context, interaction, plan)) return undefined;
+  const reads = jsonObject(interaction.agent_channel)?.required_reads;
+  if (!Array.isArray(reads) || !reads.some(value => {
+    const read = jsonObject(value);
+    return read?.kind === "operator_inbox" && read.capability_id === "manager-context"
+      && read.source === "turn_start_capability_hook" && read.hook_id === "manager.context_inbox"
+      && read.ordering === "before_work" && typeof read.command === "string" && read.command.length > 0;
+  })) return undefined;
+  const vision = reusableVisionAuthoring(context);
+  if (!vision) return undefined;
+
+  const appPath = ["scheduler_hint", "app_automation"];
+  const app = jsonObject(at(context, appPath)), ack = jsonObject(app?.ack_hint), args = jsonObject(ack?.args);
+  const binding = jsonObject(ack?.route_binding), identity = jsonObject(plan.identity)!;
+  if (app?.host_action !== "ack_observed_rrule_without_update"
+      || app.host_action_contract !== "quota_scheduler_ack_from_matching_host_observation"
+      || ack?.schema_version !== "app_automation_scheduler_ack_hint_v0" || ack.after !== "matching_host_rrule_observed"
+      || binding?.registry_bound !== true || binding.runtime_root_bound !== true || binding.turn_instance_bound !== true
+      || ack.execute !== true || ack.no_spend !== true || args?.host_match_observed !== true
+      || args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id
+      || args.turn_instance_id !== identity.turn_instance_id) return undefined;
+  const attachments = [...vision.path.slice(0, -1), "optional_attachments"];
+  return [pointer(vision.path), ...(at(context, attachments) !== undefined ? [pointer(attachments)] : []),
+    pointer([...appPath, "host_action"]), pointer([...appPath, "ack_hint"])];
 }
 
 function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject[],
@@ -1021,20 +1084,28 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   const observed = observe && pointers.length
     ? withLinkedObservedRemainder(observedFirstRead(codec, pointers, exactBody), initial, openingSplit?.details) : undefined;
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
+  const detail = initial?.initial && request.include_vision_detail !== true && options?.progressive_enabled !== false
+    ? pendingInboxSettlementSelectors(requireJsonObject(request.context, "current projection")) : undefined;
   return contextProjectionChanges(source, {context: required.context, delivery, projected: required.projected,
     ...(observed ? {observed_first_read: observed} : {}),
     read_sections: inlineReadSections(request, required.context, exactBody),
-    ...(initial ? {initial_read_plan: {...initial, ...(inlineOpening ? {inline_opening: inlineOpening} : {})}} : {})},
+    ...(initial ? {initial_read_plan: {...initial, ...(detail ? {settlement_detail_select: detail,
+      settlement_detail_source: {path: options?.path, sha256: options?.sha256}} : {}), ...(inlineOpening ? {inline_opening: inlineOpening} : {})}} : {})},
     sourceValues, undefined, true);
 }
 
 /** Stateless presentation uses the same plan without inventing a native session,
  * retained baseline or admission identity. Hosts may add delta independently. */
-export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject): JsonObject {
+export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject,
+    navigate?: (context: JsonObject) => JsonObject | undefined): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
   const required = requiredNativeContext(request, values, retainReadyAuthoring(plan ?? contextProjectionPlan(request)));
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
-  return contextProjectionChanges(source, {context: required.context, projected: required.projected}, values, undefined, true);
+  const navigation = navigate?.(required.context);
+  return {
+    ...contextProjectionChanges(source, {context: required.context, projected: required.projected}, values, undefined, true),
+    ...(navigation ? {navigation_plan: navigation} : {}),
+  };
 }
 
 /** The saved-view gate cannot tell what the model's first reader will render.
@@ -1193,9 +1264,19 @@ function boundReplanReview(decision: JsonObject) {
   const todo = selectedWorkTodoId(decision);
   const agent = decision.agent_id ?? jsonObject(decision.agent_identity)?.agent_id;
   if (!review || typeof packet?.obligation_id !== "string" || packet.obligation_id !== review.obligation_id
-      || packet.settlement_only === true || todo === null || cli?.selection_required === true || identity?.todo_id !== todo
-      || typeof decision.goal_id !== "string" || identity.goal_id !== decision.goal_id
-      || typeof agent !== "string" || identity.agent_id !== agent) return undefined;
+      || packet.settlement_only === true || todo === null || cli?.selection_required === true
+      || typeof decision.goal_id !== "string" || typeof agent !== "string") return undefined;
+  if (identity) {
+    if (identity.todo_id !== todo || identity.goal_id !== decision.goal_id || identity.agent_id !== agent) {
+      return undefined;
+    }
+  } else {
+    // The managed capture retains the selected Todo's receipt binding for this read.
+    const selected = jsonObject(decision.selected_todo);
+    if (cli?.settlement_plan !== undefined || decision.schema_version !== COMPLETE_TURN_DECISION_VERSION
+        || decision.ok !== true || decision.should_run !== true || selected?.todo_id !== todo
+        || selected.selection_binding !== "heartbeat_receipt") return undefined;
+  }
   return {todo, review};
 }
 
@@ -1247,7 +1328,10 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   return {cue, fields, path: [...REPLAN_CONTEXT_PATH, "explore_basis", "work_yardsticks", index]};
 }
 
-function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredPointer?: string): JsonObject | undefined {
+const MANAGER_AGENDA_FIELDS = ["count_unit", "incoming_count", "outgoing_count", "omitted_count",
+  "return_attention", "planning_request", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"];
+
+function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferredAgendaPointer?: string): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
   const source = jsonObject(content), agenda = jsonObject(source?.unfinished_delegations);
   if (read.source !== "turn_start_capability_hook" || read.kind !== "operator_inbox"
@@ -1257,14 +1341,10 @@ function requiredManagerAgenda(value: unknown, requiredReads: unknown[], deferre
       || !agenda || agenda.read_command !== read.command || agenda.count_unit !== "request"
       || agenda.scan_complete !== true || agenda.unavailable_count !== 0
       || !requiredReads.some(required => isDeepStrictEqual(required, read))) return undefined;
-  // A projected agenda keeps its counts and return cues at this exact source;
-  // only its rows move to the pinned detail capture.
-  const deferred = deferredPointer !== undefined && agenda.supporting_material_pointer === deferredPointer
-    && !Object.hasOwn(agenda, "items");
-  if ((!deferred && !Array.isArray(agenda.items))
-      || !known(agenda, ["count_unit", deferred ? "supporting_material_pointer" : "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])) return undefined;
-  return agenda;
+  const inline = Array.isArray(agenda.items) && known(agenda, [...MANAGER_AGENDA_FIELDS, "items"]);
+  const deferred = deferredAgendaPointer !== undefined && agenda.supporting_material_pointer === deferredAgendaPointer
+    && known(agenda, [...MANAGER_AGENDA_FIELDS, "supporting_material_pointer"]);
+  return inline || deferred ? agenda : undefined;
 }
 
 /** A pending Manager Inbox read already delivers these scoped request rows. */
@@ -1280,6 +1360,7 @@ function managerAgendaOpeningFields(agenda: JsonObject | undefined): string[] | 
       || (Array.isArray(items) && (incoming + outgoing !== items.length + omitted
         || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048))) return undefined;
   const fields = ["incoming_count", "outgoing_count", "scan_complete"];
+  if (agenda.supporting_material_pointer !== undefined) fields.push("supporting_material_pointer");
   if (omitted === 0) return fields;
   // A complete scan can have a bounded display. Preserve the omission count
   // and reconciliation guidance while leaving the rows to the required read.
@@ -1369,14 +1450,14 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       replanReversal = scopedReplanYardstickReversal(context);
     }
   }
-  include("agent_lane_next_action", "next_step");
-  include("agent_lane_next_action", "next_action_basis");
-  include("interaction_contract", "user_channel");
-  for (const field of ["primary_action", "delivery_allowed", "must_attempt", "quiet_noop_allowed", "next_task_action"])
-    include("interaction_contract", "agent_channel", field);
   const cli = object(interaction.cli_channel), planPath = SETTLEMENT_PLAN_PATH;
   const plan = object(cli?.settlement_plan);
   const readyIdentity = readySettlementIdentity(context, interaction, plan);
+  include("agent_lane_next_action", "next_step");
+  if (!readyIdentity) include("agent_lane_next_action", "next_action_basis");
+  include("interaction_contract", "user_channel");
+  for (const field of ["primary_action", "delivery_allowed", "must_attempt", "quiet_noop_allowed", "next_task_action"])
+    include("interaction_contract", "agent_channel", field);
   const deferredReentry = hasBoundDatedTodoReentry(context, interaction, plan);
   const turnBindingRequired = cli?.turn_binding_required === true;
   const admissionFields = ["next_cli_actions", "spend_allowed_now", "spend_after_validation", "spend_policy"];
@@ -1405,11 +1486,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     ? channel.required_reads : [];
   const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
-  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({
-    source, index, agenda: requiredManagerAgenda(source, requiredInboxReads,
-      supportingSource && details && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
-        ? pointer([...work, "sources", index, "content", "unfinished_delegations"]) : undefined),
-  })) : [];
+  const unreadPointers = at(details, ["unread_context_index", "pointers"]);
+  const deferred = details && supportingSource && details.path === supportingSource.path
+    && details.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
+    ? new Set(unreadPointers) : undefined;
+  const sourceRows = Array.isArray(sources) ? sources.map((source, index) => {
+    const path = pointer([...work, "sources", index, "content", "unfinished_delegations"]);
+    const agenda = requiredManagerAgenda(source, requiredInboxReads, deferred?.has(path + "/items") ? path : undefined);
+    return {source, index, agenda};
+  }) : [];
   const attentionSources = sourceRows.filter(({agenda}) => managerReturnAttention(agenda));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);

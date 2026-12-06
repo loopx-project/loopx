@@ -56,6 +56,7 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
             "--dsh-model",
             "fixture-model",
             "--dsh-reasoning-effort=max",
+            "--dsh-max-tokens", "1024", "--dsh-max-tokens=2048",
         ],
         environ={"DEEPSEEK_API_KEY": "fixture-operator-token"},
         module_probe=_RUNTIME,
@@ -64,6 +65,8 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
     assert binding["executor"] == "dsh"
     assert binding["execution_profile"] == "fixture-provider/fixture-model@max"
     assert binding["available"] is True
+    assert binding["output_token_budget"]["max_tokens"] == 2048
+    assert binding["output_token_budget"]["source"] == "explicit_argument"
     assert "host_args" not in binding
     assert "fixture-operator-token" not in json.dumps(binding)
     assert (
@@ -87,6 +90,47 @@ def test_trusted_host_args_project_the_same_last_explicit_profile_without_raw_ar
         is None
     )
     assert turn_host_arg_option(["--dsh-model", "fixture"], "--host") is None
+
+
+@pytest.mark.parametrize("token_args", [
+    ["--dsh-max-tokens=0"],
+    ["--dsh-max-tokens", "-1"],
+    ["--dsh-max-tokens="],
+    ["--dsh-max-tokens", "not-an-integer"],
+    ["--dsh-max-tokens", "bad", "--dsh-max-tokens=2048"],
+    ["--dsh-max-tokens=", "--dsh-max-tokens", "2048"],
+])
+def test_trusted_dsh_binding_refuses_an_explicit_invalid_token_limit(token_args):
+    binding = managed_executor_binding_from_host_args(
+        ["--host=dsh", *token_args],
+        environ={"DEEPSEEK_API_KEY": "disposable-fixture"},
+        module_probe=_RUNTIME,
+    )
+
+    assert binding["available"] is False
+    assert binding["unavailable_reason"] == "invalid_output_token_limit"
+    assert binding["unavailable_remediation"] == [
+        REMEDY_CORRECT_EXECUTION_PROFILE, REMEDY_SELECT_INDIVIDUAL_HOST,
+    ]
+    assert binding["output_token_budget"]["max_tokens"] is None
+    assert binding["output_token_budget"]["source"] == "explicit_argument"
+
+
+@pytest.mark.parametrize(("limit", "ordinary", "operation"), [
+    (0, False, False), (1, True, True), (32768, True, True), (32769, True, False),
+])
+def test_delegated_token_limit_matches_selected_transport(limit, ordinary, operation):
+    argv = ["--host=dsh", "--dsh-model=test-model", "--dsh-reasoning-effort=high",
+            f"--dsh-max-tokens={limit}"]
+    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-key"}, "module_probe": _RUNTIME}
+    plain = managed_executor_binding_from_host_args(argv, **options)
+    native = managed_executor_binding_from_host_args(
+        [*argv, "--dsh-operation-module=/fixture/native.js"], **options,
+    )
+    assert plain["available"] is ordinary
+    assert native["available"] is operation
+    if not operation:
+        assert native["unavailable_reason"] == "invalid_output_token_limit"
 
 
 def test_trusted_codex_binding_projects_its_independent_agent_profile():

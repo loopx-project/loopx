@@ -1,0 +1,853 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { zh } from '../i18n/locales/zh';
+import { en } from '../i18n/locales/en';
+import { ja } from '../i18n/locales/ja';
+import type {
+  Api,
+  StewardInlineCard,
+  StewardSupervisionAction,
+  StewardSupervisionEventRecord,
+  StewardSupervisionGrant,
+  StewardSupervisionStatus,
+  StewardSurfaceSnapshot,
+  StewardTaskRecord,
+  Thread,
+} from '../api';
+
+export type LoopSupervisionIntent = 'supervise' | 'revoke';
+export type LoopSupervisionSource = 'top_bar' | 'chat_input';
+export type LoopTaskBucket = 'needs_you' | 'in_progress' | 'done';
+export type LoopTaskStateKey =
+  | 'waiting'
+  | 'running'
+  | 'queued_workspace'
+  | 'reviewing'
+  | 'failed'
+  | 'cancelled'
+  | 'user_intervened'
+  | 'completed';
+
+export interface LoopStandingSupervisionIntent {
+  armedAt: string;
+  source: LoopSupervisionSource;
+}
+
+export interface ClassifiedLoopTask {
+  task: StewardTaskRecord;
+  stateKey: LoopTaskStateKey;
+  bucket: LoopTaskBucket;
+  tone: 'waiting' | 'running' | 'reviewing' | 'error' | 'muted' | 'done';
+  isWaiting: boolean;
+  isReviewing: boolean;
+  activeGrant: StewardSupervisionGrant | null;
+  supervisable: boolean;
+}
+
+export interface LoopSupervisionOutcome {
+  mode: LoopSupervisionIntent;
+  source: LoopSupervisionSource;
+  executedAt: string;
+  globalEnabled: boolean;
+  pendingApprovalsCount: number;
+  eligibleTaskCount: number;
+  grantedTaskIds: string[];
+  alreadyGrantedTaskIds: string[];
+  revokedTaskIds: string[];
+  skippedTasks: Array<{ taskId: string; title: string; reason: string }>;
+  stoppedForApproval: boolean;
+  noEligibleTasks: boolean;
+  /** Number of currently supervisable tasks in this loop that hold an active grant (always <= eligibleTaskCount). */
+  activeGrantCount: number;
+  /** Whether a per-loop browser-scoped standing intent was cleared during revoke. */
+  clearedStandingIntent?: boolean;
+}
+
+export interface ScopedSupervisionUiState {
+  busy: boolean;
+  panelOpen: boolean;
+  receipt: LoopSupervisionOutcome | null;
+  error: string | null;
+  autoGrantedCount: number;
+}
+
+export const EMPTY_SCOPED_SUPERVISION_STATE: ScopedSupervisionUiState = {
+  busy: false,
+  panelOpen: false,
+  receipt: null,
+  error: null,
+  autoGrantedCount: 0,
+};
+
+const STANDING_INTENT_STORAGE_PREFIX = 'calli.loop.superviseIntent.v1:';
+
+export function readLoopStandingIntent(scopeKey: string): LoopStandingSupervisionIntent | null {
+  if (!scopeKey || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${STANDING_INTENT_STORAGE_PREFIX}${scopeKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LoopStandingSupervisionIntent>;
+    if (typeof parsed.armedAt !== 'string' || !parsed.armedAt) return null;
+    const source: LoopSupervisionSource = parsed.source === 'chat_input' ? 'chat_input' : 'top_bar';
+    return { armedAt: parsed.armedAt, source };
+  } catch {
+    return null;
+  }
+}
+
+export function writeLoopStandingIntent(scopeKey: string, intent: LoopStandingSupervisionIntent): void {
+  if (!scopeKey || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${STANDING_INTENT_STORAGE_PREFIX}${scopeKey}`, JSON.stringify(intent));
+  } catch {
+    // Ignore storage quota or private-mode failures; in-memory scoped state still holds for the active tab.
+  }
+}
+
+export function clearLoopStandingIntent(scopeKey: string): void {
+  if (!scopeKey || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${STANDING_INTENT_STORAGE_PREFIX}${scopeKey}`);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function splitTriggers(raw: string): string[] {
+  return raw
+    .split('|')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+const SUPERVISE_EXACT_PHRASES = new Set([
+  ...splitTriggers(zh['mainConv.supervise.chatTriggers']),
+  ...splitTriggers(en['mainConv.supervise.chatTriggers']),
+  ...splitTriggers(ja['mainConv.supervise.chatTriggers']),
+]);
+
+const REVOKE_EXACT_PHRASES = new Set([
+  ...splitTriggers(zh['mainConv.supervise.revokeTriggers']),
+  ...splitTriggers(en['mainConv.supervise.revokeTriggers']),
+  ...splitTriggers(ja['mainConv.supervise.revokeTriggers']),
+]);
+
+/**
+ * Deterministic explicit intent matcher for composer supervision commands.
+ * Matches only unambiguous standalone phrases so normal multi-sentence chat prompts
+ * are never silently intercepted or falsely treated as NLU.
+ */
+export function parseLoopSupervisionIntent(raw: string): LoopSupervisionIntent | null {
+  const normalized = raw
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[\u3002\uff01!\uff1f?.,\s]+$/g, '');
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  if (SUPERVISE_EXACT_PHRASES.has(lower)) return 'supervise';
+  if (REVOKE_EXACT_PHRASES.has(lower)) return 'revoke';
+  return null;
+}
+
+/** Matches backend StewardSupervisionService.grantTaskSupervision admission rules. */
+export function isTaskSupervisable(task: StewardTaskRecord): boolean {
+  if (task.supervisionFenced || task.promotedGoalId !== null) return false;
+  return (
+    task.status !== 'cancelled' &&
+    task.status !== 'completed' &&
+    task.status !== 'awaiting_approval' &&
+    task.status !== 'user_intervened'
+  );
+}
+
+/** Scoped supervision actions that strictly respect readonly tasks without expanding permissions. */
+export function supervisionActionsForTask(task: StewardTaskRecord): StewardSupervisionAction[] {
+  return task.readonly ? ['retry', 'continue'] : ['retry', 'continue', 'review', 'rework'];
+}
+
+function isTimestampAtOrAfter(candidateIso: string, baselineIso: string): boolean {
+  const candidateMs = Date.parse(candidateIso);
+  const baselineMs = Date.parse(baselineIso);
+  if (Number.isFinite(candidateMs) && Number.isFinite(baselineMs)) {
+    return candidateMs >= baselineMs;
+  }
+  return candidateIso >= baselineIso;
+}
+
+/**
+ * Selects newly arrived supervisable tasks in THIS loop that should inherit an active
+ * browser-scoped standing supervision intent via per-task grant API.
+ * Respects any task explicitly revoked at or after `standingIntent.armedAt` and never
+ * expands permissions or touches tasks outside the loop's own task list.
+ */
+export function selectTasksForStandingSupervision(
+  tasks: readonly StewardTaskRecord[],
+  allGrants: readonly StewardSupervisionGrant[],
+  standingIntent: LoopStandingSupervisionIntent | null,
+  attemptedTaskIds: ReadonlySet<string>,
+): StewardTaskRecord[] {
+  if (!standingIntent) return [];
+  const grantByTaskId = new Map<string, StewardSupervisionGrant>();
+  for (const grant of allGrants) {
+    grantByTaskId.set(grant.taskId, grant);
+  }
+  const toGrant: StewardTaskRecord[] = [];
+  for (const task of tasks) {
+    if (!isTaskSupervisable(task)) continue;
+    if (attemptedTaskIds.has(task.id)) continue;
+    const existing = grantByTaskId.get(task.id);
+    if (existing) {
+      if (existing.revokedAt === null) continue;
+      // Respect an explicit revocation that occurred after the loop standing intent was armed.
+      if (isTimestampAtOrAfter(existing.revokedAt, standingIntent.armedAt)) continue;
+    }
+    toGrant.push(task);
+  }
+  return toGrant;
+}
+
+const PROTOCOL_NOISE_PATTERNS: RegExp[] = [
+  /<\/?closeout\b/i,
+  /<\/?steward_report\b/i,
+  /<\/?loochat-loopx\b/i,
+  /\bmerged="yes\|no\|n\/a"/i,
+  /\bdeployed="yes\|no\|n\/a"/i,
+  /\bstatus="done\|blocked\|needs_owner"/i,
+  /^\s*ked"\s+merged=/i,
+  /^\s*dispatched:task_[a-z0-9_-]+:[0-9a-f-]{8,}/i,
+];
+
+/**
+ * Returns a clean human-readable task summary, or null when the raw text is empty
+ * or contains raw protocol/closeout templates or internal dispatch UUID dumps.
+ */
+export function cleanReadableSummary(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return null;
+  if (PROTOCOL_NOISE_PATTERNS.some((re) => re.test(compact))) return null;
+  return compact;
+}
+
+const ACTIONABLE_KINDS = new Set<StewardInlineCard['kind']>([
+  'thread_approval',
+  'thread_input',
+  'plan_approval',
+  'core_action_proposal',
+  'review_escalated',
+  'free_text_question',
+  'supervision_alert',
+]);
+
+export function filterMainDockApprovalCards(surface: StewardSurfaceSnapshot | null): StewardInlineCard[] {
+  if (!surface) return [];
+  return surface.inlineCards.filter((card) => ACTIONABLE_KINDS.has(card.kind));
+}
+
+export function indexActiveLoopGrants(
+  tasks: readonly StewardTaskRecord[],
+  grants: readonly StewardSupervisionGrant[],
+  surface: StewardSurfaceSnapshot | null,
+  opts: { supervisableOnly?: boolean } = {},
+): Map<string, StewardSupervisionGrant> {
+  const allowedTaskIds = new Set(
+    (opts.supervisableOnly ? tasks.filter(isTaskSupervisable) : tasks).map((task) => task.id),
+  );
+  const map = new Map<string, StewardSupervisionGrant>();
+  for (const grant of grants) {
+    if (grant.revokedAt === null && allowedTaskIds.has(grant.taskId)) {
+      map.set(grant.taskId, grant);
+    }
+  }
+  if (surface) {
+    for (const item of [...surface.inProgress, ...surface.stewardReviewing]) {
+      if (item.taskId && allowedTaskIds.has(item.taskId) && item.supervisionGrant && item.supervisionGrant.revokedAt === null) {
+        if (!map.has(item.taskId)) map.set(item.taskId, item.supervisionGrant);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Classifies a real StewardTaskRecord strictly from persisted backend state and live thread status.
+ * Never fabricates unknown fields (such as spawn-vs-continue wake badges).
+ */
+export function classifyLoopTask(
+  task: StewardTaskRecord,
+  ctx: {
+    approvalThreadIds: ReadonlySet<string>;
+    threadById: ReadonlyMap<string, Thread>;
+    reviewingTaskIds: ReadonlySet<string>;
+    activeGrantsByTaskId: ReadonlyMap<string, StewardSupervisionGrant>;
+  },
+): ClassifiedLoopTask {
+  const childThread = task.threadId ? ctx.threadById.get(task.threadId) : undefined;
+  const isWaiting = Boolean(
+    task.status === 'awaiting_approval' ||
+      (task.threadId && (ctx.approvalThreadIds.has(task.threadId) || childThread?.waiting)),
+  );
+  const isReviewing = !isWaiting && task.status === 'idle' && ctx.reviewingTaskIds.has(task.id);
+  const supervisable = isTaskSupervisable(task);
+  const activeGrant = supervisable ? (ctx.activeGrantsByTaskId.get(task.id) ?? null) : null;
+
+  if (isWaiting) {
+    return { task, stateKey: 'waiting', bucket: 'needs_you', tone: 'waiting', isWaiting: true, isReviewing: false, activeGrant, supervisable };
+  }
+  if (task.status === 'running') {
+    return { task, stateKey: 'running', bucket: 'in_progress', tone: 'running', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+  }
+  if (task.status === 'queued_workspace') {
+    return { task, stateKey: 'queued_workspace', bucket: 'in_progress', tone: 'running', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+  }
+  if (isReviewing) {
+    return { task, stateKey: 'reviewing', bucket: 'in_progress', tone: 'reviewing', isWaiting: false, isReviewing: true, activeGrant, supervisable };
+  }
+  if (task.status === 'failed') {
+    return { task, stateKey: 'failed', bucket: 'done', tone: 'error', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+  }
+  if (task.status === 'cancelled') {
+    return { task, stateKey: 'cancelled', bucket: 'done', tone: 'error', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+  }
+  if (task.status === 'user_intervened') {
+    return { task, stateKey: 'user_intervened', bucket: 'done', tone: 'muted', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+  }
+  return { task, stateKey: 'completed', bucket: 'done', tone: 'done', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+}
+
+export interface ExecuteLoopSupervisionInput {
+  api: Api;
+  goalId: string;
+  parentThreadId: string;
+  mode: LoopSupervisionIntent;
+  source: LoopSupervisionSource;
+}
+
+/**
+ * Single shared native supervision execution path for both the top supervision button
+ * and the composer supervision command. Strictly scoped to THIS loop's tasks via per-task
+ * grant/revoke APIs and read-only supervision status. Never triggers instance-wide
+ * POST /api/steward/supervision/tick, never flips global settings, never auto-approves,
+ * and never expands permissions.
+ */
+export async function executeLoopSupervision({
+  api,
+  goalId,
+  parentThreadId,
+  mode,
+  source,
+}: ExecuteLoopSupervisionInput): Promise<LoopSupervisionOutcome> {
+  const [statusRes, surfaceRes, tasksRes, grantsRes] = await Promise.all([
+    typeof api.stewardSupervisionStatus === 'function'
+      ? api.stewardSupervisionStatus().catch(() => null)
+      : Promise.resolve(null),
+    api.stewardSurface({ goalId, parentThreadId }),
+    api.stewardTasks({ goalId, parentThreadId, limit: 50 }),
+    typeof api.stewardSupervisionGrants === 'function'
+      ? api.stewardSupervisionGrants(true).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const tasks = tasksRes.tasks ?? [];
+  const globalEnabled = statusRes ? statusRes.enabled === true : surfaceRes.supervisionEnabled === true;
+  const activeGrants = grantsRes?.grants ?? statusRes?.activeGrants ?? [];
+  const eligibleTasks = tasks.filter(isTaskSupervisable);
+  const approvalCards = filterMainDockApprovalCards(surfaceRes);
+  const pendingApprovalsCount = approvalCards.length;
+  const executedAt = new Date().toISOString();
+
+  if (mode === 'revoke') {
+    const allLoopGrants = indexActiveLoopGrants(tasks, activeGrants, surfaceRes, { supervisableOnly: false });
+    const revokedTaskIds: string[] = [];
+    const skippedTasks: Array<{ taskId: string; title: string; reason: string }> = [];
+    for (const task of tasks) {
+      if (!allLoopGrants.has(task.id)) continue;
+      if (typeof api.stewardRevokeTaskSupervision !== 'function') {
+        skippedTasks.push({ taskId: task.id, title: task.title, reason: 'revoke_unavailable' });
+        continue;
+      }
+      try {
+        await api.stewardRevokeTaskSupervision(task.id, 'owner_revoked_in_loop');
+        revokedTaskIds.push(task.id);
+      } catch (err) {
+        skippedTasks.push({
+          taskId: task.id,
+          title: task.title,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    const revokedSet = new Set(revokedTaskIds);
+    const remainingEligibleActive = eligibleTasks.filter(
+      (task) => allLoopGrants.has(task.id) && !revokedSet.has(task.id),
+    ).length;
+    return {
+      mode,
+      source,
+      executedAt,
+      globalEnabled,
+      pendingApprovalsCount,
+      eligibleTaskCount: eligibleTasks.length,
+      grantedTaskIds: [],
+      alreadyGrantedTaskIds: [],
+      revokedTaskIds,
+      skippedTasks,
+      stoppedForApproval: false,
+      noEligibleTasks: false,
+      activeGrantCount: remainingEligibleActive,
+    };
+  }
+
+  const eligibleGrantMap = indexActiveLoopGrants(tasks, activeGrants, surfaceRes, { supervisableOnly: true });
+  const grantedTaskIds: string[] = [];
+  const alreadyGrantedTaskIds: string[] = [];
+  const skippedTasks: Array<{ taskId: string; title: string; reason: string }> = [];
+
+  for (const task of eligibleTasks) {
+    if (eligibleGrantMap.has(task.id)) {
+      alreadyGrantedTaskIds.push(task.id);
+      continue;
+    }
+    if (typeof api.stewardGrantTaskSupervision !== 'function') {
+      skippedTasks.push({ taskId: task.id, title: task.title, reason: 'grant_unavailable' });
+      continue;
+    }
+    try {
+      const granted = await api.stewardGrantTaskSupervision(task.id, {
+        actions: supervisionActionsForTask(task),
+        scopeCwd: task.resolvedCwd,
+      });
+      eligibleGrantMap.set(task.id, granted);
+      grantedTaskIds.push(task.id);
+    } catch (err) {
+      skippedTasks.push({
+        taskId: task.id,
+        title: task.title,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    mode,
+    source,
+    executedAt,
+    globalEnabled,
+    pendingApprovalsCount,
+    eligibleTaskCount: eligibleTasks.length,
+    grantedTaskIds,
+    alreadyGrantedTaskIds,
+    revokedTaskIds: [],
+    skippedTasks,
+    stoppedForApproval: pendingApprovalsCount > 0,
+    noEligibleTasks: eligibleTasks.length === 0,
+    activeGrantCount: eligibleGrantMap.size,
+  };
+}
+
+export interface LoopMatterState {
+  scopeKey: string;
+  surface: StewardSurfaceSnapshot | null;
+  tasks: StewardTaskRecord[];
+  supervisionStatus: StewardSupervisionStatus | null;
+  globalSupervisionEnabled: boolean;
+  approvalCards: StewardInlineCard[];
+  approvalThreadIds: ReadonlySet<string>;
+  classifiedTasks: ClassifiedLoopTask[];
+  /** Active grants strictly over currently supervisable tasks in this loop. */
+  activeGrantsByTaskId: ReadonlyMap<string, StewardSupervisionGrant>;
+  /** True if any task owned by this loop still has an active grant that can be revoked. */
+  hasAnyLoopGrant: boolean;
+  /** Per-loop browser-scoped standing intent armed by explicit user action (bridges subsequent tasks while this loop is open/reopened). */
+  standingIntent: LoopStandingSupervisionIntent | null;
+  eligibleTaskCount: number;
+  /** Per-task supervision events filtered strictly to task IDs owned by this loop. */
+  loopRecentEvents: StewardSupervisionEventRecord[];
+  supervisionUi: ScopedSupervisionUiState;
+  setSupervisionPanelOpen: (open: boolean) => void;
+  runSupervision: (mode: LoopSupervisionIntent, source: LoopSupervisionSource) => Promise<LoopSupervisionOutcome | null>;
+  reloadNow: () => void;
+}
+
+export function useLoopMatterState(params: {
+  api: Api | null;
+  thread: Thread | null;
+  goalId: string | null;
+  threads: Thread[];
+  refreshTick: number;
+  onChanged: () => void;
+  onApprovalsNeeded?: () => void;
+}): LoopMatterState {
+  const { api, thread, goalId, threads, refreshTick, onChanged, onApprovalsNeeded } = params;
+  const active = Boolean(api && !api.demo && thread && goalId);
+  const scopeKey = thread && goalId ? `${thread.id}:${goalId}` : '';
+  const scopeRef = useRef(scopeKey);
+  scopeRef.current = scopeKey;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+  const onApprovalsNeededRef = useRef(onApprovalsNeeded);
+  onApprovalsNeededRef.current = onApprovalsNeeded;
+
+  const [snapshot, setSnapshot] = useState<{
+    scopeKey: string;
+    surface: StewardSurfaceSnapshot | null;
+    tasks: StewardTaskRecord[];
+    grants: StewardSupervisionGrant[];
+    loaded: boolean;
+  }>({
+    scopeKey: '',
+    surface: null,
+    tasks: [],
+    grants: [],
+    loaded: false,
+  });
+  const [supervisionStatus, setSupervisionStatus] = useState<StewardSupervisionStatus | null>(null);
+  const [localReload, setLocalReload] = useState(0);
+  const [supervisionByScope, setSupervisionByScope] = useState<Record<string, ScopedSupervisionUiState>>({});
+  const [standingIntentByScope, setStandingIntentByScope] = useState<Record<string, LoopStandingSupervisionIntent | null>>({});
+  const standingIntentByScopeRef = useRef(standingIntentByScope);
+  standingIntentByScopeRef.current = standingIntentByScope;
+
+  const inFlightSupervisionRef = useRef<Map<string, Promise<LoopSupervisionOutcome | null>>>(new Map());
+  const opSeqByScopeRef = useRef<Map<string, number>>(new Map());
+  const attemptedAutoGrantsRef = useRef<Map<string, Set<string>>>(new Map());
+  const reconcilingRef = useRef<Set<string>>(new Set());
+
+  // Synchronously project only data fetched for the active scopeKey so switching loops
+  // never flashes another loop's approvals, tasks, grants, or recent events for even one render frame.
+  const surface = snapshot.scopeKey === scopeKey ? snapshot.surface : null;
+  const tasks = snapshot.scopeKey === scopeKey ? snapshot.tasks : [];
+  const grants = snapshot.scopeKey === scopeKey ? snapshot.grants : [];
+  const loadedForScope = Boolean(scopeKey) && snapshot.scopeKey === scopeKey && snapshot.loaded;
+
+  useEffect(() => {
+    setSnapshot((prev) =>
+      prev.scopeKey === scopeKey
+        ? prev
+        : { scopeKey, surface: null, tasks: [], grants: [], loaded: false },
+    );
+    if (scopeKey && !(scopeKey in standingIntentByScopeRef.current)) {
+      const saved = readLoopStandingIntent(scopeKey);
+      setStandingIntentByScope((prev) => (scopeKey in prev ? prev : { ...prev, [scopeKey]: saved }));
+    }
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (!active || !api || !thread || !goalId) return;
+    const expectedScope = scopeKey;
+    const ctrl = new AbortController();
+    Promise.all([
+      api.stewardSurface({ goalId, parentThreadId: thread.id, signal: ctrl.signal }).catch(() => null),
+      api.stewardTasks({ goalId, parentThreadId: thread.id, limit: 50 }, ctrl.signal).catch(() => null),
+      typeof api.stewardSupervisionStatus === 'function'
+        ? api.stewardSupervisionStatus(ctrl.signal).catch(() => null)
+        : Promise.resolve(null),
+      typeof api.stewardSupervisionGrants === 'function'
+        ? api.stewardSupervisionGrants(false).catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([nextSurface, nextTasks, nextSup, nextGrants]) => {
+      if (ctrl.signal.aborted || scopeRef.current !== expectedScope) return;
+      if (nextSup) setSupervisionStatus(nextSup);
+      setSnapshot((prev) => {
+        const same = prev.scopeKey === expectedScope;
+        return {
+          scopeKey: expectedScope,
+          surface: nextSurface ?? (same ? prev.surface : null),
+          tasks: nextTasks ? nextTasks.tasks : (same ? prev.tasks : []),
+          grants: nextGrants ? nextGrants.grants : nextSup ? nextSup.activeGrants : (same ? prev.grants : []),
+          loaded: true,
+        };
+      });
+    });
+    return () => ctrl.abort();
+  }, [active, api, goalId, thread?.id, scopeKey, refreshTick, localReload]);
+
+  const reloadNow = useCallback(() => {
+    setLocalReload((n) => n + 1);
+    onChangedRef.current();
+  }, []);
+
+  const standingIntent: LoopStandingSupervisionIntent | null = scopeKey
+    ? (scopeKey in standingIntentByScope ? standingIntentByScope[scopeKey]! : readLoopStandingIntent(scopeKey))
+    : null;
+
+  // Bridge newly spawned tasks in THIS loop when a per-loop standing intent is armed while this loop is open/reopened.
+  useEffect(() => {
+    if (!active || !api || !scopeKey || !loadedForScope || !standingIntent) return;
+    if (typeof api.stewardGrantTaskSupervision !== 'function') return;
+    if (reconcilingRef.current.has(scopeKey)) return;
+    if (
+      inFlightSupervisionRef.current.has(`${scopeKey}:supervise`) ||
+      inFlightSupervisionRef.current.has(`${scopeKey}:revoke`)
+    ) {
+      return;
+    }
+
+    const attemptBucketKey = `${scopeKey}:${standingIntent.armedAt}`;
+    let attempted = attemptedAutoGrantsRef.current.get(attemptBucketKey);
+    if (!attempted) {
+      attempted = new Set<string>();
+      attemptedAutoGrantsRef.current.set(attemptBucketKey, attempted);
+    }
+
+    const candidates = selectTasksForStandingSupervision(tasks, grants, standingIntent, attempted);
+    if (candidates.length === 0) return;
+
+    reconcilingRef.current.add(scopeKey);
+    const originScope = scopeKey;
+    const originArmedAt = standingIntent.armedAt;
+    let grantedAny = 0;
+
+    void (async () => {
+      try {
+        for (const task of candidates) {
+          const curIntent = standingIntentByScopeRef.current[originScope] ?? readLoopStandingIntent(originScope);
+          if (!curIntent || curIntent.armedAt !== originArmedAt) break;
+          attempted!.add(task.id);
+          try {
+            await api.stewardGrantTaskSupervision(task.id, {
+              actions: supervisionActionsForTask(task),
+              scopeCwd: task.resolvedCwd,
+            });
+            grantedAny += 1;
+          } catch {
+            // Leave recorded in attempted set for this armedAt so 409/transient rejection does not spin.
+          }
+        }
+        if (grantedAny > 0) {
+          setSupervisionByScope((prev) => ({
+            ...prev,
+            [originScope]: {
+              ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE),
+              autoGrantedCount: (prev[originScope]?.autoGrantedCount ?? 0) + grantedAny,
+            },
+          }));
+          if (scopeRef.current === originScope) reloadNow();
+          else onChangedRef.current();
+        }
+      } finally {
+        reconcilingRef.current.delete(originScope);
+      }
+    })();
+  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, reloadNow]);
+
+  const approvalCards = useMemo(() => filterMainDockApprovalCards(surface), [surface]);
+  const approvalThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const card of approvalCards) {
+      if (card.kind === 'thread_approval' || card.kind === 'thread_input' || card.kind === 'free_text_question' || card.kind === 'supervision_alert') {
+        ids.add(card.threadId);
+      } else if (card.kind === 'review_escalated' && card.threadId) {
+        ids.add(card.threadId);
+      }
+    }
+    return ids;
+  }, [approvalCards]);
+
+  const reviewingTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of surface?.stewardReviewing ?? []) {
+      if (item.taskId) ids.add(item.taskId);
+    }
+    return ids;
+  }, [surface]);
+
+  const threadById = useMemo(() => new Map(threads.map((item) => [item.id, item])), [threads]);
+
+  const activeGrantsByTaskId = useMemo(
+    () => indexActiveLoopGrants(tasks, grants, surface, { supervisableOnly: true }),
+    [tasks, grants, surface],
+  );
+
+  const hasAnyLoopGrant = useMemo(
+    () => indexActiveLoopGrants(tasks, grants, surface, { supervisableOnly: false }).size > 0,
+    [tasks, grants, surface],
+  );
+
+  const classifiedTasks = useMemo(
+    () =>
+      tasks.map((task) =>
+        classifyLoopTask(task, {
+          approvalThreadIds,
+          threadById,
+          reviewingTaskIds,
+          activeGrantsByTaskId,
+        }),
+      ),
+    [tasks, approvalThreadIds, threadById, reviewingTaskIds, activeGrantsByTaskId],
+  );
+
+  const eligibleTaskCount = useMemo(
+    () => classifiedTasks.filter((item) => item.supervisable).length,
+    [classifiedTasks],
+  );
+
+  const loopRecentEvents = useMemo(() => {
+    const events = supervisionStatus?.recentEvents ?? [];
+    if (events.length === 0 || tasks.length === 0) return [];
+    const ownedTaskIds = new Set(tasks.map((task) => task.id));
+    return events.filter((ev) => ev.taskId !== null && ownedTaskIds.has(ev.taskId)).slice(0, 3);
+  }, [supervisionStatus, tasks]);
+
+  const globalSupervisionEnabled = supervisionStatus
+    ? supervisionStatus.enabled === true
+    : surface?.supervisionEnabled === true;
+
+  const setSupervisionPanelOpen = useCallback((open: boolean) => {
+    const key = scopeRef.current;
+    if (!key) return;
+    setSupervisionByScope((prev) => ({
+      ...prev,
+      [key]: { ...(prev[key] ?? EMPTY_SCOPED_SUPERVISION_STATE), panelOpen: open },
+    }));
+  }, []);
+
+  const runSupervision = useCallback(
+    async (mode: LoopSupervisionIntent, source: LoopSupervisionSource): Promise<LoopSupervisionOutcome | null> => {
+      if (!active || !api || !thread || !goalId) return null;
+      const originScope = `${thread.id}:${goalId}`;
+      const flightKey = `${originScope}:${mode}`;
+      const existing = inFlightSupervisionRef.current.get(flightKey);
+      if (existing) {
+        setSupervisionByScope((prev) => ({
+          ...prev,
+          [originScope]: { ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE), panelOpen: true },
+        }));
+        return existing;
+      }
+
+      const opSeq = (opSeqByScopeRef.current.get(originScope) ?? 0) + 1;
+      opSeqByScopeRef.current.set(originScope, opSeq);
+
+      const hadStandingIntent = Boolean(
+        standingIntentByScopeRef.current[originScope] ?? readLoopStandingIntent(originScope),
+      );
+      if (mode === 'revoke') {
+        clearLoopStandingIntent(originScope);
+        setStandingIntentByScope((prev) => ({ ...prev, [originScope]: null }));
+      }
+
+      setSupervisionByScope((prev) => ({
+        ...prev,
+        [originScope]: {
+          ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE),
+          busy: true,
+          panelOpen: true,
+          error: null,
+        },
+      }));
+
+      const promise = executeLoopSupervision({
+        api,
+        goalId,
+        parentThreadId: thread.id,
+        mode,
+        source,
+      })
+        .then((rawOutcome) => {
+          const outcome: LoopSupervisionOutcome =
+            mode === 'revoke'
+              ? { ...rawOutcome, clearedStandingIntent: hadStandingIntent }
+              : rawOutcome;
+
+          // Ignore stale out-of-order resolution if a newer supervise/revoke superseded this one in the same loop.
+          if (opSeqByScopeRef.current.get(originScope) !== opSeq) {
+            return outcome;
+          }
+
+          if (
+            mode === 'supervise' &&
+            outcome.eligibleTaskCount > 0 &&
+            outcome.activeGrantCount === 0 &&
+            outcome.skippedTasks.length > 0
+          ) {
+            const uniqueReasons = Array.from(
+              new Set(outcome.skippedTasks.map((item) => item.reason.trim()).filter(Boolean)),
+            );
+            const message = uniqueReasons.join('; ') || 'supervision_grant_failed';
+            setSupervisionByScope((prev) => ({
+              ...prev,
+              [originScope]: {
+                ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE),
+                busy: false,
+                panelOpen: true,
+                error: message,
+              },
+            }));
+            return null;
+          }
+
+          if (mode === 'supervise') {
+            const nextIntent: LoopStandingSupervisionIntent = {
+              armedAt: outcome.executedAt,
+              source,
+            };
+            writeLoopStandingIntent(originScope, nextIntent);
+            setStandingIntentByScope((prev) => ({ ...prev, [originScope]: nextIntent }));
+          }
+
+          setSupervisionByScope((prev) => ({
+            ...prev,
+            [originScope]: {
+              busy: false,
+              panelOpen: true,
+              receipt: outcome,
+              error: null,
+              autoGrantedCount: mode === 'revoke' ? 0 : (prev[originScope]?.autoGrantedCount ?? 0),
+            },
+          }));
+          if (scopeRef.current === originScope) {
+            reloadNow();
+            if (outcome.stoppedForApproval) onApprovalsNeededRef.current?.();
+          } else {
+            onChangedRef.current();
+          }
+          return outcome;
+        })
+        .catch((err) => {
+          if (opSeqByScopeRef.current.get(originScope) !== opSeq) {
+            return null;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          setSupervisionByScope((prev) => ({
+            ...prev,
+            [originScope]: {
+              ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE),
+              busy: false,
+              panelOpen: true,
+              error: message,
+            },
+          }));
+          return null;
+        })
+        .finally(() => {
+          inFlightSupervisionRef.current.delete(flightKey);
+        });
+
+      inFlightSupervisionRef.current.set(flightKey, promise);
+      return promise;
+    },
+    [active, api, thread, goalId, reloadNow],
+  );
+
+  const supervisionUi = (scopeKey ? supervisionByScope[scopeKey] : undefined) ?? EMPTY_SCOPED_SUPERVISION_STATE;
+
+  return {
+    scopeKey,
+    surface,
+    tasks,
+    supervisionStatus,
+    globalSupervisionEnabled,
+    approvalCards,
+    approvalThreadIds,
+    classifiedTasks,
+    activeGrantsByTaskId,
+    hasAnyLoopGrant,
+    standingIntent,
+    eligibleTaskCount,
+    loopRecentEvents,
+    supervisionUi,
+    setSupervisionPanelOpen,
+    runSupervision,
+    reloadNow,
+  };
+}
