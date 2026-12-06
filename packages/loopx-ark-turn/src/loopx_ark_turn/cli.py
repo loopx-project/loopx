@@ -16,6 +16,7 @@ from loopx.file_lock import exclusive_file_lock, LockAcquisitionPolicy
 
 from .host import run, cleanup, config_digest
 from .receipt import Receipt
+from .receipt_lookup import MAX_LOOKUP_REQUEST_BYTES, decode_lookup_request, lookup_result
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,6 +35,7 @@ def parser() -> argparse.ArgumentParser:
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--doctor", action="store_true", help="Read configuration only; make no network calls.")
     mode.add_argument("--inspect-turn-key", help="Read a private host receipt without calling the provider.")
+    mode.add_argument("--read-result-turn-key", help="Read an eligible result; provide the original request on stdin.")
     mode.add_argument("--cleanup-turn-key", help="Retry deletion/readback for this attempt's known resources; never launch work.")
     return p
 
@@ -78,6 +80,12 @@ async def execute(args: argparse.Namespace) -> dict:
         return {"ok": True, "provider": "loopx-ark-turn", "context": "fresh", "model": config.model,
                 "credential_present": bool(os.environ.get("ARK_API_KEY")), "selected_tools": list(config.tool_names),
                 "continuation_owner": "loopx_turn", "network_checked": False}
+    if args.read_result_turn_key is not None:
+        try:
+            request = decode_lookup_request(sys.stdin.buffer.read(MAX_LOOKUP_REQUEST_BYTES + 1))
+        except (ValueError, RecursionError, OSError):
+            return {"ok": False, "reason": "host_receipt_invalid_request"}
+        return lookup_result(config, args.read_result_turn_key, request)
     receipt = None
     if args.inspect_turn_key or args.cleanup_turn_key:
         receipt = Receipt(config.state_dir, args.inspect_turn_key or args.cleanup_turn_key)

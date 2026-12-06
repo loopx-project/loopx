@@ -1,7 +1,6 @@
 """One cloud model/tool loop inside an already admitted LoopX Turn."""
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import Any, Mapping
 import asyncio
 import json
@@ -13,7 +12,7 @@ from arkruntime.types.session import ManagedAgentsUserMessageEventParams, Manage
 
 from loopx.file_lock import exclusive_file_lock, LockAcquisitionPolicy
 
-from .config import AdapterError, Config, digest, require_request
+from .config import AdapterError, Config, config_digest, digest, require_request
 from .mcp_tools import Tools, connect
 from .receipt import Receipt, Stage, ToolStage, CleanupStatus
 
@@ -222,13 +221,6 @@ async def _finish(client: AsyncArk, request: Mapping[str, Any], receipt: Receipt
     final = data(await client.sessions.retrieve(receipt.data["session_id"], timeout=15))
     receipt.update(candidate=result, provider_usage=final.get("usage"))
     return result
-
-
-def config_digest(config: Config) -> str:
-    binding_config = asdict(config)
-    for field in ("workspace", "state_dir"):
-        binding_config[field] = str(binding_config[field].resolve())
-    return digest(binding_config)
 
 
 async def run(request: Mapping[str, Any], config: Config, client: AsyncArk) -> dict[str, Any]:
