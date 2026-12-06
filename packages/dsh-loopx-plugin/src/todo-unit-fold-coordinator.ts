@@ -35,6 +35,10 @@ export interface PendingPostFoldCacheVerification {
   readonly anchorPrefixNodeCount: number
   readonly expectedAnchorPrefixTokens: number
   readonly foldedEventSeq: SessionSeq
+  readonly preFoldProvider: string | null
+  readonly preFoldModelId: string | null
+  readonly preFoldServingEngine: string | null
+  readonly preFoldAssistantEventSeq: SessionSeq | null
   readonly outcome: TodoUnitFoldOutcome
 }
 
@@ -295,6 +299,62 @@ function resolveAgentModelDefaults(agent: Agent): {
   return { modelId, servingEngine, thinkingMode }
 }
 
+function hasInterveningRouteSwitch(
+  session: Agent['session'],
+  pending: PendingPostFoldCacheVerification,
+  postFoldEvent: SessionEvent<'assistant/message'>,
+  observedProvider: string | null,
+  observedModelId: string | null,
+): boolean {
+  if (!pending.preFoldProvider || !pending.preFoldModelId) return false
+  const lowerBoundSeq = pending.preFoldAssistantEventSeq !== null
+    ? Number(pending.preFoldAssistantEventSeq)
+    : Number(pending.foldedEventSeq)
+  const upperBoundSeq = Number(postFoldEvent.seq)
+  for (const ev of session.snapshotEvents()) {
+    const seqNum = Number(ev.seq)
+    if (seqNum <= lowerBoundSeq || seqNum > upperBoundSeq) continue
+    const rawEv = ev as { readonly type: string; readonly data?: unknown }
+    if (rawEv.type === 'request/header') {
+      const data = asPlainRecord(rawEv.data)
+      const header = asPlainRecord(data?.header)
+      const config = asPlainRecord(header?.config)
+      const cfgProvider = typeof config?.provider === 'string' && config.provider.trim().length > 0
+        ? config.provider.trim()
+        : null
+      const cfgModel = typeof config?.model === 'string' && config.model.trim().length > 0
+        ? config.model.trim()
+        : null
+      if (cfgProvider !== null && cfgProvider !== pending.preFoldProvider) return true
+      if (cfgModel !== null && cfgModel !== pending.preFoldModelId) return true
+      if (
+        data?.turn === postFoldEvent.data.turn
+        && data?.step === postFoldEvent.data.step
+        && (
+          (cfgProvider !== null && observedProvider !== null && cfgProvider !== observedProvider)
+          || (cfgModel !== null && observedModelId !== null && cfgModel !== observedModelId)
+        )
+      ) {
+        return true
+      }
+    } else if (rawEv.type === 'assistant/message' && seqNum < upperBoundSeq) {
+      const data = asPlainRecord(rawEv.data)
+      const msg = asPlainRecord(data?.message)
+      const source = asPlainRecord(msg?.source)
+      const stepProvider = typeof source?.provider === 'string' && source.provider.trim().length > 0
+        ? source.provider.trim()
+        : null
+      const stepModel = typeof source?.model === 'string' && source.model.trim().length > 0
+        ? source.model.trim()
+        : null
+      if (stepProvider !== pending.preFoldProvider || stepModel !== pending.preFoldModelId) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function noteTodoUnitSessionEvent(
   retained: TodoUnitFoldRetentionSlice,
   event: SessionEvent,
@@ -327,12 +387,19 @@ export function noteTodoUnitSessionEvent(
       const observedPrefixDigest = session.surface.nodes.length >= pending.anchorPrefixNodeCount
         ? deriveMessagesPrefixDigest(session, pending.anchorPrefixNodeCount)
         : null
-      const provider = typeof event.data.message.source.provider === 'string'
-        ? event.data.message.source.provider
+      const provider = typeof event.data.message.source.provider === 'string' && event.data.message.source.provider.trim().length > 0
+        ? event.data.message.source.provider.trim()
         : null
-      const modelId = typeof event.data.message.source.model === 'string'
-        ? event.data.message.source.model
+      const modelId = typeof event.data.message.source.model === 'string' && event.data.message.source.model.trim().length > 0
+        ? event.data.message.source.model.trim()
         : null
+      const routeChangedAfterFold = hasInterveningRouteSwitch(
+        session,
+        pending,
+        event,
+        provider,
+        modelId,
+      )
       const verification = verifyPostFoldServerCacheUsage(
         pending.outcome,
         event.data.usage as unknown as Record<string, unknown> | undefined,
@@ -350,6 +417,10 @@ export function noteTodoUnitSessionEvent(
             step: event.data.step,
             provider,
             modelId,
+            preFoldProvider: pending.preFoldProvider,
+            preFoldModelId: pending.preFoldModelId,
+            preFoldServingEngine: pending.preFoldServingEngine,
+            routeChangedAfterFold,
           },
         },
       )
@@ -365,6 +436,8 @@ export function noteTodoUnitSessionEvent(
         requestEventSeq: event.seq,
         turn: event.data.turn,
         step: event.data.step,
+        preFoldProvider: pending.preFoldProvider,
+        preFoldModelId: pending.preFoldModelId,
         provider,
         modelId,
         verification,
@@ -500,6 +573,10 @@ async function executeTodoUnitSettled(
         anchorPrefixNodeCount: preflight.anchor.prefixNodeCount,
         expectedAnchorPrefixTokens: outcome.anchorPrefixTokens ?? preflight.anchor.prefixTokens ?? 0,
         foldedEventSeq: outcome.foldedEventSeq,
+        preFoldProvider: outcome.preFoldProvider ?? null,
+        preFoldModelId: outcome.preFoldModelId ?? null,
+        preFoldServingEngine: outcome.preFoldServingEngine ?? null,
+        preFoldAssistantEventSeq: outcome.preFoldAssistantEventSeq ?? null,
         outcome,
       })
     }

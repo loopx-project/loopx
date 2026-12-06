@@ -1647,4 +1647,3 @@ def test_dsh_vs_dsh_plugin_host_capabilities_and_model_prefix_reuse_gate(tmp_pat
     )
     assert freetoken_receipt["host_execution"]["cold_prefix_rebuilt"] is False
     assert freetoken_receipt["core_adoption"]["adopted_operator"] == "FoldToReceipt"
-
