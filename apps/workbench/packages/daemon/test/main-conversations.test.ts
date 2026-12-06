@@ -101,6 +101,22 @@ class MockAdapter implements AgentAdapter {
           callbacks.emit({ type: 'message.delta', data: { text: `approved:${label}` } });
           return { stopReason: 'end_turn' };
         }
+        if (input.text.includes('need-input') && callbacks.requestInput) {
+          const answer = await callbacks.requestInput({
+            title: 'Choose target branch',
+            kind: 'question',
+            questions: [{ id: 'branch', question: 'Which branch?', options: [{ value: 'main', label: 'main' }] }],
+          });
+          callbacks.emit({ type: 'message.delta', data: { text: `input:${JSON.stringify(answer)}` } });
+          return { stopReason: 'end_turn' };
+        }
+        if (input.text.includes('ask-free-text')) {
+          callbacks.emit({
+            type: 'message.delta',
+            data: { text: '[进度] 需要你：请确认 **方案 A** 还是 `方案 B`？' },
+          });
+          return { stopReason: 'end_turn' };
+        }
         callbacks.emit({ type: 'message.delta', data: { text: `ok:${this.id}:${counter}:${input.text.slice(0, 50)}` } });
         return { stopReason: 'end_turn' };
       },
@@ -1126,6 +1142,89 @@ test('loop dispatch auto-grants safe supervision by default and respects per-loo
       returnRoute: routeB,
     });
     assert.equal(h.ledger.supervision.getTaskGrant(dispB2.task.id), null, 'global supervision OFF must NOT auto-grant');
+  } finally {
+    await h.close();
+  }
+});
+
+test('scoped main-conversation surface excludes self-thread live prompts while keeping child cards, concerns, followups, and unscoped inbox', async () => {
+  const h = await createHarness({ triggerApprovalOnKeyword: true });
+  try {
+    const main = await h.bindGoalThread('goal_self_filter', h.wsA, 'workspace_auto', 'Self Filter Goal');
+
+    // 1. Main thread itself ends a turn with `[进度] 需要你：...？`, and a dispatched child also asks a free-text question.
+    await h.manager.startTurn(main.id, { text: 'ask-free-text in main' });
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
+
+    const childDisp = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child Question Worker',
+      objective: 'ask-free-text in child',
+      returnRoute: { channel: 'main_conversation', goalId: 'goal_self_filter', parentThreadId: main.id, originId: main.id },
+    });
+    const childId = childDisp.threadId!;
+    await waitFor(() => h.store.getThread(childId)?.status === 'idle');
+
+    await h.ledger.supervision.tick();
+
+    // Seed a reported concern & due follow-up targeting the main thread itself (must still surface!).
+    const ownConcern = h.ledger.inbox.createConcern({ title: 'Own concern', targetThreadId: main.id });
+    h.ledger.inbox.reportConcern({ id: ownConcern.id, summary: 'Concern ready' });
+    const ownFollowup = h.ledger.inbox.scheduleFollowup({ prompt: 'Check main later', afterMinutes: 0, threadId: main.id });
+
+    // Scoped surface WITH parentThreadId excludes main's own free_text_question, keeps child's question + main's concern/followup.
+    const scopedSurf = await h.ledger.inbox.surface({ goalId: 'goal_self_filter', parentThreadId: main.id });
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === main.id),
+      false,
+      'main conversation surface must NOT project its own free_text_question back into its dock',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === childId),
+      true,
+      'main conversation surface MUST still project genuine child free_text_question cards',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'concern_report' && c.concernId === ownConcern.id),
+      true,
+      'main conversation surface must keep concerns targeting main thread',
+    );
+    assert.equal(
+      scopedSurf.inlineCards.some((c) => c.kind === 'followup_due' && c.followupId === ownFollowup.id),
+      true,
+      'main conversation surface must keep due followups targeting main thread',
+    );
+
+    // Unscoped global Steward surface STILL includes main's free_text_question so global inbox can jump into it.
+    const globalSurf = await h.ledger.inbox.surface();
+    assert.equal(
+      globalSurf.inlineCards.some((c) => c.kind === 'free_text_question' && c.threadId === main.id),
+      true,
+      'unscoped Steward surface must keep main thread free_text_question',
+    );
+
+    // 2. Main thread's own live thread_input is also excluded when parentThreadId === main.id,
+    //    while unscoped global Steward surface still exposes it.
+    await h.manager.startTurn(main.id, { text: 'need-input self main' });
+    await waitFor(() => h.manager.inputs.listPending().some((p) => p.threadId === main.id));
+
+    const surfDuringSelfInput = await h.ledger.inbox.surface({ goalId: 'goal_self_filter', parentThreadId: main.id });
+    assert.equal(
+      surfDuringSelfInput.inlineCards.some((c) => c.kind === 'thread_input' && c.threadId === main.id),
+      false,
+      'main conversation surface must exclude its own native thread_input',
+    );
+    const globalDuringSelfInput = await h.ledger.inbox.surface();
+    assert.equal(
+      globalDuringSelfInput.inlineCards.some((c) => c.kind === 'thread_input' && c.threadId === main.id),
+      true,
+      'unscoped surface must still include main thread input',
+    );
+    const selfInput = h.manager.inputs.listPending().find((p) => p.threadId === main.id)!;
+    h.manager.inputs.answer(selfInput.inputId, { answers: { branch: ['main'] } }, true);
+    await waitFor(() => h.store.getThread(main.id)?.status === 'idle');
   } finally {
     await h.close();
   }
