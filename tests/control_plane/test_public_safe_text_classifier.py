@@ -574,6 +574,8 @@ def test_the_two_runtimes_read_the_same_contract_spelling() -> None:
     assert SHARED_CONNECTOR in typescript, "TypeScript connector drifted"
     assert SHARED_LABELS in typescript, "TypeScript label list drifted"
     assert f"[A-Za-z]{{{OPAQUE_VALUE_MIN_LENGTH},}}" in typescript, "TypeScript ceiling drifted"
+    assert "[a-z][a-z0-9+.-]{0,31}://" in typescript, "TypeScript URL scheme bound drifted"
+    assert "[a-z][a-z0-9+.-]{0,31}://" in OWNER_SECRET_LIKE.pattern
     assert SHARED_CONNECTOR in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_CONNECTOR in QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
     assert SHARED_LABELS in CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
