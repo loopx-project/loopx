@@ -1544,6 +1544,7 @@ fn runtime_search_path(
 
 // The nvm inputs are parameters so a test can pin them without mutating the
 // process environment that parallel tests read.
+#[cfg(test)]
 fn runtime_search_path_from(
     home: Option<std::ffi::OsString>,
     inherited: Option<std::ffi::OsString>,
