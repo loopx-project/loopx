@@ -98,6 +98,9 @@ function cutMentions(value: string, forms: string[]): string {
       if (LEAN_AFTER.test(tail)) to++; // the punctuation it leaned on
       else if ((tail === '.' || tail === '。') && (to + 1 >= out.length || /\s/.test(out[to + 1]!))) to++; // its sentence's stop
       else if (from > 0 && LEAN_BEFORE.test(out[from - 1]!)) from--; // the space it was given
+      // The label an agent puts in front of a path ("file: /a.png", "file:\n/a.png") goes with it: the picture is the line now.
+      const label = /(?<![\p{L}\p{N}_@%+.~\-/])file:(?:\/\/)?[ \t\r\n]*$/u.exec(out.slice(0, from));
+      if (label) from -= label[0].length;
       out = out.slice(0, from) + out.slice(to);
       at = out.indexOf(form); // the text shifted: look from the start again
     }
