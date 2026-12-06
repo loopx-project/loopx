@@ -11,11 +11,25 @@ import {
 import {
   CONTEXT_POLICY_OPERATORS,
   type ContextPolicyOperator,
-  DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR,
   DEFAULT_MIN_NET_SAVINGS_TOKENS,
   DEFAULT_TOKENIZER_ENCODING,
   validatePrefetchCommandSafety,
 } from "./stage_then_swap.ts";
+import {
+  MODEL_PREFIX_STATE_REUSE_MODES,
+  type ModelPrefixStateReuseMode,
+  type ResolvedModelPrefixStateProfile,
+  evaluateSpanFoldPrefixCacheRetention,
+  isValidModelPrefixStateReuseMode,
+  resolveSharedModelPrefixStateCapabilities,
+  resolveSpanFoldColdAmortizationTokens,
+} from "../turn_driver/semantic_unit_fold_core.ts";
+
+export {
+  MODEL_PREFIX_STATE_REUSE_MODES,
+  type ModelPrefixStateReuseMode,
+  type ResolvedModelPrefixStateProfile,
+};
 
 export const CONTEXT_STRATEGY_PROPOSAL_SCHEMA_VERSION = "turn_context_strategy_proposal_v0";
 export const CONTEXT_STRATEGY_DECISION_SCHEMA_VERSION = "loopx_context_strategy_decision_v0";
@@ -270,6 +284,49 @@ export function parseContextStrategyProposal(input: JsonObject): JsonObject {
   };
 }
 
+export function resolveModelPrefixStateCapabilities(
+  input: JsonObject,
+): ResolvedModelPrefixStateProfile {
+  const rawCaps =
+    input.model_capabilities &&
+    typeof input.model_capabilities === "object" &&
+    !Array.isArray(input.model_capabilities)
+      ? (input.model_capabilities as JsonObject)
+      : {};
+  const modelId =
+    optionalNonEmptyString(rawCaps.model_id, "model_capabilities.model_id") ??
+    optionalNonEmptyString(input.model_id, "model_id");
+  const servingEngine =
+    optionalNonEmptyString(rawCaps.serving_engine, "model_capabilities.serving_engine") ??
+    optionalNonEmptyString(input.serving_engine, "serving_engine");
+  const explicitMode = optionalNonEmptyString(
+    rawCaps.prefix_state_reuse_mode,
+    "model_capabilities.prefix_state_reuse_mode",
+  );
+  if (explicitMode !== null && !isValidModelPrefixStateReuseMode(explicitMode)) {
+    throw new EffectRuntimeRequestError(
+      `model_capabilities.prefix_state_reuse_mode must be one of ${MODEL_PREFIX_STATE_REUSE_MODES.join(", ")}`,
+    );
+  }
+  const thinkingMode = rawCaps.thinking_mode === true || input.thinking_mode === true;
+  const semanticAnchorCheckpoints = rawCaps.semantic_anchor_checkpoints === true;
+  const anchorBreakpointPlaced = rawCaps.anchor_cache_breakpoint_placed === true;
+  const explicitReasoningChain =
+    typeof rawCaps.intra_turn_reasoning_kv_chain === "boolean"
+      ? rawCaps.intra_turn_reasoning_kv_chain
+      : null;
+
+  return resolveSharedModelPrefixStateCapabilities({
+    modelId,
+    servingEngine,
+    prefixStateReuseMode: explicitMode,
+    thinkingMode,
+    semanticAnchorCheckpoints,
+    anchorCacheBreakpointPlaced: anchorBreakpointPlaced,
+    intraTurnReasoningKvChain: explicitReasoningChain,
+  });
+}
+
 export function resolveHostContextStrategyExecution(input: JsonObject): JsonObject {
   const proposed = requireNonEmptyString(input.proposed_operator, "proposed_operator");
   const boundaryKind =
@@ -281,20 +338,23 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
   const capSet = new Set<string>(rawCaps);
   const forcedSessionMode =
     optionalNonEmptyString(input.forced_session_mode, "forced_session_mode") ?? "dynamic";
+  const modelProfile = resolveModelPrefixStateCapabilities(input);
 
   const supportsSpanFold =
     capSet.has("fold_and_prefetch") || capSet.has("in_tree_span_fold");
   const supportsEpochReset =
-    capSet.has("epoch_reset") || hostId === "dsh" || hostId === "generic-cli";
+    capSet.has("epoch_reset") || hostId === "generic-cli";
 
   if (proposed === "KeepRaw") {
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "append_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: null,
     };
   }
@@ -304,27 +364,32 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "retain_native_keep_raw",
         effective_operator_candidate: "KeepRaw",
         replaces_prior_history: false,
         cold_prefix_rebuilt: false,
+        prefix_cache_invalidation_reason: null,
         host_downgrade_reason: "native_resume_retains_history",
       };
     }
     if (supportsSpanFold) {
+      const cacheRetention = evaluateSpanFoldPrefixCacheRetention(modelProfile, boundaryKind);
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "span_fold_to_receipt",
         effective_operator_candidate: "FoldToReceipt",
         replaces_prior_history: true,
-        cold_prefix_rebuilt: false,
+        cold_prefix_rebuilt: cacheRetention.coldPrefixRebuilt,
+        prefix_cache_invalidation_reason: cacheRetention.invalidationReason,
         host_downgrade_reason: null,
       };
     }
-    // Boundary CLIs (e.g. codex-cli without hooks) retain native rollout history on
-    // resume (#9711) and cannot delete mid-session spans, so settled FoldToReceipt
-    // can only replace input by promoting to a fresh-session EpochReset at a settled boundary.
+    // Boundary CLIs (e.g. codex-cli without hooks, or outer dsh without dsh-loopx-plugin)
+    // retain native history on resume (#9711) and cannot delete mid-session spans, so settled
+    // FoldToReceipt can only replace input by promoting to a fresh-session EpochReset at a settled boundary.
     if (
       supportsEpochReset &&
       forcedSessionMode !== "resume_locked" &&
@@ -335,20 +400,24 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "promote_settled_fold_to_epoch_reset",
         effective_operator_candidate: "EpochReset",
         replaces_prior_history: true,
         cold_prefix_rebuilt: true,
+        prefix_cache_invalidation_reason: "fresh_session_epoch_reset",
         host_downgrade_reason: "boundary_cli_lacks_span_fold_promoted_to_epoch_reset",
       };
     }
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "retain_native_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: "host_lacks_span_fold_and_native_resume_retains_history",
     };
   }
@@ -358,10 +427,12 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "retain_native_keep_raw",
         effective_operator_candidate: "KeepRaw",
         replaces_prior_history: false,
         cold_prefix_rebuilt: false,
+        prefix_cache_invalidation_reason: null,
         host_downgrade_reason: "native_resume_retains_history",
       };
     }
@@ -369,20 +440,24 @@ export function resolveHostContextStrategyExecution(input: JsonObject): JsonObje
       return {
         host_id: hostId,
         supported_capabilities: rawCaps,
+        model_prefix_state_profile: modelProfile,
         planned_execution: "fresh_session_epoch_reset",
         effective_operator_candidate: "EpochReset",
         replaces_prior_history: true,
         cold_prefix_rebuilt: true,
+        prefix_cache_invalidation_reason: "fresh_session_epoch_reset",
         host_downgrade_reason: null,
       };
     }
     return {
       host_id: hostId,
       supported_capabilities: rawCaps,
+      model_prefix_state_profile: modelProfile,
       planned_execution: "retain_native_keep_raw",
       effective_operator_candidate: "KeepRaw",
       replaces_prior_history: false,
       cold_prefix_rebuilt: false,
+      prefix_cache_invalidation_reason: null,
       host_downgrade_reason: "host_lacks_epoch_reset",
     };
   }
@@ -406,6 +481,10 @@ export function adjudicateContextStrategyAdoption(input: JsonObject): JsonObject
     host_id: hostId,
     supported_capabilities: input.supported_capabilities,
     forced_session_mode: input.forced_session_mode,
+    model_id: input.model_id,
+    serving_engine: input.serving_engine,
+    thinking_mode: input.thinking_mode,
+    model_capabilities: input.model_capabilities,
   });
 
   const policyObj = input.policy && typeof input.policy === "object" && !Array.isArray(input.policy)
@@ -488,9 +567,13 @@ export function adjudicateContextStrategyAdoption(input: JsonObject): JsonObject
     measuredReplacementTokens ?? Math.ceil(Buffer.byteLength(serializedHandoff, "utf8") / 4);
 
   const coldRebuild = hostExecution.cold_prefix_rebuilt === true;
-  const coldAmortTokens = coldRebuild
-    ? (configuredColdAmort ?? Math.ceil(parentPrefixTokens / DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR))
-    : 0;
+  const coldAmortTokens = resolveSpanFoldColdAmortizationTokens({
+    coldPrefixRebuilt: coldRebuild,
+    parentPrefixTokens,
+    replacementTokens: estimatedReplacementTokens,
+    configuredColdPrefillAmortizationTokens: configuredColdAmort,
+    defaultForWarmPrefix: "zero",
+  });
 
   const rejectToKeepRaw = (fallbackReason: string): JsonObject => ({
     schema_version: CONTEXT_STRATEGY_DECISION_SCHEMA_VERSION,

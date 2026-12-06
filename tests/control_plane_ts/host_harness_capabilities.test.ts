@@ -11,6 +11,7 @@ import {
   CODEX_CLI_HOOKS_HOST_CAPABILITIES,
   DEFAULT_HOST_CAPABILITIES_REGISTRY,
   DSH_HOST_CAPABILITIES,
+  DSH_LOOPX_PLUGIN_HOST_CAPABILITIES,
   HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
   HOST_HARNESS_CAPABILITY_FLAGS,
   HOST_INTEGRATION_TIERS,
@@ -57,7 +58,7 @@ test("integration tiers and capability flags define the closed contract vocabula
 });
 
 test("canonical flagship descriptors cover all three integration tiers truthfully", () => {
-  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 9);
+  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 10);
   assert.deepEqual(
     listHostCapabilities().map((item) => item.host_id),
     [
@@ -69,6 +70,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
       "codex-cli",
       "codex-cli-hooks",
       "dsh",
+      "dsh-loopx-plugin",
       "trae-app",
     ],
   );
@@ -149,11 +151,24 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
 
   assert.equal(DSH_HOST_CAPABILITIES.integration_tier, "in_tree_codesigned");
   assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, [
-    "local_file_pointer_read", "session_identity_binding",
+    "epoch_reset",
+    "local_file_pointer_read",
+    "session_identity_binding",
   ]);
   assert.deepEqual(DSH_HOST_CAPABILITIES.hook_events, []);
   assert.equal(DSH_HOST_CAPABILITIES.native_goal_primitive, false);
   assert.equal(DSH_HOST_CAPABILITIES.native_scheduler_primitive, false);
+
+  assert.equal(DSH_LOOPX_PLUGIN_HOST_CAPABILITIES.integration_tier, "in_tree_codesigned");
+  assert.deepEqual(DSH_LOOPX_PLUGIN_HOST_CAPABILITIES.supported_capabilities, [
+    "epoch_reset",
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "in_tree_span_fold",
+  ]);
+  assert.deepEqual(DSH_LOOPX_PLUGIN_HOST_CAPABILITIES.hook_events, []);
+  assert.equal(DSH_LOOPX_PLUGIN_HOST_CAPABILITIES.native_goal_primitive, false);
+  assert.equal(DSH_LOOPX_PLUGIN_HOST_CAPABILITIES.native_scheduler_primitive, false);
 
   assert.deepEqual(getHostCapabilities("agy"), AGY_HOST_CAPABILITIES);
   assert.deepEqual(getHostCapabilities("claude"), CLAUDE_HOST_CAPABILITIES);
@@ -168,6 +183,10 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
     CODEX_CLI_HOOKS_HOST_CAPABILITIES,
   );
   assert.deepEqual(getHostCapabilities("dsh"), DSH_HOST_CAPABILITIES);
+  assert.deepEqual(
+    getHostCapabilities("dsh-loopx-plugin"),
+    DSH_LOOPX_PLUGIN_HOST_CAPABILITIES,
+  );
   assert.equal(Object.isFrozen(AGY_HOST_CAPABILITIES), true);
   assert.equal(Object.isFrozen(CLAUDE_HOST_CAPABILITIES.supported_capabilities), true);
   assert.equal(
@@ -211,7 +230,7 @@ test("capability lookup and tier/capability list filters behave deterministicall
   );
   assert.deepEqual(
     listHostCapabilities({ tier: "in_tree_codesigned" }).map((item) => item.host_id),
-    ["dsh"],
+    ["dsh", "dsh-loopx-plugin"],
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "verifier_hook" }).map((item) => item.host_id),
@@ -229,7 +248,11 @@ test("capability lookup and tier/capability list filters behave deterministicall
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "epoch_reset" }).map((item) => item.host_id),
-    ["codex-cli", "codex-cli-hooks"],
+    ["codex-cli", "codex-cli-hooks", "dsh", "dsh-loopx-plugin"],
+  );
+  assert.deepEqual(
+    listHostCapabilities({ capability: "in_tree_span_fold" }).map((item) => item.host_id),
+    ["dsh-loopx-plugin"],
   );
   assert.deepEqual(
     listHostCapabilities({ capability: "fold_and_prefetch" }).map(
@@ -261,6 +284,10 @@ test("runtime aliases keep file-based and hook-based continuity independent", ()
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_lifecycle_hook"), true);
   assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_captured_file"), false);
   assert.equal(hostSupportsCapability("dsh", "in_tree_span_fold"), false);
+  assert.equal(hostSupportsCapability("dsh", "epoch_reset"), true);
+  assert.equal(hostSupportsCapability("dsh-loopx-plugin", "in_tree_span_fold"), true);
+  assert.equal(hostSupportsCapability("dsh_loopx_plugin", "in_tree_span_fold"), true);
+  assert.equal(getHostCapabilities("dsh_loopx_plugin")?.host_id, "dsh-loopx-plugin");
   assert.equal(hostSupportsCapability("trae_app", "session_identity_binding"), true);
   assert.equal(hostSupportsCapability("trae_app", "delta_captured_file"), false);
   assert.equal(getHostCapabilities("codex-app-ssh"), null);

@@ -123,6 +123,7 @@ BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "codex-cli": "loopx.hosts.codex_capabilities",
     "codex-cli-hooks": "loopx.hosts.codex_capabilities",
     "dsh": "loopx.hosts.dsh_capabilities",
+    "dsh-loopx-plugin": "loopx.hosts.dsh_capabilities",
     "trae-app": "loopx.hosts.trae_capabilities",
 }
 # Only existing scheduler and Turn identities normalize to built-in descriptors.
@@ -133,6 +134,7 @@ _RUNTIME_HOST_ALIASES: Mapping[str, str] = {
     "codex_app": "codex-app",
     "codex_app_server": "codex-app-server",
     "codex_cli": "codex-cli",
+    "dsh_loopx_plugin": "dsh-loopx-plugin",
     "trae_app": "trae-app",
 }
 _BUILTIN_DESCRIPTORS_LOCK = threading.Lock()

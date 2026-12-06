@@ -971,16 +971,28 @@ def resolve_host_context_strategy_execution(
     host_id: str,
     supported_capabilities: list[str] | tuple[str, ...] = (),
     forced_session_mode: str = "dynamic",
+    model_id: str | None = None,
+    serving_engine: str | None = None,
+    thinking_mode: bool | None = None,
+    model_capabilities: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Map an Agent-proposed context operator onto physical HostCapabilities via TS."""
-    return _turn_envelope_result(
-        "context_strategy_host_execution",
-        proposed_operator=proposed_operator,
-        boundary_kind=boundary_kind,
-        host_id=host_id,
-        supported_capabilities=list(supported_capabilities),
-        forced_session_mode=forced_session_mode,
-    )
+    """Map an Agent-proposed context operator onto physical HostCapabilities & ModelCapabilities via TS."""
+    payload: dict[str, Any] = {
+        "proposed_operator": proposed_operator,
+        "boundary_kind": boundary_kind,
+        "host_id": host_id,
+        "supported_capabilities": list(supported_capabilities),
+        "forced_session_mode": forced_session_mode,
+    }
+    if model_id is not None:
+        payload["model_id"] = model_id
+    if serving_engine is not None:
+        payload["serving_engine"] = serving_engine
+    if thinking_mode is not None:
+        payload["thinking_mode"] = thinking_mode
+    if model_capabilities is not None:
+        payload["model_capabilities"] = dict(model_capabilities)
+    return _turn_envelope_result("context_strategy_host_execution", **payload)
 
 
 def adjudicate_context_strategy_adoption(
@@ -989,6 +1001,10 @@ def adjudicate_context_strategy_adoption(
     host_id: str,
     supported_capabilities: list[str] | tuple[str, ...] = (),
     forced_session_mode: str = "dynamic",
+    model_id: str | None = None,
+    serving_engine: str | None = None,
+    thinking_mode: bool | None = None,
+    model_capabilities: Mapping[str, Any] | None = None,
     context_epoch: str,
     next_context_epoch: str | None = None,
     result_kind: str,
@@ -1003,7 +1019,7 @@ def adjudicate_context_strategy_adoption(
     parent_prefix_tokens: int = 0,
     policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Adjudicate Agent proposal x HostCapabilities x Core token/obligation gates via TS."""
+    """Adjudicate Agent proposal x HostCapabilities x ModelCapabilities x Core gates via TS."""
     payload: dict[str, Any] = {
         "proposal_json": proposal_json,
         "host_id": host_id,
@@ -1022,6 +1038,14 @@ def adjudicate_context_strategy_adoption(
         "parent_prefix_tokens": parent_prefix_tokens,
         "policy": dict(policy) if policy is not None else {},
     }
+    if model_id is not None:
+        payload["model_id"] = model_id
+    if serving_engine is not None:
+        payload["serving_engine"] = serving_engine
+    if thinking_mode is not None:
+        payload["thinking_mode"] = thinking_mode
+    if model_capabilities is not None:
+        payload["model_capabilities"] = dict(model_capabilities)
     if next_context_epoch is not None:
         payload["next_context_epoch"] = next_context_epoch
     return _turn_envelope_result("context_strategy_adjudicate", **payload)

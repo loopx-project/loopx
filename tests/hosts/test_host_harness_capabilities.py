@@ -42,6 +42,7 @@ TS_CONTRACT_PATH = (
 )
 PY_CONTRACT_PATH = REPO_ROOT / "loopx" / "hosts" / "capabilities.py"
 PY_CODEX_CAPABILITIES_PATH = REPO_ROOT / "loopx" / "hosts" / "codex_capabilities.py"
+PY_DSH_CAPABILITIES_PATH = REPO_ROOT / "loopx" / "hosts" / "dsh_capabilities.py"
 
 
 def _load_ts_contract_snapshot() -> dict[str, object]:
@@ -74,7 +75,7 @@ def _load_ts_contract_snapshot() -> dict[str, object]:
 
 
 def test_python_mirror_contains_zero_any() -> None:
-    for path in (PY_CONTRACT_PATH, PY_CODEX_CAPABILITIES_PATH):
+    for path in (PY_CONTRACT_PATH, PY_CODEX_CAPABILITIES_PATH, PY_DSH_CAPABILITIES_PATH):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         any_names = [
             node.lineno
@@ -245,7 +246,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
 
     assert DSH_HOST_CAPABILITIES.integration_tier == "in_tree_codesigned"
     assert DSH_HOST_CAPABILITIES.supported_capabilities == (
-        "local_file_pointer_read", "session_identity_binding",
+        "epoch_reset",
+        "local_file_pointer_read",
+        "session_identity_binding",
     )
     assert DSH_HOST_CAPABILITIES.hook_events == ()
     assert DSH_HOST_CAPABILITIES.native_goal_primitive is False
@@ -269,6 +272,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     ] == ["codex-cli-hooks"]
     assert host_supports_capability("dsh", "native_context_budget") is False
     assert host_supports_capability("dsh", "managed_thread_resume") is False
+    assert host_supports_capability("dsh", "epoch_reset") is True
+    assert host_supports_capability("dsh-loopx-plugin", "in_tree_span_fold") is True
+    assert host_supports_capability("dsh_loopx_plugin", "in_tree_span_fold") is True
     assert host_supports_capability("agy", "quiet_turn") is False
     assert [entry.host_id for entry in list_host_capabilities()] == [
         "agy",
@@ -279,6 +285,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "dsh-loopx-plugin",
         "trae-app",
     ]
     assert [
@@ -290,7 +297,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert [
         entry.host_id
         for entry in list_host_capabilities(tier="in_tree_codesigned")
-    ] == ["dsh"]
+    ] == ["dsh", "dsh-loopx-plugin"]
     assert [
         entry.host_id
         for entry in list_host_capabilities(capability="native_context_budget")
@@ -305,6 +312,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "dsh-loopx-plugin",
         "trae-app",
     ]
     assert isolated.get("codex-cli") == CODEX_CLI_HOST_CAPABILITIES
@@ -1158,6 +1166,7 @@ assert [entry.host_id for entry in entries] == [
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'dsh-loopx-plugin',
     'trae-app',
 ]
 assert isolated.get('claude') is not None
@@ -1203,6 +1212,7 @@ assert isolated.get('codex-app-server') == codex_mod.CODEX_APP_SERVER_HOST_CAPAB
 assert isolated.get('codex-cli') == codex_mod.CODEX_CLI_HOST_CAPABILITIES
 assert isolated.get('codex-cli-hooks') == codex_mod.CODEX_CLI_HOOKS_HOST_CAPABILITIES
 assert isolated.get('dsh') == dsh_mod.DSH_HOST_CAPABILITIES
+assert isolated.get('dsh-loopx-plugin') == dsh_mod.DSH_LOOPX_PLUGIN_HOST_CAPABILITIES
 assert [entry.host_id for entry in isolated.list()] == [
     'agy',
     'antigravity-app',
@@ -1212,6 +1222,7 @@ assert [entry.host_id for entry in isolated.list()] == [
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'dsh-loopx-plugin',
     'trae-app',
 ]
 assert isolated.list() == (
@@ -1223,6 +1234,7 @@ assert isolated.list() == (
     codex_mod.CODEX_CLI_HOST_CAPABILITIES,
     codex_mod.CODEX_CLI_HOOKS_HOST_CAPABILITIES,
     dsh_mod.DSH_HOST_CAPABILITIES,
+    dsh_mod.DSH_LOOPX_PLUGIN_HOST_CAPABILITIES,
     trae_mod.TRAE_APP_HOST_CAPABILITIES,
 )
 """
@@ -1247,6 +1259,7 @@ assert isolated.list() == (
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "dsh-loopx-plugin",
         "trae-app",
     ]
 

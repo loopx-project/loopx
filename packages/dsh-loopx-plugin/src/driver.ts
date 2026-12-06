@@ -48,12 +48,17 @@ import type {
 } from './todo-unit-fold-coordinator.ts'
 import type {
   LoopXTodoFoldMessageSource,
+  PostFoldRequestAttribution,
+  PostFoldServerCacheVerification,
+  RecordedPostFoldCacheTelemetry,
   TodoUnitAnchor,
   TodoUnitAnchorInput,
   TodoUnitCompletionReceipt,
   TodoUnitFoldOutcome,
   TodoUnitFoldPolicy,
   TodoUnitFoldRequest,
+  TodoUnitModelCapabilities,
+  TodoUnitModelPrefixStateReuseMode,
   TodoUnitObsNextCommand,
   TodoUnitObsRunner,
   TodoUnitReceiptMu,
@@ -62,12 +67,17 @@ import type {
 
 export type {
   LoopXTodoFoldMessageSource,
+  PostFoldRequestAttribution,
+  PostFoldServerCacheVerification,
+  RecordedPostFoldCacheTelemetry,
   TodoUnitAnchor,
   TodoUnitAnchorInput,
   TodoUnitCompletionReceipt,
   TodoUnitFoldOutcome,
   TodoUnitFoldPolicy,
   TodoUnitFoldRequest,
+  TodoUnitModelCapabilities,
+  TodoUnitModelPrefixStateReuseMode,
   TodoUnitObsNextCommand,
   TodoUnitObsRunner,
   TodoUnitReceiptMu,
@@ -952,6 +962,14 @@ export class LoopXContinuationDriver {
     return this.onTodoUnitSettled(agent, request)
   }
 
+  /** Read attributed post-fold server cache verification records observed on subsequent model steps. */
+  getPostFoldCacheVerifications(agent: Agent): readonly RecordedPostFoldCacheTelemetry[] {
+    const retained = retainedState(agent, agent.session)
+    return retained.postFoldCacheVerifications
+      ? [...retained.postFoldCacheVerifications.values()]
+      : []
+  }
+
   observeAgent(agent: Agent): void {
     const state = this.stateFor(agent)
     state.activation = foldSessionActivation(agent.session)
@@ -1140,6 +1158,8 @@ export class LoopXContinuationDriver {
       event,
       state.reservation?.turnInstanceId,
       matchedReservation,
+      agent.session,
+      this.todoUnitFold,
     )
     if (matchedReservation) {
       return

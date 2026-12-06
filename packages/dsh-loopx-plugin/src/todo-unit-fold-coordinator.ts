@@ -6,12 +6,16 @@ import type { FileRunner, LoopXCommand } from './cli.ts'
 import {
   applyTodoUnitFoldAndPrefetch,
   decodeQuotaSettlementReadback,
+  deriveMessagesPrefixDigest,
+  extractModelCapabilitiesFromQuota,
   extractTodoIdFromQuotaAndHeartbeat,
   preflightTodoUnitFoldForObs,
   recordDshTodoUnitAnchor,
   validateTodoUnitObsForExecution,
+  verifyPostFoldServerCacheUsage,
 } from './todo-unit-fold.ts'
 import type {
+  RecordedPostFoldCacheTelemetry,
   TodoUnitAnchor,
   TodoUnitAnchorInput,
   TodoUnitFoldOutcome,
@@ -19,6 +23,24 @@ import type {
   TodoUnitFoldRequest,
   TodoUnitObsRunner,
 } from './todo-unit-fold.ts'
+
+export interface PendingPostFoldCacheVerification {
+  readonly key: string
+  readonly todoId: string
+  readonly turnInstanceId: string
+  readonly contextEpoch: string
+  readonly sessionId: string
+  readonly anchorSha256: string
+  readonly anchorPrefixDigest: string
+  readonly anchorPrefixNodeCount: number
+  readonly expectedAnchorPrefixTokens: number
+  readonly foldedEventSeq: SessionSeq
+  readonly preFoldProvider: string | null
+  readonly preFoldModelId: string | null
+  readonly preFoldServingEngine: string | null
+  readonly preFoldAssistantEventSeq: SessionSeq | null
+  readonly outcome: TodoUnitFoldOutcome
+}
 
 export interface ActiveTodoUnitState {
   readonly goalId: string
@@ -40,6 +62,8 @@ export interface TodoUnitFoldRetentionSlice {
   todoUnitAnchors?: Map<string, TodoUnitAnchor> | undefined
   todoUnitFolds?: Map<string, TodoUnitFoldOutcome> | undefined
   todoUnitFoldsInFlight?: Map<string, Promise<TodoUnitFoldOutcome>> | undefined
+  pendingPostFoldCacheVerifications?: Map<string, PendingPostFoldCacheVerification> | undefined
+  postFoldCacheVerifications?: Map<string, RecordedPostFoldCacheTelemetry> | undefined
 }
 
 export interface TodoUnitPrefetchPin {
@@ -171,6 +195,8 @@ export function detectTodoUnitPrefetchInterference(
 export function clearTodoUnitSessionRetention(retained: TodoUnitFoldRetentionSlice): void {
   retained.todoUnitAnchors?.clear()
   retained.todoUnitFolds?.clear()
+  retained.pendingPostFoldCacheVerifications?.clear()
+  retained.postFoldCacheVerifications?.clear()
   retained.activeTodoUnit = undefined
   retained.todoUnitContextEpoch = undefined
   retained.todoUnitStepCount = 0
@@ -235,11 +261,107 @@ export function rollbackQueuedTodoUnitAnchor(
   }
 }
 
+function resolveAgentModelDefaults(agent: Agent): {
+  readonly modelId?: string | undefined
+  readonly servingEngine?: string | undefined
+  readonly thinkingMode?: boolean | undefined
+} {
+  const rawAgent = agent as unknown as {
+    readonly model?: {
+      readonly current?: (() => {
+        readonly provider?: unknown
+        readonly model?: unknown
+        readonly reasoningEffort?: unknown
+      } | undefined) | undefined
+    } | undefined
+    readonly options?: {
+      readonly provider?: unknown
+      readonly model?: unknown
+      readonly reasoningEffort?: unknown
+    } | undefined
+  }
+  const currentSel = typeof rawAgent.model?.current === 'function' ? rawAgent.model.current() : undefined
+  const modelId = typeof currentSel?.model === 'string' && currentSel.model.trim().length > 0
+    ? currentSel.model.trim()
+    : typeof rawAgent.options?.model === 'string' && rawAgent.options.model.trim().length > 0
+      ? rawAgent.options.model.trim()
+      : undefined
+  const provider = typeof currentSel?.provider === 'string' && currentSel.provider.trim().length > 0
+    ? currentSel.provider.trim()
+    : typeof rawAgent.options?.provider === 'string' && rawAgent.options.provider.trim().length > 0
+      ? rawAgent.options.provider.trim()
+      : undefined
+  const effort = currentSel?.reasoningEffort ?? rawAgent.options?.reasoningEffort
+  const thinkingMode = typeof effort === 'string' && effort.trim().length > 0 && effort !== 'none'
+    ? true
+    : undefined
+  const servingEngine = provider?.toLowerCase() === 'freetoken' ? 'freetoken' : undefined
+  return { modelId, servingEngine, thinkingMode }
+}
+
+function hasInterveningRouteSwitch(
+  session: Agent['session'],
+  pending: PendingPostFoldCacheVerification,
+  postFoldEvent: SessionEvent<'assistant/message'>,
+  observedProvider: string | null,
+  observedModelId: string | null,
+): boolean {
+  if (!pending.preFoldProvider || !pending.preFoldModelId) return false
+  const lowerBoundSeq = pending.preFoldAssistantEventSeq !== null
+    ? Number(pending.preFoldAssistantEventSeq)
+    : Number(pending.foldedEventSeq)
+  const upperBoundSeq = Number(postFoldEvent.seq)
+  for (const ev of session.snapshotEvents()) {
+    const seqNum = Number(ev.seq)
+    if (seqNum <= lowerBoundSeq || seqNum > upperBoundSeq) continue
+    const rawEv = ev as { readonly type: string; readonly data?: unknown }
+    if (rawEv.type === 'request/header') {
+      const data = asPlainRecord(rawEv.data)
+      const header = asPlainRecord(data?.header)
+      const config = asPlainRecord(header?.config)
+      const cfgProvider = typeof config?.provider === 'string' && config.provider.trim().length > 0
+        ? config.provider.trim()
+        : null
+      const cfgModel = typeof config?.model === 'string' && config.model.trim().length > 0
+        ? config.model.trim()
+        : null
+      if (cfgProvider !== null && cfgProvider !== pending.preFoldProvider) return true
+      if (cfgModel !== null && cfgModel !== pending.preFoldModelId) return true
+      if (
+        data?.turn === postFoldEvent.data.turn
+        && data?.step === postFoldEvent.data.step
+        && (
+          (cfgProvider !== null && observedProvider !== null && cfgProvider !== observedProvider)
+          || (cfgModel !== null && observedModelId !== null && cfgModel !== observedModelId)
+        )
+      ) {
+        return true
+      }
+    } else if (rawEv.type === 'assistant/message' && seqNum < upperBoundSeq) {
+      const data = asPlainRecord(rawEv.data)
+      const msg = asPlainRecord(data?.message)
+      const source = asPlainRecord(msg?.source)
+      const stepProvider = typeof source?.provider === 'string' && source.provider.trim().length > 0
+        ? source.provider.trim()
+        : null
+      const stepModel = typeof source?.model === 'string' && source.model.trim().length > 0
+        ? source.model.trim()
+        : null
+      if (stepProvider !== pending.preFoldProvider || stepModel !== pending.preFoldModelId) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function noteTodoUnitSessionEvent(
   retained: TodoUnitFoldRetentionSlice,
   event: SessionEvent,
   reservedTurnInstanceId: string | undefined,
   matchedReservation: boolean,
+  session?: Agent['session'] | undefined,
+  policy?: TodoUnitFoldPolicy | undefined,
 ): void {
   if (matchedReservation && reservedTurnInstanceId !== undefined) {
     if (retained.activeTodoUnit?.turnInstanceId === reservedTurnInstanceId) {
@@ -252,6 +374,79 @@ export function noteTodoUnitSessionEvent(
   }
   if (event.type === 'step/start') {
     retained.todoUnitStepCount = (retained.todoUnitStepCount ?? 0) + 1
+  }
+  if (
+    event.type === 'assistant/message'
+    && event.data.interrupted !== true
+    && session !== undefined
+    && retained.pendingPostFoldCacheVerifications !== undefined
+    && retained.pendingPostFoldCacheVerifications.size > 0
+  ) {
+    for (const [pendingKey, pending] of [...retained.pendingPostFoldCacheVerifications.entries()]) {
+      if (Number(event.seq) <= Number(pending.foldedEventSeq)) continue
+      const observedPrefixDigest = session.surface.nodes.length >= pending.anchorPrefixNodeCount
+        ? deriveMessagesPrefixDigest(session, pending.anchorPrefixNodeCount)
+        : null
+      const provider = typeof event.data.message.source.provider === 'string' && event.data.message.source.provider.trim().length > 0
+        ? event.data.message.source.provider.trim()
+        : null
+      const modelId = typeof event.data.message.source.model === 'string' && event.data.message.source.model.trim().length > 0
+        ? event.data.message.source.model.trim()
+        : null
+      const routeChangedAfterFold = hasInterveningRouteSwitch(
+        session,
+        pending,
+        event,
+        provider,
+        modelId,
+      )
+      const verification = verifyPostFoldServerCacheUsage(
+        pending.outcome,
+        event.data.usage as unknown as Record<string, unknown> | undefined,
+        {
+          expectedAnchorPrefixTokens: pending.expectedAnchorPrefixTokens,
+          minAnchorHitRatio: policy?.minAnchorHitRatio,
+          attribution: {
+            sessionId: session.id,
+            anchorSha256: pending.anchorSha256,
+            anchorPrefixDigest: pending.anchorPrefixDigest,
+            observedPrefixDigest,
+            foldedEventSeq: pending.foldedEventSeq,
+            requestEventSeq: event.seq,
+            turn: event.data.turn,
+            step: event.data.step,
+            provider,
+            modelId,
+            preFoldProvider: pending.preFoldProvider,
+            preFoldModelId: pending.preFoldModelId,
+            preFoldServingEngine: pending.preFoldServingEngine,
+            routeChangedAfterFold,
+          },
+        },
+      )
+      const telemetryRecord: RecordedPostFoldCacheTelemetry = {
+        todoId: pending.todoId,
+        turnInstanceId: pending.turnInstanceId,
+        contextEpoch: pending.contextEpoch,
+        sessionId: session.id,
+        anchorSha256: pending.anchorSha256,
+        anchorPrefixDigest: pending.anchorPrefixDigest,
+        anchorPrefixNodeCount: pending.anchorPrefixNodeCount,
+        foldedEventSeq: pending.foldedEventSeq,
+        requestEventSeq: event.seq,
+        turn: event.data.turn,
+        step: event.data.step,
+        preFoldProvider: pending.preFoldProvider,
+        preFoldModelId: pending.preFoldModelId,
+        provider,
+        modelId,
+        verification,
+      }
+      retained.pendingPostFoldCacheVerifications.delete(pendingKey)
+      retained.postFoldCacheVerifications ??= new Map()
+      retained.postFoldCacheVerifications.set(pendingKey, telemetryRecord)
+      policy?.onPostFoldCacheVerified?.(telemetryRecord)
+    }
   }
   if (event.type === 'turn/end') {
     const active = retained.activeTodoUnit
@@ -285,10 +480,20 @@ async function executeTodoUnitSettled(
     && agent.session.header.cwd.length > 0
     && request.quiescentBoundary !== false
   const sessionCwd = agent.session.header.cwd
+  const agentModelDefaults = resolveAgentModelDefaults(agent)
   let storedAnchor = retained.todoUnitAnchors?.get(request.todoId)
   let effectiveRequest: TodoUnitFoldRequest = {
     ...request,
     quiescentBoundary: quiescent,
+    ...(request.modelId === undefined && agentModelDefaults.modelId !== undefined
+      ? { modelId: agentModelDefaults.modelId }
+      : {}),
+    ...(request.servingEngine === undefined && agentModelDefaults.servingEngine !== undefined
+      ? { servingEngine: agentModelDefaults.servingEngine }
+      : {}),
+    ...(request.thinkingMode === undefined && agentModelDefaults.thinkingMode !== undefined
+      ? { thinkingMode: agentModelDefaults.thinkingMode }
+      : {}),
   }
   let foldSession = agent.session
   const preflight = preflightTodoUnitFoldForObs(agent.session, policy, effectiveRequest, storedAnchor)
@@ -350,9 +555,30 @@ async function executeTodoUnitSettled(
   const outcome = applyTodoUnitFoldAndPrefetch(foldSession, policy, effectiveRequest, storedAnchor)
   if (outcome.operator === 'FoldToReceipt') {
     retained.todoUnitAnchors?.delete(request.todoId)
+    const verificationKey = foldKey ?? `${outcome.todoId}:${outcome.turnInstanceId}:${outcome.contextEpoch}`
     if (foldKey !== undefined) {
       retained.todoUnitFolds ??= new Map()
       retained.todoUnitFolds.set(foldKey, outcome)
+    }
+    if (outcome.foldedEventSeq !== null && preflight.anchor.prefixNodeCount > 0) {
+      retained.pendingPostFoldCacheVerifications ??= new Map()
+      retained.pendingPostFoldCacheVerifications.set(verificationKey, {
+        key: verificationKey,
+        todoId: outcome.todoId,
+        turnInstanceId: outcome.turnInstanceId,
+        contextEpoch: outcome.contextEpoch,
+        sessionId: outcome.sessionId ?? foldSession.id,
+        anchorSha256: preflight.anchor.anchorSha256,
+        anchorPrefixDigest: preflight.anchor.prefixDigest,
+        anchorPrefixNodeCount: preflight.anchor.prefixNodeCount,
+        expectedAnchorPrefixTokens: outcome.anchorPrefixTokens ?? preflight.anchor.prefixTokens ?? 0,
+        foldedEventSeq: outcome.foldedEventSeq,
+        preFoldProvider: outcome.preFoldProvider ?? null,
+        preFoldModelId: outcome.preFoldModelId ?? null,
+        preFoldServingEngine: outcome.preFoldServingEngine ?? null,
+        preFoldAssistantEventSeq: outcome.preFoldAssistantEventSeq ?? null,
+        outcome,
+      })
     }
   }
   return outcome
@@ -504,6 +730,7 @@ export async function foldSettledActiveTodoUnit(params: {
       nextTodoId,
       quota,
     }) ?? policy.obsNextCmd
+    const quotaModelCaps = extractModelCapabilitiesFromQuota(quota)
     await settleTodoUnitWithCoalescing(host, agent, state, retained, {
       todoId: receipt.todoId,
       turnInstanceId: active.turnInstanceId,
@@ -513,6 +740,7 @@ export async function foldSettledActiveTodoUnit(params: {
       obsNextCmd,
       failureFacts: policy.defaultFailureFacts,
       openObligations: policy.defaultOpenObligations,
+      ...(quotaModelCaps !== undefined ? { modelCapabilities: quotaModelCaps } : {}),
       quiescentBoundary: true,
     })
   } catch (error: unknown) {
