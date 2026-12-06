@@ -20,12 +20,14 @@ import {
   type LoopSupervisionOutcome,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
+import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconCheck, IconClose, IconPlus, IconShield } from './icons';
+import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
 
 export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'dispatch' | 'done' | 'todos';
+export type MainDockInlinePanel = 'approvals' | 'in_progress' | null;
 
 export interface MainConversationDockProps {
   api: Api;
@@ -42,6 +44,8 @@ export interface MainConversationDockProps {
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** When true, renders the compact dual-pill supervision dock (multi-option list, quick detail card, in-progress supervision panel) above the composer. */
   inlineDecision?: boolean;
+  /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
+  onActivePanelChange?: (panel: MainDockInlinePanel) => void;
   onOpenOverview?: () => void;
   onOpenGeneralSettings?: () => void;
   onOpenThread: (threadId: string) => void;
@@ -149,6 +153,7 @@ export function MainConversationDock({
   openTab: controlledOpenTab,
   onOpenTabChange,
   inlineDecision = false,
+  onActivePanelChange,
   onOpenOverview,
   onOpenGeneralSettings,
   onOpenThread,
@@ -472,7 +477,7 @@ export function MainConversationDock({
   }, [approvalCards, dismissedIdsByScope, scopeKey]);
 
   const panelChoice = panelChoiceByScope[scopeKey];
-  const activeSupPanel: 'approvals' | 'in_progress' | null = useMemo(() => {
+  const activeSupPanel: MainDockInlinePanel = useMemo(() => {
     if (!inlineDecision) return null;
     if (openTab === 'dispatch') return 'in_progress';
     if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
@@ -481,6 +486,10 @@ export function MainConversationDock({
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
   }, [inlineDecision, openTab, approvalCards.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+
+  useEffect(() => {
+    onActivePanelChange?.(activeSupPanel);
+  }, [activeSupPanel, onActivePanelChange]);
 
   const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
   const activeDecisionCard = useMemo(
@@ -1070,19 +1079,6 @@ export function MainConversationDock({
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
   const supScopeOpen = Boolean(supScopeOpenByScope[scopeKey]);
   const visibleApprovalCards = showAllApprovals || approvalCards.length <= 4 ? approvalCards : approvalCards.slice(0, 4);
-  const emptyDispatchOpen = inlineDecision && !hasAnySupervisionSurface && currentDispatch.formOpen;
-
-  useEffect(() => {
-    if (!emptyDispatchOpen || typeof window === 'undefined') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        updateDispatchScope(scopeKey, (prev) => ({ ...prev, formOpen: false, error: null }));
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [emptyDispatchOpen, scopeKey]);
 
   const renderDispatchForm = (extraClassName?: string) => (
     <form
@@ -1151,60 +1147,7 @@ export function MainConversationDock({
   );
 
   if (inlineDecision && !hasAnySupervisionSurface) {
-    return (
-      <section
-        className="main-dock is-inline is-empty-dispatch"
-        data-goal-id={goalId}
-        data-thread-id={thread.id}
-        aria-label={t('mainConv.dock.label')}
-      >
-        {currentDispatch.formOpen && (
-          <article
-            className="wb-sup-card is-dispatch-only"
-            data-testid="wb-empty-dispatch-card"
-            aria-label={t('mainConv.dock.dispatch')}
-          >
-            <div className="wb-sup-head">
-              <span className="wb-sup-head-title">{t('mainConv.dock.dispatch')}</span>
-              <button
-                type="button"
-                className="wb-sup-close"
-                data-testid="wb-sup-close"
-                aria-label={t('mainConv.dock.close')}
-                onClick={() =>
-                  updateDispatchScope(scopeKey, (prev) => ({
-                    ...prev,
-                    formOpen: false,
-                    error: null,
-                  }))
-                }
-              >
-                <IconClose size={14} />
-              </button>
-            </div>
-            {renderDispatchForm('wb-sup-dispatch-form')}
-          </article>
-        )}
-        <div className="wb-sup-pills is-empty-dispatch" data-testid="wb-sup-empty-actions">
-          <button
-            type="button"
-            className={`wb-empty-dispatch-btn${currentDispatch.formOpen ? ' is-open' : ''}`}
-            data-testid="wb-empty-dispatch-btn"
-            aria-expanded={currentDispatch.formOpen}
-            onClick={() =>
-              updateDispatchScope(scopeKey, (prev) => ({
-                ...prev,
-                formOpen: !prev.formOpen,
-                error: null,
-              }))
-            }
-          >
-            <IconPlus size={11} />
-            <span>{t('mainConv.sup.dispatchShort')}</span>
-          </button>
-        </div>
-      </section>
-    );
+    return null;
   }
 
   return (
@@ -1419,22 +1362,6 @@ export function MainConversationDock({
               )}
               <button
                 type="button"
-                className={`wb-sup-pill-btn${currentDispatch.formOpen ? ' is-active' : ''}`}
-                data-testid="wb-sup-dispatch-btn"
-                aria-expanded={currentDispatch.formOpen}
-                onClick={() =>
-                  updateDispatchScope(scopeKey, (prev) => ({
-                    ...prev,
-                    formOpen: !prev.formOpen,
-                    error: null,
-                  }))
-                }
-              >
-                <IconPlus size={11} />
-                <span>{t('mainConv.sup.dispatchShort')}</span>
-              </button>
-              <button
-                type="button"
                 className="wb-sup-close"
                 data-testid="wb-sup-close"
                 aria-label={t('mainConv.dock.close')}
@@ -1486,14 +1413,15 @@ export function MainConversationDock({
             </div>
           )}
 
-          {currentDispatch.formOpen && renderDispatchForm('wb-sup-dispatch-form')}
-
           <div className="wb-sup-list" role="list">
             {inProgressTasks.length === 0 ? (
               <p className="wb-sup-empty">{t('mainConv.dock.noInProgress')}</p>
             ) : (
               inProgressTasks.map((item) => {
-                const agentLbl = agents.find((a) => a.id === item.task.agent)?.label ?? item.task.agent;
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                const permLbl = taskPermissionLabel(item.task);
+                const wsLbl = taskWorkspaceName(item.task);
                 return (
                   <button
                     key={item.task.id}
@@ -1509,15 +1437,37 @@ export function MainConversationDock({
                     <span className="wb-sup-row-main">
                       <span className="wb-sup-row-title">{item.task.title}</span>
                       <span className="wb-sup-row-sub">
-                        <span className="wb-sup-row-sub-text">{agentLbl}</span>
-                        {item.activeGrant && (
-                          <span className="wb-sup-grant-chip">{t('mainConv.sup.grantedBadge')}</span>
+                        <span className="wb-sup-row-agent">
+                          {agentInfo?.icon && (
+                            <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                              <AgentMark path={agentInfo.icon} size={12} />
+                            </span>
+                          )}
+                          <span>{agentLbl}</span>
+                        </span>
+                        {permLbl && (
+                          <>
+                            <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                            <span className="wb-sup-row-perm">{permLbl}</span>
+                          </>
+                        )}
+                        {wsLbl && (
+                          <>
+                            <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                            <span className="wb-sup-row-sub-text">{wsLbl}</span>
+                          </>
                         )}
                       </span>
                     </span>
                     <span className="wb-sup-row-right">
                       <span className="wb-sup-row-status is-muted">{taskStatusLabel(item)}</span>
-                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
+                      {item.activeGrant && (
+                        <span className="wb-sup-grant-chip" data-testid="wb-sup-task-supervised">
+                          <IconCheck size={10} />
+                          <span>{t('mainConv.sup.activeShort')}</span>
+                        </span>
+                      )}
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
                     </span>
                   </button>
                 );
@@ -1539,19 +1489,27 @@ export function MainConversationDock({
               </button>
               {doneExpanded && (
                 <div className="wb-sup-done-list">
-                  {doneTasks.map((item) => (
-                    <button
-                      key={item.task.id}
-                      type="button"
-                      className="wb-sup-done-row"
-                      disabled={!item.task.threadId}
-                      onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
-                    >
-                      <span className="wb-sup-done-dot" aria-hidden="true" />
-                      <span className="wb-sup-done-title">{item.task.title}</span>
-                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
-                    </button>
-                  ))}
+                  {doneTasks.map((item) => {
+                    const agentInfo = agents.find((a) => a.id === item.task.agent);
+                    const agentLbl = agentInfo?.label ?? item.task.agent;
+                    return (
+                      <button
+                        key={item.task.id}
+                        type="button"
+                        className="wb-sup-done-row"
+                        disabled={!item.task.threadId}
+                        onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
+                      >
+                        <span className="wb-sup-done-dot" aria-hidden="true" />
+                        <span className="wb-sup-done-title">{item.task.title}</span>
+                        <span className="wb-sup-done-agent">
+                          {agentInfo?.icon && <AgentMark path={agentInfo.icon} size={11} />}
+                          <span>{agentLbl}</span>
+                        </span>
+                        {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

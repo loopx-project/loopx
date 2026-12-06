@@ -3738,6 +3738,8 @@ export const zh = {
   'mainConv.inlineTasks.label': 'loop 子任务状态',
   'mainConv.inlineTasks.readOnly': '只读',
   'mainConv.inlineTasks.supervised': '已授权督办',
+  'mainConv.inlineTasks.showMore': (n: number) => `展开其余 ${n} 个任务 ›`,
+  'mainConv.inlineTasks.collapse': '收起',
   'mainConv.supervise.label': 'loop 督办控制',
   'mainConv.supervise.cta': '帮我督办',
   'mainConv.supervise.activeCta': '督办已生效',

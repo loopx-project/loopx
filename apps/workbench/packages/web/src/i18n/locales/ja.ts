@@ -3736,6 +3736,8 @@ export const ja: Messages = {
   'mainConv.inlineTasks.label': 'loop サブタスク',
   'mainConv.inlineTasks.readOnly': '読取専用',
   'mainConv.inlineTasks.supervised': '監督許可済み',
+  'mainConv.inlineTasks.showMore': (n: number) => `残り ${n} 件のタスクを表示 ›`,
+  'mainConv.inlineTasks.collapse': '折りたたむ',
   'mainConv.supervise.label': 'loop 監督',
   'mainConv.supervise.cta': '監督を依頼',
   'mainConv.supervise.activeCta': '監督中',

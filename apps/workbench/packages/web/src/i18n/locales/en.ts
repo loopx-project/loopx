@@ -3740,6 +3740,8 @@ export const en: Messages = {
   'mainConv.inlineTasks.label': 'loop subtasks',
   'mainConv.inlineTasks.readOnly': 'Read only',
   'mainConv.inlineTasks.supervised': 'Supervised',
+  'mainConv.inlineTasks.showMore': (n: number) => `Show ${n} more tasks ›`,
+  'mainConv.inlineTasks.collapse': 'Show fewer',
   'mainConv.supervise.label': 'loop supervision',
   'mainConv.supervise.cta': 'Supervise',
   'mainConv.supervise.activeCta': 'Supervising',
