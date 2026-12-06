@@ -30,7 +30,7 @@ async function tempDir(t: test.TestContext, prefix = "sqlite-harden-"): Promise<
   return dir;
 }
 
-test("authority write handles enforce retained WAL limit, memory temp_store, checkpoint_fullfsync, disable extensions, and honor changed limits on pooled reuse", async t => {
+test("authority write handles enforce retained WAL limit, memory temp_store, baseline checkpoint sync, disable extensions, and honor changed limits on pooled reuse", async t => {
   const dir = await tempDir(t);
   resetSqliteAuthorityPool();
   configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
@@ -50,7 +50,7 @@ test("authority write handles enforce retained WAL limit, memory temp_store, che
       SQLITE_AUTHORITY_JOURNAL_SIZE_LIMIT_BYTES,
     );
     assert.equal(Number(rw.db.prepare("PRAGMA temp_store").get()?.temp_store), 2);
-    assert.equal(Number(rw.db.prepare("PRAGMA checkpoint_fullfsync").get()?.checkpoint_fullfsync), 1);
+    assert.equal(Number(rw.db.prepare("PRAGMA checkpoint_fullfsync").get()?.checkpoint_fullfsync), 0);
     assert.equal(Number(rw.db.prepare("PRAGMA synchronous").get()?.synchronous), 2);
     assert.throws(() => rw.db.enableLoadExtension(true));
   } finally {

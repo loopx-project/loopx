@@ -889,7 +889,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
       try {
         db.exec(
           "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; " +
-          "PRAGMA checkpoint_fullfsync = ON; PRAGMA temp_store = MEMORY;",
+          "PRAGMA temp_store = MEMORY;",
         );
         ensureJournalSizeLimit(db, this.journalSizeLimitBytes);
         this.ensureWalMode(db);
