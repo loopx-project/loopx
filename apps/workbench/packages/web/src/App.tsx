@@ -2125,25 +2125,88 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** Shows a thread that was just made here: imported, forked, or brought back from the archive. */
   const openThread = (thread: Thread, draft?: string) => {
     if (draft !== undefined) prefillComposerDraft(hostId ? `host:${hostId}:${thread.id}` : thread.id, draft);
-    setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
+    // Keep fetched/uncached/archived threads in `threads` across the immediate `refreshThreads()` merge.
+    pinnedThreadIds.current.add(thread.id);
+    setThreads((prev) =>
+      prev.some((t) => t.id === thread.id)
+        ? prev.map((t) => (t.id === thread.id ? thread : t))
+        : [thread, ...prev],
+    );
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
+    setMainDockTab(null);
+    setReferenceId(null);
+    setExternalPeek(null);
+    setSideAsk(null);
+    setOverviewDetail(null);
+    if (!overviewDock) setOverviewSignal(0);
     void refreshThreads(); // the server decides the order
   };
 
   /**
-   * Opens the thread a message names by id, whole or as the short prefix the assistant cites.
-   * A thread outside the list (archived, on another screen) is still fetched and opened; an id
+   * Opens the thread a message or decision card names by id, whole or as the short prefix the
+   * assistant cites. A thread outside the local list (freshly dispatched child, archived, on
+   * another screen) is fetched and opened cleanly while collapsing transient overlays; an id
    * nothing answers is left to the error banner rather than quietly doing nothing.
    */
+  const openThreadSeqRef = useRef(0);
   const openThreadById = (id: string) => {
-    const known = threads.find(t => t.id === id);
-    if (known) { openThread(known); return; }
-    const ref = id.toLowerCase();
-    const prefixed = threads.filter(t => t.id.toLowerCase().startsWith(ref));
-    if (prefixed.length === 1) { openThread(prefixed[0]!); return; }
-    if (api) void api.thread(id).then(openThread).catch(handleError);
+    const targetId = id.trim();
+    if (!targetId) return;
+    navigate(() => {
+      const seq = ++openThreadSeqRef.current;
+      const known = threads.find((t) => t.id === targetId);
+      if (known) { openThread(known); return; }
+      const ref = targetId.toLowerCase();
+      const prefixed = threads.filter((t) => t.id.toLowerCase().startsWith(ref));
+      if (prefixed.length === 1) { openThread(prefixed[0]!); return; }
+      if (!api) return;
+      setDrawer(false);
+      setMainDockTab(null);
+      setReferenceId(null);
+      setExternalPeek(null);
+      setSideAsk(null);
+      setOverviewDetail(null);
+      if (!overviewDock) setOverviewSignal(0);
+      void api.thread(targetId)
+        .then((thread) => {
+          if (openThreadSeqRef.current !== seq) return;
+          openThread(thread);
+        })
+        .catch((err) => {
+          if (openThreadSeqRef.current !== seq) return;
+          handleError(err);
+        });
+    });
+  };
+
+  /** Scrolls the current thread to the referenced turn (or latest reply) and focuses its composer. */
+  const focusCurrentThread = (turnId?: string | null) => {
+    setDrawer(false);
+    setMainDockTab(null);
+    setReferenceId(null);
+    setExternalPeek(null);
+    setSideAsk(null);
+    const scroller = scrollerRef.current;
+    const turnRow =
+      turnId && scroller
+        ? scroller.querySelector<HTMLElement>(`[data-turn="${CSS.escape(turnId)}"]`)
+        : null;
+    if (turnRow) {
+      turnRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    } else {
+      jumpToBottom();
+    }
+    const focusComposer = () => {
+      const input = mainRef.current?.querySelector<HTMLTextAreaElement>('.composer-slot .composer textarea');
+      input?.focus();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(focusComposer);
+    } else {
+      focusComposer();
+    }
   };
 
   const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
@@ -3821,7 +3884,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   };
                 })}
               onOpenGoal={(goalId) => openGoal(goalId)}
-              onOpenThread={pick}
+              onOpenThread={openThreadById}
               onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}
             />
           </div>
@@ -3949,7 +4012,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               hidden={effectiveDockPanel === 'in_progress'}
               excludeTaskIds={effectiveDockPanel === 'approvals' ? approvalExcludedTaskIds : undefined}
               excludeThreadIds={effectiveDockPanel === 'approvals' ? approvalExcludedThreadIds : undefined}
-              onOpenThread={pick}
+              onOpenThread={openThreadById}
               onOpenApprovals={() => setMainDockTab('approvals')}
             />
           )}
@@ -3985,7 +4048,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             onActivePanelChange={handleDockPanelChange}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
-            onOpenThread={pick}
+            onOpenThread={openThreadById}
+            onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}
           />

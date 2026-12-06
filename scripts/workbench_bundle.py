@@ -168,7 +168,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     if previous and reuse(app, previous, inputs):
         print("Workbench runtime reused and verified")
         return
-    subprocess.run(["npm", "ci", "--include=dev", "--no-audit", "--no-fund"], cwd=app, check=True)
+    subprocess.run(["npm", "ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"], cwd=app, check=True)
     subprocess.run(["npm", "run", "build"], cwd=app, check=True,
                    env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
     prune_build_dependencies(app)

@@ -1008,9 +1008,11 @@ export class StewardInboxService {
       });
     }
 
-    // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set)
+    // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set).
+    // Exclude the active main conversation itself (`scopedParentThreadId`): its own native approval sheet is already visible in-thread.
     for (const approval of this.deps.manager.listPendingApprovals()) {
       if (scoped && !scopedThreadIds.has(approval.threadId)) continue;
+      if (scopedParentThreadId && approval.threadId === scopedParentThreadId) continue;
       const thread = this.deps.store.getThread(approval.threadId);
       inlineCards.push({
         id: `approval:${approval.approvalId}`,
@@ -1023,9 +1025,11 @@ export class StewardInboxService {
       });
     }
 
-    // 3. Live thread user questions / plan prompts
+    // 3. Live thread user questions / plan prompts.
+    // Exclude the active main conversation itself (`scopedParentThreadId`): its own native input sheet is already visible in-thread.
     for (const pending of this.deps.manager.inputs.listPending()) {
       if (scoped && !scopedThreadIds.has(pending.threadId)) continue;
+      if (scopedParentThreadId && pending.threadId === scopedParentThreadId) continue;
       const thread = this.deps.store.getThread(pending.threadId);
       inlineCards.push({
         id: `input:${pending.inputId}`,
@@ -1085,6 +1089,8 @@ export class StewardInboxService {
     if (this.deps.supervision) {
       for (const q of this.deps.supervision.getPendingFreeTextQuestions()) {
         if (scoped && !scopedThreadIds.has(q.threadId)) continue;
+        // Never project the active main conversation's own reply back into its own bottom dock as a jump card.
+        if (scopedParentThreadId && q.threadId === scopedParentThreadId) continue;
         supervisionThreadsInNeedsYou.add(q.threadId);
         inlineCards.push({
           id: q.id,
