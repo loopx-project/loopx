@@ -1526,7 +1526,7 @@ test('LoopInlineTaskCards renders flat dispatched cards, folds past 3 items, hid
 
 test('MainConversationDock reports active inline panel changes and App wires timeline overlays instead of bottom-sticky cards', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  const reportedPanels: Array<'approvals' | 'in_progress' | 'done' | null> = [];
+  const reportedPanels: Array<'approvals' | 'in_progress' | 'awaiting_review' | 'done' | null> = [];
   const agents: AgentInfo[] = [
     { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
   ];

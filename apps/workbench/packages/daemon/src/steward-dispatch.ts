@@ -145,6 +145,15 @@ export interface StewardTaskPlanInput {
   returnRoute?: StewardReturnRoute | null;
 }
 
+export interface StewardPlanApprovalOverride {
+  taskId: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
+  workspacePolicy?: StewardWorkspacePolicy;
+}
+
 export interface StewardTaskPlanResult {
   planId: string;
   status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
@@ -1944,7 +1953,10 @@ export class StewardDispatchService {
   }
 
   /** Approve an `awaiting_approval` plan or single task and start its work immediately. */
-  async approvePlan(planOrTaskId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+  async approvePlan(
+    planOrTaskId: string,
+    overrides?: readonly StewardPlanApprovalOverride[],
+  ): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
     const rows = this.deps.store.db
@@ -1962,8 +1974,70 @@ export class StewardDispatchService {
       });
     }
 
+    const overrideMap = new Map<string, StewardPlanApprovalOverride>();
+    if (Array.isArray(overrides)) {
+      for (const entry of overrides) {
+        if (entry && typeof entry.taskId === 'string' && entry.taskId.trim()) {
+          overrideMap.set(entry.taskId.trim(), entry);
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
     const started: StewardTaskRecord[] = [];
     for (const task of tasks) {
+      const patch = overrideMap.get(task.id);
+      if (patch) {
+        if (typeof patch.agent === 'string' && patch.agent.trim()) {
+          task.agent = patch.agent.trim();
+        }
+        if (patch.model !== undefined) {
+          task.model = typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : null;
+        }
+        if (patch.effort !== undefined) {
+          task.effort = typeof patch.effort === 'string' && patch.effort.trim() ? patch.effort.trim() : null;
+        }
+        if (
+          patch.permissionMode === 'read_only' ||
+          patch.permissionMode === 'ask' ||
+          patch.permissionMode === 'auto_edit' ||
+          patch.permissionMode === 'full_access'
+        ) {
+          task.permissionMode = patch.permissionMode;
+          task.readonly = patch.permissionMode === 'read_only';
+        }
+        if (
+          patch.workspacePolicy === 'new' ||
+          patch.workspacePolicy === 'existing' ||
+          patch.workspacePolicy === 'existing_queue' ||
+          patch.workspacePolicy === 'none'
+        ) {
+          task.workspacePolicy = patch.workspacePolicy;
+        }
+        task.updatedAt = now;
+        this.deps.store.db
+          .prepare(
+            `UPDATE steward_tasks SET
+              agent = ?,
+              model = ?,
+              effort = ?,
+              permission_mode = ?,
+              readonly = ?,
+              workspace_policy = ?,
+              updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            task.agent,
+            task.model,
+            task.effort,
+            task.permissionMode ?? null,
+            task.readonly ? 1 : 0,
+            task.workspacePolicy,
+            now,
+            task.id,
+          );
+      }
       const res = await this.dispatchPersistedTask(task, {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,

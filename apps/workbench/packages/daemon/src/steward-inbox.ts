@@ -4,7 +4,13 @@ import { coreJson } from './adapters/loopx/core.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
-import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
+import type {
+  StewardDispatchService,
+  StewardOwnerStep,
+  StewardTaskPermissionMode,
+  StewardTaskRecord,
+  StewardWorkspacePolicy,
+} from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
@@ -235,6 +241,10 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model: string | null;
+        effort: string | null;
+        permissionMode: StewardTaskPermissionMode | null;
+        workspacePolicy: StewardWorkspacePolicy;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -987,7 +997,9 @@ export class StewardInboxService {
     }
 
     // 1. Pending owner_step plans (red-line confirmation cards)
-    for (const [planId, tasks] of pendingPlans) {
+    for (const [planId, rawTasks] of pendingPlans) {
+      // `allTasks` is sorted newest-first (`DESC`); reverse so multi-task plans display in their authored order.
+      const tasks = [...rawTasks].reverse();
       const steps = [...new Set(tasks.map((t) => t.ownerStep).filter((s): s is StewardOwnerStep => s !== null))];
       inlineCards.push({
         id: `plan:${planId}`,
@@ -1002,6 +1014,10 @@ export class StewardInboxService {
           doneWhen: t.doneWhen,
           cwd: t.sourceCwd,
           agent: t.agent,
+          model: t.model,
+          effort: t.effort,
+          permissionMode: t.permissionMode ?? null,
+          workspacePolicy: t.workspacePolicy,
           ownerStep: t.ownerStep,
         })),
         createdAt: tasks[0]!.createdAt,

@@ -186,6 +186,7 @@ export interface StewardSessionReadResult {
 }
 
 export type StewardOwnerStep = 'money' | 'outward' | 'irreversible';
+export type StewardWorkspacePolicy = 'new' | 'existing' | 'existing_queue' | 'none';
 
 export interface StewardConcernRecord {
   id: string;
@@ -234,6 +235,10 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model?: string | null;
+        effort?: string | null;
+        permissionMode?: StewardTaskPermissionMode | null;
+        workspacePolicy?: StewardWorkspacePolicy;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -1919,8 +1924,20 @@ export class Api {
   stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
     return this.request('POST', '/api/steward/handoff', input);
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardApprovePlan(
+    planId: string,
+    body?: {
+      overrides?: Array<{
+        taskId: string;
+        agent?: string;
+        model?: string | null;
+        effort?: string | null;
+        permissionMode?: StewardTaskPermissionMode | null;
+        workspacePolicy?: StewardWorkspacePolicy;
+      }>;
+    },
+  ): Promise<{ id: string; tasks: unknown[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, body ?? {});
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});

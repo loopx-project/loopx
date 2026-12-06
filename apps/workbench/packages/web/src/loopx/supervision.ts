@@ -16,7 +16,7 @@ import type {
 
 export type LoopSupervisionIntent = 'supervise' | 'revoke';
 export type LoopSupervisionSource = 'top_bar' | 'chat_input';
-export type LoopTaskBucket = 'needs_you' | 'in_progress' | 'done';
+export type LoopTaskBucket = 'needs_you' | 'in_progress' | 'awaiting_review' | 'done';
 export type LoopTaskStateKey =
   | 'waiting'
   | 'running'
@@ -79,6 +79,34 @@ export const EMPTY_SCOPED_SUPERVISION_STATE: ScopedSupervisionUiState = {
 };
 
 const STANDING_INTENT_STORAGE_PREFIX = 'calli.loop.superviseIntent.v1:';
+const SEEN_TASKS_STORAGE_KEY = 'calli.loop.seenTasks.v1';
+
+export function readSeenTasksMap(): Record<string, string> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(SEEN_TASKS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeSeenTasksMap(map: Record<string, string>): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const entries = Object.entries(map).slice(-300);
+    localStorage.setItem(SEEN_TASKS_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota or private-mode failures.
+  }
+}
 
 export function readLoopStandingIntent(scopeKey: string): LoopStandingSupervisionIntent | null {
   if (!scopeKey || typeof localStorage === 'undefined') return null;
@@ -341,6 +369,7 @@ export function classifyLoopTask(
     threadById: ReadonlyMap<string, Thread>;
     reviewingTaskIds: ReadonlySet<string>;
     activeGrantsByTaskId: ReadonlyMap<string, StewardSupervisionGrant>;
+    seenTasksById?: Readonly<Record<string, string>>;
   },
 ): ClassifiedLoopTask {
   const childThread = task.threadId ? ctx.threadById.get(task.threadId) : undefined;
@@ -348,7 +377,10 @@ export function classifyLoopTask(
     task.status === 'awaiting_approval' ||
       (task.threadId && (ctx.approvalThreadIds.has(task.threadId) || childThread?.waiting)),
   );
+  const seenVersion = ctx.seenTasksById?.[task.id];
+  const isSeenAtCurrentVersion = Boolean(seenVersion && seenVersion === (task.updatedAt || 'seen'));
   const isReviewing = !isWaiting && task.status === 'idle' && ctx.reviewingTaskIds.has(task.id);
+  const isFinishedUnseen = !isWaiting && task.status === 'idle' && childThread?.unread === true;
   const supervisable = isTaskSupervisable(task);
   const activeGrant = supervisable ? (ctx.activeGrantsByTaskId.get(task.id) ?? null) : null;
 
@@ -356,13 +388,24 @@ export function classifyLoopTask(
     return { task, stateKey: 'waiting', bucket: 'needs_you', tone: 'waiting', isWaiting: true, isReviewing: false, activeGrant, supervisable };
   }
   if (task.status === 'running') {
+    // If the live child thread already settled to idle without waiting, route it to awaiting review (or done if seen)
+    // instead of keeping a finished task stuck in In Progress.
+    if (childThread && childThread.status === 'idle' && !childThread.waiting) {
+      if (isSeenAtCurrentVersion) {
+        return { task, stateKey: 'completed', bucket: 'done', tone: 'done', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+      }
+      return { task, stateKey: 'reviewing', bucket: 'awaiting_review', tone: 'reviewing', isWaiting: false, isReviewing: true, activeGrant, supervisable };
+    }
     return { task, stateKey: 'running', bucket: 'in_progress', tone: 'running', isWaiting: false, isReviewing: false, activeGrant, supervisable };
   }
   if (task.status === 'queued_workspace') {
     return { task, stateKey: 'queued_workspace', bucket: 'in_progress', tone: 'running', isWaiting: false, isReviewing: false, activeGrant, supervisable };
   }
-  if (isReviewing) {
-    return { task, stateKey: 'reviewing', bucket: 'in_progress', tone: 'reviewing', isWaiting: false, isReviewing: true, activeGrant, supervisable };
+  if (isReviewing || isFinishedUnseen) {
+    if (isSeenAtCurrentVersion) {
+      return { task, stateKey: 'completed', bucket: 'done', tone: 'done', isWaiting: false, isReviewing: false, activeGrant, supervisable };
+    }
+    return { task, stateKey: 'reviewing', bucket: 'awaiting_review', tone: 'reviewing', isWaiting: false, isReviewing: true, activeGrant, supervisable };
   }
   if (task.status === 'failed') {
     return { task, stateKey: 'failed', bucket: 'done', tone: 'error', isWaiting: false, isReviewing: false, activeGrant, supervisable };
@@ -544,6 +587,8 @@ export interface LoopMatterState {
   supervisionUi: ScopedSupervisionUiState;
   setSupervisionPanelOpen: (open: boolean) => void;
   runSupervision: (mode: LoopSupervisionIntent, source: LoopSupervisionSource) => Promise<LoopSupervisionOutcome | null>;
+  markTaskSeen?: (taskId: string) => void;
+  markTaskSeenByThread?: (threadId: string) => void;
   reloadNow: () => void;
 }
 
@@ -751,6 +796,40 @@ export function useLoopMatterState(params: {
     [tasks, grants, surface],
   );
 
+  const [seenTasksById, setSeenTasksById] = useState<Record<string, string>>(() => readSeenTasksMap());
+  const tasksRef = useRef<StewardTaskRecord[]>([]);
+  tasksRef.current = tasks;
+
+  const markTaskSeen = useCallback((taskId: string) => {
+    const target = tasksRef.current.find((t) => t.id === taskId);
+    const version = target?.updatedAt || 'seen';
+    setSeenTasksById((prev) => {
+      if (prev[taskId] === version) return prev;
+      const next = { ...prev, [taskId]: version };
+      writeSeenTasksMap(next);
+      return next;
+    });
+  }, []);
+
+  const markTaskSeenByThread = useCallback((threadId: string) => {
+    const matches = tasksRef.current.filter((t) => t.threadId === threadId);
+    if (matches.length === 0) return;
+    setSeenTasksById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const t of matches) {
+        const version = t.updatedAt || 'seen';
+        if (next[t.id] !== version) {
+          next[t.id] = version;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      writeSeenTasksMap(next);
+      return next;
+    });
+  }, []);
+
   const classifiedTasks = useMemo(
     () =>
       tasks.map((task) =>
@@ -759,9 +838,10 @@ export function useLoopMatterState(params: {
           threadById,
           reviewingTaskIds,
           activeGrantsByTaskId,
+          seenTasksById,
         }),
       ),
-    [tasks, approvalThreadIds, threadById, reviewingTaskIds, activeGrantsByTaskId],
+    [tasks, approvalThreadIds, threadById, reviewingTaskIds, activeGrantsByTaskId, seenTasksById],
   );
 
   const eligibleTaskCount = useMemo(
@@ -949,6 +1029,8 @@ export function useLoopMatterState(params: {
     supervisionUi,
     setSupervisionPanelOpen,
     runSupervision,
+    markTaskSeen,
+    markTaskSeenByThread,
     reloadNow,
   };
 }

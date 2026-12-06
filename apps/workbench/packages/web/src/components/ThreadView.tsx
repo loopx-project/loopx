@@ -4,16 +4,17 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
-import { ApiError, type AgentInfo, type Api, type StewardSupervisionEventRecord } from '../api';
+import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
+import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { buildEntityLinkIndex, entityLinks, pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type EntityLinkIndex, type EntityLinkItem, type ThreadLinkIndex } from '../markdown-links';
 import type { ClassifiedLoopTask } from '../loopx/supervision';
-import { interleaveTimelineOverlays } from '../loopx/timeline-stream';
+import { interleaveTimelineOverlays, type TimelinePlanCardData } from '../loopx/timeline-stream';
 import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown';
-import { renderTimelineOverlayEntries } from './TimelineLoopCards';
+import { renderTimelineOverlayEntries, type PlanRememberScope, type PlanTaskOverrideChoice } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
 import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
@@ -69,7 +70,7 @@ import {
   type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
-import { Lightbox } from './Lightbox';
+import { Lightbox, type LightboxGalleryItem } from './Lightbox';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
@@ -154,13 +155,23 @@ interface Props {
   entities?: readonly EntityLinkItem[];
   /** Opens a task://, todo://, or goal:// entity in the in-place detail drawer/sheet. */
   onOpenEntity?: (target: EntityTarget) => void;
-  /** Loop dispatched tasks and supervision patrol events interleaved chronologically into the conversation. */
+  /** Loop dispatched tasks, pending plan cards, and supervision patrol events interleaved chronologically into the conversation. */
   loopOverlays?: {
+    plans?: readonly TimelinePlanCardData[];
     tasks: readonly ClassifiedLoopTask[];
     patrolEvents: readonly StewardSupervisionEventRecord[];
     agents: readonly AgentInfo[];
+    threadId?: string | null;
+    modelsByAgent?: Record<string, ModelOption[]>;
+    dispatchPresets?: DispatchPresetSettings;
     onOpenChildThread: (threadId: string) => void;
     onOpenApprovals?: () => void;
+    onApprovePlan?: (
+      planId: string,
+      overrides: PlanTaskOverrideChoice[],
+      remember: PlanRememberScope,
+    ) => Promise<void> | void;
+    onRejectPlan?: (planId: string) => Promise<void> | void;
   } | null;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
@@ -224,8 +235,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ url: string; name?: string; items?: LightboxGalleryItem[]; initialIndex?: number } | null>(null);
   const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
+  const showGallery = useCallback((items: LightboxGalleryItem[], initialIndex: number) => {
+    const first = items[initialIndex] ?? items[0];
+    if (!first) return;
+    setLightbox({ url: first.url, name: first.name, items, initialIndex });
+  }, []);
   // A picture opened from a link in an answer is fetched for the occasion, and let go of when it is closed.
   const fetched = useRef<string | null>(null);
   const release = () => {
@@ -261,7 +277,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
   const overlayPlan = useMemo(
-    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents) : null),
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents, loopOverlays.plans) : null),
     [loopOverlays, shown],
   );
 
@@ -440,7 +456,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant':
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} entityIndex={entityIndex} paths={pathSource} />;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} onOpenGallery={showGallery} threadLinks={threadLinks} entityIndex={entityIndex} paths={pathSource} />;
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
@@ -547,20 +563,30 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         {beforeItems}
         {loopOverlays && overlayPlan && renderTimelineOverlayEntries(overlayPlan.beforeFirst, {
           agents: loopOverlays.agents,
+          threadId: loopOverlays.threadId,
+          modelsByAgent: loopOverlays.modelsByAgent,
+          dispatchPresets: loopOverlays.dispatchPresets,
           entityIndex,
           onOpenChildThread: loopOverlays.onOpenChildThread,
           onOpenEntity,
           onOpenApprovals: loopOverlays.onOpenApprovals,
+          onApprovePlan: loopOverlays.onApprovePlan,
+          onRejectPlan: loopOverlays.onRejectPlan,
         })}
         {shown.map((g, gIdx) => (
           <Fragment key={g.items[0]?.key ?? `turn:${g.turnId}:${gIdx}`}>
             {renderItems(g.items)}
             {loopOverlays && overlayPlan && renderTimelineOverlayEntries(overlayPlan.afterGroup.get(gIdx), {
               agents: loopOverlays.agents,
+              threadId: loopOverlays.threadId,
+              modelsByAgent: loopOverlays.modelsByAgent,
+              dispatchPresets: loopOverlays.dispatchPresets,
               entityIndex,
               onOpenChildThread: loopOverlays.onOpenChildThread,
               onOpenEntity,
               onOpenApprovals: loopOverlays.onOpenApprovals,
+              onApprovePlan: loopOverlays.onApprovePlan,
+              onRejectPlan: loopOverlays.onRejectPlan,
             })}
           </Fragment>
         ))}
@@ -568,7 +594,15 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       </EntityJump.Provider>
       </ThreadJump.Provider>
       </HistoryContext.Provider>
-      {lightbox && <Lightbox url={lightbox.url} name={lightbox.name} onClose={closeLightbox} />}
+      {lightbox && (
+        <Lightbox
+          url={lightbox.url}
+          items={lightbox.items}
+          initialIndex={lightbox.initialIndex}
+          name={lightbox.name}
+          onClose={closeLightbox}
+        />
+      )}
       {contextMenu && <PointMessageMenu key={contextMenu.nonce} point={contextMenu} actions={actionsFor(contextMenu.text, contextMenu.turnId, contextMenu.element)} />}
       {selection && <SelectMessage text={selection.text} onClose={() => setSelection(null)} onQuote={onQuote ? text => onQuote(text, selection.turnId, historyThreadId) : undefined} />}
     </div>
@@ -1112,7 +1146,12 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
 }
 
 /** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
-const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void } | null>(null);
+const FileImages = createContext<{
+  roots: string[];
+  load: (path: string) => Promise<Blob>;
+  onOpen: (url: string, name?: string) => void;
+  onOpenGallery?: (items: LightboxGalleryItem[], initialIndex: number) => void;
+} | null>(null);
 
 /** A `div` in an answer is a strip of its pictures, put after the passage that names them. */
 function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?: unknown }) {
@@ -1120,6 +1159,17 @@ function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?:
   const paths = stripPaths(props as { className?: string; 'data-paths'?: unknown });
   if (!paths) return <div {...props} />;
   if (!images) return null;
+  if (paths.length >= 2) {
+    return (
+      <FileImageStrip
+        paths={paths}
+        roots={images.roots}
+        load={images.load}
+        onOpen={images.onOpen}
+        onOpenGallery={images.onOpenGallery}
+      />
+    );
+  }
   return (
     <div className="file-images">
       {paths.map((path) => <FileImage key={path} path={path} roots={images.roots} load={images.load} onOpen={images.onOpen} />)}
@@ -1188,6 +1238,7 @@ interface AssistantProps {
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
   onOpen: (url: string, name?: string) => void;
+  onOpenGallery?: (items: LightboxGalleryItem[], initialIndex: number) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
   /** Active context entities eligible for unique-match auto-linking. */
@@ -1213,7 +1264,7 @@ const addressRefs = (text: string): PathRef[] =>
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, entityIndex, paths }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, onOpenGallery, messageKey, threadLinks, entityIndex, paths }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found, and it is
   // an answer's own completed words that let the daemon show the files it names beyond the thread's folders.
   const asked = useMemo(() => (done ? uniquePaths(findPathRefs(text)) : []), [done, text]);
@@ -1229,7 +1280,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
     const withThreads = mentions ? [...linked, mentions] : linked;
     return [...withThreads, entityLinks(entityIndex ?? null)];
   }, [done, text, roots, threadLinks, entityIndex, linkable, key]);
-  const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
+  const images = useMemo(() => ({ roots, load: loadFile, onOpen, onOpenGallery }), [roots, loadFile, onOpen, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
       <div className="markdown">
@@ -1306,6 +1357,105 @@ const DeliveredNote = memo(function DeliveredNote({ turnId, note, text, memberTh
     </div>
   );
 });
+
+/** Compact single-row horizontal thumbnail strip for multi-image replies (avoids vertical flooding on mobile). */
+function FileImageStrip({
+  paths,
+  roots,
+  load,
+  onOpen,
+  onOpenGallery,
+}: {
+  paths: readonly string[];
+  roots: string[];
+  load: (path: string) => Promise<Blob>;
+  onOpen: (url: string, name?: string) => void;
+  onOpenGallery?: (items: LightboxGalleryItem[], initialIndex: number) => void;
+}) {
+  const [resolved, setResolved] = useState<Record<string, { url?: string; gone?: boolean }>>({});
+  const pathsKey = paths.join('\n');
+
+  useEffect(() => {
+    let alive = true;
+    const urls: string[] = [];
+    setResolved({});
+    for (const path of paths) {
+      load(path)
+        .then(pictureUrl)
+        .then((address) => {
+          if (!alive) {
+            URL.revokeObjectURL(address);
+            return;
+          }
+          urls.push(address);
+          setResolved((prev) => ({ ...prev, [path]: { url: address } }));
+        })
+        .catch(() => {
+          if (alive) setResolved((prev) => ({ ...prev, [path]: { gone: true } }));
+        });
+    }
+    return () => {
+      alive = false;
+      for (const u of urls) URL.revokeObjectURL(u);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathsKey, load]);
+
+  const loadedItems = useMemo(
+    () =>
+      paths
+        .map((path) => {
+          const url = resolved[path]?.url;
+          return url ? { path, url, name: relativePath(path, roots) } : null;
+        })
+        .filter((x): x is { path: string; url: string; name: string } => x !== null),
+    [paths, resolved, roots],
+  );
+
+  const openAt = (path: string, url: string) => {
+    if (onOpenGallery && loadedItems.length > 1) {
+      const idx = Math.max(0, loadedItems.findIndex((item) => item.path === path));
+      onOpenGallery(
+        loadedItems.map((item) => ({ url: item.url, name: item.name })),
+        idx,
+      );
+      return;
+    }
+    onOpen(url, path);
+  };
+
+  return (
+    <div className="file-images is-gallery" data-testid="file-images-gallery" role="list">
+      {paths.map((path, idx) => {
+        const entry = resolved[path];
+        if (!entry?.url) {
+          if (!entry?.gone) return null;
+          return (
+            <figure key={path} className="file-image missing" role="listitem">
+              <figcaption title={path}>{relativePath(path, roots)} · {t('view.imageFailed')}</figcaption>
+            </figure>
+          );
+        }
+        const shortName = relativePath(path, roots).split('/').pop() || relativePath(path, roots);
+        return (
+          <figure key={path} className="file-image is-tile" role="listitem">
+            <button
+              type="button"
+              className="file-image-tile-btn"
+              data-testid="file-image-tile"
+              onClick={() => openAt(path, entry.url!)}
+              aria-label={t('view.enlargePath', path)}
+            >
+              <img src={entry.url} alt={shortName} />
+              <span className="file-image-badge" aria-hidden="true">{idx + 1}/{paths.length}</span>
+              <span className="file-image-cap">{shortName}</span>
+            </button>
+          </figure>
+        );
+      })}
+    </div>
+  );
+}
 
 /** An image file the answer points at. Shown only if the daemon confirms it is one; the name
  * stays behind as the record of it when it cannot be read, the words that named it being gone. */

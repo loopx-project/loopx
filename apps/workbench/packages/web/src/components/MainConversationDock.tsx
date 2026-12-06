@@ -28,7 +28,7 @@ import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
 export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'dispatch' | 'done' | 'todos';
-export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'done' | null;
+export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'awaiting_review' | 'done' | null;
 
 export interface MainConversationDockProps {
   api: Api;
@@ -258,6 +258,10 @@ export function MainConversationDock({
     () => classifiedTasks.filter((item) => item.bucket === 'in_progress'),
     [classifiedTasks],
   );
+  const awaitingReviewTasks = useMemo(
+    () => classifiedTasks.filter((item) => item.bucket === 'awaiting_review'),
+    [classifiedTasks],
+  );
   const waitingTasks = useMemo(
     () => classifiedTasks.filter((item) => item.bucket === 'needs_you'),
     [classifiedTasks],
@@ -448,7 +452,7 @@ export function MainConversationDock({
   );
 
   // Scoped supervision dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
-  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | 'done' | null | undefined>>({});
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, MainDockInlinePanel | undefined>>({});
   const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
   const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
@@ -494,11 +498,12 @@ export function MainConversationDock({
     if (openTab === 'done') return 'done';
     if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
     if (panelChoice === 'in_progress') return 'in_progress';
+    if (panelChoice === 'awaiting_review') return awaitingReviewTasks.length > 0 ? 'awaiting_review' : null;
     if (panelChoice === 'done') return doneTasks.length > 0 ? 'done' : null;
     if (panelChoice === 'approvals') return approvalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [inlineDecision, openTab, approvalCards.length, doneTasks.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+  }, [inlineDecision, openTab, approvalCards.length, awaitingReviewTasks.length, doneTasks.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
@@ -538,7 +543,7 @@ export function MainConversationDock({
     [inlineDecision, closeSupPanel, setOpenTab, thread.id, onFocusCurrentThread, onOpenThread],
   );
 
-  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'done') => {
+  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'awaiting_review' | 'done') => {
     if (activeSupPanel === next) {
       closeSupPanel();
       return;
@@ -553,6 +558,31 @@ export function MainConversationDock({
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
     if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
   }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, openTab, setOpenTab]);
+
+  const handleAcceptReviewTask = useCallback(
+    async (item: ClassifiedLoopTask) => {
+      state.markTaskSeen?.(item.task.id);
+      if (typeof api.stewardReviewTask === 'function') {
+        try {
+          await api.stewardReviewTask(item.task.id, { action: 'accept' });
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            // Keep optimistic seen transition even if backend has no formal review gate on an idle turn.
+          }
+        }
+      }
+      reloadNow();
+    },
+    [api, state, reloadNow],
+  );
+
+  const handleOpenReviewTask = useCallback(
+    (item: ClassifiedLoopTask) => {
+      state.markTaskSeen?.(item.task.id);
+      if (item.task.threadId) handleOpenCardThread(item.task.threadId);
+    },
+    [state, handleOpenCardThread],
+  );
 
   const clearSelectedCard = useCallback(() => {
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
@@ -1577,6 +1607,86 @@ export function MainConversationDock({
         </article>
       )}
 
+      {inlineDecision && activeSupPanel === 'awaiting_review' && (
+        <article
+          className="wb-sup-card"
+          data-testid="wb-sup-review-card"
+          aria-label={t('mainConv.dock.awaitingReview')}
+        >
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{t('mainConv.dock.awaitingReview')}</span>
+            <div className="wb-sup-head-actions">
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="wb-sup-list" role="list">
+            {awaitingReviewTasks.length === 0 ? (
+              <p className="wb-sup-empty">{t('mainConv.dock.noAwaitingReview')}</p>
+            ) : (
+              awaitingReviewTasks.map((item) => {
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                const summaryText = cleanReadableSummary(item.task.resultSummary);
+                return (
+                  <div
+                    key={item.task.id}
+                    role="listitem"
+                    className="wb-sup-row is-task is-review-row"
+                    data-testid="wb-sup-review-row"
+                    data-task-id={item.task.id}
+                  >
+                    <button
+                      type="button"
+                      className="wb-sup-row-hit"
+                      data-testid="wb-sup-review-open"
+                      onClick={() => handleOpenReviewTask(item)}
+                    >
+                      <span className="loop-inline-dot is-reviewing" aria-hidden="true" />
+                      <span className="wb-sup-row-main">
+                        <span className="wb-sup-row-title">{item.task.title}</span>
+                        <span className="wb-sup-row-sub">
+                          <span className="wb-sup-row-agent">
+                            {agentInfo?.icon && (
+                              <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                                <AgentMark path={agentInfo.icon} size={12} />
+                              </span>
+                            )}
+                            <span>{agentLbl}</span>
+                          </span>
+                          {summaryText && (
+                            <>
+                              <span className="wb-sup-row-sep" aria-hidden="true">·</span>
+                              <span className="wb-sup-row-sub-text">{summaryText}</span>
+                            </>
+                          )}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-sup-accept-btn"
+                      data-testid="wb-sup-accept-done-btn"
+                      onClick={() => void handleAcceptReviewTask(item)}
+                    >
+                      <IconCheck size={11} />
+                      <span>{t('mainConv.dock.acceptDone')}</span>
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </article>
+      )}
+
       {inlineDecision && activeSupPanel === 'done' && (
         <article
           className="wb-sup-card"
@@ -1674,6 +1784,19 @@ export function MainConversationDock({
                 : t('mainConv.dock.inProgress')}
             </span>
           </button>
+          {awaitingReviewTasks.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSupPanel === 'awaiting_review'}
+              className={`wb-sup-pill is-review${activeSupPanel === 'awaiting_review' ? ' is-active' : ''}`}
+              data-testid="wb-pill-review"
+              onClick={() => selectSupPanel('awaiting_review')}
+            >
+              <span className="wb-sup-pill-dot is-review" aria-hidden="true" />
+              <span>{t('mainConv.sup.pillReview', awaitingReviewTasks.length)}</span>
+            </button>
+          )}
           {doneTasks.length > 0 && (
             <button
               type="button"

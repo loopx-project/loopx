@@ -1,14 +1,390 @@
-import { useState } from 'react';
-import type { AgentInfo, StewardSupervisionEventRecord, StewardTaskRecord } from '../api';
+import { useMemo, useState } from 'react';
+import {
+  buildBuiltinDispatchPresets,
+  EMPTY_DISPATCH_PRESET_SETTINGS,
+  orderDispatchPresets,
+  type DispatchPresetSettings,
+} from '../../../daemon/src/dispatch-presets';
+import type {
+  AgentInfo,
+  ModelOption,
+  StewardSupervisionEventRecord,
+  StewardTaskPermissionMode,
+  StewardTaskRecord,
+  StewardWorkspacePolicy,
+} from '../api';
 import { t } from '../i18n';
 import type { EntityLinkIndex } from '../markdown-links';
 import { cleanReadableSummary, type ClassifiedLoopTask } from '../loopx/supervision';
-import type { TimelineOverlayEntry } from '../loopx/timeline-stream';
+import type { TimelineOverlayEntry, TimelinePlanCardData } from '../loopx/timeline-stream';
 import { EFFORT_LABELS } from '../permissions';
 import { clockLabel } from '../timeline';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
-import { AgentMark, IconCheck, IconChevron } from './icons';
+import { AgentMark, IconCheck, IconChevron, IconCube, IconFolder, IconList } from './icons';
+
+export interface PlanTaskOverrideChoice {
+  taskId: string;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  permissionMode: StewardTaskPermissionMode;
+  workspacePolicy: StewardWorkspacePolicy;
+  presetId: string | null;
+}
+
+export type PlanRememberScope = 'once' | 'thread' | 'global';
+
+function planWorkspaceLabel(policy: StewardWorkspacePolicy | undefined): string {
+  if (policy === 'existing') return t('planCard.workspaceExisting');
+  if (policy === 'existing_queue') return t('planCard.workspaceQueue');
+  return t('planCard.workspaceNew');
+}
+
+function planPermissionLabel(mode: StewardTaskPermissionMode | null | undefined): string {
+  if (mode === 'read_only') return t('mainConv.dock.permReadOnly');
+  if (mode === 'ask') return t('mainConv.dock.permAsk');
+  if (mode === 'full_access') return t('mainConv.dock.permFullAccess');
+  return t('mainConv.dock.permAutoEdit');
+}
+
+const ALL_PLAN_PERMISSIONS: readonly StewardTaskPermissionMode[] = ['auto_edit', 'ask', 'read_only', 'full_access'];
+
+function supportedPlanPermissions(
+  agentId: string,
+  agents: readonly AgentInfo[],
+): readonly StewardTaskPermissionMode[] {
+  const agent = agents.find((a) => a.id === agentId);
+  const raw = agent?.capabilities?.permissionModes as readonly string[] | undefined;
+  if (!raw) return ALL_PLAN_PERMISSIONS;
+  if (raw.length === 0) return ['auto_edit'];
+  const filtered = ALL_PLAN_PERMISSIONS.filter((mode) =>
+    mode === 'read_only'
+      ? raw.includes('read_only') || raw.includes('ask')
+      : raw.includes(mode),
+  );
+  return filtered.length > 0 ? filtered : ['auto_edit'];
+}
+
+function normalizePlanPermission(
+  agentId: string,
+  requested: StewardTaskPermissionMode,
+  agents: readonly AgentInfo[],
+): StewardTaskPermissionMode {
+  const supported = supportedPlanPermissions(agentId, agents);
+  if (supported.includes(requested)) return requested;
+  return supported.includes('auto_edit') ? 'auto_edit' : supported[0]!;
+}
+
+export function TimelinePlanCard({
+  plan,
+  threadId,
+  agents,
+  modelsByAgent = {},
+  dispatchPresets = EMPTY_DISPATCH_PRESET_SETTINGS,
+  onApprovePlan,
+  onRejectPlan,
+}: {
+  plan: TimelinePlanCardData;
+  threadId?: string | null;
+  agents: readonly AgentInfo[];
+  modelsByAgent?: Record<string, ModelOption[]>;
+  dispatchPresets?: DispatchPresetSettings;
+  onApprovePlan?: (
+    planId: string,
+    overrides: PlanTaskOverrideChoice[],
+    remember: PlanRememberScope,
+  ) => Promise<void> | void;
+  onRejectPlan?: (planId: string) => Promise<void> | void;
+}) {
+  const availableAgents = useMemo(() => agents.filter((a) => !a.hidden && a.available), [agents]);
+  const availableAgentIds = useMemo(() => new Set(availableAgents.map((a) => a.id)), [availableAgents]);
+  const builtinPresets = useMemo(
+    () =>
+      buildBuiltinDispatchPresets(availableAgents, modelsByAgent, {
+        primaryModelFallback: t('dispatchPreset.primaryModel'),
+        effortLabel: (effort) => EFFORT_LABELS[effort] ?? effort,
+      }),
+    [availableAgents, modelsByAgent],
+  );
+  const orderedPresets = useMemo(
+    () =>
+      orderDispatchPresets(dispatchPresets.customPresets, builtinPresets, {
+        threadDefaultPresetId: threadId ? (dispatchPresets.threadDefaults[threadId] ?? null) : null,
+        globalDefaultPresetId: dispatchPresets.globalDefaultPresetId ?? null,
+        availableAgentIds,
+      }),
+    [dispatchPresets, builtinPresets, threadId, availableAgentIds],
+  );
+
+  const [editsByTaskId, setEditsByTaskId] = useState<Record<string, PlanTaskOverrideChoice>>({});
+  const [openEditor, setOpenEditor] = useState<{ taskId: string; kind: 'preset' | 'env' } | null>(null);
+  const [remember, setRemember] = useState<PlanRememberScope>('once');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const resolveTaskChoice = (task: TimelinePlanCardData['tasks'][number]): PlanTaskOverrideChoice => {
+    const edited = editsByTaskId[task.taskId];
+    if (edited) return edited;
+    return {
+      taskId: task.taskId,
+      agent: task.agent,
+      model: task.model ?? null,
+      effort: task.effort ?? null,
+      permissionMode: task.permissionMode ?? 'auto_edit',
+      workspacePolicy: task.workspacePolicy ?? 'new',
+      presetId: null,
+    };
+  };
+
+  const updateTaskChoice = (task: TimelinePlanCardData['tasks'][number], patch: Partial<PlanTaskOverrideChoice>) => {
+    const base = resolveTaskChoice(task);
+    setEditsByTaskId((prev) => ({
+      ...prev,
+      [task.taskId]: { ...base, ...patch },
+    }));
+  };
+
+  const handleStart = async () => {
+    if (!onApprovePlan || busy) return;
+    setBusy(true);
+    setError(null);
+    setOpenEditor(null);
+    try {
+      const overrides = plan.tasks.map((task) => resolveTaskChoice(task));
+      await onApprovePlan(plan.planId, overrides, remember);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDismiss = async () => {
+    if (!onRejectPlan || busy) return;
+    setBusy(true);
+    setError(null);
+    setOpenEditor(null);
+    try {
+      await onRejectPlan(plan.planId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isSaved = remember === 'thread' || remember === 'global';
+
+  return (
+    <div className="row timeline-plan-row" data-testid="timeline-plan-card" data-plan-id={plan.planId}>
+      <section className="wb-plan-card" aria-label={t('planCard.header', plan.tasks.length)}>
+        <header className="wb-plan-head">
+          <span className="wb-plan-head-l">
+            <IconList size={13} />
+            <span>{t('planCard.header', plan.tasks.length)}</span>
+          </span>
+          <span className="wb-plan-head-r">{t('planCard.editChipHint')}</span>
+        </header>
+
+        <div className="wb-plan-tasks">
+          {plan.tasks.map((task, idx) => {
+            const choice = resolveTaskChoice(task);
+            const agentInfo = agents.find((a) => a.id === choice.agent);
+            const agentLabel = agentInfo?.label ?? choice.agent;
+            const effortLabel = choice.effort ? (EFFORT_LABELS[choice.effort] ?? choice.effort) : null;
+            const presetSummary = [agentLabel, choice.model, effortLabel].filter(Boolean).join(' · ');
+            const envSummary = `${planWorkspaceLabel(choice.workspacePolicy)} · ${planPermissionLabel(choice.permissionMode)}`;
+            const presetOpen = openEditor?.taskId === task.taskId && openEditor.kind === 'preset';
+            const envOpen = openEditor?.taskId === task.taskId && openEditor.kind === 'env';
+
+            return (
+              <div key={task.taskId} className="wb-plan-task" data-testid="timeline-plan-task" data-task-id={task.taskId}>
+                <div className="wb-plan-task-title">
+                  <span className="wb-plan-idx" aria-hidden="true">{idx + 1}</span>
+                  <span>{task.title}</span>
+                </div>
+                <div className="wb-plan-chips">
+                  <button
+                    type="button"
+                    className={`wb-plan-chip is-preset${presetOpen ? ' is-open' : ''}`}
+                    data-testid="plan-chip-preset"
+                    disabled={busy}
+                    onClick={() => setOpenEditor(presetOpen ? null : { taskId: task.taskId, kind: 'preset' })}
+                  >
+                    {agentInfo?.icon ? <AgentMark path={agentInfo.icon} size={12} /> : <IconCube size={12} />}
+                    <span className="wb-plan-chip-text">{presetSummary}</span>
+                    <IconChevron size={11} open />
+                  </button>
+                  <button
+                    type="button"
+                    className={`wb-plan-chip${envOpen ? ' is-open' : ''}`}
+                    data-testid="plan-chip-env"
+                    disabled={busy}
+                    onClick={() => setOpenEditor(envOpen ? null : { taskId: task.taskId, kind: 'env' })}
+                  >
+                    <IconFolder size={12} />
+                    <span className="wb-plan-chip-text">{envSummary}</span>
+                    <IconChevron size={11} open />
+                  </button>
+                </div>
+
+                {presetOpen && (
+                  <div className="wb-plan-inline-editor" data-testid="plan-preset-editor">
+                    <div className="wb-plan-ie-head">
+                      <span>{t('planCard.choosePreset')}</span>
+                      <button type="button" className="wb-plan-ie-close" onClick={() => setOpenEditor(null)}>
+                        {t('planCard.collapse')}
+                      </button>
+                    </div>
+                    <div className="wb-plan-ie-list">
+                      {orderedPresets.map(({ preset }) => {
+                        const presetAgent = agents.find((a) => a.id === preset.agent);
+                        const selected =
+                          choice.presetId === preset.id ||
+                          (!choice.presetId &&
+                            choice.agent === preset.agent &&
+                            (choice.model ?? null) === (preset.model ?? null) &&
+                            (choice.effort ?? null) === (preset.effort ?? null));
+                        const presetEffort = preset.effort ? (EFFORT_LABELS[preset.effort] ?? preset.effort) : null;
+                        const detail = [presetAgent?.label ?? preset.agent, preset.model, presetEffort].filter(Boolean).join(' · ');
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`wb-plan-ie-opt${selected ? ' is-selected' : ''}`}
+                            data-testid="plan-preset-option"
+                            data-preset-id={preset.id}
+                            onClick={() => {
+                              updateTaskChoice(task, {
+                                presetId: preset.id,
+                                agent: preset.agent,
+                                model: preset.model,
+                                effort: preset.effort,
+                                permissionMode: normalizePlanPermission(preset.agent, preset.permissionMode, agents),
+                              });
+                              setOpenEditor(null);
+                            }}
+                          >
+                            <span className="wb-plan-ie-opt-main">
+                              <strong>{preset.name}</strong>
+                              <small>{detail}</small>
+                            </span>
+                            {selected && <IconCheck size={13} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {envOpen && (
+                  <div className="wb-plan-inline-editor" data-testid="plan-env-editor">
+                    <div className="wb-plan-ie-head">
+                      <span>{t('planCard.chooseEnv')}</span>
+                      <button type="button" className="wb-plan-ie-close" onClick={() => setOpenEditor(null)}>
+                        {t('planCard.collapse')}
+                      </button>
+                    </div>
+                    <div className="wb-plan-ie-pills-group">
+                      <span className="wb-plan-ie-label">{t('planCard.workspace')}</span>
+                      <div className="wb-plan-ie-pills">
+                        {(['new', 'existing', 'existing_queue'] as const).map((ws) => (
+                          <button
+                            key={ws}
+                            type="button"
+                            className={`wb-plan-ie-pill${choice.workspacePolicy === ws ? ' is-active' : ''}`}
+                            onClick={() => updateTaskChoice(task, { workspacePolicy: ws })}
+                          >
+                            {planWorkspaceLabel(ws)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="wb-plan-ie-pills-group">
+                      <span className="wb-plan-ie-label">{t('entity.drawer.permission')}</span>
+                      <div className="wb-plan-ie-pills">
+                        {supportedPlanPermissions(choice.agent, agents).map((perm) => (
+                          <button
+                            key={perm}
+                            type="button"
+                            className={`wb-plan-ie-pill${choice.permissionMode === perm ? ' is-active' : ''}`}
+                            onClick={() => updateTaskChoice(task, { permissionMode: perm })}
+                          >
+                            {planPermissionLabel(perm)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="wb-plan-rem-row">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isSaved}
+            className={`wb-rem-dot-btn${isSaved ? ' is-on' : ''}`}
+            data-testid="plan-card-remember-dot"
+            disabled={busy}
+            onClick={() => setRemember((cur) => (cur === 'once' ? 'thread' : 'once'))}
+          >
+            <span className="wb-rem-dot" aria-hidden="true">
+              {isSaved && <IconCheck size={9} />}
+            </span>
+            <span>
+              {remember === 'global'
+                ? t('dispatchPreset.saveGlobalDefault')
+                : t('dispatchPreset.saveDefault')}
+            </span>
+          </button>
+          {remember === 'thread' && (
+            <button
+              type="button"
+              className="wb-rem-upgrade-btn"
+              data-testid="plan-card-upgrade-global"
+              disabled={busy}
+              onClick={() => setRemember('global')}
+            >
+              {t('dispatchPreset.upgradeToGlobal')}
+            </button>
+          )}
+        </div>
+
+        {error && (
+          <p className="wb-plan-error" role="alert">
+            {error}
+          </p>
+        )}
+
+        <footer className="wb-plan-actions">
+          <button
+            type="button"
+            className="wb-plan-btn is-ghost"
+            data-testid="plan-card-dismiss"
+            disabled={busy || !onRejectPlan}
+            onClick={() => void handleDismiss()}
+          >
+            {t('planCard.dismiss')}
+          </button>
+          <button
+            type="button"
+            className="wb-plan-btn is-primary"
+            data-testid="plan-card-start"
+            disabled={busy || !onApprovePlan}
+            onClick={() => void handleStart()}
+          >
+            {busy ? t('planCard.starting') : t('planCard.start', plan.tasks.length)}
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
 
 function isFreshTask(task: StewardTaskRecord): boolean {
   if (task.status !== 'running' && task.status !== 'queued_workspace') return false;
@@ -285,14 +661,37 @@ export function renderTimelineOverlayEntries(
   entries: readonly TimelineOverlayEntry[] | undefined,
   opts: {
     agents: readonly AgentInfo[];
+    threadId?: string | null;
+    modelsByAgent?: Record<string, ModelOption[]>;
+    dispatchPresets?: DispatchPresetSettings;
     entityIndex?: EntityLinkIndex | null;
     onOpenChildThread: (threadId: string) => void;
     onOpenEntity?: (target: EntityTarget) => void;
     onOpenApprovals?: () => void;
+    onApprovePlan?: (
+      planId: string,
+      overrides: PlanTaskOverrideChoice[],
+      remember: PlanRememberScope,
+    ) => Promise<void> | void;
+    onRejectPlan?: (planId: string) => Promise<void> | void;
   },
 ) {
   if (!entries || entries.length === 0) return null;
   return entries.map((entry) => {
+    if (entry.kind === 'plan_approval') {
+      return (
+        <TimelinePlanCard
+          key={entry.key}
+          plan={entry.plan}
+          threadId={opts.threadId}
+          agents={opts.agents}
+          modelsByAgent={opts.modelsByAgent}
+          dispatchPresets={opts.dispatchPresets}
+          onApprovePlan={opts.onApprovePlan}
+          onRejectPlan={opts.onRejectPlan}
+        />
+      );
+    }
     if (entry.kind === 'dispatch') {
       return (
         <TimelineDispatchCard

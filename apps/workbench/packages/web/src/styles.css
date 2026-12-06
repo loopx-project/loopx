@@ -6574,6 +6574,100 @@ div.file-card:hover { background: var(--surface); }
 .lightbox.zoomed .lightbox-vector { cursor: grab; }
 .lightbox.zoomed .lightbox-vector:active { cursor: grabbing; }
 
+.lightbox-counter {
+  position: absolute;
+  z-index: 2;
+  top: calc(16px + env(safe-area-inset-top) + var(--titlebar-row, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--viewer-glass);
+  border: 1px solid var(--viewer-glass-rim);
+  color: var(--viewer-fg);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.lightbox-nav {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--viewer-glass-rim);
+  background: var(--viewer-glass);
+  color: var(--viewer-fg);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.lightbox-nav.prev {
+  left: 14px;
+}
+
+.lightbox-nav.prev svg {
+  transform: rotate(180deg);
+}
+
+.lightbox-nav.next {
+  right: 14px;
+}
+
+.lightbox-nav:hover {
+  background: var(--viewer-control-active);
+}
+
+.lightbox-filmstrip {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 6px 16px 8px;
+  scrollbar-width: none;
+}
+
+.lightbox-filmstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.lightbox-thumb {
+  width: 58px;
+  height: 38px;
+  padding: 0;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background: var(--viewer-control);
+  overflow: hidden;
+  opacity: 0.58;
+  flex: none;
+  cursor: pointer;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+
+.lightbox-thumb:hover {
+  opacity: 0.88;
+}
+
+.lightbox-thumb.is-active {
+  opacity: 1;
+  border-color: var(--viewer-fg);
+}
+
+.lightbox-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 /* Under a finished answer: copy, fork where the thread ends, and when the turn ended. The row is
    pulled left so the first icon lines up with the text above it. */
 .row.message-actions {
@@ -7582,6 +7676,72 @@ div.file-card:hover { background: var(--surface); }
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 12px;
+}
+
+.file-images.is-gallery {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 8px;
+  padding-bottom: 4px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+
+.file-images.is-gallery .file-image.is-tile {
+  flex: none;
+  width: 124px;
+  max-width: 124px;
+  height: 84px;
+  scroll-snap-align: start;
+}
+
+.file-image-tile-btn {
+  position: relative;
+  width: 124px;
+  height: 84px;
+  display: block;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.file-image-tile-btn img {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: cover;
+  display: block;
+}
+
+.file-image-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--viewer-glass);
+  color: var(--viewer-fg);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.file-image-cap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 10px 6px 3px;
+  background: linear-gradient(transparent, var(--viewer-glass));
+  color: var(--viewer-fg);
+  font-size: 10.5px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .file-images:empty {

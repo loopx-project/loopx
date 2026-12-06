@@ -127,7 +127,9 @@ import { MainConversationDock, type MainDockTab } from './components/MainConvers
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
 import { DispatchPresetDialog, type DispatchPresetSelection } from './components/DispatchPresetDialog';
-import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+import type { PlanRememberScope, PlanTaskOverrideChoice } from './components/TimelineLoopCards';
+import type { TimelinePlanCardData } from './loopx/timeline-stream';
+import { builtinPresetId, EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
@@ -3204,7 +3206,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
-  const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false);
+  const [dispatchDialogMode, setDispatchDialogMode] = useState<'dispatch' | 'presets' | null>(null);
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
@@ -3272,6 +3274,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   const handleDispatchWithPreset = useCallback(async (selection: DispatchPresetSelection) => {
     if (!api || !selected || !selectedMainGoalId) return;
+    if (dispatchDialogMode === 'presets') {
+      setDispatchDialogMode(null);
+      return;
+    }
     const binding = goalOf(selected);
     const title = selection.objective.split('\n')[0]!.slice(0, 60);
     const clientRequestId = `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -3296,7 +3302,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           originId: selected.id,
         },
       });
-      setDispatchDialogOpen(false);
+      setDispatchDialogMode(null);
       loopMatterRef.current.reloadNow();
       void refreshThreads();
     } catch (err) {
@@ -3304,7 +3310,55 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     } finally {
       setDispatchBusy(false);
     }
-  }, [api, selected, selectedMainGoalId, refreshThreads]);
+  }, [api, selected, selectedMainGoalId, refreshThreads, dispatchDialogMode]);
+  const handleApproveTimelinePlan = useCallback(async (
+    planId: string,
+    overrides: PlanTaskOverrideChoice[],
+    remember: PlanRememberScope,
+  ) => {
+    if (!api || !selected) return;
+    const primary = overrides[0];
+    if (primary && (remember === 'thread' || remember === 'global')) {
+      const presetId = primary.presetId ?? builtinPresetId(primary.agent);
+      const isBuiltin = presetId.startsWith('builtin:');
+      const updated = await api.patchDispatchPresets({
+        ...(remember === 'thread'
+          ? { threadDefault: { threadId: selected.id, presetId } }
+          : { globalDefaultPresetId: presetId, autoDispatchWithPreset: true }),
+        ...(isBuiltin
+          ? {
+              builtinSnapshot: {
+                id: presetId,
+                agent: primary.agent,
+                model: primary.model,
+                effort: primary.effort,
+                permissionMode: primary.permissionMode,
+              },
+            }
+          : {}),
+      });
+      setDispatchPresets(updated);
+    }
+    await api.stewardApprovePlan(planId, {
+      overrides: overrides.map((o) => ({
+        taskId: o.taskId,
+        agent: o.agent,
+        model: o.model,
+        effort: o.effort,
+        permissionMode: o.permissionMode,
+        workspacePolicy: o.workspacePolicy,
+      })),
+    });
+    loopMatterRef.current.reloadNow();
+    void refreshThreads();
+  }, [api, selected, refreshThreads]);
+
+  const handleRejectTimelinePlan = useCallback(async (planId: string) => {
+    if (!api) return;
+    await api.stewardRejectPlan(planId);
+    loopMatterRef.current.reloadNow();
+  }, [api]);
+
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
   selectedMainGoalIdRef.current = selectedMainGoalId;
   const selectedAttention = useMemo(
@@ -4027,11 +4081,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               loopOverlays={
                 selected && selectedMainGoalId && !controllerSuppressed
                   ? {
+                      plans: loopMatter.approvalCards.filter(
+                        (c): c is TimelinePlanCardData => c.kind === 'plan_approval',
+                      ),
                       tasks: loopMatter.classifiedTasks,
                       patrolEvents: loopMatter.loopTimelineEvents ?? loopMatter.loopRecentEvents,
                       agents,
-                      onOpenChildThread: openThreadById,
+                      threadId: selected.id,
+                      modelsByAgent,
+                      dispatchPresets,
+                      onOpenChildThread: (childId) => {
+                        loopMatterRef.current.markTaskSeenByThread?.(childId);
+                        openThreadById(childId);
+                      },
                       onOpenApprovals: () => setMainDockTab('approvals'),
+                      onApprovePlan: handleApproveTimelinePlan,
+                      onRejectPlan: handleRejectTimelinePlan,
                     }
                   : null
               }
@@ -4129,7 +4194,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
-            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
+            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogMode('dispatch'); }}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={openThreadById}
@@ -4212,21 +4277,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           planMode={!controller.turn && !draftTeam && !draftMain && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
           left={draftTeam || controller.turn ? undefined : left}
           right={draftTeam || controller.turn ? undefined : right}
+          onManualDispatch={selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
+            ? () => { setDispatchError(null); setDispatchDialogMode('dispatch'); }
+            : undefined}
+          onDispatchPresets={selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
+            ? () => { setDispatchError(null); setDispatchDialogMode('presets'); }
+            : undefined}
           composerActions={controller.turn ? undefined : <>
-            {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo && (
-              <button
-                type="button"
-                className="tool-btn composer-dispatch-btn"
-                data-testid="composer-dispatch-btn"
-                disabled={modeBusy || dispatchBusy}
-                onClick={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
-                title={t('dispatchPreset.title')}
-                aria-label={t('mainConv.dock.dispatch')}
-              >
-                <IconPlus size={14} />
-                <span>{t('mainConv.dock.dispatch')}</span>
-              </button>
-            )}
             {(canVoice || canVoiceDraft) && !voice.state.active && (
             <button
               type="button"
@@ -4433,7 +4490,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }}
         />
       )}
-      {dispatchDialogOpen && selected && selectedMainGoalId && api && (
+      {dispatchDialogMode && selected && selectedMainGoalId && api && (
         <DispatchPresetDialog
           api={api}
           threadId={selected.id}
@@ -4441,10 +4498,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           modelsByAgent={modelsByAgent}
           settings={dispatchPresets}
           onSettingsChange={setDispatchPresets}
+          requireObjective={dispatchDialogMode === 'dispatch'}
           busy={dispatchBusy}
           error={dispatchError}
           onConfirm={handleDispatchWithPreset}
-          onClose={() => { if (!dispatchBusy) setDispatchDialogOpen(false); }}
+          onClose={() => { if (!dispatchBusy) setDispatchDialogMode(null); }}
         />
       )}
       {externalPeek && <StewardExternalPeek

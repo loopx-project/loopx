@@ -1,6 +1,8 @@
-import type { StewardSupervisionEventRecord } from '../api';
+import type { StewardInlineCard, StewardSupervisionEventRecord } from '../api';
 import type { TurnGroup } from '../timeline';
 import type { ClassifiedLoopTask } from './supervision';
+
+export type TimelinePlanCardData = Extract<StewardInlineCard, { kind: 'plan_approval' }>;
 
 /**
  * Routine background patrol events that do not require user interruption.
@@ -24,6 +26,13 @@ export function classifyPatrolEvent(ev: Pick<StewardSupervisionEventRecord, 'kin
 }
 
 export type TimelineOverlayEntry =
+  | {
+      kind: 'plan_approval';
+      key: string;
+      at: string;
+      atMs: number;
+      plan: TimelinePlanCardData;
+    }
   | {
       kind: 'dispatch';
       key: string;
@@ -81,11 +90,12 @@ export function turnGroupStartMs(group: TurnGroup): number | null {
 }
 
 interface RawOverlayItem {
-  kind: 'dispatch' | 'patrol_substantive' | 'patrol_routine';
+  kind: 'plan_approval' | 'dispatch' | 'patrol_substantive' | 'patrol_routine';
   key: string;
   at: string;
   atMs: number;
   orderRank: number;
+  plan?: TimelinePlanCardData;
   dispatch?: ClassifiedLoopTask;
   event?: StewardSupervisionEventRecord;
 }
@@ -93,7 +103,15 @@ interface RawOverlayItem {
 function coalesceSlot(raw: RawOverlayItem[]): TimelineOverlayEntry[] {
   const out: TimelineOverlayEntry[] = [];
   for (const item of raw) {
-    if (item.kind === 'dispatch' && item.dispatch) {
+    if (item.kind === 'plan_approval' && item.plan) {
+      out.push({
+        kind: 'plan_approval',
+        key: item.key,
+        at: item.at,
+        atMs: item.atMs,
+        plan: item.plan,
+      });
+    } else if (item.kind === 'dispatch' && item.dispatch) {
       out.push({
         kind: 'dispatch',
         key: item.key,
@@ -138,10 +156,30 @@ export function interleaveTimelineOverlays(
   groups: readonly TurnGroup[],
   tasks: readonly ClassifiedLoopTask[],
   patrolEvents: readonly StewardSupervisionEventRecord[],
+  plans: readonly TimelinePlanCardData[] = [],
 ): TimelineOverlayPlan {
   const rawItems: RawOverlayItem[] = [];
 
+  const plannedTaskIds = new Set<string>();
+  for (const plan of plans) {
+    for (const task of plan.tasks) {
+      if (task.taskId) plannedTaskIds.add(task.taskId);
+    }
+    const at = plan.createdAt || '';
+    const parsed = parseIsoMs(at);
+    rawItems.push({
+      kind: 'plan_approval',
+      key: `plan:${plan.planId}`,
+      at,
+      atMs: parsed ?? Number.MAX_SAFE_INTEGER,
+      orderRank: -1,
+      plan,
+    });
+  }
+
   for (const classified of tasks) {
+    // Tasks still inside an awaiting_approval plan card render inside TimelinePlanCard until approved.
+    if (plannedTaskIds.has(classified.task.id)) continue;
     const at = classified.task.createdAt || classified.task.updatedAt || '';
     const parsed = parseIsoMs(at);
     rawItems.push({

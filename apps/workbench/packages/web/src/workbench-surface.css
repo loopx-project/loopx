@@ -4332,3 +4332,430 @@
     align-items: flex-start;
   }
 }
+
+/* ==========================================================================
+   Compact Single-Dot Remember Toggle & Progressive Global Upgrade
+   ========================================================================== */
+.dispatch-preset-rem-row,
+.wb-plan-rem-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-plan-rem-row {
+  padding: 8px 14px 2px;
+  border-top: 1px solid var(--border);
+}
+
+.wb-rem-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.wb-rem-dot-btn:hover {
+  color: var(--text);
+}
+
+.wb-rem-dot-btn.is-on {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.wb-rem-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.wb-rem-dot-btn.is-on .wb-rem-dot {
+  border-color: var(--wb-link);
+  background: var(--wb-link);
+  color: var(--on-color);
+}
+
+.wb-rem-upgrade-btn {
+  border: 0;
+  background: transparent;
+  color: var(--wb-link);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wb-rem-upgrade-btn:hover {
+  background: color-mix(in srgb, var(--wb-link) 10%, transparent);
+}
+
+/* ==========================================================================
+   In-Timeline Autonomous Plan Card (TimelinePlanCard)
+   ========================================================================== */
+.row.timeline-plan-row {
+  margin-top: 10px;
+  margin-bottom: 10px;
+}
+
+.wb-plan-card {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.wb-plan-head {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-plan-head-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wb-plan-head-r {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.wb-plan-tasks {
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-plan-task {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.wb-plan-task + .wb-plan-task {
+  border-top: 1px solid var(--border);
+}
+
+.wb-plan-task-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.wb-plan-idx {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-top: 1px;
+}
+
+.wb-plan-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 26px;
+}
+
+.wb-plan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  max-width: 100%;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.wb-plan-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.wb-plan-chip.is-preset {
+  border-color: color-mix(in srgb, var(--wb-link) 28%, var(--border));
+  background: color-mix(in srgb, var(--wb-link) 9%, var(--surface));
+  color: var(--wb-link);
+  font-weight: 500;
+}
+
+.wb-plan-chip.is-open {
+  border-color: var(--wb-link);
+}
+
+.wb-plan-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-plan-inline-editor {
+  margin-left: 26px;
+  padding: 10px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-plan-ie-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.wb-plan-ie-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.wb-plan-ie-close:hover {
+  color: var(--text);
+}
+
+.wb-plan-ie-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wb-plan-ie-opt {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.wb-plan-ie-opt:hover {
+  border-color: var(--border-strong);
+}
+
+.wb-plan-ie-opt.is-selected {
+  border-color: var(--wb-link);
+  background: color-mix(in srgb, var(--wb-link) 8%, var(--surface));
+}
+
+.wb-plan-ie-opt-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.wb-plan-ie-opt-main small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.wb-plan-ie-pills-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wb-plan-ie-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.wb-plan-ie-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.wb-plan-ie-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.wb-plan-ie-pill.is-active {
+  border-color: var(--wb-link);
+  background: color-mix(in srgb, var(--wb-link) 10%, var(--surface));
+  color: var(--wb-link);
+  font-weight: 500;
+}
+
+.wb-plan-error {
+  margin: 4px 14px 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.wb-plan-actions {
+  padding: 8px 14px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-plan-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wb-plan-btn.is-ghost {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.wb-plan-btn.is-ghost:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.wb-plan-btn.is-primary {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.wb-plan-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ==========================================================================
+   Awaiting Review Triage Pill & One-Click Accept Row
+   ========================================================================== */
+.wb-sup-pill.is-review {
+  border-color: color-mix(in srgb, var(--warn) 32%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--warn);
+}
+
+.wb-sup-pill-dot.is-review {
+  background: var(--warn);
+}
+
+.wb-sup-row.is-review-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 0;
+}
+
+.wb-sup-row-hit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 4px 10px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.wb-sup-accept-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--positive) 32%, var(--border));
+  background: var(--positive-bg);
+  color: var(--positive);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wb-sup-accept-btn:hover {
+  filter: brightness(0.96);
+}
+
+@media (max-width: 640px) {
+  .wb-plan-chips,
+  .wb-plan-inline-editor {
+    padding-left: 0;
+    margin-left: 0;
+  }
+}

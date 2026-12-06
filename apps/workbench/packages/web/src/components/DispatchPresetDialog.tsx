@@ -151,7 +151,7 @@ export function DispatchPresetDialog({
     () => orderedPresets[0]?.preset.id ?? null,
   );
   const [objective, setObjective] = useState(initialObjective);
-  const [scope, setScope] = useState<DispatchPresetSaveScope>('once');
+  const [scope, setScope] = useState<DispatchPresetSaveScope>(requireObjective ? 'once' : 'thread');
   const [autoDispatch, setAutoDispatch] = useState(settings.autoDispatchWithPreset);
   const [customOpen, setCustomOpen] = useState(false);
 
@@ -448,7 +448,7 @@ export function DispatchPresetDialog({
         {!desktop && <div className="entity-drawer-handle" aria-hidden="true" />}
         <header className="dispatch-preset-head">
           <h2 id="dispatch-preset-title" className="dispatch-preset-title">
-            {t('dispatchPreset.title')}
+            {requireObjective ? t('dispatchPreset.title') : t('dispatchPreset.settingsTitle')}
           </h2>
           <button
             type="button"
@@ -709,31 +709,46 @@ export function DispatchPresetDialog({
         </div>
 
         <footer className="dispatch-preset-foot">
-          <div className="dispatch-preset-scope-row">
-            <div className="dispatch-preset-scope-group" role="radiogroup" aria-label={t('dispatchPreset.scopeLabel')}>
-              {(['once', 'thread', 'global'] as const).map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  role="radio"
-                  aria-checked={scope === item}
-                  className={`dispatch-preset-scope-btn${scope === item ? ' is-active' : ''}`}
-                  data-testid={`dispatch-preset-scope-${item}`}
-                  onClick={() => setScope(item)}
-                >
-                  {t(`dispatchPreset.scope.${item}`)}
-                </button>
-              ))}
-            </div>
-            <label className="dispatch-preset-auto-check">
-              <input
-                type="checkbox"
-                checked={autoDispatch}
-                data-testid="dispatch-preset-auto-checkbox"
-                onChange={(e) => setAutoDispatch(e.target.checked)}
-              />
-              <span>{t('dispatchPreset.autoRemember')}</span>
-            </label>
+          <div className="dispatch-preset-rem-row">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={scope !== 'once'}
+              className={`wb-rem-dot-btn${scope !== 'once' ? ' is-on' : ''}`}
+              data-testid="dispatch-preset-scope-thread"
+              disabled={busy}
+              onClick={() => {
+                if (scope === 'once') {
+                  setScope('thread');
+                } else {
+                  setScope('once');
+                  setAutoDispatch(false);
+                }
+              }}
+            >
+              <span className="wb-rem-dot" aria-hidden="true">
+                {scope !== 'once' && <IconCheck size={9} />}
+              </span>
+              <span>
+                {scope === 'global'
+                  ? t('dispatchPreset.saveGlobalDefault')
+                  : t('dispatchPreset.saveDefault')}
+              </span>
+            </button>
+            {scope === 'thread' && (
+              <button
+                type="button"
+                className="wb-rem-upgrade-btn"
+                data-testid="dispatch-preset-scope-global"
+                disabled={busy}
+                onClick={() => {
+                  setScope('global');
+                  setAutoDispatch(true);
+                }}
+              >
+                {t('dispatchPreset.upgradeToGlobal')}
+              </button>
+            )}
           </div>
 
           <div className="dispatch-preset-actions">

@@ -232,3 +232,84 @@ test('bin/loopx-context main-dispatch forwards --effort to steward_session_hando
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('approvePlan persists per-task preset/workspace/permission overrides before dispatching', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-plan-override-'));
+  const store = new Store(join(dir, 'wb.sqlite'));
+  try {
+    const launched: Array<{ agent: string; model?: string; effort?: string; permissionMode?: string }> = [];
+    const manager = {
+      allowedWorkdirs: [dir],
+      workdirsConfig: () => ({ workdirs: [dir] }),
+      subscribe: () => () => undefined,
+      listAgents: async () => [
+        { id: 'codex', label: 'Codex', adapter: 'codex', available: true, hidden: false },
+        { id: 'agy', label: 'Agy', adapter: 'agy', available: true, hidden: false },
+      ],
+      createThread: async (opts: { agent: string; cwd: string; title: string; model?: string; effort?: string; permissionMode?: string }) => {
+        launched.push({
+          agent: opts.agent,
+          model: opts.model,
+          effort: opts.effort,
+          permissionMode: opts.permissionMode,
+        });
+        return {
+          id: `th-${launched.length}`,
+          agent: opts.agent,
+          cwd: opts.cwd,
+          cwdReal: opts.cwd,
+          title: opts.title,
+          status: 'idle',
+          model: opts.model ?? null,
+          effort: opts.effort ?? null,
+          permissionMode: opts.permissionMode ?? 'auto_edit',
+        };
+      },
+      startTurn: async () => ({ turnId: 'turn-1' }),
+      notifyCoordination: () => undefined,
+    } as unknown as ThreadManager;
+
+    const dispatch = new StewardDispatchService({ store, manager });
+
+    const plan = await dispatch.taskPlan({
+      requireApproval: true,
+      tasks: [
+        {
+          title: 'Fix mobile gallery layout',
+          objective: 'Turn stacked images into a compact single-row strip',
+          cwd: dir,
+          agent: 'codex',
+          doneWhen: ['0px overflow on 390px'],
+          workspace: 'existing',
+        },
+      ],
+    });
+    assert.equal(plan.status, 'awaiting_approval');
+    const pendingTask = plan.tasks[0]!;
+    assert.equal(pendingTask.agent, 'codex');
+
+    const approved = await dispatch.approvePlan(plan.planId, [
+      {
+        taskId: pendingTask.id,
+        agent: 'agy',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        permissionMode: 'ask',
+        workspacePolicy: 'existing_queue',
+      },
+    ]);
+    assert.equal(approved.tasks.length, 1);
+    assert.equal(approved.tasks[0]!.agent, 'agy');
+    assert.equal(approved.tasks[0]!.model, 'gemini-4-neon');
+    assert.equal(approved.tasks[0]!.effort, 'high');
+    assert.equal(approved.tasks[0]!.permissionMode, 'ask');
+    assert.equal(approved.tasks[0]!.readonly, false);
+    assert.equal(approved.tasks[0]!.workspacePolicy, 'existing_queue');
+    assert.equal(launched[0]?.agent, 'agy');
+    assert.equal(launched[0]?.model, 'gemini-4-neon');
+    assert.equal(launched[0]?.effort, 'high');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

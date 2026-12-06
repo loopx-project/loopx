@@ -298,6 +298,10 @@ interface Props {
   /** Agent commands left out because a hub action replaces them. */
   hiddenCommands: string[];
   onAction: (id: string) => void;
+  /** Opens manual task dispatch dialog from the universal '+' menu. */
+  onManualDispatch?: () => void;
+  /** Opens default dispatch preset settings dialog from the universal '+' menu. */
+  onDispatchPresets?: () => void;
   /** Why pictures cannot be attached right now, or null when they can. */
   attachBlocked: string | null;
   attachmentsBlocked?: string;
@@ -387,6 +391,8 @@ export function Composer({
   actions,
   hiddenCommands,
   onAction,
+  onManualDispatch,
+  onDispatchPresets,
   attachBlocked,
   attachmentsBlocked,
   uploadsBlocked,
@@ -545,6 +551,8 @@ export function Composer({
       return searchCommands(query, catalog === 'actions' ? actions.filter(a => !['help', 'skills'].includes(a.id)) : [], entries, [...hiddenCommands, ...(goal ? ['goal'] : [])]);
     }
     const additions: HubAction[] = [{ id: 'composer:attach', label: t('composerMenu.attach'), hint: '', keywords: ['attach', 'image', 'video', 'file', '附件', '文件'] }];
+    if (onManualDispatch) additions.push({ id: 'composer:dispatch', label: t('composerMenu.dispatch'), hint: t('composerMenu.dispatchHint'), keywords: ['dispatch', 'delegate', 'task', '派工', '派活', '任务'] });
+    if (onDispatchPresets) additions.push({ id: 'composer:dispatch-presets', label: t('composerMenu.dispatchPresets'), hint: t('composerMenu.dispatchPresetsHint'), keywords: ['preset', 'default', 'dispatch', '预设', '默认', '派活'] });
     if (referenceSource) additions.push({ id: 'composer:reference', label: t('references.add'), hint: '', keywords: ['reference', '引用', '目录', '会话'] });
     if (collaboration) additions.push({ id: 'composer:collaboration', label: t('app.collab'), hint: '', keywords: ['collaboration', 'agents', '协作'] });
     if (planMode) additions.push({ id: 'composer:plan', label: t('composerMenu.planMode'), hint: planMode.disabled ? t('composer.planAfterTurn') : planMode.active ? t('composer.planActive') : t('composerMenu.planOn'), keywords: ['plan', '计划'], disabled: planMode.disabled });
@@ -560,7 +568,7 @@ export function Composer({
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, running, collaboration, referenceSource]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, running, collaboration, referenceSource, onManualDispatch, onDispatchPresets]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -926,6 +934,8 @@ export function Composer({
       if (!addOpen) setText('');
       const id = row.action.id;
       if (id === 'composer:attach') fileRef.current?.click();
+      else if (id === 'composer:dispatch') onManualDispatch?.();
+      else if (id === 'composer:dispatch-presets') onDispatchPresets?.();
       else if (id === 'composer:reference') openReferences();
       else if (id === 'composer:collaboration') setCollaborationSignal(value => value + 1);
       else if (id === 'composer:plan') planMode?.onChange(!planMode.active);
@@ -1360,7 +1370,7 @@ export function Composer({
               const plan = isAction && row.action.id === 'composer:plan';
               const writing = isAction && row.action.id === 'composer:writing';
               const checked = plan ? planMode?.active : writing ? writingMode?.active : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:dispatch' ? IconFork : row.action.id === 'composer:dispatch-presets' ? IconCube : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -1666,7 +1676,7 @@ export function Composer({
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
-              trigger={surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}
+              trigger={<IconPlus size={18} />}
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
@@ -1674,10 +1684,12 @@ export function Composer({
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
                 onReference={referenceSource ? () => openReferences() : undefined}
+                onManualDispatch={onManualDispatch}
+                onDispatchPresets={onDispatchPresets}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
-              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}>{surfaceClean ? <IconPaperclip size={16} /> : <IconPlus size={20} />}</button>}
+              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={18} /></button>}
             {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}

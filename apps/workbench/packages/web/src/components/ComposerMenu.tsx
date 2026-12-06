@@ -1,5 +1,5 @@
 import type { AgentInfo, SlashCommand } from '../api';
-import { IconAgents, IconBolt, IconCheck, IconChevron, IconList, IconPaperclip, IconQuote, IconPen, IconSparkle, IconTarget } from './icons';
+import { IconAgents, IconBolt, IconCheck, IconChevron, IconCube, IconFork, IconList, IconPaperclip, IconQuote, IconPen, IconSparkle, IconTarget } from './icons';
 import { t } from '../i18n';
 
 export type GoalCapability = NonNullable<AgentInfo['capabilities']['goal']>;
@@ -23,6 +23,8 @@ interface Props {
   attachTitle: string;
   attachDisabled?: boolean;
   onAttach: () => void;
+  onManualDispatch?: () => void;
+  onDispatchPresets?: () => void;
   onReference?: () => void;
   onBrowse: (section: 'actions' | 'skills') => void;
   onGoal: (action: GoalAction) => void;
@@ -34,7 +36,7 @@ interface Props {
 export interface WritingMode { active: boolean; disabled: boolean; onChange: (active: boolean) => void }
 
 /** A compact phone menu. Browsing opens the composer's full-width command palette. */
-export function ComposerMenu({ commands, planMode, writingMode, goal, running, attachTitle, attachDisabled, onAttach, onReference, onBrowse, onGoal, collaboration, close }: Props) {
+export function ComposerMenu({ commands, planMode, writingMode, goal, running, attachTitle, attachDisabled, onAttach, onManualDispatch, onDispatchPresets, onReference, onBrowse, onGoal, collaboration, close }: Props) {
   const unknownKinds = commands.some(c => !c.kind);
   const skillTitle = unknownKinds ? t('composerMenu.skillsAndCommands') : t('composerMenu.skills');
   const pick = (action: () => void) => { close(); action(); };
@@ -43,6 +45,14 @@ export function ComposerMenu({ commands, planMode, writingMode, goal, running, a
     <button type="button" role="menuitem" className="pop-item" title={attachTitle} disabled={attachDisabled} onClick={() => pick(onAttach)}>
       <span className="pop-item-icon"><IconPaperclip size={19} /></span><span className="pop-item-label">{t('composerMenu.attach')}</span>
     </button>
+    {onManualDispatch && <button type="button" role="menuitem" className="pop-item" data-testid="composer-menu-dispatch" onClick={() => pick(onManualDispatch)}>
+      <span className="pop-item-icon"><IconFork size={18} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composerMenu.dispatch')}</span><small className="pop-item-hint">{t('composerMenu.dispatchHint')}</small></span>
+    </button>}
+    {onDispatchPresets && <button type="button" role="menuitem" className="pop-item" data-testid="composer-menu-dispatch-presets" onClick={() => pick(onDispatchPresets)}>
+      <span className="pop-item-icon"><IconCube size={18} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composerMenu.dispatchPresets')}</span><small className="pop-item-hint">{t('composerMenu.dispatchPresetsHint')}</small></span>
+    </button>}
     {onReference && <button type="button" role="menuitem" className="pop-item" onClick={() => pick(onReference)}><span className="pop-item-icon"><IconQuote size={19} /></span><span className="pop-item-label">{t('references.add')}</span></button>}
     {collaboration && <button type="button" role="menuitem" className="pop-item" title={collaboration.active ? t('app.collabOn') : t('app.collab')} onClick={() => pick(collaboration.open)}>
       <span className="pop-item-icon"><IconAgents size={19} /></span><span className="pop-item-label">{t('app.collab')}</span>
