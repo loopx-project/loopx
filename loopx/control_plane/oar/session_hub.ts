@@ -196,6 +196,7 @@ interface ManagedSessionEntry {
   turnBudgetError: EffectRuntimeRequestError | null;
   readonly cleanupOverlay?: (() => void) | null;
   readonly persistence: PersistenceHealth;
+  activeTurnPersistence: { count: number; seqs: number[] } | null;
 }
 
 interface DshMaxTokensOverlay {
@@ -1178,6 +1179,7 @@ export class OarSessionHub {
         expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
         cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
         persistence,
+        activeTurnPersistence: null,
       };
 
       const priorHealth = this.sessionStore?.upsertSession({
@@ -1221,6 +1223,11 @@ export class OarSessionHub {
             entry.persistence.failedRecordCount = (entry.persistence.failedRecordCount ?? 0) + 1;
             if (entry.persistence.failedRecordSeqs.length < 1_000) {
               entry.persistence.failedRecordSeqs.push(sanitized.seq);
+            }
+            const turnPersistence = entry.activeTurnPersistence;
+            if (turnPersistence) {
+              turnPersistence.count += 1;
+              if (turnPersistence.seqs.length < 1_000) turnPersistence.seqs.push(sanitized.seq);
             }
             entry.persistence.lastError = error instanceof Error ? error.message : String(error);
             failureNeedsFlush = true;
@@ -1331,7 +1338,9 @@ export class OarSessionHub {
     entry.activeTurnId = turnId;
     const normalizedInputId = normalizeOarInputId(params.inputId);
     const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
-    const failedSeqStartIndex = entry.persistence.failedRecordSeqs.length;
+    // The lifetime sample is bounded and may already be full before this turn.
+    const turnPersistence = { count: 0, seqs: [] as number[] };
+    entry.activeTurnPersistence = turnPersistence;
     const nativeChildItems: Record<string, unknown>[] = [];
     let completedAnswer: string | undefined;
     let streamClosed = false;
@@ -1438,7 +1447,6 @@ export class OarSessionHub {
         signal: turnAbort.signal,
       });
       if (entry.turnBudgetError) throw entry.turnBudgetError;
-      const turnFailedSeqs = entry.persistence.failedRecordSeqs.slice(failedSeqStartIndex);
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -1450,7 +1458,9 @@ export class OarSessionHub {
           degraded: entry.persistence.degraded,
           failed_record_count: entry.persistence.failedRecordCount,
           failed_record_seqs: [...entry.persistence.failedRecordSeqs],
-          turn_failed_record_seqs: turnFailedSeqs,
+          turn_failed_record_seqs: [...turnPersistence.seqs],
+          turn_failed_record_count: turnPersistence.count,
+          turn_failed_record_seqs_truncated: turnPersistence.count > turnPersistence.seqs.length,
           last_error: entry.persistence.lastError,
         },
         ...serializePromptRun(run, entry.session, timedOut),
@@ -1476,6 +1486,7 @@ export class OarSessionHub {
         entry.activeTurnAbort = null;
         entry.activeTurnAbortOutcome = null;
         entry.activeTurnId = null;
+        entry.activeTurnPersistence = null;
       }
       entry.lastActivityMs = Date.now();
     }
