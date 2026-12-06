@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,9 +92,10 @@ def main() -> None:
         fake.write_text(FAKE_CLAUDE, encoding="utf-8")
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
         observed: list[tuple[str, dict[str, object]]] = []
-        claude = ClaudeCodeAdapter.start(claude_bin=str(fake), work_dir=root)
-        assert claude.capabilities()["tool_scope"] == "read_only"
-        response = claude.start_turn("告诉我下一步", lambda kind, payload: observed.append((kind, payload)))
+        with mock.patch.dict(os.environ, {"LOOPX_EXECUTION_ENGINE": "legacy"}):
+            claude = ClaudeCodeAdapter.start(claude_bin=str(fake), work_dir=root)
+            assert claude.capabilities()["tool_scope"] == "read_only"
+            response = claude.start_turn("告诉我下一步", lambda kind, payload: observed.append((kind, payload)))
         assert response["message"].startswith("已确认"), response
         assert any(kind == "answer.delta" for kind, _ in observed), observed
         visible = "".join(
