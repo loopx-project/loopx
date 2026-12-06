@@ -69,7 +69,18 @@ export interface LaunchInput { agent: string; cwd: string; permission: GoalPermi
 export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
   call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
 
-export interface ApplyInput { proposalId: string; agent: string; permission: GoalPermission; model?: string | null; effort?: string | null; text?: string }
+export interface ApplyInput {
+  proposalId: string;
+  agent: string;
+  permission: GoalPermission;
+  model?: string | null;
+  effort?: string | null;
+  text?: string;
+  /** Pictures the Goal starts with. An agent that reads them gets them as pictures; one that cannot gets their stored paths in the text. */
+  images?: LaunchImage[];
+}
+
+export interface LaunchImage { data: string; mimeType: string }
 export const applyGoal = (token: string | undefined, input: ApplyInput) =>
   call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
 

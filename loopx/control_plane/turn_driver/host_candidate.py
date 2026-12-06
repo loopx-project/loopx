@@ -47,6 +47,13 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
+PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
+    "Keep summary, recommended_action, next_action, vision_unchanged_reason, work_evidence and "
+    "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
+    "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
+    "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
+)
+
 GOAL_ACCEPTANCE_READ_RULE = (
     "Read vision_continuation_audit before judging Goal acceptance or proposing "
     "closeout; preserve its ordered required_before_closeout, evidence requirements "
@@ -399,8 +406,8 @@ def render_prompt(
         elif raw_fold.get("operator") == "KeepRaw":
             fold_instruction = (
                 f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
-                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),
@@ -586,7 +593,7 @@ def render_prompt(
         "wait/user_action_required when no material write is safe, and "
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
-        "Do not include raw transcripts, credentials, or absolute local paths."
+        f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
         + (
             " Because execution_profile is present, every material result must "
             "also return work_evidence and validation_evidence as separate arrays "

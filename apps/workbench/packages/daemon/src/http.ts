@@ -320,6 +320,8 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const withCurrentRoots = <T>(operation: () => Promise<T>) =>
+    manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -382,6 +384,45 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, { revoked });
     }
 
+
+    // Local agent discovery uses the daemon registry and needs no Core workspace snapshot.
+    // GET /api/agents
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
+
+    // GET /api/agents/supported: all agent types supported by the hub
+    if (method === 'GET' && path === '/api/agents/supported') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, registry.supported());
+    }
+
+    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
+    if (method === 'GET' && path === '/api/agents/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discover());
+    }
+
+    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
+    if (method === 'GET' && path === '/api/agents/accounts/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discoverAccounts());
+    }
+
+    const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
+    // Signed previews validate their own scope before touching files or Core.
+    // Downloads acquire current project roots at the point their signature has been checked.
+    const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
+    if (signedFileRoute || signedReportPreviewRoute || download ||
+        ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
+    return withCurrentRoots(route);
+  };
+
+  const dispatch = async (req: IncomingMessage, res: ServerResponse, url: URL, bearer: string | undefined,
+    signedReportPreviewRoute: boolean): Promise<void> => {
+    const path = url.pathname;
+    const method = req.method ?? 'GET';
 
     // Local, read-only discovery works even when LoopX Core is unavailable.
     if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
@@ -757,30 +798,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));
-    }
-
-    // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') {
-      res.setHeader('Cache-Control', 'no-store');
-      return sendJson(res, 200, await manager.listAgents());
-    }
-
-    // GET /api/agents/supported: all agent types supported by the hub
-    if (method === 'GET' && path === '/api/agents/supported') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, registry.supported());
-    }
-
-    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
-    if (method === 'GET' && path === '/api/agents/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discover());
-    }
-
-    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
-    if (method === 'GET' && path === '/api/agents/accounts/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discoverAccounts());
     }
 
     // POST /api/agents: add an instance (another CLI, another account)
@@ -1745,6 +1762,9 @@ export function createHttpServer(deps: HttpDeps): Server {
           return sendJson(res, 200, await collaboration.enable(threadId, body));
         }
       }
+      if (method === 'GET' && sub === 'oar-status' && parts.length === 4) {
+        return sendJson(res, 200, { ok: true, thread_id: threadId, observation: await manager.threadOarStatus(threadId) });
+      }
       if (method === 'GET' && !sub) return sendJson(res, 200, manager.threadView(threadId));
 
       if (method === 'DELETE' && !sub) {
@@ -1990,7 +2010,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (!tokenMatches(bearer, token)) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
-        const file = manager.getThreadDownload(threadId, path);
+        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path));
         serveDownload(req, res, file, url.searchParams.get('dl') === '1');
         return;
       }
@@ -2020,6 +2040,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher
       if (method === 'GET' && sub === 'roots') {
         return sendJson(res, 200, manager.threadRoots(threadId));
+      }
+
+      // POST /api/threads/:id/paths: what the paths a message names are, in one batch, for the page to link
+      // the ones that are there (see ThreadManager.threadPaths).
+      if (method === 'POST' && sub === 'paths') {
+        return sendJson(res, 200, manager.threadPaths(threadId, (await readJson(req)).paths));
       }
 
       // GET /api/threads/:id/tree?path=: one folder of the thread's directory, for the file browser

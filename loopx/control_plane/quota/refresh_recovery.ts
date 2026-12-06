@@ -5,6 +5,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
 import { normalizeDeliveryWorkspaceSnapshot } from "../agents/delivery_workspace.ts";
 
+import {needsCheckpointSupplement} from "./settlement_phase.ts";
 import { decodeExternalDelivery, type ExternalDeliveryRequest } from "./refresh_external_delivery.ts";
 
 export interface RefreshRetryRequest {
@@ -145,7 +146,7 @@ export function refreshRecovery(
     }
   }
   if (wantsVision && digest !== priorDigest) {
-    if (checkpoint?.decision !== "missing_required" || checkpoint.satisfied !== false) {
+    if (!needsCheckpointSupplement(checkpoint)) {
       return result("reject", "committed_vision_decision_conflict");
     }
     if (laterAgentVision) return result("reject", "checkpoint_superseded_by_later_vision");

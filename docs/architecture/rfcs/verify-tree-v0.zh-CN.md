@@ -250,8 +250,17 @@ LoopX 自举是首个落地场景；通用外部领域直接复用这套目标�
 
 来源链单次准入最多读取 64 个 operation、16 层并按 operation 合并重复读取，以 15 秒经过时间限制发起新检查（已启动 validator 保留各自超时，预算耗尽按不可用 fail-closed 处理而非回退缓存成功；多个本地委派输入不构成跨源原子快照）。可选 `acceptance_scope` 严格限定在选定工作区内的 registry/runtime 路径，不把私有命令或本机路径拼入模型输入；CLI、MCP、打包 App 与受影响飞书入口共用同一后端 owner，不新增飞书专有协议，实时纠偏、远端恰好一次、任务接管、observer 质量与受控干预仍归各自既有 RFC 所有。
 
+- **跨状态机发布不变量整合：** 真实 File 与 SQLite 后端上的可执行发布检查（`tests/control_plane/test_verify_tree_release_invariants.py`）已与仓内 Lean 4 证明（`regression/`）及有界 host-lease / turn-recovery 模型（`tests/models/`）合拢；具体基线与保留在 M2/M3 开放范围的事项见 [VerifyTree 整合检查点账本](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.zh-CN.md)。
+
 ## 12. 未决事项
 
 1. **M2 最小充分探索边界：** 由领域与测试维护者按跨状态机切片确定最小参与者与故障上界，优先复用既有夹具与确定性枚举，凭可重放反例与实测成本决定是否引入外部检验工具。
 2. **生产折叠入口的 `VerifiedClose` 切换条件：** 明确生产上下文折叠从消费普通完成回执切换为默认强制核验 Verify Tree 叶节点回执所需的持久索引路径与延迟预算。
 3. **跨领域代理 verifier 校准门槛：** 界定外部领域中低成本代理指标相对独立强检查所需的最小留出样本量与排序一致性下界。
+
+## Appendix A: Execution ledger / 执行记录
+
+源码检查点及后续交付证据位于
+[`ledger/verify-tree-v0/`](ledger/verify-tree-v0/)。
+目录即索引。历史记录保持 append-only，当前规范性计划在本文修订，不能把
+某日检查点当作永久执行队列。

@@ -276,11 +276,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.project_contexts = project_contexts or project_context_policy.ChatProjectContexts([])
         self.codex_bin = codex_bin
         # Capture once; the service's startup environment is not session identity.
-        self.codex_home = Path(
-            os.environ.get("LOOPX_CHAT_CODEX_HOME")
-            or os.environ.get("CODEX_HOME")
-            or "~/.codex"
-        ).expanduser().resolve()
+        configured_home = os.environ.get("LOOPX_CHAT_CODEX_HOME") or os.environ.get("CODEX_HOME")
+        self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
+        self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
         self.acp_startup_timeout_sec = startup_timeout_sec
         self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec
@@ -336,7 +334,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             kiro_cli_bin=self.kiro_cli_bin,
             runtime_root=self.store.root.parent,
         )
-        return [*builtins, *(endpoint.public_summary() for endpoint in self.endpoint_registry.list())]
+        registered = self.endpoint_registry.list()
+        registered_ids = {endpoint.agent_id for endpoint in registered}
+        # OAR discovery must not replace an existing owner-configured endpoint
+        # just because a same-named executable appears on PATH.
+        builtins = [row for row in builtins
+                    if row.get("source") != "builtin_oar" or row["agent_id"] not in registered_ids]
+        return [*builtins, *(endpoint.public_summary() for endpoint in registered)]
 
     def inspect_agent_model_options(self, agent_id: str, *, work_dir: Path, goal_id: str | None = None,
                                     agent_model_id: str | None = None) -> dict[str, Any]:
@@ -1101,7 +1105,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if (session.get("project_context") is not None
                             and self.project_contexts.conversation_bindings is not None):
                         from .capabilities.native_chat.external_conversations import ChatExternalConversations
-                        message = ChatExternalConversations(self).prepare_continuation_input(
+                        message = ChatExternalConversations.for_controller(self).prepare_continuation_input(
                             session, current_turn, adapter.session, message)
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.

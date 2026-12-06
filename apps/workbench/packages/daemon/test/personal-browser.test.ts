@@ -130,7 +130,7 @@ test('a profile held by a Chrome LoopX cannot reach is reported, and no second C
 
 test('the desktop display follows the VNC port, only for a local server with an X socket', () => {
   assert.equal(displayForDesktop(null), undefined);
-  assert.equal(displayForDesktop({ host: '10.0.0.2', port: 5901 }), undefined);
+  assert.equal(displayForDesktop({ host: '192.0.2.2', port: 5901 }), undefined);
   const n = [...Array(100).keys()].find(i => existsSync(`/tmp/.X11-unix/X${i}`));
   if (n !== undefined) assert.equal(displayForDesktop({ host: '127.0.0.1', port: 5900 + n }), `:${n}`);
   const free = [...Array(100).keys()].find(i => !existsSync(`/tmp/.X11-unix/X${i}`))!;

@@ -449,7 +449,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   const settlementPlan = jsonObject(cliChannel.settlement_plan) ?? {};
   const hasSettlementPlan = Object.keys(settlementPlan).length > 0;
   const recovery = object(payload.unsettled_host_turn_recovery);
-  const receiptBoundSettlementOnly = recovery.scope === "current_turn" && recovery.repair === "quota_spend";
+  const receiptBoundSettlementOnly = recovery.scope === "current_turn" &&
+    (recovery.repair === "quota_spend" || recovery.repair === "durable_writeback");
   let preserveBoundReplanCommands = replanSettlementOnly;
   if (replanPacket && !replanSettlementOnly) {
     const writebackContract = object(object(payload.replan_action_packet).writeback_contract);
@@ -1603,8 +1604,7 @@ function turnPlanInspectionPaths(decision: JsonObject, route: "ready_for_host" |
       "action_required", "action_selection_qualification", "execution_profile", "task_scope",
       "handoff_readiness", "planning_horizon"])
       paths.push([field]);
-    for (const field of ["next_step", "next_action_basis"])
-      paths.push(["agent_lane_next_action", field]);
+    paths.push(["agent_lane_next_action", "next_step"]);
     for (const field of ["selected_todo_ref", "selected_todo_authority", "user_todos", "unavailable_context", "failures"])
       paths.push(["interaction_contract", "agent_channel", "work_context", field]);
   }
@@ -1624,7 +1624,9 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
   const normalOnly = request.normal_work_initial_read === undefined ? false
     : requireBoolean(request.normal_work_initial_read, "normal_work_initial_read");
   const context = normalOnly ? requireJsonObject(request.context, "captured context") : undefined;
-  const scoped = context && !normalWorkReadContext(context)
+  const explicitVisionReplan = request.include_vision_detail === true
+    && context?.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  const scoped = context && !normalWorkReadContext(context) && !explicitVisionReplan
     ? {...request, include_initial_read_plan: false} : request;
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";
@@ -1955,8 +1957,20 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       (selected.selections as {path: (string | number)[]}[]).map(row => row.path),
       readyWriteScope(requireJsonObject(request.context, "read section source")))};
   }
-  if (operation === "progressive_context_delivery")
-    return prepareProgressiveContext(request, checkedContextPresentationPlan(request));
+  if (operation === "progressive_context_delivery") {
+    const plan = checkedContextPresentationPlan(request);
+    const navigate = request.include_initial_read_plan === true ? (context: JsonObject) => {
+      // Attached ordinary pages only need a reusable selection. Other
+      // captures use the reader's existing availability and fallback checks.
+      if (request.initial_read === true && request.include_vision_detail !== true && !normalWorkReadContext(context))
+        return undefined;
+      return capturedDecisionSelection({
+        context, select: [""], list_fields: true, include_initial_read_plan: true, normal_work_initial_read: true,
+        include_vision_detail: request.include_vision_detail === true,
+      });
+    } : undefined;
+    return prepareProgressiveContext(request, plan, navigate);
+  }
   if (operation === "context_delivery") {
     if (request.native_projection === undefined) {
       presentationDetailFlags(request);

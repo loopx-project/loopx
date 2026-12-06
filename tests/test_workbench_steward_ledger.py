@@ -349,8 +349,9 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
 
     try:
         # 1. Private global manager channel -> receives all 3 local-session tools,
-        # instructions in both objective and workspace AGENTS.md, and can read the
-        # local session transcript through ManagerInspection.
+        # workspace AGENTS.md instructions (deduplicated out of objective under
+        # trusted_owner), and can read the local session transcript through
+        # ManagerInspection.
         private_session, _ = runtime.open_session(
             goal_id=MANAGER_AGENT_GOAL_ID,
             agent_id="codex",
@@ -364,11 +365,12 @@ def test_steward_local_session_tools_and_instructions_follow_core_session_scope(
         private_start = starts[-1]
         private_tool_names = [t["name"] for t in (private_start["dynamic_tools"] or [])]
         assert private_tool_names == [TOOL_NAME, *[t["name"] for t in STEWARD_WORKBENCH_TOOLS]]
+        assert private_start["workspace_instructions_loaded"] is True
+        assert private_start["objective"] == ""
         private_agents_md = (Path(private_start["work_dir"]) / "AGENTS.md").read_text(
             encoding="utf-8"
         )
         for name in local_tool_names:
-            assert name in private_start["objective"]
             assert name in private_agents_md
 
         private_inspector, private_records = _make_inspector(

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_cross_runtime_file_lock, write_json_atomic
+from ...release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, installed_source_runtime_identity
 from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
     shadow_maintenance_lock_target,
@@ -132,26 +133,90 @@ def record_host_attempt_usage(
         observations.setdefault(str(attempt), row)
 
 
-def project_host_attempt_usage(journal: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Project exact, content-free measurements from a lineage-checked journal."""
-    observations = journal.get("host_attempt_usage")
+def _host_attempt_observations(
+    journal: Mapping[str, Any], field: str,
+) -> tuple[int, list[tuple[int, Mapping[str, Any]]]] | None:
+    observations = journal.get(field)
     total = journal.get("host_attempt_count")
     if not isinstance(observations, Mapping) or type(total) is not int or not 1 <= total <= 2**53 - 1:
         return None
-    measurements = []
+    rows = []
     for key, observation in observations.items():
         if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", key):
             continue
         attempt = int(key)
-        if attempt > total or not isinstance(observation, Mapping):
-            continue
+        if attempt <= total and isinstance(observation, Mapping):
+            rows.append((attempt, observation))
+    return total, sorted(rows, key=lambda row: row[0])
+
+
+def project_host_attempt_usage(journal: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project exact, content-free measurements from a lineage-checked journal."""
+    observations = _host_attempt_observations(journal, "host_attempt_usage")
+    if observations is None:
+        return None
+    total, rows = observations
+    measurements = []
+    for attempt, observation in rows:
         row = _host_attempt_usage_row(journal["turn_key"], attempt, observation)
         if row is not None and row == observation:
             measurements.append({"attempt": attempt, "usage": row})
     return {
         "recorded_attempts": total,
-        "measurements": sorted(measurements, key=lambda entry: entry["attempt"]),
+        "measurements": measurements,
         "unobserved_attempts": total - len(measurements),
+    }
+
+
+def _host_attempt_runtime_identity(value: Mapping[str, Any]) -> dict[str, str] | None:
+    schema = value.get("schema_version")
+    version, release, revision = (value.get(key) for key in ("package_version", "release_id", "source_revision"))
+    if (
+        schema != RUNTIME_IDENTITY_SCHEMA_VERSION
+        or not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,63}", version)
+        or not isinstance(release, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release)
+        or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision)
+    ):
+        return None
+    try:
+        validate_public_safe_text("LoopX package version", version)
+        validate_public_safe_text("LoopX release id", release)
+    except ValueError:
+        return None
+    return {
+        "schema_version": RUNTIME_IDENTITY_SCHEMA_VERSION,
+        "package_version": version,
+        "release_id": release,
+        "source_revision": revision,
+    }
+
+
+def record_host_attempt_runtime(journal: dict[str, Any]) -> None:
+    """Bind an observation to the reservation before the Host can be launched."""
+    identity = installed_source_runtime_identity()
+    row = _host_attempt_runtime_identity(identity) if identity is not None else None
+    if row is None:
+        return
+    observations = journal.setdefault("host_attempt_runtime", {})
+    if isinstance(observations, dict):
+        observations.setdefault(str(journal["host_attempt_count"]), row)
+
+
+def project_host_attempt_runtime(journal: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read stored provenance without consulting the inspecting LoopX process."""
+    observations = _host_attempt_observations(journal, "host_attempt_runtime")
+    if observations is None:
+        return None
+    total, rows = observations
+    identities = []
+    for attempt, observation in rows:
+        identity = _host_attempt_runtime_identity(observation)
+        if identity is not None and identity == observation:
+            identities.append({"attempt": attempt, "runtime_identity": identity})
+    return {
+        "recorded_attempts": total,
+        "identities": identities,
+        "unidentified_attempts": total - len(identities),
     }
 
 
@@ -282,11 +347,14 @@ def find_loopx_turn_key_by_settlement_identity(
 
 def find_loopx_turn_key_by_instance(
     runtime_root: Path, *, goal_id: str, agent_id: str, turn_instance_id: str,
+    receipt_todo_id: str | None = None, receipt_goal_ref: Mapping[str, object] | None = None,
 ) -> str | None:
     """Recover a unique original journal locator after a lost reply."""
     return _find_turn_key("turn_journal.find_instance", {
         "runtime_root": str(runtime_root.resolve()),
         "goal_id": goal_id, "agent_id": agent_id, "turn_instance_id": turn_instance_id,
+        **({"receipt_todo_id": receipt_todo_id} if receipt_todo_id is not None else {}),
+        **({"receipt_goal_ref": dict(receipt_goal_ref)} if receipt_goal_ref is not None else {}),
     })
 
 

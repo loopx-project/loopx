@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loochat-icon.png" alt="LoopX：浅色圆角底上的蓝紫渐变无限循环轨道标志" width="160" />
+  <img src="packages/web/public/loochat-icon.png" alt="LoopX：纯白圆角底上的 3D 莫比乌斯 ∞ 立体蓝环标志" width="160" />
 </p>
 
 <h1 align="center">LooChat</h1>
@@ -35,7 +35,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标�
 |---|---|---|---|---|
 | Claude Code | ACP（`@agentclientprotocol/claude-agent-acp`，随项目安装） | 有 | 有 | 有 |
 | pi | `pi --mode rpc` | 无（pi 本身没有） | 有。纯文本模型需要装 pi 扩展 `pi-aux-vision` | 有 |
-| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 暂无 |
+| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 有 |
 | Codex | `codex app-server` | 有 | 有 | 有 |
 | TRAE CLI | app-server 执行，ACP 模型与历史接口 | 有 | 有 | 有 |
 | zcode | `zcode app-server` 精简接入 | 有 | 按原生模型能力 | 暂无 |
@@ -81,7 +81,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标�
 
 模型和强度通过 ACP 在当前会话内切换；调整后继续发送即可。旧的 `模型-high` 等选择在目录可识别时转换为模型与强度，当前会话、归档会话和该账号的已保存偏好保留原强度。明确设置的强度优先，目录读取失败不会重置选择。
 
-Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。旧的原生会话 ID 通过 `session/resume` 恢复。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
+Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。本机历史列表同时扫描 `~/.gemini/antigravity-cli`（CLI）与 `~/.gemini/antigravity`（桌面 App）中的顶层会话并导入完整历史；旧的原生会话 ID 通过 `session/resume` 恢复（桌面 App 会话在恢复或整会话分叉时通过只读 SQLite `VACUUM INTO` 快照同步至 CLI 目录，不改动原桌面端数据库）。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
 
 审批卡对应当前会话中的一次工具请求。等待期间，如果工具结束、请求被撤回或替换、目标或输入改变，工作台会关闭旧卡，并向 Agent 返回取消。结束当前轮次或切换权限策略也会取消待处理的审批。对话历史记录审批已取消。继续执行需要 Agent 为仍然有效的调用发起新请求。
 
@@ -113,9 +113,13 @@ Agy 的权限请求使用现有审批入口；已有「完全访问」默认值�
 
 支持 Cursor、CodeBuddy Code、Devin、Factory Droid、Grok Build、Kimi Code、OpenCode、Qoder 和 Qwen Code。它们复用现有的「配置 → Agents → 添加 agent」入口；已安装的宿主可以发现并连接，未安装的宿主显示安装指引。Cursor 使用随工作台提供的官方 SDK，并在独立子进程运行。
 
-这些宿主需要 **Node.js 24+**。使用 Node.js 24 启动 workbench 后，在原生客户端完成所需安装或凭据配置，再通过添加页面连接。模型列表来自当前宿主和账号；未登录时可从原位置进入授权，浏览器确认型登录不要求粘贴授权码，设备授权码会直接显示。只读取列表不会开始登录或调用模型。Node.js 22 下既有原生适配器保持可用，OAR 宿主会报告运行环境不满足。
+这些宿主需要 **Node.js 24.21.0 或更高版本**。启动 Workbench 后，在原生客户端完成所需安装或凭据配置，再通过添加页面连接。模型列表来自当前宿主和账号；未登录时可从原位置进入授权，浏览器确认型登录不要求粘贴授权码，设备授权码会直接显示。只读取列表不会开始登录或调用模型。Node.js 22 下既有原生适配器保持可用，OAR 宿主会报告运行环境不满足。
 
 OAR 宿主仅提供「完全访问」模式：原生工具可以直接修改文件和运行命令，不会弹出逐次审批。既有 Agent 的权限模式保持原样。选定模型后可在同一对话连续发送、停止执行；工作台保存原生会话 ID，重启后继续该会话。恢复失败会显示错误，不会自动换成空会话。
+
+通过 `loopx workbench start` 启动时，这些 Agent 的普通对话在执行机器上使用 LoopX Core 的 OAR 会话宿主。在「配置 → Agents」连接账号，在新对话中选择该账号提供的模型和推理档位，再发第一条消息。只安装 Workbench 的独立节点使用本机 OAR 适配器；远程线程跟随所选执行节点。
+
+在普通 OAR 对话中输入 `/status`，展开「OAR 会话状态」可查看当前线程的运行阶段、上次结果，以及宿主实际报告的模型、推理档位和上下文用量。在 Goal 的「原会话」中，打开具体会话后可查看该 Core 会话的状态。查看或刷新状态只读取已打开的会话。
 
 本次接入不提供这些宿主的原生历史导入、分叉、账号复制、原生会话删除、订阅额度或实时语音。工作台自己的聊天记录仍可查看。图片按 OAR 和宿主声明的能力开放；各宿主能力及版本条件见 [OAR 运行时矩阵](https://github.com/botiverse/oar/blob/main/docs/spec/runtime-matrix.md)。
 
@@ -140,7 +144,7 @@ skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 LooCha
 curl -fsSL https://raw.githubusercontent.com/loopx-project/loopx/main/apps/workbench/install.sh | bash
 ```
 
-脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，仅检出 `apps/workbench`（及其父目录文件），在 `~/.local/share/loochat/apps/workbench` 安装依赖并构建，生成 `~/.config/loochat/.env`（随机 token；线程数据放在 `~/.local/state/loochat`；agent 默认在家目录工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
+脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，检出 `apps/workbench` 和构建所需的共享源码 `loopx/control_plane`（及其父目录文件），在 `~/.local/share/loochat/apps/workbench` 安装依赖并构建，生成 `~/.config/loochat/.env`（随机 token；线程数据放在 `~/.local/state/loochat`；新安装的 Agent 默认在数据目录下的 `projects/` 工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
 
 - 先看会做什么：`… | bash -s -- --dry-run`
 - 更新：再运行一次，获取所选 ref 的最新提交（默认 `main`）。设置、token 和线程数据都保留，等正在跑的线程结束后才重启。固定提交不会自动升级。
@@ -179,7 +183,7 @@ curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/work
 
 ### 统一启动命令
 
-安装支持此命令的 LoopX CLI，并安装、构建同版本 Workbench 后：
+从本仓库用 `scripts/install-local.sh` 安装默认 CLI 时，安装器会构建同版本 Workbench。升级时会校验上一版产物，输入和产物都匹配即可复用。安装完成后运行：
 
 ```bash
 loopx workbench start
@@ -191,7 +195,9 @@ loopx workbench stop
 `status` 只读检查实际服务及 Core 连通性，不创建配置、不签发登录链接。
 `stop` 保留配置和会话数据，存在运行中的 Agent 时拒绝停止；明确要中断时使用
 `loopx workbench stop --force`。Core 仍独立管理，以上命令不会启动、替换或停止 Core。
-Core 不可达会明确提示，普通 Agent 会话仍可使用；连通性不代表 Goal 功能已验收。
+已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。
+
+首次启动会生成登录 token，并使用当前 LoopX 运行时的全局注册表。已登记的 Goal 可以在 Goal 列表里查看。要让普通 Agent 自动使用相应目录，还需要匹配本机 Core 的项目写授权。若要自己指定目录，可在启动时使用 `--workdir ./project`。目录选择、注册表覆盖和停止后切换的用法见[安装指南](docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
 需要登录电脑后自动运行时，显式启用：
 

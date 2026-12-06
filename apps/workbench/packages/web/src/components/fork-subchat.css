@@ -233,6 +233,47 @@
   color: var(--text);
 }
 
+.handover-members .fork-peek-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 27px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--faint);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.handover-members .fork-peek-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.handover-members .fork-peek-more > svg {
+  margin-left: auto;
+  flex: none;
+}
+
+.compact .handover-members .fork-peek-more {
+  min-height: 36px;
+  font-size: 13px;
+}
+
+.thread-note.parent-done {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .handover-member.is-done .handover-member-name {
   color: var(--muted);
 }

@@ -457,7 +457,10 @@ realtime collection and bounded history sync both compare a provider-typed
 `app` sender with the exact app identity verified for the configured profile.
 An exact self match is counted and skipped; other apps and unresolved
 identities remain visible so an identity lookup failure cannot silently lose a
-message. When the Bot list-messages history path reports provider error `230027`,
+message. On list-messages error `230002`, history catch-up reports
+`group_history_bot_membership_required`. Add the bot for the configured
+collector profile to the route's chat and retry with the same cursor.
+When the Bot list-messages history path reports provider error `230027`,
 LoopX must surface both scopes
 and an official API page bound to the selected App id. The operator enables
 the application scopes and publishes a new App
@@ -625,6 +628,34 @@ the active route; fresh source message IDs reselect from current bindings.
 Display names alone do not select a worker, an explicit thread keeps its
 existing routing, and the binding's pinned topic can identify the Goal without
 making a top-level provider message a thread reply.
+
+Single-hop `worker -> steward` bot mentions remain an intended entry point in
+`addressed` mode; self-messages continue to be dropped at each listener. To
+stop rapid multi-bot ping-pong bursts without blanket-blocking bot senders,
+per-conversation fast-burst hop and cooldown state lives beside shared
+source-handling state under
+`<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/` (keyed by an opaque
+hash of `chat_id` and provider thread scope resolved from `root_id`,
+`thread_id`, or `parent_id`, falling back to `chat_root` for flat groups),
+while eligibility and state transitions live in
+`loopx/control_plane/collaboration/conversation_trigger.ts`. This guard bounds
+rapid consecutive bot-triggered turns within the recency window (default `2`
+hops in `300s`, cooldown `300s`) and does not attempt cross-host causal graph
+tracing. `conversation_trigger.ts` retains a bounded `64`-entry per-recipient decision
+history for fast-burst retries, while durable cross-eviction replay stability
+on Lark routes is enforced by each binding's own inbox persistence (manager
+routes preserve `bot_loop_guarded` on the captured inbox item and skip
+re-evaluating already-processed/guarded message IDs; worker routes record a
+terminal `processed.json` ACK for every ingress mode including `async_inbox`).
+Historical backfill never mutates live loop state; and live verified human
+messages are deduplicated by `message_id` and provider event-time watermarks
+(including events that tripped or hit cooldown) so replayed or delayed human
+events cannot clear a newer cooldown. After tripping
+`bot_loop_hop_limit` / `bot_loop_cooldown`, manager routes persist
+`bot_loop_guarded=true` so the event stays readable in the next authorized
+manager Turn's context without triggering a model call, reply, or reply-due
+urgency, while worker routes record a terminal processed ACK and return
+`ignored` so durable intake never stalls.
 
 Manager answers and delegated conclusions use a rich `post` with one Markdown
 node, preserving paragraphs, lists and code indentation. The extension supplies

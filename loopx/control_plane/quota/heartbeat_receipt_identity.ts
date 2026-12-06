@@ -553,7 +553,7 @@ export function heartbeatWorkRequalification(
   // The first positive work admission owns these facts. A repair-only
   // receipt's earlier selection cannot describe the newly admitted work.
   for (const field of ["ok", "should_run", "must_attempt_work", "delivery_allowed", "quiet_noop_allowed",
-    "interaction_mode", "admission_resume_when", "admission_resume_ready"]) {
+    "interaction_mode", "admission_resume_when", "admission_resume_ready", "admission_next_action_basis"]) {
     if (currentDetails[field] !== undefined) qualified[field] = currentDetails[field]!;
     else delete qualified[field];
   }

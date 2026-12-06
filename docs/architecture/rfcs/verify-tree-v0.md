@@ -596,6 +596,8 @@ affected Lark surfaces share the same owner without Lark-specific wire
 protocols, while live correction, remote exactly-once, takeover, observer
 quality and intervention retain their dedicated RFC owners.
 
+- **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
+
 ## 12. Open decisions
 
 1. **Smallest sufficient M2 exploration bounds:** Domain and testing maintainers
@@ -609,3 +611,11 @@ quality and intervention retain their dedicated RFC owners.
 3. **External-domain proxy calibration:** Define the minimum held-out sample
    size and rank-agreement floor for keeping cheap proxy verifiers active in
    non-LoopX domains.
+
+## Appendix A: Execution ledger
+
+Source checkpoints and subsequent delivery evidence live in
+[`ledger/verify-tree-v0/`](ledger/verify-tree-v0/).
+The directory is the index. Keep historical entries append-only and refine
+the current normative plan here rather than treating a dated checkpoint as a
+permanent execution queue.

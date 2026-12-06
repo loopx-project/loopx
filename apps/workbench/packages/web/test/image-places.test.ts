@@ -43,6 +43,14 @@ test('a link whose words are the path gives way; one with a label of its own sta
   assert.equal(html, '<p>See  and <a href="kept.png">the shot</a>.</p><i>[shot.png,kept.png]</i>');
 });
 
+test('a `file:` label before a path goes with it, across a soft line break too', () => {
+  assert.equal(draw('图标好了：\n\nfile: /tmp/shots/a.png file:\n/tmp/shots/b.svg\n\n拿去。'), '<p>图标好了：</p><i>[/tmp/shots/a.png,/tmp/shots/b.svg]</i><p>拿去。</p>');
+  // A label that is part of a longer word stays: it is not a label.
+  assert.equal(draw('见myfile: /tmp/r.png'), '<p>见myfile:</p><i>[/tmp/r.png]</i>');
+  // As sent from a phone: one passage, a label before each picture, each with a line break after it.
+  assert.equal(draw('图标好了：\nfile: /tmp/shots/a.png file:\n/tmp/shots/b.svg file:\n/tmp/shots/c.png\n拿去。'), '<p>图标好了：拿去。</p><i>[/tmp/shots/a.png,/tmp/shots/b.svg,/tmp/shots/c.png]</i>');
+});
+
 test('a path mid-sentence is cut with the space it leaned on; a longer word around it is left', () => {
   assert.match(draw('Report at /tmp/r.png ready.'), /^<p>Report at\s+ready\.<\/p>/);
   assert.equal(draw('Not x/tmp/r.pngx but /tmp/r.png.'), '<p>Not x/tmp/r.pngx but </p><i>[/tmp/r.png]</i>');

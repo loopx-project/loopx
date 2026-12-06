@@ -4,7 +4,7 @@ import { PreviewNotes } from './preview-notes.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
 import { PersonalBriefSchedule } from './personal-brief-schedule.js';
-import { changedFiles, mentionedFiles, checkMissingFiles, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
+import { changedFiles, mentionedFiles, checkMissingFiles, IMAGE_PATH, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
 import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
 import { LoopDiscovery } from './loop-discovery.js';
@@ -33,6 +33,7 @@ import {
   type AgentAdapter,
   type AgentSession,
   type AgentSessionSummary,
+  type OarSessionObservation,
   type ApprovalDecision,
   type ApprovalRequest,
   type EffortLevel,
@@ -326,6 +327,24 @@ interface PendingApproval {
 
 type Listener = (event: StoredEvent) => void;
 
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000;
+
+async function withBoundedTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function isDirectory(path: string): boolean {
   try {
     return statSync(path).isDirectory();
@@ -333,6 +352,9 @@ function isDirectory(path: string): boolean {
     return false;
   }
 }
+
+/** A path a message names and what it is on this machine, for the page to link the ones that are there. */
+export interface AskedPath { path: string; kind: 'image' | 'file' | 'directory' | 'missing' | 'denied' }
 
 /**
  * Owns thread lifecycle: starts agent sessions, runs turns, persists every event,
@@ -431,7 +453,7 @@ export class ThreadManager {
     private readonly store: Store,
     private readonly adapters: Map<string, AgentAdapter>,
     workdirs: string[] | Workdirs,
-    private readonly attachments: AttachmentStore,
+    readonly attachments: AttachmentStore,
     /** What each instance is beyond its adapter: its adapter kind and linked account. */
     private readonly agentMeta: () => Array<{ id: string; adapter?: string; account?: string | null; hidden?: boolean; activeLogin?: { id: string } & LoginState }> = () => [],
   ) {
@@ -1620,6 +1642,19 @@ export class ThreadManager {
     return due;
   }
 
+  async threadOarStatus(id: string): Promise<OarSessionObservation | null> {
+    const thread = this.getThread(id);
+    const session = this.sessions.get(id);
+    if (!session?.oarStatus || session.agentSessionId !== thread.agentSessionId) return null;
+    try {
+      const status = await session.oarStatus();
+      return this.sessions.get(id) === session && this.store.getThread(id)?.agentSessionId === session.agentSessionId
+        ? status : null;
+    } catch {
+      throw new HttpError(503, 'Runtime status is unavailable for this conversation.');
+    }
+  }
+
   threadView(id: string): ThreadView {
     return this.view(this.getThread(id));
   }
@@ -1784,6 +1819,44 @@ export class ThreadManager {
   /** The folders the file browser can stand on, for the page's root switcher. */
   threadRoots(threadId: string): { roots: Array<{ path: string; kind: 'thread' | 'session' | 'project' | 'home' }> } {
     return { roots: this.browseRoots(this.getThread(threadId)) };
+  }
+
+  /** At most this many paths are asked about at once: a message's worth, and not a way to walk a disk. */
+  static readonly MAX_ASKED_PATHS = 50;
+
+  /**
+   * What the paths a message names are, for the page to link the ones that are there: a picture, a
+   * file, a folder, or missing. One that is there but not this thread's to read (see
+   * resolveReadableFile) is `denied`, so the page can tell it from a missing one.
+   */
+  threadPaths(threadId: string, rawPaths: unknown): { paths: AskedPath[] } {
+    if (!Array.isArray(rawPaths) || rawPaths.length > ThreadManager.MAX_ASKED_PATHS) throw new HttpError(400, `paths must be a list of at most ${ThreadManager.MAX_ASKED_PATHS}`);
+    const notFound = new HttpError(404, 'no such file in this thread');
+    const kind = (rawPath: string): AskedPath['kind'] => {
+      if (rawPath.length > 4096) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      let real: string;
+      try {
+        real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+      } catch (error) {
+        if (error === notFound) return 'missing';
+        if (error instanceof HttpError && error.status === 403) return 'denied';
+        throw error;
+      }
+      let stat: ReturnType<typeof statSync>;
+      try {
+        stat = statSync(real);
+      } catch {
+        return 'missing'; // gone between the two looks
+      }
+      if (stat.isDirectory()) return 'directory';
+      if (!stat.isFile()) return 'missing';
+      return IMAGE_PATH.test(real) ? 'image' : 'file';
+    };
+    const paths = rawPaths.map(rawPath => {
+      if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      return { path: rawPath, kind: kind(rawPath) };
+    });
+    return { paths };
   }
 
   /**
@@ -2549,7 +2622,7 @@ export class ThreadManager {
 
   private static isUnknownUpstreamSessionError(err: unknown): 'definitive' | 'check_location' | false {
     if (!(err instanceof RpcError)) return false;
-    if (err.code === -32602 && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message)) {
+    if ((err.code === -32602 || err.code === -32002) && /\b(?:unknown thread|session not found|no such thread|not found)\b/i.test(err.message)) {
       return 'definitive';
     }
     if (err.code === -32600 && /^invalid thread id:/i.test(err.message)) {
@@ -3534,7 +3607,7 @@ export class ThreadManager {
   }
 
   /** Closes live agent processes. Threads and events stay in the store. */
-  async shutdown(): Promise<void> {
+  async shutdown(opts?: { timeoutMs?: number }): Promise<void> {
     this.closing = true;
     await this.loopDiscovery.dispose();
     await this.personal.explore.dispose();
@@ -3545,13 +3618,34 @@ export class ThreadManager {
     this.coordination?.suspendAll();
     // The file mirror must finish its queued writes before callers remove the data directory.
     await this.personal.flushMirror().catch(() => undefined);
-    for (const threadId of [...this.running.keys()]) await this.cancelTurn(threadId, { keepQueue: true }).catch(() => undefined);
-    const deadline = Date.now() + 3000;
-    while (this.running.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-    await Promise.allSettled([...this.settlingHandovers]);
-    for (const [, s] of this.sessions) await s.close().catch(() => undefined);
+    const totalBudgetMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    const overallDeadline = Date.now() + totalBudgetMs;
+    const runningIds = [...this.running.keys()];
+    if (runningIds.length > 0) {
+      const cancelBudgetMs = Math.min(8_000, Math.floor(totalBudgetMs * 0.5));
+      await withBoundedTimeout(
+        Promise.allSettled(runningIds.map((threadId) => this.cancelTurn(threadId, { keepQueue: true }).catch(() => undefined))),
+        cancelBudgetMs,
+      );
+    }
+    const drainBudgetMs = Math.min(3_000, Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.3)));
+    const drainDeadline = Date.now() + drainBudgetMs;
+    while (this.running.size > 0 && Date.now() < drainDeadline) await new Promise((r) => setTimeout(r, 25));
+    if (this.settlingHandovers.size > 0) {
+      const handoverBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.25));
+      await withBoundedTimeout(Promise.allSettled([...this.settlingHandovers]), handoverBudgetMs);
+    }
+    const sessions = [...this.sessions.values()];
+    this.personalScopes.clear();
     this.sessions.clear();
     this.sessionAdapters.clear();
+    if (sessions.length > 0) {
+      const closeBudgetMs = Math.max(0, overallDeadline - Date.now());
+      await withBoundedTimeout(
+        Promise.allSettled(sessions.map((s) => s.close().catch(() => undefined))),
+        closeBudgetMs,
+      );
+    }
   }
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {
@@ -3928,6 +4022,16 @@ export class ThreadManager {
     this.personalScopes.set(thread.id, personalScope);
     this.sessions.set(thread.id, session);
     this.sessionAdapters.set(thread.id, adapter);
+    const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
+    if (typeof onClosed === 'function') {
+      onClosed.call(session, () => {
+        if (this.sessions.get(thread.id) === session) {
+          this.personalScopes.delete(thread.id);
+          this.sessions.delete(thread.id);
+          this.sessionAdapters.delete(thread.id);
+        }
+      });
+    }
     if (session.agentSessionId && session.agentSessionId !== thread.agentSessionId) {
       this.store.updateThread(thread.id, { agentSessionId: session.agentSessionId });
     }
