@@ -282,8 +282,10 @@ def handle_context_prune_command(
     total_failed = 0
     last_skipped_reason: str | None = None
 
+    uid = os.getuid() if os.name == "posix" and hasattr(os, "getuid") else None
     with effect_runtime_request_scope():
         for _ in range(sweep_limit):
+            prev_prot_keys = set(load_protected_witness_cache(root, uid=uid))
             res = maybe_prune_context_delivery_root(
                 root,
                 runtime_root=runtime_root,
@@ -308,9 +310,11 @@ def handle_context_prune_command(
             total_deleted += res.deleted
             total_failed += res.failed
             has_paused_ckpt = (root / ".retention-refscan.json").is_file()
+            curr_prot_keys = set(load_protected_witness_cache(root, uid=uid))
+            cache_progressed = bool(curr_prot_keys - prev_prot_keys)
             if not drain:
                 break
-            if res.deleted == 0 and not has_paused_ckpt:
+            if res.deleted == 0 and not has_paused_ckpt and not cache_progressed:
                 break
 
     after = collect_context_delivery_storage_diagnostics(

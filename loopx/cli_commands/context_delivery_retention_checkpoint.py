@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 
 RETENTION_REFSCAN_CHECKPOINT_NAME = ".retention-refscan.json"
 REFSCAN_CHECKPOINT_VERSION = 4
+RETENTION_PROTECTED_CACHE_NAME = ".retention-protected.json"
+PROTECTED_CACHE_VERSION = 1
+MAX_PROTECTED_CACHE_ENTRIES = 4096
 
 _ADMISSION_KEYS: frozenset[str] = frozenset(
     {
@@ -62,6 +65,12 @@ class _RefScanCheckpoint:
     referrer_summaries: dict[str, _ReferrerSummary]
     completed_witnesses: dict[str, tuple[int, int, int, int]]
     round_witnesses: dict[str, tuple[int, int, int, int]]
+
+
+@dataclass(frozen=True, slots=True)
+class _ProtectedWitnessEntry:
+    witness: tuple[int, int, int, int]
+    admissions: tuple[_AdmissionIdentity, ...]
 
 
 def _valid_witness_tuple(raw: object) -> tuple[int, int, int, int] | None:
@@ -623,3 +632,141 @@ def _verify_checkpoint_targets_and_referrers(
             protected.add(owned.name)
 
     return preliminary_reclaimable
+
+
+def load_protected_witness_cache(
+    root: Path,
+    *,
+    uid: int | None,
+    read_json: _JsonObjectReader | None = None,
+) -> dict[str, _ProtectedWitnessEntry]:
+    """Load optional ``.retention-protected.json`` optimization cache; return empty on any issue."""
+    from .context_delivery_retention_scan import _read_regular_json_object
+
+    active_reader = _read_regular_json_object if read_json is None else read_json
+    cache_path = root / RETENTION_PROTECTED_CACHE_NAME
+    try:
+        info = os.lstat(cache_path)
+    except OSError:
+        return {}
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or (uid is not None and info.st_uid != uid)
+        or (info.st_mode & 0o077) != 0
+    ):
+        return {}
+    loaded = active_reader(cache_path, uid=uid)
+    if loaded is None:
+        return {}
+    parsed, _ = loaded
+    if parsed.get("version") != PROTECTED_CACHE_VERSION:
+        return {}
+    raw_entries = parsed.get("entries")
+    if not isinstance(raw_entries, Mapping):
+        return {}
+    entries: dict[str, _ProtectedWitnessEntry] = {}
+    for name, val in raw_entries.items():
+        if not isinstance(name, str) or not name or not isinstance(val, Mapping):
+            continue
+        witness = _valid_witness_tuple(val.get("witness"))
+        admissions = _valid_admission_tuple(val.get("admissions"))
+        if witness is not None and admissions:
+            entries[name] = _ProtectedWitnessEntry(witness=witness, admissions=admissions)
+            if len(entries) >= MAX_PROTECTED_CACHE_ENTRIES:
+                break
+    return entries
+
+
+def save_protected_witness_cache(
+    root: Path,
+    *,
+    uid: int | None,
+    entries: Mapping[str, _ProtectedWitnessEntry],
+) -> None:
+    """Persist non-empty protected witness cache atomically at 0600, or unlink when empty."""
+    from .context_delivery_retention_scan import _MAX_CAPTURE_JSON_BYTES
+
+    cache_path = root / RETENTION_PROTECTED_CACHE_NAME
+    if not entries:
+        try:
+            info = os.lstat(cache_path)
+            if (
+                not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISREG(info.st_mode)
+                and (uid is None or info.st_uid == uid)
+            ):
+                os.unlink(cache_path)
+        except OSError:
+            pass
+        return
+    try:
+        info = os.lstat(cache_path)
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or (uid is not None and info.st_uid != uid)
+        ):
+            return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+
+    bounded_items = list(entries.items())[:MAX_PROTECTED_CACHE_ENTRIES]
+    payload = {
+        "version": PROTECTED_CACHE_VERSION,
+        "entries": {
+            name: {
+                "witness": list(entry.witness),
+                "admissions": [
+                    {
+                        "runtime_root": adm.runtime_root,
+                        "goal_id": adm.goal_id,
+                        "turn_instance_id": adm.turn_instance_id,
+                        "agent_id": adm.agent_id,
+                        "todo_id": adm.todo_id,
+                        "replan_obligation_id": adm.replan_obligation_id,
+                    }
+                    for adm in entry.admissions
+                ],
+            }
+            for name, entry in sorted(bounded_items)
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > _MAX_CAPTURE_JSON_BYTES:
+        return
+    tmp_path = root / f".retention-protected.{os.getpid()}.{threading.get_ident()}.tmp"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def cached_entry_still_unsettled(
+    entry: _ProtectedWitnessEntry,
+    *,
+    runtime_root: Path | None,
+    settlement_cache: dict[tuple[str, str, str, str], bool],
+) -> bool:
+    from .context_delivery_retention_scan import _is_admission_settled
+
+    return any(
+        not _is_admission_settled(
+            adm, runtime_root=runtime_root, settlement_cache=settlement_cache
+        )
+        for adm in entry.admissions
+    )

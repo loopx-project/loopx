@@ -778,7 +778,7 @@ def _select_prune_targets(
             for k, v in load_protected_witness_cache(
                 root, uid=uid, read_json=active_reader
             ).items()
-            if k in aged_name_set
+            if k in aged_name_set or "/" in k
         }
         preliminary_reclaimable, uninspected_aged, invalid_aged = _select_fresh_cohort(
             aged_shallow, protected=protected, active_digests=active_digests,
