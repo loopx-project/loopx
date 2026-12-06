@@ -651,12 +651,9 @@ def test_codex_chat_defaults_to_direct_app_server_without_explicit_oar_opt_in(
 
 @pytest.mark.parametrize("probe_failure", ["transport", "unavailable"])
 def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, monkeypatch, probe_failure):
-    from loopx.control_plane.turn_driver import codex_cli
-
     executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "native.jsonl")
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
     monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
-    monkeypatch.setattr(codex_cli, "_looks_like_python_shim", lambda _binary: False)
     client = OarSessionClient(runtime_dir=tmp_path / "oar")
     monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
     real_probe = client.probe_runtime
@@ -714,8 +711,6 @@ def test_project_codex_chat_routes_its_bound_account_on_open_and_resume(tmp_path
     project_ref = contexts.available()[0]["project_ref"]
     client = OarSessionClient(runtime_dir=tmp_path / "oar")
     monkeypatch.setattr("loopx.hosts.oar_client._DEFAULT_CLIENT", client)
-    # Permit this Python protocol fixture to undergo the real OAR version/help checks.
-    monkeypatch.setattr("loopx.control_plane.turn_driver.codex_cli._looks_like_python_shim", lambda binary: binary != str(executable))
     store = ChatSessionStore(tmp_path / "runtime")
     try:
         for mode in ["new", "resume_latest"]:
@@ -1328,3 +1323,100 @@ def test_oar_goal_worker_cli_preserves_explicit_zero_budgets_and_rejects_before_
     assert outputs and outputs[0]["ok"] is False
     assert expected_msg in json.dumps(outputs[0])
     assert not probe_marker.exists(), "explicit zero budget must be rejected before quota probing"
+
+
+def test_codex_chat_security_shell_separation_blocks_every_high_isolation_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.chat.oar_codex_chat import (
+        CodexChatSecurityShellRequirements,
+        OAR_CODEX_CHAT_UPSTREAM_BLOCKERS,
+        select_codex_chat_backend,
+    )
+
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    monkeypatch.setattr(
+        "loopx.chat.oar_codex_chat._codex_binary_supports_oar",
+        lambda *_a, **_kw: True,
+    )
+
+    ordinary = CodexChatSecurityShellRequirements(selected_sandbox="read-only")
+    assert ordinary.blocking_reasons() == ()
+    route = select_codex_chat_backend(ordinary, resolved_binary="codex")
+    assert route.uses_oar is True
+    assert route.requires_security_shell is False
+
+    # Opt-in disabled keeps ordinary Codex Chat on direct app-server with explicit upstream blockers.
+    monkeypatch.delenv("LOOPX_OAR_CODEX_CHAT", raising=False)
+    default_route = select_codex_chat_backend(ordinary, resolved_binary="codex")
+    assert default_route.uses_oar is False
+    assert default_route.requires_security_shell is False
+    assert "oar_opt_in_not_enabled" in default_route.reasons
+    for blocker in OAR_CODEX_CHAT_UPSTREAM_BLOCKERS:
+        assert blocker in default_route.reasons
+
+    # Every high-isolation / native-only requirement MUST stay on direct app-server
+    # even when LOOPX_OAR_CODEX_CHAT=1 and an explicit oar_client is supplied.
+    monkeypatch.setenv("LOOPX_OAR_CODEX_CHAT", "1")
+    client = _scripted_client(tmp_path)
+    try:
+        cases = [
+            ("permissions_profile", {"permissions_profile": "workspace_only"}),
+            ("worker_identity_setpriv", {"worker_identity": object()}),
+            ("owner_git_write", {"owner_git_write": True}),
+            ("custom_codex_home", {"codex_home": tmp_path / "custom-home"}),
+            ("unsupported_sandbox", {"selected_sandbox": "danger-full-access"}),
+            ("codex_auth_transport", {"api_transport": object()}),
+            ("codex_auth_transport", {"retain_transport": True}),
+            ("provider_override", {"provider_override": "custom-provider"}),
+            ("compatibility_catalog", {"compatibility_catalog_path": tmp_path / "catalog.json"}),
+            ("host_config", {"host_config": {"service_tier": "fast"}}),
+            ("dynamic_tools", {"dynamic_tools": [{"name": "read_ctx"}]}),
+            ("review_mode", {"read_only_review": True}),
+            ("review_mode", {"metadata_review_context": {"workspace_path": str(tmp_path)}}),
+            ("review_mode", {"answer_review_context": {"workspace_path": str(tmp_path)}}),
+            ("fork_thread", {"fork_thread_id": "thread-1"}),
+            ("execution_mode", {"execution_mode": True}),
+            ("history_import", {"has_history_import": True}),
+            ("native_turn_options", {"requires_native_turn_options": True}),
+        ]
+        for expected_reason, overrides in cases:
+            req = CodexChatSecurityShellRequirements(
+                selected_sandbox=str(overrides.pop("selected_sandbox", "read-only")),
+                **overrides,  # type: ignore[arg-type]
+            )
+            isolated = select_codex_chat_backend(
+                req,
+                resolved_binary="codex",
+                oar_client=client,
+                oar_scripted_turns=[{"text": "never"}],
+            )
+            assert isolated.uses_oar is False, expected_reason
+            assert isolated.requires_security_shell is True, expected_reason
+            assert expected_reason in isolated.reasons, (expected_reason, isolated.reasons)
+
+        # OAR-backed CodexAppServerAdapter fails closed on direct app-server readback helpers.
+        adapter = CodexAppServerAdapter.start(
+            codex_bin="codex",
+            work_dir=tmp_path,
+            goal_id="goal-readback-guard",
+            objective="Guard readback",
+            oar_client=client,
+            oar_runtime_id="scripted",
+            oar_scripted_turns=[{"text": "ok"}],
+        )
+        try:
+            assert adapter.uses_oar_backend is True
+            assert adapter.completed_work_observation(
+                thread_ids=[adapter.upstream_thread_id], turn_id="turn-1"
+            ) is None
+            assert adapter.answer_review_replaceable() is False
+            with pytest.raises(CodexChatAgentError) as exc:
+                adapter.steering_delivery_readback("turn-1")
+            assert exc.value.error_code == "unsupported_configuration"
+        finally:
+            adapter.close_session()
+    finally:
+        client.shutdown()
+        client.close_transport()

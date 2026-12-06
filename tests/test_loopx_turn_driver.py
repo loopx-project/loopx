@@ -5308,7 +5308,7 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
         return exit_code, json.loads(output.getvalue())
 
     failed_code, failed = invoke([])
-    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_capacity"
+    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_overloaded"
     journal = _turn_journal(runtime)
     witness = journal["host_recovery"]
     assert isinstance(witness, dict) and witness["native_session_sha256"]

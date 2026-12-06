@@ -580,7 +580,7 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
-    output_stmt = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    output_stmt = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
     executable.write_text(
         executable.read_text().replace(
             output_stmt,
