@@ -522,9 +522,9 @@ Other host contracts are unchanged.
 ### Repeatable Codex CLI Qualification
 
 `turn run-once --host codex-cli --codex-controller-worker-preview <subdir>`
-selects an isolated source preview. Use `--execution-mode isolated-headless`,
-`--iteration-context fresh`, `--codex-sandbox workspace-write`, a finite
-`--timeout-seconds`, and the existing independent validation command. The
+selects an isolated source preview that starts with fresh sessions. Use
+`--codex-sandbox workspace-write`, a finite positive `--timeout-seconds`, and
+the existing independent validation command. The
 physical subdirectory must match the admitted Goal and Todo write scopes.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
@@ -533,7 +533,10 @@ and disables native MCP tools for the preview.
 
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
-observed roles without session IDs. It reads the most recent atomic checkpoint
+observed roles without session IDs. `codex_role_configuration` reports the
+effective host, execution mode, whether the pair started fresh or continued,
+and whether operator input was enabled at launch. Workbench reads the same
+configuration with the original Controller's native history. The CLI reads the most recent atomic checkpoint
 while execution retains the mutation lock. `--watch` also emits changes to
 `codex_role_preview.native_calls` within a phase. Each role entry exposes
 the sequence of its latest recorded call and whether its result was observed.
@@ -558,7 +561,8 @@ read-only measurement evidence for the CLI and benchmark worker. Replay and
 recovery reuse it without repricing tokens or booking usage.
 
 For a new Turn, keep the preview workspace and Codex profile and supply
-`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`.
+`--codex-controller-worker-continue-from <turn-key>`. Existing callers can still
+pass an explicit `--iteration-context` that matches the selected profile.
 The predecessor must be committed for the same Goal creation, Agent and session
 scope. Both role histories must still end at their matching native completions.
 The journal records the Worker delivery and the Controller input together
@@ -580,11 +584,13 @@ An observed executor loss closes intake for new inputs. Retrying an accepted
 input with the same operation ID and content returns its original receipt.
 
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
-`turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
-有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
+`turn run-once --host codex-cli` 入口启动新的隔离会话，需要显式 workspace-write、
+有限正数超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
-读回尝试序号与角色，省略会话 ID。执行者持有修改锁期间，查看命令可读最近一次原子提交的
+读回尝试序号与角色，省略会话 ID。`codex_role_configuration` 展示实际宿主、执行模式、
+新建或沿用角色会话，以及启动时是否开启补充消息。Workbench 在原 Controller 的原生记录中
+读回同一配置。执行者持有修改锁期间，查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
 展示最近一次已记录调用的序号和是否观察到结果。记录先于启动，结果未观测时，调用是否启动
 或仍在运行均无法从该记录确定。旧日志可以省略这些条目。每次角色调用恢复自己的会话。Core 中断后，用
@@ -599,8 +605,8 @@ input with the same operation ID and content returns its original receipt.
 从原回执读取这份测量。恢复和重放沿用快照，额度结算沿用原路径。
 
 新 Turn 沿用预览工作区和 Codex profile，并提供
-`--iteration-context resume --codex-controller-worker-continue-from <turn-key>`。
-前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
+`--codex-controller-worker-continue-from <turn-key>`。旧调用仍可显式传入与实际模式一致的
+`--iteration-context`。前驱已结算，且须匹配 Goal 原创建回执、Agent 与会话范围。两个会话末尾都须保留匹配的
 原生完成记录。日志在发送 Controller 输入前一并写下 Worker 交接和 Controller 输入的指纹。
 最终用量丢失时，已恢复的 Turn 仍可凭两份完成记录作为前驱。新 Turn 通过原工作、额度和
 范围检查后独立结算。接续时显式指定模型，用量
