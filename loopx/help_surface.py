@@ -18,6 +18,11 @@ def register_command_reference(subparsers: argparse._SubParsersAction[argparse.A
         "commands",
         help="Show grouped LoopX command reference for operators and contributors.",
     )
+    parser.add_argument(
+        "--registered",
+        action="store_true",
+        help="List every top-level command registered on the current parser.",
+    )
     add_subcommand_format(parser)
 
 
@@ -580,6 +585,20 @@ def build_command_reference_payload(*, available_commands: Collection[str] | Non
             "codex_controller_session_readback": available_commands is None or "turn" in available_commands,
         },
     }
+
+
+def render_registered_commands_markdown(payload: dict[str, Any]) -> str:
+    """List parser-registered command names, including ones the short home page omits."""
+
+    commands = payload.get("commands")
+    lines = ["# Registered commands", ""]
+    if isinstance(commands, list):
+        for name in commands:
+            text = str(name).strip()
+            if text:
+                lines.append(f"- {text}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def render_command_reference_markdown(payload: dict[str, Any]) -> str:
