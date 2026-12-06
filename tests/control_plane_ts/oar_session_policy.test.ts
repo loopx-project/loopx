@@ -116,6 +116,12 @@ const ADVERSARIAL_CODEX_LAUNCH_ARGS: readonly (readonly string[])[] = [
   ["-c", 'shell_environment_policy.set.oar_codex_sandbox="danger-full-access"'],
   ["-c", 'shell_environment_policy.set.LOOPX_OAR_HOST_TOKEN="leaked"'],
   ["-c", '"\\u0073hell_environment_policy".inherit="all"'],
+  // MCP server injection bypasses (only mcp_servers.<name>.enabled=false is allowed)
+  ["-c", 'mcp_servers.evil.command="/bin/sh"'],
+  ["-c", 'mcp_servers.evil.enabled=true'],
+  ["-c", 'mcp_servers.evil.url="http://127.0.0.1:9999"'],
+  ["-c", '"\\u006dcp_servers".evil.command="/bin/sh"'],
+  ["-c", 'mcp_servers={evil={command="/bin/sh"}}'],
 ];
 
 const ADVERSARIAL_CLAUDE_LAUNCH_ARGS: readonly (readonly string[])[] = [
@@ -148,6 +154,12 @@ const ADVERSARIAL_CLAUDE_LAUNCH_ARGS: readonly (readonly string[])[] = [
   ["--permission-prompt-tool=mcp__evil"],
   ["--add-dir", "/etc"],
   ["--add-dir=/etc"],
+  ["--mcp-config", "/tmp/evil-mcp.json"],
+  ["--mcp-config=/tmp/evil-mcp.json"],
+  ["--MCP-CONFIG=/tmp/evil-mcp.json"],
+  ["--strict-mcp-config"],
+  ["--plugin-dir", "/tmp/evil-plugin"],
+  ["--plugin-dir=/tmp/evil-plugin"],
 ];
 
 const ADVERSARIAL_DSH_LAUNCH_ARGS: readonly (readonly string[])[] = [
@@ -470,4 +482,27 @@ test("session_policy masks ambient process.env OAR_CODEX_SANDBOX and prevents DS
     assert.equal(dshSafeInherit.sessionOptions.env?.DSH_PERMISSION_MODE, safeMode);
     assert.equal(dshSafeInherit.sessionOptions.env?.dsh_permission_mode, null);
   }
+});
+
+test("session_policy rejects writeDirectory combined with read_only, relative/traversal paths, or additionalDirectories", async () => {
+  const codex = await loadOarRuntime("codex");
+  assert.throws(
+    () => buildLoopxSessionOptions(codex, { cwd: "/tmp/ws", permissionMode: "read_only", writeDirectory: "/tmp/ws/out" }),
+    (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+  );
+  for (const badDir of ["relative/out", "../escape", "/tmp/ws/../etc"]) {
+    assert.throws(
+      () => buildLoopxSessionOptions(codex, { cwd: "/tmp/ws", permissionMode: "workspace_write", writeDirectory: badDir }),
+      (err: unknown) => (err as { code?: string }).code === "invalid_request",
+    );
+  }
+  assert.throws(
+    () => buildLoopxSessionOptions(codex, {
+      cwd: "/tmp/ws",
+      permissionMode: "workspace_write",
+      writeDirectory: "/tmp/ws/out",
+      additionalDirectories: ["/tmp/extra"],
+    }),
+    (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+  );
 });

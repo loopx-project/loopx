@@ -2121,3 +2121,122 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   }
   assert.equal(child.exitCode, 0, "session_host_server must exit cleanly after oar.shutdown");
 });
+
+test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes abortGraceTimer through closeSession, serializes close/open, and preserves ring-buffered records", async (t) => {
+  const dir = await tempDir(t, "oar-hub-hardening-");
+
+  // 1. Codex resume symlink escape (/ws/escape -> outsideDir) and networkAccess:true must BOTH fail closed.
+  if (process.platform !== "win32") {
+    const { mkdirSync, symlinkSync } = await import("node:fs");
+    const ws = path.join(dir, "ws");
+    const outside = path.join(dir, "outside");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const escapeLink = path.join(ws, "escape");
+    symlinkSync(outside, escapeLink);
+
+    for (const [label, sandbox] of [
+      ["symlink-escape", { type: "workspaceWrite", writableRoots: [escapeLink], networkAccess: false }],
+      ["network-access", { type: "workspaceWrite", writableRoots: [ws], networkAccess: true }],
+    ] as const) {
+      let disposed = 0;
+      const fakeCodex = {
+        id: "codex",
+        execution: "process",
+        refusedSessionOptions: {},
+        installation: async () => ({ kind: "available", via: "bundled" }),
+        sessionCapabilities: () => ({ steer: true, images: true, mcpTransports: [] }),
+        session: async () => ({
+          id: "thread-resume-1",
+          placement: "isolated",
+          records: () => [{
+            seq: 1,
+            sessionId: "thread-resume-1",
+            kind: "response",
+            direction: "fromRuntime",
+            agentPath: [],
+            body: { type: "thread/resume", native: { sandbox } },
+          }],
+          rawEvents: () => () => {},
+          events: () => () => {},
+          status: () => ({ seq: 0, value: { kind: "idle" } }),
+          usage: () => ({ seq: 0, value: null }),
+          contextUsage: () => ({ seq: 0, value: null }),
+          model: () => ({ seq: 0, value: "gpt-5" }),
+          effort: () => ({ seq: 0, value: null }),
+          serviceTier: () => ({ seq: 0, value: null }),
+          dispose: async () => { disposed += 1; },
+        }),
+      };
+      const hub = new OarSessionHub({ runtimeResolver: async () => fakeCodex as never });
+      await assert.rejects(
+        () => hub.openSession({ runtimeId: "codex", cwd: ws, permissionMode: "workspace_write", resume: "thread-resume-1" }),
+        (err: unknown) => (err as { code?: string }).code === "oar_unsupported_session_option",
+        `assertCodexResumePermissions must reject ${label}`,
+      );
+      assert.equal(disposed, 1, `rejected resume (${label}) must dispose native session`);
+    }
+  }
+
+  // 2. abortGraceTimer routes through closeSession (clears activeSessionCount AND marks SQLite row closed).
+  const dbPath = path.join(dir, "grace.sqlite");
+  const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
+  const store = new OarSessionSqliteStore(dbPath);
+  t.after(() => store.close());
+  const hungBase = scriptedRuntime({
+    id: "scripted",
+    turn: async () => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 10_000);
+        timer.unref();
+      });
+    },
+  });
+  const hungRuntime = {
+    ...hungBase,
+    session: async (...args: Parameters<typeof hungBase.session>) => {
+      const real = await hungBase.session(...args);
+      return new Proxy(real, {
+        get(target, prop) {
+          if (prop === "abort") {
+            return async () => ({ kind: "accepted" as const, requestId: "req-grace", seq: 0, request: { id: "req-grace" } });
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+    },
+  };
+  const graceHub = new OarSessionHub({
+    runtimeResolver: async () => hungRuntime as never,
+    abortGraceMs: 30,
+    sessionStore: store,
+  });
+  t.after(() => graceHub.disposeAll());
+  await graceHub.openSession({ sessionKey: "grace-close-sess", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+  const hungPrompt = graceHub.sendPrompt({ sessionKey: "grace-close-sess", input: "hang", timeoutMs: 25 });
+  await Promise.allSettled([hungPrompt]);
+  for (let i = 0; i < 40 && graceHub.activeSessionCount > 0; i += 1) await sleep(20);
+  assert.equal(graceHub.activeSessionCount, 0, "abortGraceTimer must remove session from hub via closeSession");
+  // A subsequent closeSession awaits any in-flight disposal tracked in closingSessions.
+  const secondClose = await graceHub.closeSession("grace-close-sess");
+  assert.equal(secondClose.closed, false);
+  assert.equal(store.getSession("grace-close-sess")?.status, "closed", "abortGraceTimer must mark SQLite session closed");
+
+  // 3. Ring-buffered records keep exact buffered_records and cursor pagination past >2x maxBufferedRecords.
+  const ringRuntime = scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      for (let i = 0; i < 150; i += 1) turn.say(`chunk-${i} `);
+    },
+  });
+  const ringHub = new OarSessionHub({ runtimeResolver: async () => ringRuntime, maxBufferedRecords: 64 });
+  t.after(() => ringHub.disposeAll());
+  await ringHub.openSession({ sessionKey: "ring-sess", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+  await ringHub.sendPrompt({ sessionKey: "ring-sess", input: "emit many" });
+  const listed = ringHub.listSessions() as { sessions: Array<{ buffered_records: number }> };
+  assert.equal(listed.sessions[0]?.buffered_records, 64);
+  const page = ringHub.readRecords({ sessionKey: "ring-sess", limit: 200 });
+  assert.equal(page.records.length, 64);
+  assert.equal(page.records.at(-1)?.seq, page.last_seq);
+});
