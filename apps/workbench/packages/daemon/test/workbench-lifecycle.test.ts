@@ -4,8 +4,7 @@ import { mkdtempSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
-import { serveLifecycle } from '../src/workbench-lifecycle.js';
-import { configuredOarSessionOwner } from '../src/adapters/oar-core.js';
+import { configuredOarSessionOwner, serveLifecycle } from '../src/workbench-lifecycle.js';
 
 test('lifecycle reports the owner used by the OAR adapter and rejects incomplete or legacy Core configuration', () => {
   assert.equal(configuredOarSessionOwner({}), 'standalone');

@@ -69,7 +69,22 @@ test('managed launch keeps its Core locator across service restarts and Workbenc
   try {
     const app = workbenchBuild(dir);
     const envFile = join(dir, 'account.env');
-    writeFileSync(envFile, 'HOME=/account\nLOOPX_OAR_HOST_DIR=/other-host\nLOOPX_WORKBENCH_OAR_CORE_ENV=wrong\nLOOCHAT_OAR_CORE_ENV=wrong-legacy\n');
+    writeFileSync(
+      envFile,
+      [
+        'HOME=/account',
+        'LOOPX_OAR_HOST_DIR=/other-host',
+        'LOOPX_WORKBENCH_OAR_CORE_ENV=wrong',
+        'LOOPX_WORKBENCH_OAR_CORE_PYTHON=/other/python',
+        'LOOPX_WORKBENCH_OAR_CORE_ENTRY=/other/bridge.py',
+        'LOOCHAT_OAR_CORE_ROOT=/other/root',
+        'LOOCHAT_OAR_CORE_HOST_ENTRY=/other/host.ts',
+        'LOOCHAT_OAR_CORE_PYTHON=/other/legacy-python',
+        'LOOCHAT_OAR_CORE_ENTRY=/other/legacy-bridge.py',
+        'LOOCHAT_OAR_CORE_ENV=wrong-legacy',
+        '',
+      ].join('\n'),
+    );
     const options = { action: 'start' as const, sourceRoot: dir, pythonExecutable: '/core/bin/python', appDir: app, envFile };
     const launch = await prepareLaunch(dir, options);
     assert.equal(launch.env.HOME, '/account');
@@ -114,15 +129,128 @@ test('--with-core and the Workbench bridge resolve relative OAR storage from the
   assert.equal(readFileSync(join(dir, 'core.log'), 'utf8').trim(), host);
 });
 
-test('managed launch rejects a Python-bridge build that exports the same owner probe', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-old-bridge-'));
+test('managed launch accepts a matching Node-host build and rejects prior Python-bridge builds before spawning', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-protocol-compat-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const app = workbenchBuild(dir, `export function configuredOarSessionOwner(env) {
-    if (!env.LOOCHAT_OAR_CORE_PYTHON || !env.LOOCHAT_OAR_CORE_ENTRY) throw new Error('Core Python bridge required');
-    return 'core';
-  }`);
-  await assert.rejects(prepareLaunch(dir, { action: 'start', sourceRoot: dir, appDir: app }, true), /npm ci && npm run build/);
-  assert.equal(existsSync(join(dir, '.env')), false);
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const worker = join(root, 'loopx/control_plane/runtime/workbench_service.ts');
+
+  // (a) Matching current Node-host build passes preflight and launches with the new managed OAR env.
+  const currentDir = join(dir, 'current');
+  const currentState = join(dir, 'current-state');
+  mkdirSync(currentState, { recursive: true });
+  const currentApp = workbenchBuild(currentDir, `import { isAbsolute } from 'node:path';
+export function configuredOarSessionOwner(env = process.env) {
+  const root = env.LOOPX_WORKBENCH_OAR_CORE_ROOT ?? env.LOOCHAT_OAR_CORE_ROOT;
+  const hostEntry = env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY ?? env.LOOCHAT_OAR_CORE_HOST_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
+  const legacyPython = env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? env.LOOCHAT_OAR_CORE_PYTHON;
+  const legacyEntry = env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? env.LOOCHAT_OAR_CORE_ENTRY;
+  if (root === undefined && hostEntry === undefined && snapshot === undefined && legacyPython === undefined && legacyEntry === undefined) {
+    return 'standalone';
+  }
+  if (!root || !hostEntry || !isAbsolute(root) || !isAbsolute(hostEntry)) {
+    throw new Error('The managed OAR host requires absolute Core root and session host entry paths.');
+  }
+  const launchEnv = JSON.parse(snapshot ?? 'null');
+  if (!launchEnv || typeof launchEnv !== 'object' || Array.isArray(launchEnv) || Object.values(launchEnv).some(v => typeof v !== 'string')) {
+    throw new Error('The managed OAR host requires its Core launch environment.');
+  }
+  return 'core';
+}`);
+  const currentMarker = join(currentState, 'launched.json');
+  writeFileSync(
+    join(currentApp, 'packages/daemon/dist/index.js'),
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(currentMarker)}, JSON.stringify({
+  root: process.env.LOOPX_WORKBENCH_OAR_CORE_ROOT,
+  hostEntry: process.env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY,
+  hasEnv: typeof process.env.LOOPX_WORKBENCH_OAR_CORE_ENV === 'string',
+  legacyPython: process.env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? process.env.LOOCHAT_OAR_CORE_PYTHON ?? null,
+  legacyEntry: process.env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? process.env.LOOCHAT_OAR_CORE_ENTRY ?? null,
+}));`,
+  );
+  const currentLaunch = await prepareLaunch(currentState, { action: 'start', sourceRoot: root, appDir: currentApp }, true);
+  assert.equal(currentLaunch.env.LOOPX_WORKBENCH_OAR_CORE_ROOT, root);
+  assert.equal(currentLaunch.env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY, join(root, 'loopx/control_plane/oar/session_host_server.ts'));
+  assert.equal(existsSync(join(currentState, '.env')), true);
+  writeFileSync(
+    join(currentState, 'launch.json'),
+    JSON.stringify({ appDir: currentApp, envFile: currentLaunch.envFile, sourceRoot: root, oarHostEnv: oarHostEnvironment(process.env) }),
+  );
+  const currentRun = spawnSync(process.execPath, [worker, currentState], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(currentRun.status, 0, currentRun.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(currentMarker, 'utf8')), {
+    root,
+    hostEntry: join(root, 'loopx/control_plane/oar/session_host_server.ts'),
+    hasEnv: true,
+    legacyPython: null,
+    legacyEntry: null,
+  });
+
+  // (b) Both prior #9854 (LOOCHAT_*) and #10243 (LOOPX_WORKBENCH_*) Python-bridge builds fail preflight before spawning any child.
+  const priorLifecycles: Array<[string, string]> = [
+    ['prior-9854', `import { isAbsolute } from 'node:path';
+export function configuredOarSessionOwner(env = process.env) {
+  const python = env.LOOCHAT_OAR_CORE_PYTHON;
+  const entry = env.LOOCHAT_OAR_CORE_ENTRY;
+  const snapshot = env.LOOCHAT_OAR_CORE_ENV;
+  if (python === undefined && entry === undefined && snapshot === undefined) return 'standalone';
+  if (!python || !entry || !isAbsolute(python) || !isAbsolute(entry)) {
+    throw new Error('The managed OAR bridge requires absolute Core Python and entry paths.');
+  }
+  const launchEnv = JSON.parse(snapshot ?? 'null');
+  if (!launchEnv || typeof launchEnv !== 'object' || Array.isArray(launchEnv) || Object.values(launchEnv).some(v => typeof v !== 'string')) {
+    throw new Error('The managed OAR bridge requires its Core launch environment.');
+  }
+  return 'core';
+}`],
+    ['prior-10243', `import { isAbsolute } from 'node:path';
+export function configuredOarSessionOwner(env = process.env) {
+  const python = env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? env.LOOCHAT_OAR_CORE_PYTHON;
+  const entry = env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? env.LOOCHAT_OAR_CORE_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
+  if (python === undefined && entry === undefined && snapshot === undefined) return 'standalone';
+  if (!python || !entry || !isAbsolute(python) || !isAbsolute(entry)) {
+    throw new Error('The managed OAR bridge requires absolute Core Python and entry paths.');
+  }
+  const launchEnv = JSON.parse(snapshot ?? 'null');
+  if (!launchEnv || typeof launchEnv !== 'object' || Array.isArray(launchEnv) || Object.values(launchEnv).some(v => typeof v !== 'string')) {
+    throw new Error('The managed OAR bridge requires its Core launch environment.');
+  }
+  return 'core';
+}`],
+  ];
+
+  for (const [label, lifecycle] of priorLifecycles) {
+    const priorDir = join(dir, label);
+    const priorState = join(dir, `${label}-state`);
+    const priorApp = workbenchBuild(priorDir, lifecycle);
+    const priorMarker = join(dir, `${label}-spawned`);
+    writeFileSync(
+      join(priorApp, 'packages/daemon/dist/index.js'),
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(priorMarker)}, 'spawned');`,
+    );
+    const expectedRebuild = new RegExp(`npm ci && npm run build in ${realpathSync(priorApp).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}`);
+    await assert.rejects(prepareLaunch(priorState, { action: 'start', sourceRoot: root, appDir: priorApp }, true), expectedRebuild);
+    assert.equal(existsSync(priorState), false);
+    await assert.rejects(workbench({ action: 'start', stateDir: priorState, sourceRoot: root, appDir: priorApp }), expectedRebuild);
+    assert.equal(existsSync(priorState), false);
+    assert.equal(existsSync(priorMarker), false);
+
+    mkdirSync(priorState, { recursive: true });
+    const priorEnvFile = join(priorState, '.env');
+    writeFileSync(priorEnvFile, '');
+    writeFileSync(
+      join(priorState, 'launch.json'),
+      JSON.stringify({ appDir: priorApp, envFile: priorEnvFile, sourceRoot: root, oarHostEnv: oarHostEnvironment(process.env) }),
+    );
+    const priorRun = spawnSync(process.execPath, [worker, priorState], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(priorRun.status, 1);
+    assert.match(priorRun.stderr, expectedRebuild);
+    assert.match(readFileSync(join(priorState, 'daemon.log'), 'utf8'), expectedRebuild);
+    assert.equal(existsSync(priorMarker), false);
+  }
 });
 
 test('managed launch rejects an old lifecycle build even with a leftover newer adapter', async () => {

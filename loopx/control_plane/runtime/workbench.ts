@@ -388,7 +388,7 @@ function coreOarLaunchEnvironment(sourceRoot: string, hostEnv: NodeJS.ProcessEnv
   };
 }
 
-async function builtEntry(app: string, sourceRoot: string): Promise<string> {
+async function builtEntry(app: string, sourceRoot: string, hostEnv: NodeJS.ProcessEnv = {}): Promise<string> {
   if (!isAbsolute(sourceRoot))
     throw new Error('Managed Workbench requires the Core source location from the loopx workbench CLI.');
   const entry = join(app, 'packages/daemon/dist/index.js');
@@ -401,7 +401,7 @@ async function builtEntry(app: string, sourceRoot: string): Promise<string> {
   // leave newer adapter files in dist even when the running daemon ignores them.
   // The older Python bridge exports the same function but rejects the Node host configuration.
   const owner = await import(pathToFileURL(join(app, 'packages/daemon/dist/workbench-lifecycle.js')).href)
-    .then(lifecycle => lifecycle.configuredOarSessionOwner(coreOarLaunchEnvironment(sourceRoot, {})))
+    .then(lifecycle => lifecycle.configuredOarSessionOwner(coreOarLaunchEnvironment(sourceRoot, hostEnv)))
     .catch(() => undefined);
   if (owner !== 'core') throw new Error(rebuild);
   return entry;
@@ -421,7 +421,8 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
   const { app } = appDirectory(options, saved);
-  const entry = await builtEntry(app, options.sourceRoot);
+  const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
+  const entry = await builtEntry(app, options.sourceRoot, oarHostEnv);
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
   if (!existsSync(envFile)) {
     if (!initialize || options.envFile) throw new Error('The selected Workbench environment file does not exist.');
@@ -433,7 +434,6 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOPX_WORKBENCH_PORT || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
-  const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
   delete env.LOOPX_WORKBENCH_OAR_CORE_PYTHON;
   delete env.LOOPX_WORKBENCH_OAR_CORE_ENTRY;
   delete env.LOOCHAT_OAR_CORE_ROOT;
@@ -629,7 +629,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
   const { app, appDirPinned } = appDirectory(options, saved);
-  const entry = await builtEntry(app, options.sourceRoot);
+  const entry = await builtEntry(app, options.sourceRoot, oarHostEnvironment(options.oarHostEnv ?? process.env));
   // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const lock = join(state, 'lifecycle.lock');
