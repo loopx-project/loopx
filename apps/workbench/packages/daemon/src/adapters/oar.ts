@@ -36,6 +36,7 @@ import { agentLoginRequired, type RuntimeDiagnostic, type RuntimeUpdateDiagnosti
 import { observeNativeOarSession } from './oar-status.js';
 import {
   CoreOarHostBackend,
+  assertOarSessionOpen,
   coreOarHostConfig,
   sharedCoreOarHostClient,
   type OarManagedSession,
@@ -680,12 +681,13 @@ export class OarAdapter implements AgentAdapter {
       cwd: opts.cwd, resume: opts.resumeId, model: opts.model, effort: opts.effort,
       env: this.environment(opts.coordinationEnv), retainedBytes: 8 * 1024 * 1024,
     });
-    this.capabilities.images = session.images;
     try {
+      assertOarSessionOpen(session);
+      this.capabilities.images = session.images;
       opts.onSessionId?.(session.agentSessionId);
       return session;
     } catch (error) {
-      // A failed thread-store write leaves no manager entry to release this session.
+      // Failed opens and thread-store writes leave no manager entry to release the session.
       await session.close().catch(() => {});
       throw error;
     }

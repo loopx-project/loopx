@@ -154,6 +154,20 @@ class MultiplexSocketClient {
     });
   }
 
+  rawRequest(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const requestId = typeof payload.request_id === "string" ? payload.request_id : randomUUID();
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, { resolve, reject });
+      this.socket.write(`${JSON.stringify({ request_id: requestId, token: this.token, ...payload })}\n`);
+    });
+  }
+
+  registerPending(requestId: string): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      this.pending.set(requestId, { resolve, reject });
+    });
+  }
+
   close(): void {
     this.socket.destroy();
   }
@@ -404,4 +418,358 @@ test("session_host_server drains concurrent in-flight requests before closing on
   const cleanup = await connectClient(locator);
   await cleanup.request("oar.close_session", { session_key: sessionKey });
   cleanup.close();
+});
+
+test("multiplexed socket invariant matrix preserves oar.abort and live Workbench sessions across prompt saturation, owned closes, and early-failing keep_alive frames", {
+  timeout: 30_000,
+}, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-mux-matrix-"));
+  const { child, locator } = await startHostServer(dir);
+  const client = await connectClient(locator);
+  t.after(async () => {
+    client.close();
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const matrix = [
+    { promptCount: 0, closeCount: 0 },
+    { promptCount: 32, closeCount: 8 },
+    { promptCount: 64, closeCount: 0 },
+    { promptCount: 64, closeCount: 8 },
+    { promptCount: 64, closeCount: 16 },
+  ] as const;
+
+  const survivorOpened = await client.request("oar.open_session", {
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "unrestricted_explicit",
+    workbenchEnvironment: true,
+    env: {},
+    scriptedTurns: matrix.map((_, idx) => ({ text: `survivor-turn-${idx}` })),
+  });
+  const survivorKey = String(survivorOpened.session_key);
+
+  for (const [cellIdx, { promptCount, closeCount }] of matrix.entries()) {
+    const promptSessions = await Promise.all(
+      Array.from({ length: promptCount }, () =>
+        client.request("oar.open_session", {
+          runtimeId: "scripted",
+          cwd: dir,
+          permissionMode: "unrestricted_explicit",
+          workbenchEnvironment: true,
+          env: {},
+          scriptedTurns: [{ delayMs: 20_000, text: "slow-matrix-turn" }],
+        }),
+      ),
+    );
+    const closeSessions = await Promise.all(
+      Array.from({ length: closeCount }, () =>
+        client.request("oar.open_session", {
+          runtimeId: "scripted",
+          cwd: dir,
+          permissionMode: "unrestricted_explicit",
+          workbenchEnvironment: true,
+          env: {},
+          scriptedTurns: [{ text: "idle-owned-session" }],
+        }),
+      ),
+    );
+
+    const promptPromises = promptSessions.map(({ session_key }) =>
+      client.request("oar.prompt_stream", { session_key, input: "hold-slot" }),
+    );
+    void Promise.allSettled(promptPromises);
+
+    if (promptCount === 64) {
+      // Confirm normal slots are truly saturated before testing control-slot invariants.
+      await assert.rejects(client.request("oar.health"), { code: "oar_host_busy" });
+    }
+
+    if (promptCount === 64 && closeCount === 0) {
+      // Regression: whitespace-padded session_key and duplicate close_session must NEVER bypass
+      // budget.active infinitely (only exact owned handle detaches once).
+      const paddedTarget = await client.request("oar.open_session", {
+        runtimeId: "scripted",
+        cwd: dir,
+        permissionMode: "unrestricted_explicit",
+        workbenchEnvironment: true,
+        env: {},
+        scriptedTurns: [{ text: "padded-target" }],
+      }).catch(() => null);
+      assert.equal(paddedTarget, null, "open_session must be rejected while saturated");
+
+      // Burst 20 whitespace-padded closes against live survivorKey: none may match releasingOwnedSession,
+      // so requests beyond the 8 reserved control slots must be rejected with oar_host_busy and
+      // survivorKey must remain attached.
+      client.socket.cork();
+      const paddedBurst = Array.from({ length: 20 }, () =>
+        client.request("oar.close_session", { session_key: ` ${survivorKey} ` }),
+      );
+      client.socket.uncork();
+      const paddedSettled = await Promise.allSettled(paddedBurst);
+      const paddedBusy = paddedSettled.filter(
+        (entry) => entry.status === "rejected" && (entry.reason as { code?: string }).code === "oar_host_busy",
+      );
+      assert.ok(paddedBusy.length >= 1, "whitespace-padded close_session must not bypass reserved control budget");
+      const stillAlive = await client.request("oar.session_telemetry", {
+        session_key: survivorKey,
+        status_only: true,
+      }).catch((err: { code?: string }) => err);
+      // Telemetry is a normal method so at 64 saturation it gets oar_host_busy; confirm via duplicate exact close below.
+      assert.equal((stillAlive as { code?: string }).code, "oar_host_busy");
+
+      // Burst 20 identical exact closes for ONE owned prompt session: only the first call may bypass
+      // and detach; duplicates beyond the 8 reserved control slots must fail with oar_host_busy.
+      const dupTargetKey = String(promptSessions[0]!.session_key);
+      client.socket.cork();
+      const dupBurst = Array.from({ length: 20 }, () =>
+        client.request("oar.close_session", { session_key: dupTargetKey }),
+      );
+      client.socket.uncork();
+      const dupSettled = await Promise.allSettled(dupBurst);
+      const dupClosedTrue = dupSettled.filter(
+        (entry) => entry.status === "fulfilled" && entry.value.closed === true,
+      );
+      const dupBusy = dupSettled.filter(
+        (entry) => entry.status === "rejected" && (entry.reason as { code?: string }).code === "oar_host_busy",
+      );
+      assert.equal(dupClosedTrue.length, 1, "owned session must detach and close exactly once");
+      assert.ok(dupBusy.length >= 1, "duplicate close_session after detach must respect reserved control budget");
+
+      // Re-open 1 prompt session to restore full 64-slot saturation for the remainder of cell(64, 0).
+      await Promise.allSettled([promptPromises[0]!]);
+      const replacement = await client.request("oar.open_session", {
+        runtimeId: "scripted",
+        cwd: dir,
+        permissionMode: "unrestricted_explicit",
+        workbenchEnvironment: true,
+        env: {},
+        scriptedTurns: [{ delayMs: 20_000, text: "slow-matrix-turn-replacement" }],
+      });
+      promptSessions[0] = replacement;
+      promptPromises[0] = client.request("oar.prompt_stream", {
+        session_key: replacement.session_key,
+        input: "hold-slot",
+      });
+      void Promise.allSettled([promptPromises[0]!]);
+      await assert.rejects(client.request("oar.health"), { code: "oar_host_busy" });
+    }
+
+    const abortCount = Math.min(promptCount, 8);
+    const malformedPayloads: Array<{ payload: Record<string, unknown>; expectedCode: string }> = [
+      { payload: { method: "", params: {}, keep_alive: true }, expectedCode: "invalid_request" },
+      { payload: { method: "   ", params: {}, keep_alive: true }, expectedCode: "invalid_request" },
+      { payload: { method: 123, params: {}, keep_alive: true }, expectedCode: "invalid_request" },
+      { payload: { params: {}, keep_alive: true }, expectedCode: "invalid_request" },
+      {
+        payload: { method: "oar.no_such_method", params: {}, keep_alive: true },
+        expectedCode: promptCount === 64 ? "oar_host_busy" : "unknown_method",
+      },
+    ];
+
+    client.socket.cork();
+    const closePromises = closeSessions.map(({ session_key }) =>
+      client.request("oar.close_session", { session_key }),
+    );
+    const malformedPromises = malformedPayloads.map(({ payload }) => client.rawRequest(payload));
+    const abortPromises = promptSessions.slice(0, abortCount).map(({ session_key }) =>
+      client.request("oar.abort", { session_key }),
+    );
+    client.socket.uncork();
+
+    const [closeResults, malformedSettled, abortResults] = await Promise.all([
+      Promise.all(closePromises),
+      Promise.allSettled(malformedPromises),
+      Promise.all(abortPromises),
+    ]);
+
+    assert.ok(
+      closeResults.every((res) => res.closed === true),
+      `cell(${promptCount},${closeCount}): every owned close_session must succeed`,
+    );
+    for (let i = 0; i < malformedPayloads.length; i += 1) {
+      const outcome = malformedSettled[i]!;
+      assert.equal(outcome.status, "rejected", `cell(${promptCount},${closeCount}): malformed frame #${i} must reject`);
+      assert.equal(
+        (outcome.reason as { code?: string }).code,
+        malformedPayloads[i]!.expectedCode,
+        `cell(${promptCount},${closeCount}): malformed frame #${i} must return correlated error without closing socket`,
+      );
+    }
+    assert.ok(
+      abortResults.every((res) => (res.outcome as Record<string, unknown>).kind === "accepted"),
+      `cell(${promptCount},${closeCount}): oar.abort must never get oar_host_busy behind owned closes`,
+    );
+    for (let i = 0; i < abortCount; i += 1) {
+      assert.equal((await promptPromises[i]!).kind, "interrupted");
+    }
+
+    // Release all prompt sessions for this matrix cell.
+    if (promptSessions.length > 0) {
+      client.socket.cork();
+      const releasePrompts = promptSessions.map(({ session_key }) =>
+        client.request("oar.close_session", { session_key }),
+      );
+      client.socket.uncork();
+      assert.ok((await Promise.all(releasePrompts)).every((res) => res.closed === true));
+      await Promise.allSettled(promptPromises);
+    }
+
+    // Unrelated live Workbench session must survive every cell intact on the same socket.
+    const survivorTelemetry = await client.request("oar.session_telemetry", {
+      session_key: survivorKey,
+      status_only: true,
+    });
+    assert.equal((survivorTelemetry.status as Record<string, unknown>).kind, "idle");
+    const survivorReply = await client.request("oar.prompt_stream", {
+      sessionKey: survivorKey,
+      input: `ping-${cellIdx}`,
+    });
+    assert.equal(survivorReply.text, `survivor-turn-${cellIdx}`);
+  }
+
+  await client.request("oar.close_session", { session_key: survivorKey });
+  assert.equal((await client.request("oar.list_sessions")).active_sessions, 0);
+});
+
+function buildExactByteHealthFrame(requestId: string, token: string, targetBytes: number): string {
+  const base = JSON.stringify({
+    request_id: requestId,
+    token,
+    method: "oar.health",
+    params: { pad: "" },
+    keep_alive: true,
+  });
+  const padLen = targetBytes - Buffer.byteLength(base, "utf8");
+  assert.ok(padLen >= 0, `targetBytes ${targetBytes} smaller than base frame ${Buffer.byteLength(base, "utf8")}`);
+  const frame = JSON.stringify({
+    request_id: requestId,
+    token,
+    method: "oar.health",
+    params: { pad: "x".repeat(padLen) },
+    keep_alive: true,
+  });
+  assert.equal(Buffer.byteLength(frame, "utf8"), targetBytes);
+  return frame;
+}
+
+test("multiplexed socket framing matrix accepts unaligned multi-line valid near-8MB bursts and still rejects oversized single lines", {
+  timeout: 20_000,
+}, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-mux-frame-"));
+  const { child, locator } = await startHostServer(dir);
+  const client = await connectClient(locator);
+  t.after(async () => {
+    client.close();
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const survivorOpened = await client.request("oar.open_session", {
+    runtimeId: "scripted",
+    cwd: dir,
+    permissionMode: "unrestricted_explicit",
+    workbenchEnvironment: true,
+    env: {},
+    scriptedTurns: [{ text: "survivor-after-bursts" }],
+  });
+  const survivorKey = String(survivorOpened.session_key);
+  const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+
+  // Case 1: Unaligned 8,380,112 B frame + 16,384 B frame sharing final TCP chunk (> 8 MiB combined).
+  {
+    const id1 = randomUUID();
+    const id2 = randomUUID();
+    const frame1 = buildExactByteHealthFrame(id1, locator.token, 8_380_112);
+    const frame2 = buildExactByteHealthFrame(id2, locator.token, 16_384);
+    const p1 = client.registerPending(id1);
+    const p2 = client.registerPending(id2);
+    client.socket.write(frame1.slice(0, 8_380_000));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    client.socket.write(`${frame1.slice(8_380_000)}\n${frame2}\n`);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+  }
+
+  // Case 2: Two valid 5 MiB frames (~10 MiB combined > 8 MiB) in one burst.
+  {
+    const id1 = randomUUID();
+    const id2 = randomUUID();
+    const frame1 = buildExactByteHealthFrame(id1, locator.token, 5 * 1024 * 1024);
+    const frame2 = buildExactByteHealthFrame(id2, locator.token, 5 * 1024 * 1024);
+    const p1 = client.registerPending(id1);
+    const p2 = client.registerPending(id2);
+    client.socket.write(`${frame1}\n${frame2}\n`);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+  }
+
+  // Case 3: Valid 8,380,112 B frame + "\n" + unterminated 16 KB prefix of frame 2 in one chunk, then tail + "\n".
+  {
+    const id1 = randomUUID();
+    const id2 = randomUUID();
+    const frame1 = buildExactByteHealthFrame(id1, locator.token, 8_380_112);
+    const frame2 = buildExactByteHealthFrame(id2, locator.token, 32_768);
+    const p1 = client.registerPending(id1);
+    const p2 = client.registerPending(id2);
+    client.socket.write(`${frame1}\n${frame2.slice(0, 16_384)}`);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    client.socket.write(`${frame2.slice(16_384)}\n`);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+  }
+
+  // Case 4: Exact MAX_REQUEST_BYTES frame followed by second valid frame.
+  {
+    const id1 = randomUUID();
+    const id2 = randomUUID();
+    const frame1 = buildExactByteHealthFrame(id1, locator.token, MAX_REQUEST_BYTES);
+    const frame2 = buildExactByteHealthFrame(id2, locator.token, 16_384);
+    const p1 = client.registerPending(id1);
+    const p2 = client.registerPending(id2);
+    client.socket.write(`${frame1}\n${frame2}\n`);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+  }
+
+  // Case 5: Oversized single lines (both unterminated and newline-terminated) are still rejected with request_too_large.
+  for (const terminated of [false, true]) {
+    const oversizedReply = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = createConnection({ host: locator.host, port: locator.port });
+      sock.setEncoding("utf8");
+      let raw = "";
+      sock.on("error", reject);
+      sock.on("connect", () => {
+        const payload = terminated
+          ? `${buildExactByteHealthFrame(randomUUID(), locator.token, MAX_REQUEST_BYTES + 64)}\n`
+          : "a".repeat(MAX_REQUEST_BYTES + 64);
+        sock.write(payload);
+      });
+      sock.on("data", (chunk: string) => {
+        raw += chunk;
+      });
+      sock.on("end", () => {
+        try {
+          resolve(JSON.parse(raw.trim()) as Record<string, unknown>);
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    assert.equal(oversizedReply.ok, false);
+    assert.equal((oversizedReply.error as Record<string, unknown>).code, "request_too_large");
+  }
+
+  // Live Workbench session on the multiplexed socket survived every burst and peer rejection intact.
+  const survivorResult = await client.request("oar.prompt_stream", {
+    sessionKey: survivorKey,
+    input: "still-alive",
+  });
+  assert.equal(survivorResult.text, "survivor-after-bursts");
+  await client.request("oar.close_session", { session_key: survivorKey });
 });
