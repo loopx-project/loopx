@@ -1,0 +1,57 @@
+{
+  "repository": "loopx-project/loopx",
+  "tested_head": "57b75083b6ab5077557e934029f9dcc1e9be0cf8",
+  "comparison_base": "0b06d8a79aa0becd468d13924eef012106e2f146",
+  "scope": "Synthetic conversations and agent configuration on the built Workbench Web and daemon. No installer executed.",
+  "images": [
+    {
+      "file": "before-1440.png",
+      "width": 1440,
+      "height": 900,
+      "sha256": "46f2c5784b8a7f1a218f22f2c1cef2a0e7b5e41174f1b37155f05e398070f8fa",
+      "revision": "0b06d8a79aa0becd468d13924eef012106e2f146"
+    },
+    {
+      "file": "before-390.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "7258a9c42c99f74d2c6bd2745113c757313a74192c695c2aa7320ff4a4ca33ae",
+      "revision": "0b06d8a79aa0becd468d13924eef012106e2f146"
+    },
+    {
+      "file": "default-1440.png",
+      "width": 1440,
+      "height": 900,
+      "sha256": "b855ab92e0f6406b58df833bff1f270be5734e40f2123c7505bb1dfb41badf60",
+      "revision": "57b75083b6ab5077557e934029f9dcc1e9be0cf8"
+    },
+    {
+      "file": "default-390.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "5abdc85482d359744cd6802fb5ccc46df0d8d1a41d0ec807fded573bf65d26f6",
+      "revision": "57b75083b6ab5077557e934029f9dcc1e9be0cf8"
+    },
+    {
+      "file": "custom-1440.png",
+      "width": 1440,
+      "height": 900,
+      "sha256": "10505dd3e1f61f7d5379e734d8bc68b44610d534e86fbc4f4f763d6c3e948e90",
+      "revision": "57b75083b6ab5077557e934029f9dcc1e9be0cf8"
+    },
+    {
+      "file": "custom-390.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "67fcf4a50028b85d0db7359f30e49c8e3abf6d7d46d1389f75a10fee8708ebd4",
+      "revision": "57b75083b6ab5077557e934029f9dcc1e9be0cf8"
+    },
+    {
+      "file": "custom-prepared-390.png",
+      "width": 390,
+      "height": 844,
+      "sha256": "9a27ccf6ba8287701365e9fbcb8174e954298eb26e79b010bf2093d0398c0c01",
+      "revision": "57b75083b6ab5077557e934029f9dcc1e9be0cf8"
+    }
+  ]
+}
