@@ -2,12 +2,12 @@
 
 - **RFC status:** Accepted (upon merge)
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** Partial opt-in implementation (`default-off` deterministic `KeepRaw` / `FoldToReceipt` / `EpochReset` Stage-then-Swap, Todo semantic-unit fold, and Agent-proposed context strategy on `main`); LLM summarization (`HistorySummaryProvider`), external `HistoryViewPolicy` plugin ports (M3), multi-level summaries (M4), and default promotion remain unimplemented / deferred.
 - **Authors / owners:** Shared context presentation, Turn, continuation, and extension maintainers; maintainers claim individual implementation slices.
 - **Created:** 2026-11-09
 - **Last normative revision:** 2026-11-21
 - **Implementation baseline:** Audited [`241c991794c37627d1bf9e2fa9d83472857c4129`](https://github.com/loopx-project/loopx/commit/241c991794c37627d1bf9e2fa9d83472857c4129); the relevant current-system code was also compared with `701795db237a35b23266588abad6f21857704ccd` and is unchanged.
-- **Related contracts:** [Design discussion #8450](https://github.com/loopx-project/loopx/issues/8450), [#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391), [Controller/Executor contract][lx-controller], [T02 research program][lx-frontier], and [extension contract][lx-extensions].
+- **Related contracts:** [Design discussion #8450 (closed)](https://github.com/loopx-project/loopx/issues/8450), [#9852 P1-1 convergence](https://github.com/loopx-project/loopx/issues/9852), [#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391), [Controller/Executor contract][lx-controller], [T02 research program][lx-frontier], and [extension contract][lx-extensions].
 - **Language mirror:** [中文版 — semantic mirror](history-working-set-context-policy-v0.zh-CN.md)
 - **Design reference:** [`ranxianglei/billion-context@4be21b08ed3da8b69d1800a10a9c0b9c5a707f71`](https://github.com/ranxianglei/billion-context/tree/4be21b08ed3da8b69d1800a10a9c0b9c5a707f71). This RFC explicitly borrows its pipeline, stable original-content references, shared eligibility checks, hierarchical coverage, and cost accounting. It does not claim an existing integration or copy of the whole implementation.
 
@@ -18,7 +18,7 @@
 - Appendices contain non-normative audit boundaries, decision records, and evidence. Future dated execution records follow the [ledger contract](ledger/README.md), separately from the normative plan.
 - The English document and Chinese semantic mirror remain synchronized. Illustrative interfaces, logical fields, and state descriptions are not published APIs.
 
-The header's Accepted status takes effect when this RFC PR merges. Before merge, it remains a proposal under review. Merge accepts a bounded, claimable design basis. **Design acceptance and delivery maturity remain separate: this RFC has Proposal maturity, ships no runtime feature, and changes no default.** Implementation, live qualification, product promotion, and model experiments require their own evidence and authorization. This document does not close [#8450](https://github.com/loopx-project/loopx/issues/8450), [#4391](https://github.com/loopx-project/loopx/issues/4391), C1/C2 acceptance work, or any existing RFC. [RFC maintenance contract][lx-rfc]
+The header's Accepted status takes effect when this RFC PR merges. Before merge, it remains a proposal under review. Merge accepts a bounded, claimable design basis. **Design acceptance and delivery maturity remain separate: while opt-in (`default-off`) deterministic receipt-gated slices have landed on `main` (see [RFC index](README.md)), no default behavior has changed and LLM summarization, external plugin ports, and multi-level summaries remain unimplemented and deferred.** Implementation, live qualification, product promotion, and model experiments require their own evidence and authorization. Design discussion [#8450](https://github.com/loopx-project/loopx/issues/8450) is closed; ongoing convergence and qualification are tracked under [#9852](https://github.com/loopx-project/loopx/issues/9852) (P1-1 Track E) and [#4391](https://github.com/loopx-project/loopx/issues/4391). [RFC maintenance contract][lx-rfc]
 
 ## 1. Decision summary
 
@@ -407,9 +407,9 @@ Merge does not automatically approve these recommended implementation choices, a
 - **Baseline comparison:** Relative to earlier research at `cffb53fe`, audited `241c991` adds only three files of native-chat metadata recovery changes, without altering the listed core seams. The relevant current-system code is also unchanged at documentation base `701795db237a35b23266588abad6f21857704ccd`. A later documentation rebase does not automatically expand that audit claim.
 - **Corrected status interpretation:** `merged=true` on [#7430](https://github.com/loopx-project/loopx/pull/7430) does not override its [#8265](https://github.com/loopx-project/loopx/pull/8265) revert. At this audit, [#8266](https://github.com/loopx-project/loopx/pull/8266)/#8378 are not treated as shipped main behavior.
 - **Not executed:** This RFC's implementation, source/install tests, model experiments, paid summary calls, UI verification, deployment, or default changes. Static sources do not replace A1–A13 implementation evidence.
-- **Ownership:** [#8450](https://github.com/loopx-project/loopx/issues/8450) is the discussion and implementation-tracking entry for this design, which remains a bounded [#4391](https://github.com/loopx-project/loopx/issues/4391) T02 subproposal.
+- **Ownership:** Original design discussion [#8450](https://github.com/loopx-project/loopx/issues/8450) was closed after opt-in (`default-off`) deterministic receipt-gated slices (`#9213`, `#9503`, `#9864`, `#9947`, `#10140`, `#10210`) shipped on `main`; ongoing convergence and qualification are tracked under [#9852](https://github.com/loopx-project/loopx/issues/9852) (P1-1 Track E) and [#4391](https://github.com/loopx-project/loopx/issues/4391) T02.
 
-There is no implementation or experiment execution record for this RFC yet. When actual delivery evidence first exists, create dated entries and their Chinese mirrors under `ledger/history-working-set-context-policy-v0/`, following the [ledger contract](ledger/README.md). This appendix then maintains pointers only.
+See the [RFC index](README.md) `Delivery on main` entry for the current shipped-versus-deferred boundary (async LLM `HistorySummaryProvider`, M3 extension ports, and M4 multi-level summaries remain unimplemented and deferred). When full qualification or benchmark execution records are added, create dated entries and their Chinese mirrors under `ledger/history-working-set-context-policy-v0/`, following the [ledger contract](ledger/README.md). This appendix then maintains pointers only.
 
 ## Appendix B: Decision record (non-normative)
 

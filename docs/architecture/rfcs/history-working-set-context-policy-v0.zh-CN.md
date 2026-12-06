@@ -2,12 +2,12 @@
 
 - **RFC status:** Accepted (upon merge)
 - **替代 / 关闭：** 无
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** 部分显式启用实现（`default-off` 确定性 `KeepRaw` / `FoldToReceipt` / `EpochReset` Stage-then-Swap、Todo 语义单元折叠与 Agent 提议上下文策略已合入 `main`）；LLM 摘要器（`HistorySummaryProvider`）、外部 `HistoryViewPolicy` 插件端口（M3）、多层摘要（M4）及默认推广尚未实现且暂缓。
 - **Authors / owners:** shared context presentation / Turn / continuation / extension 维护者；具体实施切片由维护者认领。
 - **Created:** 2026-11-09
 - **Last normative revision:** 2026-11-21
 - **Implementation baseline:** 已审阅的 [`241c991794c37627d1bf9e2fa9d83472857c4129`](https://github.com/loopx-project/loopx/commit/241c991794c37627d1bf9e2fa9d83472857c4129)；相关现状代码已与 `701795db237a35b23266588abad6f21857704ccd` 比较，未发生变化。
-- **Related contracts:** [设计讨论 #8450](https://github.com/loopx-project/loopx/issues/8450)、[#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391)、[Controller/Executor 契约][lx-controller]、[T02 研究计划][lx-frontier]、[extension 契约][lx-extensions]。
+- **Related contracts:** [设计讨论 #8450（已关闭）](https://github.com/loopx-project/loopx/issues/8450)、[#9852 P1-1 架构收敛](https://github.com/loopx-project/loopx/issues/9852)、[#4391 / T02 / M1-B](https://github.com/loopx-project/loopx/issues/4391)、[Controller/Executor 契约][lx-controller]、[T02 研究计划][lx-frontier]、[extension 契约][lx-extensions]。
 - **Language mirror:** [English（语义镜像）](history-working-set-context-policy-v0.md)
 - **Design reference:** [`ranxianglei/billion-context@4be21b08ed3da8b69d1800a10a9c0b9c5a707f71`](https://github.com/ranxianglei/billion-context/tree/4be21b08ed3da8b69d1800a10a9c0b9c5a707f71)。明确借鉴其 pipeline、稳定原文引用、统一范围判定、分层 coverage 与成本计量；不主张已集成该项目或复制其全部实现。
 
@@ -18,7 +18,7 @@
 - 附录为非规范性的研究边界、决定记录与证据索引。未来有日期的执行记录按 [ledger 规范](ledger/README.md) 单独维护，不追加到规范性计划中。
 - 英文版与中文版保持语义同步；接口示意、逻辑字段和状态描述不是已发布 API。
 
-Header 中的 Accepted 在本 RFC PR 合并时生效。合并前仍是待评审提案；合并接受的是可认领的有界设计基础。**设计接受与交付成熟度分别记录：本 RFC 的 Delivery maturity 为 Proposal，未交付运行时功能，也不改变默认值。** 实现、现场资格、产品推广和模型实验分别需要对应证据与授权。本文不关闭 [#8450](https://github.com/loopx-project/loopx/issues/8450)、[#4391](https://github.com/loopx-project/loopx/issues/4391)、C1/C2 验收或任何现有 RFC。[RFC 维护规范][lx-rfc]
+Header 中的 Accepted 在本 RFC PR 合并时生效。合并前仍是待评审提案；合并接受的是可认领的有界设计基础。**设计接受与交付成熟度分别记录：虽然显式启用（`default-off`）的确定性回执门控切片已合入 `main`（见 [RFC 索引](README.md)），默认行为未改变，且 LLM 摘要器、外部插件端口与多层摘要仍未实现并暂缓。** 实现、现场资格、产品推广和模型实验分别需要对应证据与授权。设计讨论 [#8450](https://github.com/loopx-project/loopx/issues/8450) 已关闭；后续收敛与验收统一归口至 [#9852](https://github.com/loopx-project/loopx/issues/9852)（P1-1 Track E）与 [#4391](https://github.com/loopx-project/loopx/issues/4391)。[RFC 维护规范][lx-rfc]
 
 ## 1. 决策摘要
 
@@ -411,9 +411,9 @@ M1 不加入 LLM 摘要、外部 plugin loader、通用层级 store；M2 的首�
 - **基线比较：** 相对前次研究的 `cffb53fe`，已审阅的 `241c991` 仅增加 native chat metadata recovery 相关 3 文件变化，不影响本文列出的核心接入点。相关现状代码在文档基线 `701795db237a35b23266588abad6f21857704ccd` 仍未变化。文档 PR 的后续基线更新不自动扩大这项审阅声明。
 - **已修正的状态判断：** [#7430](https://github.com/loopx-project/loopx/pull/7430) 的 `merged=true` 不能忽略 [#8265](https://github.com/loopx-project/loopx/pull/8265) 的回退；在本次审阅时，[#8266](https://github.com/loopx-project/loopx/pull/8266)/#8378 均未当作 main 已交付。
 - **未执行：** 本 RFC 的代码实现、源码/安装测试、模型实验、付费摘要调用、UI 验证、部署或默认切换。静态来源不能替代 A1–A13 的实现证据。
-- **工作归属：** [#8450](https://github.com/loopx-project/loopx/issues/8450) 是本设计的讨论与实施跟踪入口；本 RFC 仍是 [#4391](https://github.com/loopx-project/loopx/issues/4391) T02 的有界子方案。
+- **工作归属：** 原始设计讨论 [#8450](https://github.com/loopx-project/loopx/issues/8450) 在显式启用（`default-off`）的确定性回执门控切片（`#9213`、`#9503`、`#9864`、`#9947`、`#10140`、`#10210`）合入 `main` 后已关闭；后续收敛与验收统一归口至 [#9852](https://github.com/loopx-project/loopx/issues/9852)（P1-1 Track E）与 [#4391](https://github.com/loopx-project/loopx/issues/4391) T02。
 
-尚无本 RFC 的实现或实验执行记录。首次有实际交付证据时，再按 [ledger 规范](ledger/README.md) 创建 `ledger/history-working-set-context-policy-v0/` 下的日期记录及中文镜像；这里仅维护指针。
+当前已落地与暂缓边界见 [RFC 索引](README.md) 的 `Delivery on main` 条目（异步 LLM `HistorySummaryProvider`、M3 插件端口与 M4 多层摘要尚未实现且暂缓）。后续补充完整验收或基准执行记录时，再按 [ledger 规范](ledger/README.md) 创建 `ledger/history-working-set-context-policy-v0/` 下的日期记录及中文镜像；这里仅维护指针。
 
 ## 附录 B：决定记录（非规范性）
 
