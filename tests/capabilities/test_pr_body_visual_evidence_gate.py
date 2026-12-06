@@ -78,6 +78,7 @@ def test_extract_pr_body_image_refs_ignores_comments_and_fenced_code_blocks() ->
         "![fenced](https://example.com/fenced.png)\n"
         "<img src=\"https://example.com/fenced-html.png\" />\n"
         "```\n"
+        "Inline code example `![inline](https://example.com/inline.png)` and `<img src=\"https://example.com/inline.png\">`.\n"
         "Text-only visual evidence note.\n"
     )
     assert extract_pr_body_image_refs(body) == []
