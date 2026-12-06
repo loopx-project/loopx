@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.quota.usage_collector import UsageRowError
 from ..control_plane.quota.usage_summary import build_usage_summary
 from ..control_plane.runtime.time import parse_timestamp
 from ..history import load_index_snapshot, load_registry
@@ -14,12 +15,20 @@ from ..paths import resolve_runtime_root
 
 
 def _observed_spend(
-    runtime_root: Path, goal_id: str, unit: str, window: str
+    runtime_root: Path, goal_id: str, unit: str, window: str,
+    agent_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Read observed spend from the existing usage read model.
+    """Read one rule's own measured spend from the existing usage read model.
 
-    An unreadable index is not zero: the caller forwards ``unreadable`` so the
-    policy can fail closed instead of admitting on a hole.
+    A rule is compared against the history it actually constrains: the Goal
+    rule over the Goal's runs, an agent rule over that agent's runs, and in the
+    rule's own 24h or 7d window. ``build_usage_summary`` owns the token and
+    cost aggregation, so a ceiling cannot disagree with the status surface.
+
+    Absent history is ``None``. A hole in it is ``partial`` so hard mode fails
+    closed instead of reading a fabricated zero: an undecodable or invalid
+    index row, an illegal usage row, an unreadable quota event, a window with
+    runs but no usage row, or a metric that was never observed.
     """
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     if not index_path.is_file():
@@ -33,27 +42,67 @@ def _observed_spend(
         )
     except (OSError, ValueError):
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
-    summary = build_usage_summary(
-        {"runs": snapshot.records},
-        parse_timestamp=parse_timestamp,
-        runtime_root=runtime_root,
-    )
-    bucket = summary.get(goal_id) if isinstance(summary.get(goal_id), dict) else summary
-    suffix = "24h" if window == "24h" else "7d"
-    if getattr(snapshot, "undecodable_count", 0):
-        return {"unit": unit, "observed": 0, "coverage": "partial"}
-    if unit == "tokens":
-        observed = int(bucket.get(f"input_tokens_{suffix}") or 0) + int(
-            bucket.get(f"output_tokens_{suffix}") or 0
+    records = [
+        # The index is already scoped by its directory; pin the Goal id so a
+        # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
+        {**record, "goal_id": record.get("goal_id") or goal_id}
+        for record in snapshot.records
+        if agent_id is None or record.get("agent_id") == agent_id
+    ]
+    partial = bool(snapshot.invalid_count)
+    try:
+        summary = build_usage_summary(
+            {"runs": records}, parse_timestamp=parse_timestamp,
+            runtime_root=runtime_root,
         )
-        coverage = "complete" if bucket.get("available", True) else "partial"
+    except (OSError, ValueError, UsageRowError):
+        # A present but illegal usage row is an unmeasured row, never zero.
+        return {"unit": unit, "observed": 0, "coverage": "partial"}
+    bucket = next(
+        (row for row in summary.get("goals") or []
+         if str(row.get("goal_id")) == goal_id),
+        None,
+    )
+    if bucket is None:
+        return {"unit": unit, "observed": 0,
+                "coverage": "partial" if partial else "complete"}
+    if partial or int(bucket.get(f"unreadable_event_count_{window}") or 0):
+        coverage = "partial"
     else:
-        cost = bucket.get(f"cost_usd_{suffix}")
-        if cost is None:
-            return {"unit": "usd", "observed": 0, "coverage": "partial"}
-        observed = float(cost)
         coverage = "complete"
-    return {"unit": unit, "observed": observed, "coverage": coverage}
+    if int(bucket.get(f"runs_{window}") or 0) == 0:
+        # Nothing ran in this scope and window, so zero spend is measured.
+        return {"unit": unit, "observed": 0, "coverage": coverage}
+    if unit == "tokens":
+        inputs = bucket.get(f"input_tokens_{window}")
+        outputs = bucket.get(f"output_tokens_{window}")
+        if inputs is None and outputs is None:
+            # Runs exist but none carries a usage row: spend is unknown.
+            return {"unit": unit, "observed": 0, "coverage": "partial"}
+        return {"unit": unit, "observed": int(inputs or 0) + int(outputs or 0),
+                "coverage": coverage}
+    cost = bucket.get(f"cost_usd_{window}")
+    if cost is None:
+        # No priced run in the window: there is no upper bound to compare.
+        return {"unit": unit, "observed": 0, "coverage": "partial"}
+    return {"unit": unit, "observed": float(cost), "coverage": coverage}
+
+
+def _observed_for_rules(
+    runtime_root: Path, goal_id: str, rules: list[dict[str, Any]],
+) -> dict[str, dict[str, Any] | None]:
+    """One observation per applicable rule scope, keyed by ``agent_id ?? ""``."""
+    observations: dict[str, dict[str, Any] | None] = {}
+    for rule in rules:
+        agent_id = rule.get("agent_id")
+        key = str(agent_id) if agent_id is not None else ""
+        if key in observations:
+            continue
+        observations[key] = _observed_spend(
+            runtime_root, goal_id, str(rule.get("unit")), str(rule.get("window")),
+            agent_id=str(agent_id) if agent_id is not None else None,
+        )
+    return observations
 
 
 def _render_spend_ceiling(result: dict[str, Any]) -> str:
@@ -165,6 +214,11 @@ def register_spend_ceiling_command(subparsers: Any, add_format: Any) -> None:
         type=float,
         help="Executable same-unit bound for this launch; hard mode requires it.",
     )
+    p.add_argument(
+        "--launch-bound-unit",
+        choices=["tokens", "usd"],
+        help="Unit of --launch-bound-amount; defaults to the observed unit.",
+    )
     p.add_argument("--launch-bound-source", help="Who enforces the bound.")
     p.add_argument("--launch-bound-readback-id", help="Readback proving the bound was applied.")
 
@@ -209,7 +263,10 @@ def handle_spend_ceiling_command(
             operation = operation_flag
         elif operation_flag in {"preview", "admit"}:
             if configuring or args.execute:
-                raise ValueError("--preview does not write; do not combine it with configuration flags")
+                raise ValueError(
+                    f"--{args.admit and 'admit' or 'preview'} does not configure policy; "
+                    "drop the configuration flags"
+                )
             if (args.observed_amount is None) != (args.observed_unit is None):
                 raise ValueError("--observed-amount and --observed-unit go together")
             if args.admit and args.request_id is None:
@@ -267,10 +324,13 @@ def handle_spend_ceiling_command(
         elif operation in {"preview", "admit"}:
             rule_unit: str | None = None
             if args.observed_amount is not None:
-                payload["observed"] = {
-                    "unit": args.observed_unit,
-                    "observed": args.observed_amount,
-                    "coverage": args.coverage or "complete",
+                # An explicit amount describes the caller's own scope only.
+                payload["observations"] = {
+                    args.agent_id or "": {
+                        "unit": args.observed_unit,
+                        "observed": args.observed_amount,
+                        "coverage": args.coverage or "complete",
+                    }
                 }
             else:
                 readback = effect_runtime_result(
@@ -279,15 +339,15 @@ def handle_spend_ceiling_command(
                      "agent_id": args.agent_id, "operation": "read"},
                     retry_safe=True,
                 )
-                rule = readback.get("rule") or {}
-                if rule:
-                    rule_unit = str(rule.get("unit"))
-                    payload["observed"] = _observed_spend(
-                        root, args.goal_id, rule_unit, str(rule.get("window"))
+                rules = readback.get("contributing_rules") or []
+                if rules:
+                    rule_unit = str(rules[0].get("unit"))
+                    payload["observations"] = _observed_for_rules(
+                        root, args.goal_id, rules
                     )
             if args.launch_bound_amount is not None:
                 payload["launch_bound"] = {
-                    "unit": args.observed_unit or rule_unit,
+                    "unit": args.launch_bound_unit or args.observed_unit or rule_unit,
                     "amount": args.launch_bound_amount,
                     "source": args.launch_bound_source,
                     "readback_id": args.launch_bound_readback_id,
