@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 export function coordinationFixture(text) {
   const body = text.split(/<loopx-context kind="(?:coordination(?:-note)?|team)">|<loochat-(?:coordination(?:-note)?|team)>/)[0].trim();
   if (text.includes('<loopx-context kind="team">') || text.includes('<loochat-team>')) {
-    if (body.endsWith('TEAM_ENV')) return `loochat-ready:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)}`;
+    if (body.endsWith('TEAM_ENV')) return `loochat-ready:${Boolean(process.env.LOOPX_WORKBENCH_TEAM_SOCKET && process.env.LOOPX_WORKBENCH_TEAM_KEY)}`;
     if (body.endsWith('TEAM_FINISH')) return 'Task finished after continuation.';
     if (body.endsWith('TEAM_STOP')) return '@dev slow\n@reviewer TEAM_MULTI_REVIEW';
     if (body.endsWith('TEAM_SHORT')) return '@dev TEAM_SHORT_WORK';
@@ -41,10 +41,10 @@ export function coordinationFixture(text) {
   if (body.endsWith('LOOCHAT_PROGRESS_WORK')) return '第一阶段已提交，等 CI。\n\n[进度] 进行中：等 CI 结果';
   if (body.endsWith('LOOCHAT_PROGRESS_DONE')) return '做完了，结论如下。\n\n[进度] 待验收：可以验收';
   if (body.endsWith('LOOCHAT_PROGRESS_ASK')) return '卡住了，要人决定。\n\n[进度] 需要你：重试还是跳过';
-  if (body === 'LOOCHAT_ENV' || body.endsWith('\nLOOCHAT_ENV')) return `loochat-ready:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)};cwd:${process.cwd()}`;
+  if (body === 'LOOCHAT_ENV' || body.endsWith('\nLOOCHAT_ENV')) return `loochat-ready:${Boolean(process.env.LOOPX_WORKBENCH_TEAM_SOCKET && process.env.LOOPX_WORKBENCH_TEAM_KEY)};cwd:${process.cwd()}`;
   if (body === 'LOOCHAT_HANDOVER_ENV' || body.startsWith('LOOCHAT_HANDOVER_ENV\n')) {
-    const ready = Boolean(process.env.LOOCHAT_HANDOVER_SOCKET && process.env.LOOCHAT_HANDOVER_KEY);
-    return `handover-ready:${ready};collaboration:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)};${ready ? execFileSync('loopx-context', ['handover'], { encoding: 'utf8' }).trim() : ''}`;
+    const ready = Boolean(process.env.LOOPX_WORKBENCH_HANDOVER_SOCKET && process.env.LOOPX_WORKBENCH_HANDOVER_KEY);
+    return `handover-ready:${ready};collaboration:${Boolean(process.env.LOOPX_WORKBENCH_TEAM_SOCKET && process.env.LOOPX_WORKBENCH_TEAM_KEY)};${ready ? execFileSync('loopx-context', ['handover'], { encoding: 'utf8' }).trim() : ''}`;
   }
   const command = /LOOCHAT_COMMAND:([A-Za-z0-9+/=]+)/.exec(body);
   if (command && !body.startsWith('[协作消息')) {

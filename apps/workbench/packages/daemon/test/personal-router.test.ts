@@ -471,7 +471,7 @@ test('a replaced conversation still running is left to finish, and archived once
 test('loochat ask says the text to the Router and prints its reply once the turn ends', async () => {
   const h = await setup(); try {
     const ask = (args: string[], input: string) => new Promise<any>((done, fail) => {
-      const child = execFile(process.execPath, [resolve('bin/loopx-context'), 'ask', ...args], { env:{ ...process.env, LOOCHAT_URL:h.base, LOOCHAT_TOKEN:'router-test' } },
+      const child = execFile(process.execPath, [resolve('bin/loopx-context'), 'ask', ...args], { env:{ ...process.env, LOOPX_WORKBENCH_URL:h.base, LOOPX_WORKBENCH_TOKEN:'router-test' } },
         (error, stdout, stderr) => error ? fail(new Error(stderr || error.message)) : done(JSON.parse(stdout)));
       child.stdin!.end(input);
     });
@@ -672,7 +672,7 @@ test('plan HTTP and fixture CLI agree; invalid range and authentication have exp
     await assert.rejects(h.manager.personal.command(other.id, { op: 'plan' }), /assistant/);
     const env = h.manager.personal.environment(threadId)!;
     const run = (args: string[], input = '') => new Promise<string>((resolve, reject) => {
-      const child = execFile(process.execPath, [join(env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], { env: { ...process.env, ...env }, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
+      const child = execFile(process.execPath, [join(env.LOOPX_WORKBENCH_BIN_DIR, 'loopx-context'), ...args], { env: { ...process.env, ...env }, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
       child.stdin!.end(input);
     });
     const todo = JSON.parse(await run(['todo', 'add', '--owner', 'me', '--text-file', '-', '--horizon', 'week'], 'Weekly goal'));

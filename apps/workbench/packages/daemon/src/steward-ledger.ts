@@ -520,9 +520,9 @@ export class StewardLedgerService {
       this.mainTokens.set(threadId, entry);
     }
     return {
-      LOOCHAT_MAIN_SOCKET: this.socketPath,
-      LOOCHAT_MAIN_TOKEN: entry.token,
-      LOOCHAT_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin'),
+      LOOPX_WORKBENCH_MAIN_SOCKET: this.socketPath,
+      LOOPX_WORKBENCH_MAIN_TOKEN: entry.token,
+      LOOPX_WORKBENCH_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin'),
     };
   }
 

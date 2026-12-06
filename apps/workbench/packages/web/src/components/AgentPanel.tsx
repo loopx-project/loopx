@@ -126,13 +126,13 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
   }, []);
   useEffect(() => {
     if (!phone) return;
-    history.pushState({ loochatAgents: true }, '');
+    history.pushState({ loopxAgents: true }, '');
     const pop = () => {
-      if (latest.current.memberId) { setMemberId(null); history.pushState({ loochatAgents: true }, ''); }
+      if (latest.current.memberId) { setMemberId(null); history.pushState({ loopxAgents: true }, ''); }
       else latest.current.onClose();
     };
     window.addEventListener('popstate', pop);
-    return () => { window.removeEventListener('popstate', pop); if (history.state?.loochatAgents) history.back(); };
+    return () => { window.removeEventListener('popstate', pop); if (history.state?.loopxAgents) history.back(); };
   }, [phone]);
   const historyCursor = useRef<number | null>(null);
   const olderRequest = useRef<object | null>(null);

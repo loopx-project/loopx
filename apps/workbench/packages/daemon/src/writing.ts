@@ -29,10 +29,10 @@ export interface WritingState {
 export const WRITING_DIR = 'writing';
 /**
  * The person's own notes, kept across projects and agents: what reviews distil, which they confirm
- * and may edit. Not an agent's memory: plain Markdown the person owns. `LOOCHAT_NOTES_DIR` moves it.
+ * and may edit. Not an agent's memory: plain Markdown the person owns. `LOOPX_WORKBENCH_NOTES_DIR` moves it.
  */
 export function notesDir(): string {
-  return process.env.LOOCHAT_NOTES_DIR || join(homeDirectory(), 'notes');
+  return process.env.LOOPX_WORKBENCH_NOTES_DIR || process.env.LOOCHAT_NOTES_DIR || join(homeDirectory(), 'notes');
 }
 
 /** Writing habits: read before writing, grown by 复盘. */

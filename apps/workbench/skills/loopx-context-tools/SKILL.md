@@ -3,7 +3,7 @@ name: loopx-context-tools
 description: 需要借用其他 Agent 的能力时，通过 LoopX CLI 按需发现、调用和读取结果。支持生图、搜索、网页读取，以及由 Codex 操作 LoopX 独立浏览器的 Computer use。
 ---
 
-使用 `loopx-context`；找不到命令时使用 `"$LOOCHAT_BIN_DIR/loopx-context"`。只加载当前需要的能力：
+使用 `loopx-context`；找不到命令时使用 `"$LOOPX_WORKBENCH_BIN_DIR/loopx-context"`。只加载当前需要的能力：
 
 1. `loopx-context tools search "生图"`、`loopx-context tools search "搜索"`、`loopx-context tools search "网页"` 或 `loopx-context tools search "computer"` 获取简短能力列表。
 2. `loopx-context tools describe TOOL` 获取选中能力的参数与 `resultKind`。`unverified` 表示 CLI 可用，尚不能保证账号能执行此工具；`unavailable` 时先阅读 `reason`，不要尝试调用。

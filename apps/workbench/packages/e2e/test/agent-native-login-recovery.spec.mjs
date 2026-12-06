@@ -27,7 +27,7 @@ if (process.argv.includes('login')) {
 }
 await import(${JSON.stringify(fixture.href)});
 `, { mode: 0o755 });
-    const daemon = await startDaemon({ LOOCHAT_TERM_SHELL: '/bin/sh', LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id, adapter, label,
+    const daemon = await startDaemon({ LOOPX_WORKBENCH_TERM_SHELL: '/bin/sh', LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id, adapter, label,
       command: adapter === 'codex' ? [cli] : [process.execPath, fileURLToPath(fixture)],
       env: { CODEX_HOME: home, FAKE_LOGIN_FILE: marker, FAKE_ACP_FLAVOR: 'dsh', ...(adapter === 'pi' ? { FAKE_PI_EMPTY_MODELS: '1' } : {}) } }] }) });
     let browser;
@@ -43,9 +43,9 @@ await import(${JSON.stringify(fixture.href)});
       await page.locator('.composer textarea').last().fill('Keep this draft while signing in');
       assert.equal(await page.locator('.banner').count(), 0);
       assert.deepEqual(starts, []);
-      if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-        mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-        await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `recovery-${adapter}-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
+      if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+        mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+        await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `recovery-${adapter}-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
       }
       if (adapter === 'codex') {
         const login = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === `/api/agents/${id}/login-terminal`);

@@ -14,7 +14,7 @@ loopx-context jobs get|wait|cancel JOB [--timeout SECONDS] [--json]
 loopx-context jobs fetch JOB ARTIFACT_ID_OR_NAME --output FILE [--json]
 loopx-context browser [AGENT_BROWSER_ARGS...]   (see: loopx-context tools describe loopx/browser)
 Inside LoopX, thread-scoped credentials are provided automatically.
-Outside LoopX, set LOOCHAT_URL and LOOCHAT_TOKEN. Output is JSON; fetch never overwrites a file.`;
+Outside LoopX, set LOOPX_WORKBENCH_URL and LOOPX_WORKBENCH_TOKEN. Output is JSON; fetch never overwrites a file.`;
 
 function responseError(text, status) {
   try {
@@ -25,8 +25,8 @@ function responseError(text, status) {
 }
 
 export async function transport(path, body, binary = false, personal = false, socketOnly = false) {
-  const socketPath = personal ? process.env.LOOCHAT_TODO_SOCKET : process.env.LOOCHAT_TOOLS_SOCKET;
-  const key = personal ? process.env.LOOCHAT_TODO_KEY : process.env.LOOCHAT_TOOLS_KEY;
+  const socketPath = personal ? process.env.LOOPX_WORKBENCH_TODO_SOCKET : process.env.LOOPX_WORKBENCH_TOOLS_SOCKET;
+  const key = personal ? process.env.LOOPX_WORKBENCH_TODO_KEY : process.env.LOOPX_WORKBENCH_TOOLS_KEY;
   if (socketPath || key) {
     if (!socketPath || !key) throw new Error('Incomplete LoopX tool credentials; start a new LoopX session.');
     return new Promise((resolve, reject) => {
@@ -55,9 +55,9 @@ export async function transport(path, body, binary = false, personal = false, so
   }
   if (personal) throw new Error('Personal commands require a new thread in the personal directory; see loopx-context todo --help.');
   if (socketOnly) throw new Error('Signal commands require thread-scoped LoopX socket credentials; start a new LoopX session.');
-  const base = process.env.LOOCHAT_URL;
-  const token = process.env.LOOCHAT_TOKEN;
-  if (!base || !token) throw new Error('Run inside a new LoopX agent session, or set LOOCHAT_URL and LOOCHAT_TOKEN.');
+  const base = process.env.LOOPX_WORKBENCH_URL;
+  const token = process.env.LOOPX_WORKBENCH_TOKEN;
+  if (!base || !token) throw new Error('Run inside a new LoopX agent session, or set LOOPX_WORKBENCH_URL and LOOPX_WORKBENCH_TOKEN.');
   const apiPath = path === '/command' ? '/api/tools/command' : path.replace('/artifacts/', '/api/tool-artifacts/');
   const res = await fetch(new URL(apiPath, base), {
     method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -74,7 +74,7 @@ export async function transport(path, body, binary = false, personal = false, so
 export async function browserMain(args) {
   const browser = await transport('/command', { op: 'browser.ensure' });
   if (!args.length) { console.log(JSON.stringify(browser)); return 0; }
-  const executable = process.env.LOOCHAT_AGENT_BROWSER || browser.agentBrowser || 'agent-browser';
+  const executable = process.env.LOOPX_WORKBENCH_AGENT_BROWSER || browser.agentBrowser || 'agent-browser';
   const env = { ...process.env, AGENT_BROWSER_CDP: String(browser.port) };
   // Page text is marked as untrusted data, and the helper daemon does not linger once unused.
   env.AGENT_BROWSER_CONTENT_BOUNDARIES ??= '1';
@@ -83,7 +83,7 @@ export async function browserMain(args) {
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { stdio: 'inherit', env });
     child.on('error', err => reject(err.code === 'ENOENT'
-      ? new Error('这台机器还没装 agent-browser。先告诉用户，征得同意后运行 npm install -g agent-browser（约 115 MB），装好即可使用，不用重启 LoopX；也可以设置 LOOCHAT_AGENT_BROWSER 指向已有的可执行文件。') : err));
+      ? new Error('这台机器还没装 agent-browser。先告诉用户，征得同意后运行 npm install -g agent-browser（约 115 MB），装好即可使用，不用重启 LoopX；也可以设置 LOOPX_WORKBENCH_AGENT_BROWSER 指向已有的可执行文件。') : err));
     child.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)));
   });
 }
@@ -146,7 +146,7 @@ export async function toolsMain(args) {
 
 export async function notifyMain(args) {
   if (args.length !== 2 || args[0] !== '--text-file' || !args[1]) throw new Error('Use loopx-context notify --text-file FILE|-');
-  if (!process.env.LOOCHAT_TOOLS_SOCKET || !process.env.LOOCHAT_TOOLS_KEY) throw new Error('notify requires thread-scoped credentials');
+  if (!process.env.LOOPX_WORKBENCH_TOOLS_SOCKET || !process.env.LOOPX_WORKBENCH_TOOLS_KEY) throw new Error('notify requires thread-scoped credentials');
   const text = readFileSync(args[1] === '-' ? 0 : args[1], 'utf8');
   console.log(JSON.stringify(await transport('/command', { op: 'notify', text })));
 }

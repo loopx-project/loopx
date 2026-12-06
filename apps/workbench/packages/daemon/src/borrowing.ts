@@ -32,7 +32,7 @@ const BROWSER_USAGE = [
   '遇到登录、验证码或二次验证：停下来，请用户在 LoopX 的「桌面」里处理，完成后重新 snapshot。',
   '不要读取浏览器配置目录或 Cookie 文件，不要关闭浏览器。',
 ];
-const AGENT_BROWSER_MISSING = '这台机器还没装 agent-browser。先告诉用户，征得同意后运行 npm install -g agent-browser（约 115 MB），装好即可使用，不用重启 LoopX；也可以设置 LOOCHAT_AGENT_BROWSER 指向已有的可执行文件。';
+const AGENT_BROWSER_MISSING = '这台机器还没装 agent-browser。先告诉用户，征得同意后运行 npm install -g agent-browser（约 115 MB），装好即可使用，不用重启 LoopX；也可以设置 LOOPX_WORKBENCH_AGENT_BROWSER 指向已有的可执行文件。';
 const active = (job: ToolJob) => job.state === 'queued' || job.state === 'running';
 const message = (err: unknown) => err instanceof Error ? err.message : String(err);
 
@@ -73,8 +73,8 @@ export class BorrowingService {
     if (this.byThread.has(threadId)) return undefined;
     let key = this.credentials.get(threadId);
     if (!key) { key = randomUUID(); this.credentials.set(threadId, key); }
-    return { LOOCHAT_TOOLS_SOCKET: this.socket, LOOCHAT_TOOLS_KEY: key,
-      LOOCHAT_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
+    return { LOOPX_WORKBENCH_TOOLS_SOCKET: this.socket, LOOPX_WORKBENCH_TOOLS_KEY: key,
+      LOOPX_WORKBENCH_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
 
   toolForThread(threadId: string): string | undefined {

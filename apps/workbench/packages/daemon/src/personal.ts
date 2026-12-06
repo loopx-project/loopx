@@ -23,8 +23,11 @@ import type { ThreadManager } from './threads.js';
 import { SummaryService } from './summary.js';
 
 // Keep the default location in one place so its final component can change independently.
-// `~/.loochat/personal`, or `~/.limi/personal` where only the directory from before the rename exists.
-const personalDirectory = () => [basename(homeDirectory(realpathSync(homedir()))), 'personal'];
+// `~/.loopx/workbench/personal`, or legacy `~/.loopx/loochat/personal` / `~/.calli/personal` / `~/.limi/personal`.
+const personalDirectory = () => {
+  const home = realpathSync(homedir());
+  return [...relative(home, homeDirectory(home)).split(sep).filter(Boolean), 'personal'];
+};
 export function defaultPersonalDirectory(): string {
   let path = realpathSync(homedir());
   for (const part of personalDirectory()) {
@@ -301,7 +304,7 @@ export class PersonalService {
     if (!this.socket || !this.allowed(threadId)) return undefined;
     let key = this.credentials.get(threadId);
     if (!key) { key = randomUUID(); this.credentials.set(threadId, key); }
-    return { LOOCHAT_TODO_SOCKET: this.socket, LOOCHAT_TODO_KEY: key, LOOCHAT_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
+    return { LOOPX_WORKBENCH_TODO_SOCKET: this.socket, LOOPX_WORKBENCH_TODO_KEY: key, LOOPX_WORKBENCH_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
   caller(key: string): string {
     for (const [id, secret] of this.credentials) if (key === secret) { this.require(id); return id; }

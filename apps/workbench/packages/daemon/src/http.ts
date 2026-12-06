@@ -21,7 +21,7 @@ import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
 import {
   PREVIEW_COOKIE,
-  LEGACY_PREVIEW_COOKIE,
+  LEGACY_PREVIEW_COOKIES,
   REPORT_PREVIEW_CSP,
   checkGrant,
   cookieValue,
@@ -450,7 +450,8 @@ export function createHttpServer(deps: HttpDeps): Server {
       checkGrant(
         token,
         reportPreviewScope(goalId, todoId),
-        cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE),
+        cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+          ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
       );
       const targetCore = deps.coreUrl ?? deps.loopx?.coreEndpoint ?? coreUrl();
       let payload: unknown;
@@ -692,7 +693,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       // Separate browser ownership from the shared Hub bearer. Never accept it from a URL or body.
       // Pages loaded before the rename to LoopX still send the old header.
-      const ownerId = req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
+      const ownerId = req.headers['x-loopx-voice-owner'] ?? req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
       if (typeof ownerId !== 'string' || !/^[a-zA-Z0-9_-]{20,128}$/.test(ownerId)) {
         throw new HttpError(400, 'voice_owner_required');
       }
@@ -2103,7 +2104,12 @@ export function createHttpServer(deps: HttpDeps): Server {
             }
           })
           .join('/');
-        checkGrant(token, threadId, cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE));
+        checkGrant(
+          token,
+          threadId,
+          cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+            ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
+        );
         const { real } = manager.threadFile(threadId, rel);
         const file = readPreviewFile(real);
         let body = file.body;

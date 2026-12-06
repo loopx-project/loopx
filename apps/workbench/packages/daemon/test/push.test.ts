@@ -26,7 +26,7 @@ async function setup(options: { executable?: string; timeoutMs?: number } = {}) 
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   let now = Date.now();
   const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1, ...options,
-    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOCHAT_TOKEN: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
+    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOPX_WORKBENCH_TOKEN: 'secret', LOOPX_WORKBENCH_TOOLS_KEY: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
   const service = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
   const socket = borrowingServer(service); await listenPrivate(socket, service.socket);
   const server = createHttpServer({ manager, push, token: 'test', version: 'test', webDir: null });
@@ -113,7 +113,7 @@ test('real notify CLI authenticates its own thread, enforces Unicode length, acc
   const h = await setup(); try {
     const file = join(h.dir, 'notice'); writeFileSync(file, 'hello'); await h.cli(['notify', '--text-file', file]);
     assert.equal(h.store.getThread(h.thread.id)?.unread, true); assert.equal(h.store.listEventsOfType(h.thread.id, 'agent.notice')[0].data.text, 'hello');
-    await assert.rejects(h.cli(['notify', '--text-file', file], { LOOCHAT_TOOLS_KEY: 'wrong' }), /credentials/);
+    await assert.rejects(h.cli(['notify', '--text-file', file], { LOOPX_WORKBENCH_TOOLS_KEY: 'wrong' }), /credentials/);
     const fromStdin = await new Promise<string>((resolveInput, reject) => {
       const child = execFile(process.execPath, [resolve('bin/loopx-context'), 'notify', '--text-file', '-'], { env: { ...process.env, ...h.service.environment(h.thread.id) } }, (error, stdout) => error ? reject(error) : resolveInput(stdout));
       child.stdin!.end('stdin notice');

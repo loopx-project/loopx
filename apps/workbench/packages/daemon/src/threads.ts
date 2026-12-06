@@ -482,7 +482,7 @@ export class ThreadManager {
   /** The LoopX Goal adapter, when one is attached: a thread it binds is a Goal conversation, every other is ordinary. */
   loopx: LoopxHooks | null = null;
   /** What the last local-session scan knows of a native session: where it came from, and its Goal. */
-  /** Directories whose sessions are not offered for import (`LOOCHAT_HIDDEN_SESSION_DIRS`). */
+  /** Directories whose sessions are not offered for import (`LOOPX_WORKBENCH_HIDDEN_SESSION_DIRS`). */
   hiddenSessionDirs: string[] = [];
   sessionIndex: ((sessionId: string) => { origin?: 'app' | 'cli' | null; loopx?: import('./session-enrich.js').SessionLoopx } | undefined) | null = null;
 

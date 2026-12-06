@@ -72,7 +72,7 @@ export function handoverBrief(info: {
   return [
     '# 接手',
     '',
-    `你接手 ${info.from} 在 hub 对话 ${info.threadId} 里的任务，看不到原对话。需要时自己读（找不到 loopx-context 就用 "$LOOCHAT_BIN_DIR/loopx-context"）：`,
+    `你接手 ${info.from} 在 hub 对话 ${info.threadId} 里的任务，看不到原对话。需要时自己读（找不到 loopx-context 就用 "$LOOPX_WORKBENCH_BIN_DIR/loopx-context"）：`,
     `- \`loopx-context history ${info.threadId} --turns 6\`：按轮读成对问答和工具调用`,
     '',
     `工作目录 ${place}。沿用它和未提交的改动，先用 git status、git diff 对齐现状再继续。`,

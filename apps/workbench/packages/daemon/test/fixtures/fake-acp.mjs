@@ -514,7 +514,7 @@ rl.on('line', (line) => {
         return;
       }
       if (text.split('\n')[0] === 'borrow-image') {
-        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], {
+        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], {
           input: JSON.stringify({ prompt: 'a paper fox' }), encoding: 'utf8',
         }));
         const tool = cli('tools', 'search', '生图')[0];
@@ -526,7 +526,7 @@ rl.on('line', (line) => {
       const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
       if (mainDispatchMatch) {
         const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
-        const binDir = process.env.LOOCHAT_BIN_DIR;
+        const binDir = process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR;
         const cliArgs = [
           join(binDir || '', 'loopx-context'),
           'main-dispatch',

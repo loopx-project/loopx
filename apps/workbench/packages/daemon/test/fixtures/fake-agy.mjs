@@ -11,7 +11,7 @@ const args = process.argv.slice(2);
 
 if (args[0] === 'acp' && args[1] === '--login') {
   const directory = join(process.env.HOME, '.gemini', 'antigravity-cli');
-  if (process.env.LOOCHAT_AGY_HOME !== directory || process.env.ANTIGRAVITY_REMOTE_OOB_AUTH !== '1') process.exit(2);
+  if ((process.env.LOOPX_WORKBENCH_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME) !== directory || process.env.ANTIGRAVITY_REMOTE_OOB_AUTH !== '1') process.exit(2);
   // Ignore unrelated links and wait for a complete authorization URL across output chunks.
   process.stdout.write('https://accounts.google.com.evil.invalid/o/oauth2/auth\nhttps://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fevil.invalid\n');
   process.stdout.write('Open this link in a browser to log in with Google:\nhttps://accounts.google.com/o/oauth2/');
@@ -31,7 +31,7 @@ if (args[0] === 'acp' && args[1] === '--login') {
 
 if (process.env.FAKE_AGY_ACCOUNT_CHECK === '1') {
   const directory = join(process.env.HOME, '.gemini', 'antigravity-cli');
-  if (directory !== process.env.LOOCHAT_AGY_HOME || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY ||
+  if (directory !== (process.env.LOOPX_WORKBENCH_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME) || process.env.GOOGLE_API_KEY || process.env.GEMINI_API_KEY ||
       process.env.GOOGLE_APPLICATION_CREDENTIALS || !existsSync(join(directory, 'antigravity-oauth-token'))) process.exit(2);
 }
 
@@ -134,7 +134,7 @@ const info = () => ({ sessionId: conversation, configOptions: config(), modes: {
   availableModes: ['default', 'accept-edits', 'auto', 'plan'].map(id => ({ id, name: id })) } });
 
 const ensureConversationDb = id => {
-  const home = process.env.LOOCHAT_AGY_HOME;
+  const home = process.env.LOOPX_WORKBENCH_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME;
   if (!home || !id || id === 'unforkable' || !/^[a-z0-9_-]{1,128}$/i.test(id)) return;
   const dir = join(home, 'conversations');
   const dbPath = join(dir, `${id}.db`);

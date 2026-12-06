@@ -2634,8 +2634,8 @@ html.list-open body {
 }
 
 /* A noted passage in the conversation, while its note waits in the box. */
-::highlight(loochat-note),
-::highlight(loochat-note-pending) {
+::highlight(loopx-note),
+::highlight(loopx-note-pending) {
   background-color: color-mix(in srgb, var(--positive) 22%, transparent);
 }
 

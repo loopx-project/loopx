@@ -6,11 +6,11 @@ import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
  * `/api/loopx/<core path>` is forwarded to the LoopX core service (the Python chat server), which
- * keeps owning goals, todos, acceptance, the steward and the status projection. loochat adds its own
+ * keeps owning goals, todos, acceptance, the steward and the status projection. Workbench adds its own
  * auth in front and nothing else: the page talks to one origin, and the core stays on loopback.
  *
  * Only the core's own namespaces are forwarded (`/status.json`, `/healthz`, `/api/...`, and the
- * unified status-surface routes); anything else under `/api/loopx/` belongs to loochat's own routes.
+ * unified status-surface routes); anything else under `/api/loopx/` belongs to Workbench's own routes.
  */
 export const CORE_URL_DEFAULT = 'http://127.0.0.1:8767';
 const PREFIX = '/api/loopx';
@@ -25,13 +25,13 @@ const STATUS_ONLY_EXACT = new Set([
 ]);
 const STATUS_ONLY_PREFIXES = ['/reward/', '/control-plane/configure-goal/'];
 
-/** Whether a core path belongs to the status-surface endpoints (routable to LOOCHAT_LOOPX_STATUS_URL when set). */
+/** Whether a core path belongs to the status-surface endpoints (routable to LOOPX_WORKBENCH_LOOPX_STATUS_URL when set). */
 export function isStatusOnlyPath(path: string): boolean {
   if (!path.startsWith('/') || path.includes('..')) return false;
   return STATUS_ONLY_EXACT.has(path) || STATUS_ONLY_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-/** The core path a loochat path maps to, or null when it is not a core route. */
+/** The core path a workbench path maps to, or null when it is not a core route. */
 export function corePath(path: string): string | null {
   if (!path.startsWith(`${PREFIX}/`)) return null;
   const rest = path.slice(PREFIX.length);
@@ -55,12 +55,13 @@ function forwardable(headers: IncomingMessage['headers'], drop: Set<string>): Re
 }
 
 export function coreUrl(env: NodeJS.ProcessEnv = process.env): URL {
-  return new URL(env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
+  return new URL(env.LOOPX_WORKBENCH_LOOPX_CORE_URL || env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
 }
 
-/** Target upstream URL for a mapped core path; uses LOOCHAT_LOOPX_STATUS_URL for status-only routes when configured. */
+/** Target upstream URL for a mapped core path; uses LOOPX_WORKBENCH_LOOPX_STATUS_URL for status-only routes when configured. */
 export function targetUrlForCorePath(path: string, env: NodeJS.ProcessEnv = process.env): URL {
-  if (isStatusOnlyPath(path) && env.LOOCHAT_LOOPX_STATUS_URL) return new URL(env.LOOCHAT_LOOPX_STATUS_URL);
+  const statusUrl = env.LOOPX_WORKBENCH_LOOPX_STATUS_URL || env.LOOCHAT_LOOPX_STATUS_URL;
+  if (isStatusOnlyPath(path) && statusUrl) return new URL(statusUrl);
   return coreUrl(env);
 }
 

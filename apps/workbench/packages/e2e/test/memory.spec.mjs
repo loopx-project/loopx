@@ -12,7 +12,7 @@ before(async () => {
   const home = join(directory, 'primary');
   cpSync(join(repoRoot, 'daemon/test/fixtures/codex-memory'), join(home, 'memories'), { recursive: true });
   const command = [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')];
-  daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+  daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [
     { id: 'codex', adapter: 'codex', label: 'Codex', command, env: { CODEX_HOME: home } },
     { id: 'codex-shared', adapter: 'codex', label: 'Codex Work', command, env: { CODEX_HOME: home } },
     { id: 'codex-empty', adapter: 'codex', label: 'Codex Personal', command, env: { CODEX_HOME: join(directory, 'empty') } },

@@ -8,17 +8,17 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { CORE_URL_DEFAULT, corePath, coreUrl, isStatusOnlyPath, proxyToCore, targetUrlForCorePath } from '../src/adapters/loopx/proxy.js';
 
-test('default core port is 8767 and respects LOOCHAT_LOOPX_CORE_URL and LOOCHAT_LOOPX_STATUS_URL', () => {
+test('default core port is 8767 and respects LOOPX_WORKBENCH_LOOPX_CORE_URL and LOOPX_WORKBENCH_LOOPX_STATUS_URL', () => {
   assert.equal(CORE_URL_DEFAULT, 'http://127.0.0.1:8767');
   assert.equal(coreUrl({}).origin, 'http://127.0.0.1:8767');
-  assert.equal(coreUrl({ LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:9999' }).origin, 'http://127.0.0.1:9999');
+  assert.equal(coreUrl({ LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:9999' }).origin, 'http://127.0.0.1:9999');
   assert.equal(targetUrlForCorePath('/review-material', {}).origin, 'http://127.0.0.1:8767');
   assert.equal(
-    targetUrlForCorePath('/review-material', { LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOCHAT_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
+    targetUrlForCorePath('/review-material', { LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOPX_WORKBENCH_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
     'http://127.0.0.1:8765',
   );
   assert.equal(
-    targetUrlForCorePath('/api/actions/preview', { LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOCHAT_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
+    targetUrlForCorePath('/api/actions/preview', { LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOPX_WORKBENCH_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
     'http://127.0.0.1:8767',
   );
   assert.equal(isStatusOnlyPath('/reward/dry-run'), true);

@@ -13,7 +13,7 @@ description: 把飞书里转来的消息或问题交给 LoopX 助手（私人事
 2. 交给助手并等回复（最多 9 分钟，Bash 超时设成 600000 毫秒）：
 
    ```bash
-   set -a; . "${LOOCHAT_ENV_FILE:-$HOME/.config/loochat/.env}"; set +a
+   set -a; . "${LOOPX_WORKBENCH_ENV_FILE:-$HOME/.config/loopx-workbench/.env}"; set +a
    loopx-context ask --text-file - --timeout 540 <<'MSG'
    ……第 1 步整理的内容……
    MSG

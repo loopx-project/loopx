@@ -165,7 +165,7 @@ test('missing stored artifacts produce useful JSON errors over socket and HTTP w
     rmSync(h.service.artifact(h.root.id, job.id, artifact.id).path);
     const args = ['jobs', 'fetch', job.id, artifact.id, '--output', join(h.cwd, 'missing.png')];
     await assert.rejects(h.runCli(args), /artifact file unavailable/);
-    await assert.rejects(h.runCli(args, { LOOCHAT_TOOLS_SOCKET: '', LOOCHAT_TOOLS_KEY: '', LOOCHAT_URL: h.base, LOOCHAT_TOKEN: 'test-token' }), /artifact file unavailable/);
+    await assert.rejects(h.runCli(args, { LOOPX_WORKBENCH_TOOLS_SOCKET: '', LOOPX_WORKBENCH_TOOLS_KEY: '', LOOPX_WORKBENCH_URL: h.base, LOOPX_WORKBENCH_TOKEN: 'test-token' }), /artifact file unavailable/);
     const response = await fetch(`${h.base}/api/tool-artifacts/${job.id}/${artifact.id}`, { headers: { Authorization: 'Bearer test-token' } });
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), { error: 'artifact file unavailable' });
@@ -181,8 +181,8 @@ test('CLI preserves plain-text errors from old servers or proxies in both transp
   await new Promise<void>(r => http.listen(0, '127.0.0.1', r));
   try {
     for (const env of [
-      { LOOCHAT_TOOLS_SOCKET: socket, LOOCHAT_TOOLS_KEY: 'test' },
-      { LOOCHAT_TOOLS_SOCKET: '', LOOCHAT_TOOLS_KEY: '', LOOCHAT_URL: `http://127.0.0.1:${(http.address() as AddressInfo).port}`, LOOCHAT_TOKEN: 'test' },
+      { LOOPX_WORKBENCH_TOOLS_SOCKET: socket, LOOPX_WORKBENCH_TOOLS_KEY: 'test' },
+      { LOOPX_WORKBENCH_TOOLS_SOCKET: '', LOOPX_WORKBENCH_TOOLS_KEY: '', LOOPX_WORKBENCH_URL: `http://127.0.0.1:${(http.address() as AddressInfo).port}`, LOOPX_WORKBENCH_TOKEN: 'test' },
     ]) {
       await assert.rejects(exec(process.execPath, [cli, 'tools', 'search'], { env: { ...process.env, ...env } }), /upstream unavailable/);
     }
@@ -238,7 +238,7 @@ test('HTTP requires bearer auth and external CLI uses the same command/artifact 
     assert.equal((await h.api({ op: 'missing' })).status, 400);
     assert.equal((await h.api({ op: 'tools.run', tool: 'art-account/image.generate', input: {}, requestId: 'bad' })).status, 400);
     const input = join(h.cwd, 'request.json'); writeFileSync(input, '{"prompt":"a fox"}');
-    const external = { LOOCHAT_TOOLS_SOCKET: '', LOOCHAT_TOOLS_KEY: '', LOOCHAT_URL: h.base, LOOCHAT_TOKEN: 'test-token' };
+    const external = { LOOPX_WORKBENCH_TOOLS_SOCKET: '', LOOPX_WORKBENCH_TOOLS_KEY: '', LOOPX_WORKBENCH_URL: h.base, LOOPX_WORKBENCH_TOKEN: 'test-token' };
     const job = await h.runCli(['tools', 'run', 'art-account/image.generate', '--input-file', input, '--request-id', 'outside'], external);
     const finished = await h.done(job.id).catch(() => h.service.command('operator', { op: 'jobs.get', id: job.id })) as any;
     assert.equal(finished.state, 'succeeded');
@@ -270,11 +270,11 @@ test('restart retains results and request IDs, marks unfinished jobs interrupted
 });
 
 test('runtime environments discard inherited scopes and administrator tokens', () => {
-  const env = sessionEnvironment({ LOOCHAT_TOOLS_KEY: 'parent', LOOCHAT_TOOLS_SOCKET: 'parent', LOOCHAT_TOKEN: 'admin' },
-    { LOOCHAT_TOOLS_KEY: 'child', LOOCHAT_TOOLS_SOCKET: 'child', LOOCHAT_BIN_DIR: '/example/bin' });
-  assert.equal(env.LOOCHAT_TOOLS_KEY, 'child');
-  assert.equal(env.LOOCHAT_TOOLS_SOCKET, 'child');
-  assert.equal(env.LOOCHAT_TOKEN, undefined);
+  const env = sessionEnvironment({ LOOPX_WORKBENCH_TOOLS_KEY: 'parent', LOOPX_WORKBENCH_TOOLS_SOCKET: 'parent', LOOPX_WORKBENCH_TOKEN: 'admin' },
+    { LOOPX_WORKBENCH_TOOLS_KEY: 'child', LOOPX_WORKBENCH_TOOLS_SOCKET: 'child', LOOPX_WORKBENCH_BIN_DIR: '/example/bin' });
+  assert.equal(env.LOOPX_WORKBENCH_TOOLS_KEY, 'child');
+  assert.equal(env.LOOPX_WORKBENCH_TOOLS_SOCKET, 'child');
+  assert.equal(env.LOOPX_WORKBENCH_TOKEN, undefined);
   assert.ok(env.PATH?.startsWith('/example/bin:'));
 });
 

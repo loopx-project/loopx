@@ -19,7 +19,7 @@ export function personalFixture(text) {
     if (command === 'dispatch-worker-answer') return '请选择 A 还是 B？\n[进度] 需要你：请选择 A 还是 B？';
     return '已查清第一部分，下一轮继续。\n[进度] 进行中：继续核对';
   }
-  if (router && command === 'router-fixture-fail' && existsSync('.loochat/router-retry-ready')) return JSON.stringify({ intro: text.includes('<loopx-context kind="personal-router">') || text.includes('<loochat-personal-router>'), profile: text.includes('<loopx-context kind="personal-profile">') || text.includes('<loochat-personal-profile>') });
+  if (router && command === 'router-fixture-fail' && (existsSync('.loopx-workbench/router-retry-ready') || existsSync('.loochat/router-retry-ready'))) return JSON.stringify({ intro: text.includes('<loopx-context kind="personal-router">') || text.includes('<loochat-personal-router>'), profile: text.includes('<loopx-context kind="personal-profile">') || text.includes('<loochat-personal-profile>') });
   if (router && ['router-fixture-slow', 'router-fixture-fail'].includes(command)) return null;
   if (command === '由 LoopX 发起的推进分流。') {
     if (text.includes('advance-invalid')) return 'not JSON';
@@ -52,7 +52,7 @@ export function personalFixture(text) {
     if (mode === 'invalid') return '抱歉，我没能按格式回答。';
     return process.env.FAKE_PI_EXPLORE_REPLY ?? JSON.stringify({ peopleRoles: [], why: {}, profileDraft: '' });
   }
-  const cli = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], { input, encoding: 'utf8' }));
+  const cli = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], { input, encoding: 'utf8' }));
   if (proactive) {
     const id = text.match(/^ID：(.+)$/m)?.[1];
     if (!id) throw new Error('missing proactive matter id');
@@ -71,13 +71,13 @@ export function personalFixture(text) {
       cli(['todo', 'update', id, '--rev', String(todo.rev), '--note-file', '-'], `${todo.note.text}\n${plan ? '已备好 拆解与第一步方案' : '已备好会前提纲。'}`);
       return plan ? '已备好 拆解与第一步方案。' : '已备好会前提纲，列出目标和待决策问题。';
     }
-    for (const instruction of [`LooChat-Proactive: ${id}`, '跑该仓库测试', '不动主工作区', '不推送远端']) {
+    for (const instruction of [`LoopX-Proactive: ${id}`, '跑该仓库测试', '不动主工作区', '不推送远端']) {
       if (!text.includes(instruction)) throw new Error(`missing sandbox instruction: ${instruction}`);
     }
     writeFileSync('proactive-fixture.txt', 'sandbox change\n');
     const git = args => execFileSync('git', args, { encoding: 'utf8' });
     git(['add', '--', 'proactive-fixture.txt']);
-    git(['-c', 'user.name=LoopX', '-c', 'user.email=loochat@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', `Prepare fixture\n\nLooChat-Proactive: ${id}`]);
+    git(['-c', 'user.name=LoopX', '-c', 'user.email=loopx@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', `Prepare fixture\n\nLoopX-Proactive: ${id}`]);
     return '## 改动摘要\n补好沙盒示例。\n## 测试结果\nfixture check: passed';
   }
   if (router) {
@@ -112,12 +112,12 @@ export function personalFixture(text) {
     if (command === '<loopx-context kind="lark-signals">' || command === '<loochat-lark-signals>') {
       const signals = text.split('\n').filter(line => line.startsWith('{"summary":')).map(line => JSON.parse(line));
       // Let fake-pi's normal failure protocol run until the retry fixture is released.
-      if (signals.some(signal => signal.source.ref === 'router-fixture-fail') && !existsSync('.loochat/router-retry-ready')) return null;
+      if (signals.some(signal => signal.source.ref === 'router-fixture-fail') && !existsSync('.loopx-workbench/router-retry-ready') && !existsSync('.loochat/router-retry-ready')) return null;
       let count = 0;
       for (const signal of signals) {
         if (cli(['todo']).some(todo => todo.source?.ref === signal.source.ref)) continue;
-        mkdirSync('.loochat', { recursive: true });
-        const file = join('.loochat', 'fixture-source.json');
+        mkdirSync('.loopx-workbench', { recursive: true });
+        const file = join('.loopx-workbench', 'fixture-source.json');
         writeFileSync(file, JSON.stringify(signal.source));
         try {
           const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;

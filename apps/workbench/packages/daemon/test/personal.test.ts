@@ -454,11 +454,11 @@ test('real personal CLI uses scoped credentials, denies symlink escape and stale
     assert.equal(todo.proposed, true); assert.equal(h.store.getThread(h.thread.id)?.unread, true);
     assert.equal((await h.cli(['todo', 'show', todo.id])).proposals[0].kind, 'add');
     await assert.rejects(h.cli(['todo', 'update', todo.id, '--rev', String(todo.rev), '--state', 'done']), /propose-done/);
-    await assert.rejects(h.cli(['todo'], { LOOCHAT_TODO_KEY: 'wrong' }), /credentials/);
+    await assert.rejects(h.cli(['todo'], { LOOPX_WORKBENCH_TODO_KEY: 'wrong' }), /credentials/);
     const outside = await h.manager.createThread({ agent: 'claude', cwd: h.outside }); assert.equal(h.service.environment(outside.id), undefined);
     const escape = join(h.cwd, 'escape'); symlinkSync(h.outside, escape);
     const escaped = await h.manager.createThread({ agent: 'claude', cwd: escape }); assert.equal(h.service.environment(escaped.id), undefined);
-    const env = sessionEnvironment({ LOOCHAT_TODO_KEY: 'parent', LOOCHAT_TODO_SOCKET: 'parent' }); assert.equal(env.LOOCHAT_TODO_KEY, undefined);
+    const env = sessionEnvironment({ LOOPX_WORKBENCH_TODO_KEY: 'parent', LOOPX_WORKBENCH_TODO_SOCKET: 'parent' }); assert.equal(env.LOOPX_WORKBENCH_TODO_KEY, undefined);
     h.service.putSettings({ directory: h.outside }); await assert.rejects(h.cli(['todo']), /personal directory/);
   } finally { await h.close(); }
 });
@@ -763,7 +763,7 @@ test('delegating a plan uses personal settings, links before the first turn, inc
     const prompt = events.find(e => e.type === 'turn.started');
     assert.match(String(prompt?.data.text), /Prepare the checklist/);
     assert.match(String(prompt?.data.text), /Review the remaining steps/);
-    assert.ok(h.service.environment(thread.id)?.LOOCHAT_TODO_KEY);
+    assert.ok(h.service.environment(thread.id)?.LOOPX_WORKBENCH_TODO_KEY);
     h.service.update(todo.id, { done: true });
     assert.equal((await h.api(`/api/todos/${todo.id}/delegate`, 'POST', {})).status, 409);
   } finally { await h.close(); }
@@ -818,7 +818,7 @@ test('default personal directory is created privately, stays unlisted, permits o
     assert.equal((await h.api('/api/projects', 'POST', { parent: root, name: 'project' })).status, 201);
     const child = join(root, 'child'); mkdirSync(child); writeFileSync(join(child, 'note.txt'), 'private note');
     const created = await h.manager.createThread({ agent: 'pi', cwd: child });
-    assert.ok(h.service.environment(created.id)?.LOOCHAT_TODO_KEY);
+    assert.ok(h.service.environment(created.id)?.LOOPX_WORKBENCH_TODO_KEY);
     assert.equal((await h.api(`/api/directories?path=${encodeURIComponent(child)}`)).status, 200);
     assert.equal((await h.api(`/api/threads/${created.id}/text?path=note.txt`)).status, 200);
     const sibling = join(dirname(root), 'sibling'); mkdirSync(sibling, { recursive: true });
@@ -1329,7 +1329,7 @@ test('first topic signal goes to Router; after subscribe and delegate later repl
     feed('overflow'); assert.equal((await channel.run()).lastSignals, 1);
     assert.equal(batches.at(-1)![0].source.ref, 'overflow'); assert.equal(batches.at(-1)![0].delivered, undefined);
     assert.equal(h.manager.threadView(worker.id).queued.length, MAX_QUEUED);
-    const cursor = JSON.parse(readFileSync(join(h.cwd, '.loochat/lark-cursors.json'), 'utf8'));
+    const cursor = JSON.parse(readFileSync(join(h.cwd, '.loopx-workbench/lark-cursors.json'), 'utf8'));
     assert.equal(cursor.seen.length, 4, 'Router fallback accepts overflow without losing the signal');
     await h.manager.cancelTurn(worker.id);
   } finally { h.service.router.receiveSignals = original; await channel.dispose(); await h.close(); }

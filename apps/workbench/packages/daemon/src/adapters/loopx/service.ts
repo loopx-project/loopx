@@ -273,7 +273,7 @@ export class LoopxService implements LoopxHooks {
     return real;
   }
 
-  /** The directory must exist and stay within LOOCHAT_WORKDIRS. When Core has not pre-granted it via --scan-path, its verified path is passed through for loopback host-mode creation. */
+  /** The directory must exist and stay within LOOPX_WORKBENCH_WORKDIRS. When Core has not pre-granted it via --scan-path, its verified path is passed through for loopback host-mode creation. */
   private async workspace(cwd: unknown): Promise<{ path: string; ref: string; granted: boolean }> {
     const real = this.allowedDir(cwd);
     const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(err instanceof CoreError ? err.status : 502, err.message, { code: err.code ?? 'loopx_core_unavailable' }); });

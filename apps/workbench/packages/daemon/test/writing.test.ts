@@ -49,7 +49,7 @@ before(async () => {
   workdir = mkdtempSync(join(tmpdir(), 'loochat-writing-work-'));
   outside = mkdtempSync(join(tmpdir(), 'loochat-writing-outside-'));
   notes = mkdtempSync(join(tmpdir(), 'loochat-writing-notes-'));
-  process.env.LOOCHAT_NOTES_DIR = notes;
+  process.env.LOOPX_WORKBENCH_NOTES_DIR = notes;
   store = new Store(dataDir);
   manager = new ThreadManager(store, new Map([['echo', echoAdapter]]), [workdir], new AttachmentStore(dataDir));
   server = createHttpServer({ manager, token: TOKEN, webDir: null, version: 'test' });
@@ -62,7 +62,7 @@ after(async () => {
   await manager.shutdown();
   store.close();
   for (const dir of [dataDir, workdir, outside, notes]) rmSync(dir, { recursive: true, force: true });
-  delete process.env.LOOCHAT_NOTES_DIR;
+  delete process.env.LOOPX_WORKBENCH_NOTES_DIR;
 });
 
 async function turn(threadId: string, text: string): Promise<string> {

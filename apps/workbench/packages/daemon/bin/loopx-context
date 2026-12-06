@@ -35,18 +35,18 @@ History options:
   --segment THREAD_ID   Read only one segment of a handed-over chain.
 Pages preview up to 4000 answer characters and the latest 30 tools per round; length/truncated and toolCount/toolsOmitted describe omissions.
 Run answer.fullText.command to read a truncated answer, then each response's command to continue; null means the end.
-Do not combine --turn with --before or --turns. If loopx-context is not on PATH, use "$LOOCHAT_BIN_DIR/loopx-context".
-Handover commands are read-only and use LOOCHAT_HANDOVER_SOCKET / LOOCHAT_HANDOVER_KEY; collaboration is not required.
+Do not combine --turn with --before or --turns. If loopx-context is not on PATH, use "$LOOPX_WORKBENCH_BIN_DIR/loopx-context".
+Handover commands are read-only and use LOOPX_WORKBENCH_HANDOVER_SOCKET / LOOPX_WORKBENCH_HANDOVER_KEY; collaboration is not required.
 loopx-context team ls
 loopx-context team run NAME|ID [--cwd DIR] --task-file FILE|-
-Team commands use LOOCHAT_URL (or LOOCHAT_HOST and LOOCHAT_PORT) and LOOCHAT_TOKEN.
+Team commands use LOOPX_WORKBENCH_URL (or LOOPX_WORKBENCH_HOST and LOOPX_WORKBENCH_PORT) and LOOPX_WORKBENCH_TOKEN.
 loopx-context ask --text-file FILE|- [--timeout SECONDS]
   Says the text to the personal assistant (Router) and waits for its reply, default 300 seconds.
   Prints {threadId, reply}; reply is null when the assistant has not answered in time. Same credentials as team.
 loopx-context main-dispatch [--agent ID] [--model ID] [--title TITLE] (--message-file FILE|- | --message TEXT) [--permission MODE] [--cwd DIR] [--request-id KEY] [--readonly]
 loopx-context main-tasks
 loopx-context main-surface
-  Scoped to the current LoopX Goal main conversation via LOOCHAT_MAIN_SOCKET / LOOCHAT_MAIN_TOKEN (no chat collaboration required; omit --agent to use the machine's default available coding agent).
+  Scoped to the current LoopX Goal main conversation via LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN (no chat collaboration required; omit --agent to use the machine's default available coding agent).
 FILE may be - for stdin. Reuse the request ID only when retrying the same request.
 Members can message existing teammates; only the lead can spawn or stop members.
 A remote member's task is also written to a handoff markdown file on its machine, and the result it
@@ -61,7 +61,7 @@ ${personalHelp}`);
   process.exit(0);
 }
 try {
-  if (args[0] === 'agents' && !process.env.LOOCHAT_TEAM_SOCKET && (process.env.LOOCHAT_TODO_SOCKET || process.env.LOOCHAT_TODO_KEY)) { await personalMain(args); process.exit(0); }
+  if (args[0] === 'agents' && !process.env.LOOPX_WORKBENCH_TEAM_SOCKET && (process.env.LOOPX_WORKBENCH_TODO_SOCKET || process.env.LOOPX_WORKBENCH_TODO_KEY)) { await personalMain(args); process.exit(0); }
   if (['todo', 'threads', 'wish', 'quiet', 'review', 'profile', 'settings', 'signals', 'dispatch', 'plan', 'prep'].includes(args[0])) { await personalMain(args); process.exit(0); }
   if (args[0] === 'preview-note') { await previewNoteMain(args.slice(1)); process.exit(0); }
   if (args[0] === 'references') { await referencesMain(args.slice(1)); process.exit(0); }
@@ -74,10 +74,10 @@ try {
     process.exit(process.exitCode ?? 0);
   }
   if (args[0] === 'main-dispatch' || args[0] === 'main-tasks' || args[0] === 'main-surface') {
-    const socket = process.env.LOOCHAT_MAIN_SOCKET;
-    const token = process.env.LOOCHAT_MAIN_TOKEN;
+    const socket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
+    const token = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
     if (!socket || !token) {
-      throw new Error(`Run "loopx-context ${args[0]}" inside a LoopX Goal main conversation (LOOCHAT_MAIN_SOCKET and LOOCHAT_MAIN_TOKEN are provided automatically; no chat collaboration toggle is required).`);
+      throw new Error(`Run "loopx-context ${args[0]}" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are provided automatically; no chat collaboration toggle is required).`);
     }
     const rpc = (method, params) => new Promise((resolvePromise, rejectPromise) => {
       const payload = JSON.stringify({ method, params });
@@ -138,10 +138,10 @@ try {
   }
   if (args[0] === 'team' || args[0] === 'ask') {
     // Like scripts/restart.sh: a hub bound to one interface is not on loopback.
-    const host = !process.env.LOOCHAT_HOST || ['0.0.0.0', '::'].includes(process.env.LOOCHAT_HOST) ? '127.0.0.1' : process.env.LOOCHAT_HOST;
-    const base = process.env.LOOCHAT_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.LOOCHAT_PORT || 8787}`;
-    const token = process.env.LOOCHAT_TOKEN;
-    if (!token) throw new Error(`Set LOOCHAT_TOKEN for ${args[0]} commands.`);
+    const host = !process.env.LOOPX_WORKBENCH_HOST || ['0.0.0.0', '::'].includes(process.env.LOOPX_WORKBENCH_HOST) ? '127.0.0.1' : process.env.LOOPX_WORKBENCH_HOST;
+    const base = process.env.LOOPX_WORKBENCH_URL || `http://${host.includes(':') ? `[${host}]` : host}:${process.env.LOOPX_WORKBENCH_PORT || 8787}`;
+    const token = process.env.LOOPX_WORKBENCH_TOKEN;
+    if (!token) throw new Error(`Set LOOPX_WORKBENCH_TOKEN for ${args[0]} commands.`);
     const api = async (path, body) => {
       const response = await fetch(new URL(path, base), { method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(30000), headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       const value = await response.json();
@@ -193,12 +193,12 @@ try {
     process.exit(0);
   }
   const send = (input, readonly) => {
-    const tools = readonly && Boolean(process.env.LOOCHAT_TOOLS_SOCKET || process.env.LOOCHAT_TOOLS_KEY);
-    const socket = readonly ? tools ? process.env.LOOCHAT_TOOLS_SOCKET : process.env.LOOCHAT_HANDOVER_SOCKET : process.env.LOOCHAT_TEAM_SOCKET;
-    const key = readonly ? tools ? process.env.LOOCHAT_TOOLS_KEY : process.env.LOOCHAT_HANDOVER_KEY : process.env.LOOCHAT_TEAM_KEY;
+    const tools = readonly && Boolean(process.env.LOOPX_WORKBENCH_TOOLS_SOCKET || process.env.LOOPX_WORKBENCH_TOOLS_KEY);
+    const socket = readonly ? tools ? process.env.LOOPX_WORKBENCH_TOOLS_SOCKET : process.env.LOOPX_WORKBENCH_HANDOVER_SOCKET : process.env.LOOPX_WORKBENCH_TEAM_SOCKET;
+    const key = readonly ? tools ? process.env.LOOPX_WORKBENCH_TOOLS_KEY : process.env.LOOPX_WORKBENCH_HANDOVER_KEY : process.env.LOOPX_WORKBENCH_TEAM_KEY;
     if (!socket || !key) {
       if (readonly) throw new Error('Run this command inside a LoopX thread with read credentials.');
-      if (process.env.LOOCHAT_MAIN_SOCKET && process.env.LOOCHAT_MAIN_TOKEN) {
+      if (process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN) {
         throw new Error('This is a LoopX Goal main conversation; no chat collaboration toggle is needed. Use "loopx-context main-dispatch [--agent ID] [--model ID] [--title TITLE] --message TEXT" to dispatch a child task or "loopx-context main-tasks" to check status.');
       }
       throw new Error('This command requires an active team session; inside a LoopX Goal main conversation use "loopx-context main-dispatch" instead.');

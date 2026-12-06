@@ -54,14 +54,14 @@ for (const entry of preset) {
   else lines.push(entry);
 }
 
-// Keep an existing token, including either historical name, before filling the current key.
-const { at, value: current } = ['LOOCHAT_TOKEN', 'CALLI_TOKEN', 'RAH_TOKEN'].map(valueOf).find(entry => entry.value) ?? valueOf('LOOCHAT_TOKEN');
+// Keep an existing token, including historical names, before filling the current key.
+const { at, value: current } = ['LOOPX_WORKBENCH_TOKEN', 'LOOCHAT_TOKEN', 'CALLI_TOKEN', 'RAH_TOKEN'].map(valueOf).find(entry => entry.value) ?? valueOf('LOOPX_WORKBENCH_TOKEN');
 if (current) {
-  say('The access token is already set. To see it:', `  grep -E '^(LOOCHAT|CALLI|RAH)_TOKEN=' ${envPath}`);
+  say('The access token is already set. To see it:', `  grep -E '^(LOOPX_WORKBENCH|LOOCHAT|CALLI|RAH)_TOKEN=' ${envPath}`);
 } else {
   const token = randomBytes(24).toString('hex');
-  if (at >= 0) lines[at] = `LOOCHAT_TOKEN=${token}`;
-  else lines.push(`LOOCHAT_TOKEN=${token}`);
+  if (at >= 0) lines[at] = `LOOPX_WORKBENCH_TOKEN=${token}`;
+  else lines.push(`LOOPX_WORKBENCH_TOKEN=${token}`);
   say('Generated a random access token:', `  ${token}`, 'Use it to sign in at http://127.0.0.1:8787/ .');
 }
 writeFileSync(envPath, lines.join('\n'), { mode: 0o600 });
@@ -69,4 +69,4 @@ writeFileSync(envPath, lines.join('\n'), { mode: 0o600 });
 if (envPath === join(root, '.env')) say(`
 Next:
   npm run build
-  LOOCHAT_ENV_FILE=../../.env npm start -w @loopx/loochat   # from the repo root`);
+  LOOPX_WORKBENCH_ENV_FILE=../../.env npm start -w @loopx/workbench-daemon   # from the repo root`);

@@ -106,8 +106,8 @@ for (const scenario of ['TEAM_FLOW', 'TEAM_REWORK']) test(`scripted ${scenario}:
     assert.deepEqual(view.members.map(m => m.name), ['dev', 'reviewer']);
     for (const id of [threadId, ...view.members.map(m => m.id)]) {
       const env = h.coordination.environment(id);
-      assert.equal(env?.LOOCHAT_TEAM_SOCKET, undefined);
-      assert.equal(env?.LOOCHAT_TEAM_KEY, undefined);
+      assert.equal(env?.LOOPX_WORKBENCH_TEAM_SOCKET, undefined);
+      assert.equal(env?.LOOPX_WORKBENCH_TEAM_KEY, undefined);
       assert.match(h.coordination.instructions(id, 'x'), /<loopx-context kind="team">/);
       await assert.rejects(h.coordination.command(id, { op: 'spawn' }), /@/);
     }
@@ -163,7 +163,7 @@ test('interrupted team root recovers into needs_attention without injecting CLI 
 test('CLI team ls and run use authenticated HTTP without socket credentials', async () => {
   const h = await setup();
   const cli = (args: string[], input = '') => new Promise<any>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(fixtures, '../../bin/loopx-context'), 'team', ...args], { env: { ...process.env, LOOCHAT_URL: h.base, LOOCHAT_TOKEN: 'test-token', LOOCHAT_TEAM_SOCKET: '', LOOCHAT_TEAM_KEY: '' }, stdio: 'pipe' });
+    const child = spawn(process.execPath, [join(fixtures, '../../bin/loopx-context'), 'team', ...args], { env: { ...process.env, LOOPX_WORKBENCH_URL: h.base, LOOPX_WORKBENCH_TOKEN: 'test-token', LOOPX_WORKBENCH_TEAM_SOCKET: '', LOOPX_WORKBENCH_TEAM_KEY: '' }, stdio: 'pipe' });
     let out = '', err = ''; child.stdout.on('data', d => out += d); child.stderr.on('data', d => err += d); child.on('error', reject);
     child.on('exit', code => code ? reject(new Error(err)) : resolve(JSON.parse(out))); child.stdin.end(input);
   });

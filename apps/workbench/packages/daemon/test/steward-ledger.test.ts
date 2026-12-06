@@ -321,7 +321,7 @@ test('steward socket rejects worker/unauthenticated callers with 403 and scrubs 
     try {
       const childEnv = sessionEnvironment({});
       assert.equal(childEnv.LOOPX_WORKBENCH_STEWARD_CREDENTIAL, undefined);
-      assert.equal(childEnv.LOOCHAT_STEWARD_SOCKET, undefined);
+      assert.equal(childEnv.LOOPX_WORKBENCH_STEWARD_SOCKET, undefined);
     } finally {
       if (prev === undefined) delete process.env.LOOPX_WORKBENCH_STEWARD_CREDENTIAL;
       else process.env.LOOPX_WORKBENCH_STEWARD_CREDENTIAL = prev;
@@ -434,7 +434,7 @@ test('steward HTTP search folds a current handoff and keeps an ordinary fork ind
   }
 });
 
-test('LOOCHAT_LOCAL_SCAN=off reports explicit unavailable coverage gap, and ledgerCapture=false cleanly rolls back', async () => {
+test('LOOPX_WORKBENCH_LOCAL_SCAN=off reports explicit unavailable coverage gap, and ledgerCapture=false cleanly rolls back', async () => {
   const h = await createHarness({ localScanEnabled: false });
   try {
     const snap = h.stewardLedger.ledgerRead({});

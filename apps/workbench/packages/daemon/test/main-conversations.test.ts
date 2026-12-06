@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const execFileAsync = promisify(execFile);
-const LOOCHAT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
+const LOOPX_CONTEXT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
 import { AttachmentStore } from '../src/attachments.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -295,8 +295,8 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     assert.equal(h.ledger.mainConversationEnvironment(ordinary.id), undefined);
     const roEnv = h.ledger.mainConversationEnvironment(roMain.id);
     const autoEnv = h.ledger.mainConversationEnvironment(autoMain.id);
-    assert.ok(roEnv?.LOOCHAT_MAIN_TOKEN && roEnv.LOOCHAT_MAIN_SOCKET);
-    assert.ok(autoEnv?.LOOCHAT_MAIN_TOKEN);
+    assert.ok(roEnv?.LOOPX_WORKBENCH_MAIN_TOKEN && roEnv.LOOPX_WORKBENCH_MAIN_SOCKET);
+    assert.ok(autoEnv?.LOOPX_WORKBENCH_MAIN_TOKEN);
 
     // 1a. Read-only Goal cannot escalate to writable, auto_edit, full_access, or writable workspace.
     for (const badParams of [
@@ -308,7 +308,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
       const res = await callUnixSocket(
         h.ledger.socketPath,
         { method: 'steward_session_handoff', params: badParams },
-        roEnv!.LOOCHAT_MAIN_TOKEN,
+        roEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
       );
       assert.equal(res.status, 403, `expected 403 for ${JSON.stringify(badParams)}`);
       assert.equal(res.json.error, 'permission_escalation_denied');
@@ -328,7 +328,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
           returnRoute: { channel: 'main_conversation', goalId: 'goal_b', parentThreadId: otherMain.id },
         },
       },
-      roEnv!.LOOCHAT_MAIN_TOKEN,
+      roEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(roOk.status, 200);
     assert.equal(roOk.json.result.task.readonly, true);
@@ -339,13 +339,13 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     // Child worker must NOT receive Main Conversation socket credentials.
     const childStart = h.codex.starts.at(-1)!;
     assert.equal(childStart.permissionMode, 'ask');
-    assert.equal(childStart.coordinationEnv?.LOOCHAT_MAIN_TOKEN, undefined);
+    assert.equal(childStart.coordinationEnv?.LOOPX_WORKBENCH_MAIN_TOKEN, undefined);
 
     // 1c. Workspace escape via cwd or repo is rejected with 403.
     const escapeCwd = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Escape', objective: 'x', cwd: h.wsB } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(escapeCwd.status, 403);
     assert.equal(escapeCwd.json.error, 'cwd_outside_goal_workspace');
@@ -353,7 +353,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     const escapeRepo = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'EscapeRepo', objective: 'x', repo: 'project-b' } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(escapeRepo.status, 403);
     assert.equal(escapeRepo.json.error, 'cwd_outside_goal_workspace');
@@ -362,7 +362,7 @@ test('Hardening 1: model-side dispatch derives authority from server binding, en
     const fullEsc = await callUnixSocket(
       h.ledger.socketPath,
       { method: 'steward_session_handoff', params: { mode: 'spawn', agent: 'codex', title: 'Full', objective: 'x', permissionMode: 'full_access' } },
-      autoEnv!.LOOCHAT_MAIN_TOKEN,
+      autoEnv!.LOOPX_WORKBENCH_MAIN_TOKEN,
     );
     assert.equal(fullEsc.status, 403);
     assert.equal(fullEsc.json.error, 'permission_escalation_denied');
@@ -939,7 +939,7 @@ test('main-dispatch CLI supports --model, falls back to default available coding
   try {
     const main = await h.bindGoalThread('goal_cli_dispatch', h.wsA, 'workspace_auto', 'CLI Dispatch Matter');
     const env = h.ledger.mainConversationEnvironment(main.id)!;
-    assert.ok(env?.LOOCHAT_MAIN_SOCKET && env.LOOCHAT_MAIN_TOKEN);
+    assert.ok(env?.LOOPX_WORKBENCH_MAIN_SOCKET && env.LOOPX_WORKBENCH_MAIN_TOKEN);
 
     // 1. goalContextBlock guides the main conversation as a lightweight steward using main-dispatch.
     const ctx = goalContextBlock(h.loopx.binding(main.id)!, null, 'unavailable');
@@ -953,7 +953,7 @@ test('main-dispatch CLI supports --model, falls back to default available coding
     h.claude.isAvailable = false;
     const autoOut = await execFileAsync(
       process.execPath,
-      [LOOCHAT_BIN, 'main-dispatch', '--title', 'Auto Agent Task', '--model', 'codex-fast', '--message', 'Run build checks', '--request-id', 'cli-auto-1'],
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--title', 'Auto Agent Task', '--model', 'codex-fast', '--message', 'Run build checks', '--request-id', 'cli-auto-1'],
       { env: { ...process.env, ...env } },
     );
     const autoJson = JSON.parse(autoOut.stdout) as { result: { task: { agent: string; model: string | null; id: string }; threadId: string } };
@@ -965,20 +965,20 @@ test('main-dispatch CLI supports --model, falls back to default available coding
     h.claude.isAvailable = true;
     const explicitOut = await execFileAsync(
       process.execPath,
-      [LOOCHAT_BIN, 'main-dispatch', '--agent', 'codex', '--model', 'codex-fast', '--title', 'Explicit Codex', '--message', 'Write unit tests', '--request-id', 'cli-explicit-1'],
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--agent', 'codex', '--model', 'codex-fast', '--title', 'Explicit Codex', '--message', 'Write unit tests', '--request-id', 'cli-explicit-1'],
       { env: { ...process.env, ...env } },
     );
     const explicitJson = JSON.parse(explicitOut.stdout) as { result: { task: { agent: string; model: string | null } } };
     assert.equal(explicitJson.result.task.agent, 'codex');
     assert.equal(explicitJson.result.task.model, 'codex-fast');
 
-    // 4. Accidentally calling `loochat spawn` inside a Goal main conversation does NOT mislead the user to enable chat collaboration.
+    // 4. Accidentally calling `loopx-context spawn` inside a Goal main conversation does NOT mislead the user to enable chat collaboration.
     await assert.rejects(
       () =>
         execFileAsync(
           process.execPath,
-          [LOOCHAT_BIN, 'spawn', '--agent', 'codex', '--name', 'worker', '--message-file', '/dev/null', '--request-id', 'bad-spawn'],
-          { env: { ...process.env, ...env, LOOCHAT_TEAM_SOCKET: '', LOOCHAT_TEAM_KEY: '' } },
+          [LOOPX_CONTEXT_BIN, 'spawn', '--agent', 'codex', '--name', 'worker', '--message-file', '/dev/null', '--request-id', 'bad-spawn'],
+          { env: { ...process.env, ...env, LOOPX_WORKBENCH_TEAM_SOCKET: '', LOOPX_WORKBENCH_TEAM_KEY: '', LOOCHAT_TEAM_SOCKET: '', LOOCHAT_TEAM_KEY: '' } },
         ),
       (err: any) => {
         const stderr = String(err?.stderr ?? '');
@@ -993,8 +993,8 @@ test('main-dispatch CLI supports --model, falls back to default available coding
       () =>
         execFileAsync(
           process.execPath,
-          [LOOCHAT_BIN, 'main-dispatch', '--message', 'hello'],
-          { env: { ...process.env, LOOCHAT_MAIN_SOCKET: '', LOOCHAT_MAIN_TOKEN: '' } },
+          [LOOPX_CONTEXT_BIN, 'main-dispatch', '--message', 'hello'],
+          { env: { ...process.env, LOOPX_WORKBENCH_MAIN_SOCKET: '', LOOPX_WORKBENCH_MAIN_TOKEN: '', LOOCHAT_MAIN_SOCKET: '', LOOCHAT_MAIN_TOKEN: '' } },
         ),
       (err: any) => {
         const stderr = String(err?.stderr ?? '');

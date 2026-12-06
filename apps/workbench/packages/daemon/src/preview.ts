@@ -63,9 +63,10 @@ export function extractReportHtmlArtifact(payload: unknown): Buffer {
   return body;
 }
 
-export const PREVIEW_COOKIE = 'loochat-preview';
-/** Its name before the rename to LoopX; a grant set then still works until it expires. */
-export const LEGACY_PREVIEW_COOKIE = 'rah-preview';
+export const PREVIEW_COOKIE = 'loopx-preview';
+/** Cookie names from before the rename to LoopX Workbench; grants set then still work until they expire. */
+export const LEGACY_PREVIEW_COOKIES = ['loochat-preview', 'rah-preview'] as const;
+export const LEGACY_PREVIEW_COOKIE = 'loochat-preview';
 
 /** The cookie value: a grant for one thread's files, valid until it expires. */
 export function makeGrant(secret: string, threadId: string, now = Date.now()): { value: string; maxAge: number } {

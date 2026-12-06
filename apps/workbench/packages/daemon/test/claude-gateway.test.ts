@@ -58,7 +58,7 @@ test('Claude gateway discovery preserves the gateway catalog and order while hid
     { id: 'auto/balanced', display_name: 'Automatic routing' },
   ];
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
-    ANTHROPIC_BASE_URL: gateway.url, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
+    ANTHROPIC_BASE_URL: gateway.url, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
   });
   assert.deepEqual((await adapter.models()).map(m => m.id), [
     'claude-gpt-6-1-sol', 'claude-gpt-6-astra', 'claude-gpt-5-6-luna',
@@ -133,7 +133,7 @@ test('local Ferry models carry upstream loads without inventing queue sizes, and
   ];
   const env = {
     CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_MODEL: 'claude-gpt-6-1-sol',
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOCHAT_TRAEX_BIN: cli, FAKE_TRAEX_MODELS_FILE: file,
+    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1', LOOPX_WORKBENCH_TRAEX_BIN: cli, FAKE_TRAEX_MODELS_FILE: file,
     FAKE_TRAEX_MODELS_FAIL: '0', FERRY_HOME: configDir,
   };
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], env);
@@ -200,7 +200,7 @@ test('remote Ferry catalogs never receive the local TRAE account status', async 
   }), { headers: { 'content-type': 'application/json' } }));
   const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
     ANTHROPIC_BASE_URL: 'https://gateway.test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
-    LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
+    LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', FERRY_HOME: ferryHome,
   });
   const [model] = await adapter.models();
   assert.equal(model.loadPercent, undefined);
@@ -216,7 +216,7 @@ test('without Ferry installed, native and unrelated gateway model discovery keep
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = {
     HOME: home, CLAUDE_CONFIG_DIR: home, FERRY_HOME: join(home, 'not-installed'),
-    LOOCHAT_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '0',
+    LOOPX_WORKBENCH_TRAEX_BIN: 'nonexistent-traex-for-gateway-test', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '0',
   };
   const fake = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
   const native = new ClaudeAcpAdapter([process.execPath, fake], env);

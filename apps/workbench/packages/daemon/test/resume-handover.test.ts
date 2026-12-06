@@ -14,7 +14,7 @@ import type { AgentAdapter } from '../src/adapters/types.js';
 import { createHttpServer } from '../src/http.js';
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
-process.env.LOOCHAT_CLAUDE_QUOTA_BIN = join(fixtures, 'fake-claude-usage.sh');
+process.env.LOOPX_WORKBENCH_CLAUDE_QUOTA_BIN = join(fixtures, 'fake-claude-usage.sh');
 const wait = async (check: () => unknown, timeout = 8000) => {
   const end = Date.now() + timeout;
   while (!check()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); }

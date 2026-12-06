@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isValidTimezone, zonedParts } from '../cron.js';
 import { routerAttemptExists, RouterSignalConflict } from '../router-signal-receipts.js';
+import { renamedPath } from '../config.js';
 import { HttpError } from '../errors.js';
 import type { PersonalService } from '../personal.js';
 import { needsRouterReview, subscribedSignal, type WorkerReceipt, type Store, type TodoThread, type TodoRecord, type SignalDisposition, type SignalRecord } from '../store.js';
@@ -124,8 +125,8 @@ export function messageSignals(messages: ObjectValue[], settings: LarkChannelSet
 
 export function larkProcess(options: { executable?: string; env?: NodeJS.ProcessEnv } = {}) {
   const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' };
-  const executable = options.executable ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
-  for (const key of Object.keys(env)) if (key.startsWith('LOOCHAT_')) delete env[key];
+  const executable = options.executable ?? env.LOOPX_WORKBENCH_LARK_CLI ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
+  for (const key of Object.keys(env)) if (key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) delete env[key];
   return { executable, env };
 }
 
@@ -827,7 +828,7 @@ export class LarkChannel {
       if (!this.loggedIn) throw new Error(this.probeError ?? 'lark_not_logged_in');
       const settings = this.settings();
       const directory = this.personal.directory();
-      const file = join(directory, '.loochat', 'lark-cursors.json');
+      const file = renamedPath(join(directory, '.loopx-workbench', 'lark-cursors.json'), join(directory, '.loochat', 'lark-cursors.json'));
       const cursor = await this.load(file);
       const seen = new Set(cursor.seen);
       const hadBacklog = cursor.pending.length > 0;

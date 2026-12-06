@@ -66,7 +66,7 @@ export interface GoalDraft {
   boundary: string;
   goalAgentId: string;
   workspaceRef: string;
-  /** Verified absolute directory inside LOOCHAT_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
+  /** Verified absolute directory inside LOOPX_WORKBENCH_WORKDIRS, passed when the Core has not pre-granted it via --scan-path. */
   workspacePath?: string;
   /** In the core's words (see corePermission). */
   permission: string;
@@ -83,7 +83,7 @@ const WORDS = {
   en: { create: (title: string) => `Create Goal: ${title}`, completion: 'Completion', boundary: 'Boundary', advanceUntil: (c: string) => `Advance the goal until it is met: ${c}`, advance: (o: string) => `Advance the goal: ${o}` },
 } as const;
 
-/** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (loochat opens the thread). */
+/** The goal.create review request, shaped as the dashboard shapes it, plus open_session:false (workbench opens the thread). */
 export function goalCreateRequest(d: GoalDraft) {
   const compact = (s: string) => s.replace(/\s+/g, ' ').trim();
   const words = WORDS[d.locale ?? 'zh'], sep = d.locale === 'en' ? ': ' : '：';
