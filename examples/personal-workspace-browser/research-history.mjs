@@ -7,6 +7,7 @@ import {createInterface} from "node:readline";
 import {resolveTestPython, testPythonCommand} from "../../scripts/test-python.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 
 // Presentation-only race fixture; the HTTP/process authority is tested in
 // tests/presentation/test_research_analysis_api.py. No model is dispatched here.
@@ -892,12 +893,12 @@ export const researchHistoryScenario = {
       ]) {
         readonlyState = 'saved';
         await synthesisPage.evaluate(locale => localStorage.setItem('loopx-pw-locale', locale), locale);
-        await synthesisPage.goto(`${synthesisOwner.base}/chat/?${readonlyQuery}`, {waitUntil: 'networkidle'});
+        await synthesisPage.goto(`${synthesisOwner.base}/chat/?${readonlyQuery}`, {waitUntil: 'domcontentloaded'});
         await readonlyPanel.locator('.research-report-tabs').waitFor();
         assert.equal(await readonlyPanel.getByText(unavailableText, {exact: true}).count(), 0,
           'A readable saved report is not unavailable merely because this source cannot execute');
         readonlyState = 'empty';
-        await synthesisPage.reload({waitUntil: 'networkidle'});
+        await synthesisPage.reload({waitUntil: 'domcontentloaded'});
         await readonlyPanel.getByText(emptyText, {exact: true}).waitFor();
         assert.equal(await readonlyPanel.locator('.analysis-primary').count(), 0,
           'A read-only empty source offers reading recovery instead of a generation action');
@@ -909,24 +910,27 @@ export const researchHistoryScenario = {
       }
       await synthesisPage.evaluate(() => localStorage.setItem('loopx-pw-locale', 'zh-CN'));
       readonlyState = 'running';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
-      assert(await readonlyPanel.getByRole('button', {name: '取消分析', exact: true}).isDisabled(),
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
+      const cancelAnalysis = readonlyPanel.getByRole('button', {name: '取消分析', exact: true});
+      await cancelAnalysis.waitFor({state: 'attached'});
+      assert(await cancelAnalysis.isDisabled(),
         'A stored running receipt cannot enable cancellation on a read-only source');
       await readonlyPanel.evaluate(e => e.scrollIntoView({block: 'start', behavior: 'instant'}));
       await synthesisPage.screenshot({path: resolve(outputDir, 'readonly-analysis-running-phone.png'), animations: 'disabled'});
       readonlyState = 'failed';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
       await readonlyPanel.getByText('上次分析未完成；失败记录已保留。', {exact: true}).waitFor();
       assert.match(await readonlyPanel.getByLabel('本次分析用量').innerText(), /4\.0s.*10.*5/s);
       assert.equal(await readonlyPanel.getByRole('button', {name: '重试分析', exact: true}).count(), 0);
       await readonlyPanel.evaluate(e => e.scrollIntoView({block: 'start', behavior: 'instant'}));
       await synthesisPage.screenshot({path: resolve(outputDir, 'readonly-analysis-failed-phone.png'), animations: 'disabled'});
       readonlyState = 'changed';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
       await readonlyPanel.getByText('原始来源已变化；保留历史分析，重新核对后才能再次分析。', {exact: true}).waitFor();
       await readonlyPanel.locator('.research-report-tabs').waitFor();
       readonlyState = 'saved';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
+      await readonlyPanel.locator('.research-report-tabs').waitFor();
       readonlyState = 'read-error';
       await readonlyPanel.getByRole('button', {name: '刷新分析结果', exact: true}).click();
       await readonlyPanel.getByRole('alert').filter({hasText: '刷新失败，保留上次结果。'}).waitFor();
@@ -1956,7 +1960,6 @@ Path(sys.argv[1]).write_text(json.dumps({'goal_id':goal,'display_name':'Syntheti
       const linkedGoal = "linked-reading";
       const linkedEvents = JSON.parse(execFileSync(resolveTestPython(), ["-c", `
 import json
-import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 from loopx.capabilities.explore.result_log import build_explore_node_event, build_explore_finding_event
 print(json.dumps([
     build_explore_node_event(goal_id='linked-reading', node_id='question', title='Read complete evidence', node_kind='question', summary='Fixed synthetic input'),
