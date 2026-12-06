@@ -216,6 +216,62 @@ function visibleCoreActionEvidence(evidence: string[]): string[] {
  * completing reviewed stale/drifted actions in one click via refresh + safety check + apply,
  * while stopping safely on gates or changed intent.
  */
+/**
+ * Format an ISO timestamp compactly (`YYYY-MM-DD HH:mm` or `MM-DD HH:mm` within the same year)
+ * so owners can immediately spot whether a pending proposal is fresh or historical.
+ */
+export function formatProposalTimestamp(iso: string | null | undefined, now: Date = new Date()): string | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const year = parsed.getFullYear();
+  const month = pad(parsed.getMonth() + 1);
+  const day = pad(parsed.getDate());
+  const hour = pad(parsed.getHours());
+  const min = pad(parsed.getMinutes());
+  return year === now.getFullYear()
+    ? `${month}-${day} ${hour}:${min}`
+    : `${year}-${month}-${day} ${hour}:${min}`;
+}
+
+/**
+ * Derive a concise provenance label for a Core action proposal from its typed `context.kind`.
+ */
+export function proposalSourceLabel(proposal: Pick<CoreActionProposal, 'context'>): string | null {
+  const kind = typeof proposal.context?.kind === 'string' ? proposal.context.kind.trim() : '';
+  if (!kind) return null;
+  if (kind === 'manager') return t('loopx.coreAction.sourceManager');
+  if (kind === 'goal') return t('loopx.coreAction.sourceGoal');
+  if (kind === 'todo') return t('loopx.coreAction.sourceTodo');
+  return kind;
+}
+
+/**
+ * Partition Steward surface cards so cross-Goal / historical Core proposals stay inside the
+ * interactive `Needs you` dock drawer instead of cluttering the bottom of the active chat stream.
+ * Core proposals explicitly bound to the active Steward session remain visible inline in-stream.
+ */
+export function partitionStewardSurfaceCards(
+  cards: StewardInlineCard[],
+  activeSessionId: string | null | undefined,
+): { streamCards: StewardInlineCard[]; dockCards: StewardInlineCard[] } {
+  const normalizedSession = typeof activeSessionId === 'string' && activeSessionId.trim()
+    ? activeSessionId.trim()
+    : null;
+  const streamCards: StewardInlineCard[] = [];
+  for (const card of cards) {
+    if (card.kind === 'core_action_proposal') {
+      if (normalizedSession && card.sourceSessionId === normalizedSession) {
+        streamCards.push(card);
+      }
+    } else {
+      streamCards.push(card);
+    }
+  }
+  return { streamCards, dockCards: cards };
+}
+
 export function CoreActionProposalCard({
   proposal,
   token,
@@ -259,6 +315,9 @@ export function CoreActionProposalCard({
   const tone = coreActionBadgeTone(current.actionKind);
   const paramEntries = summarizeProposalParams(current.parameters);
   const evidenceLines = visibleCoreActionEvidence(current.evidence);
+  const sourceLabel = proposalSourceLabel(current);
+  const createdLabel = formatProposalTimestamp(current.createdAt);
+  const provenanceParts = [sourceLabel, createdLabel].filter((v): v is string => Boolean(v));
 
   const run = async (action: CoreActionCardAction) => {
     setBusy(action);
@@ -353,6 +412,16 @@ export function CoreActionProposalCard({
             <span className="steward-card-chip">{current.goalId}</span>
           )
         )}
+        {provenanceParts.length > 0 && (
+          <span
+            className="steward-card-provenance"
+            data-proposal-source={sourceLabel ?? undefined}
+            data-proposal-created-at={current.createdAt ?? undefined}
+            title={current.createdAt ?? undefined}
+          >
+            {provenanceParts.join(' · ')}
+          </span>
+        )}
       </div>
 
       <div className="steward-card-title">{current.summary}</div>
@@ -427,13 +496,17 @@ export function CoreActionProposalCard({
 }
 
 function cardToCoreProposal(card: Extract<StewardInlineCard, { kind: 'core_action_proposal' }>): CoreActionProposal {
+  const context: Record<string, unknown> = {};
+  if (card.goalId) context.goal_id = card.goalId;
+  if (card.contextKind) context.kind = card.contextKind;
+  if (card.sourceSessionId) context.session_id = card.sourceSessionId;
   return {
     proposalId: card.proposalId,
     actionKind: card.actionKind,
     summary: card.summary,
     status: card.status,
     goalId: card.goalId,
-    context: card.goalId ? { goal_id: card.goalId } : {},
+    context,
     parameters: card.parameters,
     evidence: card.evidence,
     availableTransitions: card.availableTransitions,
@@ -454,50 +527,11 @@ function cardToCoreProposal(card: Extract<StewardInlineCard, { kind: 'core_actio
   };
 }
 
-function cardSummaryTitle(card: StewardInlineCard): string {
-  switch (card.kind) {
-    case 'followup_due':
-      return card.prompt;
-    case 'free_text_question':
-      return card.question;
-    case 'supervision_alert':
-      return card.summary;
-    case 'core_action_proposal':
-      return card.summary;
-    default:
-      return card.title;
-  }
-}
-
-function cardSummarySubtitle(card: StewardInlineCard): string {
-  switch (card.kind) {
-    case 'core_action_proposal':
-      return coreActionKindLabel(card.actionKind);
-    case 'plan_approval':
-      return t('loopx.stewardCard.planGate');
-    case 'thread_approval':
-      return t('loopx.stewardCard.approvalGate');
-    case 'thread_input':
-      return t('loopx.stewardCard.questionGate');
-    case 'concern_report':
-      return t('loopx.stewardCard.concernReceipt');
-    case 'followup_due':
-      return t('loopx.stewardCard.followupDue');
-    case 'free_text_question':
-      return t('loopx.stewardCard.verifiedQuestion');
-    case 'supervision_alert':
-      return card.alertKind === 'no_progress'
-        ? t('loopx.stewardCard.noProgress')
-        : t('loopx.stewardCard.supervisionAlert');
-    case 'review_escalated':
-      return t('loopx.stewardCard.reviewEscalated');
-  }
-}
-
 export function StewardInlineCards({
   cards,
   api,
   token,
+  compact = false,
   onChanged,
   onOpenGoal,
   onOpenThread,
@@ -505,6 +539,7 @@ export function StewardInlineCards({
   cards: StewardInlineCard[];
   api?: Api;
   token?: string;
+  compact?: boolean;
   onChanged: () => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
@@ -537,7 +572,7 @@ export function StewardInlineCards({
   };
 
   return (
-    <div className="steward-inline-cards" aria-label={t('loopx.needsYou')}>
+    <div className={`steward-inline-cards${compact ? ' is-compact' : ''}`} aria-label={t('loopx.needsYou')}>
       {cards.map((card) => {
         if (card.kind === 'core_action_proposal') {
           return (
@@ -1121,16 +1156,25 @@ export function StewardStatusDock({
                 </button>
               </li>
             ))}
-            {(surface?.inlineCards ?? []).slice(0, 8).map((card) => (
-              <li key={card.id} className="steward-tray-item">
-                <div className="steward-tray-row is-static">
-                  <span className="steward-tray-title">
-                    {cardSummaryTitle(card)}
-                  </span>
-                  <span className="steward-tray-sub">{cardSummarySubtitle(card)}</span>
-                </div>
+            {(surface?.inlineCards ?? []).length > 0 && (
+              <li className="steward-tray-item steward-tray-cards-item" data-tray-cards="needs_you">
+                <StewardInlineCards
+                  cards={surface?.inlineCards ?? []}
+                  api={api}
+                  token={token}
+                  compact
+                  onChanged={onChanged}
+                  onOpenGoal={(goalId) => {
+                    setOpenTab(null);
+                    onOpenGoal?.(goalId);
+                  }}
+                  onOpenThread={(threadId) => {
+                    setOpenTab(null);
+                    onOpenThread?.(threadId);
+                  }}
+                />
               </li>
-            ))}
+            )}
             {waitingGoals.length > 5 && onOpenGoalsOverview && (
               <li className="steward-tray-item">
                 <button type="button" className="steward-tray-more" onClick={() => { setOpenTab(null); onOpenGoalsOverview(); }}>
