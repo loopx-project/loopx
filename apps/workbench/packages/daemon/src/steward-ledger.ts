@@ -445,6 +445,9 @@ export class StewardLedgerService {
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
+    this.dispatch.setTaskDispatchedHook((task) => {
+      this.supervision.autoGrantLoopTaskIfEligible(task);
+    });
     this.inbox = new StewardInboxService({
       store: deps.store,
       manager: deps.manager,

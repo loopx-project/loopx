@@ -1320,6 +1320,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       );
     }
 
+    if (method === 'POST' && path === '/api/steward/supervision/loop') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const body = await readJson(req);
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_loop_supervision_enabled');
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.setLoopAutoSupervision({
+          goalId: typeof body.goalId === 'string' ? body.goalId : null,
+          parentThreadId: typeof body.parentThreadId === 'string' ? body.parentThreadId : null,
+          enabled: body.enabled,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+        }),
+      );
+    }
+
     if (method === 'POST' && path === '/api/steward/supervision/tick') {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       return sendJson(res, 200, await deps.stewardLedger.supervision.tick());

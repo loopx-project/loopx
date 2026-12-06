@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+
+const execFileAsync = promisify(execFile);
+const LOOCHAT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loochat');
 import { AttachmentStore } from '../src/attachments.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -24,9 +29,10 @@ import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
 class MockAdapter implements AgentAdapter {
-  readonly starts: Array<{ cwd: string; permissionMode: string; coordinationEnv?: Record<string, string> }> = [];
+  readonly starts: Array<{ cwd: string; permissionMode: string; model?: string | null; coordinationEnv?: Record<string, string> }> = [];
   failNextStarts = 0;
   delayAvailableMs = 0;
+  isAvailable = true;
 
   constructor(
     readonly id: string,
@@ -58,11 +64,11 @@ class MockAdapter implements AgentAdapter {
     if (this.delayAvailableMs > 0) {
       await new Promise((r) => setTimeout(r, this.delayAvailableMs));
     }
-    return true;
+    return this.isAvailable;
   }
 
   async models(): Promise<ModelOption[]> {
-    return [];
+    return [{ id: `${this.id}-fast`, name: `${this.label} Fast` }];
   }
 
   async start(opts: StartOptions): Promise<AgentSession> {
@@ -73,6 +79,7 @@ class MockAdapter implements AgentAdapter {
     this.starts.push({
       cwd: opts.cwd,
       permissionMode: opts.permissionMode,
+      model: opts.model ?? null,
       coordinationEnv: opts.coordinationEnv,
     });
     let mode = opts.permissionMode;
@@ -922,6 +929,203 @@ test('Hardening 4: permissionMode=read_only alone is treated as readonly across 
     assert.equal(continued.task.workspacePolicy, 'none');
     assert.equal(continued.task.lockDir, null);
     await waitFor(() => h.store.getThread(spawned.threadId!)?.status === 'idle');
+  } finally {
+    await h.close();
+  }
+});
+
+test('main-dispatch CLI supports --model, falls back to default available coding agent, keeps explicit --agent priority, and prints clear non-misleading errors', async () => {
+  const h = await createHarness();
+  try {
+    const main = await h.bindGoalThread('goal_cli_dispatch', h.wsA, 'workspace_auto', 'CLI Dispatch Matter');
+    const env = h.ledger.mainConversationEnvironment(main.id)!;
+    assert.ok(env?.LOOCHAT_MAIN_SOCKET && env.LOOCHAT_MAIN_TOKEN);
+
+    // 1. goalContextBlock guides the main conversation as a lightweight steward using main-dispatch.
+    const ctx = goalContextBlock(h.loopx.binding(main.id)!, null, 'unavailable');
+    assert.match(ctx, /常驻总控/);
+    assert.match(ctx, /main-dispatch/);
+    assert.match(ctx, /--model MODEL_ID/);
+    assert.match(ctx, /无需开启聊天协作/);
+    assert.match(ctx, /默认纳入本 loop 自动督办/);
+
+    // 2. Omitting --agent falls back to the machine's default available coding agent (skipping unavailable claude -> codex).
+    h.claude.isAvailable = false;
+    const autoOut = await execFileAsync(
+      process.execPath,
+      [LOOCHAT_BIN, 'main-dispatch', '--title', 'Auto Agent Task', '--model', 'codex-fast', '--message', 'Run build checks', '--request-id', 'cli-auto-1'],
+      { env: { ...process.env, ...env } },
+    );
+    const autoJson = JSON.parse(autoOut.stdout) as { result: { task: { agent: string; model: string | null; id: string }; threadId: string } };
+    assert.equal(autoJson.result.task.agent, 'codex');
+    assert.equal(autoJson.result.task.model, 'codex-fast');
+    await waitFor(() => h.codex.starts.some((s) => s.model === 'codex-fast'));
+
+    // 3. Explicit --agent retains priority even when another agent is higher priority.
+    h.claude.isAvailable = true;
+    const explicitOut = await execFileAsync(
+      process.execPath,
+      [LOOCHAT_BIN, 'main-dispatch', '--agent', 'codex', '--model', 'codex-fast', '--title', 'Explicit Codex', '--message', 'Write unit tests', '--request-id', 'cli-explicit-1'],
+      { env: { ...process.env, ...env } },
+    );
+    const explicitJson = JSON.parse(explicitOut.stdout) as { result: { task: { agent: string; model: string | null } } };
+    assert.equal(explicitJson.result.task.agent, 'codex');
+    assert.equal(explicitJson.result.task.model, 'codex-fast');
+
+    // 4. Accidentally calling `loochat spawn` inside a Goal main conversation does NOT mislead the user to enable chat collaboration.
+    await assert.rejects(
+      () =>
+        execFileAsync(
+          process.execPath,
+          [LOOCHAT_BIN, 'spawn', '--agent', 'codex', '--name', 'worker', '--message-file', '/dev/null', '--request-id', 'bad-spawn'],
+          { env: { ...process.env, ...env, LOOCHAT_TEAM_SOCKET: '', LOOCHAT_TEAM_KEY: '' } },
+        ),
+      (err: any) => {
+        const stderr = String(err?.stderr ?? '');
+        assert.match(stderr, /loochat main-dispatch/);
+        assert.doesNotMatch(stderr, /Enable collaboration/i);
+        return true;
+      },
+    );
+
+    // 5. Running `loochat main-dispatch` outside a Goal main conversation produces a clear message without mentioning enabling collaboration.
+    await assert.rejects(
+      () =>
+        execFileAsync(
+          process.execPath,
+          [LOOCHAT_BIN, 'main-dispatch', '--message', 'hello'],
+          { env: { ...process.env, LOOCHAT_MAIN_SOCKET: '', LOOCHAT_MAIN_TOKEN: '' } },
+        ),
+      (err: any) => {
+        const stderr = String(err?.stderr ?? '');
+        assert.match(stderr, /LoopX Goal main conversation/);
+        assert.doesNotMatch(stderr, /Enable collaboration/i);
+        return true;
+      },
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('loop dispatch auto-grants safe supervision by default and respects per-loop pause/revoke and global supervision switch', async () => {
+  const h = await createHarness();
+  try {
+    // 1. Default GeneralSettings has supervisionEnabled === true.
+    assert.equal(h.manager.generalSettings().supervisionEnabled, true);
+    assert.equal(h.ledger.supervision.isEnabled(), true);
+
+    const loopA = await h.bindGoalThread('goal_sup_a', h.wsA, 'workspace_auto', 'Loop A');
+    const loopB = await h.bindGoalThread('goal_sup_b', h.wsB, 'workspace_auto', 'Loop B');
+    const loopRo = await h.bindGoalThread('goal_sup_ro', h.wsA, 'read_only', 'Loop RO');
+    const routeA = { channel: 'main_conversation', goalId: 'goal_sup_a', parentThreadId: loopA.id, originId: loopA.id };
+    const routeB = { channel: 'main_conversation', goalId: 'goal_sup_b', parentThreadId: loopB.id, originId: loopB.id };
+    const routeRo = { channel: 'main_conversation', goalId: 'goal_sup_ro', parentThreadId: loopRo.id, originId: loopRo.id };
+
+    // 2. Writable loop dispatch automatically gets safe supervision grant ['retry','continue','review','rework'].
+    const dispA1 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Writable child A1',
+      objective: 'Implement patch',
+      returnRoute: routeA,
+    });
+    const grantA1 = h.ledger.supervision.getTaskGrant(dispA1.task.id);
+    assert.ok(grantA1 && grantA1.revokedAt === null, 'writable loop dispatch must auto-grant supervision');
+    assert.deepEqual(grantA1.actions, ['retry', 'continue', 'review', 'rework']);
+
+    // 3. Readonly loop dispatch automatically gets readonly-safe grant ['retry','continue'] ONLY.
+    const dispRo = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Readonly child',
+      objective: 'Inspect repo',
+      readonly: true,
+      returnRoute: routeRo,
+    });
+    const grantRo = h.ledger.supervision.getTaskGrant(dispRo.task.id);
+    assert.ok(grantRo && grantRo.revokedAt === null, 'readonly loop dispatch must auto-grant safe subset');
+    assert.deepEqual(grantRo.actions, ['retry', 'continue']);
+
+    // 4. Outward/approval-gated task stays awaiting_approval with NO grant until approved.
+    const gated = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Outward send',
+      objective: 'Publish externally',
+      ownerStep: 'outward',
+      returnRoute: routeA,
+    });
+    assert.equal(gated.task.status, 'awaiting_approval');
+    assert.equal(h.ledger.supervision.getTaskGrant(gated.task.id), null, 'approval-gated task must NOT auto-grant');
+
+    // 5. Explicitly pausing/revoking supervision for Loop A via HTTP stops auto-granting subsequent Loop A dispatches,
+    //    while Loop B remains unaffected and continues auto-granting.
+    const pauseRes = await fetch(`${h.httpBase}/api/steward/supervision/loop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goalId: 'goal_sup_a', parentThreadId: loopA.id, enabled: false, reason: 'owner_revoked_in_loop' }),
+    });
+    assert.equal(pauseRes.status, 200);
+    const surfPaused = await h.ledger.inbox.surface({ goalId: 'goal_sup_a', parentThreadId: loopA.id });
+    assert.equal(surfPaused.loopSupervisionPaused, true);
+
+    const dispA2 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child A2 after pause',
+      objective: 'Should stay ungranted',
+      returnRoute: routeA,
+    });
+    assert.equal(h.ledger.supervision.getTaskGrant(dispA2.task.id), null, 'paused loop must NOT auto-grant new tasks');
+
+    const dispB1 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsB,
+      title: 'Child B1 unaffected',
+      objective: 'Loop B still auto-grants',
+      returnRoute: routeB,
+    });
+    assert.ok(h.ledger.supervision.getTaskGrant(dispB1.task.id)?.revokedAt === null, 'Loop B must remain auto-granted');
+
+    // 6. Re-enabling Loop A resumes automatic grants for subsequent Loop A dispatches.
+    const resumeRes = await fetch(`${h.httpBase}/api/steward/supervision/loop`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goalId: 'goal_sup_a', parentThreadId: loopA.id, enabled: true }),
+    });
+    assert.equal(resumeRes.status, 200);
+    const dispA3 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsA,
+      title: 'Child A3 after resume',
+      objective: 'Should auto-grant again',
+      returnRoute: routeA,
+    });
+    assert.ok(h.ledger.supervision.getTaskGrant(dispA3.task.id)?.revokedAt === null, 'resumed loop must auto-grant again');
+
+    // 7. Turning OFF global supervision switch stops auto-granting across ALL loops.
+    const offRes = await fetch(`${h.httpBase}/api/general-settings`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${h.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+    });
+    assert.equal(offRes.status, 200);
+    const dispB2 = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn',
+      agent: 'codex',
+      cwd: h.wsB,
+      title: 'Child B2 with global off',
+      objective: 'Should stay ungranted when global off',
+      returnRoute: routeB,
+    });
+    assert.equal(h.ledger.supervision.getTaskGrant(dispB2.task.id), null, 'global supervision OFF must NOT auto-grant');
   } finally {
     await h.close();
   }
