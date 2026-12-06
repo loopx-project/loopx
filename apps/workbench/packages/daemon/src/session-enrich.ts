@@ -1,5 +1,5 @@
 import type { AgentAdapter } from './adapters/types.js';
-import { goalClues, lastGoal, readSessionEnds } from './session-classify.js';
+import { goalClues, isManagerWorkspaceCwd, lastGoal, readSessionEnds } from './session-classify.js';
 
 /** What makes a native session a LoopX Goal session, and how that was found out. */
 export interface SessionLoopx {
@@ -16,6 +16,21 @@ export interface SessionLoopx {
   goals?: string[];
 }
 
+const LOOPX_CLEARED = Symbol('sessionLoopxCleared');
+
+/** Whether a scan positively established that `session` carries no LoopX Goal clue (full transcript read or manager workspace). */
+export function isSessionLoopxCleared(session: object): boolean {
+  return Boolean((session as Record<symbol, unknown>)[LOOPX_CLEARED]);
+}
+
+function setSessionLoopxCleared(session: object, cleared: boolean): void {
+  if (cleared) {
+    Object.defineProperty(session, LOOPX_CLEARED, { value: true, configurable: true, enumerable: false });
+  } else {
+    delete (session as Record<symbol, unknown>)[LOOPX_CLEARED];
+  }
+}
+
 /** The two things this needs from the LoopX adapter, so the scan never depends on how it asks the core. */
 export interface LoopxLookup {
   /** The core's bindings by host session id. Throws when the core cannot be asked. */
@@ -28,6 +43,7 @@ interface Read {
   updatedAt: string | null;
   origin: 'app' | 'cli' | null;
   clue: { goalId: string; kind: 'bootstrap' | 'activation'; all: string[] } | null;
+  complete: boolean;
 }
 
 /**
@@ -59,11 +75,17 @@ export class SessionEnricher {
     for (const session of sessions) {
       const read = this.reads.get(`${agent}/${session.sessionId}`);
       session.origin = read?.origin ?? null;
+      delete session.loopx;
+      setSessionLoopxCleared(session, false);
       if (!this.loopx) continue;
+      const managerWorkspace = isManagerWorkspaceCwd(session.cwd);
       const bound = core?.get(session.sessionId);
-      const clue = read?.clue ?? null;
+      const clue = managerWorkspace ? null : (read?.clue ?? null);
       const goalId = bound?.goalId ?? clue?.goalId;
-      if (!goalId) continue;
+      if (!goalId) {
+        if (managerWorkspace || read?.complete) setSessionLoopxCleared(session, true);
+        continue;
+      }
       const found = await goal(goalId);
       // A core that cannot be asked proves nothing about the Goal, so the session is left plain until it can.
       if (found === null && !bound) continue;
@@ -83,13 +105,14 @@ export class SessionEnricher {
   }
 
   private async read(adapter: AgentAdapter, session: { sessionId: string; cwd: string; updatedAt: string | null }): Promise<Read> {
-    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null };
+    const none: Read = { updatedAt: session.updatedAt, origin: null, clue: null, complete: false };
     try {
       const { sessionPath } = (await adapter.sessionLocation?.(session.sessionId, session.cwd)) ?? { sessionPath: null };
       if (!sessionPath) return none;
       const ends = await readSessionEnds(sessionPath);
       if (!ends) return none;
-      return { updatedAt: session.updatedAt, origin: adapter.sessionOrigin?.(ends.firstLine) ?? null, clue: lastGoal(goalClues(ends.text)) };
+      const clue = isManagerWorkspaceCwd(session.cwd) ? null : lastGoal(goalClues(ends.text));
+      return { updatedAt: session.updatedAt, origin: adapter.sessionOrigin?.(ends.firstLine) ?? null, clue, complete: ends.complete };
     } catch {
       return none;
     }

@@ -13,7 +13,8 @@ import { goalContextBlock } from './context.js';
 import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
 import { cliFromEnv, GoalStateCache, GoalStatusUnavailable, readControllerTurn, readGoalState, submitControllerInput, type GoalState, type LoopxCli } from './status.js';
-import type { LoopxLookup, SessionLoopx } from '../../session-enrich.js';
+import { isManagerWorkspaceCwd } from '../../session-classify.js';
+import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
   dataDir: string;
@@ -185,8 +186,27 @@ export class LoopxService implements LoopxHooks {
     if (!manager) return;
     const titles = new Map<string, string>();
     for (const s of sessions) if (s.loopx && !s.loopx.missing) titles.set(s.loopx.goalId, s.loopx.goalTitle);
+    // Evict stale content-derived bindings once a complete re-scan or manager-workspace check confirms no Goal clue.
+    for (const session of sessions) {
+      if (session.loopx) continue;
+      const thread = manager.threadOfSession(session.agent, session.sessionId);
+      if (!thread) continue;
+      const existing = this.bindings.get(thread.id);
+      if (
+        existing?.basis === 'content' &&
+        (isSessionLoopxCleared(session) || isManagerWorkspaceCwd(thread.cwd) || isManagerWorkspaceCwd(session.cwd))
+      ) {
+        this.bindings.delete(thread.id);
+        manager.announceLoopx(thread.id);
+      }
+    }
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
+      if (binding.basis === 'content' && isManagerWorkspaceCwd(binding.workspace)) {
+        this.bindings.delete(threadId);
+        manager.announceLoopx(threadId);
+        continue;
+      }
       const found = await this.lookup().goal(binding.goalId);
       if (found === null) continue;
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
