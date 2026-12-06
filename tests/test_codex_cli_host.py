@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from loopx.control_plane.turn_driver.codex_cli import (
+    CodexFailureObservation,
     _codex_error_info_category,
     run_codex_cli_host,
 )
@@ -150,3 +151,16 @@ def test_codex_cli_host_rejects_retired_legacy_engine_toggle(
 
     assert raised.value.code == OAR_LEGACY_ENGINE_REMOVED_CODE
     assert raised.value.failure_kind == "contract_rejected"
+
+
+def test_codex_failure_observation_classifies_structured_and_incomplete_streams() -> None:
+    obs = CodexFailureObservation()
+    assert obs.observe_stdout('{"type":"turn.failed","error":{"code":"model_at_capacity"}}') is True
+    assert obs.failure_kind(complete=True) == "provider_capacity"
+    assert obs.failure_kind(complete=False) == "unknown"
+
+    diag = CodexFailureObservation()
+    assert diag.observe_stdout("{truncated") is False
+    diag.observe_stderr("Server overloaded; please retry.")
+    assert diag.failure_kind(complete=True) == "provider_overloaded"
+    assert diag.failure_kind(complete=False) == "unknown"

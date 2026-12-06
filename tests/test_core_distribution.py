@@ -1681,7 +1681,13 @@ assert record['result_kind'] == 'validated_completion'
             "pathlib.Path('reports/total.txt').write_text(str(total))",
         ])
     else:
-        behavior.append("assert args[args.index('--sandbox') + 1] == 'read-only'")
+        behavior.extend([
+            "import tomllib",
+            "settings = tomllib.loads('\\n'.join(args[i+1] for i,a in enumerate(args) if a == '-c'))",
+            "assert settings['sandbox_mode'] == 'read-only' and settings['approval_policy'] == 'never'",
+            "assert os.environ.get('OAR_CODEX_SANDBOX') == 'read-only'",
+            "assert '--sandbox' not in args",
+        ])
     behavior.append(
         "result.update(result_kind='validated_completion', summary=f'Inventory total: {total}', "
         "work_evidence=['artifact:inventory.json'], validation_evidence=['check:inventory-total'])"
