@@ -21,7 +21,6 @@ from .context_delivery_retention_scan import (
     _JsonObjectReader,
     _ShallowDirectory,
     _candidate_is_directly_protected,
-    _collect_active_continuity_references,
     _collect_root_entries,
     _dir_witness,
     _expand_protected_closure,
@@ -45,8 +44,10 @@ from .context_delivery_retention_checkpoint import (
 )
 from .context_delivery_session_retention import (
     RETENTION_PROTECTED_CACHE_NAME as RETENTION_PROTECTED_CACHE_NAME,
+    _PrecollectedContinuity,
     _ProtectedWitnessEntry,
     cached_entry_still_unsettled,
+    collect_sweep_continuity_state,
     effective_sweep_interval,
     load_protected_witness_cache,
     run_auxiliary_prune_after_top_sweep,
@@ -533,7 +534,7 @@ def _verify_targets_via_ref_scan(
     max_ref_scan_bytes_per_sweep: int,
     settlement_cache: dict[tuple[str, str, str, str], bool],
     read_json: _JsonObjectReader,
-) -> tuple[list[_CandidateDirectory], int] | None:
+) -> tuple[list[_CandidateDirectory], int, int] | None:
     """Confirm no kept or uninspected capture protects any candidate target; checkpoint on budget exhaustion."""
     invalid_found = 0
     protected.update(_expand_protected_closure(protected, owned_by_name=inspected_by_name))
@@ -542,7 +543,7 @@ def _verify_targets_via_ref_scan(
     ]
     if not remaining_targets:
         _remove_refscan_checkpoint(root, uid=uid)
-        return [], invalid_found
+        return [], invalid_found, ref_scan_remaining
 
     tamper_recheck_pending = bool(seen_frontiers) and not frontier
     while (frontier or tamper_recheck_pending) and unscanned_dirs:
@@ -619,7 +620,7 @@ def _verify_targets_via_ref_scan(
                 ]
                 if not remaining_targets:
                     _remove_refscan_checkpoint(root, uid=uid)
-                    return [], invalid_found
+                    return [], invalid_found, ref_scan_remaining
                 _persist_paused_refscan(
                     root=root, uid=uid, remaining_targets=remaining_targets,
                     inspected_by_name=inspected_by_name,
@@ -682,7 +683,7 @@ def _verify_targets_via_ref_scan(
         ]
         if not remaining_targets:
             _remove_refscan_checkpoint(root, uid=uid)
-            return [], invalid_found
+            return [], invalid_found, ref_scan_remaining
         seen_frontiers |= round_frontier
         completed_witnesses = {
             k: v for k, v in next_round_witnesses.items() if k in unscanned_dirs
@@ -692,7 +693,7 @@ def _verify_targets_via_ref_scan(
         next_frontier = set()
 
     _remove_refscan_checkpoint(root, uid=uid)
-    return remaining_targets, invalid_found
+    return remaining_targets, invalid_found, ref_scan_remaining
 
 
 def _select_prune_targets(
@@ -711,30 +712,32 @@ def _select_prune_targets(
     max_inspect_bytes_per_sweep: int,
     max_ref_scan_bytes_per_sweep: int,
     read_json: _JsonObjectReader | None = None,
-) -> tuple[list[_CandidateDirectory], int]:
+) -> tuple[list[_CandidateDirectory], int, int, _PrecollectedContinuity | None]:
     active_reader = read_json or _read_regular_json_object
     if (
         max_delete_per_sweep <= 0
         or max_inspect_per_sweep <= 0
         or max_inspect_bytes_per_sweep <= 0
     ):
-        return [], 0
+        return [], 0, 0, None
     initial_aged, _ = _partition_shallow_candidates(
         shallow_by_prefix, protected_names=caller_protected_names,
         current_now=current_now, min_age_seconds=min_age_seconds,
         keep_recent_per_prefix=keep_recent_per_prefix,
     )
     if not initial_aged:
-        return [], 0
+        return [], 0, max_ref_scan_bytes_per_sweep, None
 
     abs_root, resolved_root = _resolved_variants(root)
-    continuity = _collect_active_continuity_references(
+    collected_cont = collect_sweep_continuity_state(
         non_ephemeral_dirs, uid=uid, abs_root=abs_root, resolved_root=resolved_root,
         max_scan_bytes=max_ref_scan_bytes_per_sweep, read_json=active_reader,
     )
-    if continuity is None:
-        return [], 0
-    active_refs, active_digests, continuity_bytes = continuity
+    if collected_cont is None:
+        return [], 0, 0, None
+    continuity_state, continuity_bytes = collected_cont
+    active_refs = set(continuity_state.active_refs)
+    active_digests = set(continuity_state.active_digests)
     ref_scan_remaining = max_ref_scan_bytes_per_sweep - continuity_bytes
 
     protected = set(caller_protected_names) | active_refs
@@ -743,13 +746,13 @@ def _select_prune_targets(
         min_age_seconds=min_age_seconds, keep_recent_per_prefix=keep_recent_per_prefix,
     )
     if not aged_shallow:
-        return [], 0
+        return [], 0, ref_scan_remaining, continuity_state
 
     checkpoint, checkpoint_fail_closed = _load_refscan_checkpoint(
         root, uid=uid, read_json=active_reader
     )
     if checkpoint_fail_closed:
-        return [], 0
+        return [], 0, 0, None
 
     inspected_by_name: dict[str, _CandidateDirectory] = {}
     settlement_cache: dict[tuple[str, str, str, str], bool] = {}
@@ -769,7 +772,7 @@ def _select_prune_targets(
         if resumed is None:
             _remove_refscan_checkpoint(root, uid=uid)
         elif resumed.done_empty:
-            return [], resumed.invalid_aged
+            return [], resumed.invalid_aged, resumed.ref_scan_remaining, continuity_state
 
     if resumed is None:
         aged_name_set = {item.name for item in aged_shallow}
@@ -793,7 +796,7 @@ def _select_prune_targets(
         )
         save_protected_witness_cache(root, uid=uid, entries=protected_cache)
         if not preliminary_reclaimable:
-            return [], invalid_aged
+            return [], invalid_aged, ref_scan_remaining, continuity_state
         unscanned_dirs: dict[str, _ShallowDirectory] = {
             item.name: item for item in (*kept_shallow, *uninspected_aged)
         }
@@ -830,9 +833,9 @@ def _select_prune_targets(
         settlement_cache=settlement_cache, read_json=active_reader,
     )
     if verified is None:
-        return [], invalid_aged
-    final_targets, invalid_scanned = verified
-    return final_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned
+        return [], invalid_aged, 0, None
+    final_targets, invalid_scanned, ref_scan_after_top = verified
+    return final_targets[:max_delete_per_sweep], invalid_aged + invalid_scanned, ref_scan_after_top, continuity_state
 
 
 def _skipped_result(reason: str, *, failed: int = 0) -> ContextDeliveryPruneResult:
@@ -885,7 +888,7 @@ def _run_prune_sweep(
         if collected is None:
             return _skipped_result("scan_failed", failed=1)
         shallow_by_prefix, non_ephemeral_dirs, scanned = collected
-        targets, invalid_inspected = _select_prune_targets(
+        targets, invalid_inspected, ref_scan_remaining, continuity_state = _select_prune_targets(
             shallow_by_prefix, non_ephemeral_dirs=non_ephemeral_dirs,
             caller_protected_names=protected_names, runtime_root=runtime_root,
             root=root, uid=uid, current_now=current_now,
@@ -904,9 +907,7 @@ def _run_prune_sweep(
         for target in targets:
             try:
                 target_stat = os.lstat(target.path)
-                if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(
-                    target_stat.st_mode
-                ):
+                if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(target_stat.st_mode):
                     continue
                 if uid is not None and target_stat.st_uid != uid:
                     continue
@@ -923,7 +924,10 @@ def _run_prune_sweep(
             keep_recent_per_prefix=effective_keep_recent, deleted_so_far=deleted,
             effective_max_delete=effective_max_delete,
             effective_max_inspect_bytes=effective_max_inspect_bytes,
-            effective_max_ref_scan_bytes=effective_max_ref_scan_bytes,
+            ref_scan_bytes_remaining=ref_scan_remaining,
+            caller_protected_names=protected_names,
+            precollected_continuity=continuity_state,
+            read_json=_read_regular_json_object,
         )
         scanned += aux_scanned
         deleted += aux_deleted
