@@ -298,3 +298,66 @@ test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, f
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
 });
+
+test('sidebar header icon buttons carry self-explanatory hover titles across urgent, quiet, and folder states', () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const thread = (id: string, cwd: string, bound = false): Thread => ({
+    id,
+    title: id,
+    agent: 'codex',
+    cwd,
+    cwdReal: cwd,
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-03-01T10:00:00Z',
+    updatedAt: '2026-03-01T10:00:00Z',
+    ...(bound ? { loopxInfo: { goalId: 'goal-1', goalTitle: 'Bound goal', missing: false } } : {}),
+  } as Partial<Thread>) as Thread;
+
+  try {
+    // 1. Default activity view with 1 Goal waiting on the person -> bell title explains current mode, dot count, and click action.
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => (k.endsWith('.activity') ? '1' : null) } });
+    const urgentHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a', true), thread('t2', '/code/app-b'), thread('t3', '/code/app-c'), thread('t4', '/code/app-d')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set(['goal-1']),
+      onNewMain() {},
+      onSearch: async () => [],
+      onHide() {},
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectUrgent', 1)}"`));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newHint')}"`));
+    assert.match(urgentHtml, new RegExp(`aria-label="${t('sidebar.search')}"[^>]*title="${t('sidebar.searchAll')}"`));
+    assert.match(urgentHtml, new RegExp(`data-testid="sidebar-ws-more"[^>]*title="${t('sidebar.workspacesMore', 2).replace('+', '\\+')}"`));
+
+    // 2. Default activity view with nothing waiting -> bell title explains current mode and click action.
+    const quietHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set<string>(),
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(quietHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byProjectHint')}"`));
+    assert.match(quietHtml, new RegExp(`data-testid="sidebar-new-btn"[^>]*title="${t('sidebar.newThread')}"`));
+
+    // 3. Project-grouped view -> bell title explains grouped mode and switching back to activity order.
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (k: string) => (k.endsWith('.activity') ? '0' : null) } });
+    const folderHtml = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [thread('t1', '/code/app-a')],
+      agents: [],
+      sections: [],
+      selectedId: null,
+      needsYouGoals: new Set<string>(),
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    assert.match(folderHtml, new RegExp(`data-testid="sidebar-order-btn"[^>]*title="${t('sidebar.byActivityHint')}"`));
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
