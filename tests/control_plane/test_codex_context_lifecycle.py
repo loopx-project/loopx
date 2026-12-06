@@ -1105,6 +1105,38 @@ def test_real_hook_cli_handles_standalone_and_late_postcompact(tmp_path, monkeyp
     assert not registry.exists() and not runtime.exists()
 
 
+@pytest.mark.parametrize("byte_cap", [127, 65537])
+def test_real_hook_cli_retains_original_capture_when_prefetch_is_rejected(tmp_path, monkeypatch, byte_cap):
+    event = setup(tmp_path, monkeypatch)
+    original, first = project(tmp_path)
+    deliver(tmp_path, event, read_pages(tmp_path, first))
+    registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
+    installed_cli = os.environ.get("LOOPX_NATIVE_CONTEXT_CLI")
+    cli = [installed_cli] if installed_cli else [sys.executable, "-m", "loopx.entrypoint"]
+    command = [*cli, "--registry", str(registry), "--runtime-root", str(runtime),
+        "quota", "context-hook", "--context-delivery", "on", "--codex-app",
+        "--codex-context-dir", str(tmp_path)]
+    event.update(source="compact", epoch_prefetch={
+        "enabled": True,
+        "initiator": "turn_driver",
+        "max_output_bytes": byte_cap,
+        "prefetch_command": ["cat", first["recovery"]["path"]],
+    })
+    for _ in range(2):
+        result = subprocess.run(command, input=json.dumps(event), capture_output=True, text=True, timeout=20,
+            cwd=Path(__file__).resolve().parents[2])
+        assert result.returncode == 0, result.stderr
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        assert first["recovery"]["sha256"] in output["additionalContext"]
+        assert "quota context-read" in output["additionalContext"]
+        assert "epochPrefetch" not in output
+    recovery = first["recovery"]
+    pages = capture_pages(recovery["path"], recovery["sha256"])
+    assert json.loads("".join(page["content"] for page in pages)) == original
+    assert not (tmp_path / "epoch_prefetch.sqlite").exists()
+    assert not registry.exists() and not runtime.exists()
+
+
 def test_real_hook_cli_retires_unreadable_journal_before_io_recovers(tmp_path, monkeypatch):
     event = setup(tmp_path, monkeypatch)
     payload = {"ok": True, "plan_summary": {"requirements": "Preserve every obligation. " * 1000}}
