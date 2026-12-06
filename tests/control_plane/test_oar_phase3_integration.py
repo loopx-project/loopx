@@ -552,6 +552,39 @@ def test_oar_codex_chat_reports_only_current_turn_envelope_intents(tmp_path: Pat
         client.close_transport()
 
 
+@pytest.mark.parametrize("transport_error", [TimeoutError("lost open reply"), OarHostError("lost", "lost open reply", failure_kind="transport_lost")])
+def test_codex_chat_abandoned_open_releases_only_its_allocated_session(tmp_path, transport_error):
+    class LostOpenClient:
+        def __init__(self):
+            self.live = {"unrelated-session"}
+            self.opened_key = None
+
+        def open_session(self, params, **kwargs):
+            assert params["cancelOpenOnDisconnect"] is True
+            assert kwargs["timeout"] >= 30.0
+            assert kwargs["client_environment"] is not None
+            self.opened_key = params["sessionKey"]
+            self.live.add(self.opened_key)
+            raise transport_error
+
+        def close_session(self, key, *, timeout):
+            assert timeout == 0.25
+            self.live.remove(key)
+
+    client = LostOpenClient()
+    with pytest.raises((TimeoutError, CodexChatAgentError)):
+        CodexChatAgentSession.start(
+            codex_bin="codex",
+            work_dir=tmp_path,
+            goal_id="goal-chat-oar",
+            objective="Recover an abandoned opening handshake",
+            oar_client=client,
+            oar_runtime_id="scripted",
+        )
+    assert client.opened_key and client.opened_key.startswith("oar_")
+    assert client.live == {"unrelated-session"}
+
+
 def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_close(
     tmp_path: Path,
 ) -> None:
