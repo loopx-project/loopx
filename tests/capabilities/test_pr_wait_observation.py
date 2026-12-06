@@ -453,9 +453,9 @@ def test_original_journal_recovery_does_not_run_fresh_observation(tmp_path, monk
     _, _, _, _, argv = _native_wait_turn(tmp_path, monkeypatch, "file")
     calls = []
     monkeypatch.setattr(pr_lifecycle, "fetch_github_pr_lifecycle_payload", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(turn, "load_loopx_turn_plan_from_journal", lambda *args, **kwargs: {
+    monkeypatch.setattr(turn, "load_loopx_turn_resume_source", lambda *args, **kwargs: ({
         "turn_envelope": {"agent_id": "agent-a"},
-    })
+    }, None))
     monkeypatch.setattr(turn_run_once, "execute_turn_run_once", lambda *args, **kwargs: {
         "ok": True, "status": "committed", "effects": {
             "host_invoked": False, "state_written": False, "quota_spent": False,

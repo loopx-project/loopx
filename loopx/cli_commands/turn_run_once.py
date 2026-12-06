@@ -116,6 +116,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -133,6 +134,7 @@ def execute_turn_run_once(
             native_session_binding_resolver=native_session_binding_resolver,
             native_task_validator=native_task_validator,
             validator_builder=build_loopx_turn_command_validator,
+            recorded_execution_context=recorded_execution_context,
         )
         role_preview = bind_codex_role_preview(args, payload, project=project,
             runtime_root=runtime_root, registry_path=registry_path, has_validator=task_validator is not None,
@@ -917,6 +919,7 @@ def execute_turn_run_once(
             retry_failed=bool(args.retry_failed_turn),
             resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
             and bool(getattr(args, "resume_turn_key", None)),
+            explicit_replay=bool(getattr(args, "resume_turn_key", None)),
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,

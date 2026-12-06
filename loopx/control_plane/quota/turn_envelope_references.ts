@@ -16,7 +16,8 @@ import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated
 import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
+  CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
+  cliVisionAuditView,
   compactFields, completeSourceHash, decisionSourceHash, integer, isNonEmptyFilePath,
   object, pickNonNull, pickOwn, scalarString, shellQuote, text, textList,
 } from "./turn_envelope_codec.ts";
@@ -396,22 +397,19 @@ export function referenceExploreGuidance(payload: JsonObject): JsonObject {
     work_context: {...context, sources}}}};
 }
 
-const VISION_AUDIT_PATH = "$.vision_continuation_audit";
-const CLI_VISION_AUDIT_REFERENCE = {
-  projection_ref: VISION_AUDIT_PATH, projection_view: "cli_channel", required: true,
-};
+const VISION_AUDIT_PATH = CLI_VISION_AUDIT_REFERENCE.projection_ref;
 
-/** The writer checks the entire view against the root fields before sharing
- * them. The capture reader uses the existing interaction owner to present it. */
-function cliVisionAuditView(owner: JsonObject): JsonObject | undefined {
-  if (owner.schema_version !== "vision_continuation_audit_v0" || owner.required !== true) return undefined;
-  const view = pickOwn(owner, ["required", "required_before_closeout", "recommended_action"]);
-  const judge = object(owner.vision_gap_judge);
-  if (Object.keys(judge).length) view.vision_gap_judge = pickOwn(judge, [
-    "done", "decision", "reason", "agent_judge_instruction", "evidence_read_instruction",
-    "registry_read_instruction", "done_only_when", "continue_when", "otherwise",
-  ]);
-  return view;
+/** Resolve the same named view the selection reader presents. This view is
+ * only for planning a model read; the signed capture remains the source. */
+export function expandCliVisionAuditForRead(payload: JsonObject): JsonObject {
+  if (payload.schema_version !== COMPLETE_TURN_DECISION_VERSION) return payload;
+  const interaction = object(payload.interaction_contract), cli = object(interaction.cli_channel);
+  const audit = object(cli.vision_continuation_audit);
+  if (audit.projection_view !== "cli_channel") return payload;
+  requireVisionAuditReferences(payload);
+  const view = cliVisionAuditView(object(payload.vision_continuation_audit));
+  if (!view) throw new EffectRuntimeRequestError("CLI Vision audit view requires its inline owner");
+  return {...payload, interaction_contract: {...interaction, cli_channel: {...cli, vision_continuation_audit: view}}};
 }
 
 /** Exact copies use the complete root as their projection. */

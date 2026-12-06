@@ -313,8 +313,27 @@ async function handleMethod(
     }
     case "oar.prompt":
       return hub.sendPrompt(decodeSendPromptParams(params));
-    case "oar.prompt_stream":
-      return hub.sendPrompt(decodeSendPromptParams(params), streamSink);
+    case "oar.prompt_stream": {
+      const promptParams = decodeSendPromptParams(params);
+      const closeOnDisconnect = (params.close_on_disconnect ?? params.closeOnDisconnect) === true;
+      if (!closeOnDisconnect) {
+        return hub.sendPrompt(promptParams, streamSink);
+      }
+      let disconnected = false;
+      const onDisconnect = (): void => {
+        if (disconnected) return;
+        disconnected = true;
+        void hub.closeSession(promptParams.sessionKey).catch(() => {});
+      };
+      socket.once("end", onDisconnect).once("close", onDisconnect);
+      if (socket.destroyed || socket.readableEnded) onDisconnect();
+      else socket.resume();
+      try {
+        return await hub.sendPrompt(promptParams, streamSink);
+      } finally {
+        socket.off("end", onDisconnect).off("close", onDisconnect);
+      }
+    }
     case "oar.deliver":
       return hub.deliver({
         sessionKey: requireNonEmptyString(params.session_key ?? params.sessionKey, "session_key"),

@@ -604,11 +604,16 @@ def test_doctor_probes_node_once_and_registers_oar_runtime_check_when_selected(
     assert "@botiverse/oar" in str(missing_check["detail"])
     assert missing_pkg_payload["ok"] is False
 
-    # 3. With LOOPX_EXECUTION_ENGINE=legacy, oar_runtime check is not registered as required.
+    # 3. With LOOPX_EXECUTION_ENGINE=legacy, oar_runtime remains required and fails with migration guidance.
     calls.clear()
     observed_version[0] = "v24.21.0\n"
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
     legacy_payload = collect_doctor()
     assert len(calls) == 1
-    assert legacy_payload["oar_runtime"]["engine_selected"] is False
-    assert not any(check["id"] == "oar_runtime" for check in legacy_payload["checks"])
+    assert legacy_payload["oar_runtime"]["engine_selected"] is True
+    assert legacy_payload["oar_runtime"]["ready"] is False
+    legacy_check = next(check for check in legacy_payload["checks"] if check["id"] == "oar_runtime")
+    assert legacy_check["required"] is True
+    assert legacy_check["ok"] is False
+    assert "LOOPX_EXECUTION_ENGINE=legacy" in str(legacy_check["detail"])
+    assert legacy_payload["ok"] is False

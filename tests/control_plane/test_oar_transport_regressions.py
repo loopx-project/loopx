@@ -90,91 +90,80 @@ def install_sdk(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("engine", ["legacy", "oar"])
-def test_ordinary_dsh_host_uses_the_selected_engine(tmp_path, monkeypatch, engine):
-    calls = install_sdk(monkeypatch)
-    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", engine)
+def test_ordinary_dsh_host_runs_single_track_on_oar_and_rejects_legacy_engine(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
     client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
     monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
     config = turn_host_adapter.DshHostConfig(workspace=tmp_path)
     result = turn_host_adapter.run_dsh_host(_signed_request(), config=config)
     assert result["result_kind"] == "wait"
-    assert bool(client.opens) is (engine == "oar")
-    assert bool(calls) is (engine == "legacy")
+    assert len(client.opens) == 1
 
-
-def test_legacy_dsh_restores_sdk_identity_and_profile_without_oar(tmp_path, monkeypatch):
-    calls = install_sdk(monkeypatch)
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
-    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: pytest.fail("legacy engine must fail fast"))
+    with pytest.raises(OarHostError, match="has been removed") as exc:
+        turn_host_adapter.run_dsh_host(_signed_request(), config=config)
+    assert exc.value.code == "oar_legacy_engine_removed"
+
+
+def test_oar_dsh_session_profile_rejects_legacy_engine_and_preserves_native_binding(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
     runtime = tmp_path / "runtime"
     lineage = {"goal_id": "fixture-goal", "agent_id": "fixture-agent", "todo_id": "todo_fixture"}
     request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
     arguments = dict(provider="deepseek-official", model="fixture-model", reasoning_effort="high", max_tokens=2048,
                      workspace=tmp_path, session_root=tmp_path / "dsh", session_id="fixture-lineage", env={})
-    assert turn_dsh_host.dsh_session_profile_digest(arguments) == session_profile.dsh_session_profile_digest(arguments)
     created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
-    assert created is not None and created.session_id.startswith("fixture-lineage-")
+    assert created is not None and created.session_id is None
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: client)
     turn_host_adapter.run_dsh_turn(
         **{**arguments, "session_id": created.session_id}, prompt="First task", cordis=None,
         runtime_bin=None, request_timeout_seconds=10, store_created_session=created.store_created,
     )
     request["session"]["action"] = "resume"
     restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
-    assert restored.session_id == created.session_id
+    assert restored is not None and restored.session_id == "fixture-native"
     turn_host_adapter.run_dsh_turn(
         **{**arguments, "session_id": restored.session_id}, prompt="Continue", cordis=None,
         runtime_bin=None, request_timeout_seconds=10, resume_existing=True,
         confirm_resume=restored.confirm_resume,
     )
-    assert ("resume", created.session_id) in calls
-    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
-    with pytest.raises(BuiltInHostError, match="dsh_session_binding_changed"):
-        turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
-
-
-def test_legacy_dsh_chat_uses_sdk_with_read_only_env(tmp_path, monkeypatch):
-    calls = install_sdk(monkeypatch)
+    assert client.opens[-1].get("resume") == "fixture-native"
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
-    monkeypatch.setattr(dsh, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
+    with pytest.raises(OarHostError) as exc:
+        turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+    assert exc.value.code == "oar_legacy_engine_removed"
+
+
+def test_dsh_chat_and_binding_reject_retired_legacy_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
     adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",
                                  model="fixture-model", reasoning_effort="high")
-    events = []
-    adapter.start_turn("Status", lambda kind, _payload: events.append(kind))
-    assert "answer.final" in events
-    assert calls[0][1]["env"]["DSH_PERMISSION_MODE"] == "read-only"
-    assert adapter.capabilities()["streaming"] is False
+    assert adapter.capabilities()["streaming"] is True
+    assert adapter.capabilities()["interrupt"] is True
+    with pytest.raises(OarHostError) as dsh_exc:
+        adapter.start_turn("Status", lambda *_args: None)
+    assert dsh_exc.value.code == "oar_legacy_engine_removed"
+    with pytest.raises(OarHostError) as exc:
+        host_binding.managed_executor_binding_from_host_args(
+            ["--host", "dsh"],
+            environ={"LOOPX_EXECUTION_ENGINE": "legacy", "DEEPSEEK_API_KEY": "fixture-token"},
+        )
+    assert exc.value.code == "oar_legacy_engine_removed"
 
 
-@pytest.mark.parametrize("available", [True, False])
-def test_legacy_dsh_cli_readiness_uses_sdk_probe(available):
-    binding = host_binding.managed_executor_binding_from_host_args(
-        ["--host", "dsh"],
-        environ={"LOOPX_EXECUTION_ENGINE": "legacy", "DEEPSEEK_API_KEY": "fixture-token"},
-        module_probe=lambda _name: available,
-    )
-    assert binding["available"] is available
-    assert binding["runtime_probe"]["module"] == "deepseek_harness"
-
-
-def test_claude_legacy_switch_preserves_real_stdio_start_and_resume(tmp_path, monkeypatch):
+def test_claude_chat_runs_single_track_on_oar_and_rejects_legacy_engine(tmp_path, monkeypatch):
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
-    monkeypatch.setattr(providers, "default_oar_client", lambda: pytest.fail("rollback launched OAR"))
     binary = tmp_path / "claude"
-    record = tmp_path / "args.jsonl"
-    binary.write_text(
-        f"#!{sys.executable}\nimport json, sys\n"
-        f"with open({str(record)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "print(json.dumps({'type': 'result', 'session_id': 'fixture-claude', 'result': 'Complete answer.'}))\n"
-    )
+    binary.write_text(f"#!{sys.executable}\nraise SystemExit(9)\n")
     binary.chmod(0o700)
     adapter = providers.ClaudeCodeAdapter.start(claude_bin=str(binary), work_dir=tmp_path)
-    for _ in range(2):
-        assert adapter.start_turn("Question", lambda *_args: None)["message"] == "Complete answer."
-    invocations = [json.loads(line) for line in record.read_text().splitlines()]
-    assert "--session-id" in invocations[0]
-    assert invocations[1][invocations[1].index("--resume") + 1] == "fixture-claude"
-    assert all(row[row.index("--permission-mode") + 1] == "plan" for row in invocations)
+    assert not hasattr(adapter, "_start_turn_legacy")
+    assert not hasattr(adapter, "current_process")
+    with pytest.raises(OarHostError) as exc:
+        adapter.start_turn("Question", lambda *_args: None)
+    assert exc.value.code == "oar_legacy_engine_removed"
 
 
 INCOMPLETE = [
@@ -308,7 +297,7 @@ def test_dsh_oar_rejects_unsupported_cordis_instead_of_dropping_it(tmp_path, mon
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
     monkeypatch.setattr(turn_host_adapter, "default_oar_client", lambda: pytest.fail("unsupported overlay launched OAR"))
     config = turn_host_adapter.DshHostConfig(workspace=tmp_path, cordis=tmp_path / "custom-patch.json")
-    with pytest.raises(BuiltInHostError, match="dsh_cordis_requires_legacy_engine"):
+    with pytest.raises(BuiltInHostError, match="dsh_cordis_requires_operation_module"):
         turn_host_adapter.run_dsh_host(_signed_request(), config=config)
 
 
@@ -852,7 +841,6 @@ def test_expired_codex_probe_neither_launches_legacy_nor_caches_a_negative_resul
         return {"available": False}
 
     monkeypatch.setattr(codex_cli, "default_oar_client", lambda: SimpleNamespace(probe_runtime=slow_probe))
-    monkeypatch.setattr(codex_cli, "_run_codex_cli_exec_session", lambda *a, **kw: pytest.fail("late exec dispatch"))
     with pytest.raises(BuiltInHostError) as failed:
         codex_cli.run_codex_cli_host(_request(), runtime_root=tmp_path / "runtime", project=tmp_path,
                                      codex_bin=str(executable), timeout_seconds=0.05)
