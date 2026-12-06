@@ -1465,6 +1465,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const details = object(context.context_details);
   const supportingSource = supportingIndexSource(details);
   for (const field of decisionFields) include(field);
+  include("peer_coordination_digest");
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
   const replan = object(context.replan_action_packet);
