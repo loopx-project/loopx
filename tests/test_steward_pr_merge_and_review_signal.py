@@ -369,6 +369,29 @@ def test_observe_github_repository_prs_fails_closed_on_page_error(monkeypatch) -
     assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
 
 
+@pytest.mark.parametrize("coverage", ["missing", "invalid", "missing_number", "cursor_cycle"])
+def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> None:
+    first = _graphql_page([_graphql_node(_sample_pr(number=10))], has_next_page=True, end_cursor="p2")
+    last = _graphql_page([_graphql_node(_sample_pr(number=11))])
+    connection = last["data"]["repository"]["pullRequests"]
+    if coverage == "missing":
+        connection.pop("pageInfo")
+    elif coverage == "invalid":
+        connection["pageInfo"]["hasNextPage"] = "false"
+    elif coverage == "missing_number":
+        connection["nodes"][0].pop("number")
+    elif coverage == "cursor_cycle":
+        connection["pageInfo"].update(hasNextPage=True, endCursor="p2")
+    pages = iter([first, last])
+
+    def run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(next(pages)), stderr="")
+
+    assert observe_github_repository_prs("org/repo", runner=run) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
 def test_observe_github_repository_prs_steps_down_page_size_on_transient_gateway_errors() -> None:
     attempts: list[tuple[int, str | None]] = []
 
