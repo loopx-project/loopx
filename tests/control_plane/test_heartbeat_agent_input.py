@@ -327,12 +327,21 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(cold)
     present("0")
     assert load("--permission-rule", "Keep evidence private.") == cold
+    for incomplete in (
+        {"exit_code": 1, "output": json.dumps(cold)},
+        {"truncated": True, "exit_code": 0, "output": json.dumps(cold)},
+        {"session_id": 5, "exit_code": None, "output": json.dumps(cold)},
+    ):
+        observe(cold)
+        present(json.dumps(incomplete))
+        assert load("--permission-rule", "Keep evidence private.") == cold
     observe(cold)
-    present(json.dumps(cold))
     present("x" * (128 * 1024))
+    present(json.dumps(cold))  # Exact bytes beyond the inspection window cannot qualify.
     assert load("--permission-rule", "Keep evidence private.") == cold
     observe(cold)
-    present(json.dumps(cold))
+    present(json.dumps({"exit_code": 0, "output": json.dumps(cold)}))
+    present("x" * (128 * 1024))  # A later tool cannot erase earlier observed output.
     warm = load("--permission-rule", "Keep evidence private.")
     assert "wake_nonce" not in warm
     assert len(warm["task_body"].encode()) < len(cold["task_body"].encode()) * 0.6
@@ -370,8 +379,26 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(cold)
     assert load("--permission-rule", "Keep different evidence private.") == changed
 
+    moved = tmp_path / "moved-workspace"
+    moved.mkdir()
+    event("SessionStart", cwd=moved, source="resume")
+    monkeypatch.chdir(moved)
+    moved_cold = load("--permission-rule", "Keep evidence private.")
+    assert moved_cold["task_body"] == cold["task_body"] and moved_cold["wake_nonce"] != cold["wake_nonce"]
+    observe(moved_cold, cwd=tmp_path)
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    observe(moved_cold, cwd=moved)
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    observe(moved_cold, cwd=moved)
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == warm
 
-def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
+
+def test_invalid_wake_anchor_skips_transcript_content(tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver import codex_context_history
     from loopx.control_plane.turn_driver.native_heartbeat_wake import _presented
 
@@ -380,7 +407,7 @@ def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
         stream.truncate(128 * 1024 + 1)
 
     def unexpected_snapshot(*args, **kwargs):
-        pytest.fail("An out-of-window wake must fall back before reading transcript content")
+        pytest.fail("An invalid cursor must fall back before opening the transcript")
 
     monkeypatch.setattr(codex_context_history, "_snapshot", unexpected_snapshot)
     assert not _presented({"session_id": "sample", "cwd": str(tmp_path)},
