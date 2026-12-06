@@ -56,7 +56,8 @@ export function StewardOverview({
   onBrowseFiles,
   focusedGoal,
   ledger,
-  boundStewardGoalId,
+  bridgeSnap: parentBridgeSnap,
+  stewardMonitorGoal: parentStewardMonitorGoal,
   onPeekSession,
   onOpenLarkBridge,
 }: {
@@ -77,25 +78,39 @@ export function StewardOverview({
   onBrowseFiles?: (threadId: string) => void;
   focusedGoal?: GoalRequest;
   ledger?: StewardLedgerSnapshot | null;
-  boundStewardGoalId?: string | null;
+  bridgeSnap?: LarkBridgeSnapshot | null;
+  stewardMonitorGoal?: LoopxGoal | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
   const [promotedMap, setPromotedMap] = useState<Record<string, { goalId: string; goalTitle: string }>>({});
-  const [bridgeSnap, setBridgeSnap] = useState<LarkBridgeSnapshot | null>(null);
+  const hasParentBridge = parentBridgeSnap !== undefined;
+  const hasParentMonitorGoal = parentStewardMonitorGoal !== undefined;
+  const [localBridge, setLocalBridge] = useState<{ token: string | undefined; settled: boolean; snap: LarkBridgeSnapshot | null }>({
+    token: undefined,
+    settled: false,
+    snap: null,
+  });
   useEffect(() => { setExpandedGoalId(focusedGoal?.goalId ?? null); }, [focusedGoal]);
+  const shouldFetchLocalBridge = !hasParentBridge && !failure && Boolean(api) && Boolean(onOpenLarkBridge);
   useEffect(() => {
-    if (failure || !api || !onOpenLarkBridge) { setBridgeSnap(null); return; }
+    if (!shouldFetchLocalBridge) {
+      setLocalBridge({ token: '', settled: true, snap: null });
+      return;
+    }
     let active = true;
     const controller = new AbortController();
+    setLocalBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
     void fetchLarkBridgeSnapshot(token, controller.signal).then(
-      snap => { if (active) setBridgeSnap(snap); },
-      () => { if (active) setBridgeSnap(null); },
+      snap => { if (active) setLocalBridge({ token, settled: true, snap }); },
+      () => { if (active) setLocalBridge({ token, settled: true, snap: null }); },
     );
     return () => { active = false; controller.abort(); };
-  }, [token, failure, api, onOpenLarkBridge, goals.length]);
+  }, [shouldFetchLocalBridge, token, goals.length]);
+  const bridgeSnap = hasParentBridge ? parentBridgeSnap : localBridge.snap;
+  const localBridgePending = shouldFetchLocalBridge && (localBridge.token !== token || !localBridge.settled);
 
   const needsYou = needsYouGoalIds(attention);
   const stopped = goals.filter(goal => goal.activationState === 'stopped');
@@ -170,8 +185,9 @@ export function StewardOverview({
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
   const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
-  const effectiveBoundStewardGoalId = boundStewardGoalId ?? resolveBoundStewardGoalId(bridgeSnap);
-  const stewardMonitorGoal = resolveStewardMonitorGoal(goals, effectiveBoundStewardGoalId);
+  const stewardMonitorGoal = hasParentMonitorGoal
+    ? parentStewardMonitorGoal
+    : (localBridgePending ? null : resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(bridgeSnap)));
 
   const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
     attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}

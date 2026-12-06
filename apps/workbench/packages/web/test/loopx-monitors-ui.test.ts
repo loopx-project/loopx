@@ -1027,3 +1027,165 @@ test('StewardStatusDock invalidates stale monitor rows immediately on Goal switc
     globalThis.fetch = saved;
   }
 });
+
+test('StewardOverview obeys parent single-owner stewardMonitorGoal while bridge is pending without duplicate bridge fetch or Goal A/B split', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let bridgeFetchCount = 0;
+  let statusFetchCount = 0;
+  let resolveLocalBridge: ((res: Response) => void) | null = null;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        bridgeFetchCount += 1;
+        return await new Promise<Response>((resolve) => { resolveLocalBridge = resolve; });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/connections')) {
+        return Response.json({ ok: true, connections: [] });
+      }
+      if (url.includes('/api/loopx/status.json?goal_id=')) {
+        statusFetchCount += 1;
+        const goalId = url.includes('steward-agent-b') ? 'steward-agent-b' : 'steward-agent-a';
+        const todoId = goalId === 'steward-agent-b' ? 'todo_b1' : 'todo_a1';
+        return Response.json({
+          goal_filter: goalId,
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: goalId,
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [{
+                  todo_id: todoId,
+                  text: `${goalId} monitor`,
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '30m',
+                }],
+                open_count: 1,
+                done_count: 0,
+                total_count: 1,
+              },
+            }],
+          },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    const goalA = {
+      goalId: 'steward-agent-a',
+      parentId: null,
+      title: 'Steward A',
+      objective: null,
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    };
+    const goalB = {
+      goalId: 'steward-agent-b',
+      parentId: null,
+      title: 'Steward B',
+      objective: null,
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    };
+    const baseProps = {
+      token: 'tok',
+      api: {} as Api,
+      goals: [goalA, goalB],
+      attention: [],
+      failure: null,
+      loading: false,
+      onChanged: () => {},
+      onRetry: () => {},
+      threads: [],
+      onOpenThread: () => {},
+      defaultAgent: 'codex',
+      onOpenLarkBridge: () => {},
+    };
+
+    // Case 1: Parent (App.tsx) bridge GET is still pending -> passes bridgeSnap={null} & stewardMonitorGoal={null}.
+    // Overview MUST NOT fire a second bridge GET and MUST NOT enable fallback Goal A monitors.
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, {
+        ...baseProps,
+        bridgeSnap: null,
+        stewardMonitorGoal: null,
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(bridgeFetchCount, 0, 'parent-owned bridgeSnap must suppress duplicate Overview bridge fetch');
+    assert.equal(statusFetchCount, 0, 'pending parent stewardMonitorGoal must not fetch fallback Goal A monitors');
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-steward-monitors-goal'])).length, 0);
+
+    // Parent bridge GET resolves to bound Goal B -> Overview immediately renders Goal B monitors.
+    await act(async () => {
+      renderer!.update(React.createElement(StewardOverview, {
+        ...baseProps,
+        bridgeSnap: null,
+        stewardMonitorGoal: goalB,
+      }));
+      await tick();
+      await tick();
+    });
+    const groupB = renderer!.root.find(n => Boolean(n.props['data-steward-monitors-goal']));
+    assert.equal(groupB.props['data-steward-monitors-goal'], 'steward-agent-b');
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_b1').length, 1);
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_a1').length, 0);
+    renderer!.unmount();
+
+    // Case 2: Standalone StewardOverview (without parent props) also waits while its own bridge GET is pending.
+    statusFetchCount = 0;
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, baseProps));
+      await tick();
+      await tick();
+    });
+    assert.equal(bridgeFetchCount, 1);
+    assert.equal(statusFetchCount, 0, 'standalone Overview must wait for pending bridge before falling back to Goal A');
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-steward-monitors-goal'])).length, 0);
+
+    assert.ok(resolveLocalBridge);
+    await act(async () => {
+      resolveLocalBridge!(Response.json({
+        ok: true,
+        revision: 1,
+        app_steward_binding_id: 'b-2',
+        connections: [{
+          binding_id: 'b-2',
+          app_ref: 'steward-2',
+          context_kind: 'steward',
+          project_ref: 'steward-agent-b',
+          project_title: 'Steward B',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'workspace_write',
+          audience: 'owner',
+          listener_status: 'listening',
+          managed_steward: { available: true, prepared: true, scheduling_enabled: true, goal_active: true, goal_id: 'steward-agent-b' },
+        }],
+        stop_recoveries: [],
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.find(n => Boolean(n.props['data-steward-monitors-goal'])).props['data-steward-monitors-goal'], 'steward-agent-b');
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_b1').length, 1);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
