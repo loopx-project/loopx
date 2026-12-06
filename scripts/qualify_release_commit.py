@@ -38,6 +38,7 @@ PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
+_MAX_SHARD_TEMP_BASE_DIR_LEN = 32
 _PUBLIC_SAFETY_SURFACE_PREFIXES = (
     "loopx/public_safe_text.py",
     "loopx/chat.py",
@@ -287,6 +288,31 @@ def _remove_tree_tolerant(root: Path) -> None:
         return
 
 
+def _shard_temp_base_dir(
+    *,
+    os_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    default_tempdir: str | None = None,
+    short_base: Path = Path("/tmp"),
+) -> str | None:
+    """Prefer /tmp on POSIX when the default temp root is long (e.g. macOS /var/folders)."""
+    effective_os = os.name if os_name is None else os_name
+    if effective_os != "posix":
+        return None
+    effective_env = os.environ if env is None else env
+    explicit_tmpdir = effective_env.get("TMPDIR")
+    if explicit_tmpdir and len(explicit_tmpdir) <= _MAX_SHARD_TEMP_BASE_DIR_LEN:
+        return None
+    effective_default = tempfile.gettempdir() if default_tempdir is None else default_tempdir
+    if (
+        len(effective_default) > _MAX_SHARD_TEMP_BASE_DIR_LEN
+        and short_base.is_dir()
+        and os.access(short_base, os.W_OK | os.X_OK)
+    ):
+        return str(short_base)
+    return None
+
+
 def _isolated_env(
     root: Path,
     *,
@@ -511,7 +537,7 @@ def run_preflight(
             json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
         )
         return receipt
-    root = Path(tempfile.mkdtemp(prefix="lxq-preflight-")).resolve()
+    root = Path(tempfile.mkdtemp(prefix="lxq-preflight-", dir=_shard_temp_base_dir())).resolve()
     env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
     cmd = [
         str(python_bin),
@@ -576,7 +602,7 @@ def _run_shard(
         cached["resumed"] = True
         return cached, None
 
-    root = Path(tempfile.mkdtemp(prefix=f"lxq-{group}-")).resolve()
+    root = Path(tempfile.mkdtemp(prefix=f"lxq-{group}-", dir=_shard_temp_base_dir())).resolve()
     env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
     shard_durations_file: Path | None = None
     cmd = [
