@@ -11,6 +11,14 @@ import {
   comparePublicationDates,
   sortBlogIndex,
 } from "../apps/presentation/site/public/blog/blog-index.js";
+import {
+  GISCUS_CONFIG,
+  GISCUS_ORIGIN,
+  buildGiscusAttributes,
+  discussionTermFor,
+  giscusLanguageFor,
+  mountBlogComments,
+} from "../apps/presentation/site/public/blog/blog-comments.js";
 
 async function collectArticleSlugs(localeDir, { exclude = [] } = {}) {
   const entries = await readdir(localeDir, { withFileTypes: true });
@@ -363,6 +371,17 @@ export async function validateBilingualBlog(blogDir) {
       for (const hreflang of ["en", "zh-CN", "x-default"]) {
         assertIncludes(articleHtml, `hreflang="${hreflang}"`, `Blog article is missing ${hreflang}: ${slug}`);
       }
+      const commentsScript = locale.language === "en" ? "../blog-comments.js" : "../../blog-comments.js";
+      assertIncludes(
+        articleHtml,
+        `id="comments" aria-labelledby="comments-heading" data-article-slug="${slug}" data-comments-lang="${locale.language}"`,
+        `Blog article must mount GitHub Discussions comments for its slug and locale: ${locale.language}/${slug}`,
+      );
+      assertIncludes(
+        articleHtml,
+        `<script type="module" src="${commentsScript}"></script>`,
+        `Blog article must load the shared blog-comments module: ${locale.language}/${slug}`,
+      );
     }
   }
 
@@ -712,5 +731,58 @@ if (process.argv[1] && resolve(process.argv[1]) === modulePath) {
     "中文主图恢复反馈口径也必须被配对标签检查拦下",
   );
   await assertScoreMismatchRejected(blogDir);
+  // Independent contract check for the shared giscus comments loader.
+  deepStrictEqual(discussionTermFor("agent-facing-kanban"), "blog:agent-facing-kanban");
+  deepStrictEqual(giscusLanguageFor("zh-CN"), "zh-CN");
+  deepStrictEqual(giscusLanguageFor("en"), "en");
+  const zhAttrs = buildGiscusAttributes({ slug: "context-delivery", lang: "zh-CN" });
+  deepStrictEqual(zhAttrs["data-repo"], GISCUS_CONFIG.repo);
+  deepStrictEqual(zhAttrs["data-repo-id"], GISCUS_CONFIG.repoId);
+  deepStrictEqual(zhAttrs["data-category-id"], GISCUS_CONFIG.categoryId);
+  deepStrictEqual(zhAttrs["data-mapping"], "specific");
+  deepStrictEqual(zhAttrs["data-term"], "blog:context-delivery");
+  deepStrictEqual(zhAttrs["data-lang"], "zh-CN");
+  const enAttrs = buildGiscusAttributes({ slug: "context-delivery", lang: "en" });
+  deepStrictEqual(enAttrs["data-term"], zhAttrs["data-term"], "EN and ZH editions must share one discussion term");
+  deepStrictEqual(enAttrs["data-lang"], "en");
+  {
+    const appended = [];
+    const listeners = [];
+    const statusEl = { textContent: "", hidden: true };
+    const container = {
+      dataset: {},
+      getAttribute: (name) => (name === "data-article-slug" ? "context-delivery" : name === "data-comments-lang" ? "zh-CN" : null),
+      querySelector: (selector) => (selector === ".article-comments-thread" ? { appendChild: (el) => appended.push(el) } : selector === ".article-comments-status" ? statusEl : null),
+    };
+    const fakeDocument = {
+      documentElement: { lang: "zh-CN" },
+      createElement: () => {
+        const attrs = {};
+        return {
+          attrs,
+          async: false,
+          setAttribute: (k, v) => { attrs[k] = v; },
+          addEventListener: () => {},
+        };
+      },
+    };
+    const fakeWindow = { addEventListener: (_type, fn) => listeners.push(fn) };
+    deepStrictEqual(mountBlogComments(container, { documentRef: fakeDocument, windowRef: fakeWindow }), true);
+    deepStrictEqual(mountBlogComments(container, { documentRef: fakeDocument, windowRef: fakeWindow }), false, "Mounting comments must be idempotent");
+    deepStrictEqual(appended.length, 1);
+    deepStrictEqual(appended[0].attrs["data-term"], "blog:context-delivery");
+    deepStrictEqual(container.dataset.commentsState, "loading");
+    // Unrelated origin messages must be ignored.
+    listeners[0]({ origin: "https://example.invalid", data: { giscus: { error: "spoofed" } } });
+    deepStrictEqual(container.dataset.commentsState, "loading");
+    // Authentic giscus error surfaces an honest fallback message.
+    listeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { error: "giscus is not installed on this repository" } } });
+    deepStrictEqual(container.dataset.commentsState, "unavailable");
+    deepStrictEqual(statusEl.hidden, false);
+    // Authentic giscus discussion payload clears error and marks ready.
+    listeners[0]({ origin: GISCUS_ORIGIN, data: { giscus: { discussion: { id: "D_1" } } } });
+    deepStrictEqual(container.dataset.commentsState, "ready");
+    deepStrictEqual(statusEl.hidden, true);
+  }
   console.log(`blog-bilingual-index-smoke: ok (${articleSlugs.length} paired articles)`);
 }
