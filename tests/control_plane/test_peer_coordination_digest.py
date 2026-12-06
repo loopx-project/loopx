@@ -6,7 +6,9 @@ import contextlib
 import io
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, local
 from typing import Any
 
 import pytest
@@ -16,8 +18,10 @@ from canonical_authority_fixture import (
     initialize_canonical_authority,
     isolate_sqlite_runtime,
 )
+from loopx import file_lock
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.goals import peer_coordination_digest_source
 from loopx.control_plane.goals.peer_coordination_digest_source import (
     commit_displayed_peer_coordination_cursor,
     peer_coordination_cursor_path,
@@ -431,6 +435,54 @@ def test_commit_displayed_cursor_records_only_displayed_and_active_seen(tmp_path
         "opp:1",
         "opp:3",
     ]
+
+
+def test_concurrent_capture_reads_preserve_both_delivered_cues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_read = Event()
+    second_attempt = Event()
+    worker = local()
+    read_cursor = peer_coordination_digest_source.read_peer_coordination_cursor_state
+    acquire_lock = file_lock._try_acquire_kernel_lock
+
+    def read(*args: Any, **kwargs: Any) -> tuple[list[str], list[str]]:
+        snapshot = read_cursor(*args, **kwargs)
+        if getattr(worker, "ordinal", None) == 1 and not first_read.is_set():
+            first_read.set()
+            assert second_attempt.wait(5)
+        return snapshot
+
+    def acquire(lock_file: Any) -> bool:
+        acquired = acquire_lock(lock_file)
+        if not acquired and getattr(worker, "ordinal", None) == 2:
+            second_attempt.set()
+        return acquired
+
+    def deliver(ordinal: int) -> bool:
+        worker.ordinal = ordinal
+        result = peer_coordination_digest_source.commit_recovered_peer_coordination_cursor(
+            tmp_path,
+            goal_id=GOAL_ID,
+            agent_id="agent-a",
+            displayed_opportunity_ids=[f"opp:{ordinal}"],
+            turn_instance_id=f"turn:{ordinal}",
+        )
+        if ordinal == 2:
+            second_attempt.set()
+        return result
+
+    monkeypatch.setattr(peer_coordination_digest_source, "read_peer_coordination_cursor_state", read)
+    monkeypatch.setattr(file_lock, "_try_acquire_kernel_lock", acquire)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(deliver, 1)
+        assert first_read.wait(5)
+        second = executor.submit(deliver, 2)
+        assert first.result(timeout=5) and second.result(timeout=5)
+
+    seen, turns = read_cursor(tmp_path, goal_id=GOAL_ID, agent_id="agent-a")
+    assert seen == ["opp:1", "opp:2"]
+    assert sorted(turns) == ["turn:1", "turn:2"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

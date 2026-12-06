@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ...file_lock import exclusive_file_lock
 from ...paths import registry_project_root
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
 from ..quota.decision_summary import quota_decision_agent_id
@@ -449,31 +450,13 @@ def commit_displayed_peer_coordination_cursor(
 ) -> bool:
     """Advance cursor using only actually delivered IDs + still-active previously seen IDs."""
 
-    clean_turn_id = str(turn_instance_id or "").strip()
-    existing_seen_list, existing_turns = read_peer_coordination_cursor_state(
-        runtime_root, goal_id=goal_id, agent_id=agent_id
-    )
-    if clean_turn_id and clean_turn_id in existing_turns:
-        return False
-    active_set = set(_normalize_opportunity_ids(active_opportunity_ids))
-    displayed_set = set(_normalize_opportunity_ids(displayed_opportunity_ids)) & active_set
-    existing_seen = set(existing_seen_list) & active_set
-    next_seen = sorted(existing_seen | displayed_set)
-    try:
-        cursor_exists = peer_coordination_cursor_path(
-            runtime_root, goal_id=goal_id, agent_id=agent_id
-        ).exists()
-    except ValueError:
-        return False
-    next_turns = existing_turns
-    if clean_turn_id and (displayed_set or cursor_exists):
-        next_turns = _normalize_turn_ids([*existing_turns, clean_turn_id])
-    return write_peer_coordination_cursor(
+    return _commit_peer_coordination_cursor(
         runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
-        seen_opportunity_ids=next_seen,
-        delivered_turn_ids=next_turns,
+        active_opportunity_ids=active_opportunity_ids,
+        displayed_opportunity_ids=displayed_opportunity_ids,
+        turn_instance_id=turn_instance_id,
     )
 
 
@@ -487,26 +470,64 @@ def commit_recovered_peer_coordination_cursor(
 ) -> bool:
     """Commit cursor idempotently after digest-verified recovery or readback."""
 
-    clean_turn_id = str(turn_instance_id or "").strip()
-    existing_seen_list, existing_turns = read_peer_coordination_cursor_state(
-        runtime_root, goal_id=goal_id, agent_id=agent_id
-    )
-    displayed = _normalize_opportunity_ids(displayed_opportunity_ids)
-    next_seen = sorted(set(existing_seen_list) | set(displayed))
-    next_turns = (
-        _normalize_turn_ids([*existing_turns, clean_turn_id])
-        if clean_turn_id and (next_seen or existing_turns)
-        else existing_turns
-    )
-    if next_seen == existing_seen_list and next_turns == existing_turns:
-        return False
-    return write_peer_coordination_cursor(
+    return _commit_peer_coordination_cursor(
         runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
-        seen_opportunity_ids=next_seen,
-        delivered_turn_ids=next_turns,
+        active_opportunity_ids=None,
+        displayed_opportunity_ids=displayed_opportunity_ids,
+        turn_instance_id=turn_instance_id,
     )
+
+
+def _commit_peer_coordination_cursor(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    active_opportunity_ids: Sequence[str] | None,
+    displayed_opportunity_ids: Sequence[str],
+    turn_instance_id: str | None,
+) -> bool:
+    """Serialize delivery updates scoped to one Agent's advisory cursor."""
+
+    clean_turn_id = str(turn_instance_id or "").strip()
+    displayed = set(_normalize_opportunity_ids(displayed_opportunity_ids))
+    active = (
+        set(_normalize_opportunity_ids(active_opportunity_ids))
+        if active_opportunity_ids is not None else None
+    )
+    if active is not None:
+        displayed.intersection_update(active)
+    try:
+        path = peer_coordination_cursor_path(runtime_root, goal_id=goal_id, agent_id=agent_id)
+    except ValueError:
+        return False
+    if not displayed and not path.exists():
+        return False
+
+    with exclusive_file_lock(path, timeout_seconds=0.25, operation="peer_coordination_cursor_delivery"):
+        existing_seen, existing_turns = read_peer_coordination_cursor_state(
+            runtime_root, goal_id=goal_id, agent_id=agent_id
+        )
+        seen = set(existing_seen)
+        if active is not None:
+            if clean_turn_id and clean_turn_id in existing_turns:
+                return False
+            seen.intersection_update(active)
+        next_seen = sorted(seen | displayed)
+        receipt_present = bool(next_seen or existing_turns) if active is None else bool(displayed) or path.exists()
+        next_turns = (
+            _normalize_turn_ids([*existing_turns, clean_turn_id])
+            if clean_turn_id and receipt_present else existing_turns
+        )
+        return write_peer_coordination_cursor(
+            runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            seen_opportunity_ids=next_seen,
+            delivered_turn_ids=next_turns,
+        )
 
 
 def maybe_commit_turn_peer_coordination_cursor(

@@ -96,6 +96,9 @@
 - **M1（已随本 PR 落地 — 条件式默认开启）：** 普通 `loopx quota should-run` Turn 无需手动开启，自动调用 TS `peer_coordination_digest.ts`。仅当同 Goal 注册活跃 Agent `>= 2` 且相对接收者实盘 Turn 游标（`peer-coordination-cursors/<agent_id>.json`）出现新 `opportunity_id` 时，`TurnEnvelope`（`v0`/`v1`）才会嵌入 `peer_coordination_digest`（`schema: "peer_digest_v0"`、`read_only: true`、`grants_authority: false`），含 `,"peer_coordination_digest":` 字段键在内的序列化增量严格 `<=300 B`。繁忙 Turn 仅注入 `shared_target_collision_risk`（`"collision"`）与 `peer_verification_needed`（`"verify"`）；空闲 Turn（`caller_lanes` 为空）注入 `peer_verification_needed`（`"verify"`）与高优 `peer_unleased_lane_attention`（`"unleased"`）。只读 `--dry-run` 预览在有合格信号时可显示该摘要，但绝不创建或推进持久游标；单 Agent、无合格新机会、游标未变、调度器跳过/观察状态或显式配置 `off`（`coordination.peer_coordination_digest: "off"` / `LOOPX_PEER_COORDINATION_DIGEST=off`）均整字段省略（`0 B`）。实盘非预览且未被跳过的 Turn 仅将本次**实际展示**的条目 ID 与仍然活跃的历史已读 ID 写入游标（被 `omitted` 截断的条目保留未读以便后续 Turn 继续透出，已消解条目自动清理）。
 - **M2（后续可选）：** 基于 `(opportunity_id, basis_digest)` 通过 `manager-inbox` 完成带冷却窗的 `offer` / `accept` / `decline` 握手，防止对拒绝或暂不可达 Peer 重复打扰。
 
+同一 Goal 下同一 Agent 的游标在交付后串行更新，包括并发读回不同捕获的情况。
+游标写入超时后，已经交付的响应仍可使用。尚未登记的提示可在后续 Turn 出现。
+
 ### 扩展与宿主契约
 
 核心匹配语义与宿主无关；Antigravity 或其他运行时通过可选宿主观测 profile 提供路由可达性，未启用时自动保守保留 `host_observer_unavailable`，但仍可依托持久 `manager-inbox` 与 canonical Todo/lease 完成协同对齐。
