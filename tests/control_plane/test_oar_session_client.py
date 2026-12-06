@@ -294,6 +294,11 @@ sys.stdin.readline()
                 time.sleep(0.025)
             session = json.loads(ready.read_text())
             assert client.health()["pid"] == session["pid"]
+            # The real daemon must publish a natively private locator before
+            # either client can discover it, including a protected Windows DACL.
+            locators = list((tmp_path / "host").glob("oar-host-*.json"))
+            assert len(locators) == 1
+            oar_client.require_private_path(locators[0])
             first.communicate(input=b"exit\n", timeout=10)
             assert first.returncode == 0
             reply = client.prompt({"session_key": session["key"], "input": "Continue after launcher exit."})
@@ -710,7 +715,16 @@ def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
     assert fp3 != fp2
 
     contract_file.write_text('{"phases":["host_execute","validation"]}', encoding="utf-8")
-    assert oar_client._source_fingerprint() != fp3
+    fp4 = oar_client._source_fingerprint()
+    assert fp4 != fp3
+
+    helper = fake_root / "loopx" / "control_plane" / "runtime" / "private_permissions.py"
+    helper.parent.mkdir()
+    helper.write_text("pass\n", encoding="utf-8")
+    fp5 = oar_client._source_fingerprint()
+    assert fp5 != fp4
+    helper.write_text("# changed ACL contract\n", encoding="utf-8")
+    assert oar_client._source_fingerprint() != fp5
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shutdown signals")

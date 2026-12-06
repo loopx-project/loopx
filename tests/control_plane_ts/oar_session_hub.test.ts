@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scriptedRuntime } from "@botiverse/oar/testing";
+import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {
@@ -196,11 +197,19 @@ test("restricted session options reject caller arguments that replace permission
   }
 });
 
-test("Codex native resume must confirm a read-only sandbox before model input", { skip: process.platform === "win32" }, async t => {
+test("Codex native resume must confirm session identity and a read-only sandbox before model input", { skip: process.platform === "win32" }, async t => {
   const dir = await tempDir(t, "oar-codex-permissions-");
-  for (const sandboxType of ["dangerFullAccess", "readOnly", null]) {
+  const requestedId = "00000000-0000-4000-8000-000000000001";
+  const otherId = "00000000-0000-4000-8000-000000000002";
+  for (const [sandboxType, reportedId, method] of [
+    ["dangerFullAccess", requestedId, "thread/resume"],
+    ["readOnly", requestedId, "thread/resume"],
+    [null, requestedId, "thread/resume"],
+    ["readOnly", otherId, "thread/resume"],
+    ["readOnly", otherId, "thread/fork"],
+  ] as const) {
     const executablePath = path.join(dir, `codex-${String(sandboxType)}.mjs`);
-    const requestLog = path.join(dir, `requests-${String(sandboxType)}.jsonl`);
+    const requestLog = path.join(dir, `requests-${String(sandboxType)}-${reportedId}-${method.split("/")[1]}.jsonl`);
     await writeFile(executablePath, `#!${process.execPath}\n` + `
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
@@ -212,8 +221,8 @@ lines.on("line", (line) => {
   appendFileSync(${JSON.stringify(requestLog)}, JSON.stringify(request) + "\\n");
   if (request.id === undefined) return;
   const result = request.method === "initialize" ? { userAgent: "codex-cli/0.169.1" }
-    : request.method === "thread/resume" ? {
-      thread: { id: request.params.threadId, cwd: ${JSON.stringify(dir)}, turns: [] },
+    : request.method === ${JSON.stringify(method)} ? {
+      thread: { id: ${JSON.stringify(reportedId)}, cwd: ${JSON.stringify(dir)}, turns: [] },
       model: "fixture", approvalPolicy: "never", sandbox: ${JSON.stringify(sandboxType === null ? null : { type: sandboxType })},
     } : {};
   process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
@@ -223,22 +232,48 @@ lines.on("line", (line) => {
     try {
       const opening = hub.openSession({
         runtimeId: "codex", cwd: dir, executablePath, permissionMode: "read_only",
-        resume: "00000000-0000-4000-8000-000000000001", endTurnProcessesOnAbort: false,
+        resume: requestedId, ...(method === "thread/fork" ? { fork: {} } : {}), endTurnProcessesOnAbort: false,
       });
-      if (sandboxType === "readOnly") {
+      if (method === "thread/resume" && reportedId !== requestedId) {
+        await assert.rejects(opening, /did not resume the requested native session/);
+        assert.equal(hub.health().active_sessions, 0);
+      } else if (sandboxType === "readOnly") {
         const opened = await opening;
-        assert.equal(opened.native_session_id, "00000000-0000-4000-8000-000000000001");
+        assert.equal(opened.native_session_id, reportedId);
       } else {
         await assert.rejects(opening, /resume did not confirm the requested permissions/);
         assert.equal(hub.health().active_sessions, 0);
       }
       const requests = (await readFile(requestLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-      assert.ok(requests.some(request => request.method === "thread/resume"));
+      assert.ok(requests.some(request => request.method === method && request.params.threadId === requestedId));
       assert.equal(requests.some(request => request.method === "turn/start"), false);
     } finally {
       await hub.disposeAll();
     }
   }
+});
+
+test("a runtime which aliases a fork to its parent is released without publishing a session", async t => {
+  const base = scriptedRuntime({ id: "fork-fixture", turn: turn => { turn.say("ok"); } });
+  const dispose = t.mock.fn();
+  const hub = new OarSessionHub({ runtimeResolver: async () => ({
+    ...base, refusedSessionOptions: {},
+    session: async (installation, options) => {
+      const { fork, ...resume } = options;
+      assert.ok(fork);
+      const existing = await base.session(installation, resume);
+      return new Proxy(existing, { get(target, key) {
+        if (key === "dispose") return async () => { dispose(); await target.dispose(); };
+        return Reflect.get(target, key, target);
+      } });
+    },
+  }) });
+  t.after(() => hub.disposeAll());
+  await assert.rejects(hub.openSession({
+    runtimeId: base.id, cwd: "/tmp", resume: "original", fork: {}, permissionMode: "unrestricted_explicit",
+  }), /did not fork a distinct native session/);
+  assert.equal(dispose.mock.callCount(), 1);
+  assert.equal(hub.activeSessionCount, 0);
 });
 
 test("error_mapping converts typed OAR errors and FailureClass outcomes into LoopX taxonomy", () => {
@@ -1701,9 +1736,18 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
+  const privateHelper = path.resolve(import.meta.dirname, "../../loopx/control_plane/runtime/private_permissions.py");
+  const pythonArgs: string[] = [];
+  if (process.platform === "win32") {
+    const python = resolveTestPython();
+    execFileSync(python, ["-I", "-c",
+      "import runpy, sys; from pathlib import Path; runpy.run_path(sys.argv[1])[\"protect_private_path\"](Path(sys.argv[2]), directory=True)",
+      privateHelper, dir]);
+    pythonArgs.push("--python", python);
+  }
   const child = spawn(
     process.execPath,
-    [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test"],
+    [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test", ...pythonArgs],
     {
       env: {
         ...process.env,
@@ -1730,6 +1774,9 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   }
   assert.ok(info, "session_host_server did not publish locator");
   assert.equal(info.token, token);
+  if (pythonArgs.length) {
+    execFileSync(pythonArgs[1]!, ["-I", privateHelper, "--verify-snapshot", infoPath]);
+  }
 
   // 1) Wrong-length and same-length wrong tokens are rejected as unauthorized.
   const sendOnce = (payload: Record<string, unknown>) =>

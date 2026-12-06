@@ -1058,7 +1058,8 @@ export class OarSessionHub {
           : null;
         const savedKeyUnavailable = saved &&
           (saved.legacy_session_id === null || saved.status !== "closed" || saved.native_session_id !== params.resume);
-        if (savedKeyUnavailable || (legacy && legacy.upstreamThreadId !== params.resume)) {
+        const forkWouldReuseArchive = params.fork !== undefined && (saved || legacy);
+        if (savedKeyUnavailable || (legacy && legacy.upstreamThreadId !== params.resume) || forkWouldReuseArchive) {
           throw new EffectRuntimeRequestError(
             `OAR session key '${sessionKey}' already belongs to a persisted stream`,
             "oar_session_exists",
@@ -1159,8 +1160,14 @@ export class OarSessionHub {
       const session = await runtime.session(effectiveInstallation, built.sessionOptions);
       openedSession = session;
       owner?.throwIfAborted();
-      if (legacySessionId && session.id !== params.resume) {
-        throw new EffectRuntimeRequestError("OAR did not resume the archived native session", "oar_session_exists");
+      if (params.resume !== undefined && !params.fork && session.id !== params.resume) {
+        throw new EffectRuntimeRequestError(
+          "OAR did not resume the requested native session",
+          legacySessionId ? "oar_session_exists" : "oar_session_not_found",
+        );
+      }
+      if (params.fork && session.id === params.resume) {
+        throw new EffectRuntimeRequestError("OAR did not fork a distinct native session", "oar_unsupported_session_option");
       }
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {

@@ -95,7 +95,7 @@ def test_unreadable_decision_is_not_a_new_request_or_a_terminal_ack(exchange):
 
 
 def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(exchange):
-    from loopx.control_plane.collaboration.inbox import _write
+    from loopx.control_plane.collaboration.inbox import _hash, _write
 
     root, _, rid, healthy = exchange
     entry = next((root / ".local/manager-context/entries").glob(f"*/{rid}.json"))
@@ -110,7 +110,9 @@ def test_legal_unicode_results_cannot_overflow_the_existing_receipt_bridge(excha
         _write(root / ".local/manager-context/decisions" / (request_id + ".json"),
             {**decision, "request_id": request_id})
         _write(root / ".local/manager-context/replies" / request_id / "conclusion.json",
-            {**result, "request_id": request_id, "text": "😀" * 20000})
+            {**result, "request_id": request_id,
+             "provider_delivery_id": "handoff." + _hash([request_id, "conclusion"]),
+             "text": "😀" * 20000})
     assert [item["request_id"] for item in pending(root, "delivery", "receiver")["items"]] == [healthy]
 
 

@@ -290,6 +290,14 @@ test("persisted session keys keep their original transcript across new opens and
     assert.deepEqual(hub.readPersistedSession(open.sessionKey), original);
   }
   assert.equal(resolveRuntime.mock.callCount(), 1);
+  // A recordless imported thread can resume under its key, but a child needs a new archive.
+  store.upsertSession({ sessionKey: "imported", runtimeId: runtime.id, cwd: dir, permissionMode: "read_only",
+    nativeSessionId: "parent", legacySessionId: "imported" });
+  const imported = store.getSession("imported");
+  await assert.rejects(hub.openSession({ ...open, sessionKey: "imported", resume: "parent", fork: {} }),
+    { code: "oar_session_exists" });
+  assert.equal(resolveRuntime.mock.callCount(), 1);
+  assert.deepEqual(store.getSession("imported"), imported);
   const resumed = await hub.openSession({ ...open, sessionKey: "resumed", resume: String(first.native_session_id) });
   assert.equal(resumed.native_session_id, first.native_session_id);
 });

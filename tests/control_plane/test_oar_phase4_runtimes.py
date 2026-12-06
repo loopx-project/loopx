@@ -449,6 +449,53 @@ def test_oar_chat_endpoint_discovery_and_adapter_streaming_and_failure_rejection
         client.close_transport()
 
 
+@pytest.mark.parametrize("surface", ["builtin", "claude", "dsh"])
+def test_oar_chat_stop_before_dispatch_never_reaches_the_runtime(tmp_path: Path, surface: str) -> None:
+    import sys
+
+    from loopx.chat.dsh import DshChatAdapter
+    from loopx.chat.providers import ClaudeCodeAdapter
+
+    client = _scripted_client(tmp_path)
+    opened = client.open_session({
+        "runtimeId": "scripted", "cwd": str(tmp_path), "permissionMode": "read_only",
+        "scriptedTurns": [{"text": "first native prompt"}, {"text": "second native prompt"}],
+    })
+    native_id = str(opened["native_session_id"])
+    if surface == "builtin":
+        adapter = OarChatAdapter(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
+                                 session_id=native_id, oar_client=client)
+    elif surface == "claude":
+        adapter = ClaudeCodeAdapter(claude_bin=sys.executable, work_dir=tmp_path, session_id=native_id, oar_client=client)
+    else:
+        adapter = DshChatAdapter(objective="", work_dir=tmp_path, provider="deepseek-official",
+                                 model="fixture", reasoning_effort="high", session_id=native_id, oar_client=client)
+    adapter._oar_session_key = str(opened["session_key"])
+    started = []
+
+    def stop_on_start(kind, payload):
+        if kind == "turn.started":
+            started.append(payload["upstream_turn_id"])
+            adapter.interrupt_turn(started[-1])
+
+    def stop_previous_turn(kind, payload):
+        if kind == "turn.started":
+            started.append(payload["upstream_turn_id"])
+            adapter.interrupt_turn(started[0])
+
+    try:
+        with pytest.raises(CodexChatAgentError) as stopped:
+            adapter.start_turn("Cancel before dispatch", stop_on_start)
+        assert stopped.value.error_code == "interrupted"
+        assert adapter.healthcheck()
+        assert adapter.start_turn("Continue", stop_previous_turn)["message"] == "first native prompt"
+        assert len(set(started)) == 2
+    finally:
+        adapter.close_session()
+        client.shutdown()
+        client.close_transport()
+
+
 @pytest.mark.parametrize("terminal", [
     {"kind": "handled", "outcome": {"kind": "completed"}},
     {"kind": "ended"},

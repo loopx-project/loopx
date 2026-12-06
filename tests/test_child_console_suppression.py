@@ -526,7 +526,7 @@ def test_entrypoint_windows_native_followup_call_passes_no_console_creationflags
 ) -> None:
     captured = Captured()
     monkeypatch.delenv("LOOPX_KUNLUNCODE_OUTER_CONTROLLER", raising=False)
-    monkeypatch.setattr(entrypoint_module.shutil, "which", lambda _name: sys.executable)
+    monkeypatch.setattr(entrypoint_module, "resolve_node_executable", lambda: sys.executable)
     emulate_windows_spawn(monkeypatch, entrypoint_module)
     monkeypatch.setattr(
         subprocess, "call", lambda *_args, **kwargs: (captured.record(*_args, **kwargs), 0)[1]
@@ -578,7 +578,7 @@ def _run_entrypoint_native_followup(
     monkeypatch: pytest.MonkeyPatch, captured: Captured,
 ) -> int:
     monkeypatch.delenv("LOOPX_KUNLUNCODE_OUTER_CONTROLLER", raising=False)
-    monkeypatch.setattr(entrypoint_module.shutil, "which", lambda _name: sys.executable)
+    monkeypatch.setattr(entrypoint_module, "resolve_node_executable", lambda: sys.executable)
     monkeypatch.setattr(
         subprocess, "call", lambda *_args, **kwargs: (captured.record(*_args, **kwargs), 0)[1])
     monkeypatch.setattr(

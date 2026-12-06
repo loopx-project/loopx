@@ -172,6 +172,7 @@ def antigravity_app_activation(
     agent_id: str | None = None,
     runtime_root: str | None = None,
     registry: str | None = None,
+    resolve_local_executable: bool | None = None,
 ) -> dict[str, Any]:
     return skill_facade_cli_activation(
         commands,
@@ -186,6 +187,7 @@ def antigravity_app_activation(
             runtime_root=runtime_root,
             registry=registry,
             cli_bin=cli_bin,
+            resolve_local_executable=resolve_local_executable,
         ),
     )
 

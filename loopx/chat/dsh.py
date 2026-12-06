@@ -33,6 +33,7 @@ from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS, OarHostError, OarSessionClient, default_oar_client,
     ensure_oar_execution_engine, is_oar_root_event,
 )
+from .oar_turn import OarChatTurn
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -87,6 +88,7 @@ def managed_dsh_chat_binding(
 
 @dataclass
 class _SegmentSlot:
+    oar_turn: OarChatTurn | None = None
     active: bool = False
     done: threading.Event = field(default_factory=threading.Event)
     interrupted: bool = False
@@ -154,7 +156,7 @@ class DshChatAdapter:
             with self._slot_lock:
                 previous = self._slot
                 if previous is None or not previous.is_active():
-                    slot = _SegmentSlot(active=True)
+                    slot = _SegmentSlot(active=True, oar_turn=OarChatTurn())
                     self._slot = slot
                     return slot
                 prev_done = previous.done
@@ -244,7 +246,8 @@ class DshChatAdapter:
             return payload
 
         try:
-            res = client.prompt_stream(prepare_prompt, on_event=on_stream_event, timeout=deadline.remaining())
+            assert slot.oar_turn is not None
+            res = slot.oar_turn.prompt(client, session_key, prepare_prompt, on_event=on_stream_event, timeout=deadline.remaining())
             deadline.remaining()
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":
@@ -314,7 +317,7 @@ class DshChatAdapter:
                     gate=None,
                     error_code="invalid_output_token_limit",
                 )
-            event_sink("turn.started", {"upstream_turn_id": self.session_id})
+            event_sink("turn.started", {"upstream_turn_id": slot.oar_turn.id if slot.oar_turn else self.session_id})
             event_sink("agent.phase", {"phase": "managed_host_segment", "label": "正在托管宿主上处理"})
             outcome = self._run_oar_turn(message, budget, event_sink, slot, deadline)
             if terminal_error_reason(outcome) is not None:
@@ -363,17 +366,16 @@ class DshChatAdapter:
                 slot.done.set()
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
-        del turn_id
         with self._slot_lock:
             slot = self._slot
-            if slot is not None and slot.is_active():
-                slot.interrupted = True
-            session_key = self._oar_session_key
-        if session_key is not None:
-            try:
-                (self.oar_client or default_oar_client()).abort(session_key)
-            except Exception:
-                pass
+            if slot is None or not slot.is_active():
+                return
+            turn = slot.oar_turn
+            if turn is not None and turn_id is not None and turn.id != turn_id:
+                return
+            slot.interrupted = True
+        if turn is not None:
+            turn.interrupt()
 
     def _invalidate_oar_session(
         self, client: OarSessionClient, session_key: str, *, deadline: OarTurnDeadline | None = None,

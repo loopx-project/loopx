@@ -1,221 +1,249 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useState } from 'react';
 import { t } from '../i18n';
 import {
-  IconAgents,
-  IconClock,
-  IconClose,
-  IconFolder,
+  IconBack,
+  IconChevronRight,
+  IconDesktop,
+  IconFiles,
   IconMore,
-  IconShield,
-  IconTarget,
+  IconOverview,
   IconTerminal,
+  IconTrace,
+  IconWorktree,
 } from './icons';
 
-export type RightRailTab = 'overview' | 'subtasks' | 'todos' | 'supervision';
-
 export interface LoopRightRailProps {
-  /** Whether the active conversation is a loop (shows loop-specific rail items like subtasks/supervision/todos). */
-  isLoop: boolean;
-  /** Which slide-out drawer tab is currently open, or null when collapsed. */
-  activeDrawer: RightRailTab | null;
-  onSelectDrawer: (tab: RightRailTab | null) => void;
-  /** Secondary workbench actions anchored into the same calm vertical rail. */
+  /** Controlled collapsed state; when omitted the rail manages its own collapse toggle. */
+  collapsed?: boolean;
+  /** Initial collapsed state for uncontrolled usage. */
+  defaultCollapsed?: boolean;
+  /** Called when the user expands or collapses the rail. */
+  onToggleCollapsed?: () => void;
+  /** Toggles the original overview panel (goal, todos and what needs the owner) beside the conversation. */
+  onToggleOverview?: () => void;
+  overviewOpen?: boolean;
+  /** How many overview items wait on the owner; collapsed shows a dot, expanded shows a count badge. */
+  overviewNeeds?: number;
+  overviewBusy?: boolean;
+  /** Opens the workbench's own files panel. */
   onOpenFiles?: () => void;
   filesOpen?: boolean;
-  onOpenSchedules?: () => void;
-  schedulesOpen?: boolean;
+  /** Opens the workbench's own git / worktree panel. */
+  onOpenGit?: () => void;
+  gitOpen?: boolean;
+  /** Opens the workbench's own terminal panel. */
   onOpenTerminal?: () => void;
   terminalOpen?: boolean;
+  /** Opens the workbench's own trace panel. */
+  onOpenTrace?: () => void;
+  traceOpen?: boolean;
+  /** Toggles the workbench's own desktop panel. */
+  onToggleDesktop?: () => void;
+  desktopOpen?: boolean;
+  /** Opens the thread's "more" menu, anchored just below the rail button's bottom-left corner. */
   onOpenMore?: (x: number, y: number) => void;
-  /** Drawer body rendered when activeDrawer is non-null. */
-  drawerTitle?: string;
-  drawerBody?: ReactNode;
 }
 
+const toolClass = (open: boolean | undefined) => `wb-rail-btn${open ? ' active' : ''}`;
+
 /**
- * 36px floating right-edge vertical icon pill + slide-out overlay drawer.
- * Keeps the reading column completely centered and unobstructed until the owner requests detail.
+ * Collapsible vertical icon rail along the desktop right edge.
+ *
+ * When collapsed, it rests as one quiet edge arrow (carrying a status dot while items wait on the
+ * owner). When expanded, it shows only the original workbench icons in place — overview (with its
+ * count badge), files, git, terminal, trace, desktop and more — opening each native panel directly.
  */
 export function LoopRightRail({
-  isLoop,
-  activeDrawer,
-  onSelectDrawer,
+  collapsed,
+  defaultCollapsed = false,
+  onToggleCollapsed,
+  onToggleOverview,
+  overviewOpen = false,
+  overviewNeeds = 0,
+  overviewBusy,
   onOpenFiles,
   filesOpen = false,
-  onOpenSchedules,
-  schedulesOpen = false,
+  onOpenGit,
+  gitOpen = false,
   onOpenTerminal,
   terminalOpen = false,
+  onOpenTrace,
+  traceOpen = false,
+  onToggleDesktop,
+  desktopOpen = false,
   onOpenMore,
-  drawerTitle,
-  drawerBody,
 }: LoopRightRailProps) {
-  const drawerRef = useRef<HTMLDivElement>(null);
-  const railRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!activeDrawer || typeof window === 'undefined') return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], .menu-float')) return;
-      e.stopPropagation();
-      onSelectDrawer(null);
-    };
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (drawerRef.current?.contains(target) || railRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest('.menu-float, .pop-panel.anchored-pop, [role="dialog"]')) return;
-      onSelectDrawer(null);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      document.removeEventListener('pointerdown', onPointerDown);
-    };
-  }, [activeDrawer, onSelectDrawer]);
-
-  const toggle = (tab: RightRailTab) => {
-    onSelectDrawer(activeDrawer === tab ? null : tab);
+  const [internalCollapsed, setInternalCollapsed] = useState(defaultCollapsed);
+  const isCollapsed = collapsed ?? internalCollapsed;
+  const handleToggleCollapsed = () => {
+    if (onToggleCollapsed) onToggleCollapsed();
+    else setInternalCollapsed((prev) => !prev);
   };
 
-  const hasUtilities = Boolean(onOpenFiles || onOpenTerminal || onOpenMore);
+  const needsAttention = Boolean(overviewNeeds && overviewNeeds > 0);
+  const anyPanelOpen = Boolean(
+    overviewOpen || filesOpen || gitOpen || terminalOpen || traceOpen || desktopOpen,
+  );
+  const hasTools = Boolean(
+    onOpenFiles || onOpenGit || onOpenTerminal || onOpenTrace || onToggleDesktop || onOpenMore,
+  );
+  const hasAnyButton = Boolean(onToggleOverview || hasTools);
+
+  if (isCollapsed) {
+    return (
+      <nav
+        className="wb-right-rail is-collapsed"
+        data-testid="wb-right-rail"
+        data-collapsed="true"
+        aria-label={t('rail.label')}
+      >
+        <button
+          type="button"
+          className={`wb-rail-edge-toggle${needsAttention ? ' attention' : ''}${anyPanelOpen ? ' has-open' : ''}`}
+          data-testid="rail-btn-expand"
+          aria-label={t('rail.expand')}
+          aria-expanded={false}
+          title={needsAttention ? `${t('rail.expand')} · ${t('overview.needsYou', overviewNeeds)}` : t('rail.expand')}
+          onClick={handleToggleCollapsed}
+        >
+          <IconBack size={14} />
+          {needsAttention && <span className="wb-rail-dot" aria-hidden="true" />}
+        </button>
+      </nav>
+    );
+  }
 
   return (
-    <>
-      {activeDrawer && drawerBody && (
+    <nav
+      className="wb-right-rail"
+      data-testid="wb-right-rail"
+      data-collapsed="false"
+      aria-label={t('rail.label')}
+    >
+      {hasAnyButton && (
         <>
-          <div
-            className="wb-drawer-scrim"
-            data-testid="wb-drawer-scrim"
-            aria-hidden="true"
-            onClick={() => onSelectDrawer(null)}
-          />
-          <aside
-            ref={drawerRef}
-            className="wb-right-drawer"
-            data-testid="wb-right-drawer"
-            data-drawer-tab={activeDrawer}
-            aria-label={drawerTitle ?? t('rail.label')}
+          <button
+            type="button"
+            className="wb-rail-btn wb-rail-collapse-btn"
+            data-testid="rail-btn-collapse"
+            aria-label={t('rail.collapse')}
+            aria-expanded={true}
+            title={t('rail.collapse')}
+            onClick={handleToggleCollapsed}
           >
-            <div className="wb-right-drawer-head">
-              <span className="wb-right-drawer-title">{drawerTitle}</span>
-              <button
-                type="button"
-                className="wb-rail-close"
-                aria-label={t('rail.closeDrawer')}
-                onClick={() => onSelectDrawer(null)}
-              >
-                <IconClose size={14} />
-              </button>
-            </div>
-            <div className="wb-right-drawer-body">{drawerBody}</div>
-          </aside>
+            <IconChevronRight size={14} />
+          </button>
+          <span className="wb-rail-sep" aria-hidden="true" />
         </>
       )}
 
-      <nav ref={railRef} className="wb-right-rail" data-testid="wb-right-rail" aria-label={t('rail.label')}>
+      {onToggleOverview && (
         <button
           type="button"
-          className={`wb-rail-btn${activeDrawer === 'overview' || activeDrawer === 'todos' ? ' active' : ''}`}
+          className={`wb-rail-btn${overviewOpen ? ' active' : ''}${needsAttention ? ' attention' : ''}`}
           data-testid="rail-btn-overview"
-          aria-label={t('rail.goalAndTodos')}
-          aria-pressed={activeDrawer === 'overview' || activeDrawer === 'todos'}
-          title={t('rail.goalAndTodos')}
-          onClick={() => toggle('overview')}
+          aria-label={t('overview.label')}
+          aria-pressed={Boolean(overviewOpen)}
+          aria-busy={overviewBusy}
+          title={needsAttention ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
+          onClick={onToggleOverview}
         >
-          <IconTarget size={15} />
+          <IconOverview size={16} />
+          {needsAttention && (
+            <span className="wb-rail-badge" aria-hidden="true">
+              {overviewNeeds > 9 ? '9+' : overviewNeeds}
+            </span>
+          )}
         </button>
+      )}
 
-        {isLoop && (
-          <button
-            type="button"
-            className={`wb-rail-btn${activeDrawer === 'subtasks' ? ' active' : ''}`}
-            data-testid="rail-btn-subtasks"
-            aria-label={t('rail.subtasks')}
-            aria-pressed={activeDrawer === 'subtasks'}
-            title={t('rail.subtasks')}
-            onClick={() => toggle('subtasks')}
-          >
-            <IconAgents size={15} />
-          </button>
-        )}
+      {onToggleOverview && hasTools && <span className="wb-rail-sep" aria-hidden="true" />}
 
-        {onOpenSchedules && (
-          <button
-            type="button"
-            className={`wb-rail-btn${schedulesOpen ? ' active' : ''}`}
-            data-testid="rail-btn-schedules"
-            aria-label={t('rail.schedules')}
-            aria-pressed={schedulesOpen}
-            title={t('rail.schedules')}
-            onClick={onOpenSchedules}
-          >
-            <IconClock size={15} />
-          </button>
-        )}
+      {onOpenFiles && (
+        <button
+          type="button"
+          className={toolClass(filesOpen)}
+          data-testid="rail-btn-files"
+          aria-label={t('files.files')}
+          aria-pressed={Boolean(filesOpen)}
+          title={t('files.files')}
+          onClick={onOpenFiles}
+        >
+          <IconFiles size={16} />
+        </button>
+      )}
 
-        {isLoop && (
-          <button
-            type="button"
-            className={`wb-rail-btn${activeDrawer === 'supervision' ? ' active' : ''}`}
-            data-testid="rail-btn-supervision"
-            aria-label={t('rail.supervision')}
-            aria-pressed={activeDrawer === 'supervision'}
-            title={t('rail.supervision')}
-            onClick={() => toggle('supervision')}
-          >
-            <IconShield size={15} />
-          </button>
-        )}
+      {onOpenGit && (
+        <button
+          type="button"
+          className={toolClass(gitOpen)}
+          data-testid="rail-btn-git"
+          aria-label={t('git.label')}
+          aria-pressed={Boolean(gitOpen)}
+          title={t('git.label')}
+          onClick={onOpenGit}
+        >
+          <IconWorktree size={16} />
+        </button>
+      )}
 
-        {hasUtilities && <span className="wb-rail-sep" aria-hidden="true" />}
+      {onOpenTerminal && (
+        <button
+          type="button"
+          className={toolClass(terminalOpen)}
+          data-testid="rail-btn-terminal"
+          aria-label={t('actions.terminal')}
+          aria-pressed={Boolean(terminalOpen)}
+          title={t('actions.terminal')}
+          onClick={onOpenTerminal}
+        >
+          <IconTerminal size={16} />
+        </button>
+      )}
 
-        {onOpenFiles && (
-          <button
-            type="button"
-            className={`wb-rail-btn${filesOpen ? ' active' : ''}`}
-            data-testid="rail-btn-files"
-            aria-label={t('rail.files')}
-            aria-pressed={filesOpen}
-            title={t('rail.files')}
-            onClick={onOpenFiles}
-          >
-            <IconFolder size={15} />
-          </button>
-        )}
+      {onOpenTrace && (
+        <button
+          type="button"
+          className={toolClass(traceOpen)}
+          data-testid="rail-btn-trace"
+          aria-label={t('trace.openTrace')}
+          aria-pressed={Boolean(traceOpen)}
+          title={t('trace.openTrace')}
+          onClick={onOpenTrace}
+        >
+          <IconTrace size={16} />
+        </button>
+      )}
 
-        {onOpenTerminal && (
-          <button
-            type="button"
-            className={`wb-rail-btn${terminalOpen ? ' active' : ''}`}
-            data-testid="rail-btn-terminal"
-            aria-label={t('rail.terminal')}
-            aria-pressed={terminalOpen}
-            title={t('rail.terminal')}
-            onClick={onOpenTerminal}
-          >
-            <IconTerminal size={15} />
-          </button>
-        )}
+      {onToggleDesktop && (
+        <button
+          type="button"
+          className={toolClass(desktopOpen)}
+          data-testid="rail-btn-desktop"
+          aria-label={t('desktop.title')}
+          aria-pressed={Boolean(desktopOpen)}
+          title={t('desktop.title')}
+          onClick={onToggleDesktop}
+        >
+          <IconDesktop size={16} />
+        </button>
+      )}
 
-        {onOpenMore && (
-          <button
-            type="button"
-            className="wb-rail-btn"
-            data-testid="rail-btn-more"
-            aria-label={t('app.threadMore')}
-            title={t('app.threadMore')}
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              onOpenMore(rect.left, rect.bottom + 6);
-            }}
-          >
-            <IconMore size={15} />
-          </button>
-        )}
-      </nav>
-    </>
+      {onOpenMore && (
+        <button
+          type="button"
+          className="wb-rail-btn"
+          data-testid="rail-btn-more"
+          aria-label={t('app.threadMore')}
+          title={t('app.threadMore')}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            onOpenMore(rect.left, rect.bottom + 6);
+          }}
+        >
+          <IconMore size={16} />
+        </button>
+      )}
+    </nav>
   );
 }

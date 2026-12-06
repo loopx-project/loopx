@@ -611,7 +611,7 @@ fn assert_demoted_nvm_bin_is_last_resort(
             fallback.display()
         );
         assert!(
-            best_host_ver.map_or(true, |host_ver| fallback_ver > host_ver),
+            best_host_ver.is_none_or(|host_ver| fallback_ver > host_ver),
             "fallback {} ({fallback_ver:?}) must not beat a higher-or-equal qualifying host Node ({best_host_ver:?})",
             fallback.display()
         );

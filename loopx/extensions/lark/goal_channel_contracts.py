@@ -80,6 +80,8 @@ class LarkTopicEventDecisionReason(str, Enum):
     WORKER_CO_ADDRESSED = "worker_co_addressed"
     HISTORICAL_CONTEXT_ONLY = "historical_context_only"
     BOT_MESSAGE = "bot_message"
+    BOT_LOOP_HOP_LIMIT = "bot_loop_hop_limit"
+    BOT_LOOP_COOLDOWN = "bot_loop_cooldown"
     HUMAN_IDENTITY_UNVERIFIED = "human_identity_unverified"
 
 

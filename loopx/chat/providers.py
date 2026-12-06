@@ -21,6 +21,8 @@ from ..hosts.oar_client import (
 )
 
 
+from .oar_turn import OarChatTurn, OarChatTurns
+
 EventSink = Callable[[str, dict[str, Any]], None]
 
 DIRECT_ANTHROPIC_MAX_TOKENS = 8192
@@ -173,6 +175,8 @@ class ClaudeCodeAdapter:
     _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
+    _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
+
     @property
     def upstream_thread_id(self) -> str:
         return self.session_id
@@ -262,8 +266,12 @@ class ClaudeCodeAdapter:
             return client, self._oar_session_key
 
     def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
+        with self._turns.start() as turn:
+            return self._start_turn_oar(message, event_sink, turn)
+
+    def _start_turn_oar(self, message: str, event_sink: EventSink, turn: OarChatTurn) -> dict[str, Any]:
         client, session_key = self._ensure_oar_session()
-        event_sink("turn.started", {"upstream_turn_id": self.session_id})
+        event_sink("turn.started", {"upstream_turn_id": turn.id})
         event_sink("agent.phase", {"label": "正在连接 Claude Code"})
         parts: list[str] = []
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
@@ -294,8 +302,8 @@ class ClaudeCodeAdapter:
         missing_session = {"session_not_found", "oar_session_not_found", "session_released", "disposed", "oar_session_archived"}
         for attempt in range(2):
             try:
-                prompt_result = client.prompt_stream(
-                    {"sessionKey": session_key, "input": prompt_text},
+                prompt_result = turn.prompt(
+                    client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text},
                     on_event=on_stream_event,
                     timeout=600.0,
                 )
@@ -395,14 +403,7 @@ class ClaudeCodeAdapter:
         return response
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
-        del turn_id
-        with self.lock:
-            session_key = self._oar_session_key
-        if session_key is not None:
-            try:
-                (self.oar_client or default_oar_client()).abort(session_key)
-            except Exception:
-                pass
+        self._turns.interrupt(turn_id)
 
     def close_session(self) -> None:
         with self.lock:

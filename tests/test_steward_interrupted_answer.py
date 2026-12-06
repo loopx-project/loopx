@@ -334,7 +334,10 @@ def test_native_timeout_reports_its_clock_without_extending_native_retry(
         if kind == "agent.phase" and data.get("method") == "native/timeout")
     assert diagnostic["kind"] == ("hard" if hard_limit is not None else "idle")
     assert diagnostic["limit_seconds"] == (hard_limit or 300.0)
-    assert diagnostic["native_error_count"] == ((3 if hard_limit else 4) if native_error else 0)
+    # Under hard_limit=150.0, GetCascadeTrajectory at t=240.0 enforces the hard
+    # deadline immediately without issuing a post-deadline GetCascadeTrajectorySteps
+    # RPC, so only the two pre-deadline frames (at=1.0, 120.0) are observed.
+    assert diagnostic["native_error_count"] == ((2 if hard_limit else 4) if native_error else 0)
     assert raised.value.native_error_info == {"timeout": diagnostic}
     assert language_server["now"] == (240.0 if hard_limit else 305.0)
     assert language_server["cancelled"].is_set()
@@ -427,7 +430,7 @@ def test_original_lark_timeout_keeps_typed_reason_and_never_replays(
             frame["steps"] += [{"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2 + attempt}},
                 "errorMessage": {"error": {"shortError": "EOF NATIVE_PRIVATE_SENTINEL"}}}
-                for attempt in range(index)]
+                for attempt in range(index + 1)]
         _native_clock(monkeypatch, language_server, frames)
     source = provider.event("steward-app", "native-timeout-source", "Complete this original request")
     transport.admit("steward-app", source)
@@ -732,6 +735,8 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
         login_epoch = ["original-login"]
         monkeypatch.setattr(codex_auth, "conversation_account_epoch",
                             lambda *_args, **_kwargs: (login_epoch[0], "subscription"))
+        monkeypatch.setattr(native, "probe_antigravity_endpoint",
+                            lambda *_args, **_kwargs: (False, None, "synthetic unavailable"))
         configure(runtime.coordination_runtime_root, model=None, effort=None, endpoint="antigravity", policy="flexible")
     original_thread = "working-thread" if checkpoint else "durable-thread"
     code = fake.read_text().replace('result = {"thread": {"id": "durable-thread"}}', '''result = {"thread": {"id": "durable-thread"}, "model": "gpt-6.1-sol"}
