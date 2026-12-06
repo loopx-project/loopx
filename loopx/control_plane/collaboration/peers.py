@@ -354,11 +354,13 @@ def returns(root, goal_id, agent_id, *, mark_read=False, scope=None, turn_instan
     return read_inbox_transaction(root, query, scope=scope)
 
 
+@effect_runtime_request_scope()
 def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
                            turn_instance_id: str, caller_goal_ref, cursor: str | None):
     """Supply pending peer results under the host's current Goal and Turn."""
-    from ..effect_runtime import EffectRuntimeResponseAmbiguous
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous, _runtime_fingerprint_for_request
 
+    _runtime_fingerprint_for_request()
     try:
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
@@ -717,7 +719,7 @@ def read_inbox(
     from .inbox import read_inbox_transaction
     from .turn_context_observation import delegation_read_command
     from .links import receiver_work_observations
-    from ..effect_runtime import EffectRuntimeResponseAmbiguous
+    from ..effect_runtime import EffectRuntimeResponseAmbiguous, _runtime_fingerprint_for_request
     from ...command_invocation import loopx_cli_argv
     from ...install_contract import render_host_cli_command
     from ...turn_identity import normalize_turn_instance_id
@@ -728,6 +730,9 @@ def read_inbox(
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
     if attention_only:
         read_arguments["attention_only"] = True
+    # Resolve the observation and receipt runtime revision before taking the
+    # Goal lock. Authority is still loaded and checked at each read stage.
+    _runtime_fingerprint_for_request()
     with collaboration_goal_scope(
         registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
     ) as goal_scope:

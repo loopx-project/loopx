@@ -22,6 +22,71 @@ def test_serving_mcp_still_requires_an_explicit_workspace(tmp_path):
     assert "--workspace is required when serving MCP" in result.stderr
 
 
+def test_mailbox_lock_timeout_reports_recovery_and_preserves_the_operation_key(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox import _root
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    registry = tmp_path / "registry.json"
+    goal_id = "delivery"
+    with source_session_registry_transaction(registry, operation="create_mailbox_lock_fixture", create=lambda: {
+        "profile_id": "source_session_v1", "goals": [{"id": goal_id, "repo": str(tmp_path),
+        "status": "active", "goal_instance_id": "ginst_" + "a" * 32,
+        "coordination": {"registered_agents": ["source", "receiver"]}}],
+        "session_bindings": [], "session_receipts": [], "lifetime_receipts": [],
+    }) as transaction:
+        transaction.commit(transaction.payload_copy())
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the local result",
+        "context": "Synthetic peer request", "constraints": [], "inputs": [],
+        "acceptance": ["Return the finding"], "return_requirement": "Return evidence"}
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    operation = {"peer_agent_id": "receiver", "operation_id": "same-mailbox-operation", "brief": brief}
+    shared = ["--runtime-root", str(tmp_path), "--registry", str(registry)]
+    cli = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", *shared,
+        "manager-inbox", "request", "--goal-id", goal_id, "--agent-id", "source", "--peer-agent-id", "receiver",
+        "--operation-id", operation["operation_id"], "--brief-file", str(brief_path)]
+    params = StdioServerParameters(command=sys.executable, args=["-m", "loopx.collaboration_mcp", *shared,
+        "--goal-id", goal_id, "--agent-id", "source", "--workspace", str(tmp_path)], env=os.environ.copy())
+
+    async def exercise():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            with exclusive_cross_runtime_file_lock(guard_path(registry, goal_id)):
+                process = await asyncio.create_subprocess_exec(*cli, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE)
+                fault, (output, _) = await asyncio.gather(
+                    session.call_tool("request_peer", operation), process.communicate(),
+                )
+                assert fault.isError and process.returncode == 1
+                cli_error = json.loads(output)
+                mcp_error = json.loads(fault.content[0].text.split(": ", 1)[1])
+                assert mcp_error["error_code"] == cli_error["error_code"] == "lock_acquire_timeout"
+                assert cli_error["lock_timeout"]["waiter"]["operation"] == "collaboration_goal_lifetime"
+                assert mcp_error["operator_action"] == {
+                    key: cli_error["operator_action"][key] for key in ("action", "required", "retry_mode")
+                }
+                assert str(tmp_path) not in fault.content[0].text
+                assert not (_root(tmp_path) / "peer-mailbox-v1/messages.sqlite3").exists()
+            posted = await session.call_tool("request_peer", operation)
+            repeated = await session.call_tool("request_peer", operation)
+            assert not posted.isError and not repeated.isError
+            request = json.loads(posted.content[0].text)
+            replay = json.loads(repeated.content[0].text)
+            assert request["replayed"] is False and replay["replayed"] is True
+            assert request["request_id"] == replay["request_id"]
+            return request["request_id"]
+
+    request_id = asyncio.run(asyncio.wait_for(exercise(), timeout=25))
+    database = _root(tmp_path) / "peer-mailbox-v1/messages.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT request_id FROM requests").fetchall() == [(request_id,)]
+
+
 def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tmp_path, monkeypatch):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.collaboration.inbox import _receipt, _root, acknowledge, pending
