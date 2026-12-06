@@ -98,6 +98,22 @@ def test_open_and_prompt_cannot_select_a_foreign_handle(client, key_field):
     client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
 
 
+@pytest.mark.parametrize("observed_id", ["copied-thread", "source-thread"])
+def test_managed_fork_returns_only_a_new_native_id_and_releases_the_handle(client, observed_id):
+    client.open_session.return_value["native_session_id"] = observed_id
+    with connection(client) as stream:
+        send(stream, 1, "open", resume="source-thread", fork={}, **OPEN)
+        frame = reply(stream, 1)
+        if observed_id == "source-thread":
+            assert "error" in frame
+        else:
+            assert frame["result"]["native_session_id"] == "copied-thread"
+    client.open_session.assert_called_once_with(
+        {**OPEN, "resume": "source-thread", "fork": {}, "workbenchEnvironment": True}
+    )
+    client.close_session.assert_called_once_with("owned-handle", existing_host_only=True, timeout=30.0)
+
+
 def test_a_mismatched_resumed_native_id_never_becomes_the_pipe_session(client):
     with connection(client) as stream:
         send(stream, 1, "open", resume="another-native-thread", **OPEN)

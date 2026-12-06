@@ -35,6 +35,7 @@ _OPEN_FIELDS = {
     "model",
     "effort",
     "resume",
+    "fork",
     "cursorSdkModule",
     "retainedBytes",
 }
@@ -210,6 +211,10 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                         raise ValueError(
                             "Workbench requires an explicit full-access session and its account environment"
                         )
+                    resume = params.get("resume")
+                    forking = "fork" in params
+                    if forking and (not isinstance(params["fork"], dict) or not isinstance(resume, str) or not resume):
+                        raise ValueError("Forking requires a source native session id and fork options")
                     opened = client.open_session(
                         {**params, "workbenchEnvironment": True}
                     )
@@ -217,10 +222,11 @@ def serve(client: OarSessionClient, reader: TextIO, writer: TextIO) -> None:
                     if not isinstance(session_key, str) or not session_key:
                         raise ValueError("OAR did not return a session key")
                     observed_id = opened.get("native_session_id")
+                    wrong_identity = observed_id == resume if forking else resume and observed_id != resume
                     if (
                         not isinstance(observed_id, str)
                         or not observed_id
-                        or (params.get("resume") and observed_id != params["resume"])
+                        or wrong_identity
                         or not isinstance(opened.get("capabilities"), dict)
                     ):
                         close_owned(session_key)

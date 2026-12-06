@@ -23,6 +23,7 @@ import type {
   PlanQuota,
   QuotaBalance,
   QuotaWindow,
+  ReadOnlyInventory,
   ReadOnlySkillInfo,
   SlashCommand,
   StartOptions,
@@ -398,7 +399,7 @@ export class OarAdapter implements AgentAdapter {
     }
   }
 
-  async listSkills(cwd?: string): Promise<ReadOnlySkillInfo[] | null> {
+  async listSkills(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null> {
     const installed = await this.installation();
     if (!installed) return null;
     const runtime = await this.engine();
@@ -410,10 +411,10 @@ export class OarAdapter implements AgentAdapter {
     });
     if (result.kind === 'unsupported') return null;
     if (result.kind === 'unavailable') throw new Error(result.reason);
-    return mapOarSkills(result.items, result.observedAt);
+    return { items: mapOarSkills(result.items, result.observedAt), partial: result.partial };
   }
 
-  async listMcpServers(cwd?: string): Promise<McpServerInfo[] | null> {
+  async listMcpServers(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null> {
     const installed = await this.installation();
     if (!installed) return null;
     const runtime = await this.engine();
@@ -425,7 +426,7 @@ export class OarAdapter implements AgentAdapter {
     });
     if (result.kind === 'unsupported') return null;
     if (result.kind === 'unavailable') throw new Error(result.reason);
-    return mapOarMcpServers(result.items);
+    return { items: mapOarMcpServers(result.items), partial: result.partial };
   }
 
   async fetchQuota(): Promise<PlanQuota> {
@@ -443,27 +444,37 @@ export class OarAdapter implements AgentAdapter {
 
   async forkSession(agentSessionId: string, cwd: string, forkRef?: string, intoCwd?: string): Promise<string> {
     if (intoCwd && intoCwd !== cwd) throw new Error(`${this.label} does not support forking into another directory.`);
+    if (forkRef !== undefined) throw new Error(`${this.label} can only fork a whole conversation.`);
     if (!agentSessionId.trim()) throw new Error('A native session id is required to fork.');
     const installed = await this.installation();
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
     const runtime = await this.engine();
     const refused = installedSessionCapabilities(runtime, installed).refusedSessionOptions?.fork;
     if (refused) throw new Error(refused);
-    const session = await runtime.session(installed, {
+    const options = {
       cwd,
       resume: agentSessionId,
-      fork: forkRef ? { through: forkRef } : {},
+      fork: {},
       env: this.environment(),
       ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
-    });
+    };
+    const managed = this.openManagedSession(installed, options);
+    if (managed) {
+      const copy = await managed;
+      try {
+        return copy.agentSessionId; // The bridge checked that Core returned a new identity.
+      } finally {
+        await copy.close();
+      }
+    }
+    const native = await runtime.session(installed, options);
     try {
-      const id = session.id;
-      if (typeof id !== 'string' || !id || id === agentSessionId) {
+      if (typeof native.id !== 'string' || !native.id || native.id === agentSessionId) {
         throw new Error(`${this.label} did not return a new session id for the fork.`);
       }
-      return id;
+      return native.id;
     } finally {
-      await session.dispose();
+      await native.dispose();
     }
   }
 
@@ -552,14 +563,10 @@ export class OarAdapter implements AgentAdapter {
       ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
       retainedBytes: 8 * 1024 * 1024,
     };
-    const bridge = coreOarBridge();
+    const owned = this.openManagedSession(installed, options);
     let session: AgentSession & { readonly agentSessionId: string };
-    if (bridge) {
-      const managed = await openCoreOarSession(bridge, {
-        ...options, runtimeId: this.id, permissionMode: 'unrestricted_explicit',
-        ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
-        ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
-      });
+    if (owned) {
+      const managed = await owned;
       this.capabilities.images = managed.images;
       session = managed;
     } else {
@@ -576,6 +583,16 @@ export class OarAdapter implements AgentAdapter {
       await session.close();
       throw error;
     }
+  }
+
+  private openManagedSession(installed: AvailableInstallation, options: SessionOptions) {
+    const bridge = coreOarBridge();
+    if (!bridge) return undefined;
+    return openCoreOarSession(bridge, {
+      ...options, runtimeId: this.id, permissionMode: 'unrestricted_explicit',
+      ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
+      ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
+    });
   }
 }
 

@@ -2211,6 +2211,8 @@ export const ja: Messages = {
   'skills.clearSearch': '検索をクリア',
   'skills.reload': '再読み込み',
   'skills.unreachable': '接続できません',
+  'inventory.agentPartial': (machine: string, agent: string) => `${machine} の ${agent} からは一部の項目のみ取得できました。`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${machine} の ${agent} を読み込めませんでした：${error}`,
   'skills.readFailed': (machine: string) => `${machine}：読み込みに失敗しました。再読み込みでやり直してください。`,
   'skills.loading': '各マシンのスキルを読み込み中…',
   'skills.noMatch': '一致するスキルはありません。',

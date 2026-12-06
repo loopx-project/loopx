@@ -188,7 +188,7 @@ class CoreOarSession implements AgentSession {
 
 export async function openCoreOarSession(
   command: BridgeCommand,
-  params: { resume?: string } & Record<string, unknown>,
+  params: { resume?: string; fork?: { through?: string } } & Record<string, unknown>,
   timeouts?: CoreOarSessionTimeouts,
 ) {
   const resolvedTimeouts = resolveTimeouts(timeouts);
@@ -216,7 +216,8 @@ export async function openCoreOarSession(
   try {
     const opened = await withDeadline(peer.request('open', params), resolvedTimeouts.openMs, 'open');
     const id = opened?.native_session_id;
-    if (typeof id !== 'string' || !id || (params.resume && params.resume !== id)) {
+    const wrongIdentity = params.fork ? id === params.resume : params.resume && id !== params.resume;
+    if (typeof id !== 'string' || !id || wrongIdentity) {
       throw new Error('OAR did not confirm the expected native session.');
     }
     session = new CoreOarSession(id, opened.capabilities?.images === true, peer, child, () => childExited, resolvedTimeouts);

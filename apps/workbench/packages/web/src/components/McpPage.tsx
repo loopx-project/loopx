@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { Api, type AgentInfo, type HostInfo, type McpEntry, type McpInstallOutcome, type McpListing, type McpServer } from '../api';
+import { inventoryReadErrors } from '../inventory';
 import { copyText } from '../clipboard';
 import { useIsNarrow } from '../hooks';
 import { Dialog, DialogSurface } from './Dialog';
@@ -252,6 +253,7 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
     return [...map.entries()].sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)));
   }, [rows]);
 
+  const readErrors = columns.flatMap(column => inventoryReadErrors(column, column.listing?.agents));
   const gridStyle = { '--cols': String(Math.max(columns.length, 1)), ...(columns.length <= 1 ? { gridTemplateColumns: 'minmax(0, 1fr) 34px' } : {}) } as CSSProperties;
   const single = columns.length <= 1;
   /** Places whose writable config differs from the one this row would hand out: worth pointing at. */
@@ -353,12 +355,8 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
       )}
 
       <div className="skills-list">
-        {columns.filter((c) => c.error).map((c) => (
-          <p className="skill-sync-error" key={c.id ?? 'local'}>
-            {t('skills.readFailed', c.label)}
-          </p>
-        ))}
-        {rows.length === 0 && (
+        {readErrors.map(({ key, message }) => <p className="skill-sync-error" key={key}>{message}</p>)}
+        {rows.length === 0 && (loading || readErrors.length === 0) && (
           <div className="panel-empty">{loading ? t('mcp.loading') : search || line !== null ? t('mcp.noMatch') : t('mcp.empty')}</div>
         )}
         {groups.map(([group, groupRows]) => (

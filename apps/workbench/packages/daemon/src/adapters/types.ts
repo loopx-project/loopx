@@ -151,6 +151,12 @@ export interface SkillDir {
   scope: 'personal' | 'shared';
 }
 
+/** Runtime discovery may return useful entries while reporting an incomplete scan. */
+export interface ReadOnlyInventory<T> {
+  items: T[];
+  partial: boolean;
+}
+
 /** A read-only skill reported by a runtime's own inventory, never treated as a writable directory. */
 export interface ReadOnlySkillInfo {
   name: string;
@@ -508,7 +514,7 @@ export interface AgentAdapter {
    * Read-only skills reported by the runtime itself (for example via OAR inventory), without
    * exposing writable installation folders. Returns null when this runtime has no skill inventory.
    */
-  listSkills?(cwd?: string): Promise<ReadOnlySkillInfo[] | null>;
+  listSkills?(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null>;
 
   /**
    * The MCP servers this instance is configured with, read from the agent's own config without
@@ -521,7 +527,7 @@ export interface AgentAdapter {
    * Read-only MCP servers reported by the runtime itself (for example via OAR inventory), without
    * writable config paths or install/remove handlers. Returns null when unsupported.
    */
-  listMcpServers?(cwd?: string): Promise<McpServerInfo[] | null>;
+  listMcpServers?(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null>;
   mcpInstall?(name: string, config: Record<string, unknown>): void;
   mcpRemove?(name: string): void;
 

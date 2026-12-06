@@ -18,6 +18,7 @@ export interface McpAgentListing {
   /** Whether this instance's MCP config can also be written (install/remove). */
   writable: boolean;
   servers: McpServerInfo[];
+  partial?: boolean;
   /** Why the servers could not be read; one broken agent must not hide the others. */
   error?: string;
 }
@@ -120,9 +121,9 @@ export class McpManager {
         }
         if (adapter.listMcpServers) {
           try {
-            const servers = await adapter.listMcpServers(effectiveCwd);
-            if (servers === null) return null;
-            return { agent: id, writable: false, servers };
+            const inventory = await adapter.listMcpServers(effectiveCwd);
+            if (!inventory) return null;
+            return { agent: id, writable: false, servers: inventory.items, ...(inventory.partial ? { partial: true } : {}) };
           } catch (e) {
             return { agent: id, writable: false, servers: [], error: e instanceof Error ? e.message : String(e) };
           }

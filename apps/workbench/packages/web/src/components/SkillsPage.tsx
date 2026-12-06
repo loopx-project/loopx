@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkLatexMath } from '../markdown-math';
 import { Api, type AgentInfo, type HostInfo, type SkillDetail, type SkillEntry, type SkillInstallOutcome, type SkillsListing, type SkillPayload } from '../api';
+import { inventoryReadErrors } from '../inventory';
 import { copyText } from '../clipboard';
 import { useIsNarrow } from '../hooks';
 import { Dialog, DialogSurface } from './Dialog';
@@ -159,6 +160,7 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
     return out;
   }, [columns, search]);
 
+  const readErrors = columns.flatMap(column => inventoryReadErrors(column, column.listing?.issues));
   const gridStyle = { '--cols': String(Math.max(columns.length, 1)), ...(columns.length <= 1 ? { gridTemplateColumns: 'minmax(0, 1fr) 34px' } : {}) } as CSSProperties;
   const single = columns.length <= 1;
   /** Copies of this skill that are not the same everywhere: worth pointing at. */
@@ -237,8 +239,8 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
       )}
 
       <div className="skills-list">
-        {columns.filter((c) => c.error).map((c) => <p className="skill-sync-error" key={c.id ?? 'local'}>{t('skills.readFailed', c.label)}</p>)}
-        {rows.length === 0 && (
+        {readErrors.map(({ key, message }) => <p className="skill-sync-error" key={key}>{message}</p>)}
+        {rows.length === 0 && (loading || readErrors.length === 0) && (
           <div className="panel-empty">{loading ? t('skills.loading') : search ? t('skills.noMatch') : t('skills.empty')}</div>
         )}
         {rows.map((row) => (

@@ -2215,6 +2215,8 @@ export const en: Messages = {
   'skills.clearSearch': 'Clear search',
   'skills.reload': 'Reload',
   'skills.unreachable': 'Unreachable',
+  'inventory.agentPartial': (machine: string, agent: string) => `${agent} on ${machine} returned an incomplete inventory.`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${agent} on ${machine} could not be read: ${error}`,
   'skills.readFailed': (machine: string) => `${machine}: could not read. Click Reload to try again.`,
   'skills.loading': 'Reading skills on every machine…',
   'skills.noMatch': 'No matching skills.',

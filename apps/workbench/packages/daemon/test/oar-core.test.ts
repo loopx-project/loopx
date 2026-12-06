@@ -44,6 +44,13 @@ test('managed Workbench uses the same Core-owned Grok session for streaming, sta
       assert.equal(existsSync(openLog), false, 'Reading the model catalog must not create a native session');
       session = await adapter.start({ cwd: dir, permissionMode: 'full_access', model: 'grok/reasoning-fixture', effort: 'high' });
       assert.equal(readFileSync(openLog, 'utf8'), 'new\n');
+      const opencode = fileURLToPath(new URL('./fixtures/fake-oar-opencode.mjs', import.meta.url));
+      const { opencodeRuntime } = await import('@botiverse/oar/runtimes/opencode');
+      const forkAdapter = new OarAdapter('opencode', [opencode], {}, async () => ({
+        ...opencodeRuntime, withPlacement: undefined,
+        session: async () => { throw new Error('Managed forks must reach the Core host'); },
+      }));
+      assert.equal(await forkAdapter.forkSession('source-thread', dir), 'copied-thread');
       const nativeId = session.agentSessionId;
       const active = inspect('list_sessions');
       assert.equal(active.active_sessions, 1);

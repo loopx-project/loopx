@@ -55,6 +55,7 @@ export interface SkillSummary extends SkillInPlace {
 export interface SkillsListing {
   locations: SkillLocationInfo[];
   skills: SkillSummary[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillSummary {
@@ -258,7 +259,6 @@ function matchWritableSkill(
   const parent = dirname(skillDir);
   const location = locations.get(parent);
   if (!location) return null;
-  if (location.skills.has(item.name)) return { locationPath: parent, skillName: item.name };
   const folder = basename(skillDir);
   if (location.skills.has(folder)) return { locationPath: parent, skillName: folder };
   return null;
@@ -333,13 +333,17 @@ export class SkillsManager {
     const cacheKey = effectiveCwd ?? '';
     // A short cache keeps several devices from re-reading and hashing the
     // same folders within one breath. Anything that writes clears it.
+    const now = Date.now();
+    for (const [key, entry] of this.cache) {
+      if (now - entry.at >= 3_000) this.cache.delete(key);
+    }
     const hit = this.cache.get(cacheKey);
-    if (hit && Date.now() - hit.at < 3_000) return hit.value;
+    if (hit) return hit.value;
     const value = this.computeListing(effectiveCwd).catch((err) => {
       if (this.cache.get(cacheKey)?.value === value) this.cache.delete(cacheKey);
       throw err;
     });
-    this.cache.set(cacheKey, { at: Date.now(), value });
+    this.cache.set(cacheKey, { at: now, value });
     return value;
   }
 
@@ -353,17 +357,19 @@ export class SkillsManager {
     const inventories = await Promise.all(
       readOnlyReaders.map(async ([id, read]) => {
         try {
-          return [id, await read(cwd)] as const;
-        } catch {
-          // One unavailable runtime inventory must never hide skills from other agents.
-          return [id, null] as const;
+          return { id, inventory: await read(cwd) };
+        } catch (error) {
+          return { id, error: error instanceof Error ? error.message : String(error) };
         }
       }),
     );
 
-    for (const [id, items] of inventories) {
-      if (!items?.length) continue;
-      for (const item of items) {
+    const issues: NonNullable<SkillsListing['issues']> = [];
+    for (const { id, inventory, error } of inventories) {
+      if (error !== undefined) issues.push({ agent: id, error });
+      if (!inventory) continue;
+      if (inventory.partial) issues.push({ agent: id, partial: true });
+      for (const item of inventory.items) {
         const matched = matchWritableSkill(item, locations);
         if (matched) {
           const existing = skills.get(matched.skillName);
@@ -418,6 +424,7 @@ export class SkillsManager {
     return {
       locations: [...locations.values()].map(({ path, scope, agents }) => ({ path, scope, agents: [...agents] })),
       skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)),
+      ...(issues.length ? { issues } : {}),
     };
   }
 

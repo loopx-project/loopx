@@ -2213,6 +2213,8 @@ export const zh = {
   'skills.clearSearch': '清除搜索',
   'skills.reload': '重新读取',
   'skills.unreachable': '连不上',
+  'inventory.agentPartial': (machine: string, agent: string) => `${machine} 的 ${agent} 仅返回了部分清单。`,
+  'inventory.agentReadFailed': (machine: string, agent: string, error: string) => `${machine} 的 ${agent} 读取失败：${error}`,
   'skills.readFailed': (machine: string) => `${machine}：读取失败，点击重新读取重试。`,
   'skills.loading': '正在读取各台机器的技能…',
   'skills.noMatch': '没有匹配的技能。',

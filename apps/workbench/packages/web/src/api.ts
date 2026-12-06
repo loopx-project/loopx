@@ -1585,6 +1585,7 @@ export interface SkillEntry extends SkillPlace {
 export interface SkillsListing {
   locations: SkillLocation[];
   skills: SkillEntry[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillEntry {
@@ -1623,6 +1624,7 @@ export interface McpAgentListing {
   agent: string;
   writable: boolean;
   servers: McpServer[];
+  partial?: boolean;
   error?: string;
 }
 

@@ -288,6 +288,8 @@ test('OAR read-only skills and MCP inventories integrate with Workbench HTTP rou
   const workdir = join(dir, 'workspace');
   mkdirSync(join(writableSkillsDir, 'shared-skill'), { recursive: true });
   writeFileSync(join(writableSkillsDir, 'shared-skill', 'SKILL.md'), '---\nname: shared-skill\ndescription: Shared writable skill\n---\n# Shared\n');
+  mkdirSync(join(writableSkillsDir, 'alias-target'));
+  writeFileSync(join(writableSkillsDir, 'alias-target', 'SKILL.md'), '# Actual alias target');
   mkdirSync(join(dir, 'oar-only'), { recursive: true });
   writeFileSync(oarOnlySkillFile, '# OAR Skill\nRead-only instructions.\n');
   mkdirSync(workdir, { recursive: true });
@@ -305,9 +307,9 @@ test('OAR read-only skills and MCP inventories integrate with Workbench HTTP rou
         scope: { kind: 'workspace', cwd: opts?.cwd ?? workdir },
         observedAt: '2026-12-05T10:00:00.000Z',
         view: 'discovered',
-        partial: false,
+        partial: true,
         items: [
-          { name: 'shared-skill', description: 'Seen by grok too', path: join(writableSkillsDir, 'shared-skill', 'SKILL.md'), scope: 'user', source: 'user' },
+          { name: 'shared-skill', description: 'Native alias for another folder', path: join(writableSkillsDir, 'alias-target', 'SKILL.md'), scope: 'user', source: 'user' },
           { name: 'oar-file-skill', description: 'File-backed read-only skill', path: oarOnlySkillFile, scope: 'project', source: 'project' },
           { name: 'oar-builtin', description: 'Bundled Grok helper', scope: 'builtin', source: 'bundled', plugin: 'grok-core' },
         ],
@@ -320,7 +322,7 @@ test('OAR read-only skills and MCP inventories integrate with Workbench HTTP rou
         scope: { kind: 'workspace', cwd: opts?.cwd ?? workdir },
         observedAt: '2026-12-05T10:00:00.000Z',
         view: 'discovered',
-        partial: false,
+        partial: true,
         items: [
           { id: 'github', name: 'github', status: 'connected', source: 'user', toolCount: 8 },
         ],
@@ -393,8 +395,11 @@ test('OAR read-only skills and MCP inventories integrate with Workbench HTTP rou
   const skillsBody = await skillsRes.json();
   assert.deepEqual(skillsBody.locations, [{ path: writableSkillsDir, scope: 'personal', agents: ['local-writable'] }]);
 
+  assert.deepEqual(skillsBody.issues, [{ agent: 'grok', partial: true }, { agent: 'kimi', error: 'kimi timed out' }]);
   const shared = skillsBody.skills.find((s: { name: string }) => s.name === 'shared-skill');
-  assert.deepEqual([...shared.agents].sort(), ['grok', 'local-writable']);
+  assert.deepEqual(shared.agents, ['local-writable']);
+  const aliasTarget = skillsBody.skills.find((s: { name: string }) => s.name === 'alias-target');
+  assert.deepEqual([...aliasTarget.agents].sort(), ['grok', 'local-writable']);
   assert.equal(shared.locations.length, 1);
   assert.equal(shared.locations[0].readOnly, undefined);
 
@@ -428,6 +433,7 @@ test('OAR read-only skills and MCP inventories integrate with Workbench HTTP rou
   assert.deepEqual(mcpBody.agents.map((a: { agent: string }) => a.agent), ['local-writable', 'grok', 'kimi']);
   const grokMcp = mcpBody.agents.find((a: { agent: string }) => a.agent === 'grok');
   assert.equal(grokMcp.writable, false);
+  assert.equal(grokMcp.partial, true);
   assert.deepEqual(grokMcp.servers, [
     { name: 'github', config: { status: 'connected', source: 'user', toolCount: 8 }, sourcePath: 'user', readOnly: true },
   ]);
@@ -511,10 +517,9 @@ test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly
       if (options.fork) {
         forkCalls.push(options);
         const native = await base.session(installation, { ...options, resume: undefined, fork: undefined });
-        const copiedId = options.fork.through ? `forked-at-${options.fork.through}` : 'forked-whole-1';
         return {
           ...native,
-          id: copiedId,
+          id: 'forked-whole-1',
           dispose: async () => { disposed += 1; await native.dispose(); },
         } as Session;
       }
@@ -527,17 +532,15 @@ test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly
   assert.equal(adapter.capabilities.fork, true);
   assert.equal(adapter.capabilities.forkAt, false);
 
-  // Direct forkSession with and without anchor ref disposes the temporary session every time.
+  // Whole-session fork disposes the temporary handle; ACP has no anchored fork.
   const wholeId = await adapter.forkSession('src-1', dir);
   assert.equal(wholeId, 'forked-whole-1');
   assert.deepEqual(forkCalls[0]?.fork, {});
   assert.equal(forkCalls[0]?.resume, 'src-1');
   assert.equal(disposed, 1);
 
-  const anchoredId = await adapter.forkSession('src-1', dir, 'turn-anchor-42');
-  assert.equal(anchoredId, 'forked-at-turn-anchor-42');
-  assert.deepEqual(forkCalls[1]?.fork, { through: 'turn-anchor-42' });
-  assert.equal(disposed, 2);
+  await assert.rejects(adapter.forkSession('src-1', dir, 'turn-anchor-42'), /whole conversation/);
+  assert.equal(forkCalls.length, 1);
 
   // Directory change is refused since OAR does not support forkInto.
   await assert.rejects(adapter.forkSession('src-1', dir, undefined, join(dir, 'other')), /another directory/);
