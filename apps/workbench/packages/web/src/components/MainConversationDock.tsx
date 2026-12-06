@@ -27,7 +27,7 @@ import { AgentMark, IconCheck, IconClose, IconPlus, IconShield } from './icons';
 export { filterMainDockApprovalCards };
 
 export type MainDockTab = 'approvals' | 'dispatch' | 'done' | 'todos';
-export type MainDockInlinePanel = 'approvals' | 'in_progress' | null;
+export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'done' | null;
 
 export interface MainConversationDockProps {
   api: Api;
@@ -46,6 +46,8 @@ export interface MainConversationDockProps {
   inlineDecision?: boolean;
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  /** Opens the Dispatch Preset Selector dialog for manual task dispatch. */
+  onOpenDispatchDialog?: () => void;
   onOpenOverview?: () => void;
   onOpenGeneralSettings?: () => void;
   onOpenThread: (threadId: string) => void;
@@ -154,6 +156,7 @@ export function MainConversationDock({
   onOpenTabChange,
   inlineDecision = false,
   onActivePanelChange,
+  onOpenDispatchDialog,
   onOpenOverview,
   onOpenGeneralSettings,
   onOpenThread,
@@ -437,7 +440,7 @@ export function MainConversationDock({
   );
 
   // Scoped supervision dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
-  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | null | undefined>>({});
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | 'done' | null | undefined>>({});
   const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
   const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
@@ -480,12 +483,14 @@ export function MainConversationDock({
   const activeSupPanel: MainDockInlinePanel = useMemo(() => {
     if (!inlineDecision) return null;
     if (openTab === 'dispatch') return 'in_progress';
+    if (openTab === 'done') return 'done';
     if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
     if (panelChoice === 'in_progress') return 'in_progress';
+    if (panelChoice === 'done') return doneTasks.length > 0 ? 'done' : null;
     if (panelChoice === 'approvals') return approvalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [inlineDecision, openTab, approvalCards.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+  }, [inlineDecision, openTab, approvalCards.length, doneTasks.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
@@ -504,15 +509,15 @@ export function MainConversationDock({
     }));
     setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: null }));
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
-    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
+    if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
   }, [scopeKey, approvalCards, openTab]);
 
-  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress') => {
+  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress' | 'done') => {
     if (activeSupPanel === next) {
       closeSupPanel();
       return;
     }
-    if (next === 'in_progress' && approvalCards.length > 0) {
+    if (next !== 'approvals' && approvalCards.length > 0) {
       setDismissedIdsByScope((prev) => ({
         ...prev,
         [scopeKey]: approvalCards.map((c) => c.id),
@@ -520,7 +525,7 @@ export function MainConversationDock({
     }
     setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: next }));
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
-    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
+    if (openTab === 'approvals' || openTab === 'dispatch' || openTab === 'done') setOpenTab(null);
   }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, openTab]);
 
   const clearSelectedCard = useCallback(() => {
@@ -1334,6 +1339,17 @@ export function MainConversationDock({
           <div className="wb-sup-head">
             <span className="wb-sup-head-title">{t('mainConv.dock.inProgress')}</span>
             <div className="wb-sup-head-actions">
+              {onOpenDispatchDialog && (
+                <button
+                  type="button"
+                  className="wb-sup-pill-btn"
+                  data-testid="wb-sup-manual-dispatch-btn"
+                  onClick={onOpenDispatchDialog}
+                >
+                  <IconPlus size={12} />
+                  <span>{t('mainConv.dock.dispatch')}</span>
+                </button>
+              )}
               {showActiveSupervision ? (
                 <button
                   type="button"
@@ -1517,6 +1533,72 @@ export function MainConversationDock({
         </article>
       )}
 
+      {inlineDecision && activeSupPanel === 'done' && (
+        <article
+          className="wb-sup-card"
+          data-testid="wb-sup-done-card"
+          aria-label={t('mainConv.dock.done')}
+        >
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{t('mainConv.dock.done')}</span>
+            <div className="wb-sup-head-actions">
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="wb-sup-list" role="list">
+            {doneTasks.length === 0 ? (
+              <p className="wb-sup-empty">{t('mainConv.dock.noDone')}</p>
+            ) : (
+              doneTasks.map((item) => {
+                const agentInfo = agents.find((a) => a.id === item.task.agent);
+                const agentLbl = agentInfo?.label ?? item.task.agent;
+                return (
+                  <button
+                    key={item.task.id}
+                    type="button"
+                    role="listitem"
+                    className="wb-sup-row is-task"
+                    data-testid="wb-sup-done-row"
+                    data-task-id={item.task.id}
+                    disabled={!item.task.threadId}
+                    onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
+                  >
+                    <span className={`loop-inline-dot is-${item.tone}`} aria-hidden="true" />
+                    <span className="wb-sup-row-main">
+                      <span className="wb-sup-row-title">{item.task.title}</span>
+                      <span className="wb-sup-row-sub">
+                        <span className="wb-sup-row-agent">
+                          {agentInfo?.icon && (
+                            <span className="wb-sup-row-agent-icon" aria-hidden="true">
+                              <AgentMark path={agentInfo.icon} size={12} />
+                            </span>
+                          )}
+                          <span>{agentLbl}</span>
+                        </span>
+                      </span>
+                    </span>
+                    <span className="wb-sup-row-right">
+                      <span className={`wb-sup-row-status${item.tone === 'error' ? ' is-error' : ' is-muted'}`}>
+                        {taskStatusLabel(item)}
+                      </span>
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">↗</span>}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </article>
+      )}
+
       {inlineDecision && (
         <div className="wb-sup-pills" data-testid="wb-sup-pills" role="tablist" aria-label={t('mainConv.dock.label')}>
           {approvalCards.length > 0 && (
@@ -1548,6 +1630,18 @@ export function MainConversationDock({
                 : t('mainConv.dock.inProgress')}
             </span>
           </button>
+          {doneTasks.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSupPanel === 'done'}
+              className={`wb-sup-pill is-done${activeSupPanel === 'done' ? ' is-active' : ''}`}
+              data-testid="wb-pill-done"
+              onClick={() => selectSupPanel('done')}
+            >
+              <span>{t('mainConv.sup.pillDone', doneTasks.length)}</span>
+            </button>
+          )}
         </div>
       )}
 

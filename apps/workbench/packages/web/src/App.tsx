@@ -123,8 +123,13 @@ import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
 import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
-import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
-import { LoopPatrolCard, MainConversationDock, type MainDockInlinePanel, type MainDockTab } from './components/MainConversationDock';
+import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { EntityDetailDrawer } from './components/EntityDetailDrawer';
+import type { EntityTarget } from './components/EntityMarkdown';
+import { DispatchPresetDialog, type DispatchPresetSelection } from './components/DispatchPresetDialog';
+import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+import type { EntityLinkItem } from './markdown-links';
+import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
@@ -1919,16 +1924,40 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [traceOpen, setTraceOpen] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
   const [referenceId, setReferenceId] = useState<string | null>(null);
+  const [entityDetail, setEntityDetail] = useState<EntityTarget | null>(null);
   const [externalPeek, setExternalPeek] = useState<ExternalPeekTarget | null>(null);
   const referenceOrigin = useRef<{ focus: HTMLElement | null; top: number; offset: number } | null>(null);
+  const entityOrigin = useRef<{ focus: HTMLElement | null; top: number } | null>(null);
   const referenceOverlay = !useMinWidth(901);
   const openReference = (id: string) => {
     const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     referenceOrigin.current ??= { focus, top: scrollerRef.current?.scrollTop ?? 0, offset: focus?.getBoundingClientRect().top ?? 0 };
     stickToBottom.current = false;
-    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setExternalPeek(null);
+    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setExternalPeek(null); setEntityDetail(null);
     setReferenceId(id);
   };
+  const openEntityDetail = useCallback((target: EntityTarget) => {
+    const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    entityOrigin.current ??= { focus, top: scrollerRef.current?.scrollTop ?? 0 };
+    stickToBottom.current = false;
+    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setExternalPeek(null); setReferenceId(null);
+    setEntityDetail(target);
+  }, []);
+  const closeEntityDetail = useCallback(() => {
+    setEntityDetail(null);
+  }, []);
+  useLayoutEffect(() => {
+    const origin = entityOrigin.current;
+    if (!origin) return;
+    if (!entityDetail) {
+      if (scrollerRef.current) {
+        stickToBottom.current = false;
+        scrollerRef.current.scrollTop = origin.top;
+      }
+      if (origin.focus?.isConnected) origin.focus.focus({ preventScroll: true });
+      entityOrigin.current = null;
+    }
+  }, [entityDetail]);
   const peekStewardSession = (target: StewardLedgerItem['jumpTarget'], title?: string) => {
     if (!target) return;
     if (target.kind === 'goal') {
@@ -3108,17 +3137,37 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return resolveMainConversationGoalId(controller, candidateGoalId);
   }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
-  const currentLoopScope = selected && selectedMainGoalId ? `${selected.id}:${selectedMainGoalId}` : null;
-  const currentLoopScopeRef = useRef(currentLoopScope);
-  currentLoopScopeRef.current = currentLoopScope;
-  const [dockPanelState, setDockPanelState] = useState<{ scope: string; panel: MainDockInlinePanel } | null>(null);
-  const handleDockPanelChange = useCallback((panel: MainDockInlinePanel) => {
-    const scope = currentLoopScopeRef.current;
-    if (!scope) return;
-    setDockPanelState((prev) =>
-      prev && prev.scope === scope && prev.panel === panel ? prev : { scope, panel },
-    );
-  }, []);
+  const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
+  const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false);
+  const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
+
+  useEffect(() => {
+    if (!api || api.demo) return;
+    const ctrl = new AbortController();
+    api.dispatchPresets(ctrl.signal).then((data) => {
+      if (!ctrl.signal.aborted) setDispatchPresets(data);
+    }).catch(() => undefined);
+    return () => ctrl.abort();
+  }, [api]);
+
+  useEffect(() => {
+    if (!selectedMainGoalId || !token || demo) {
+      setActiveGoalTodos([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetchGoalTasks(token, selectedMainGoalId, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setActiveGoalTodos([...res.user.tasks, ...res.agent.tasks]);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setActiveGoalTodos([]);
+      });
+    return () => ctrl.abort();
+  }, [token, selectedMainGoalId, todosKey, demo]);
+
   const loopMatter = useLoopMatterState({
     api: api && !api.demo ? api : null,
     thread: selected && selectedMainGoalId ? selected : null,
@@ -3128,36 +3177,68 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onChanged: goalsChanged,
     onApprovalsNeeded: () => setMainDockTab('approvals'),
   });
-  const effectiveDockPanel: MainDockInlinePanel =
-    dockPanelState?.scope === currentLoopScope
-      ? dockPanelState.panel
-      : mainDockTab === 'dispatch'
-        ? 'in_progress'
-        : loopMatter.approvalCards.length > 0
-          ? 'approvals'
-          : null;
-  const { approvalExcludedTaskIds, approvalExcludedThreadIds } = useMemo(() => {
-    const taskIds = new Set<string>();
-    const threadIds = new Set<string>();
-    for (const card of loopMatter.approvalCards) {
-      if (card.kind === 'review_escalated') {
-        taskIds.add(card.taskId);
-        if (card.threadId) threadIds.add(card.threadId);
-      } else if (card.kind === 'plan_approval') {
-        for (const tItem of card.tasks) taskIds.add(tItem.taskId);
-      } else if (
-        card.kind === 'thread_approval' ||
-        card.kind === 'thread_input' ||
-        card.kind === 'free_text_question' ||
-        card.kind === 'supervision_alert'
-      ) {
-        threadIds.add(card.threadId);
-      }
-    }
-    return { approvalExcludedTaskIds: taskIds, approvalExcludedThreadIds: threadIds };
-  }, [loopMatter.approvalCards]);
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
+  const activeEntities = useMemo<EntityLinkItem[]>(() => {
+    const out: EntityLinkItem[] = [];
+    for (const task of loopMatter.tasks) {
+      out.push({ kind: 'task', id: task.id, title: task.title, threadId: task.threadId });
+    }
+    for (const todo of activeGoalTodos) {
+      out.push({ kind: 'todo', id: todo.id, title: todo.title, goalId: selectedMainGoalId ?? undefined });
+    }
+    for (const g of loopxStatus?.goals ?? []) {
+      out.push({ kind: 'goal', id: g.goalId, title: g.title });
+    }
+    for (const tr of threads) {
+      out.push({ kind: 'thread', id: tr.id, title: tr.title });
+    }
+    return out;
+  }, [loopMatter.tasks, activeGoalTodos, selectedMainGoalId, loopxStatus?.goals, threads]);
+
+  const reviewingTaskIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of loopMatter.surface?.stewardReviewing ?? []) {
+      if (item.taskId) ids.add(item.taskId);
+    }
+    return ids;
+  }, [loopMatter.surface]);
+
+  const handleDispatchWithPreset = useCallback(async (selection: DispatchPresetSelection) => {
+    if (!api || !selected || !selectedMainGoalId) return;
+    const binding = goalOf(selected);
+    const title = selection.objective.split('\n')[0]!.slice(0, 60);
+    const clientRequestId = `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    setDispatchBusy(true);
+    setDispatchError(null);
+    try {
+      await api.stewardHandoff({
+        mode: 'spawn',
+        agent: selection.agent,
+        model: selection.model,
+        effort: selection.effort,
+        cwd: binding?.workspace ?? selected.cwd,
+        title,
+        objective: selection.objective,
+        readonly: selection.permissionMode === 'read_only',
+        permissionMode: selection.permissionMode,
+        clientRequestId,
+        returnRoute: {
+          channel: 'main_conversation',
+          goalId: selectedMainGoalId,
+          parentThreadId: selected.id,
+          originId: selected.id,
+        },
+      });
+      setDispatchDialogOpen(false);
+      loopMatterRef.current.reloadNow();
+      void refreshThreads();
+    } catch (err) {
+      setDispatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDispatchBusy(false);
+    }
+  }, [api, selected, selectedMainGoalId, refreshThreads]);
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
   selectedMainGoalIdRef.current = selectedMainGoalId;
   const selectedAttention = useMemo(
@@ -3822,6 +3903,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 })}
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={pick}
+              entities={activeEntities}
+              onOpenEntity={openEntityDetail}
               onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}
             />
           </div>
@@ -3873,6 +3956,19 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               // Read a referenced conversation beside this one, keeping the draft and reading position.
               threads={threads}
               onOpenThread={openReference}
+              entities={activeEntities}
+              onOpenEntity={openEntityDetail}
+              loopOverlays={
+                selected && selectedMainGoalId && !controllerSuppressed
+                  ? {
+                      tasks: loopMatter.classifiedTasks,
+                      patrolEvents: loopMatter.loopTimelineEvents ?? loopMatter.loopRecentEvents,
+                      agents,
+                      onOpenChildThread: pick,
+                      onOpenApprovals: () => setMainDockTab('approvals'),
+                    }
+                  : null
+              }
               hasOlder={hasOlder}
               loadingOlder={loadingOlder}
               onLoadOlder={loadOlder}
@@ -3938,21 +4034,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
             </div>
           )}
-          {selected && selectedMainGoalId && !controllerSuppressed && (
-            <LoopPatrolCard key={`patrol:${selected.id}:${selectedMainGoalId}`} state={loopMatter} />
-          )}
-          {selected && selectedMainGoalId && !controllerSuppressed && (
-            <LoopInlineTaskCards
-              key={`inline-tasks:${selected.id}:${selectedMainGoalId}`}
-              tasks={loopMatter.classifiedTasks}
-              agents={agents}
-              hidden={effectiveDockPanel === 'in_progress'}
-              excludeTaskIds={effectiveDockPanel === 'approvals' ? approvalExcludedTaskIds : undefined}
-              excludeThreadIds={effectiveDockPanel === 'approvals' ? approvalExcludedThreadIds : undefined}
-              onOpenThread={pick}
-              onOpenApprovals={() => setMainDockTab('approvals')}
-            />
-          )}
           {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
@@ -3982,7 +4063,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
-            onActivePanelChange={handleDockPanelChange}
+            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={pick}
@@ -4065,6 +4146,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           left={draftTeam || controller.turn ? undefined : left}
           right={draftTeam || controller.turn ? undefined : right}
           composerActions={controller.turn ? undefined : <>
+            {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo && (
+              <button
+                type="button"
+                className="tool-btn composer-dispatch-btn"
+                data-testid="composer-dispatch-btn"
+                disabled={modeBusy || dispatchBusy}
+                onClick={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
+                title={t('dispatchPreset.title')}
+                aria-label={t('mainConv.dock.dispatch')}
+              >
+                <IconPlus size={14} />
+                <span>{t('mainConv.dock.dispatch')}</span>
+              </button>
+            )}
             {(canVoice || canVoiceDraft) && !voice.state.active && (
             <button
               type="button"
@@ -4249,6 +4344,42 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor}
         onClose={() => setReferenceId(null)} onOpen={() => { setReferenceId(null); openThreadById(referenceId); }}
         onChange={() => { void refreshThreads(); }} />}
+      {entityDetail && api && (
+        <EntityDetailDrawer
+          key={`${entityDetail.kind}:${entityDetail.id}`}
+          target={entityDetail}
+          api={api}
+          token={token}
+          activeGoalId={selectedMainGoalId}
+          agents={agents}
+          threads={threads}
+          tasks={loopMatter.tasks}
+          goals={loopxStatus?.goals ?? []}
+          attention={loopxStatus?.attention ?? []}
+          reviewingTaskIds={reviewingTaskIdSet}
+          onClose={closeEntityDetail}
+          onOpenThread={(id) => pick(id)}
+          onOpenGoal={(gid) => openGoal(gid)}
+          onChanged={() => {
+            loopMatterRef.current.reloadNow();
+            goalsChanged();
+          }}
+        />
+      )}
+      {dispatchDialogOpen && selected && selectedMainGoalId && api && (
+        <DispatchPresetDialog
+          api={api}
+          threadId={selected.id}
+          agents={agents}
+          modelsByAgent={modelsByAgent}
+          settings={dispatchPresets}
+          onSettingsChange={setDispatchPresets}
+          busy={dispatchBusy}
+          error={dispatchError}
+          onConfirm={handleDispatchWithPreset}
+          onClose={() => { if (!dispatchBusy) setDispatchDialogOpen(false); }}
+        />
+      )}
       {externalPeek && <StewardExternalPeek
         key={`${externalPeek.agent}:${externalPeek.sessionId}`}
         api={api}

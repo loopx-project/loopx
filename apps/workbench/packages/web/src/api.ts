@@ -551,6 +551,8 @@ export interface StewardSurfaceSnapshot {
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
+import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -1988,6 +1990,9 @@ export class Api {
   cancelExplore(): Promise<{ cancelled: boolean }> { return this.request('DELETE', '/api/personal/explore'); }
   draftModelPreferences(): Promise<Record<string, DraftModelPreference>> { return this.request('GET', '/api/draft-model-preferences'); }
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
+  dispatchPresets(signal?: AbortSignal): Promise<DispatchPresetSettings> { return this.request('GET', '/api/dispatch-presets', undefined, { signal }); }
+  saveDispatchPresets(settings: DispatchPresetSettings): Promise<DispatchPresetSettings> { return this.request('PUT', '/api/dispatch-presets', settings); }
+  patchDispatchPresets(patch: DispatchPresetPatch): Promise<DispatchPresetSettings> { return this.request('PATCH', '/api/dispatch-presets', patch); }
   personalSettings(): Promise<PersonalSettings> { return this.request('GET', '/api/personal/settings'); }
   /** Switches her agent in place; a conversation under way is handed over to the new one. */
   switchPersonalAgent(agent: string): Promise<{ threadId: string | null; settings: PersonalSettings }> { return this.request('POST', '/api/personal/agent', { agent }); }

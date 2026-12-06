@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
+import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
@@ -25,8 +24,6 @@ export interface StewardWaitingItem {
   summary: string | null;
   threadId: string | null;
 }
-
-const STEWARD_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /** The questions the greeting offers: one tap starts the steward on them. */
 const GREETING_ASKS = () => [
@@ -71,6 +68,8 @@ export function StewardConversation({
   ledgerCapture = true,
   onPeekSession,
   waitingGoals = [],
+  entities,
+  onOpenEntity,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -83,6 +82,8 @@ export function StewardConversation({
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  entities?: readonly EntityLinkItem[];
+  onOpenEntity?: (target: EntityTarget) => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -444,6 +445,23 @@ export function StewardConversation({
     });
   };
 
+  const entityIndex = useMemo(() => {
+    const combined: EntityLinkItem[] = [...(entities ?? [])];
+    for (const g of waitingGoals) {
+      combined.push({ kind: 'goal', id: g.goalId, title: g.title });
+    }
+    if (surface) {
+      for (const item of [...surface.inProgress, ...surface.stewardReviewing]) {
+        if (item.taskId) {
+          combined.push({ kind: 'task', id: item.taskId, title: item.title, threadId: item.threadId });
+        } else if (item.threadId) {
+          combined.push({ kind: 'thread', id: item.threadId, title: item.title });
+        }
+      }
+    }
+    return combined.length > 0 ? buildEntityLinkIndex(combined) : null;
+  }, [entities, waitingGoals, surface]);
+
   if (failure) {
     return <div className="steward-chat-failure">
       <p role="alert">{failure.kind === 'not-connected' ? t('loopx.notConnected')
@@ -505,6 +523,13 @@ export function StewardConversation({
   const hasInlineCards = (surface?.inlineCards.length ?? 0) > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
+  const handleEntityOpen = (target: EntityTarget) => {
+    if (onOpenEntity) {
+      onOpenEntity(target);
+    } else if (target.kind === 'goal' && onOpenGoal) {
+      onOpenGoal(target.id);
+    }
+  };
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
@@ -526,7 +551,13 @@ export function StewardConversation({
               <div className="steward-bg-fold-body">
                 {entry.messages.map(m => (
                   <div key={m.id} className={`row ${m.role === 'user' ? 'user' : 'assistant'}`}>
-                    <div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{m.text}</Markdown></div>
+                    <EntityMarkdown
+                      text={m.text}
+                      entityIndex={entityIndex}
+                      onOpenEntity={handleEntityOpen}
+                      onOpenThread={onOpenThread}
+                      className="markdown"
+                    />
                   </div>
                 ))}
               </div>
@@ -534,13 +565,27 @@ export function StewardConversation({
           )
           : entry.message.role === 'user'
             ? <div key={entry.message.id} className="row user"><div className="bubble">{entry.message.text}</div></div>
-            : <div key={entry.message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{entry.message.text}</Markdown></div></div>)}
+            : <div key={entry.message.id} className="row assistant">
+                <EntityMarkdown
+                  text={entry.message.text}
+                  entityIndex={entityIndex}
+                  onOpenEntity={handleEntityOpen}
+                  onOpenThread={onOpenThread}
+                  className="markdown"
+                />
+              </div>)}
       {turn ? <>
         {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
           {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
         </ul> : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
-          <div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{turn.answer}</Markdown></div>
+          <EntityMarkdown
+            text={turn.answer}
+            entityIndex={entityIndex}
+            onOpenEntity={handleEntityOpen}
+            onOpenThread={onOpenThread}
+            className="markdown"
+          />
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}

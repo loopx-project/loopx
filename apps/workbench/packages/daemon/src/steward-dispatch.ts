@@ -17,6 +17,12 @@ import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { findCheckout } from './worktrees.js';
 import { STEWARD_CLOSEOUT_INSTRUCTION } from './steward-supervision.js';
+import {
+  DISPATCH_PRESETS_SETTING_KEY,
+  readDispatchPresetSettings,
+  resolvePersistedDispatchPreset,
+  type DispatchPreset,
+} from './dispatch-presets.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
@@ -1482,10 +1488,64 @@ export class StewardDispatchService {
     throw new HttpError(400, `ambiguous_workdir:${roots.join(',')}`);
   }
 
-  /** Pick explicitly requested adapter or fall back to the machine's default available coding agent. */
+  /** Read the active thread-or-global dispatch preset when persisted in hub_settings. */
+  private persistedDispatchPreset(parentThreadId?: string | null): DispatchPreset | null {
+    const raw = this.deps.store.hubSetting<unknown>(DISPATCH_PRESETS_SETTING_KEY, null);
+    const settings = readDispatchPresetSettings(raw);
+    return resolvePersistedDispatchPreset(settings, parentThreadId);
+  }
+
+  /**
+   * Resolves effective agent, model, effort, and permission mode by layering:
+   * explicit caller arguments -> thread preset -> global preset -> existing fallback priority.
+   */
+  private async resolveDispatchSelection(input: {
+    agent?: string;
+    model?: string | null;
+    effort?: string | null;
+    permissionMode?: StewardTaskPermissionMode | null;
+    readonly?: boolean;
+    parentThreadId?: string | null;
+  }): Promise<{
+    agent: string;
+    model: string | null;
+    effort: string | null;
+    permissionMode: StewardTaskPermissionMode | null;
+  }> {
+    const explicitAgent = (input.agent ?? '').trim();
+    const explicitModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : null;
+    const explicitEffort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : null;
+    const explicitPerm = input.permissionMode ?? null;
+    const readonly = input.readonly === true;
+
+    const preset = this.persistedDispatchPreset(input.parentThreadId);
+    const agent = await this.resolveAgent(explicitAgent || undefined, {
+      readonly,
+      permissionMode: explicitPerm,
+      parentThreadId: input.parentThreadId,
+    });
+
+    const presetMatchesAgent = Boolean(preset && preset.agent === agent);
+    const model = explicitModel ?? (presetMatchesAgent ? (preset!.model ?? null) : null);
+    const effort = explicitEffort ?? (presetMatchesAgent ? (preset!.effort ?? null) : null);
+
+    let permissionMode = explicitPerm;
+    if (!permissionMode && !readonly && presetMatchesAgent && preset!.permissionMode && preset!.permissionMode !== 'read_only') {
+      try {
+        this.permissionModeFor(agent, false, preset!.permissionMode);
+        permissionMode = preset!.permissionMode;
+      } catch {
+        // Ignore incompatible preset permission mode and fall back to agent default.
+      }
+    }
+
+    return { agent, model, effort, permissionMode };
+  }
+
+  /** Pick explicitly requested adapter, or thread/global dispatch preset, or the machine's default available coding agent. */
   async resolveAgent(
     requested?: string,
-    opts: { readonly?: boolean; permissionMode?: StewardTaskPermissionMode | null } = {},
+    opts: { readonly?: boolean; permissionMode?: StewardTaskPermissionMode | null; parentThreadId?: string | null } = {},
   ): Promise<string> {
     const trimmed = (requested ?? '').trim();
     const agents = await this.deps.manager.listAgents();
@@ -1509,6 +1569,11 @@ export class StewardDispatchService {
       };
       const compatible = availablePool.filter((a) => isPermCompatible(a.id));
       const candidates = compatible.length > 0 ? compatible : availablePool;
+      const preset = this.persistedDispatchPreset(opts.parentThreadId);
+      if (preset) {
+        const presetCandidate = candidates.find((a) => a.id === preset.agent);
+        if (presetCandidate) return presetCandidate.id;
+      }
       const CODING_ADAPTER_PRIORITY = ['claude', 'codex', 'agy', 'traex', 'zcode', 'pi', 'dsh'];
       const rankOf = (agent: (typeof candidates)[number]): number => {
         const kind = (agent.adapter ?? agent.id).toLowerCase();
@@ -1785,11 +1850,20 @@ export class StewardDispatchService {
       const doneWhen = normalizeDoneWhen(item.doneWhen, readonly);
       const ownerStep = normalizeOwnerStep(item.ownerStep);
       if (ownerStep) ownerSteps.add(ownerStep);
-      const permissionMode = normalizeTaskPermissionMode(item.permissionMode, readonly);
+      const requestedPermissionMode = normalizeTaskPermissionMode(item.permissionMode, readonly);
       const clientRequestId = normalizeClientRequestId(item.clientRequestId);
       const workspacePolicy = normalizeWorkspacePolicy(item.workspace, readonly);
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
-      const agent = await this.resolveAgent(item.agent, { readonly, permissionMode });
+      const resolved = await this.resolveDispatchSelection({
+        agent: item.agent,
+        model: item.model,
+        effort: item.effort,
+        permissionMode: requestedPermissionMode,
+        readonly,
+        parentThreadId: returnRoute?.parentThreadId ?? null,
+      });
+      const agent = resolved.agent;
+      const permissionMode = resolved.permissionMode;
       // Validate permission compatibility before persisting any task row.
       this.permissionModeFor(agent, readonly, permissionMode);
 
@@ -1806,8 +1880,8 @@ export class StewardDispatchService {
         readonly,
         ownerStep,
         agent,
-        model: item.model ?? null,
-        effort: item.effort ?? null,
+        model: resolved.model,
+        effort: resolved.effort,
         ...(permissionMode ? { permissionMode } : {}),
         sourceCwd,
         resolvedCwd: sourceCwd,
@@ -1953,9 +2027,18 @@ export class StewardDispatchService {
     const run = async (): Promise<StewardSessionHandoffResult> => {
       if (input.mode === 'spawn') {
         const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
-        const resolvedAgent = await this.resolveAgent(input.agent, { readonly, permissionMode });
+        const resolved = await this.resolveDispatchSelection({
+          agent: input.agent,
+          model: input.model,
+          effort: input.effort,
+          permissionMode,
+          readonly,
+          parentThreadId,
+        });
+        const resolvedAgent = resolved.agent;
+        const resolvedPermissionMode = resolved.permissionMode;
         // Validate adapter permission compatibility up front before creating any row or checking retries.
-        this.permissionModeFor(resolvedAgent, readonly, permissionMode);
+        this.permissionModeFor(resolvedAgent, readonly, resolvedPermissionMode);
 
         if (clientRequestId) {
           const existing = this.findTaskByClientRequest(parentThreadId, clientRequestId);
@@ -1984,10 +2067,10 @@ export class StewardDispatchService {
                 objective,
                 doneWhen: spawnDoneWhen,
                 readonly,
-                permissionMode: permissionMode ?? null,
+                permissionMode: resolvedPermissionMode ?? null,
                 ownerStep: ownerStep ?? null,
-                model: input.model ?? null,
-                effort: input.effort ?? null,
+                model: resolved.model ?? null,
+                effort: resolved.effort ?? null,
               });
               if (existingFp !== currentFp) {
                 throw new HttpError(409, 'client_request_id_conflict', {
@@ -2017,9 +2100,9 @@ export class StewardDispatchService {
               readonly,
               cwd: resolvedCwd,
               agent: resolvedAgent,
-              model: input.model,
-              effort: input.effort,
-              permissionMode,
+              model: resolved.model,
+              effort: resolved.effort,
+              permissionMode: resolvedPermissionMode,
               workspace: input.workspace,
               ownerStep: input.ownerStep,
               clientRequestId,

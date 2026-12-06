@@ -4,12 +4,16 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
-import { ApiError, type Api } from '../api';
+import { ApiError, type AgentInfo, type Api, type StewardSupervisionEventRecord } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { buildEntityLinkIndex, entityLinks, pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type EntityLinkIndex, type EntityLinkItem, type ThreadLinkIndex } from '../markdown-links';
+import type { ClassifiedLoopTask } from '../loopx/supervision';
+import { interleaveTimelineOverlays } from '../loopx/timeline-stream';
+import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown';
+import { renderTimelineOverlayEntries } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
 import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
@@ -146,6 +150,18 @@ interface Props {
   threads?: Array<{ id: string; title: string }>;
   /** Opens the thread such a mention names, as the person's own navigation would. */
   onOpenThread?: (threadId: string) => void;
+  /** Active context entities (tasks, todos, goals, threads) eligible for unique-match auto-linking. */
+  entities?: readonly EntityLinkItem[];
+  /** Opens a task://, todo://, or goal:// entity in the in-place detail drawer/sheet. */
+  onOpenEntity?: (target: EntityTarget) => void;
+  /** Loop dispatched tasks and supervision patrol events interleaved chronologically into the conversation. */
+  loopOverlays?: {
+    tasks: readonly ClassifiedLoopTask[];
+    patrolEvents: readonly StewardSupervisionEventRecord[];
+    agents: readonly AgentInfo[];
+    onOpenChildThread: (threadId: string) => void;
+    onOpenApprovals?: () => void;
+  } | null;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
 }
@@ -160,7 +176,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -193,11 +209,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // The thread list changes as threads come and go; the index built from it keeps a stable shape,
   // so parsed messages are not parsed again for every unrelated refresh.
   const threadLinks = useMemo(() => (threads?.length ? threadLinkIndex(threads) : null), [threads]);
+  const entityIndex = useMemo(() => (entities?.length ? buildEntityLinkIndex(entities) : null), [entities]);
   // Where the paths a message names are asked about: this machine, this conversation. The demo has no files.
   const pathSource = useMemo(() => historyApi && historyThreadId && !historyApi.demo && !historyThreadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
     ? { scope: `${historyApi.host ?? ''}\n${historyThreadId}`, ask: (paths: string[]) => historyApi.threadPaths(historyThreadId, paths) }
     : null, [historyApi, historyThreadId]);
   const jump = useMemo(() => (onOpenThread ? { open: onOpenThread } : null), [onOpenThread]);
+  const entityJump = useMemo(() => (onOpenEntity ? { open: onOpenEntity } : null), [onOpenEntity]);
   const historyClient = useMemo(() => {
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
@@ -242,6 +260,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const shown = folded ? groups.slice(groups.length - RECENT_TURNS) : groups;
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
+  const overlayPlan = useMemo(
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents) : null),
+    [loopOverlays, shown],
+  );
 
   // Scrolling up near the top brings in what is above, like Codex: first the folded turns, then
   // the pages the daemon has not sent yet. Only upward movement counts, so opening a thread (which
@@ -418,7 +440,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant':
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} paths={pathSource} />;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} entityIndex={entityIndex} paths={pathSource} />;
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
@@ -500,6 +522,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     <div className="thread" ref={threadRef} {...gestures}>
       <HistoryContext.Provider key={historyClient?.identity ?? historyThreadId} value={historyClient}>
       <ThreadJump.Provider value={jump}>
+      <EntityJump.Provider value={entityJump}>
       <Pictures.Provider value={pictures}>
         {/* Scrolling up loads these on its own; the buttons stay for keyboards and screen readers. */}
         {folded && (
@@ -522,8 +545,27 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           </div>
         )}
         {beforeItems}
-        {shown.map((g) => renderItems(g.items))}
+        {loopOverlays && overlayPlan && renderTimelineOverlayEntries(overlayPlan.beforeFirst, {
+          agents: loopOverlays.agents,
+          entityIndex,
+          onOpenChildThread: loopOverlays.onOpenChildThread,
+          onOpenEntity,
+          onOpenApprovals: loopOverlays.onOpenApprovals,
+        })}
+        {shown.map((g, gIdx) => (
+          <Fragment key={g.items[0]?.key ?? `turn:${g.turnId}:${gIdx}`}>
+            {renderItems(g.items)}
+            {loopOverlays && overlayPlan && renderTimelineOverlayEntries(overlayPlan.afterGroup.get(gIdx), {
+              agents: loopOverlays.agents,
+              entityIndex,
+              onOpenChildThread: loopOverlays.onOpenChildThread,
+              onOpenEntity,
+              onOpenApprovals: loopOverlays.onOpenApprovals,
+            })}
+          </Fragment>
+        ))}
       </Pictures.Provider>
+      </EntityJump.Provider>
       </ThreadJump.Provider>
       </HistoryContext.Provider>
       {lightbox && <Lightbox url={lightbox.url} name={lightbox.name} onClose={closeLightbox} />}
@@ -969,6 +1011,7 @@ const ThreadJump = createContext<{ open: (threadId: string) => void } | null>(nu
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
   const pictures = useContext(Pictures);
   const jump = useContext(ThreadJump);
+  const entityJump = useContext(EntityJump);
   const [note, setNote] = useState<string | null>(null);
   useEffect(() => {
     if (!note) return;
@@ -990,11 +1033,35 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
     const open = () => jump.open(target.id);
     return (
       <a
-        className="thread-link"
+        className="thread-link entity-link"
+        data-entity-kind="thread"
+        data-entity-id={target.id}
         role="button"
         tabIndex={0}
         title={title ?? t('view.openThread')}
-        onClick={event => { event.currentTarget.focus({ preventScroll: true }); open(); }}
+        onClick={event => { event.preventDefault(); event.currentTarget.focus({ preventScroll: true }); open(); }}
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          open();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  if (target.kind === 'task' || target.kind === 'todo' || target.kind === 'goal') {
+    if (!entityJump) return <>{children}</>;
+    const open = () => entityJump.open(target);
+    return (
+      <a
+        className="entity-link"
+        data-entity-kind={target.kind}
+        data-entity-id={target.id}
+        role="button"
+        tabIndex={0}
+        title={title ?? entityLinkLabel(target.kind)}
+        onClick={event => { event.preventDefault(); event.currentTarget.focus({ preventScroll: true }); open(); }}
         onKeyDown={(e: KeyboardEvent) => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
           e.preventDefault();
@@ -1123,6 +1190,8 @@ interface AssistantProps {
   onOpen: (url: string, name?: string) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
+  /** Active context entities eligible for unique-match auto-linking. */
+  entityIndex?: EntityLinkIndex | null;
   /** Where the paths it names are asked about; `null` where none can be linked. */
   paths?: PathSource | null;
 }
@@ -1144,7 +1213,7 @@ const addressRefs = (text: string): PathRef[] =>
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, paths }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, entityIndex, paths }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found, and it is
   // an answer's own completed words that let the daemon show the files it names beyond the thread's folders.
   const asked = useMemo(() => (done ? uniquePaths(findPathRefs(text)) : []), [done, text]);
@@ -1157,8 +1226,9 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
     // conversations come last, and leave a link's label alone.
     const list = places.length ? [...MARKDOWN_PLUGINS, placeImages(places)] : MARKDOWN_PLUGINS;
     const linked = key ? [...list, pathLinks(linkable)] : list;
-    return mentions ? [...linked, mentions] : linked;
-  }, [done, text, roots, threadLinks, linkable, key]);
+    const withThreads = mentions ? [...linked, mentions] : linked;
+    return [...withThreads, entityLinks(entityIndex ?? null)];
+  }, [done, text, roots, threadLinks, entityIndex, linkable, key]);
   const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
   return (
     <div className="row assistant" data-message-key={messageKey}>

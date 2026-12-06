@@ -1719,23 +1719,27 @@ html.list-open body {
 /* A link to a file on the agent's host: a click opens the picture or copies the path, it goes nowhere.
    A link to another thread of this hub is the same kind of non-address: a click opens the thread. */
 .markdown a.file-link,
-.markdown a.thread-link {
+.markdown a.thread-link,
+.markdown a.entity-link {
   position: relative;
   cursor: pointer;
 }
 
+.markdown a.entity-link code,
 .markdown a.file-link code {
   color: inherit;
   background: var(--wb-link-code-bg, rgba(37, 99, 235, 0.07));
   transition: background 0.14s ease;
 }
 
+.markdown a.entity-link:hover code,
 .markdown a.file-link:hover code {
   background: var(--wb-link-code-bg-hover, rgba(37, 99, 235, 0.12));
 }
 
 .markdown a.file-link:focus-visible,
 .markdown a.thread-link:focus-visible,
+.markdown a.entity-link:focus-visible,
 .bubble a.file-link:focus-visible {
   outline: 2px solid var(--wb-link, #2563eb);
   outline-offset: 2px;

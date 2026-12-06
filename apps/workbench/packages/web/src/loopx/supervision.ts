@@ -476,8 +476,10 @@ export interface LoopMatterState {
   /** Per-loop browser-scoped standing intent armed by explicit user action (bridges subsequent tasks while this loop is open/reopened). */
   standingIntent: LoopStandingSupervisionIntent | null;
   eligibleTaskCount: number;
-  /** Per-task supervision events filtered strictly to task IDs owned by this loop. */
+  /** Per-task supervision events filtered strictly to task IDs owned by this loop (latest 3 for compact card). */
   loopRecentEvents: StewardSupervisionEventRecord[];
+  /** Full chronologically ordered supervision events owned by this loop (by taskId or child threadId) for inline timeline placement. */
+  loopTimelineEvents?: StewardSupervisionEventRecord[];
   supervisionUi: ScopedSupervisionUiState;
   setSupervisionPanelOpen: (open: boolean) => void;
   runSupervision: (mode: LoopSupervisionIntent, source: LoopSupervisionSource) => Promise<LoopSupervisionOutcome | null>;
@@ -703,12 +705,21 @@ export function useLoopMatterState(params: {
     [classifiedTasks],
   );
 
-  const loopRecentEvents = useMemo(() => {
+  const loopTimelineEvents = useMemo(() => {
     const events = supervisionStatus?.recentEvents ?? [];
     if (events.length === 0 || tasks.length === 0) return [];
     const ownedTaskIds = new Set(tasks.map((task) => task.id));
-    return events.filter((ev) => ev.taskId !== null && ownedTaskIds.has(ev.taskId)).slice(0, 3);
+    const ownedThreadIds = new Set(
+      tasks.map((task) => task.threadId).filter((id): id is string => Boolean(id)),
+    );
+    return events.filter(
+      (ev) =>
+        (ev.taskId !== null && ownedTaskIds.has(ev.taskId)) ||
+        (ev.threadId !== null && ownedThreadIds.has(ev.threadId)),
+    );
   }, [supervisionStatus, tasks]);
+
+  const loopRecentEvents = useMemo(() => loopTimelineEvents.slice(0, 3), [loopTimelineEvents]);
 
   const setSupervisionPanelOpen = useCallback((open: boolean) => {
     const key = scopeRef.current;
@@ -870,6 +881,7 @@ export function useLoopMatterState(params: {
     standingIntent,
     eligibleTaskCount,
     loopRecentEvents,
+    loopTimelineEvents,
     supervisionUi,
     setSupervisionPanelOpen,
     runSupervision,
