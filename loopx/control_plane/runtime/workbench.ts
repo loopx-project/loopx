@@ -507,10 +507,15 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
         }
       }
     }
+    if (!result.ok) {
+      // The Workbench may still be draining OAR sessions. Keep its Core alive
+      // and retain the ownership record until Workbench shutdown is confirmed.
+      const core = await coreSummary(state, options, preStopCoreUrl ? { url: preStopCoreUrl } : undefined);
+      return withAutostart({ ...result, core });
+    }
     const coreStop = await stopManagedCore(state, Boolean(options.force));
     const targetCoreUrl = coreStop.targetUrl ?? preStopCoreUrl;
     const core = await coreSummary(state, options, targetCoreUrl ? { url: targetCoreUrl } : undefined);
-    if (!result.ok) return withAutostart({ ...result, core });
     if (coreStop.stillRunning) {
       return withAutostart({
         ok: false,

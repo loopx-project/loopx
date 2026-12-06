@@ -301,7 +301,7 @@ test('managed startup timeout with --with-core throws and cleans up spawned Core
   await waitUntilExited(pid);
 });
 
-test('workbench stop still runs native.stop and stopManagedCore cleanly when recovering from stopping timeout', async t => {
+test('workbench preserves Core while draining and stops it after native shutdown is confirmed', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-stp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'st');
@@ -365,6 +365,18 @@ test('workbench stop still runs native.stop and stopManagedCore cleanly when rec
       rmSync(socketPath, { force: true });
     },
   });
+  // A detached Workbench can still be draining when the stop deadline expires.
+  // Its managed Core must not be stopped before the lifecycle socket closes.
+  const timedOut = await workbench(
+    { action: 'stop', stateDir: state, sourceRoot: dir },
+    { native, stopTimeoutMs: 150 },
+  );
+  assert.equal(timedOut.ok, false, JSON.stringify(timedOut));
+  assert.equal(timedOut.state, 'stopping');
+  assert.equal(existsSync(join(state, 'core.json')), true, 'Core ownership must survive an unfinished Workbench stop');
+  assert.equal(processAlive(coreChild.pid!), true, 'Core must remain alive while Workbench drains');
+  assert.equal(existsSync(socketPath), true);
+
   await native.install('127.0.0.1');
   await native.start(true);
   // Make inspect() agree that native service owns parent_pid = 0 (running: false would mismatch, so patch inspect).
