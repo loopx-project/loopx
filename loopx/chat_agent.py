@@ -286,6 +286,10 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
             "Codex 上下文超过限制，本轮未完成。",
         ),
         "unauthorized": ("unauthorized", "Codex 上游身份验证失败，本轮未完成。"),
+        "badRequest": (
+            "upstream_invalid_request",
+            "Codex 上游拒绝了本轮请求参数。",
+        ),
     }
     selected = known.get(info) if isinstance(info, str) else None
     # Reuse the v2 envelope validator. A prior retry is not the terminal
@@ -317,6 +321,8 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
                 if code == "server_overloaded"
                 else "保留原会话并核对已有结果；连接错误不证明本轮没有产生副作用，不自动重放。"
                 if code == "upstream_transport_failure"
+                else "在设置中核对所选模型与 Codex 账户、服务商配置是否匹配，再重试；本次请求不会自动重放。"
+                if code == "upstream_invalid_request"
                 else "请处理对应的上游限制后再继续。"
             ),
         },

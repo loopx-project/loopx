@@ -2836,6 +2836,20 @@ def test_unstructured_upstream_error_stays_generic() -> None:
     assert "private upstream" not in str(error) + json.dumps(error.gate)
 
 
+def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
+    error = chat_agent._terminal_turn_error(
+        {
+            "codexErrorInfo": "badRequest",
+            "message": "private model entitlement detail",
+        },
+        "generic fallback",
+    )
+    assert error.error_code == "upstream_invalid_request"
+    assert "private model" not in str(error) + json.dumps(error.gate)
+    assert "模型" in error.gate["next_action"]
+    assert "不会自动重放" in error.gate["next_action"]
+
+
 @pytest.mark.parametrize("retry_info", [
     "rateLimitExceeded", "serverOverloaded",
     {"responseStreamConnectionFailed": {"httpStatusCode": 429}},
