@@ -119,6 +119,92 @@ function hasFlag(args: readonly string[], flag: string): boolean {
   return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
 }
 
+function deleteEnvKeyCaseInsensitive(
+  env: Record<string, string | null>,
+  targetKey: string,
+): void {
+  const lower = targetKey.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) {
+      delete env[key];
+    }
+  }
+}
+
+/**
+ * Isolate LoopX's single-directory, network-disabled Codex write profile from
+ * ordinary `read-only` / `workspace-write` sandbox modes.
+ *
+ * Even after upstream `botiverse/oar#1337` ships per-session `OAR_CODEX_SANDBOX`
+ * support to npm, `OAR_CODEX_SANDBOX` only models built-in Codex sandbox modes,
+ * so single-directory scoping remains a dedicated LoopX profile that clears any
+ * inherited `OAR_CODEX_SANDBOX` value.
+ */
+function applyCodexWriteDirectoryProfile(
+  writeDirectory: string,
+  env: Record<string, string | null>,
+  launchArgs: string[],
+): { readonly codexSandboxMode: string; readonly enforcementMechanism: string } {
+  deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+  env.OAR_CODEX_SANDBOX = null;
+  const profile = `loopx_${randomBytes(16).toString("hex")}`;
+  const rule = `{${JSON.stringify(writeDirectory)}="write"}`;
+  launchArgs.push(
+    "--strict-config",
+    "--ignore-rules",
+    "-c",
+    `permissions.${profile}={extends=":read-only",filesystem=${rule},network={enabled=false}}`,
+    "-c",
+    `default_permissions="${profile}"`,
+    "-c",
+    'approval_policy="never"',
+  );
+  return {
+    codexSandboxMode: `directory:${writeDirectory}`,
+    enforcementMechanism: "codex_write_directory_profile",
+  };
+}
+
+/**
+ * Upstream-pending compatibility shim for `@botiverse/oar <= 0.144.0`.
+ *
+ * Upstream `botiverse/oar#1337` honors per-session `options.env.OAR_CODEX_SANDBOX`
+ * across `thread/start`, `thread/resume`, and `thread/fork`, but is not yet
+ * published in npm `0.144.0`. Until npm ships `#1337`, LoopX pairs
+ * `nativePermissions: "inherit"` with explicit `-c sandbox_mode` and
+ * `-c approval_policy` launch args so OAR `0.144.0` never defaults to
+ * `danger-full-access`.
+ *
+ * Removal trigger: once `@botiverse/oar` publishes `#1337` to npm, delete this
+ * helper and omit `nativePermissions: "inherit"` for ordinary Codex
+ * `read_only`/`workspace_write` sessions (`writeDirectory` keeps its own
+ * isolated profile in `applyCodexWriteDirectoryProfile`).
+ */
+function applyPre1337CodexSandboxCompat(
+  sandboxValue: "read-only" | "workspace-write",
+  launchArgs: string[],
+): void {
+  launchArgs.push("-c", `sandbox_mode="${sandboxValue}"`);
+  launchArgs.push("-c", 'approval_policy="never"');
+}
+
+function applyCodexOrdinarySandbox(
+  permissionMode: "read_only" | "workspace_write",
+  env: Record<string, string | null>,
+  launchArgs: string[],
+): { readonly codexSandboxMode: string; readonly enforcementMechanism: string } {
+  const sandboxValue = permissionMode === "read_only" ? "read-only" : "workspace-write";
+  // Pin per-session OAR_CODEX_SANDBOX unconditionally so caller env cannot
+  // widen authority and the policy is forward-compatible with botiverse/oar#1337.
+  deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+  env.OAR_CODEX_SANDBOX = sandboxValue;
+  applyPre1337CodexSandboxCompat(sandboxValue, launchArgs);
+  return {
+    codexSandboxMode: sandboxValue,
+    enforcementMechanism: "codex_sandbox_launch_args",
+  };
+}
+
 function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): void {
   const reject = (): never => {
     throw new EffectRuntimeRequestError(
@@ -247,34 +333,17 @@ export function buildLoopxSessionOptions(
       nativePermissionsInherited = true;
     }
 
-    if (runtime.id === "codex" && !refused.launchArgs && request.permissionMode !== "inherit") {
-      if (writeDirectory) {
-        const profile = `loopx_${randomBytes(16).toString("hex")}`;
-        const rule = `{${JSON.stringify(writeDirectory)}="write"}`;
-        codexSandboxMode = `directory:${writeDirectory}`;
-        launchArgs.push(
-          "--strict-config",
-          "--ignore-rules",
-          "-c",
-          `permissions.${profile}={extends=":read-only",filesystem=${rule},network={enabled=false}}`,
-          "-c",
-          `default_permissions="${profile}"`,
-          "-c",
-          'approval_policy="never"',
-        );
-      } else {
-        const sandboxValue = request.permissionMode === "read_only"
-          ? "read-only"
-          : "workspace-write";
-        codexSandboxMode = sandboxValue;
-        if (!launchArgs.some((arg) => arg.includes("sandbox_mode="))) {
-          launchArgs.push("-c", `sandbox_mode="${sandboxValue}"`);
-        }
-        if (!launchArgs.some((arg) => arg.includes("approval_policy="))) {
-          launchArgs.push("-c", 'approval_policy="never"');
-        }
+    if (runtime.id === "codex") {
+      if (request.permissionMode === "inherit") {
+        // Never allow caller-supplied OAR_CODEX_SANDBOX to leak into an inherit session.
+        deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+      } else if (!refused.launchArgs) {
+        const applied = writeDirectory
+          ? applyCodexWriteDirectoryProfile(writeDirectory, env, launchArgs)
+          : applyCodexOrdinarySandbox(request.permissionMode, env, launchArgs);
+        codexSandboxMode = applied.codexSandboxMode;
+        enforcementMechanism = applied.enforcementMechanism;
       }
-      enforcementMechanism = "codex_sandbox_launch_args";
     }
 
     if (runtime.id === "dsh") {

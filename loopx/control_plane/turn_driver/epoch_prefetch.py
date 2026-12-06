@@ -447,7 +447,7 @@ def resolve_or_execute_epoch_prefetch(
                 require_token_gate=require_token_gate,
                 token_counter=token_counter,
             )
-            executed = True
+            executed = probe.get("executed") is not False
 
         # Persist in BOTH File and SQLite before returning so crash/replay is strictly once-only.
         persist_epoch_prefetch_record(

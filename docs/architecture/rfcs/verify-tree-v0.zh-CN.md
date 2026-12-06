@@ -251,6 +251,7 @@ LoopX 自举是首个落地场景；通用外部领域直接复用这套目标�
 来源链单次准入最多读取 64 个 operation、16 层并按 operation 合并重复读取，以 15 秒经过时间限制发起新检查（已启动 validator 保留各自超时，预算耗尽按不可用 fail-closed 处理而非回退缓存成功；多个本地委派输入不构成跨源原子快照）。可选 `acceptance_scope` 严格限定在选定工作区内的 registry/runtime 路径，不把私有命令或本机路径拼入模型输入；CLI、MCP、打包 App 与受影响飞书入口共用同一后端 owner，不新增飞书专有协议，实时纠偏、远端恰好一次、任务接管、observer 质量与受控干预仍归各自既有 RFC 所有。
 
 - **跨状态机发布不变量整合：** 真实 File 与 SQLite 后端上的可执行发布检查（`tests/control_plane/test_verify_tree_release_invariants.py`）已与仓内 Lean 4 证明（`regression/`）及有界 host-lease / turn-recovery 模型（`tests/models/`）合拢；具体基线与保留在 M2/M3 开放范围的事项见 [VerifyTree 整合检查点账本](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.zh-CN.md)。
+- **多 Agent 重规划活性与执行就绪性：** 展示预算无关的 deferred resume 跨 Agent 公平保留、跨 peer 无人认领阻塞后继的车道隔离、Vision ACK 防空转与未闭环活性重写契约，以及执行层账号订阅资格就绪性已沉淀至 [多 Agent 重规划活性 VerifyTree 检查点](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.zh-CN.md)，并在 `tests/control_plane/test_verify_tree_release_invariants.py` 中接入真实 File + SQLite 后端校验。
 
 ## 12. 未决事项
 
