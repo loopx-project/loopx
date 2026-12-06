@@ -287,6 +287,14 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+**冻结版本的 Linux 覆盖。** 在
+[`d402bc22b7`](https://github.com/loopx-project/loopx/commit/d402bc22b761aad7d1e59d189b847e053b819ce3)，
+[原 Linux 任务](https://github.com/loopx-project/loopx/actions/runs/47184913271)收集了 44,321 项用例，
+其中 41,061 项有结果。[补充任务](https://github.com/loopx-project/loopx/actions/runs/47269218908)
+在 Linux x86_64、Python 3.11.18 下通过，补齐原任务缺少结果的 3,260 项。选中与报告的用例
+标识摘要一致，与原任务的结果没有重叠，全部收集用例现均有结果。这份验收记录适用于该
+冻结版本。后续版本和安装版 Workbench 的 Linux 组合验收仍开放。
+
 Core 和 Research 2.4.1 的实装组合在 File、SQLite 上均通过共用回归。卸载后，历史
 Turn 的原命令与新 Turn 捕获的命令均可分页读取同一 Goal 已确认和已反驳的证据。
 过时游标要求从首页重读，只有 Research 提供的写入被拒绝。重装同版后恢复汇总和
