@@ -345,6 +345,15 @@ selection of independent work remain unchanged. A previously committed debit
 is retained, and neither a bare blocker declaration nor an unqualified ACK
 closes the Turn.
 
+When a newly received delegation is the only replan trigger, the admission
+retains its exact request revision and original stop condition on the review
+receipt. Linking a successor can change the live frontier. The original Turn
+still qualifies its own writeback and debit. A newer request revision remains
+eligible for an independent review.
+
+仅由新委派触发重规划时，准入回执保留原请求修订和停止条件。关联后继待办可能改变
+当前工作前沿，原 Turn 仍按自己的回执完成写回和扣额。更新的请求修订仍可独立评估。
+
 History selection also distinguishes this accepted administrative blocked replan
 from a delivered milestone. The existing TypeScript settlement owner qualifies
 the persisted Run facts in one batch; a bare blocker, unaccepted ACK, mismatched
