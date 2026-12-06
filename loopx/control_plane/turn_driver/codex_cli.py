@@ -125,28 +125,6 @@ _STRUCTURED_HTTP_STATUS_CATEGORIES = {
     429: "rate_limited",
     503: "provider_overloaded",
 }
-_FAILURE_KINDS = {
-    "auth_failed": "auth_failed",
-    "model_requires_newer_codex": "contract_rejected",
-    "output_schema_rejected": "contract_rejected",
-    "provider_capacity": "provider_capacity",
-    "provider_overloaded": "provider_overloaded",
-    "quota_exhausted": "quota_exhausted",
-    "rate_limited": "rate_limited",
-    "session_missing": "session_missing",
-    "unknown": "unknown",
-}
-_FAILURE_CATEGORY_PRIORITY = {
-    "unknown": 0,
-    "session_missing": 1,
-    "model_requires_newer_codex": 1,
-    "output_schema_rejected": 1,
-    "auth_failed": 1,
-    "quota_exhausted": 1,
-    "rate_limited": 2,
-    "provider_capacity": 3,
-    "provider_overloaded": 3,
-}
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -178,55 +156,6 @@ def codex_cli_session_id_from_jsonl(value: str) -> str | None:
         if isinstance(event, Mapping):
             if session_id := codex_cli_event_session_id(event):
                 return session_id
-    return None
-
-
-def _diagnostic_failure_category(line: str) -> str | None:
-    text = line.lower().replace("\u2019", "'")
-    if any(
-        marker in text
-        for marker in (
-            "selected model is at capacity",
-            "model is at capacity",
-            "provider is at capacity",
-        )
-    ):
-        return "provider_capacity"
-    if any(
-        marker in text
-        for marker in (
-            "server overloaded",
-            "server is overloaded",
-            "service overloaded",
-            "service is overloaded",
-        )
-    ):
-        return "provider_overloaded"
-    if "requires a newer version of codex" in text:
-        return "model_requires_newer_codex"
-    if "invalid_json_schema" in text or ("output schema" in text and "invalid" in text):
-        return "output_schema_rejected"
-    if any(
-        marker in text
-        for marker in ("unauthorized", "authentication failed", "login required")
-    ):
-        return "auth_failed"
-    if any(
-        marker in text
-        for marker in (
-            "quota exceeded",
-            "exceeded your current quota",
-            "check your plan and billing",
-            "usage is not included",
-            "you've hit your usage limit",
-            "upgrade to plus",
-        )
-    ):
-        return "quota_exhausted"
-    if any(marker in text for marker in ("rate limit", "too many requests")):
-        return "rate_limited"
-    if "session" in text and "not found" in text:
-        return "session_missing"
     return None
 
 
@@ -267,148 +196,6 @@ def _codex_error_info_category(value: Any) -> tuple[str | None, bool]:
         if field in detail:
             return _structured_http_status_category(detail.get(field)), True
     return None, True
-
-
-def _event_error_containers(event: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    error = _mapping(event.get("error"))
-    response_error = _mapping(_mapping(event.get("response")).get("error"))
-    params = _mapping(event.get("params"))
-    params_error = _mapping(params.get("error"))
-    turn_error = _mapping(_mapping(params.get("turn")).get("error"))
-    return tuple(
-        container
-        for container in (error, response_error, params_error, turn_error)
-        if container
-    )
-
-
-def _is_failure_event(
-    event: Mapping[str, Any],
-    error_containers: tuple[dict[str, Any], ...],
-) -> bool:
-    event_type = str(event.get("type") or "")
-    method = str(event.get("method") or "")
-    if event_type in {"error", "response.failed", "turn.failed", "turn_failed"} or method == "error":
-        return True
-    if method == "turn/completed":
-        turn = _mapping(_mapping(event.get("params")).get("turn"))
-        return str(turn.get("status") or "").lower() == "failed" and bool(error_containers)
-    return (
-        not event_type
-        and not method
-        and "id" in event
-        and isinstance(event.get("error"), Mapping)
-    )
-
-
-def _select_failure_category(categories: list[str]) -> str | None:
-    if not categories:
-        return None
-    return min(
-        categories,
-        key=lambda category: (_FAILURE_CATEGORY_PRIORITY.get(category, 99), category),
-    )
-
-
-def _event_failure_categories(event: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """Return exact structured and fallback diagnostic classes separately."""
-    error_containers = _event_error_containers(event)
-    if not _is_failure_event(event, error_containers):
-        return None, None
-
-    code_categories: list[str] = []
-    for container in (event, *error_containers):
-        for field in ("code", "error_code", "errorCode"):
-            candidate = container.get(field)
-            if _meaningful_structured_value(candidate):
-                code_categories.append(_structured_failure_category(candidate) or "unknown")
-    if code_categories:
-        return _select_failure_category(code_categories), None
-
-    info_present = False
-    info_categories: list[str] = []
-    for container in (event, *error_containers):
-        for field in ("codex_error_info", "codexErrorInfo"):
-            candidate = container.get(field)
-            if candidate is None:
-                continue
-            category, present = _codex_error_info_category(candidate)
-            info_present = info_present or present
-            if category is not None:
-                info_categories.append(category)
-    if info_categories:
-        return _select_failure_category(info_categories), None
-    if info_present:
-        return "unknown", None
-
-    type_categories = [
-        category
-        for container in error_containers
-        if _meaningful_structured_value(container.get("type"))
-        and (category := _structured_failure_category(container.get("type"))) is not None
-    ]
-    if type_categories:
-        return _select_failure_category(type_categories), None
-
-    status_categories = [
-        category
-        for container in (event, *error_containers)
-        for field in ("httpStatusCode", "http_status_code", "statusCode", "status_code")
-        if field in container
-        and (category := _structured_http_status_category(container.get(field))) is not None
-    ]
-    if status_categories:
-        return _select_failure_category(status_categories), None
-
-    for container in (event, *error_containers):
-        for field in ("message", "detail"):
-            candidate = container.get(field)
-            if isinstance(candidate, str):
-                category = _diagnostic_failure_category(candidate)
-                if category is not None:
-                    return None, category
-    return None, None
-
-
-class CodexFailureObservation:
-    """Reduce native Codex error frames without retaining provider prose or tool output."""
-
-    def __init__(self) -> None:
-        self.structured: set[str] = set()
-        self.diagnostics: set[str] = set()
-
-    def observe_event(self, event: Mapping[str, Any]) -> None:
-        structured, diagnostic = _event_failure_categories(event)
-        if structured:
-            self.structured.add(structured)
-        if diagnostic:
-            self.diagnostics.add(diagnostic)
-
-    def observe_stdout(self, line: str) -> bool:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(event, Mapping):
-            return False
-        self.observe_event(event)
-        return True
-
-    def observe_stderr(self, line: str) -> None:
-        if category := _diagnostic_failure_category(line):
-            self.diagnostics.add(category)
-
-    def category(self, *, complete: bool = True) -> str:
-        if not complete:
-            return "unknown"
-        return (
-            _select_failure_category(list(self.structured))
-            or _select_failure_category(list(self.diagnostics))
-            or "exit_nonzero"
-        )
-
-    def failure_kind(self, *, complete: bool = True) -> str:
-        return _FAILURE_KINDS.get(self.category(complete=complete), "unknown")
 
 
 def normalize_codex_stdio_mcp_server(
@@ -668,9 +455,23 @@ def prepare_codex_cli_input(
     the original Host and outer executor.
     """
     checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
-    if checked is None:
-        return _prompt(request), codex_cli_result_schema(request)
     return _render_prompt(request, checked=checked), _result_schema(request, checked=checked)
+
+
+def _prepare_codex_cli_schema(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> dict[str, Any]:
+    """Validate the turn source and build only the output schema."""
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
+    return _result_schema(request, checked=checked)
+
+
+def _prepare_codex_cli_prompt(
+    request: Mapping[str, Any], *, required_write_scope: str | None = None,
+) -> str:
+    """Validate the finalized turn source and render only the prompt."""
+    checked = _checked_prompt_context(request, required_write_scope=required_write_scope)
+    return _render_prompt(request, checked=checked)
 
 
 def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | None) -> str:
@@ -972,8 +773,22 @@ def _run_codex_exec(
     return observation
 
 
-_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int], bool] = {}
+_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int, int, int, tuple[tuple[str, str], ...]], bool] = {}
+_OAR_CODEX_BINARY_CACHE_MAX = 256
 _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
+
+
+def _codex_binary_cache_key(
+    resolved: str,
+    client_environment: Mapping[str, str] | None = None,
+) -> tuple[str, int, int, int, tuple[tuple[str, str], ...]]:
+    stat_result = Path(resolved).stat()
+    env_key = (
+        tuple(sorted((str(key), str(value)) for key, value in client_environment.items()))
+        if client_environment
+        else ()
+    )
+    return (resolved, stat_result.st_mtime_ns, stat_result.st_size, stat_result.st_ino, env_key)
 
 
 def _require_codex_oar_binary(
@@ -987,7 +802,7 @@ def _require_codex_oar_binary(
     if deadline is not None:
         deadline.remaining()
     try:
-        cache_key = (resolved, Path(resolved).stat().st_mtime_ns)
+        cache_key = _codex_binary_cache_key(resolved, client_environment)
     except OSError as exc:
         raise OarHostError(
             "oar_runtime_unavailable", "Codex executable is unavailable", failure_kind="contract_rejected",
@@ -1011,6 +826,8 @@ def _require_codex_oar_binary(
     if probe.get("available") is not True:
         raise OarHostError("oar_probe_failed", "Invalid Codex probe result", failure_kind="transport_lost")
     with _OAR_CODEX_BINARY_CACHE_LOCK:
+        if len(_OAR_CODEX_BINARY_CACHE) >= _OAR_CODEX_BINARY_CACHE_MAX:
+            _OAR_CODEX_BINARY_CACHE.clear()
         _OAR_CODEX_BINARY_CACHE[cache_key] = True
 
 
@@ -1123,6 +940,17 @@ def _oar_codex_usage_observation(
     return _codex_exec_usage(normalized, resolved_model)
 
 
+def _close_oar_session_quietly(
+    deadline: OarTurnDeadline,
+    oar_client: OarSessionClient,
+    session_key: str,
+) -> None:
+    try:
+        deadline.close(oar_client, session_key)
+    except Exception:
+        pass
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -1214,14 +1042,16 @@ def _run_codex_via_oar(
                 f"codex_cli_{exc.code}",
                 failure_kind=normalized_kind,
             ) from exc
+        except OSError as exc:
+            raise BuiltInHostError("codex_cli_transport_lost", failure_kind="transport_lost") from exc
 
         session_key = str(opened["session_key"])
         native_id = str(opened.get("native_session_id") or "").strip()
         if not native_id:
-            deadline.close(oar_client, session_key)
+            _close_oar_session_quietly(deadline, oar_client, session_key)
             raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
         if session_id and native_id != session_id:
-            deadline.close(oar_client, session_key)
+            _close_oar_session_quietly(deadline, oar_client, session_key)
             raise BuiltInHostError("codex_cli_resume_session_identity_changed")
         observed_session.append(native_id)
 
@@ -1229,7 +1059,7 @@ def _run_codex_via_oar(
             nonlocal prepared_input
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
-                prepared_input, _ = prepare_codex_cli_input(source, **write_context)
+                prepared_input = _prepare_codex_cli_prompt(source, **write_context)
             return {"sessionKey": session_key, "input": prepared_input, "closeOnDisconnect": True}
 
         observed_child_count = 0
@@ -1253,29 +1083,17 @@ def _run_codex_via_oar(
                 _record_native_child(event["item"])
 
         try:
-            if isinstance(oar_client, OarSessionClient):
-                prompt_result = oar_client.run_guarded_turn(
-                    session_key,
-                    _prepare_prompt_payload,
-                    deadline=deadline,
-                    on_event=_on_oar_event if child_observer is not None else None,
-                    launch_guard=launch_guard,
-                    check_running=check_running,
-                    check_interval=0.25,
-                    watcher_name="loopx-oar-codex-watch",
-                )
-            else:
-                prompt_result = run_guarded_oar_turn(
-                    oar_client,
-                    session_key,
-                    _prepare_prompt_payload,
-                    deadline=deadline,
-                    on_event=_on_oar_event if child_observer is not None else None,
-                    launch_guard=launch_guard,
-                    check_running=check_running,
-                    check_interval=0.25,
-                    watcher_name="loopx-oar-codex-watch",
-                )
+            prompt_result = run_guarded_oar_turn(
+                oar_client,
+                session_key,
+                _prepare_prompt_payload,
+                deadline=deadline,
+                on_event=_on_oar_event if child_observer is not None else None,
+                launch_guard=launch_guard,
+                check_running=check_running,
+                check_interval=0.25,
+                watcher_name="loopx-oar-codex-watch",
+            )
             if child_observer is not None and observed_child_count == 0:
                 raw_children = prompt_result.get("native_child_items")
                 if isinstance(raw_children, list):
@@ -1294,11 +1112,10 @@ def _run_codex_via_oar(
                 f"codex_cli_{exc.code}",
                 failure_kind=exc.failure_kind or "unknown",
             ) from exc
+        except OSError as exc:
+            raise BuiltInHostError("codex_cli_transport_lost", failure_kind="transport_lost") from exc
         finally:
-            try:
-                deadline.close(oar_client, session_key)
-            except Exception:
-                pass
+            _close_oar_session_quietly(deadline, oar_client, session_key)
 
     outcome = _mapping(prompt_result.get("outcome"))
     prompt_native_id = str(prompt_result.get("native_session_id") or "").strip()
@@ -1541,10 +1358,13 @@ def run_codex_cli_host(
     if oar_client is None:
         ensure_oar_execution_engine()
 
-    # Compute only the static output schema before opening the OAR session;
-    # defer finalize_request() until right before prompt_stream() inside
-    # launch_guard so prefetched context stays fresh up to dispatch.
-    initial_prompt, oar_result_schema = prepare_codex_cli_input(request, **write_context)
+    # Compute only the static output schema before opening the OAR session when
+    # finalize_request() will build the finalized prompt inside launch_guard.
+    if finalize_request is None:
+        initial_prompt, oar_result_schema = prepare_codex_cli_input(request, **write_context)
+    else:
+        initial_prompt = None
+        oar_result_schema = _prepare_codex_cli_schema(request, **write_context)
     return _run_codex_via_oar(
         request,
         project=project,
