@@ -943,7 +943,15 @@ fn bundled_node_sidecar_takes_precedence_over_host_path_and_nvm_and_is_idempoten
     node_fixture(&local_bin, "22.22.3");
     node_fixture(&host_v22, "22.22.3");
     node_fixture(&host_v24, "24.22.0");
-    node_fixture(&nvm_root.join("versions/node/v24.22.1/bin"), "24.22.1");
+    let nvm_bin = nvm_root.join("versions/node/v24.22.1/bin");
+    node_fixture(&nvm_bin, "24.22.1");
+    let volta_bin = home.join(".volta/bin");
+    fs::create_dir_all(&volta_bin).expect("Volta tool directory");
+    let codex = volta_bin.join("codex");
+    let claude = nvm_bin.join("claude");
+    for tool in [&codex, &claude] {
+        std::os::unix::fs::symlink("/bin/sh", tool).expect("executable CLI fixture");
+    }
 
     let bundle_dir = root.path().join("LoopX.app/Contents/MacOS");
     let (app_exe, sidecar) = bundled_node_fixture(
@@ -975,9 +983,10 @@ fn bundled_node_sidecar_takes_precedence_over_host_path_and_nvm_and_is_idempoten
         paths.contains(&host_v24),
         "inherited PATH entries must remain reachable for non-Node tools"
     );
-    assert!(
-        !paths.iter().any(|entry| entry.starts_with(&nvm_root)),
-        "packaged Desktop with a verified bundled Node sidecar must skip host nvm discovery"
+    assert_eq!(resolve_executable_path("codex", Some(&search)), Some(codex));
+    assert_eq!(
+        resolve_executable_path("claude", Some(&search)),
+        Some(claude)
     );
 
     let resolved = resolve_executable_path("node", Some(search.as_os_str()))

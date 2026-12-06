@@ -1202,7 +1202,7 @@ fn nvm_bin_agrees_with_inherited_node(nvm_bin: &Path, inherited: Option<&std::ff
 // Desktop targets LoopX's unified Node 24 baseline matching Python's
 // `MINIMUM_NODE_VERSION` (loopx/control_plane/runtime/node_probe.py).
 // Packaged builds resolve the bundled `loopx-node` sidecar first and only fall
-// back to host PATH/version-manager discovery when no valid bundled sidecar is
+// back to host Node qualification when no valid bundled sidecar is
 // present (such as unpackaged dev/test runs).
 const MINIMUM_SUPPORTED_NODE: (u64, u64, u64) = (24, 21, 0);
 const BUNDLED_NODE_UNIX_FILENAME: &str = "loopx-node";
@@ -1721,23 +1721,7 @@ fn runtime_search_path(
         None,
     );
     #[cfg(unix)]
-    let nvm_root = if bundled_node_dir.is_none() {
-        nvm_root(home.as_deref())
-    } else {
-        None
-    };
-    #[cfg(unix)]
-    let nvm_bin = if bundled_node_dir.is_none() {
-        env::var_os("NVM_BIN").filter(|value| !value.is_empty())
-    } else {
-        None
-    };
-    #[cfg(unix)]
-    let extra_manager_dirs = if bundled_node_dir.is_none() {
-        env_version_manager_directories()
-    } else {
-        Vec::new()
-    };
+    let nvm_root = nvm_root(home.as_deref());
     runtime_search_path_with_bundled(
         home,
         inherited,
@@ -1745,9 +1729,11 @@ fn runtime_search_path(
         #[cfg(unix)]
         nvm_root.as_deref(),
         #[cfg(unix)]
-        nvm_bin.as_deref(),
+        env::var_os("NVM_BIN")
+            .filter(|value| !value.is_empty())
+            .as_deref(),
         #[cfg(unix)]
-        &extra_manager_dirs,
+        &env_version_manager_directories(),
     )
 }
 
@@ -1803,34 +1789,11 @@ fn runtime_search_path_with_bundled(
     if let Some(ref home) = home {
         extend_unique(&mut paths, [PathBuf::from(home).join(".local/bin")]);
     }
-    // Packaged Desktop builds ship a checksum-verified Node 24 sidecar. Pin it
-    // at index 0 and skip host Node version-manager discovery/probing while
-    // retaining standard tool directories and inherited PATH for non-Node CLIs.
-    if has_bundled_node {
-        if cfg!(target_os = "macos") {
-            extend_unique(
-                &mut paths,
-                [
-                    PathBuf::from("/opt/homebrew/bin"),
-                    PathBuf::from("/usr/local/bin"),
-                ],
-            );
-        }
-        extend_unique(
-            &mut paths,
-            inherited
-                .as_deref()
-                .map(env::split_paths)
-                .into_iter()
-                .flatten(),
-        );
-        return env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default());
-    }
     // An activation the launching shell exported keeps the precedence the
     // inherited PATH already gave it, but only while it still agrees with the
     // Node that PATH selects.
     #[cfg(unix)]
-    let explicit_nvm_bin = nvm_bin.and_then(|nvm_bin| {
+    let explicit_nvm_bin = nvm_bin.filter(|_| !has_bundled_node).and_then(|nvm_bin| {
         explicit_nvm_directories(Some(nvm_bin), inherited.as_deref())
             .into_iter()
             .next()
@@ -1888,7 +1851,11 @@ fn runtime_search_path_with_bundled(
             discovered_version_manager_directories(home_path),
         );
     }
-    promote_qualified_node_directory(&mut paths);
+    // Version managers also own user-installed CLIs. Keep their directories on
+    // PATH in packaged runs while keeping the verified Node shim first.
+    if !has_bundled_node {
+        promote_qualified_node_directory(&mut paths);
+    }
     env::join_paths(paths).unwrap_or_else(|_| inherited.unwrap_or_default())
 }
 

@@ -518,9 +518,10 @@ diagnose this Mac App's local bootstrap; only the App's own diagnostics do.
 Packaged Desktop builds bundle a checksum-verified Node 24 LTS sidecar
 (`loopx-node`, staged via `scripts/desktop_node_sidecar.py` and verified to
 meet the unified Node.js 24.21.0+ floor). Desktop resolves its bundled sidecar
-first via a private `node` shim directory at the front of `PATH`, and falls
-back to host `PATH`/version-manager discovery only in unpackaged dev runs or
-when the bundled sidecar is absent or fails verification.
+first via a private `node` shim directory at the front of `PATH`. The installer
+and owned services can still find CLIs such as Codex and Claude in host
+version-manager directories. Desktop only probes host Node versions in unpackaged
+dev runs or when the bundled sidecar is absent or fails verification.
 
 In unpackaged development builds (or if the bundled sidecar is unavailable),
 the App's automatic runtime installation can still fail with
