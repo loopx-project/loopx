@@ -11,6 +11,7 @@ import { createHttpServer } from '../src/http.js';
 import { Scheduler } from '../src/scheduler.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
 
 // Scheduled tasks over HTTP, with a stub agent whose turns can be held and released so runs
 // overlap and skip the way they do in production.
@@ -409,6 +410,37 @@ test('schedules: restart recovery fires once when catchUp is enabled', async () 
     reborn.dispose();
   }
 });
+
+for (const access of ['explicit', 'discovered', 'revoked'] as const) {
+  test(`schedules: restart catch-up uses current project access (${access})`, async () => {
+    const data = mkdtempSync(join(tmpdir(), 'loochat-sched-grant-'));
+    const db = new Store(data);
+    const adapters = new Map([['stub', stubAdapter]]);
+    let grants = access === 'explicit' ? [] : [workroot];
+    const dirs = new Workdirs(access === 'explicit' ? [workroot] : [], null, null, async () => grants);
+    const threads = new ThreadManager(db, adapters, dirs, new AttachmentStore(data));
+    const restarted = new Scheduler(db, threads, adapters);
+    try {
+      const schedule = await dirs.withCurrentRoots(() =>
+        restarted.create({ ...scheduleBody, cwd: workroot, cron: '0 * * * *', catchUp: true }));
+      db.updateSchedule(schedule.id, { lastFiredAt: new Date(Date.now() - 2 * 3_600_000).toISOString() });
+      if (access === 'revoked') grants = [];
+      restarted.start();
+      for (let i = 0; i < 100 && !db.listScheduleRuns(schedule.id).some(r => r.status === 'done' || r.status === 'error'); i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const runs = db.listScheduleRuns(schedule.id);
+      assert.deepEqual(runs.map(r => r.status).sort(), [access === 'revoked' ? 'error' : 'done', 'missed']);
+      assert.equal(db.getSchedule(schedule.id)?.runCount, access === 'revoked' ? 0 : 1);
+      if (access === 'revoked') assert.match(runs.find(r => r.status === 'error')?.message ?? '', /allowed workdirs/);
+    } finally {
+      restarted.dispose();
+      await threads.shutdown();
+      db.close();
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+}
 
 test('schedules: auto archive hides only old idle threads that need no attention', async () => {
   await api('/api/general-settings', { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: 7 }) });
