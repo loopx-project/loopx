@@ -133,11 +133,16 @@ test("bound User action closure is administrative, not a fabricated execution le
     [{actor_agent_id: "unknown"}, "actor_not_registered"],
     [{actor_agent_id: "agent-b"}, "bound_agent_mismatch"],
     [{todo: {...todo, excluded_agents: ["agent-a"]}}, "actor_excluded"],
-    [{todo: {...todo, bound_agent: null}}, "handoff_mode_requires_lease"],
     [{todo: {...todo, claimed_by: "agent-b"}}, "claim_owner_mismatch"],
     [{lease_idempotency_key: "expired-key"}, "handoff_mode_requires_lease"],
     [{command: "supersede", authority_action: "supersede"}, "handoff_mode_requires_lease"],
   ] as const) assert.equal(evaluateCoordinationTodoTerminalDecision({...base, ...override}).code, code);
+  // A goal-wide reminder has no bound actor and can never hold a lease, so
+  // any registered actor closes it the same administrative way.
+  const goalWide = evaluateCoordinationTodoTerminalDecision({...base,
+    todo: {...todo, bound_agent: null}, actor_agent_id: "agent-b"});
+  assert.equal(goalWide.outcome, "apply");
+  assert.equal(goalWide.lease_fence, "not_required");
   const lease = {present: true, active: true, status: "active", owner: "agent-a",
     idempotency_key: "holder", version: 3, lease_epoch: 1, write_scopes: []};
   assert.equal(evaluateCoordinationTodoTerminalDecision({...base, lease}).code, "lease_fence_required");
