@@ -1089,7 +1089,7 @@ interrupted.wait(5)
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(cli):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1167,7 +1167,7 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(cli):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
@@ -1347,7 +1347,7 @@ out_path.write_text(json.dumps({{
     orig_popen = worker.subprocess.Popen
 
     def spy_popen(cmd, *args, **kwargs):
-        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == str(cli):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) != "ioreg":
             popen_commands.append(list(cmd))
         return orig_popen(cmd, *args, **kwargs)
 
