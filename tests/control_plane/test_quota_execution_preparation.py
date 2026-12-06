@@ -915,6 +915,8 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
 @pytest.mark.parametrize("case", [
     "same-execution", "wrong-directory-same-execution", "duplicate-journal-same-execution",
     "ssh-duplicate-journal-same-execution", "delta-duplicate-journal-same-execution",
+    "backup-journal-same-execution", "ssh-backup-journal-same-execution", "delta-backup-journal-same-execution",
+    "replacement-journal-same-execution", "unbound-journal-same-execution",
     "released-execution", "after-ready-same-execution",
     "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
     "reencoded-released-execution", "legacy-marked-released-execution",
@@ -929,6 +931,8 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
     tmp_path, monkeypatch, capsys, provider, case,
 ):
     import io
+    from shutil import copy2, copytree
+
     from loopx.cli import main
     from loopx.control_plane.turn_driver import codex_context, codex_execution_preparation
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
@@ -1149,31 +1153,49 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                 projection = shlex.split(receipt["ready_context_command_template"].replace(
                     "<capture_sha256>", ready["capture_sha256"]))
                 assert projection[projection.index("--prepared-claim-operation-id") + 1] == original_id
-                if case == "wrong-directory-same-execution" or "duplicate-journal" in case:
+                duplicate = "duplicate-journal" in case
+                full_backup = "backup-journal" in case
+                replaced_directory = case == "replacement-journal-same-execution"
+                unbound = case == "unbound-journal-same-execution"
+                if case == "wrong-directory-same-execution" or duplicate or full_backup or replaced_directory or unbound:
                     wrong = projection.copy()
-                    other = Path(wrong[wrong.index("--capture-file") + 1]).parent
-                    duplicate = "duplicate-journal" in case
-                    if duplicate:
+                    capture_argument = wrong.index("--capture-file") + 1
+                    original_capture = Path(wrong[capture_argument])
+                    original_journal = native
+                    other = original_capture.parent
+                    if duplicate or full_backup:
                         other = tmp_path / "second-native"
                         other.mkdir(mode=0o700)
                         assert codex_context.codex_context_hook(str(other), event) == {}
-                        if case.startswith("delta-"):
-                            from shutil import copy2
-
+                        if full_backup or case.startswith("delta-"):
                             for name in ("session.json", "claim-source.json"):
                                 copy2(native / name, other / name)
-                        alternate_before = (other / "session.json").read_bytes()
-                    assert other != native
+                        if full_backup:
+                            backup_capture = other / original_capture.parent.name
+                            copytree(original_capture.parent, backup_capture)
+                            wrong[capture_argument] = str(backup_capture / original_capture.name)
+                    elif replaced_directory:
+                        original_journal = native.rename(tmp_path / "original-native")
+                        copytree(original_journal, native)
+                        other = native
+                    elif unbound:
+                        other = native
+                        saved_journal = (native / "session.json").read_bytes()
+                        legacy_journal = json.loads(saved_journal)
+                        legacy_journal["host_execution_preparation"].pop("journal_directory", None)
+                        codex_context._save(native, legacy_journal)
                     wrong[wrong.index("--codex-context-dir") + 1] = str(other)
-                    journal_before = (native / "session.json").read_bytes()
+                    journal_before = (original_journal / "session.json").read_bytes()
+                    other_journal = other / "session.json"
+                    alternate_before = other_journal.read_bytes() if other_journal.is_file() else None
                     refused = subprocess.run(wrong, cwd=tmp_path, capture_output=True, text=True, timeout=30)
                     rejected = json.loads(refused.stdout)
                     assert refused.returncode == 1 and rejected["ok"] is False, rejected
                     assert "original native session" in rejected["reason"]
                     assert rejected["heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
-                    assert (native / "session.json").read_bytes() == journal_before
-                    if duplicate:
-                        assert (other / "session.json").read_bytes() == alternate_before
+                    assert (original_journal / "session.json").read_bytes() == journal_before
+                    if alternate_before is not None:
+                        assert other_journal.read_bytes() == alternate_before
                     history_args = [word for word in shlex.split(rejected["recovery"]["command"])
                                     if word != "--list"]
                     history = subprocess.run([*history_args, "--select", "/heartbeat_receipt"],
@@ -1181,6 +1203,11 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                     assert selected_context_values(json.loads(history.stdout)["content"])[
                         "/heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
                     assert read("task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO)["lease"] == lease
+                    if replaced_directory:
+                        native.rename(tmp_path / "replacement-native")
+                        original_journal.rename(native)
+                    elif unbound:
+                        codex_context._save(native, json.loads(saved_journal))
                 release = ["task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
                     "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"]]
                 replacement_args = ["task-lease", "acquire", "--goal-id", GOAL, "--todo-id", TODO,

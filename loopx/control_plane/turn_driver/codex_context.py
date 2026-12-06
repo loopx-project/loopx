@@ -756,6 +756,7 @@ def native_execution_preparation_request(
                 # exact provider receipt and current lease answer that question.
                 state["host_execution_preparation"] = {
                     "source_sha256": source_sha256,
+                    "journal_directory": native_preparation_workspace(root),
                     **(
                         {"claim_source_sha256": claim_source_sha256}
                         if isinstance(claim_source_sha256, str)
@@ -794,8 +795,12 @@ def record_native_execution_preparation(
             or recovery.get("sha256") != source_sha256
         ):
             raise ValueError("execution-preparation source moved before receipt publication")
+        previous = state.get("host_execution_preparation")
+        journal_directory = (previous.get("journal_directory")
+            if isinstance(previous, dict) and previous.get("source_sha256") == source_sha256 else None)
+        if journal_directory is not None and native_preparation_workspace(root) != journal_directory:
+            raise ValueError("execution-preparation journal moved before receipt publication")
         if receipt is None:
-            previous = state.get("host_execution_preparation")
             if (claim_rejected and isinstance(previous, dict) and previous.get("source_sha256") == source_sha256
                     and previous.get("state") == "attempted"):
                 previous["state"] = "rejected"
@@ -821,6 +826,7 @@ def record_native_execution_preparation(
             ready_capture = {"path": capture_path, "sha256": capture_sha256}
         state["host_execution_preparation"] = {
             "source_sha256": source_sha256,
+            **({"journal_directory": journal_directory} if journal_directory is not None else {}),
             **(
                 {"claim_source_sha256": claim_source_sha256}
                 if isinstance(claim_source_sha256, str)
@@ -1032,6 +1038,7 @@ class NativePreparedSource:
         if (not isinstance(previous, dict)
                 or previous.get("state") not in {"attempted", "ready"}
                 or previous.get("todo_id") != todo_id or previous.get("turn_instance_id") != turn_id
+                or previous.get("journal_directory") != native_preparation_workspace(root)
                 or not _original_native_claim_source(root, session, previous.get("claim_source_sha256"))
                 or native_claim_operation_id(previous) != self.claim_operation_id):
             return False

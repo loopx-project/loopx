@@ -170,10 +170,12 @@ Do not substitute one file's hash for another's.
 For native task-lease recovery, run the returned `readiness_command`, then use
 its digest in `ready_context_command_template`. Keep the template's native
 context directory. The readiness capture's staging directory holds the source
-file. Only the original journal can receive the projection. The publisher
-checks the journal's original claim and Turn and the capture's bound location,
-including when another journal carries the same session ID. A failed native
-publication still permits reading the original receipt by its digest.
+file. Before claiming, the native session records the path, device, and inode
+of its journal directory. The publisher checks that reservation with the
+original claim, Turn, and capture, including when another directory contains
+a complete copy of the session or replaces the directory at the same path.
+An older reservation without the directory binding still supports receipt
+readback by the original digest.
 
 - Use known JSON Pointers directly; repeat `--select` for related fields.
 - For an unknown pointer, list the nearest known parent with
