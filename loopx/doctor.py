@@ -1187,7 +1187,14 @@ def collect_doctor(
         route_status=str(local_state_route["status"]),
     )
 
+    from .cli_commands.quota_context_prune import (
+        collect_context_delivery_storage_diagnostics,
+    )
+
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
+    context_delivery_storage = collect_context_delivery_storage_diagnostics(
+        selected_runtime_root
+    )
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
     oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
     typescript_runtime_required = True
@@ -1343,6 +1350,17 @@ def collect_doctor(
             "detail": capture_host_diagnostics_detail(decision_context_capture),
         },
         {
+            "id": "context_delivery_storage_healthy",
+            "required": False,
+            "ok": bool(context_delivery_storage["healthy"]),
+            "detail": (
+                f"total_ephemeral={context_delivery_storage['total_ephemeral_count']} "
+                f"(top={context_delivery_storage['top_level_ephemeral_count']}, "
+                f"session_subdirs={context_delivery_storage['session_ephemeral_count']}, "
+                f"aged_excess={context_delivery_storage['aged_excess_estimate']})"
+            ),
+        },
+        {
             "id": "typescript_effect_runtime_ready",
             "required": typescript_runtime_required,
             "ok": bool(typescript_control_plane.get("ready")),
@@ -1412,6 +1430,7 @@ def collect_doctor(
         "global_registry_writability": global_registry_writability,
         "runtime_projection_routes": runtime_projection_routes,
         "decision_context_capture": decision_context_capture,
+        "context_delivery_storage": context_delivery_storage,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
         "oar_runtime": oar_runtime,
@@ -1634,6 +1653,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- decision_context_capture_hosts_healthy: `{(payload.get('decision_context_capture') or {}).get('healthy')}`"
         f" (hosts=`{(payload.get('decision_context_capture') or {}).get('host_count')}`,"
         f" unhealthy=`{(payload.get('decision_context_capture') or {}).get('unhealthy_count')}`)",
+        *(
+            [
+                f"- context_delivery_storage_healthy: `{payload['context_delivery_storage'].get('healthy')}`"
+                f" (total=`{payload['context_delivery_storage'].get('total_ephemeral_count')}`,"
+                f" top=`{payload['context_delivery_storage'].get('top_level_ephemeral_count')}`,"
+                f" session_subdirs=`{payload['context_delivery_storage'].get('session_ephemeral_count')}`,"
+                f" aged_excess=`{payload['context_delivery_storage'].get('aged_excess_estimate')}`)"
+            ]
+            if isinstance(payload.get("context_delivery_storage"), dict)
+            else []
+        ),
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",

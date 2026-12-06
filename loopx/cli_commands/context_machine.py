@@ -71,6 +71,9 @@ def capture_context_recovery(value: dict[str, Any], *, runtime_root: Path,
                 raise ValueError("machine context transport requires a private physical directory owned by this user") from error
         else:
             protect_private_path(root, directory=True)
+        from .context_delivery_session_retention import maybe_prune_for_capture_location
+
+        maybe_prune_for_capture_location(root, runtime_root=runtime_root)
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
         protect_private_path(directory, directory=True)
         reference = capture_context_projection(value, directory=directory, filename="required-context.json")

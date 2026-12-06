@@ -804,6 +804,14 @@ def native_manager_context(
         if net_savings <= reader_cost:
             shutil.rmtree(directory)
             return context
+        if Path(capture_root).name == "context-delivery":
+            from ...cli_commands.context_delivery_retention import maybe_prune_context_delivery_root
+
+            maybe_prune_context_delivery_root(
+                Path(capture_root),
+                runtime_root=runtime_root,
+                protected_names=frozenset({directory.name}),
+            )
 
         # Stage candidate baseline on the adapter; AntigravityAdapter commits it ONLY
         # after this exact Turn completes on the same cascade without rollover/failure.

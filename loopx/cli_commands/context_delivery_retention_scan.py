@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -712,6 +713,46 @@ def _collect_active_continuity_references(
     return protected, active_digests, bytes_used
 
 
+_FAST_NEEDLE_PREFIXES: tuple[bytes, ...] = (
+    b"decision-",
+    b"recovery-",
+    b"settlement-",
+    b"context-",
+)
+
+
+@lru_cache(maxsize=8)
+def _compile_needle_groups(
+    needles: tuple[bytes, ...],
+) -> tuple[tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...], tuple[bytes, ...]]:
+    groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
+    covered: set[bytes] = set()
+    for pfx in _FAST_NEEDLE_PREFIXES:
+        sub = frozenset(n for n in needles if n.startswith(pfx))
+        if sub:
+            covered.update(sub)
+            lengths = tuple(sorted({len(n) for n in sub}))
+            groups.append((pfx, lengths, sub))
+    other = tuple(n for n in needles if n not in covered)
+    return tuple(groups), other
+
+
+def _window_contains_any_needle(
+    window: bytes,
+    groups: tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...],
+    other: tuple[bytes, ...],
+) -> bool:
+    for pfx, lengths, sub in groups:
+        pos = window.find(pfx)
+        step = len(pfx)
+        while pos != -1:
+            for length in lengths:
+                if window[pos : pos + length] in sub:
+                    return True
+            pos = window.find(pfx, pos + step)
+    return bool(other) and any(needle in window for needle in other)
+
+
 def _file_contains_any_needle(
     path: Path,
     *,
@@ -741,6 +782,7 @@ def _file_contains_any_needle(
                 return "not_capture", 0
             if info.st_size > budget_remaining:
                 return "budget_exceeded", 0
+            groups, other = _compile_needle_groups(needles) if needles else ((), ())
             tail = b""
             while True:
                 chunk = stream.read(_REF_SCAN_CHUNK_BYTES)
@@ -750,7 +792,7 @@ def _file_contains_any_needle(
                 if bytes_read > budget_remaining:
                     return "budget_exceeded", bytes_read
                 window = tail + chunk
-                if any(needle in window for needle in needles):
+                if needles and _window_contains_any_needle(window, groups, other):
                     return "match", bytes_read
                 tail = window[-overlap:] if overlap > 0 else b""
             return "miss", bytes_read

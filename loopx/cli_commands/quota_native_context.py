@@ -266,6 +266,14 @@ def project_saved_context_capture(
         metadata = root.lstat()
         if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
             raise ValueError("saved projection needs a private physical capture root owned by this user")
+        if (
+            getattr(args, "quota_command", None) == "context-project"
+            and hook_session is None
+            and not getattr(args, "decision_output_root", None)
+        ):
+            from .context_delivery_session_retention import maybe_prune_for_capture_location
+
+            maybe_prune_for_capture_location(root)
         cache = Path(tempfile.mkdtemp(prefix="context-", dir=root))
         # The Host may have captured this guard before native SessionStart.
         # Carry the now-active transport into its selection presentation, not
@@ -461,6 +469,9 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                             progressive_enabled=progressive_enabled,
                         ) or ""
                     else:
+                        from .context_delivery_session_retention import maybe_prune_for_capture_location
+
+                        maybe_prune_for_capture_location(Path(directory))
                         capture = Path(tempfile.mkdtemp(prefix="prepared-", dir=directory)) / "ready"
                         receipt = execute_codex_execution_preparation(
                             request,

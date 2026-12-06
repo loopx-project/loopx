@@ -108,6 +108,7 @@ def test_retention_module_uses_zero_any_and_exact_defaults() -> None:
         "context_delivery_retention.py",
         "context_delivery_retention_scan.py",
         "context_delivery_retention_checkpoint.py",
+        "context_delivery_session_retention.py",
     ):
         source_path = ROOT / "loopx" / "cli_commands" / filename
         source = source_path.read_text(encoding="utf-8")
