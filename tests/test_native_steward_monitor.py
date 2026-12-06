@@ -1178,3 +1178,35 @@ def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifec
     assert load_goal_from_registry(runtime.registry_path, goal_id) is None
     assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
     assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+
+def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(steward, tmp_path, monkeypatch):
+    import loopx.capabilities.native_chat.steward_monitor as module
+    _, runtime, _, _, binding, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch)
+    before, calls = monitor.current(actor), capture.read_bytes()
+    acquire, replaced = module.StewardMonitor._acquire, []
+
+    def change_after_collection(self, actor, todo, key, *, expected_version=None):
+        if expected_version is not None and not replaced:
+            replaced.append(True)
+            for operation in ["pause", "enable"]:
+                plan = monitor.configure(binding["binding_id"], operation=operation)["plan"]
+                monitor.configure(
+                    binding["binding_id"],
+                    operation=operation,
+                    execute=True,
+                    expected_plan_id=plan["plan_id"],
+                )
+            # Even an explicit owner restoring the same timestamp cannot
+            # revive the old execution proof or its previously collected data.
+            due_window(monitor, actor, before["next_due_at"])
+        return acquire(self, actor, todo, key, expected_version=expected_version)
+
+    monkeypatch.setattr(module.StewardMonitor, "_acquire", change_after_collection)
+    turn = pump_steward_monitors(runtime)[0]
+    result = finish(runtime, turn)
+    assert result["status"] == "failed"
+    assert "version" in str(result.get("error", "")).lower(), result
+    assert monitor.current(actor).get("result_hash") == before.get("result_hash")
+    assert capture.read_bytes() == calls
