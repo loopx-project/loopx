@@ -298,6 +298,19 @@ def test_merge_readiness_passes_ui_pr_when_blockquote_interrupts_paragraph() -> 
         )
         == []
     )
+    # Exiting a blockquote after an HTML block DOES end the HTML block (no lazy continuation).
+    assert extract_pr_body_image_refs(
+        "> <div>\n> hello\n> </div>\n[before]: https://example.com/after-bq-html.png\n\n![Before][before]\n"
+    ) == ["https://example.com/after-bq-html.png"]
+    # Single-line Type 1/4 HTML blocks close on the same line, allowing following definitions.
+    assert extract_pr_body_image_refs(
+        "<pre>ok</pre>\n[before]: https://example.com/after-pre.png\n\n![Before][before]\n"
+    ) == ["https://example.com/after-pre.png"]
+    # Markdown image syntax inside a raw Type 6 HTML block is NOT rendered, while raw <img> IS rendered.
+    assert extract_pr_body_image_refs("<div>\n![NotRendered](https://example.com/no.png)\n</div>\n") == []
+    assert extract_pr_body_image_refs('<div>\n<img src="https://example.com/yes.png">\n</div>\n') == [
+        "https://example.com/yes.png"
+    ]
 
 
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:

@@ -30,11 +30,40 @@ _NON_PARAGRAPH_LINE_PATTERN = re.compile(
     r"| {0,3}(?:=+|-+)[ \t]*$"
     r"| {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$)",
 )
-_HTML_BLOCK_START_PATTERN = re.compile(
-    r"^(?: {0,3}(?:<\?|<![A-Za-z]|<!\[CDATA\[)"
-    rf"| {{0,3}}</?(?:{_HTML_BLOCK_TAGS})(?:[\s/>]|$))",
+_HTML_TYPE1_START_PATTERN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?:[\s>]|$)", re.IGNORECASE)
+_HTML_TYPE1_END_PATTERNS = {
+    "pre": re.compile(r"</pre>", re.IGNORECASE),
+    "script": re.compile(r"</script>", re.IGNORECASE),
+    "style": re.compile(r"</style>", re.IGNORECASE),
+    "textarea": re.compile(r"</textarea>", re.IGNORECASE),
+}
+_HTML_TYPE3_START_PATTERN = re.compile(r"^ {0,3}<\?")
+_HTML_TYPE3_END_PATTERN = re.compile(r"\?>")
+_HTML_TYPE4_START_PATTERN = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_TYPE4_END_PATTERN = re.compile(r">")
+_HTML_TYPE5_START_PATTERN = re.compile(r"^ {0,3}<!\[CDATA\[")
+_HTML_TYPE5_END_PATTERN = re.compile(r"\]\]>")
+_HTML_TYPE6_START_PATTERN = re.compile(
+    rf"^ {{0,3}}</?(?:{_HTML_BLOCK_TAGS})(?:[\s/>]|$)",
     re.IGNORECASE,
 )
+
+
+def _match_html_block_start(plain: str) -> tuple[bool, re.Pattern[str] | None, bool]:
+    """Return ``(matched, end_pattern_or_none, suppresses_html_img)`` per CommonMark §4.6 Types 1–6."""
+    m1 = _HTML_TYPE1_START_PATTERN.match(plain)
+    if m1 is not None:
+        tag = m1.group(1).lower()
+        return True, _HTML_TYPE1_END_PATTERNS[tag], tag != "pre"
+    if _HTML_TYPE3_START_PATTERN.match(plain):
+        return True, _HTML_TYPE3_END_PATTERN, True
+    if _HTML_TYPE4_START_PATTERN.match(plain):
+        return True, _HTML_TYPE4_END_PATTERN, True
+    if _HTML_TYPE5_START_PATTERN.match(plain):
+        return True, _HTML_TYPE5_END_PATTERN, True
+    if _HTML_TYPE6_START_PATTERN.match(plain):
+        return True, None, False
+    return False, None, False
 _LIST_ITEM_MARKER_PATTERN = re.compile(r"^( {0,3}(?:([-+*])|(\d{1,9})([.)]))(?:[ \t]+|$))")
 
 
@@ -384,39 +413,50 @@ def _try_parse_reference_definition(
 
 def _extract_reference_definitions(
     visible_entries: list[tuple[int, str, bool, bool, bool]],
-) -> tuple[dict[str, str], str]:
+) -> tuple[dict[str, str], str, str]:
+    """Return ``(definitions, markdown_text, html_block_text)`` per CommonMark §4.6/§4.7/§5."""
     definitions: dict[str, str] = {}
-    remaining: list[str] = []
+    md_lines: list[str] = []
+    html_lines: list[str] = []
     plain_lines = [entry[1] for entry in visible_entries]
     bq_depths = [entry[0] for entry in visible_entries]
     in_paragraph = False
-    in_html_block = False
+    html_block: tuple[re.Pattern[str] | None, int, bool, bool] | None = None
     prev_bq_depth = 0
     i = 0
     while i < len(visible_entries):
         bq_depth, plain, starts_list_item, list_interrupts_para, in_list_item = visible_entries[i]
         if not plain.strip():
             in_paragraph = False
-            in_html_block = False
+            html_block = None
             prev_bq_depth = bq_depth
-            remaining.append("")
+            md_lines.append("")
+            html_lines.append("")
             i += 1
             continue
-        # CommonMark §5.1: entering a blockquote (depth increases) always interrupts a paragraph/HTML block.
         if bq_depth > prev_bq_depth:
             in_paragraph = False
-            in_html_block = False
-        if in_html_block:
-            remaining.append(plain)
-            prev_bq_depth = bq_depth
-            i += 1
-            continue
+            html_block = None
+        if html_block is not None:
+            end_pat, html_bq, html_in_list, suppress_img = html_block
+            # CommonMark §5.1/§5.2: HTML blocks never lazily continue across container boundaries.
+            if bq_depth != html_bq or (html_in_list and not in_list_item) or starts_list_item:
+                html_block = None
+            else:
+                md_lines.append("")
+                html_lines.append("" if suppress_img else plain)
+                if end_pat is not None and end_pat.search(plain):
+                    html_block = None
+                prev_bq_depth = bq_depth
+                i += 1
+                continue
         if starts_list_item and (not in_paragraph or list_interrupts_para):
             in_paragraph = False
         is_indented_code = plain.startswith("    ") or plain.startswith("\t")
         if not in_paragraph and not in_list_item and is_indented_code:
             prev_bq_depth = bq_depth
-            remaining.append("")
+            md_lines.append("")
+            html_lines.append("")
             i += 1
             continue
         if not in_paragraph:
@@ -425,17 +465,29 @@ def _extract_reference_definitions(
                 norm_label, dest, consumed = parsed
                 definitions.setdefault(norm_label, dest)
                 prev_bq_depth = bq_depth
+                for _ in range(consumed):
+                    md_lines.append("")
+                    html_lines.append("")
                 i += consumed
                 continue
-        remaining.append(plain)
-        if _HTML_BLOCK_START_PATTERN.match(plain):
-            in_html_block = True
+        matched_html, end_pat, suppress_img = _match_html_block_start(plain)
+        if matched_html:
+            md_lines.append("")
+            html_lines.append("" if suppress_img else plain)
             in_paragraph = False
-        else:
-            in_paragraph = not bool(_NON_PARAGRAPH_LINE_PATTERN.match(plain))
+            if end_pat is not None and end_pat.search(plain):
+                html_block = None
+            else:
+                html_block = (end_pat, bq_depth, in_list_item, suppress_img)
+            prev_bq_depth = bq_depth
+            i += 1
+            continue
+        md_lines.append(plain)
+        html_lines.append("")
+        in_paragraph = not bool(_NON_PARAGRAPH_LINE_PATTERN.match(plain))
         prev_bq_depth = bq_depth
         i += 1
-    return definitions, "\n".join(remaining)
+    return definitions, "\n".join(md_lines), "\n".join(html_lines)
 
 
 def _find_image_alt_end(text: str, open_bracket: int) -> int | None:
@@ -523,11 +575,17 @@ def extract_markdown_image_refs(body: object) -> list[str]:
     text = body if isinstance(body, str) else str(body or "")
     if not text.strip():
         return []
-    visible_lines = _visible_lines_with_block_breaks(text)
-    definitions, remaining_text = _extract_reference_definitions(visible_lines)
-    unquoted = _strip_inline_code_spans(remaining_text)
-    located: list[tuple[int, str]] = _extract_markdown_images(unquoted, definitions)
-    for tag_match in _HTML_IMG_TAG_PATTERN.finditer(unquoted):
+    visible_entries = _visible_lines_with_block_breaks(text)
+    definitions, md_text, html_block_text = _extract_reference_definitions(visible_entries)
+    unquoted_md = _strip_inline_code_spans(md_text)
+    # Recombine unquoted Markdown lines with raw HTML-block lines (where backticks are literal HTML)
+    # so HTML <img> tags are found in exact document order across both regions.
+    combined_for_html = "\n".join(
+        html_line if html_line else md_line
+        for md_line, html_line in zip(unquoted_md.split("\n"), html_block_text.split("\n"), strict=True)
+    )
+    located: list[tuple[int, str]] = _extract_markdown_images(unquoted_md, definitions)
+    for tag_match in _HTML_IMG_TAG_PATTERN.finditer(combined_for_html):
         src_match = _HTML_IMG_SRC_ATTR_PATTERN.search(tag_match.group(0))
         if src_match is None:
             continue
