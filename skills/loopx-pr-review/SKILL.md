@@ -73,41 +73,13 @@ or substantive conclusion follows the normal review workflow.
 
 ## Execute One Review Plan
 
-Receive pending current-session requests through
-`review_execution_contract.decision_procedure.establish_goal` before generic
-queue selection, including other agents sharing a GitHub account; task intake
-and claimed action authority are separate judgments. Resolve the selected
-requests with repeatable `--target-exact-head NUMBER@HEAD_OID`. Follow
-`scheduling_policy` and its ranked actionable `review_sequence`; explicit
-current-request PR selection may override ordering only, never
-`pull_requests[].review_action_kind` or exact-head idempotency. Generic
-`re-review`, `重新review`, and `复审` wording selects the named PR; it is not a
-force-refresh token. Todo/monitor prose may not select work.
+Receive pending current-session requests through `review_execution_contract.decision_procedure.establish_goal` before generic queue selection, including other agents sharing a GitHub account; task intake and claimed action authority are separate judgments. Resolve the selected requests with repeatable `--target-exact-head NUMBER@HEAD_OID`. Follow `scheduling_policy` and its ranked actionable `review_sequence`; explicit current-request PR selection may override ordering only, never `pull_requests[].review_action_kind` or exact-head idempotency. Generic `re-review`, `重新review`, and `复审` wording selects the named PR; it is not a force-refresh token. Todo/monitor prose may not select work.
 
-- **Null-action inventory & Draft boundaries:** When `review_action_kind` is
-  null, the row stays in `pull_requests` inventory but must not appear in
-  `review_sequence`; its `review_plan` and `review_template` are null and
-  `evidence_commands` is empty. Read the packet's actual no-action reason and
-  read back the relevant lifecycle/draft state or conclusion once; null action
-  does not imply an existing conclusion.
-- **Author Draft-to-ready vs. reviewer authority:** If the caller is also the
-  authorized author and its proposal is complete, mark Draft ready and read back
-  its state and unchanged head, then regenerate the packet. Reserve Draft for
-  unfinished author work with a concrete remaining implementation or integration
-  step; missing review or held CI/merge qualification does not require Draft. A
-  reviewer alone has no authority to change another author's submission state or
-  invent a review action.
-- **Fresh audit:** Run a fresh audit only when the user explicitly requests
-  fresh evidence despite an existing conclusion, or supplies a concrete new
-  concern; regenerate with `--fresh-audit-exact-head NUMBER@HEAD_OID`, then
-  execute the complete current plan and never inherit the earlier approval.
-  Fresh audit is not a Draft bypass.
+- **Null-action inventory & Draft boundaries:** When `review_action_kind` is null, the row stays in `pull_requests` inventory but must not appear in `review_sequence`; its `review_plan` and `review_template` are null and `evidence_commands` is empty. Read the packet's actual no-action reason and read back the relevant lifecycle/draft state or conclusion once; null action does not imply an existing conclusion.
+- **Author Draft-to-ready vs. reviewer authority:** If the caller is also the authorized author and its proposal is complete, mark Draft ready and read back its state and unchanged head, then regenerate the packet. Reserve Draft for unfinished author work with a concrete remaining implementation or integration step; missing review or held CI/merge qualification does not require Draft. A reviewer alone has no authority to change another author's submission state or invent a review action.
+- **Fresh audit:** Run a fresh audit only when the user explicitly requests fresh evidence despite an existing conclusion, or supplies a concrete new concern; regenerate with `--fresh-audit-exact-head NUMBER@HEAD_OID`, then execute the complete current plan and never inherit the earlier approval. Fresh audit is not a Draft bypass.
 
-When the capability supplies `independent_review` and a null action, read back
-that submitted review and skip duplicate full review. Its source-bound coverage
-does not require this agent's bilingual body format, grant approval or merge
-authority, or clear blockers. Unknown provenance does not establish coverage.
-An explicitly authorized fresh audit uses the same exact-head override above.
+When the capability supplies `independent_review` and a null action, read back that submitted review and skip duplicate full review. Its source-bound coverage does not require this agent's bilingual body format, grant approval or merge authority, or clear blockers. Unknown provenance does not establish coverage. An explicitly authorized fresh audit uses the same exact-head override above.
 
 For every actionable PR:
 
@@ -135,47 +107,11 @@ For every actionable PR:
 
 Each PR needs independent evidence and a standalone card; a queue table is a preface only.
 
-For managed review (including inside worktrees or subagents), pass explicit
-`--registry` and `--goal-id GOAL` to apply `validation_matrix` (`wait_for_ci`,
-`validation_source`, `failure_attribution`); omitting them silently falls back
-to `wait_for_ci=true`. With `wait_for_ci=false`, never fetch, poll or wait for
-CI. Keep review verdict and merge readiness separate; never substitute CI metadata
-for changed-invariant evidence or invent CI-success rules on unknown/red CI.
-Configure `wait_for_ci=false` via `configure-goal --goal-id GOAL
---no-pr-review-wait-for-ci --execute` (`--clear-pr-review-configuration --execute`
-to clear).
+For managed review (including inside worktrees or subagents), pass explicit `--registry` and `--goal-id GOAL` to apply `validation_matrix` (`wait_for_ci`, `validation_source`, `failure_attribution`); omitting them silently falls back to `wait_for_ci=true`. With `wait_for_ci=false`, never fetch, poll or wait for CI. Keep review verdict and merge readiness separate; never substitute CI metadata for changed-invariant evidence or invent CI-success rules on unknown/red CI. Configure `wait_for_ci=false` via `configure-goal --goal-id GOAL --no-pr-review-wait-for-ci --execute` (`--clear-pr-review-configuration --execute` to clear).
 
 ## Adversarial Invariant & Deletion Pass
 
-When executing an actionable review plan's `falsify_claims`,
-reuse/simplification, and validation steps on a non-trivial diff, apply these
-optional lenses at the exact head to uncover concrete defects without inventing
-extra packet gates:
-
-- **Find all implicit invariants; formally prove them or find counterexamples:**
-  Check the unstated invariants the diff relies on (inputs, ordering, state
-  transitions, permissions, untracked/external state, error/retry paths); where
-  material to the diff's claims, verify the boundary holds or reproduce a
-  minimal executable counterexample at the exact head. Report only concrete,
-  evidenced defects; never invent speculative blockers.
-- **Delete half the codebase without breaking anything (deletion pressure):**
-  Challenge added layers, wrappers, helpers, branches, or duplicate authority
-  against what can be deleted now without breaking callers or contracts. Keep
-  non-blocking simplification suggestions separate from formal blockers per
-  `verdict_policy`.
-- **Turn every bug we've ever fixed into a property test:** For bug fixes and
-  contract hardening, check whether tests encode the underlying invariant as a
-  property, parameterized boundary, or mutation test (failing if the fix is
-  reverted or inverted) rather than pinning only one input example.
-- **Make this 100x faster (structural cost check):** When the diff touches hot
-  paths, scans, or I/O loops, flag avoidable O(N) scans, repeated subprocess/IPC
-  round-trips, or redundant parsing that a sound prefilter, index, or batching
-  could eliminate without weakening correctness or authority checks.
-
-These lenses sharpen evidence gathering inside `review_execution_contract`;
-they add no required packet fields or verdict states, never hold a review that
-satisfies the capability's current plan and `completion_gate`, override no
-null-action rule, and grant no merge or submission authority.
+On non-trivial diffs, read and apply the optional lenses in [adversarial review lenses](references/adversarial-review-lenses.md) during `falsify_claims`, reuse/simplification, and validation: check implicit invariants (proving them or producing a minimal executable counterexample), apply deletion pressure (what can be deleted without breaking callers or contracts), check bug fixes for property or mutation tests, and run the 100x structural cost check on hot paths. These optional lenses sharpen evidence gathering inside `review_execution_contract`; they add no required packet fields or verdict states, never hold a review that satisfies the capability's current plan and `completion_gate`, override no null-action rule, and grant no merge or submission authority.
 
 ## Publish And Read Back
 For an open PR, publish validated actionable findings by default unless the user
