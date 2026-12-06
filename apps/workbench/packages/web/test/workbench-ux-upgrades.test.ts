@@ -249,7 +249,8 @@ test('ImageStrip switches between restrained single image and compact horizontal
     assert.ok(!String(singleContainer.props.className).includes('is-strip'));
     single.unmount();
 
-    // Multi image (3 images) -> compact horizontal strip (`is-strip`) and clicking 2nd thumbnail opens gallery at index 1.
+    // Multi image (3 images) -> compact horizontal strip (`is-strip`) without numeric badges
+    // or filename overlay bars; clicking 2nd thumbnail opens gallery at index 1.
     let multi!: ReactTestRenderer;
     await act(async () => {
       multi = create(
@@ -265,8 +266,22 @@ test('ImageStrip switches between restrained single image and compact horizontal
     const multiContainer = multi.root.findByProps({ 'data-testid': 'file-images' });
     assert.equal(multiContainer.props['data-image-count'], 3);
     assert.ok(String(multiContainer.props.className).includes('is-strip'));
+    assert.equal(multi.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
+    assert.equal(multi.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
+    assert.equal(textOf(multiContainer).trim(), '');
     const thumbs = multi.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
     assert.equal(thumbs.length, 3);
+    const expectedNames = ['a.png', 'b.png', 'c.png'];
+    const expectedPaths = ['captures/a.png', 'captures/b.png', 'captures/c.png'];
+    for (let i = 0; i < thumbs.length; i += 1) {
+      const thumb = thumbs[i]!;
+      assert.equal(thumb.children.length, 1);
+      assert.equal(thumb.props.title, expectedPaths[i]);
+      assert.ok(String(thumb.props['aria-label'] ?? '').includes(expectedNames[i]!));
+      const img = thumb.findByType('img');
+      assert.equal(img.props.alt, expectedNames[i]);
+      assert.equal(textOf(thumb).trim(), '');
+    }
     await act(async () => {
       thumbs[1]!.props.onClick();
     });
@@ -275,6 +290,40 @@ test('ImageStrip switches between restrained single image and compact horizontal
     assert.equal(opened[0]!.index, 1);
     assert.deepEqual(opened[0]!.names, ['captures/a.png', 'captures/b.png', 'captures/c.png']);
     multi.unmount();
+
+    // Fold variant (`Fold.images`) also renders clean thumbnails without numeric badges or filename overlay bars.
+    let foldStrip!: ReactTestRenderer;
+    await act(async () => {
+      foldStrip = create(
+        createElement(ImageStrip, {
+          paths: ['captures/fold-1.png', 'captures/fold-2.png'],
+          roots: ['/work/demo'],
+          load,
+          variant: 'fold',
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const foldContainer = foldStrip.root.findByProps({ 'data-testid': 'fold-images' });
+    assert.equal(foldContainer.props['data-image-count'], 2);
+    assert.ok(String(foldContainer.props.className).includes('is-strip'));
+    assert.ok(String(foldContainer.props.className).includes('is-fold'));
+    assert.equal(foldStrip.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
+    assert.equal(foldStrip.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
+    assert.equal(textOf(foldContainer).trim(), '');
+    const foldThumbs = foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
+    assert.equal(foldThumbs.length, 2);
+    assert.equal(foldThumbs[0]!.props.title, 'captures/fold-1.png');
+    assert.equal(foldThumbs[0]!.findByType('img').props.alt, 'fold-1.png');
+    await act(async () => {
+      foldThumbs[0]!.props.onClick();
+    });
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1]!.count, 2);
+    assert.equal(opened[1]!.index, 0);
+    assert.deepEqual(opened[1]!.names, ['captures/fold-1.png', 'captures/fold-2.png']);
+    foldStrip.unmount();
   } finally {
     URL.createObjectURL = prevCreateObjectURL;
     URL.revokeObjectURL = prevRevokeObjectURL;

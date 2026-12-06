@@ -27,7 +27,8 @@ function baseName(path: string): string {
 /**
  * Renders 1 image at a restrained height (never blowing up mobile viewports) and
  * 2+ images as a compact single-row horizontally scrollable thumbnail strip (82px height).
- * Clicking any thumbnail opens the multi-image gallery Lightbox with the whole group.
+ * Thumbnails stay clean without numeric badges or filename overlay bars; page counter and
+ * filename live exclusively inside the opened multi-image gallery Lightbox.
  */
 export function ImageStrip({ paths, roots, load, onOpenGallery, variant = 'answer' }: ImageStripProps) {
   const [tiles, setTiles] = useState<Record<string, TileState>>({});
@@ -143,12 +144,6 @@ export function ImageStrip({ paths, roots, load, onOpenGallery, variant = 'answe
               onClick={() => onOpenGallery(galleryImages, idx)}
             >
               <img src={entry.url} alt={entry.shortName} loading="lazy" decoding="async" />
-              <span className="file-image-tile-badge" aria-hidden="true">
-                {idx + 1}/{readyEntries.length}
-              </span>
-              <span className="file-image-tile-cap" aria-hidden="true">
-                {entry.shortName}
-              </span>
             </button>
           </figure>
         ) : (
