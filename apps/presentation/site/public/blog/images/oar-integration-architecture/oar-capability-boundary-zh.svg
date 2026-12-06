@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 884" width="1440" height="884" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <style>
+    .bg { fill: #FFFFFF; }
+    .rule { stroke: #E5E7EB; stroke-width: 1; }
+    .rule-soft { stroke: #F3F4F6; stroke-width: 1; }
+    .panel { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
+    .panel-soft { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.25; }
+    .sec-hdr { fill: #374151; font-size: 13px; font-weight: 700; }
+
+    .title { fill: #111827; font-size: 20px; font-weight: 800; }
+    .subtitle { fill: #6B7280; font-size: 12.5px; }
+    .pill-muted { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
+    .pill-muted-t { fill: #374151; font-size: 12px; font-weight: 600; }
+
+    .p-title { fill: #111827; font-size: 14px; font-weight: 800; }
+    .p-sub { fill: #6B7280; font-size: 11.8px; }
+
+    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.25; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.4; }
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.4; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.4; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.4; }
+    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.4; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.4; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.15; }
+    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .box-r-solid { fill: #FEF2F2; stroke: #DC2626; stroke-width: 1.35; }
+    .box-dark { fill: #111827; stroke: #111827; stroke-width: 1.2; }
+
+    .bt { fill: #111827; font-size: 12.2px; font-weight: 700; }
+    .bs { fill: #4B5563; font-size: 11.4px; }
+    .bm { fill: #6B7280; font-size: 11px; }
+    .bt-w { fill: #FFFFFF; font-size: 12px; font-weight: 700; }
+    .bt-i { fill: #4338CA; font-size: 12px; font-weight: 700; }
+    .bt-b { fill: #1D4ED8; font-size: 12px; font-weight: 700; }
+    .bt-t { fill: #0F766E; font-size: 12px; font-weight: 700; }
+    .bt-g { fill: #047857; font-size: 12px; font-weight: 700; }
+    .bt-a { fill: #B45309; font-size: 12px; font-weight: 700; }
+    .bt-p { fill: #6D28D9; font-size: 12px; font-weight: 700; }
+    .bt-r { fill: #B91C1C; font-size: 12px; font-weight: 700; }
+    .bs-r { fill: #991B1B; font-size: 11.2px; }
+
+    .tag-i { fill: #EEF2FF; stroke: #C7D2FE; stroke-width: 1; }
+    .tag-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
+    .tag-t { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1; }
+    .tag-g { fill: #ECFDF5; stroke: #A7F3D0; stroke-width: 1; }
+    .tag-a { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1; }
+    .tag-p { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
+    .tag-r { fill: #FEF2F2; stroke: #FECACA; stroke-width: 1; }
+    .tag-n { fill: #F3F4F6; stroke: #D1D5DB; stroke-width: 1; }
+
+    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.35; }
+    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.4; }
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.4; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.4; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.4; }
+    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.4; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.4; }
+    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-i-d { fill: none; stroke: #4F46E5; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-a-d { fill: none; stroke: #D97706; stroke-width: 1.35; stroke-dasharray: 4 3; }
+
+    .lbl { font-size: 11.2px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round; }
+    .lbl-k { fill: #374151; }
+    .lbl-i { fill: #4338CA; }
+    .lbl-b { fill: #1D4ED8; }
+    .lbl-t { fill: #0F766E; }
+    .lbl-g { fill: #047857; }
+    .lbl-a { fill: #B45309; }
+    .lbl-p { fill: #6D28D9; }
+    .lbl-r { fill: #B91C1C; }
+
+    .step-n { fill: #FFFFFF; font-size: 11.5px; font-weight: 800; }
+    .water-line { stroke: #94A3B8; stroke-width: 1.2; stroke-dasharray: 6 4; }
+    .water-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.1; }
+    .water-t { fill: #334155; font-size: 12px; font-weight: 700; }
+    .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.2; }
+    .foot-t { fill: #374151; font-size: 12px; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="ak" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4B5563" /></marker>
+    <marker id="ai" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4F46E5" /></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#7C3AED" /></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
+    <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="884" class="bg" />
+  <text x="24" y="34" class="title">OAR（@botiverse/oar）能力体系、16+3 运行时矩阵与 LoopX 架构红线</text>
+  <text x="24" y="56" class="subtitle">厂商无关的 TypeScript Agent 运行时契约：Node 进程驱动层与浏览器安全推导层解耦，清晰划定「交给 OAR」与「留在 LoopX」的分工边界</text>
+  <rect x="1106" y="18" width="310" height="28" rx="6" class="pill-muted" />
+  <text x="1261.0" y="36.5" text-anchor="middle" class="pill-muted-t">Node &gt;= 24.0 · 16 内置 + 3 社区 · 隔离执行</text>
+  <line x1="24" y1="70" x2="1416" y2="70" class="rule" />
+  <text x="24" y="92" class="sec-hdr">一、@botiverse/oar 六大核心能力域与运行时生态矩阵</text>
+  <rect x="24" y="102" width="920" height="326" rx="10" class="panel" />
+  <rect x="24" y="102" width="4" height="46" rx="2" fill="#2563EB" />
+  <text x="40" y="123" class="p-title">六大核心能力域（强契约 · 可声明拒绝 · 纯函数可归约）</text>
+  <text x="40" y="141" class="p-sub">细粒度 subpath exports 分离进程适配与纯观测推导，避免单端拉起 50 MB 根 barrel</text>
+  <rect x="834" y="113" width="96" height="24" rx="5" class="tag-b" />
+  <text x="882.0" y="129.2" text-anchor="middle" class="bt-b">6 大能力域</text>
+  <line x1="24" y1="151" x2="944" y2="151" class="rule-soft" />
+  <rect x="40" y="162" width="288" height="118" rx="7" class="box-b" />
+  <circle cx="60" cy="182" r="9.5" fill="#2563EB" /><text x="60" y="186" text-anchor="middle" class="step-n">1</text>
+  <text x="76" y="186" class="bt-b">发现 · 登录 · 升级 · 额度</text>
+  <text x="52" y="207" class="bs">installation() 强制版本门禁 · orient() 分层探活</text>
+  <text x="52" y="225" class="bs">无终端 login()/logout() · authStatus() 零泄密</text>
+  <text x="52" y="243" class="bs">listModels() 含 effort/tier · accountUsage()</text>
+  <text x="52" y="261" class="bs">installPlan()/upgrade() 二次复核不迷信退出码</text>
+  <rect x="338" y="162" width="288" height="118" rx="7" class="box-i" />
+  <circle cx="358" cy="182" r="9.5" fill="#4F46E5" /><text x="358" y="186" text-anchor="middle" class="step-n">2</text>
+  <text x="374" y="186" class="bt-i">声明式能力协商（拒绝而非丢弃）</text>
+  <text x="350" y="207" class="bs">refusedSessionOptions + installedSessionCapabilities</text>
+  <text x="350" y="225" class="bs">resumedSessionOptions 声明恢复期生效语义</text>
+  <text x="350" y="243" class="bs">强类型拒绝：UnsupportedOption / ResumeCwd</text>
+  <text x="350" y="261" class="bs">ModelConfirmation / SessionNotFound / Unavailable</text>
+  <rect x="636" y="162" width="288" height="118" rx="7" class="box-t" />
+  <circle cx="656" cy="182" r="9.5" fill="#0F766E" /><text x="656" y="186" text-anchor="middle" class="step-n">3</text>
+  <text x="672" y="186" class="bt-t">统一会话控制原语</text>
+  <text x="648" y="207" class="bs">promptAndWait() 按 inputId 绑定回合终态</text>
+  <text x="648" y="225" class="bs">deliver(when) 空闲唤醒 / 忙时 steer 或 queue</text>
+  <text x="648" y="243" class="bs">withdraw() 撤回排队 · stopTask() 单任务停止</text>
+  <text x="648" y="261" class="bs">compact() 压缩 · fork(through) · outputSchema</text>
+  <rect x="40" y="290" width="288" height="118" rx="7" class="box-p" />
+  <circle cx="60" cy="310" r="9.5" fill="#7C3AED" /><text x="60" y="314" text-anchor="middle" class="step-n">4</text>
+  <text x="76" y="314" class="bt-p">双层事件流与浏览器安全观测</text>
+  <text x="52" y="335" class="bs">rawEvents() 原帧限界 retainedBytes + 扁平 events()</text>
+  <text x="52" y="353" class="bs">@botiverse/oar/observe 零 Node 依赖纯归约层</text>
+  <text x="52" y="371" class="bs">SessionView / Conversation / Status / TaskState</text>
+  <text x="52" y="389" class="bs">observeStalls / failureAdvice / redact / openVoyage</text>
+  <rect x="338" y="290" width="288" height="118" rx="7" class="box-i" />
+  <circle cx="358" cy="310" r="9.5" fill="#4F46E5" /><text x="358" y="314" text-anchor="middle" class="step-n">5</text>
+  <text x="374" y="314" class="bt-i">宿主 MCP 注入与只读原生清点</text>
+  <text x="350" y="335" class="bs">serveMcpTools: 127.0.0.1 随机 Bearer HTTP MCP</text>
+  <text x="350" y="353" class="bs">setTools() 热更新 + mcpToolsListChanged 声明</text>
+  <text x="350" y="371" class="bs">上游 #1336 独立 @botiverse/oar/mcp 轻量导出</text>
+  <text x="350" y="389" class="bs">skills / commands / mcpServers / tools 只读发现</text>
+  <rect x="636" y="290" width="288" height="118" rx="7" class="box-a" />
+  <circle cx="656" cy="310" r="9.5" fill="#D97706" /><text x="656" y="314" text-anchor="middle" class="step-n">6</text>
+  <text x="672" y="314" class="bt-a">SPI 扩展 · 子代理 · 测试底座</text>
+  <text x="648" y="335" class="bs">createSessionKernel + sealSession + defineRuntime</text>
+  <text x="648" y="353" class="bs">createSubagents() 深度/并发控制 + deliver 汇报</text>
+  <text x="648" y="371" class="bs">@botiverse/oar/testing scriptedRuntime 无 CLI 测试</text>
+  <text x="648" y="389" class="bs">@botiverse/oar/brands / forms / suggested-versions</text>
+  <rect x="960" y="102" width="456" height="326" rx="10" class="panel" />
+  <rect x="960" y="102" width="4" height="46" rx="2" fill="#0F766E" />
+  <text x="976" y="123" class="p-title">16 内置 + 3 社区运行时生态矩阵</text>
+  <text x="976" y="141" class="p-sub">进程型运行时强制 placement: "isolated"（单会话隔离）</text>
+  <rect x="1298" y="113" width="104" height="24" rx="5" class="tag-t" />
+  <text x="1350.0" y="129.2" text-anchor="middle" class="bt-t">16 + 3 运行时</text>
+  <line x1="960" y1="151" x2="1416" y2="151" class="rule-soft" />
+  <rect x="976" y="162" width="424" height="68" rx="7" class="box-b" />
+  <text x="988" y="186" class="bt-b">8 个独立协议 / SDK 核心运行时</text>
+  <text x="988" y="207" class="bs">codex · claude · dsh (&gt;=0.2.1-rc.5) · pi (SDK/RPC)</text>
+  <text x="988" y="225" class="bs">factory (droid) · qwen · qoder · bottega</text>
+  <rect x="976" y="238" width="424" height="68" rx="7" class="box-t" />
+  <text x="988" y="262" class="bt-t">6 个共享内部 ACP v1 具名运行时</text>
+  <text x="988" y="283" class="bs">antigravity · codebuddy · devin · grok · kimi · opencode</text>
+  <text x="988" y="301" class="bs">刻意不暴露通用 acp 运行时，确保每家经过契约实测</text>
+  <rect x="976" y="314" width="424" height="52" rx="7" class="box-a" />
+  <text x="988" y="338" class="bt-a">2 个可选内置 Peer + 3 个社区运行时</text>
+  <text x="988" y="359" class="bs">可选：cursor (@cursor/sdk) · pi-durable ｜ 社区：morph · cybion · dim</text>
+  <rect x="976" y="374" width="424" height="42" rx="7" class="box-n" />
+  <text x="988" y="398" class="bt">按需内存控制：./runtimes/&lt;id&gt; 仅 1–2.5 MB（根入口 ~50 MB）</text>
+  <line x1="24" y1="452" x2="1416" y2="452" class="water-line" />
+  <rect x="445" y="438" width="550" height="28" rx="14" class="water-pill" />
+  <text x="720" y="456.5" text-anchor="middle" class="water-t">二、架构分工红线：哪些统一交给 OAR 托管 vs 哪些坚决留在 LoopX 原生侧</text>
+  <rect x="24" y="478" width="676" height="344" rx="10" class="panel" />
+  <rect x="24" y="478" width="4" height="46" rx="2" fill="#059669" />
+  <text x="40" y="499" class="p-title">统一交给 OAR 托管（目标：新增 Agent 0 行协议解析）</text>
+  <text x="40" y="517" class="p-sub">借上游扛住 10+ 厂商 CLI 高频破窗与协议演进，通用缺口直接反哺上游</text>
+  <rect x="582" y="489" width="104" height="24" rx="5" class="tag-g" />
+  <text x="634.0" y="505.2" text-anchor="middle" class="bt-g">归 OAR 托管</text>
+  <line x1="24" y1="527" x2="700" y2="527" class="rule-soft" />
+  <rect x="40" y="538" width="316" height="126" rx="7" class="box-g" />
+  <text x="52" y="562" class="bt-g">无头 / 托管回合与持久流式会话</text>
+  <text x="52" y="583" class="bs">Managed Codex Turn、Claude Chat、DSH Chat</text>
+  <text x="52" y="601" class="bs">长程 OAR Goal Worker，替换短命一次性子进程</text>
+  <text x="52" y="619" class="bs">真流式、真 abort、统一 SessionObservation</text>
+  <rect x="366" y="538" width="316" height="126" rx="7" class="box-b" />
+  <text x="378" y="562" class="bt-b">多运行时低成本增量接入</text>
+  <text x="378" y="583" class="bs">265 行 oar.ts + 369 行 oar_chat_adapter.py</text>
+  <text x="378" y="601" class="bs">一次性接进 9+ 新运行时（原生单家需 500–1,532L）</text>
+  <text x="378" y="619" class="bs">统一处理模型列表、安装探测、无终端登录与升级</text>
+  <rect x="40" y="674" width="316" height="126" rx="7" class="box-i" />
+  <text x="52" y="698" class="bt-i">标准工具注入与只读清点</text>
+  <text x="52" y="719" class="bs">serveMcpTools 在进程内暴露 LoopX 权威控制面工具</text>
+  <text x="52" y="737" class="bs">9 家 OAR 运行时统一拉齐 commands / skills / mcpServers</text>
+  <text x="52" y="755" class="bs">按能力位动态开放 quota（3 家）与 fork（opencode）</text>
+  <rect x="366" y="674" width="316" height="126" rx="7" class="box-t" />
+  <text x="378" y="698" class="bt-t">已反哺合入上游 botiverse/oar@main（6 个 PR）</text>
+  <text x="378" y="719" class="bs">#1335 coalesceText 退订清 timer · #1336 ./mcp 导出</text>
+  <text x="378" y="737" class="bs">#1337 options.env.OAR_CODEX_SANDBOX 按会话生效</text>
+  <text x="378" y="755" class="bs">#1341 DSH maxTokens · #1342 final_answer · #1343 问答</text>
+  <rect x="720" y="478" width="696" height="344" rx="10" class="panel" />
+  <rect x="720" y="478" width="4" height="46" rx="2" fill="#DC2626" />
+  <text x="736" y="499" class="p-title">坚决留在 LoopX 原生侧（OAR 客观边界与控制面权威）</text>
+  <text x="736" y="517" class="p-sub">不强迁高隔离安全壳、桌面附着态与治理状态机，严守 Fail-Closed 边界</text>
+  <rect x="1298" y="489" width="104" height="24" rx="5" class="tag-r" />
+  <text x="1350.0" y="505.2" text-anchor="middle" class="bt-r">留 LoopX 侧</text>
+  <line x1="720" y1="527" x2="1416" y2="527" class="rule-soft" />
+  <rect x="736" y="538" width="326" height="126" rx="7" class="box-r" />
+  <text x="748" y="562" class="bt-r">高隔离安全壳与逐项审批边界</text>
+  <text x="748" y="583" class="bs-r">OAR 默认 YOLO 且无 requestApproval 逐项工具审批</text>
+  <text x="748" y="601" class="bs-r">Linux setpriv uid/gid 隔离与 writeDirectory 单目录断网</text>
+  <text x="748" y="619" class="bs-r">Codex config/read 审计、dynamic_tools、短时外部 Token 桥</text>
+  <rect x="1072" y="538" width="326" height="126" rx="7" class="box-r" />
+  <text x="1084" y="562" class="bt-r">未内置宿主与桌面 / IDE 原生附着</text>
+  <text x="1084" y="583" class="bs-r">ZCode / Trae(X) / Kiro CLI / Ferry / 自定义 stdio ACP</text>
+  <text x="1084" y="601" class="bs-r">Codex Desktop IPC 与 Rollout 磁盘游标、Antigravity LS</text>
+  <text x="1084" y="619" class="bs-r">OpenCode 1/2 与 Pi 内置 Goal 扩展插件、Stop Hook 合并</text>
+  <rect x="736" y="674" width="326" height="126" rx="7" class="box-r" />
+  <text x="748" y="698" class="bt-r">Workbench 产品级独有能力（暂留 7 家原生）</text>
+  <text x="748" y="719" class="bs-r">本地历史会话库 CRUD（list/load/delete/import）与热切参数</text>
+  <text x="748" y="737" class="bs-r">多账号发现与目录克隆、MCP/Skill 反向写回原生配置</text>
+  <text x="748" y="755" class="bs-r">Codex Realtime 语音、Borrowed Tools、第三方网关额度</text>
+  <rect x="1072" y="674" width="326" height="126" rx="7" class="box-a" />
+  <text x="1084" y="698" class="bt-a">Control Plane 治理权威（架构分工，非 OAR 缺口）</text>
+  <text x="1084" y="719" class="bs">多控制器 Hard Lease 租约仲裁与并发排他控制</text>
+  <text x="1084" y="737" class="bs">Goal / Todo / Gate / Quota SQLite 权威状态机</text>
+  <text x="1084" y="755" class="bs">Turn Journal 幂等收据、Lark/IM 防循环、Worktree 编排</text>
+  <rect x="24" y="838" width="1392" height="32" rx="7" class="foot-bar" />
+  <text x="720" y="858.5" text-anchor="middle" class="foot-t">三层分工结论：OAR 统一多运行时执行与观测 · LoopX 守住安全网关、高隔离壳与控制面权威 · 上游已合入 6 PR 待 0.145.0+ 发版彻底卸载胶水</text>
+</svg>

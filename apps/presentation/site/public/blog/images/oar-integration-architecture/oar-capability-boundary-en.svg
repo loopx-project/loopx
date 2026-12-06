@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 884" width="1440" height="884" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <style>
+    .bg { fill: #FFFFFF; }
+    .rule { stroke: #E5E7EB; stroke-width: 1; }
+    .rule-soft { stroke: #F3F4F6; stroke-width: 1; }
+    .panel { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
+    .panel-soft { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.25; }
+    .sec-hdr { fill: #374151; font-size: 13px; font-weight: 700; }
+
+    .title { fill: #111827; font-size: 20px; font-weight: 800; }
+    .subtitle { fill: #6B7280; font-size: 12.5px; }
+    .pill-muted { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
+    .pill-muted-t { fill: #374151; font-size: 12px; font-weight: 600; }
+
+    .p-title { fill: #111827; font-size: 14px; font-weight: 800; }
+    .p-sub { fill: #6B7280; font-size: 11.8px; }
+
+    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.25; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.4; }
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.4; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.4; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.4; }
+    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.4; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.4; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.15; }
+    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .box-r-solid { fill: #FEF2F2; stroke: #DC2626; stroke-width: 1.35; }
+    .box-dark { fill: #111827; stroke: #111827; stroke-width: 1.2; }
+
+    .bt { fill: #111827; font-size: 12.2px; font-weight: 700; }
+    .bs { fill: #4B5563; font-size: 11.4px; }
+    .bm { fill: #6B7280; font-size: 11px; }
+    .bt-w { fill: #FFFFFF; font-size: 12px; font-weight: 700; }
+    .bt-i { fill: #4338CA; font-size: 12px; font-weight: 700; }
+    .bt-b { fill: #1D4ED8; font-size: 12px; font-weight: 700; }
+    .bt-t { fill: #0F766E; font-size: 12px; font-weight: 700; }
+    .bt-g { fill: #047857; font-size: 12px; font-weight: 700; }
+    .bt-a { fill: #B45309; font-size: 12px; font-weight: 700; }
+    .bt-p { fill: #6D28D9; font-size: 12px; font-weight: 700; }
+    .bt-r { fill: #B91C1C; font-size: 12px; font-weight: 700; }
+    .bs-r { fill: #991B1B; font-size: 11.2px; }
+
+    .tag-i { fill: #EEF2FF; stroke: #C7D2FE; stroke-width: 1; }
+    .tag-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
+    .tag-t { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1; }
+    .tag-g { fill: #ECFDF5; stroke: #A7F3D0; stroke-width: 1; }
+    .tag-a { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1; }
+    .tag-p { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
+    .tag-r { fill: #FEF2F2; stroke: #FECACA; stroke-width: 1; }
+    .tag-n { fill: #F3F4F6; stroke: #D1D5DB; stroke-width: 1; }
+
+    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.35; }
+    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.4; }
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.4; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.4; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.4; }
+    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.4; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.4; }
+    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-i-d { fill: none; stroke: #4F46E5; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-a-d { fill: none; stroke: #D97706; stroke-width: 1.35; stroke-dasharray: 4 3; }
+
+    .lbl { font-size: 11.2px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round; }
+    .lbl-k { fill: #374151; }
+    .lbl-i { fill: #4338CA; }
+    .lbl-b { fill: #1D4ED8; }
+    .lbl-t { fill: #0F766E; }
+    .lbl-g { fill: #047857; }
+    .lbl-a { fill: #B45309; }
+    .lbl-p { fill: #6D28D9; }
+    .lbl-r { fill: #B91C1C; }
+
+    .step-n { fill: #FFFFFF; font-size: 11.5px; font-weight: 800; }
+    .water-line { stroke: #94A3B8; stroke-width: 1.2; stroke-dasharray: 6 4; }
+    .water-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.1; }
+    .water-t { fill: #334155; font-size: 12px; font-weight: 700; }
+    .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.2; }
+    .foot-t { fill: #374151; font-size: 12px; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="ak" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4B5563" /></marker>
+    <marker id="ai" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4F46E5" /></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#7C3AED" /></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
+    <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="884" class="bg" />
+  <text x="24" y="34" class="title">OAR (@botiverse/oar) Capabilities, 16+3 Runtime Matrix &amp; LoopX Redline</text>
+  <text x="24" y="56" class="subtitle">Provider-independent TypeScript agent runtime contracts: separating Node process drivers from browser-safe pure reducers, and drawing the LoopX boundary</text>
+  <rect x="1076" y="18" width="340" height="28" rx="6" class="pill-muted" />
+  <text x="1246.0" y="36.5" text-anchor="middle" class="pill-muted-t">Node &gt;= 24.0 · 16 Core + 3 Community · Isolated</text>
+  <line x1="24" y1="70" x2="1416" y2="70" class="rule" />
+  <text x="24" y="92" class="sec-hdr">1. Six Core Capability Domains &amp; Runtime Ecosystem Matrix</text>
+  <rect x="24" y="102" width="920" height="326" rx="10" class="panel" />
+  <rect x="24" y="102" width="4" height="46" rx="2" fill="#2563EB" />
+  <text x="40" y="123" class="p-title">Six Capability Domains (Typed Contracts · Explicit Refusals · Pure Reducers)</text>
+  <text x="40" y="141" class="p-sub">Granular subpath exports isolate process adapters from browser-safe observation to avoid loading the ~50 MB root barrel</text>
+  <rect x="834" y="113" width="96" height="24" rx="5" class="tag-b" />
+  <text x="882.0" y="129.2" text-anchor="middle" class="bt-b">6 Domains</text>
+  <line x1="24" y1="151" x2="944" y2="151" class="rule-soft" />
+  <rect x="40" y="162" width="288" height="118" rx="7" class="box-b" />
+  <circle cx="60" cy="182" r="9.5" fill="#2563EB" /><text x="60" y="186" text-anchor="middle" class="step-n">1</text>
+  <text x="76" y="186" class="bt-b">Discovery · Login · Updates · Quota</text>
+  <text x="52" y="207" class="bs">installation() version floor · orient(depth) probing</text>
+  <text x="52" y="225" class="bs">Headless login()/logout() · secret-free authStatus()</text>
+  <text x="52" y="243" class="bs">listModels() with effort/tier · accountUsage()</text>
+  <text x="52" y="261" class="bs">installPlan()/upgrade() verified by post-probe</text>
+  <rect x="338" y="162" width="288" height="118" rx="7" class="box-i" />
+  <circle cx="358" cy="182" r="9.5" fill="#4F46E5" /><text x="358" y="186" text-anchor="middle" class="step-n">2</text>
+  <text x="374" y="186" class="bt-i">Declarative Capability Negotiation</text>
+  <text x="350" y="207" class="bs">refusedSessionOptions + installedSessionCapabilities</text>
+  <text x="350" y="225" class="bs">resumedSessionOptions declares resume rules</text>
+  <text x="350" y="243" class="bs">Typed errors: UnsupportedOption / ResumeCwd</text>
+  <text x="350" y="261" class="bs">ModelConfirmation / SessionNotFound / Unavailable</text>
+  <rect x="636" y="162" width="288" height="118" rx="7" class="box-t" />
+  <circle cx="656" cy="182" r="9.5" fill="#0F766E" /><text x="656" y="186" text-anchor="middle" class="step-n">3</text>
+  <text x="672" y="186" class="bt-t">Unified Session Control Primitives</text>
+  <text x="648" y="207" class="bs">promptAndWait() binds outcome via inputId</text>
+  <text x="648" y="225" class="bs">deliver(when) wakes idle or steers/queues when busy</text>
+  <text x="648" y="243" class="bs">withdraw() queued input · stopTask() single task</text>
+  <text x="648" y="261" class="bs">compact() · fork(through) · outputSchema · images</text>
+  <rect x="40" y="290" width="288" height="118" rx="7" class="box-p" />
+  <circle cx="60" cy="310" r="9.5" fill="#7C3AED" /><text x="60" y="314" text-anchor="middle" class="step-n">4</text>
+  <text x="76" y="314" class="bt-p">Dual Event Stream &amp; Browser Observe</text>
+  <text x="52" y="335" class="bs">Bounded rawEvents() (retainedBytes) + flat events()</text>
+  <text x="52" y="353" class="bs">@botiverse/oar/observe: zero Node/adapter imports</text>
+  <text x="52" y="371" class="bs">SessionView / Conversation / Status / TaskState</text>
+  <text x="52" y="389" class="bs">observeStalls / failureAdvice / redact / openVoyage</text>
+  <rect x="338" y="290" width="288" height="118" rx="7" class="box-i" />
+  <circle cx="358" cy="310" r="9.5" fill="#4F46E5" /><text x="358" y="314" text-anchor="middle" class="step-n">5</text>
+  <text x="374" y="314" class="bt-i">Host MCP Tools &amp; Read-Only Inventories</text>
+  <text x="350" y="335" class="bs">serveMcpTools: 127.0.0.1 random-Bearer HTTP MCP</text>
+  <text x="350" y="353" class="bs">Live setTools() + mcpToolsListChanged capability</text>
+  <text x="350" y="371" class="bs">Upstream #1336 adds lean @botiverse/oar/mcp</text>
+  <text x="350" y="389" class="bs">Read-only skills / commands / mcpServers / tools</text>
+  <rect x="636" y="290" width="288" height="118" rx="7" class="box-a" />
+  <circle cx="656" cy="310" r="9.5" fill="#D97706" /><text x="656" y="314" text-anchor="middle" class="step-n">6</text>
+  <text x="672" y="314" class="bt-a">Kernel SPI · Subagents · Testing</text>
+  <text x="648" y="335" class="bs">createSessionKernel + sealSession + defineRuntime</text>
+  <text x="648" y="353" class="bs">createSubagents() depth/concurrency + deliver reports</text>
+  <text x="648" y="371" class="bs">@botiverse/oar/testing scriptedRuntime (no live CLI)</text>
+  <text x="648" y="389" class="bs">@botiverse/oar/brands / forms / suggested-versions</text>
+  <rect x="960" y="102" width="456" height="326" rx="10" class="panel" />
+  <rect x="960" y="102" width="4" height="46" rx="2" fill="#0F766E" />
+  <text x="976" y="123" class="p-title">16 Built-in + 3 Community Runtime Matrix</text>
+  <text x="976" y="141" class="p-sub">Process runtimes enforce placement: "isolated"</text>
+  <rect x="1288" y="113" width="114" height="24" rx="5" class="tag-t" />
+  <text x="1345.0" y="129.2" text-anchor="middle" class="bt-t">16 + 3 Runtimes</text>
+  <line x1="960" y1="151" x2="1416" y2="151" class="rule-soft" />
+  <rect x="976" y="162" width="424" height="68" rx="7" class="box-b" />
+  <text x="988" y="186" class="bt-b">8 Dedicated Protocol / SDK Core Runtimes</text>
+  <text x="988" y="207" class="bs">codex · claude · dsh (&gt;=0.2.1-rc.5) · pi (SDK/RPC)</text>
+  <text x="988" y="225" class="bs">factory (droid) · qwen · qoder · bottega</text>
+  <rect x="976" y="238" width="424" height="68" rx="7" class="box-t" />
+  <text x="988" y="262" class="bt-t">6 Named ACP v1 Core Runtimes</text>
+  <text x="988" y="283" class="bs">antigravity · codebuddy · devin · grok · kimi · opencode</text>
+  <text x="988" y="301" class="bs">No generic acp runtime: every entry is contract-verified</text>
+  <rect x="976" y="314" width="424" height="52" rx="7" class="box-a" />
+  <text x="988" y="338" class="bt-a">2 Optional Peers + 3 Community Runtimes</text>
+  <text x="988" y="359" class="bs">Peers: cursor (@cursor/sdk) · pi-durable | Community: morph · cybion · dim</text>
+  <rect x="976" y="374" width="424" height="42" rx="7" class="box-n" />
+  <text x="988" y="398" class="bt">Lazy footprint: ./runtimes/&lt;id&gt; ~1–2.5 MB (vs ~50 MB root)</text>
+  <line x1="24" y1="452" x2="1416" y2="452" class="water-line" />
+  <rect x="435" y="438" width="570" height="28" rx="14" class="water-pill" />
+  <text x="720" y="456.5" text-anchor="middle" class="water-t">2. Architectural Redline: What Moves to OAR vs What Stays Native in LoopX</text>
+  <rect x="24" y="478" width="676" height="344" rx="10" class="panel" />
+  <rect x="24" y="478" width="4" height="46" rx="2" fill="#059669" />
+  <text x="40" y="499" class="p-title">Delegated to OAR (Goal: 0 Protocol Lines per New Agent)</text>
+  <text x="40" y="517" class="p-sub">Upstream absorbs CLI churn across 10+ vendors; shared gaps are contributed back</text>
+  <rect x="574" y="489" width="112" height="24" rx="5" class="tag-g" />
+  <text x="630.0" y="505.2" text-anchor="middle" class="bt-g">Owned by OAR</text>
+  <line x1="24" y1="527" x2="700" y2="527" class="rule-soft" />
+  <rect x="40" y="538" width="316" height="126" rx="7" class="box-g" />
+  <text x="52" y="562" class="bt-g">Managed Turns &amp; Persistent Streaming Chat</text>
+  <text x="52" y="583" class="bs">Managed Codex Turn, Claude Chat, DSH Chat</text>
+  <text x="52" y="601" class="bs">Long-running OAR Goal Worker replacing short-lived procs</text>
+  <text x="52" y="619" class="bs">Real streaming, real abort, unified SessionObservation</text>
+  <rect x="366" y="538" width="316" height="126" rx="7" class="box-b" />
+  <text x="378" y="562" class="bt-b">Low-Marginal-Cost Multi-Runtime Onboarding</text>
+  <text x="378" y="583" class="bs">265-LOC oar.ts + 369-LOC oar_chat_adapter.py</text>
+  <text x="378" y="601" class="bs">Onboards 9+ runtimes at once (vs 500–1,532 LOC each)</text>
+  <text x="378" y="619" class="bs">Unified models, install probing, headless login &amp; updates</text>
+  <rect x="40" y="674" width="316" height="126" rx="7" class="box-i" />
+  <text x="52" y="698" class="bt-i">Host Tool Injection &amp; Read-Only Inventories</text>
+  <text x="52" y="719" class="bs">serveMcpTools exposes LoopX authority tools in-process</text>
+  <text x="52" y="737" class="bs">9 Workbench runtimes gain commands/skills/MCP</text>
+  <text x="52" y="755" class="bs">Dynamic quota (3 runtimes) &amp; fork (opencode) by capability</text>
+  <rect x="366" y="674" width="316" height="126" rx="7" class="box-t" />
+  <text x="378" y="698" class="bt-t">6 Upstream PRs Merged in botiverse/oar@main</text>
+  <text x="378" y="719" class="bs">#1335 coalesceText timer cancel · #1336 ./mcp export</text>
+  <text x="378" y="737" class="bs">#1337 per-session options.env.OAR_CODEX_SANDBOX</text>
+  <text x="378" y="755" class="bs">#1341 maxTokens · #1342 final_answer · #1343 Q&amp;A</text>
+  <rect x="720" y="478" width="696" height="344" rx="10" class="panel" />
+  <rect x="720" y="478" width="4" height="46" rx="2" fill="#DC2626" />
+  <text x="736" y="499" class="p-title">Kept Native in LoopX (Objective OAR Gaps &amp; Authority)</text>
+  <text x="736" y="517" class="p-sub">Never force high-isolation shells, desktop attachments, or control authority into OAR</text>
+  <rect x="1290" y="489" width="112" height="24" rx="5" class="tag-r" />
+  <text x="1346.0" y="505.2" text-anchor="middle" class="bt-r">Stays in LoopX</text>
+  <line x1="720" y1="527" x2="1416" y2="527" class="rule-soft" />
+  <rect x="736" y="538" width="326" height="126" rx="7" class="box-r" />
+  <text x="748" y="562" class="bt-r">High-Isolation Shells &amp; Per-Tool Approval</text>
+  <text x="748" y="583" class="bs-r">OAR defaults to YOLO and omits requestApproval callbacks</text>
+  <text x="748" y="601" class="bs-r">Linux setpriv uid/gid isolation &amp; offline writeDirectory</text>
+  <text x="748" y="619" class="bs-r">Codex config/read audit, dynamic_tools, short-lived auth</text>
+  <rect x="1072" y="538" width="326" height="126" rx="7" class="box-r" />
+  <text x="1084" y="562" class="bt-r">Unbundled Hosts &amp; Desktop/IDE Attachments</text>
+  <text x="1084" y="583" class="bs-r">ZCode, Trae(X), Kiro CLI, Ferry, arbitrary stdio ACP</text>
+  <text x="1084" y="601" class="bs-r">Codex Desktop IPC/Rollout cursor &amp; Antigravity LS hooks</text>
+  <text x="1084" y="619" class="bs-r">OpenCode 1/2 and Pi in-host Goal extensions</text>
+  <rect x="736" y="674" width="326" height="126" rx="7" class="box-r" />
+  <text x="748" y="698" class="bt-r">Workbench Product Surfaces (7 Native Adapters)</text>
+  <text x="748" y="719" class="bs-r">Local session history CRUD &amp; hot model/mode switching</text>
+  <text x="748" y="737" class="bs-r">Multi-account cloning &amp; writable MCP/Skill config sync</text>
+  <text x="748" y="755" class="bs-r">Codex Realtime voice, Borrowed Tools, gateway quotas</text>
+  <rect x="1072" y="674" width="326" height="126" rx="7" class="box-a" />
+  <text x="1084" y="698" class="bt-a">Control Plane Governance (Design Separation)</text>
+  <text x="1084" y="719" class="bs">Multi-controller Hard Lease arbitration &amp; fencing</text>
+  <text x="1084" y="737" class="bs">Canonical Goal / Todo / Gate / Quota SQLite authority</text>
+  <text x="1084" y="755" class="bs">Turn Journal receipts, IM anti-loop, Git Worktree ops</text>
+  <rect x="24" y="838" width="1392" height="32" rx="7" class="foot-bar" />
+  <text x="720" y="858.5" text-anchor="middle" class="foot-t">Takeaway: OAR owns multi-runtime execution &amp; observation · LoopX owns fail-closed policy, OS isolation &amp; authority · 6 upstream PRs await 0.145.0+ release</text>
+</svg>
