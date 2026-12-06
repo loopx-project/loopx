@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import test_quota_authority_settlement_journey as journey
 
-from codex_checkpoint_fixture import read_cli_policy_payload
+from codex_checkpoint_fixture import read_cli_policy_payload, selected_context_rows
 
 cli = journey.cli
 
@@ -323,16 +323,15 @@ def test_native_cli_navigation_runs_initial_and_complete_reads_on_same_program(
             assert page["offset"] == len(content)
             content += page["content"].encode()
             if page["eof"]:
-                return json.loads(content)
+                return content
             assert page["next_offset"] == len(content)
             command = page["next_command"]
 
-    complete = read(view["recovery"]["command"])
-    assert read(view["command"]) == complete
-    first = read(view["first_read_command"])
-    assert any(row.get("pointer") == "/goal_id" and row.get("value") == cli.GOAL_ID
-               for row in first["selections"])
-    for row in first["selections"]:
+    complete = json.loads(read(view["recovery"]["command"]))
+    assert json.loads(read(view["command"])) == complete
+    first = selected_context_rows(read(view["first_read_command"]))
+    assert any(row.get("pointer") == "/goal_id" and row.get("value") == cli.GOAL_ID for row in first)
+    for row in first:
         if "value" not in row:
             continue
         expected = complete
@@ -347,7 +346,7 @@ def test_native_cli_navigation_runs_initial_and_complete_reads_on_same_program(
         "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
         "--execute", "--max-page-output-bytes", "4096"], expected_code=1)
     assert refused["ok"] is False
-    result = read(refused["result_details"]["command"])
+    result = json.loads(read(refused["result_details"]["command"]))
     assert result["ok"] is False and result["goal_id"] == cli.GOAL_ID
     assert result["mode"] == "spend-slot" and not result["appended"] and not result["registry_mutated"]
     assert decision.read_bytes() == original and (Path(directory) / "session.json").read_bytes() == state
