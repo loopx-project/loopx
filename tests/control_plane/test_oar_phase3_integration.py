@@ -210,7 +210,7 @@ def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
     from loopx.control_plane.runtime.node_probe import NodeProbe, NodeProbeOutcome
 
     monkeypatch.setattr(
-        "loopx.cli_commands.opencode2_goal_worker.probe_oar_node",
+        "loopx.cli_commands.opencode2_goal_worker.probe_node",
         lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/bin/node", "24.21.0"),
     )
     monkeypatch.setattr(

@@ -23,11 +23,12 @@ const agentId = "agent-followup-cli";
 const turnId = "turn-followup-cli";
 
 test("heartbeat follow-up CLI applies minimum Node prerelease precedence", () => {
-  assert.equal(isSupportedNodeVersion("22.22.2"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3-rc.1"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3"), true);
-  assert.equal(isSupportedNodeVersion("22.22.4-rc.1"), true);
-  assert.equal(isSupportedNodeVersion("22.22.3+build.1"), true);
+  assert.equal(isSupportedNodeVersion("22.22.3"), false);
+  assert.equal(isSupportedNodeVersion("24.20.9"), false);
+  assert.equal(isSupportedNodeVersion("24.21.0-rc.1"), false);
+  assert.equal(isSupportedNodeVersion("24.21.0"), true);
+  assert.equal(isSupportedNodeVersion("24.21.1-rc.1"), true);
+  assert.equal(isSupportedNodeVersion("24.21.0+build.1"), true);
   assert.equal(isSupportedOarNodeVersion("22.22.3"), false);
   assert.equal(isSupportedOarNodeVersion("24.21.0-rc.1"), false);
   assert.equal(isSupportedOarNodeVersion("24.21.0"), true);

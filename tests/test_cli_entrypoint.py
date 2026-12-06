@@ -2079,7 +2079,7 @@ def test_console_native_scheduler_followup_fails_closed_without_node(
     )
 
     assert entrypoint.main() == 2
-    assert "requires Node.js 22.22.3 or newer" in capsys.readouterr().err
+    assert "requires Node.js 24.21.0 or newer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", [
@@ -2173,7 +2173,7 @@ def test_history_reader_retains_required_native_runtime_failure(tmp_path):
 	assert selected.stdout == full.stdout
 	assert selected.stderr == full.stderr == ""
 	assert json.loads(selected.stdout)["error"] == (
-		"LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH "
+		"LoopX Effect runtime requires Node.js 24.21.0 or newer on PATH "
 		"or in the current Python environment's scripts directory"
 	)
 

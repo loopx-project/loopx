@@ -17,8 +17,8 @@ import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
  * coverage" in its qualification holds). Every assertion binds to that
  * reference document; no row is invented beyond it:
  *
- * - Runtime floor: "Both current local providers require Node >=22.22.3" and
- *   "The public Node minimum is now 22.22.3 for both File and optional SQLite
+ * - Runtime floor: "Both current local providers require Node >=24.21.0" and
+ *   "The public Node minimum is now 24.21.0 for both File and optional SQLite
  *   use; SQLite also checks the actual embedded driver." A below-floor
  *   runtime (a stock older Node 22 release) must fail closed through the
  *   embedded-driver probe — "This intentionally rejects SQLite runtimes
@@ -27,8 +27,8 @@ import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
  *   selected SQLite runtime never falls back to File when rejected": typed
  *   failures on every operation, no authority state created, no File-shaped
  *   artifacts in the store directory.
- * - Qualified reference: "The SQLite qualification reference is Node 22.22.3
- *   with SQLite 3.51.3." The full store contract (commits across the
+ * - Qualified reference: "The SQLite qualification reference is Node 24.21.0
+ *   with SQLite 3.53.4." The full store contract (commits across the
  *   64-commit checkpoint window, byte-identical retry replay, head/receipt/
  *   paged-scan readback, archive audit, per-goal databases, WAL journal,
  *   `user_version=2`) must hold under a qualified runtime. The precise
@@ -72,10 +72,10 @@ const GOAL_ID = "goal-runtime-matrix";
 const MATRIX_SCHEMA = "loopx_sqlite_runtime_matrix_v0";
 const AUDIT_SCHEMA = "loopx_sqlite_authority_history_audit_v0";
 const PROCESS_PATH = new URL("./sqlite_authority_runtime_matrix_process.ts", import.meta.url);
-const NODE_FLOOR = [22, 22, 3];
+const NODE_FLOOR = [24, 21, 0];
 // The documented qualification reference pair.
-const REFERENCE_NODE = "v22.22.3";
-const REFERENCE_SQLITE = "3.51.3";
+const REFERENCE_NODE = "v24.21.0";
+const REFERENCE_SQLITE = "3.53.4";
 const LEDGER_COUNT = 65;
 const LEDGER_PADDING_BYTES = 512;
 const CHILD_DEADLINE_MS = 30000;
@@ -347,7 +347,7 @@ async function selectSecondRuntime(t: test.TestContext, runner: RuntimeProbe,
     `${runner.nodeVersion}/${String(runner.sqliteVersion)}${rejections.length > 0 ? `; ${rejections.join("; ")}` : ""})`};
 }
 
-/** A locally available Node below the documented 22.22.3 floor (stock older
+/** A locally available Node below the documented 24.21.0 floor (stock older
  * Node 22 releases are exactly the "vulnerable drivers shipped with older
  * Node 22 releases" the reference calls out). Overridable via
  * LOOPX_TEST_SQLITE_BELOW_FLOOR_NODE; absent candidates are a disclosed gap,
@@ -611,7 +611,7 @@ test("OS/runtime matrix: a qualified runtime holds the full SQLite authority-sto
   {timeout: 120000}, async t => {
     const directory = await mkdtemp(join(tmpdir(), "sqlite-runtime-matrix-floor-"));
     t.after(() => rm(directory, {recursive: true, force: true}));
-    // The precise reference environment (the documented Node 22.22.3 floor
+    // The precise reference environment (the documented Node 24.21.0 floor
     // with an admitted driver) can be pinned explicitly; unpinned, the
     // suite's own runner serves the row and is attributed by what it
     // actually reports — never assumed to be the floor just because the
@@ -626,7 +626,7 @@ test("OS/runtime matrix: a qualified runtime holds the full SQLite authority-sto
         return;
       }
     } else if (!probeIsQualified(probe)) {
-      assert.fail(`this suite must run under the documented qualified runtime (Node >=22.22.3 with an ` +
+      assert.fail(`this suite must run under the documented qualified runtime (Node >=24.21.0 with an ` +
         `admitted embedded SQLite driver) or pin LOOPX_TEST_SQLITE_FLOOR_NODE; observed ` +
         `${probe.nodeVersion} / ${String(probe.sqliteVersion)} on ${probe.platform}/${probe.arch}`);
     }
@@ -645,7 +645,7 @@ test("OS/runtime matrix: a below-floor Node runtime fails closed through the emb
     if (belowFloor === null) {
       // A disclosed evidence gap, never an invented row: this host exposes no
       // Node below the documented floor.
-      t.skip("no locally available Node below the 22.22.3 floor (set LOOPX_TEST_SQLITE_BELOW_FLOOR_NODE)");
+      t.skip("no locally available Node below the 24.21.0 floor (set LOOPX_TEST_SQLITE_BELOW_FLOOR_NODE)");
       return;
     }
     const directory = await mkdtemp(join(tmpdir(), "sqlite-runtime-matrix-below-"));

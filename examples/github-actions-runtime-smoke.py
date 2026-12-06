@@ -19,11 +19,11 @@ NODE24_ACTION_MAJORS = {
 }
 
 PRIMARY_NODE_VERSION = "24"
-MINIMUM_NODE_VERSION = "22.22.3"
+MINIMUM_NODE_VERSION = "24.21.0"
 MINIMUM_NODE_ACTION_VERSION = MINIMUM_NODE_VERSION
 FORWARD_NODE_VERSION = "26"
 # SQLite needs both synchronous statement finalization and the WAL-reset fix.
-SQLITE_NODE_VERSION = "22.22.3"
+SQLITE_NODE_VERSION = "24.21.0"
 
 
 def declared_major(reference: str) -> str:
@@ -95,7 +95,7 @@ def main() -> int:
 
     print(
         "github-actions-runtime-smoke ok: Node 24 primary, "
-        "22.22.3 minimum and SQLite/authority reference, 26 forward"
+        "24.21.0 minimum and SQLite/authority reference, 26 forward"
     )
     return 0
 

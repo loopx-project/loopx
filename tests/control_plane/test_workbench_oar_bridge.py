@@ -413,10 +413,9 @@ def test_inactive_or_missing_session_status_returns_null_observation(client, tel
         assert frame["result"] is None
 
 
-def test_workbench_cli_uses_oar_node_probe_and_typescript_flags(monkeypatch):
+def test_workbench_cli_uses_node_probe_and_typescript_flags(monkeypatch):
     from loopx.cli_commands import workbench as workbench_cli
     from loopx.control_plane.runtime.node_probe import (
-        OAR_MIN_NODE,
         NodeProbe,
         NodeProbeOutcome,
     )
@@ -426,8 +425,8 @@ def test_workbench_cli_uses_oar_node_probe_and_typescript_flags(monkeypatch):
 
     monkeypatch.setattr(
         workbench_cli,
-        "probe_oar_node",
-        lambda: NodeProbe(NodeProbeOutcome.READY, "/opt/node24/bin/node", "24.21.0", min_version=OAR_MIN_NODE),
+        "probe_node",
+        lambda: NodeProbe(NodeProbeOutcome.READY, "/opt/node24/bin/node", "24.21.0"),
     )
     monkeypatch.setattr(
         workbench_cli,
@@ -458,13 +457,13 @@ def test_workbench_cli_uses_oar_node_probe_and_typescript_flags(monkeypatch):
     ]
     assert captured_cmd[6].endswith("loopx/control_plane/runtime/workbench.ts")
 
-    # Below 24.21.0 fails closed via probe_oar_node without launching Node.
+    # Below 24.21.0 fails closed via probe_node without launching Node.
     printed.clear()
     captured_cmd.clear()
     monkeypatch.setattr(
         workbench_cli,
-        "probe_oar_node",
-        lambda: NodeProbe(NodeProbeOutcome.UNSUPPORTED, "/opt/node22/bin/node", "22.22.3", min_version=OAR_MIN_NODE),
+        "probe_node",
+        lambda: NodeProbe(NodeProbeOutcome.UNSUPPORTED, "/opt/node22/bin/node", "22.22.3"),
     )
     code = workbench_cli.handle_workbench_command(
         args,

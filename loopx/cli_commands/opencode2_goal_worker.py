@@ -13,9 +13,9 @@ from pathlib import Path
 from collections.abc import Callable, Iterable
 
 from ..control_plane.runtime.node_probe import (
-    OAR_MIN_NODE_TEXT,
+    MINIMUM_NODE_VERSION_TEXT,
     node_typescript_flags,
-    probe_oar_node,
+    probe_node,
     resolve_node_executable,
 )
 from ..control_plane.runtime.private_permissions import (
@@ -187,7 +187,7 @@ def handle_opencode2_goal_worker_command(
         print_payload(payload, args.format, _render_worker_markdown)
         return 1
     if engine == "oar":
-        probe = probe_oar_node()
+        probe = probe_node()
         node_executable = probe.executable or resolve_node_executable()
         if not probe.ready or not node_executable:
             payload = {
@@ -195,7 +195,7 @@ def handle_opencode2_goal_worker_command(
                 "schema_version": "loopx_opencode2_worker_error_v0",
                 "error_kind": probe.diagnostic_code or "node_unavailable",
                 "reason": probe.failure_message,
-                "minimum_node_version": OAR_MIN_NODE_TEXT,
+                "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
                 "detected_node_version": probe.version,
             }
             if probe.recommended_action:

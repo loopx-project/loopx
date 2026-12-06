@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..control_plane.runtime.node_probe import node_typescript_flags, probe_oar_node
+from ..control_plane.runtime.node_probe import node_typescript_flags, probe_node
 
 
 def register_workbench_command(subparsers, add_format) -> None:
@@ -49,7 +49,7 @@ def render_workbench(payload: dict) -> str:
 
 
 def handle_workbench_command(args, *, print_payload, output_format) -> int:
-    probe = probe_oar_node()
+    probe = probe_node()
     if not probe.ready or not probe.executable:
         payload = {"ok": False, "error": probe.failure_message, "next_action": probe.recommended_action}
     else:

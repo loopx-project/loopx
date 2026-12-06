@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
 import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
-import { isSupportedOarNodeVersion } from './node_version.ts';
+import { isSupportedNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
   envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
@@ -417,7 +417,7 @@ export async function prepareLaunch(state: string, options: Options, initialize 
 }
 
 export async function workbench(options: Options, deps: WorkbenchDeps = {}): Promise<Report> {
-  if (!isSupportedOarNodeVersion(process.versions.node)) throw new Error('Node.js 24.21.0 or newer is required.');
+  if (!isSupportedNodeVersion(process.versions.node)) throw new Error('Node.js 24.21.0 or newer is required.');
   if (process.platform === 'win32') throw new Error('Workbench currently supports Linux and macOS.');
   const state = resolve(options.stateDir || process.env.WORKBENCH_STATE_DIR ||
     join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'loochat-workbench'));

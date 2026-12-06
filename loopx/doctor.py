@@ -766,8 +766,7 @@ def _oar_runtime_from_effect_readiness(
 ) -> dict[str, object]:
     """Derive OAR runtime readiness from the single Node observation made for Effect."""
     from .control_plane.runtime.node_probe import (
-        OAR_MIN_NODE,
-        OAR_MIN_NODE_TEXT,
+        MINIMUM_NODE_VERSION_TEXT,
         is_supported_node_version,
     )
     from .hosts.oar_client import (
@@ -782,7 +781,7 @@ def _oar_runtime_from_effect_readiness(
     )
     raw_status = str(typescript_control_plane.get("status") or "")
     if detected_node_version is not None:
-        if is_supported_node_version(detected_node_version, min_version=OAR_MIN_NODE):
+        if is_supported_node_version(detected_node_version):
             node_status = "ready"
             node_ready = True
         else:
@@ -813,7 +812,7 @@ def _oar_runtime_from_effect_readiness(
         "schema_version": "loopx_oar_readiness_v0",
         "ready": node_ready and oar_version is not None,
         "engine_selected": oar_execution_engine_selected(),
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "node_status": node_status,
         "detected_node_version": detected_node_version,
         "oar_package_installed": oar_version is not None,
@@ -832,7 +831,9 @@ def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, ob
         )
     else:
         parts: list[str] = []
-        min_node = str(oar_runtime.get("minimum_node_version") or "24.21.0")
+        from .control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
+
+        min_node = str(oar_runtime.get("minimum_node_version") or MINIMUM_NODE_VERSION_TEXT)
         if oar_runtime.get("node_status") != "ready":
             detected = oar_runtime.get("detected_node_version")
             if detected:

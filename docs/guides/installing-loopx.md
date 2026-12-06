@@ -162,9 +162,8 @@ install/upgrade, package contents, byte size, provenance and
 phase timings are release evidence. A 20 MiB runtime is an evaluation target,
 not a waived dependency check or a global p50/p95 promise.
 
-LoopX's Effect Program core runs in a managed, idle-exiting TypeScript runtime
-and requires Node.js 22.22.3 or later; Node.js 24.21.0 or later (Node.js 24 LTS)
-is required for OAR and Workbench and is the recommended primary runtime. LoopX
+LoopX's Effect Program core, OAR execution host, and Workbench run in a managed
+TypeScript runtime and require Node.js 24.21.0 or later (Node.js 24 LTS). LoopX
 starts and reuses that local runtime automatically; users do not
 run a daemon manually. The runtime binds only to loopback, authenticates
 requests with a user-private token, rotates when the packaged Effect core
@@ -213,7 +212,7 @@ forward-compatibility probe and is not a supported-version promise.
 
 ```bash
 node --version
-# v22.22.3 or newer (v24.21.0+ for OAR/Workbench)
+# v24.21.0 or newer (Node 24 LTS)
 ```
 
 Use `loopx doctor --deep` after installation to start the managed runtime and
