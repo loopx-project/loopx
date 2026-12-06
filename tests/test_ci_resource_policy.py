@@ -1,10 +1,13 @@
 """CI ownership, background cadence and PR/publication concurrency contracts."""
 from __future__ import annotations
 
-import re
 import json
+import re
+import shlex
 import subprocess
+from argparse import ArgumentParser
 from functools import cache
+from itertools import dropwhile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -403,23 +406,87 @@ def test_nightly_schedules_exist_and_release_publication_never_fires_on_schedule
     assert package_smoke["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
-def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
+def package_preparation_outputs(steps: list[dict]) -> list[str]:
+    parser = ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--distribution", default="loopx-core")
+    parser.add_argument("--output", required=True)
+    assignment = re.compile(r"[a-zA-Z_]\w*=")
+    prepare_script = (ROOT / "packages/loopx-core/prepare.py").resolve()
+    outputs: list[str] = []
+    distributions: set[str] = set()
+    for step in steps:
+        normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
+        for line in normalized.splitlines():
+            if "prepare.py" not in line:
+                continue
+            command = list(dropwhile(assignment.match, shlex.split(line, comments=True)))
+            if command[:2] == ["uv", "run"]:
+                command = command[2:]
+                if command[:2] == ["--extra", "test"]:
+                    command = command[2:]
+                elif command[:1] == ["--extra=test"]:
+                    command = command[1:]
+            if (
+                len(command) < 2
+                or command[0] not in {"python", "python3"}
+                or (ROOT / command[1]).resolve() != prepare_script
+            ):
+                continue
+            args = parser.parse_args(command[2:])
+            assert args.distribution not in distributions, f"duplicate preparation: {args.distribution}"
+            distributions.add(args.distribution)
+            outputs.append(args.output)
+    assert len(outputs) == len(set(outputs)), outputs
+    return outputs
+
+
+def package_smoke_companion_steps() -> list[dict]:
     jobs = workflow("package-smoke")["jobs"]
     core = jobs["core"]
     dependencies = core.get("needs", [])
     if isinstance(dependencies, str):
         dependencies = [dependencies]
     # The combined gate can delegate companion installation to a required job.
-    steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
-    prepare_outputs: list[str] = []
-    for step in steps:
-        normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
-        for line in normalized.splitlines():
-            if "packages/loopx-core/prepare.py" in line:
-                match = re.search(r'--output\s+"([^"]+)"|--output\s+(\S+)', line)
-                assert match is not None, line
-                prepare_outputs.append(match.group(1) or match.group(2))
-    assert len(prepare_outputs) == len(set(prepare_outputs)), prepare_outputs
+    if "core-companions" in dependencies:
+        return jobs["core-companions"]["steps"]
+    return core["steps"]
+
+
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        "python packages/loopx-core/prepare.py",
+        "uv run python packages/loopx-core/prepare.py",
+        "uv run --extra=test python packages/loopx-core/prepare.py",
+        "LOOPX_USAGE_PING=0 uv run --extra test python packages/loopx-core/prepare.py",
+        "uv run --extra test python ./packages/loopx-core/prepare.py",
+    ],
+)
+def test_package_smoke_rejects_equivalent_duplicate_preparations(invocation: str) -> None:
+    duplicate = f'{invocation} --distribution loopx-workspace --output "$RUNNER_TEMP/workspace-source"'
+    with pytest.raises(AssertionError, match="duplicate preparation: loopx-workspace"):
+        package_preparation_outputs([*package_smoke_companion_steps(), {"run": duplicate}])
+
+
+def test_package_smoke_counts_python3_workspace_preparation() -> None:
+    steps = package_smoke_companion_steps()
+    command = "python packages/loopx-core/prepare.py --distribution loopx-workspace"
+    [workspace_step] = [step for step in steps if command in step.get("run", "")]
+    python3_step = {
+        **workspace_step,
+        "run": workspace_step["run"].replace(
+            command, "python3 packages/loopx-core/prepare.py --distribution loopx-workspace", 1
+        ),
+    }
+    replaced_steps = [python3_step if step is workspace_step else step for step in steps]
+
+    assert package_preparation_outputs(replaced_steps) == package_preparation_outputs(steps)
+    with pytest.raises(AssertionError, match="duplicate preparation: loopx-workspace"):
+        package_preparation_outputs([*steps, python3_step])
+
+
+def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
+    prepare_outputs = package_preparation_outputs(package_smoke_companion_steps())
     benchmark_output = "$RUNNER_TEMP/benchmark-source"
     workspace_output = "$RUNNER_TEMP/workspace-source"
     assert prepare_outputs.count(benchmark_output) == 1
