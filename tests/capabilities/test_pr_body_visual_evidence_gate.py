@@ -184,6 +184,76 @@ def test_extract_pr_body_image_refs_supports_gfm_reference_images_and_rejects_no
         "https://example.com/b.png",
     ]
 
+    # Container-nested fenced code blocks (blockquotes, nested blockquotes, list items)
+    # must close properly and preserve block boundaries for subsequent reference definitions.
+    blockquoted_fence_body = (
+        "> Summary paragraph\n"
+        "> ```txt\n"
+        "> ![FakeInsideQuoteFence](https://example.com/fake.png)\n"
+        "> ```\n"
+        "> [before]: https://example.com/bq-before.png\n"
+        "> [after]: https://example.com/bq-after.png\n"
+        ">\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    assert extract_pr_body_image_refs(blockquoted_fence_body) == [
+        "https://example.com/bq-before.png",
+        "https://example.com/bq-after.png",
+    ]
+    list_fence_body = (
+        "- Build log:\n"
+        "  ```txt\n"
+        "  ![FakeInsideListFence](https://example.com/fake.png)\n"
+        "  ```\n"
+        "  [shot]: https://example.com/list-shot.png\n\n"
+        "  ![Shot][shot]\n"
+    )
+    assert extract_pr_body_image_refs(list_fence_body) == [
+        "https://example.com/list-shot.png",
+    ]
+    unclosed_bq_fence_body = (
+        "> ```html\n"
+        "> <!--\n"
+        "[shot]: https://example.com/after-unclosed-bq-fence.png\n\n"
+        "![Shot][shot]\n"
+    )
+    assert extract_pr_body_image_refs(unclosed_bq_fence_body) == [
+        "https://example.com/after-unclosed-bq-fence.png",
+    ]
+
+
+def test_merge_readiness_passes_ui_pr_with_top_level_and_blockquoted_fenced_log_screenshots() -> None:
+    top_level = (
+        "Summary paragraph\n"
+        "```txt\n"
+        "build ok\n"
+        "```\n"
+        "[before]: https://example.com/before.png\n"
+        "[after]: https://example.com/after.png\n\n"
+        "![Before][before]\n"
+        "![After][after]\n"
+    )
+    blockquoted = "\n".join(f"> {line}" if line else ">" for line in top_level.splitlines()) + "\n"
+    for body in (top_level, blockquoted):
+        pr = _base_pr(
+            files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+            body=body,
+        )
+        packet = build_pr_merge_readiness_packet(
+            pull_request=pr,
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
 
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
