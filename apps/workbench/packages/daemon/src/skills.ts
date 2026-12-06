@@ -235,6 +235,33 @@ function compareSkillLocations(a: SkillInPlace, b: SkillInPlace): number {
   return a.path.localeCompare(b.path);
 }
 
+/** Project one selected location onto SkillSummary without carrying stale optional metadata from another location. */
+function summarizeSkillLocation(
+  name: string,
+  description: string,
+  place: SkillInPlace,
+  locations: Array<SkillInPlace & { agents: string[] }>,
+  agents: string[],
+): SkillSummary {
+  const { path, mtime, sizeBytes, fileCount, digest, readOnly, scope, source, plugin, enabled } = place;
+  return {
+    name,
+    description,
+    path,
+    mtime,
+    sizeBytes,
+    fileCount,
+    digest,
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(plugin !== undefined ? { plugin } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    locations,
+    agents,
+  };
+}
+
 function readOnlySkillMtime(item: ReadOnlySkillInfo): string {
   if (item.path && isAbsolute(item.path)) {
     try {
@@ -423,19 +450,18 @@ export class SkillsManager {
 
     // What the skill is here is its newest writable copy (else newest read-only entry); the mismatch
     // the page points at is older writable copies. The agents it reaches stay the union.
+    const summaries: SkillSummary[] = [];
     for (const skill of skills.values()) {
       skill.locations.sort(compareSkillLocations);
-      const { agents: _reachedThrough, ...primary } = skill.locations[0];
-      Object.assign(skill, primary);
-      if (!primary.readOnly) {
-        skill.description = this.readMeta(join(skill.path, skill.name)).description;
-      } else {
-        skill.description = primary.description ?? '';
-      }
+      const primary = skill.locations[0];
+      const description = primary.readOnly
+        ? (primary.description ?? '')
+        : this.readMeta(join(primary.path, skill.name)).description;
+      summaries.push(summarizeSkillLocation(skill.name, description, primary, skill.locations, skill.agents));
     }
     return {
       locations: [...locations.values()].map(({ path, scope, agents }) => ({ path, scope, agents: [...agents] })),
-      skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)),
+      skills: summaries.sort((a, b) => a.name.localeCompare(b.name)),
       ...(issues.length ? { issues } : {}),
     };
   }
@@ -560,16 +586,27 @@ export class SkillsManager {
     const skill = skills.get(name);
     if (!skill) throw new HttpError(404, `没有技能 ${name}`);
     skill.locations.sort(compareSkillLocations);
-    const { agents: _reachedThrough, ...newest } = skill.locations[0];
-    Object.assign(skill, newest);
-    skill.description = this.readMeta(join(skill.path, skill.name)).description;
+    const primary = skill.locations[0];
+    const primarySummary = summarizeSkillLocation(
+      skill.name,
+      this.readMeta(join(primary.path, skill.name)).description,
+      primary,
+      skill.locations,
+      skill.agents,
+    );
     if (path) {
       const wanted = resolve(path);
       const place = skill.locations.find((l) => resolve(l.path) === wanted);
       if (!place) throw new HttpError(404, `${name} 不在 ${path}`);
-      return { ...skill, ...place };
+      return summarizeSkillLocation(
+        skill.name,
+        this.readMeta(join(place.path, skill.name)).description,
+        place,
+        skill.locations,
+        place.agents,
+      );
     }
-    return skill;
+    return primarySummary;
   }
 
   private async findListed(name: string, path?: string | null, cwd?: string): Promise<SkillSummary> {
@@ -583,11 +620,10 @@ export class SkillsManager {
       const wanted = isAbsolute(path) ? resolve(path) : path;
       const place = skill.locations.find((l) => l.path === path || (isAbsolute(l.path) && resolve(l.path) === wanted));
       if (!place) throw new HttpError(404, `${name} 不在 ${path}`);
-      const selected: SkillSummary = { ...skill, ...place };
-      selected.description = place.readOnly
+      const description = place.readOnly
         ? (place.description ?? '')
         : this.readMeta(join(place.path, skill.name)).description;
-      return selected;
+      return summarizeSkillLocation(skill.name, description, place, skill.locations, place.agents);
     }
     return skill;
   }

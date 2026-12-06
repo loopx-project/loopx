@@ -1041,6 +1041,8 @@ test('inventory outcome matrix covers skills collisions, symlink/size safety, MC
           view: 'discovered', partial: false,
           items: [
             { name: 'release', description: 'Alpha release guide', scope: 'builtin', source: 'bundled', plugin: 'alpha' },
+            { name: 'deploy', description: 'Legacy plugin deploy', scope: 'user', source: 'bundled', plugin: 'legacy-plugin', enabled: false },
+            { name: 'deploy-flipped', description: 'Bare local flipped deploy', path: 'local-only-flipped' },
             { name: 'tied', description: 'Zeta tied desc', scope: 'builtin', source: 'bundled', plugin: 'zeta' },
             { name: 'tied', description: 'Alpha tied desc', scope: 'builtin', source: 'bundled', plugin: 'alpha' },
             { name: 'symlink-file', description: 'Safe symlink-file fallback', path: symlinkFile, scope: 'project', source: 'project' },
@@ -1055,6 +1057,8 @@ test('inventory outcome matrix covers skills collisions, symlink/size safety, MC
         view: 'discovered', partial: true,
         items: [
           { name: 'release', description: 'Beta release guide', scope: 'builtin', source: 'bundled', plugin: 'beta' },
+          { name: 'deploy', description: 'Bare local deploy', path: 'local-only' },
+          { name: 'deploy-flipped', description: 'Newer plugin flipped deploy', scope: 'user', source: 'bundled', plugin: 'legacy-plugin', enabled: false },
           { name: 'overlap', description: 'Read-only overlap guide', scope: 'builtin', source: 'bundled', plugin: 'ro-plugin' },
           { name: 'overlap', description: '', scope: 'builtin', source: 'bundled', plugin: 'ro-empty' },
         ],
@@ -1117,12 +1121,39 @@ test('inventory outcome matrix covers skills collisions, symlink/size safety, MC
   assert.match(skillsBody.issues.find((i: any) => i.agent === 'devin').error, /devin skills unavailable/);
   assert.match(skillsBody.issues.find((i: any) => i.agent === 'qoder').error, /timed out/);
 
-  // 2. Per-location descriptions across same-name virtual skills & writable/read-only collision.
+  // 2. Per-location descriptions & optional metadata isolation across same-name virtual skills & writable/read-only collision.
   const release = skillsBody.skills.find((s: any) => s.name === 'release');
   assert.equal(release.path, 'bundled:beta');
   assert.equal(release.description, 'Beta release guide');
   assert.equal((await (await req('/api/skills/detail?name=release&path=bundled:beta')).json()).skillMd, 'Beta release guide');
   assert.equal((await (await req('/api/skills/detail?name=release&path=bundled:alpha')).json()).skillMd, 'Alpha release guide');
+
+  // Promoting a newer bare read-only location must never retain stale plugin/scope/source/enabled from an older location.
+  const deploy = skillsBody.skills.find((s: any) => s.name === 'deploy');
+  assert.equal(deploy.path, 'local-only');
+  assert.equal(deploy.description, 'Bare local deploy');
+  assert.equal('plugin' in deploy, false);
+  assert.equal('scope' in deploy, false);
+  assert.equal('source' in deploy, false);
+  assert.equal('enabled' in deploy, false);
+  const deployLegacyDetail = await (await req('/api/skills/detail?name=deploy&path=bundled:legacy-plugin')).json();
+  assert.equal(deployLegacyDetail.plugin, 'legacy-plugin');
+  assert.equal(deployLegacyDetail.scope, 'user');
+  assert.equal(deployLegacyDetail.source, 'bundled');
+  assert.equal(deployLegacyDetail.enabled, false);
+  assert.equal(deployLegacyDetail.skillMd, 'Legacy plugin deploy');
+
+  // Selecting an older bare secondary location via detail(name, path) must never leak the primary plugin's metadata.
+  const deployFlipped = skillsBody.skills.find((s: any) => s.name === 'deploy-flipped');
+  assert.equal(deployFlipped.path, 'bundled:legacy-plugin');
+  assert.equal(deployFlipped.plugin, 'legacy-plugin');
+  const deployFlippedBareDetail = await (await req('/api/skills/detail?name=deploy-flipped&path=local-only-flipped')).json();
+  assert.equal(deployFlippedBareDetail.path, 'local-only-flipped');
+  assert.equal(deployFlippedBareDetail.skillMd, 'Bare local flipped deploy');
+  assert.equal('plugin' in deployFlippedBareDetail, false);
+  assert.equal('scope' in deployFlippedBareDetail, false);
+  assert.equal('source' in deployFlippedBareDetail, false);
+  assert.equal('enabled' in deployFlippedBareDetail, false);
 
   const overlap = skillsBody.skills.find((s: any) => s.name === 'overlap');
   assert.equal(overlap.readOnly, undefined);
