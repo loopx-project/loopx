@@ -24,7 +24,7 @@ import {
 } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const OAR_HOST_INFO_SCHEMA = 'loopx_oar_session_host_info_v0';
@@ -72,6 +72,7 @@ export interface OarHostClientOptions {
   readonly sourceRoot: string;
   readonly hostEntry: string;
   readonly hostEnv: NodeJS.ProcessEnv;
+  readonly pythonExecutable?: string;
   readonly idleMs?: number;
   readonly allowScriptedRuntime?: boolean;
   readonly fingerprintOverride?: string;
@@ -332,11 +333,48 @@ async function withStartupLock<T>(sourceRoot: string, infoPath: string, timeoutM
   }
 }
 
-function nodeTypescriptFlags(): string[] {
-  if (process.platform === 'linux' && process.arch === 'x64') {
+function nodeTypescriptFlags(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string[] {
+  if (platform === 'linux' && arch === 'x64') {
     return ['--liftoff-only', '--no-wasm-tier-up', '--no-wasm-dynamic-tiering'];
   }
   return [];
+}
+
+export function buildOarHostLaunchArgs(
+  options: {
+    readonly hostEntry: string;
+    readonly infoPath: string;
+    readonly fingerprint: string;
+    readonly pythonExecutable?: string;
+  },
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string[] {
+  const args = [
+    '--no-warnings',
+    '--experimental-sqlite',
+    '--experimental-strip-types',
+    ...nodeTypescriptFlags(platform, arch),
+    options.hostEntry,
+    '--info',
+    options.infoPath,
+    '--fingerprint',
+    options.fingerprint,
+  ];
+  if (platform === 'win32') {
+    const python = options.pythonExecutable?.trim();
+    if (!python || !win32.isAbsolute(python)) {
+      throw new OarHostError(
+        'oar_host_python_required',
+        'Launching OAR Session Host on Windows requires an absolute pythonExecutable for locator permissions',
+      );
+    }
+    args.push('--python', python);
+  }
+  return args;
 }
 
 function sanitizedDaemonEnv(
@@ -436,7 +474,9 @@ export class OarHostClient {
   private socket: Socket | null = null;
   private connectionToken: symbol | null = null;
   private connecting: Promise<{ socket: Socket; endpoint: OarHostEndpoint; token: symbol }> | null = null;
+  private transportGeneration = 0;
   private buffer = '';
+  private bufferBytes = 0;
   private readonly pending = new Map<string, PendingRpc>();
   private activeRequests = 0;
   private readonly disconnectListeners = new Map<symbol, Set<() => void>>();
@@ -482,9 +522,13 @@ export class OarHostClient {
   closeTransport(): void {
     const current = this.socket;
     const token = this.connectionToken;
+    this.transportGeneration += 1;
+    this.connecting = null;
     this.socket = null;
+    this.endpoint = null;
     this.connectionToken = null;
     this.buffer = '';
+    this.bufferBytes = 0;
     if (current) {
       try { current.destroy(); } catch { /* ignore */ }
     }
@@ -544,17 +588,12 @@ export class OarHostClient {
         sessionsDbPath: resolved.sessionsDbPath,
         legacyChatSessionsDir: resolved.legacyChatSessionsDir,
       });
-      const args = [
-        '--no-warnings',
-        '--experimental-sqlite',
-        '--experimental-strip-types',
-        ...nodeTypescriptFlags(),
-        this.options.hostEntry,
-        '--info',
-        resolved.infoPath,
-        '--fingerprint',
-        this.fingerprintValue,
-      ];
+      const args = buildOarHostLaunchArgs({
+        hostEntry: this.options.hostEntry,
+        infoPath: resolved.infoPath,
+        fingerprint: this.fingerprintValue,
+        pythonExecutable: this.options.pythonExecutable,
+      });
       const stderrFile = join(resolved.runtimeDir, `oar-host-startup-${process.pid}-${randomUUID()}.stderr`);
       const stderrFd = openSync(stderrFile, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR, 0o600);
       let child: ReturnType<typeof spawn>;
@@ -655,72 +694,115 @@ export class OarHostClient {
     this.endpoint = endpoint;
     this.connectionToken = token;
     this.buffer = '';
+    this.bufferBytes = 0;
     socket.unref();
 
     const handleDisconnect = (reason: string): void => {
       if (this.socket !== socket) return;
       this.socket = null;
+      this.endpoint = null;
       this.connectionToken = null;
       this.buffer = '';
+      this.bufferBytes = 0;
       this.failAllPending(new OarHostError('transport_lost', reason));
       this.notifyConnectionLost(token);
     };
 
+    const processResponseLine = (line: string): boolean => {
+      if (!line.trim()) return true;
+      let frame: unknown;
+      try {
+        frame = JSON.parse(line);
+      } catch {
+        return true;
+      }
+      if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return true;
+      const record = frame as Record<string, unknown>;
+      const requestId = typeof record.request_id === 'string' ? record.request_id : '';
+      const pending = this.pending.get(requestId);
+      const rawErr = record.ok !== true && record.error && typeof record.error === 'object'
+        ? (record.error as Record<string, unknown>)
+        : null;
+      const errCode = rawErr ? String(rawErr.code ?? 'oar_host_error') : '';
+      if (record.stream !== true && record.ok !== true && errCode === 'unauthorized') {
+        const authError = new OarHostError(
+          'unauthorized',
+          String(rawErr?.message ?? 'OAR Session Host rejected authentication'),
+        );
+        if (pending) {
+          this.pending.delete(requestId);
+          clearTimeout(pending.timer);
+          if (!pending.timedOut) {
+            pending.reject(authError);
+          }
+        }
+        this.endpoint = null;
+        socket.destroy();
+        handleDisconnect('OAR Session Host rejected authentication');
+        return false;
+      }
+      if (!pending) return true;
+      if (record.stream === true) {
+        if (!pending.timedOut && record.event && typeof record.event === 'object' && !Array.isArray(record.event)) {
+          try { pending.onEvent?.(record.event as Record<string, unknown>); } catch { /* isolate callback */ }
+        }
+        return true;
+      }
+      this.pending.delete(requestId);
+      clearTimeout(pending.timer);
+      if (pending.timedOut) {
+        if (record.ok === true && record.result && typeof record.result === 'object' && !Array.isArray(record.result)) {
+          try { pending.onLateResult?.(record.result as Record<string, unknown>, token); } catch { /* ignore */ }
+        }
+        return true;
+      }
+      if (record.ok === true) {
+        const result = record.result;
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+          pending.reject(new OarHostError('invalid_response', 'OAR Session Host returned non-object result'));
+        } else {
+          pending.resolve(result as Record<string, unknown>);
+        }
+      } else {
+        pending.reject(
+          new OarHostError(
+            errCode || 'oar_host_error',
+            String(rawErr?.message ?? 'OAR Session Host request failed'),
+          ),
+        );
+      }
+      return true;
+    };
+
     socket.on('data', (chunk: string) => {
       if (this.socket !== socket) return;
-      this.buffer += chunk;
-      if (Buffer.byteLength(this.buffer, 'utf8') > MAX_RESPONSE_BYTES) {
-        socket.destroy();
-        handleDisconnect('OAR Session Host response exceeded byte limit');
-        return;
-      }
-      while (true) {
-        const nl = this.buffer.indexOf('\n');
-        if (nl < 0) break;
-        const line = this.buffer.slice(0, nl);
-        this.buffer = this.buffer.slice(nl + 1);
-        if (!line.trim()) continue;
-        let frame: unknown;
-        try {
-          frame = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (!frame || typeof frame !== 'object' || Array.isArray(frame)) continue;
-        const record = frame as Record<string, unknown>;
-        const requestId = typeof record.request_id === 'string' ? record.request_id : '';
-        const pending = this.pending.get(requestId);
-        if (!pending) continue;
-        if (record.stream === true) {
-          if (!pending.timedOut && record.event && typeof record.event === 'object' && !Array.isArray(record.event)) {
-            try { pending.onEvent?.(record.event as Record<string, unknown>); } catch { /* isolate callback */ }
+      let offset = 0;
+      while (offset < chunk.length && this.socket === socket) {
+        const nl = chunk.indexOf('\n', offset);
+        if (nl < 0) {
+          const tail = offset === 0 ? chunk : chunk.slice(offset);
+          const tailBytes = Buffer.byteLength(tail, 'utf8');
+          if (this.bufferBytes + tailBytes > MAX_RESPONSE_BYTES) {
+            socket.destroy();
+            handleDisconnect('OAR Session Host response exceeded byte limit');
+            return;
           }
-          continue;
+          this.buffer += tail;
+          this.bufferBytes += tailBytes;
+          break;
         }
-        this.pending.delete(requestId);
-        clearTimeout(pending.timer);
-        if (pending.timedOut) {
-          if (record.ok === true && record.result && typeof record.result === 'object' && !Array.isArray(record.result)) {
-            try { pending.onLateResult?.(record.result as Record<string, unknown>, token); } catch { /* ignore */ }
-          }
-          continue;
+        const part = chunk.slice(offset, nl);
+        const partBytes = Buffer.byteLength(part, 'utf8');
+        offset = nl + 1;
+        if (this.bufferBytes + partBytes > MAX_RESPONSE_BYTES) {
+          socket.destroy();
+          handleDisconnect('OAR Session Host response exceeded byte limit');
+          return;
         }
-        if (record.ok === true) {
-          const result = record.result;
-          if (!result || typeof result !== 'object' || Array.isArray(result)) {
-            pending.reject(new OarHostError('invalid_response', 'OAR Session Host returned non-object result'));
-          } else {
-            pending.resolve(result as Record<string, unknown>);
-          }
-        } else {
-          const rawErr = record.error && typeof record.error === 'object' ? (record.error as Record<string, unknown>) : {};
-          pending.reject(
-            new OarHostError(
-              String(rawErr.code ?? 'oar_host_error'),
-              String(rawErr.message ?? 'OAR Session Host request failed'),
-            ),
-          );
-        }
+        const line = this.buffer ? this.buffer + part : part;
+        this.buffer = '';
+        this.bufferBytes = 0;
+        if (!processResponseLine(line)) return;
       }
     });
     socket.on('error', () => handleDisconnect('OAR Session Host connection error'));
@@ -734,16 +816,27 @@ export class OarHostClient {
       return { socket: this.socket, endpoint: this.endpoint, token: this.connectionToken };
     }
     if (this.connecting) return this.connecting;
+    const generation = this.transportGeneration;
+    const assertOpen = (socket?: Socket): void => {
+      if (generation !== this.transportGeneration) {
+        socket?.destroy();
+        throw new OarHostError('transport_lost', 'OAR Session Host transport closed');
+      }
+    };
     const connectPromise = (async () => {
       let endpoint = this.endpoint ?? (await this.ensureDaemon(timeoutMs));
+      assertOpen();
       let socket: Socket;
       try {
         socket = await this.openSocket(endpoint, timeoutMs);
       } catch {
+        assertOpen();
         this.endpoint = null;
         endpoint = await this.ensureDaemon(timeoutMs);
+        assertOpen();
         socket = await this.openSocket(endpoint, timeoutMs);
       }
+      assertOpen(socket);
       const token = this.attachSocket(socket, endpoint);
       return { socket, endpoint, token };
     })();

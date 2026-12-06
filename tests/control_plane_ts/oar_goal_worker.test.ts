@@ -1610,3 +1610,159 @@ test("quota probes reconnect after idle EOF, propagate cancellation, and never r
     /budget-expired/,
   );
 });
+
+test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge activation and never calls execFile('')", {
+  skip: process.platform === "win32",
+  timeout: 15_000,
+}, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-quota-matrix-"));
+  const pathBinDir = path.join(dir, "path-bin");
+  const customBin = path.join(dir, "custom-loopx");
+  const pathLoopx = path.join(pathBinDir, "loopx");
+  const invocations: string[] = [];
+  const invocationLog = path.join(dir, "invocations.log");
+
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(pathBinDir, { recursive: true });
+  const writeFakeCli = async (filePath: string, label: string): Promise<void> => {
+    await writeFile(
+      filePath,
+      [
+        `#!${process.execPath}`,
+        'const fs = require("node:fs");',
+        `fs.appendFileSync(${JSON.stringify(invocationLog)}, ${JSON.stringify(`${label}\n`)});`,
+        `process.stdout.write(JSON.stringify({ ok: true, should_run: true, reason: ${JSON.stringify(`cli:${label}`)} }) + "\\n");`,
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+  };
+  await writeFakeCli(pathLoopx, "path-loopx");
+  await writeFakeCli(customBin, "custom-bin");
+
+  let bridgeHits = 0;
+  const openSockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    openSockets.add(socket);
+    socket.setEncoding("utf8");
+    let raw = "";
+    socket.on("data", (chunk: string) => {
+      raw += chunk;
+      while (true) {
+        const nl = raw.indexOf("\n");
+        if (nl < 0) break;
+        const line = raw.slice(0, nl);
+        raw = raw.slice(nl + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as Record<string, unknown>;
+        bridgeHits += 1;
+        assert.equal(req.token, "matrix-bridge-secret");
+        socket.write(`${JSON.stringify({
+          ok: true,
+          request_id: req.request_id,
+          decision: { ok: true, should_run: true, reason: "bridge" },
+        })}\n`);
+      }
+    });
+    socket.on("close", () => openSockets.delete(socket));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const savedEnv = {
+    LOOPX_BIN: process.env.LOOPX_BIN,
+    PATH: process.env.PATH,
+    LOOPX_OAR_QUOTA_BRIDGE_HOST: process.env.LOOPX_OAR_QUOTA_BRIDGE_HOST,
+    LOOPX_OAR_QUOTA_BRIDGE_PORT: process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT,
+    LOOPX_OAR_QUOTA_BRIDGE_TOKEN: process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN,
+  };
+  t.after(async () => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    for (const sock of openSockets) sock.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  process.env.PATH = `${pathBinDir}${path.delimiter}${savedEnv.PATH ?? ""}`;
+  const baseState = {
+    schemaVersion: "loopx_oar_goal_worker_v0",
+    goalId: "goal-matrix",
+    runtimeId: "scripted",
+    directory: dir,
+    agentId: null,
+    registryPath: null,
+    availableCapabilities: [],
+    nativeSessionId: null,
+    startedAt: Date.now(),
+    turns: 0,
+    initialTaskDelivered: false,
+    pendingTaskBody: null,
+    schedulerToken: "",
+    unchangedPolls: 0,
+    probeRetryCount: 0,
+    paused: false,
+    pausedReason: null,
+    updatedAt: Date.now(),
+  };
+
+  const loopxBinCases: Array<string | undefined> = [undefined, "", "   ", customBin];
+  const bridgeCases = [false, true] as const;
+
+  for (const loopxBin of loopxBinCases) {
+    for (const bridgePresent of bridgeCases) {
+      if (loopxBin === undefined) delete process.env.LOOPX_BIN;
+      else process.env.LOOPX_BIN = loopxBin;
+
+      if (bridgePresent) {
+        process.env.LOOPX_OAR_QUOTA_BRIDGE_HOST = "127.0.0.1";
+        process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT = String(port);
+        process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN = "matrix-bridge-secret";
+      } else {
+        delete process.env.LOOPX_OAR_QUOTA_BRIDGE_HOST;
+        delete process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT;
+        delete process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN;
+      }
+
+      const bridgeBefore = bridgeHits;
+      const probe = createGoalQuotaProbe();
+      try {
+        const decision = await probe(baseState, { directory: dir });
+        const bridgeShouldBeActive = bridgePresent && !(loopxBin?.trim());
+        if (bridgeShouldBeActive) {
+          assert.equal(decision.reason, "bridge", `expected bridge for LOOPX_BIN=${JSON.stringify(loopxBin)}`);
+          assert.equal(bridgeHits, bridgeBefore + 1);
+          assert.equal(process.env.LOOPX_OAR_QUOTA_BRIDGE_HOST, undefined, "bridge host must be scrubbed");
+          assert.equal(process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT, undefined, "bridge port must be scrubbed");
+          assert.equal(process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN, undefined, "bridge secret must be scrubbed");
+        } else if (loopxBin === customBin) {
+          assert.equal(decision.reason, "cli:custom-bin");
+          assert.equal(bridgeHits, bridgeBefore);
+          invocations.push("custom-bin");
+        } else {
+          assert.equal(decision.reason, "cli:path-loopx", `expected loopx fallback for LOOPX_BIN=${JSON.stringify(loopxBin)}`);
+          assert.equal(bridgeHits, bridgeBefore);
+          invocations.push("path-loopx");
+        }
+      } finally {
+        probe.close?.();
+      }
+    }
+  }
+
+  // Also verify empty/whitespace explicit options.bin falls back cleanly instead of execFile("").
+  delete process.env.LOOPX_BIN;
+  delete process.env.LOOPX_OAR_QUOTA_BRIDGE_HOST;
+  delete process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT;
+  delete process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN;
+  for (const blankBin of ["", "   "]) {
+    const probe = createGoalQuotaProbe({ bin: blankBin });
+    const decision = await probe(baseState, { directory: dir });
+    assert.equal(decision.reason, "cli:path-loopx");
+    invocations.push("path-loopx");
+  }
+
+  const logged = (await readFile(invocationLog, "utf8")).trim().split("\n");
+  assert.deepEqual(logged, invocations);
+});

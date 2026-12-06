@@ -226,7 +226,7 @@ export class CoreOarSession implements OarManagedSession {
   private closing?: Promise<void>;
   private closed = false;
   private readonly closeListeners = new Set<() => void>();
-  private readonly unsubscribeDisconnect: () => void;
+  private unsubscribeDisconnect: () => void = () => {};
 
   constructor(
     private readonly client: OarHostClient,

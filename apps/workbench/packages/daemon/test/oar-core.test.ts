@@ -17,6 +17,8 @@ import {
 import {
   OAR_HOST_INFO_SCHEMA,
   OarHostClient,
+  OarHostError,
+  buildOarHostLaunchArgs,
   computeOarHostFingerprint,
   resolveOarHostLocatorPath,
 } from '../src/adapters/oar-host-client.js';
@@ -533,4 +535,261 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
     releaseOpen.resolve();
     assert.equal(await lateClosed.promise, 'late-owned');
   });
+});
+
+test('OarHostClient reconnect state-machine matrix recovers across crashes, port changes, same-port token rotation, stale locators, unauthorized responses, and multi-line response bursts', {
+  timeout: 20_000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-oar-reconnect-matrix-'));
+  const hostDir = join(dir, 'host-runtime');
+  const fingerprint = '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef';
+  const hostEnv: NodeJS.ProcessEnv = { LOOPX_OAR_HOST_DIR: hostDir };
+  const locatorOptions = {
+    sourceRoot: dir,
+    hostEntry: join(dir, 'nonexistent.ts'),
+    hostEnv,
+    fingerprintOverride: fingerprint,
+  };
+  const { infoPath } = resolveOarHostLocatorPath(locatorOptions, fingerprint);
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(hostDir, { recursive: true, mode: 0o700 });
+  chmodSync(hostDir, 0o700);
+
+  const writeLocator = (port: number, token: string): void => {
+    writeFileSync(
+      infoPath,
+      JSON.stringify({
+        schema_version: OAR_HOST_INFO_SCHEMA,
+        fingerprint,
+        pid: process.pid,
+        host: '127.0.0.1',
+        port,
+        token,
+      }),
+      { mode: 0o600 },
+    );
+  };
+
+  interface ManagedMockServer {
+    port: number;
+    token: string;
+    keepOpenOnUnauthorized: boolean;
+    seenTokens: string[];
+    customHandler?: (req: MockRpcRequest, reply: (frame: Record<string, unknown>) => void, socket: Socket) => void;
+    closeAllSockets(): void;
+    close(): Promise<void>;
+  }
+
+  const startMockServer = async (port: number, initialToken: string): Promise<ManagedMockServer> => {
+    const sockets = new Set<Socket>();
+    const state: ManagedMockServer = {
+      port: 0,
+      token: initialToken,
+      keepOpenOnUnauthorized: false,
+      seenTokens: [],
+      closeAllSockets() {
+        for (const s of sockets) s.destroy();
+      },
+      async close() {
+        for (const s of sockets) s.destroy();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      },
+    };
+    const server = createServer(socket => {
+      sockets.add(socket);
+      socket.setNoDelay(true);
+      socket.setEncoding('utf8');
+      let buf = '';
+      const reply = (frame: Record<string, unknown>) => {
+        if (!socket.destroyed && socket.writable) socket.write(JSON.stringify(frame) + '\n');
+      };
+      socket.on('data', (chunk: string) => {
+        buf += chunk;
+        while (true) {
+          const nl = buf.indexOf('\n');
+          if (nl < 0) break;
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (!line.trim()) continue;
+          const req = JSON.parse(line) as MockRpcRequest;
+          state.seenTokens.push(req.token);
+          if (req.token !== state.token) {
+            const payload = JSON.stringify({
+              ok: false,
+              request_id: req.request_id,
+              error: { code: 'unauthorized', message: 'invalid runtime token' },
+            }) + '\n';
+            if (state.keepOpenOnUnauthorized) socket.write(payload);
+            else socket.end(payload);
+            continue;
+          }
+          if (req.method === 'oar.health') {
+            reply({ ok: true, request_id: req.request_id, result: { ok: true, token_tag: state.token, port: state.port } });
+            if (!req.keep_alive) socket.end();
+            continue;
+          }
+          if (state.customHandler) {
+            state.customHandler(req, reply, socket);
+            continue;
+          }
+          reply({ ok: true, request_id: req.request_id, result: { method: req.method, token_tag: state.token, port: state.port } });
+        }
+      });
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    state.port = (server.address() as { port: number }).port;
+    return state;
+  };
+
+  let activeServer: ManagedMockServer | null = null;
+  const client = new OarHostClient(locatorOptions);
+  t.after(async () => {
+    client.closeTransport();
+    if (activeServer) await activeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Initial connection on port1 with token-v1.
+  activeServer = await startMockServer(0, 'token-v1');
+  const samePort = activeServer.port;
+  writeLocator(samePort, 'token-v1');
+  const r1 = await client.request('oar.list_sessions');
+  assert.equal(r1.result.token_tag, 'token-v1');
+  assert.equal(r1.result.port, samePort);
+
+  const waitDisconnected = (token: symbol): Promise<void> =>
+    new Promise<void>(resolve => {
+      client.onConnectionLost(token, () => resolve());
+    });
+
+  // 2. Host restarts on the EXACT SAME port with rotated token-v2 after disconnect.
+  const lost1 = waitDisconnected(r1.connectionToken);
+  await activeServer.close();
+  await lost1;
+  activeServer = await startMockServer(samePort, 'token-v2');
+  writeLocator(samePort, 'token-v2');
+  const r2 = await client.request('oar.list_sessions');
+  assert.equal(r2.result.token_tag, 'token-v2');
+  assert.equal(r2.result.port, samePort);
+
+  // 3. Host restarts on the EXACT SAME port with rotated token-v3 after closeTransport().
+  client.closeTransport();
+  await activeServer.close();
+  activeServer = await startMockServer(samePort, 'token-v3');
+  writeLocator(samePort, 'token-v3');
+  const r3 = await client.request('oar.list_sessions');
+  assert.equal(r3.result.token_tag, 'token-v3');
+  assert.equal(r3.result.port, samePort);
+
+  // 4. Host crashes and restarts on a NEW port with rotated token-v4.
+  const lost3 = waitDisconnected(r3.connectionToken);
+  await activeServer.close();
+  await lost3;
+  activeServer = await startMockServer(0, 'token-v4');
+  assert.notEqual(activeServer.port, samePort);
+  writeLocator(activeServer.port, 'token-v4');
+  const r4 = await client.request('oar.list_sessions');
+  assert.equal(r4.result.token_tag, 'token-v4');
+  assert.equal(r4.result.port, activeServer.port);
+
+  // 5. Stale locator (dead port) -> existingHostOnly fails closed, then locator updates and client recovers.
+  const deadPort = activeServer.port;
+  const lost4 = waitDisconnected(r4.connectionToken);
+  await activeServer.close();
+  await lost4;
+  activeServer = null;
+  writeLocator(deadPort, 'token-stale-dead');
+  await assert.rejects(
+    client.request('oar.list_sessions', {}, { existingHostOnly: true }),
+    err => err instanceof OarHostError && err.code === 'oar_host_unavailable',
+  );
+  activeServer = await startMockServer(0, 'token-v5');
+  writeLocator(activeServer.port, 'token-v5');
+  const r5 = await client.request('oar.list_sessions');
+  assert.equal(r5.result.token_tag, 'token-v5');
+
+  // 6. Unauthorized response on live socket (both keep-open and close-on-error) clears endpoint & recovers on next request.
+  for (const [keepOpen, nextToken] of [[true, 'token-v6'], [false, 'token-v7']] as const) {
+    activeServer.keepOpenOnUnauthorized = keepOpen;
+    activeServer.token = nextToken;
+    writeLocator(activeServer.port, nextToken);
+    await assert.rejects(
+      client.request('oar.list_sessions'),
+      err => err instanceof OarHostError && err.code === 'unauthorized',
+    );
+    const recovered = await client.request('oar.list_sessions');
+    assert.equal(recovered.result.token_tag, nextToken);
+  }
+
+  // 7. Multi-line valid < 16MB response burst (~18MB combined) does not falsely drop the shared socket.
+  const connBeforeBurst = client.activeConnectionToken;
+  assert.ok(connBeforeBurst);
+  const queuedBurst: Array<{ id: string; socket: Socket }> = [];
+  const nineMb = 'z'.repeat(9 * 1024 * 1024);
+  activeServer.customHandler = (req, _reply, socket) => {
+    queuedBurst.push({ id: req.request_id, socket });
+    if (queuedBurst.length === 2) {
+      const [first, second] = queuedBurst;
+      queuedBurst.length = 0;
+      const frame1 = JSON.stringify({ ok: true, request_id: first!.id, result: { tag: 'burst-1', pad: nineMb } });
+      const frame2 = JSON.stringify({ ok: true, request_id: second!.id, result: { tag: 'burst-2', pad: nineMb } });
+      socket.write(`${frame1}\n${frame2}\n`);
+    }
+  };
+  const [burst1, burst2] = await Promise.all([
+    client.request('oar.list_sessions'),
+    client.request('oar.list_sessions'),
+  ]);
+  assert.equal(burst1.result.tag, 'burst-1');
+  assert.equal(burst2.result.tag, 'burst-2');
+  assert.equal(client.activeConnectionToken, connBeforeBurst, 'valid <16MB response burst must keep shared socket alive');
+
+  // 8. Synchronous socket close right after open_session reply constructs a cleanly closed CoreOarSession without TypeError.
+  activeServer.customHandler = (req, _reply, socket) => {
+    socket.end(
+      JSON.stringify({
+        ok: true,
+        request_id: req.request_id,
+        result: { session_key: 'ephemeral-1', native_session_id: 'native-ephemeral', capabilities: {} },
+      }) + '\n',
+    );
+  };
+  const backend = new CoreOarHostBackend(client);
+  const session = await backend.openSession({ runtimeId: 'grok', cwd: dir, permissionMode: 'unrestricted_explicit', env: {} });
+  await delay(20);
+  assert.equal(session.isClosed, true);
+  await session.close();
+});
+
+test('buildOarHostLaunchArgs enforces Windows --python parity and fails closed without an absolute interpreter', () => {
+  const base = {
+    hostEntry: '/core/loopx/control_plane/oar/session_host_server.ts',
+    infoPath: '/tmp/oar-host.json',
+    fingerprint: 'fp123',
+  };
+
+  for (const badPython of [undefined, '', '   ', 'python.exe', '.\\python.exe', 'Scripts\\python.exe']) {
+    assert.throws(
+      () => buildOarHostLaunchArgs({ ...base, pythonExecutable: badPython }, 'win32', 'x64'),
+      err => err instanceof OarHostError && err.code === 'oar_host_python_required',
+    );
+  }
+
+  const winArgs = buildOarHostLaunchArgs({ ...base, pythonExecutable: 'C:\\Python312\\python.exe' }, 'win32', 'x64');
+  const pyIdx = winArgs.indexOf('--python');
+  assert.ok(pyIdx >= 0);
+  assert.equal(winArgs[pyIdx + 1], 'C:\\Python312\\python.exe');
+  assert.equal(winArgs.includes('--liftoff-only'), false);
+
+  const linuxX64Args = buildOarHostLaunchArgs(base, 'linux', 'x64');
+  assert.equal(linuxX64Args.includes('--python'), false);
+  assert.equal(linuxX64Args.includes('--liftoff-only'), true);
+
+  const darwinArgs = buildOarHostLaunchArgs(base, 'darwin', 'arm64');
+  assert.equal(darwinArgs.includes('--python'), false);
+  assert.equal(darwinArgs.includes('--liftoff-only'), false);
 });
