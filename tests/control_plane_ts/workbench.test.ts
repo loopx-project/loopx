@@ -11,7 +11,11 @@ import { resolveTestPython } from '../../scripts/test-python.mjs';
 import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from '../../loopx/control_plane/runtime/workbench.ts';
 import { WorkbenchAutostart, servicePlan, type ServiceRun } from '../../loopx/control_plane/runtime/workbench_autostart.ts';
 
-function workbenchBuild(dir: string, lifecycle = 'export function configuredOarSessionOwner() {}') {
+const nodeHostLifecycle = `export function configuredOarSessionOwner(env) {
+  return env.LOOCHAT_OAR_CORE_ROOT && env.LOOCHAT_OAR_CORE_HOST_ENTRY && env.LOOCHAT_OAR_CORE_ENV ? 'core' : 'standalone';
+}`;
+
+function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
   const app = join(dir, 'app');
   for (const path of ['packages/daemon/dist/adapters', 'packages/web/dist', 'node_modules']) {
     mkdirSync(join(app, path), { recursive: true });
@@ -94,6 +98,17 @@ test('--with-core and the Workbench bridge resolve relative OAR storage from the
   // The fixture prints the effective Core host directory into the launcher's log and exits.
   await assert.rejects(workbench(options), /Core failed to start/);
   assert.equal(readFileSync(join(dir, 'core.log'), 'utf8').trim(), host);
+});
+
+test('managed launch rejects a Python-bridge build that exports the same owner probe', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-old-bridge-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = workbenchBuild(dir, `export function configuredOarSessionOwner(env) {
+    if (!env.LOOCHAT_OAR_CORE_PYTHON || !env.LOOCHAT_OAR_CORE_ENTRY) throw new Error('Core Python bridge required');
+    return 'core';
+  }`);
+  await assert.rejects(prepareLaunch(dir, { action: 'start', sourceRoot: dir, appDir: app }, true), /npm ci && npm run build/);
+  assert.equal(existsSync(join(dir, '.env')), false);
 });
 
 test('managed launch rejects an old lifecycle build even with a leftover newer adapter', async () => {
@@ -450,7 +465,7 @@ test('stopped launches follow the active release and retain saved external pins'
       mkdirSync(join(app(release), 'packages/web/dist'), { recursive: true });
       writeFileSync(join(daemon, 'package.json'), '{"type":"module"}');
       writeFileSync(join(daemon, 'dist/index.js'), '');
-      writeFileSync(join(daemon, 'dist/workbench-lifecycle.js'), 'export function configuredOarSessionOwner() {}');
+      writeFileSync(join(daemon, 'dist/workbench-lifecycle.js'), nodeHostLifecycle);
       writeFileSync(join(daemon, 'dist/config.js'), 'export const adoptLegacyEnv = () => {};');
       writeFileSync(join(app(release), 'packages/web/dist/index.html'), '');
     }
