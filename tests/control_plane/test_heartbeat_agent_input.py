@@ -299,15 +299,16 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
         "cli_version": writer_version,
     }}) + "\n")
 
-    def enter(workspace, *, root="turn"):
+    def enter(*workspaces, root="turn"):
         with transcript.open("a") as stream:
             stream.write(json.dumps({"type": "event_msg", "payload": {
                 "type": "task_started", "turn_id": "turn", "root_turn_id": root,
             }}) + "\n")
-            stream.write(json.dumps({"type": "turn_context", "payload": {
-                "turn_id": "turn", "root_turn_id": root, "cwd": str(workspace.resolve()),
-                "model": "fixture",
-            }}) + "\n")
+            for workspace in workspaces:
+                stream.write(json.dumps({"type": "turn_context", "payload": {
+                    "turn_id": "turn", "root_turn_id": root, "cwd": str(workspace.resolve()),
+                    "model": "fixture",
+                }}) + "\n")
 
     def present(output):
         with transcript.open("a") as stream:
@@ -343,7 +344,13 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
             observe(cold)
             present(json.dumps(cold))
             assert load("--permission-rule", "Keep evidence private.") == cold
-        enter(tmp_path)
+        # Contradictory records cannot qualify one root Turn in either order.
+        for workspaces in ((initial_workspace, tmp_path), (tmp_path, initial_workspace)):
+            enter(*workspaces)
+            observe(cold)
+            present(json.dumps(cold))
+            assert load("--permission-rule", "Keep evidence private.") == cold
+        enter(tmp_path, tmp_path)
         observe(cold)
         present(json.dumps(cold))
         original = transcript.read_bytes()

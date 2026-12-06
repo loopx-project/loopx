@@ -40,9 +40,10 @@ def observed_root_turn_workdir(
         elif kind == "event_msg" and payload.get("type") in ("task_complete", "turn_aborted"):
             root_started = matching_workdir = False
         elif root_started and kind == "turn_context":
-            matching_workdir = (payload.get("turn_id") == payload.get("root_turn_id") == turn
-                                and payload.get("cwd") == workdir
-                                and payload.get("model") == event.get("model"))
+            if (payload.get("turn_id") != turn or payload.get("root_turn_id") != turn
+                    or payload.get("cwd") != workdir or payload.get("model") != event.get("model")):
+                return False
+            matching_workdir = True
     return root_started and matching_workdir
 
 
