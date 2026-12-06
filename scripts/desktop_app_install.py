@@ -23,7 +23,7 @@ BUNDLE_NAME = "LoopX.app"
 EXECUTABLE_NAME = "loopx-control-plane"
 BUNDLE_IDENTIFIER = "io.loopx.control-plane"
 ICON_FILENAME = "LoopX.icns"
-EXCLUDED_DIRS = {"target", "node_modules", "runtime", ".git", "__pycache__"}
+EXCLUDED_DIRS = {"target", "node_modules", "runtime", "binaries", ".git", "__pycache__"}
 
 
 def source_fingerprint(desktop_dir: Path) -> str:
@@ -235,8 +235,9 @@ def build_release_binary(desktop_dir: Path, target_dir: Path) -> Path:
     manifest = desktop_dir / "src-tauri" / "Cargo.toml"
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    # Thin local shell installs reuse the installed CLI rather than embedding runtime-source.tar.gz.
-    env["TAURI_CONFIG"] = json.dumps({"bundle": {"resources": []}})
+    # Thin local shell installs reuse the installed CLI and host Node 24 rather than
+    # embedding runtime-source.tar.gz or requiring a pre-staged loopx-node sidecar.
+    env["TAURI_CONFIG"] = json.dumps({"bundle": {"resources": [], "externalBin": []}})
     subprocess.run(
         [cargo, "build", "--release", "--manifest-path", str(manifest)],
         cwd=desktop_dir / "src-tauri",

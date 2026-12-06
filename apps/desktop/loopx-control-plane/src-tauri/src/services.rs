@@ -1224,11 +1224,12 @@ const NVM_ALIAS_DEPTH_LIMIT: usize = 8;
 // accepted forms; anything else is a non-version alias name to follow.
 #[cfg(unix)]
 fn nvm_version(name: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
+    let trimmed = name.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let mut fields = trimmed.split('.');
-    let major = fields.next()?.parse().ok()?;
-    let minor = fields.next()?.parse().ok()?;
-    let patch = fields.next()?.parse().ok()?;
+    let major = parse_ascii_u64(fields.next()?)?;
+    let minor = parse_ascii_u64(fields.next()?)?;
+    let patch = parse_ascii_u64(fields.next()?)?;
     fields.next().is_none().then_some((major, minor, patch))
 }
 
@@ -1359,27 +1360,56 @@ fn bundled_node_candidates_for_app(app_executable: &Path, is_windows: bool) -> V
     candidates
 }
 
-fn parse_node_version(raw: &str) -> Option<((u64, u64, u64), bool)> {
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn is_valid_semver_identifiers(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn parse_node_version_parts(raw: &str) -> Option<((u64, u64, u64), Option<&str>)> {
     let trimmed = raw.trim();
     let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let without_build = without_v.split('+').next()?;
-    let (core, is_prerelease) = match without_build.split_once('-') {
-        Some((base, prerelease)) => {
-            if prerelease.is_empty() {
+    let without_build = match without_v.split_once('+') {
+        Some((before_build, build)) => {
+            if !is_valid_semver_identifiers(build) {
                 return None;
             }
-            (base, true)
+            before_build
         }
-        None => (without_build, false),
+        None => without_v,
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((base, prerelease)) => {
+            if !is_valid_semver_identifiers(prerelease) {
+                return None;
+            }
+            (base, Some(prerelease))
+        }
+        None => (without_build, None),
     };
     let mut fields = core.split('.');
-    let major = fields.next()?.parse::<u64>().ok()?;
-    let minor = fields.next()?.parse::<u64>().ok()?;
-    let patch = fields.next()?.parse::<u64>().ok()?;
+    let major = parse_ascii_u64(fields.next()?)?;
+    let minor = parse_ascii_u64(fields.next()?)?;
+    let patch = parse_ascii_u64(fields.next()?)?;
     if fields.next().is_some() {
         return None;
     }
-    Some(((major, minor, patch), is_prerelease))
+    Some(((major, minor, patch), prerelease))
+}
+
+fn parse_node_version(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    parse_node_version_parts(raw).map(|(triple, prerelease)| (triple, prerelease.is_some()))
 }
 
 fn is_supported_node_version(triple: (u64, u64, u64), is_prerelease: bool) -> bool {
@@ -1417,15 +1447,22 @@ fn node_executable_in_dir(directory: &Path) -> Option<PathBuf> {
     }
 }
 
-fn probe_node_executable_version(executable: &Path) -> Option<((u64, u64, u64), bool)> {
+fn probe_node_executable_banner(executable: &Path) -> Option<String> {
     let mut probe = Command::new(executable);
     probe.arg("--version");
+    // Ambient NODE_OPTIONS (e.g. IDE preloaders or legacy Node flags) must not
+    // cause a valid Node 24 binary version check to exit non-zero.
+    probe.env_remove("NODE_OPTIONS");
     let output = timed_output(probe)?;
     if !output.status.success() {
         return None;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
-    parse_node_version(text)
+    String::from_utf8(output.stdout).ok()
+}
+
+fn probe_node_executable_version(executable: &Path) -> Option<((u64, u64, u64), bool)> {
+    let banner = probe_node_executable_banner(executable)?;
+    parse_node_version(&banner)
 }
 
 fn probe_node_version_in_dir(directory: &Path) -> Option<((u64, u64, u64), bool)> {
@@ -1604,7 +1641,7 @@ fn promote_qualified_node_directory(paths: &mut Vec<PathBuf>) {
         return;
     }
 
-    let mut best: Option<(usize, (u64, u64, u64))> = None;
+    let mut best: Option<(usize, (u64, u64, u64), bool)> = None;
     for (index, directory) in paths.iter().enumerate().skip(first_node_index + 1) {
         let Some((version, is_prerelease)) = probe_node_version_in_dir(directory) else {
             continue;
@@ -1612,16 +1649,19 @@ fn promote_qualified_node_directory(paths: &mut Vec<PathBuf>) {
         if !is_supported_node_version(version, is_prerelease) {
             continue;
         }
+        let is_stable = !is_prerelease;
         let is_better = match best {
             None => true,
-            Some((_, best_version)) => version > best_version,
+            Some((_, best_version, best_stable)) => {
+                (version, is_stable) > (best_version, best_stable)
+            }
         };
         if is_better {
-            best = Some((index, version));
+            best = Some((index, version, is_stable));
         }
     }
 
-    if let Some((best_index, _)) = best {
+    if let Some((best_index, _, _)) = best {
         let promoted = paths.remove(best_index);
         paths.insert(first_node_index, promoted);
     }
@@ -2014,22 +2054,12 @@ fn node_environment_in_path(search_path: Option<&OsStr>) -> (bool, Option<String
     let executable = resolve_executable_path("node", search_path);
     let found = executable.is_some();
     let version = executable.and_then(|node| {
-        let mut probe = Command::new(node);
-        probe.arg("--version");
-        timed_output(probe)
-            .filter(|output| output.status.success())
-            .and_then(|output| {
-                let text = std::str::from_utf8(&output.stdout)
-                    .ok()?
-                    .trim()
-                    .strip_prefix('v')?;
-                let fields: Vec<_> = text.split('.').collect();
-                (fields.len() == 3
-                    && fields.iter().all(|field| {
-                        !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
-                .then(|| text.to_owned())
-            })
+        let banner = probe_node_executable_banner(&node)?;
+        let ((major, minor, patch), prerelease) = parse_node_version_parts(&banner)?;
+        Some(match prerelease {
+            Some(tag) => format!("{major}.{minor}.{patch}-{tag}"),
+            None => format!("{major}.{minor}.{patch}"),
+        })
     });
     (found, version)
 }

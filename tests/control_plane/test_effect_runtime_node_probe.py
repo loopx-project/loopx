@@ -517,3 +517,129 @@ def test_published_node_floor_parity_across_protocol_docs_core_and_desktop(
         if not expected_ready:
             assert readiness["runtime_lifecycle"]["diagnostic_code"] == "node_unavailable"
             assert floor_text in str(readiness["recommended_action"])
+
+
+def test_node_version_boundary_and_malformed_parity_between_python_and_typescript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Python node_probe.py and TS node_version.ts must agree identically on every boundary/malformed input."""
+    import json
+
+    repo_root = Path(__file__).resolve().parents[2]
+    actual_node = node_probe.resolve_node_executable()
+    assert actual_node is not None, "qualified Node binary required for Python/TS parity check"
+
+    # Build a dense boundary matrix around (24, 21, 0) plus adversarial malformed inputs.
+    valid_cases: list[tuple[str, bool]] = []
+    for major, minor, patch in (
+        (0, 0, 0),
+        (20, 19, 5),
+        (22, 22, 3),
+        (23, 99, 99),
+        (24, 0, 0),
+        (24, 20, 9),
+        (24, 21, 0),
+        (24, 21, 1),
+        (24, 22, 0),
+        (24, 23, 0),
+        (25, 0, 0),
+        (26, 0, 0),
+    ):
+        core = f"{major}.{minor}.{patch}"
+        above = (major, minor, patch) > (24, 21, 0)
+        at_floor = (major, minor, patch) == (24, 21, 0)
+        for prefix in ("", "v"):
+            valid_cases.append((f"{prefix}{core}", above or at_floor))
+            valid_cases.append((f"{prefix}{core}-rc.1", above))
+            valid_cases.append((f"{prefix}{core}-0+build.1", above))
+            valid_cases.append((f"{prefix}{core}+build.1", above or at_floor))
+            valid_cases.append((f"{prefix}{core}+build-5.20261206", above or at_floor))
+    valid_cases.extend([
+        ("  v24.21.0\n", True),
+        ("\t24.21.0+meta\r\n", True),
+        ("  v24.21.0-rc.1  ", False),
+    ])
+
+    malformed_cases = [
+        "",
+        "   ",
+        "not-a-version",
+        "v24",
+        "v24.21",
+        "v24.21.0.1",
+        "V24.21.0",
+        "vv24.21.0",
+        "v+24.21.0",
+        "v24.-21.0",
+        "v24.21.-0",
+        "v24.21.0-",
+        "v24.22.0-",
+        "v24.21.0+",
+        "v24.22.0+",
+        "v24.21.0+bad space!",
+        "v24.21.0+a+b",
+        "v24.21.0+..",
+        "v24.21.0+.a",
+        "v24.21.0+a.",
+        "v24.22.0-rc 1",
+        "v24.22.0-rc..1",
+        "v24.22.0-.rc",
+        "v24.22.0-rc.",
+        "v24.21.0\nextra",
+        "v24.21.0+meta\nextra",
+        "v24.22.0-rc\nextra",
+        "v\u0662\u0664.\u0662\u0661.\u0660",
+        "v\uff12\uff14.\uff12\uff11.\uff10",
+        "v24.21.0\x00",
+    ]
+    all_cases: list[tuple[str, bool, bool]] = [
+        (raw, expected, True) for raw, expected in valid_cases
+    ] + [(raw, False, False) for raw in malformed_cases]
+
+    node_version_ts = repo_root / "loopx" / "control_plane" / "runtime" / "node_version.ts"
+    ts_eval = subprocess.run(
+        [
+            actual_node,
+            "--no-warnings",
+            "--experimental-strip-types",
+            *node_probe.node_typescript_flags(),
+            "--input-type=module",
+            "-e",
+            (
+                'import { pathToFileURL } from "node:url";'
+                'const mod = await import(pathToFileURL(process.argv[1]).href);'
+                'const inputs = JSON.parse(process.argv[2]);'
+                'console.log(JSON.stringify(inputs.map(s => ['
+                '  mod.isSupportedNodeVersion(s), mod.isSupportedOarNodeVersion(s)'
+                '])));'
+            ),
+            str(node_version_ts),
+            json.dumps([raw for raw, _, _ in all_cases]),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    ts_results = json.loads(ts_eval.stdout)
+    assert len(ts_results) == len(all_cases)
+
+    monkeypatch.setattr(node_probe.shutil, "which", lambda _: "node")
+    for (raw, expected, is_valid_semver), (ts_main, ts_oar) in zip(all_cases, ts_results, strict=True):
+        py_supported = node_probe.is_supported_node_version(raw)
+        assert py_supported is expected, f"Python mismatch for {raw!r}: got {py_supported}, expected {expected}"
+        assert ts_main is expected, f"TS isSupportedNodeVersion mismatch for {raw!r}: got {ts_main}, expected {expected}"
+        assert ts_oar is expected, f"TS isSupportedOarNodeVersion mismatch for {raw!r}: got {ts_oar}, expected {expected}"
+
+        monkeypatch.setattr(
+            node_probe.subprocess,
+            "run",
+            lambda *_args, _out=f"{raw}\n", **_kwargs: SimpleNamespace(returncode=0, stdout=_out),
+        )
+        probed = node_probe.probe_node()
+        if not is_valid_semver:
+            assert probed.outcome is node_probe.NodeProbeOutcome.INVALID_VERSION, f"{raw!r} -> {probed}"
+        elif expected:
+            assert probed.outcome is node_probe.NodeProbeOutcome.READY, f"{raw!r} -> {probed}"
+        else:
+            assert probed.outcome is node_probe.NodeProbeOutcome.UNSUPPORTED, f"{raw!r} -> {probed}"

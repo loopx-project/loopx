@@ -732,27 +732,89 @@ fn nvm_alias_chain_resolves_versions_and_rejects_escapes() {
 
 #[test]
 fn node_version_parser_enforces_24_21_0_semver_prerelease_and_build_rules() {
-    assert_eq!(parse_node_version("v22.22.3\n"), Some(((22, 22, 3), false)));
-    assert!(!is_supported_node_version((22, 22, 3), false));
+    for (raw, expected_parse, expected_supported) in [
+        ("v22.22.3\n", Some(((22, 22, 3), false)), false),
+        ("v24.20.9\n", Some(((24, 20, 9), false)), false),
+        ("v24.21.0-rc.1\n", Some(((24, 21, 0), true)), false),
+        ("v24.21.0-0+build.1\n", Some(((24, 21, 0), true)), false),
+        ("v24.21.0\n", Some(((24, 21, 0), false)), true),
+        (" 24.21.0 \n", Some(((24, 21, 0), false)), true),
+        ("v24.21.0+build-5\n", Some(((24, 21, 0), false)), true),
+        ("v24.21.0+build.5.0\n", Some(((24, 21, 0), false)), true),
+        ("v24.21.1-rc.1\n", Some(((24, 21, 1), true)), true),
+        ("v24.21.1-rc.1+build.2\n", Some(((24, 21, 1), true)), true),
+        ("v25.0.0-alpha.1\n", Some(((25, 0, 0), true)), true),
+    ] {
+        let parsed = parse_node_version(raw);
+        assert_eq!(parsed, expected_parse, "unexpected parse for {raw:?}");
+        let (triple, is_prerelease) = parsed.expect("valid version fixture");
+        assert_eq!(
+            is_supported_node_version(triple, is_prerelease),
+            expected_supported,
+            "unexpected floor result for {raw:?}"
+        );
+    }
+    for malformed in [
+        "",
+        "   ",
+        "invalid",
+        "v24.21",
+        "v24.21.0.1",
+        "V24.21.0",
+        "vv24.21.0",
+        "v+24.21.0",
+        "v24.21.0-",
+        "v24.22.0-",
+        "v24.21.0+",
+        "v24.21.0+bad space!",
+        "v24.21.0+a+b",
+        "v24.21.0+..",
+        "v24.21.0+.a",
+        "v24.21.0+a.",
+        "v24.22.0-rc 1",
+        "v24.22.0-rc..1",
+        "v24.22.0-.rc",
+        "v24.22.0-rc.",
+        "v24.21.0\nextra",
+    ] {
+        assert_eq!(
+            parse_node_version(malformed),
+            None,
+            "malformed version must be rejected: {malformed:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn promote_prefers_stable_over_same_version_prerelease_and_env_reports_semver_banners() {
+    assert_eq!(nvm_version("v+24.22.1"), None);
+    let root = tempfile::tempdir().expect("semver promotion fixture");
+    let stale_v22 = root.path().join("v22/bin");
+    let prerelease_v24 = root.path().join("v24-rc/bin");
+    let stable_v24 = root.path().join("v24-stable/bin");
+    let build_v24 = root.path().join("v24-build/bin");
+    node_fixture(&stale_v22, "22.22.3");
+    node_fixture(&prerelease_v24, "24.22.0-rc.1");
+    node_fixture(&stable_v24, "24.22.0");
+    node_fixture(&build_v24, "24.21.0+build.1");
+
+    let mut paths = vec![stale_v22, prerelease_v24.clone(), stable_v24.clone()];
+    promote_qualified_node_directory(&mut paths);
     assert_eq!(
-        parse_node_version("v24.21.0-rc.1\n"),
-        Some(((24, 21, 0), true))
+        paths[0], stable_v24,
+        "stable 24.22.0 must outrank prerelease 24.22.0-rc.1 during promotion"
     );
-    assert!(!is_supported_node_version((24, 21, 0), true));
-    assert_eq!(parse_node_version("v24.21.0\n"), Some(((24, 21, 0), false)));
-    assert!(is_supported_node_version((24, 21, 0), false));
     assert_eq!(
-        parse_node_version("v24.21.0+build-5\n"),
-        Some(((24, 21, 0), false))
+        node_environment_in_path(Some(build_v24.as_os_str())),
+        (true, Some("24.21.0".to_string())),
+        "diagnostics must accept valid +build metadata"
     );
-    assert!(is_supported_node_version((24, 21, 0), false));
     assert_eq!(
-        parse_node_version("v24.21.1-rc.1\n"),
-        Some(((24, 21, 1), true))
+        node_environment_in_path(Some(prerelease_v24.as_os_str())),
+        (true, Some("24.22.0-rc.1".to_string())),
+        "diagnostics must preserve valid prerelease tags"
     );
-    assert!(is_supported_node_version((24, 21, 1), true));
-    assert_eq!(parse_node_version("v24.21.0-"), None);
-    assert_eq!(parse_node_version("invalid"), None);
 }
 
 #[test]
@@ -1136,6 +1198,240 @@ fn symlinked_app_executable_resolves_bundled_node_beside_canonical_binary() {
         Some(fs::canonicalize(&sidecar).expect("canonical sidecar")),
         "symlinked launcher must find bundled loopx-node alongside the canonical binary"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
+    use std::os::unix::fs::symlink;
+
+    struct ManagerFixture {
+        label: &'static str,
+        home: PathBuf,
+        nvm_root: Option<PathBuf>,
+        node_bin: PathBuf,
+        cli_bin: PathBuf,
+        codex: PathBuf,
+        claude: PathBuf,
+    }
+
+    let root = tempfile::tempdir().expect("cartesian matrix root");
+    let shim_root = root.path().join("shim-cache");
+
+    // 1. Prepare all 5 bundled sidecar states once.
+    let missing_dir = root.path().join("bundle-missing");
+    fs::create_dir_all(&missing_dir).expect("missing bundle dir");
+    let missing_app = missing_dir.join("loopx-control-plane");
+    fs::write(&missing_app, "#!/bin/sh\nexit 0\n").expect("missing app exe");
+
+    let (non_exec_app, _) = bundled_node_fixture(
+        &root.path().join("bundle-nonexec"),
+        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
+        0o644,
+    );
+    let (corrupt_app, _) = bundled_node_fixture(
+        &root.path().join("bundle-corrupt"),
+        "#!/bin/sh\nexit 1\n",
+        0o755,
+    );
+    let (below_floor_app, _) = bundled_node_fixture(
+        &root.path().join("bundle-below-floor"),
+        "#!/bin/sh\nprintf 'v22.22.3\\n'\n",
+        0o755,
+    );
+    let (valid_app, valid_sidecar) = bundled_node_fixture(
+        &root.path().join("bundle-valid"),
+        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
+        0o755,
+    );
+    let canonical_valid_sidecar = fs::canonicalize(&valid_sidecar).expect("canonical sidecar");
+
+    let sidecar_states: [(&str, &Path, bool); 5] = [
+        ("missing", &missing_app, false),
+        ("non_exec", &non_exec_app, false),
+        ("corrupt", &corrupt_app, false),
+        ("below_floor", &below_floor_app, false),
+        ("valid_24_23", &valid_app, true),
+    ];
+
+    // 2. Prepare all 3 host PATH node states once.
+    let empty_host_bin = root.path().join("host-empty/bin");
+    fs::create_dir_all(&empty_host_bin).expect("empty host bin");
+    let stale_host_bin = root.path().join("host-stale-22/bin");
+    node_fixture(&stale_host_bin, "22.22.3");
+    let valid_host_bin = root.path().join("host-valid-24-22/bin");
+    node_fixture(&valid_host_bin, "24.22.0");
+
+    let host_states: [(&str, &Path, bool); 3] = [
+        ("host_none", &empty_host_bin, false),
+        ("host_stale_22", &stale_host_bin, true),
+        ("host_valid_24_22", &valid_host_bin, false),
+    ];
+
+    // 3. Prepare all 5 version-manager homes (each with Node 24.21.0 + codex + claude).
+    let manager_specs: [(&str, &str, &str, bool); 5] = [
+        (
+            "volta",
+            ".volta/tools/image/node/24.21.0/bin",
+            ".volta/bin",
+            false,
+        ),
+        (
+            "fnm",
+            ".local/share/fnm/node-versions/v24.21.0/installation/bin",
+            ".local/share/fnm/aliases/default/bin",
+            false,
+        ),
+        (
+            "mise",
+            ".local/share/mise/installs/node/24.21.0/bin",
+            ".local/share/mise/shims",
+            false,
+        ),
+        (
+            "asdf",
+            ".asdf/installs/nodejs/24.21.0/bin",
+            ".asdf/shims",
+            false,
+        ),
+        (
+            "nvm",
+            ".nvm/versions/node/v24.21.0/bin",
+            ".nvm/versions/node/v24.21.0/bin",
+            true,
+        ),
+    ];
+
+    let mut managers = Vec::new();
+    for (label, node_rel, cli_rel, has_nvm) in manager_specs {
+        let home = root.path().join(format!("home-{label}"));
+        let node_bin = home.join(node_rel);
+        node_fixture(&node_bin, "24.21.0");
+        let cli_bin = home.join(cli_rel);
+        fs::create_dir_all(&cli_bin).expect("manager cli bin");
+        let codex = cli_bin.join("codex");
+        let claude = cli_bin.join("claude");
+        symlink("/bin/sh", &codex).expect("codex cli fixture");
+        symlink("/bin/sh", &claude).expect("claude cli fixture");
+        let nvm_root = if has_nvm {
+            let nvm = home.join(".nvm");
+            let v22 = nvm.join("versions/node/v22.22.3/bin");
+            node_fixture(&v22, "22.22.3");
+            fs::create_dir_all(nvm.join("alias")).expect("nvm alias dir");
+            fs::write(nvm.join("alias/default"), "v22.22.3\n").expect("nvm default alias");
+            Some(nvm)
+        } else {
+            None
+        };
+        managers.push(ManagerFixture {
+            label,
+            home,
+            nvm_root,
+            node_bin,
+            cli_bin,
+            codex,
+            claude,
+        });
+    }
+
+    // 4. Exhaustive 5 x 3 x 5 = 75 Cartesian state-matrix assertions.
+    for (sidecar_label, app_exe, sidecar_valid) in sidecar_states {
+        for (host_label, host_bin, host_is_stale) in host_states {
+            for mgr in &managers {
+                let case = format!("{sidecar_label} x {host_label} x {}", mgr.label);
+                let search = runtime_search_path_for_bundled_app(
+                    app_exe,
+                    &shim_root,
+                    Some(mgr.home.clone().into_os_string()),
+                    Some(host_bin.as_os_str().to_os_string()),
+                    mgr.nvm_root.as_deref(),
+                    None,
+                );
+                let paths: Vec<PathBuf> = env::split_paths(&search).collect();
+
+                // Invariant 1: No duplicate PATH entries.
+                let mut unique = paths.clone();
+                unique.sort();
+                unique.dedup();
+                assert_eq!(unique.len(), paths.len(), "{case}: duplicate PATH entries");
+
+                // Invariant 2: Manager non-Node CLIs remain discoverable in every cell.
+                assert!(
+                    paths.contains(&mgr.cli_bin),
+                    "{case}: manager CLI dir missing from PATH"
+                );
+                assert!(
+                    paths.contains(&mgr.node_bin),
+                    "{case}: manager Node dir missing from PATH"
+                );
+                assert_eq!(
+                    resolve_executable_path("codex", Some(search.as_os_str())),
+                    Some(mgr.codex.clone()),
+                    "{case}: codex CLI must remain discoverable"
+                );
+                assert_eq!(
+                    resolve_executable_path("claude", Some(search.as_os_str())),
+                    Some(mgr.claude.clone()),
+                    "{case}: claude CLI must remain discoverable"
+                );
+
+                // Invariant 3: Valid bundled sidecar leads PATH[0]; invalid sidecars fall back
+                // cleanly to qualifying host/manager Node >= 24.21.0 without stale 22 shadowing.
+                let resolved_node = resolve_executable_path("node", Some(search.as_os_str()))
+                    .unwrap_or_else(|| panic!("{case}: PATH must resolve node"));
+                if sidecar_valid {
+                    assert!(
+                        paths[0].starts_with(&shim_root),
+                        "{case}: valid bundled sidecar must lead PATH[0]"
+                    );
+                    assert_eq!(
+                        resolved_node,
+                        paths[0].join("node"),
+                        "{case}: node must resolve to bundled sidecar at PATH[0]"
+                    );
+                    assert_eq!(
+                        fs::canonicalize(&resolved_node).expect("canonical bundled node"),
+                        canonical_valid_sidecar,
+                        "{case}: bundled node shim must target loopx-node"
+                    );
+                    assert_eq!(
+                        node_environment_in_path(Some(search.as_os_str())),
+                        (true, Some("24.23.0".to_string())),
+                        "{case}: diagnostics must report bundled sidecar 24.23.0"
+                    );
+                } else {
+                    assert!(
+                        !paths[0].starts_with(&shim_root),
+                        "{case}: invalid/missing sidecar must never prepend shim dir"
+                    );
+                    if host_is_stale {
+                        assert_ne!(
+                            resolved_node,
+                            stale_host_bin.join("node"),
+                            "{case}: stale host 22.22.3 must never shadow qualifying Node 24"
+                        );
+                    }
+                    let (ver, pre) = probe_node_executable_version(&resolved_node)
+                        .unwrap_or_else(|| panic!("{case}: resolved node version must parse"));
+                    assert!(
+                        is_supported_node_version(ver, pre),
+                        "{case}: fallback node {ver:?} must satisfy >= 24.21.0"
+                    );
+                }
+
+                // Invariant 4: Search path computation is strictly idempotent.
+                let again = runtime_search_path_for_bundled_app(
+                    app_exe,
+                    &shim_root,
+                    Some(mgr.home.clone().into_os_string()),
+                    Some(search.clone()),
+                    mgr.nvm_root.as_deref(),
+                    None,
+                );
+                assert_eq!(again, search, "{case}: search path must be idempotent");
+            }
+        }
+    }
 }
 
 #[test]

@@ -14,6 +14,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import ModuleType
+from typing import Self
 
 from loopx.control_plane.runtime.node_probe import (
     MINIMUM_NODE_VERSION_TEXT,
@@ -318,11 +319,437 @@ class NodeSidecarStagingTests(unittest.TestCase):
             f"v{sidecar.BUNDLED_NODE_VERSION}",
         )
 
+        # Ambient NODE_OPTIONS must not break version verification.
+        env_guard = self.root / "env-guard-node"
+        env_guard.write_text(
+            "#!/bin/sh\n"
+            'if [ -n "${NODE_OPTIONS:-}" ]; then echo "unexpected NODE_OPTIONS" >&2; exit 9; fi\n'
+            f"printf 'v{sidecar.BUNDLED_NODE_VERSION}\\n'\n",
+            encoding="utf-8",
+        )
+        env_guard.chmod(0o755)
+        prior_node_options = os.environ.get("NODE_OPTIONS")
+        os.environ["NODE_OPTIONS"] = "--invalid-ambient-flag"
+        try:
+            self.assertEqual(
+                sidecar.verify_staged_binary_version(env_guard),
+                f"v{sidecar.BUNDLED_NODE_VERSION}",
+            )
+        finally:
+            if prior_node_options is None:
+                os.environ.pop("NODE_OPTIONS", None)
+            else:
+                os.environ["NODE_OPTIONS"] = prior_node_options
+
         old = self.root / "old-node"
         old.write_text("#!/bin/sh\nprintf 'v22.22.3\\n'\n", encoding="utf-8")
         old.chmod(0o755)
         with self.assertRaisesRegex(sidecar.SidecarStagingError, "expected"):
             sidecar.verify_staged_binary_version(old)
+
+    def test_security_archive_traversal_duplicates_and_special_members_rejected(self) -> None:
+        linux_triple = "x86_64-unknown-linux-gnu"
+        linux_member = f"node-v{sidecar.BUNDLED_NODE_VERSION}-linux-x64/bin/node"
+        win_triple = "x86_64-pc-windows-msvc"
+        win_member = f"node-v{sidecar.BUNDLED_NODE_VERSION}-win-x64/node.exe"
+
+        # 1. Tar path traversal, absolute paths, backslashes, drive letters, and zip-slip siblings.
+        unsafe_tar_members = [
+            f"../../../{linux_member}",
+            f"../{linux_member}",
+            f"./../{linux_member}",
+            f"/{linux_member}",
+            f"//{linux_member}",
+            f"././{linux_member}",
+            f"node-v{sidecar.BUNDLED_NODE_VERSION}-linux-x64/bin/../bin/node",
+            f"node-v{sidecar.BUNDLED_NODE_VERSION}-linux-x64\\bin\\node",
+            "C:/node.exe",
+        ]
+        for idx, bad_name in enumerate(unsafe_tar_members):
+            with self.subTest(tar_unsafe=bad_name):
+                archive = self.root / f"unsafe-{idx}.tar.gz"
+                sha = _build_tar_archive(archive, "w:gz", bad_name, b"evil")
+                tmap = {
+                    linux_triple: sidecar.NodeSidecarTarget(
+                        linux_triple, archive.name, sha, linux_member, False
+                    )
+                }
+                with self.assertRaises(sidecar.SidecarStagingError):
+                    sidecar.stage_sidecar(
+                        self.root / f"stage-unsafe-tar-{idx}",
+                        target_triple=linux_triple,
+                        archive_override=archive,
+                        skip_exec_verify=True,
+                        targets=tmap,
+                    )
+
+        # Archive containing valid target PLUS an unrelated traversal sibling must still be rejected.
+        sibling_trav = self.root / "sibling-trav.tar.gz"
+        with tarfile.open(sibling_trav, "w:gz") as tf:
+            for name, body in ((linux_member, b"good"), ("../../escape.txt", b"escape")):
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(body))
+        sibling_sha = hashlib.sha256(sibling_trav.read_bytes()).hexdigest()
+        with self.assertRaises(sidecar.SidecarStagingError):
+            sidecar.stage_sidecar(
+                self.root / "stage-sibling-trav",
+                target_triple=linux_triple,
+                archive_override=sibling_trav,
+                skip_exec_verify=True,
+                targets={
+                    linux_triple: sidecar.NodeSidecarTarget(
+                        linux_triple, sibling_trav.name, sibling_sha, linux_member, False
+                    )
+                },
+            )
+
+        # Single explicit `./` root prefix in a clean tar archive remains accepted.
+        clean_dot_tar = self.root / "clean-dot.tar.gz"
+        with tarfile.open(clean_dot_tar, "w:gz") as tf:
+            root_dir = tarfile.TarInfo("./")
+            root_dir.type = tarfile.DIRTYPE
+            tf.addfile(root_dir)
+            node_info = tarfile.TarInfo(f"./{linux_member}")
+            node_info.size = 4
+            node_info.mode = 0o755
+            tf.addfile(node_info, io.BytesIO(b"node"))
+        clean_dot_sha = hashlib.sha256(clean_dot_tar.read_bytes()).hexdigest()
+        staged_dot = sidecar.stage_sidecar(
+            self.root / "stage-clean-dot",
+            target_triple=linux_triple,
+            archive_override=clean_dot_tar,
+            skip_exec_verify=True,
+            targets={
+                linux_triple: sidecar.NodeSidecarTarget(
+                    linux_triple, clean_dot_tar.name, clean_dot_sha, linux_member, False
+                )
+            },
+        )
+        self.assertEqual(staged_dot.read_bytes(), b"node")
+
+        # 2. Tar non-regular entries: hardlink, directory, FIFO.
+        for label, entry_type in (
+            ("hardlink", tarfile.LNKTYPE),
+            ("directory", tarfile.DIRTYPE),
+            ("fifo", tarfile.FIFOTYPE),
+        ):
+            with self.subTest(tar_non_regular=label):
+                archive = self.root / f"nonreg-{label}.tar.gz"
+                with tarfile.open(archive, "w:gz") as tf:
+                    info = tarfile.TarInfo(linux_member)
+                    info.type = entry_type
+                    if entry_type == tarfile.LNKTYPE:
+                        info.linkname = "/bin/sh"
+                    tf.addfile(info)
+                sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(sidecar.SidecarStagingError, "not a regular file"):
+                    sidecar.stage_sidecar(
+                        self.root / f"stage-tar-nonreg-{label}",
+                        target_triple=linux_triple,
+                        archive_override=archive,
+                        skip_exec_verify=True,
+                        targets={
+                            linux_triple: sidecar.NodeSidecarTarget(
+                                linux_triple, archive.name, sha, linux_member, False
+                            )
+                        },
+                    )
+
+        # 3. Tar duplicate member entries (same path or ./path + path) rejected.
+        dup_tar = self.root / "dup.tar.gz"
+        with tarfile.open(dup_tar, "w:gz") as tf:
+            for name, payload in ((linux_member, b"first"), (f"./{linux_member}", b"second")):
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+        dup_tar_sha = hashlib.sha256(dup_tar.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(sidecar.SidecarStagingError, "duplicate entries"):
+            sidecar.stage_sidecar(
+                self.root / "stage-dup-tar",
+                target_triple=linux_triple,
+                archive_override=dup_tar,
+                skip_exec_verify=True,
+                targets={
+                    linux_triple: sidecar.NodeSidecarTarget(
+                        linux_triple, dup_tar.name, dup_tar_sha, linux_member, False
+                    )
+                },
+            )
+
+        # 4. Zip traversal, special file types (FIFO/CHR/SOCK), and duplicate entries rejected.
+        for idx, bad_zip_name in enumerate(
+            (f"../{win_member}", f"/{win_member}", f"node-v{sidecar.BUNDLED_NODE_VERSION}-win-x64\\node.exe")
+        ):
+            with self.subTest(zip_unsafe=bad_zip_name):
+                zpath = self.root / f"unsafe-{idx}.zip"
+                zsha = _build_zip_archive(zpath, bad_zip_name, b"evil")
+                with self.assertRaises(sidecar.SidecarStagingError):
+                    sidecar.stage_sidecar(
+                        self.root / f"stage-unsafe-zip-{idx}",
+                        target_triple=win_triple,
+                        archive_override=zpath,
+                        skip_exec_verify=True,
+                        targets={
+                            win_triple: sidecar.NodeSidecarTarget(
+                                win_triple, zpath.name, zsha, win_member, True
+                            )
+                        },
+                    )
+
+        for label, mode_bits in (
+            ("fifo", stat.S_IFIFO),
+            ("chr", stat.S_IFCHR),
+            ("sock", stat.S_IFSOCK),
+        ):
+            with self.subTest(zip_non_regular=label):
+                zpath = self.root / f"nonreg-{label}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zi = zipfile.ZipInfo(win_member)
+                    zi.external_attr = (mode_bits | 0o644) << 16
+                    zf.writestr(zi, b"special")
+                zsha = hashlib.sha256(zpath.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(sidecar.SidecarStagingError, "not a regular file"):
+                    sidecar.stage_sidecar(
+                        self.root / f"stage-zip-nonreg-{label}",
+                        target_triple=win_triple,
+                        archive_override=zpath,
+                        skip_exec_verify=True,
+                        targets={
+                            win_triple: sidecar.NodeSidecarTarget(
+                                win_triple, zpath.name, zsha, win_member, True
+                            )
+                        },
+                    )
+
+        dup_zip = self.root / "dup.zip"
+        with zipfile.ZipFile(dup_zip, "w") as zf:
+            zf.writestr(zipfile.ZipInfo(win_member), b"first")
+            zf.writestr(zipfile.ZipInfo(f"./{win_member}"), b"second")
+        dup_zip_sha = hashlib.sha256(dup_zip.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(sidecar.SidecarStagingError, "duplicate entries"):
+            sidecar.stage_sidecar(
+                self.root / "stage-dup-zip",
+                target_triple=win_triple,
+                archive_override=dup_zip,
+                skip_exec_verify=True,
+                targets={
+                    win_triple: sidecar.NodeSidecarTarget(
+                        win_triple, dup_zip.name, dup_zip_sha, win_member, True
+                    )
+                },
+            )
+
+        # 5. Corrupt archive bytes (matching sha256) fail cleanly with SidecarStagingError.
+        corrupt_zip = self.root / "corrupt.zip"
+        corrupt_zip.write_bytes(b"not-a-valid-zip-stream")
+        corrupt_zip_sha = hashlib.sha256(corrupt_zip.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(sidecar.SidecarStagingError, "Corrupt ZIP"):
+            sidecar.stage_sidecar(
+                self.root / "stage-corrupt-zip",
+                target_triple=win_triple,
+                archive_override=corrupt_zip,
+                skip_exec_verify=True,
+                targets={
+                    win_triple: sidecar.NodeSidecarTarget(
+                        win_triple, corrupt_zip.name, corrupt_zip_sha, win_member, True
+                    )
+                },
+            )
+
+    def test_corrupt_manifest_symlinks_partial_download_and_cross_target_matrix(self) -> None:
+        from unittest import mock
+
+        linux_triple = "x86_64-unknown-linux-gnu"
+        linux_member = f"node-v{sidecar.BUNDLED_NODE_VERSION}-linux-x64/bin/node"
+        payload = b"clean-node-bytes"
+        archive = self.root / "clean.tar.gz"
+        sha = _build_tar_archive(archive, "w:gz", linux_member, payload)
+        tmap = {
+            linux_triple: sidecar.NodeSidecarTarget(
+                linux_triple, archive.name, sha, linux_member, False
+            )
+        }
+        stage_root = self.root / "manifest-matrix"
+        staged = sidecar.stage_sidecar(
+            stage_root,
+            target_triple=linux_triple,
+            archive_override=archive,
+            skip_exec_verify=True,
+            targets=tmap,
+        )
+        manifest_path = staged.parent / f"loopx-node-{linux_triple}.json"
+        valid_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        # Corrupt manifest mutations must all fail verify_only and self-heal on re-stage.
+        mutations: list[tuple[str, str]] = [
+            ("truncated_json", "{not-json"),
+            ("non_dict_json", "[]"),
+            ("wrong_schema", json.dumps({**valid_manifest, "schema_version": "v0"})),
+            ("wrong_node_version", json.dumps({**valid_manifest, "node_version": "22.22.3"})),
+            ("wrong_target", json.dumps({**valid_manifest, "target_triple": "aarch64-apple-darwin"})),
+            ("non_hex_sha", json.dumps({**valid_manifest, "binary_sha256": "z" * 64})),
+            ("short_sha", json.dumps({**valid_manifest, "binary_sha256": "abcd"})),
+        ]
+        for label, bad_text in mutations:
+            with self.subTest(manifest_mutation=label):
+                manifest_path.write_text(bad_text, encoding="utf-8")
+                with self.assertRaises(sidecar.SidecarStagingError):
+                    sidecar.stage_sidecar(
+                        stage_root,
+                        target_triple=linux_triple,
+                        verify_only=True,
+                        skip_exec_verify=True,
+                        targets=tmap,
+                    )
+                healed = sidecar.stage_sidecar(
+                    stage_root,
+                    target_triple=linux_triple,
+                    archive_override=archive,
+                    skip_exec_verify=True,
+                    targets=tmap,
+                )
+                self.assertEqual(healed.read_bytes(), payload)
+
+        # Symlinked staged binary or manifest must be rejected by verify_only (POSIX).
+        if os.name != "nt":
+            outside_bin = self.root / "outside-bin"
+            outside_bin.write_bytes(payload)
+            outside_bin.chmod(0o755)
+            staged.unlink()
+            staged.symlink_to(outside_bin)
+            with self.assertRaises(sidecar.SidecarStagingError):
+                sidecar.stage_sidecar(
+                    stage_root,
+                    target_triple=linux_triple,
+                    verify_only=True,
+                    skip_exec_verify=True,
+                    targets=tmap,
+                )
+            # Re-staging replaces the symlink with a regular executable file atomically.
+            restaged = sidecar.stage_sidecar(
+                stage_root,
+                target_triple=linux_triple,
+                archive_override=archive,
+                skip_exec_verify=True,
+                targets=tmap,
+            )
+            self.assertFalse(restaged.is_symlink())
+            self.assertNotEqual(restaged.lstat().st_mode & 0o111, 0)
+
+            # Non-executable staged binary fails verify_only on Unix.
+            restaged.chmod(0o644)
+            with self.assertRaises(sidecar.SidecarStagingError):
+                sidecar.stage_sidecar(
+                    stage_root,
+                    target_triple=linux_triple,
+                    verify_only=True,
+                    skip_exec_verify=True,
+                    targets=tmap,
+                )
+
+        # Partial download failure and SHA-256 mismatch leave zero temp/cached files behind.
+        cache_dir = self.root / "dl-cache"
+        spec = tmap[linux_triple]
+
+        class _FakeResponse:
+            def __init__(self, chunks: list[bytes], final_url: str, *, fail_midstream: bool = False) -> None:
+                self._chunks = list(chunks)
+                self._url = final_url
+                self._fail = fail_midstream
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def geturl(self) -> str:
+                return self._url
+
+            def read(self, _size: int = -1) -> bytes:
+                if self._chunks:
+                    return self._chunks.pop(0)
+                if self._fail:
+                    raise OSError("connection reset")
+                return b""
+
+        class _FakeOpener:
+            def __init__(self, resp: _FakeResponse) -> None:
+                self._resp = resp
+
+            def open(self, _req: object, timeout: float = 0) -> _FakeResponse:
+                return self._resp
+
+        with (
+            mock.patch.object(
+                sidecar.urllib.request,
+                "build_opener",
+                return_value=_FakeOpener(
+                    _FakeResponse([b"wrong-bytes"], "https://nodejs.org/dist/v24.23.0/clean.tar.gz")
+                ),
+            ),
+            self.assertRaisesRegex(sidecar.SidecarStagingError, "SHA-256 mismatch"),
+        ):
+            sidecar._download_verified_archive(spec, cache_dir)
+        self.assertEqual(list(cache_dir.iterdir()), [], "SHA mismatch must clean up partial temp file")
+
+        with (
+            mock.patch.object(
+                sidecar.urllib.request,
+                "build_opener",
+                return_value=_FakeOpener(
+                    _FakeResponse(
+                        [b"part1"],
+                        "https://nodejs.org/dist/v24.23.0/clean.tar.gz",
+                        fail_midstream=True,
+                    )
+                ),
+            ),
+            self.assertRaises(OSError),
+        ):
+            sidecar._download_verified_archive(spec, cache_dir)
+        self.assertEqual(list(cache_dir.iterdir()), [], "mid-stream error must clean up partial temp file")
+
+        # HTTPS -> HTTP redirect downgrade must be refused.
+        handler = sidecar._HttpsOnlyRedirectHandler()
+        req = sidecar.urllib.request.Request("https://nodejs.org/dist/v24.23.0/clean.tar.gz")
+        with self.assertRaisesRegex(sidecar.SidecarStagingError, "non-HTTPS"):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://evil.invalid/node.tar.gz")
+
+        # Cross-target staging (target != host) skips native --version execution automatically.
+        cross_triple = (
+            "aarch64-pc-windows-msvc"
+            if sidecar.detect_host_target(env={}) != "aarch64-pc-windows-msvc"
+            else "aarch64-apple-darwin"
+        )
+        cross_is_win = cross_triple.endswith("windows-msvc")
+        cross_archive = self.root / ("cross.zip" if cross_is_win else "cross.tar.gz")
+        cross_member = (
+            f"node-v{sidecar.BUNDLED_NODE_VERSION}-win-arm64/node.exe"
+            if cross_is_win
+            else f"node-v{sidecar.BUNDLED_NODE_VERSION}-darwin-arm64/bin/node"
+        )
+        cross_sha = (
+            _build_zip_archive(cross_archive, cross_member, b"not-host-executable-binary")
+            if cross_is_win
+            else _build_tar_archive(cross_archive, "w:gz", cross_member, b"not-host-executable-binary")
+        )
+        cross_staged = sidecar.stage_sidecar(
+            self.root / "stage-cross",
+            target_triple=cross_triple,
+            archive_override=cross_archive,
+            skip_exec_verify=False,
+            targets={
+                cross_triple: sidecar.NodeSidecarTarget(
+                    cross_triple, cross_archive.name, cross_sha, cross_member, cross_is_win
+                )
+            },
+        )
+        self.assertEqual(cross_staged.name.endswith(".exe"), cross_is_win)
+        self.assertEqual(cross_staged.read_bytes(), b"not-host-executable-binary")
 
 
 class DesktopBundlingContractTests(unittest.TestCase):

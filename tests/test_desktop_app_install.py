@@ -3,16 +3,16 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import plistlib
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import desktop_app_install as installer  # noqa: E402
+from scripts import desktop_app_install as installer
 
 
 def _make_fake_desktop_dir(tmp_path: Path) -> Path:
@@ -32,11 +32,38 @@ def _make_fake_desktop_dir(tmp_path: Path) -> Path:
 
 def test_source_fingerprint_ignores_target_and_detects_source_edits(tmp_path: Path):
     desktop = _make_fake_desktop_dir(tmp_path)
+    (desktop / "src-tauri" / "binaries").mkdir(parents=True)
+    (desktop / "src-tauri" / "binaries" / "loopx-node-aarch64-apple-darwin").write_bytes(b"sidecar")
     fp1 = installer.source_fingerprint(desktop)
     (desktop / "src-tauri" / "target" / "ignored.bin").write_bytes(b"changed")
+    (desktop / "src-tauri" / "binaries" / "loopx-node-aarch64-apple-darwin").write_bytes(b"changed-sidecar")
     assert installer.source_fingerprint(desktop) == fp1
     (desktop / "src-tauri" / "src" / "lib.rs").write_text("pub fn run() { /* changed */ }\n", encoding="utf-8")
     assert installer.source_fingerprint(desktop) != fp1
+
+
+def test_build_release_binary_clears_bundled_resources_and_external_bin_for_thin_install(
+    tmp_path: Path, monkeypatch
+):
+    desktop = _make_fake_desktop_dir(tmp_path)
+    target_dir = tmp_path / "cargo-target"
+    captured_env: dict[str, str] = {}
+
+    def fake_run(cmd, *, cwd, env, check):
+        captured_env.update(env)
+        out = target_dir / "release" / installer.EXECUTABLE_NAME
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"binary")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/cargo" if name == "cargo" else None)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    built = installer.build_release_binary(desktop, target_dir)
+    assert built == target_dir / "release" / installer.EXECUTABLE_NAME
+    tauri_cfg = json.loads(captured_env["TAURI_CONFIG"])
+    assert tauri_cfg["bundle"]["resources"] == []
+    assert tauri_cfg["bundle"]["externalBin"] == []
 
 
 def test_install_desktop_app_stages_bundle_and_reuses_matching_fingerprint(tmp_path: Path):

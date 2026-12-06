@@ -35,16 +35,28 @@ HOST_PERMISSION_RECOMMENDATION = (
     "local runtime access; do not enable optional capabilities, replace "
     "authority or spend until the guard succeeds"
 )
-_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.*?))?(?:\+.*)?$")
+_VERSION_RE = re.compile(
+    r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
+    re.ASCII,
+)
+
+
+def _parse_node_version(version_text: str) -> tuple[tuple[int, int, int], str | None] | None:
+    match = _VERSION_RE.fullmatch(version_text.strip())
+    if match is None:
+        return None
+    version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return version, match.group(4)
 
 
 def is_supported_node_version(version_text: str) -> bool:
     """Return whether a version string satisfies ``MINIMUM_NODE_VERSION`` under SemVer precedence."""
-    match = _VERSION_RE.fullmatch(version_text.strip())
-    if match is None:
+    parsed = _parse_node_version(version_text)
+    if parsed is None:
         return False
-    version = tuple(int(part) for part in match.groups()[:3])
-    prerelease = match.group(4)
+    version, prerelease = parsed
     return not (
         version < MINIMUM_NODE_VERSION
         or (version == MINIMUM_NODE_VERSION and prerelease is not None)
@@ -67,8 +79,10 @@ class NodeProbeOutcome(StrEnum):
 _FAILURES = {
     NodeProbeOutcome.MISSING: (
         "node_unavailable",
-        f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
-        "or in the current Python environment's scripts directory",
+        (
+            f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer on PATH "
+            "or in the current Python environment's scripts directory"
+        ),
     ),
     NodeProbeOutcome.UNSUPPORTED: (
         "node_unavailable", f"LoopX Effect runtime requires Node.js {MINIMUM_NODE_VERSION_TEXT} or newer",
@@ -175,11 +189,10 @@ def probe_node(*, timeout: float = STARTUP_READY_TIMEOUT_SECONDS) -> NodeProbe:
         return NodeProbe(NodeProbeOutcome.LAUNCH_FAILED, executable)
     if completed.returncode != 0:
         return NodeProbe(NodeProbeOutcome.EXIT_FAILED, executable)
-    match = _VERSION_RE.fullmatch(completed.stdout.strip())
-    if match is None:
+    parsed = _parse_node_version(completed.stdout)
+    if parsed is None:
         return NodeProbe(NodeProbeOutcome.INVALID_VERSION, executable)
-    version = tuple(int(part) for part in match.groups()[:3])
-    prerelease = match.group(4)
+    version, prerelease = parsed
     below_minimum = version < MINIMUM_NODE_VERSION or (
         version == MINIMUM_NODE_VERSION and prerelease is not None
     )

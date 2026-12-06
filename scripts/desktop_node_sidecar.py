@@ -175,6 +175,42 @@ def _validate_https_url(url: str) -> None:
         )
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects that downgrade or escape HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _canonical_archive_member_path(raw_name: str, *, archive_name: str) -> str:
+    """Validate that an archive member uses a safe relative POSIX path."""
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise SidecarStagingError(
+            f"Archive {archive_name} contains unsafe member path {raw_name!r}"
+        )
+    if raw_name in {".", "./"}:
+        return ""
+    if raw_name.startswith("/"):
+        raise SidecarStagingError(
+            f"Archive {archive_name} contains absolute member path {raw_name!r}"
+        )
+    # Only strip a single explicit `./` root prefix (never `lstrip("./")`,
+    # which would silently collapse `../` traversal or leading slashes).
+    trimmed = raw_name.removeprefix("./").removesuffix("/")
+    if not trimmed:
+        raise SidecarStagingError(
+            f"Archive {archive_name} contains unsafe member path {raw_name!r}"
+        )
+    parts = trimmed.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or ":" in parts[0]:
+        raise SidecarStagingError(
+            f"Archive {archive_name} contains unsafe member path {raw_name!r}"
+        )
+    return "/".join(parts)
+
+
 def _download_verified_archive(
     spec: NodeSidecarTarget,
     cache_dir: Path,
@@ -183,6 +219,8 @@ def _download_verified_archive(
 ) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = cache_dir / spec.archive_name
+    if cached.is_symlink():
+        raise SidecarStagingError(f"Refusing symlink in Node sidecar cache: {cached}")
     if cached.is_file() and sha256_file(cached) == spec.archive_sha256:
         return cached
 
@@ -193,14 +231,15 @@ def _download_verified_archive(
     tmp_path = Path(raw_tmp)
     try:
         hasher = hashlib.sha256()
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": "loopx-desktop-node-sidecar/1"},
-        )
-        with (
-            os.fdopen(fd, "wb") as output,
-            urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response,
-        ):
+        with os.fdopen(fd, "wb") as output:
+            fd = -1
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "loopx-desktop-node-sidecar/1"},
+            )
+            opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+            with opener.open(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+                _validate_https_url(response.geturl())
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
@@ -215,6 +254,8 @@ def _download_verified_archive(
             )
         tmp_path.replace(cached)
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         tmp_path.unlink(missing_ok=True)
         raise
     return cached
@@ -228,54 +269,84 @@ def _extract_node_binary(
     """Safely extract only the exact Node binary member and return its SHA-256."""
     hasher = hashlib.sha256()
     if spec.archive_name.endswith(".zip"):
-        with zipfile.ZipFile(archive, "r") as zf:
-            try:
-                info = zf.getinfo(spec.member_relpath)
-            except KeyError as exc:
-                raise SidecarStagingError(
-                    f"Archive {archive.name} missing expected binary {spec.member_relpath!r}"
-                ) from exc
-            mode = (info.external_attr >> 16) & 0o170000
-            if info.is_dir() or mode == stat.S_IFLNK:
-                raise SidecarStagingError(
-                    f"Archive entry {spec.member_relpath!r} is not a regular file"
-                )
-            with zf.open(info, "r") as source, destination_file.open("wb") as target:
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    target.write(chunk)
+        try:
+            with zipfile.ZipFile(archive, "r") as zf:
+                zip_matches: list[zipfile.ZipInfo] = []
+                for entry in zf.infolist():
+                    normalized = _canonical_archive_member_path(
+                        entry.filename, archive_name=archive.name
+                    )
+                    if normalized == spec.member_relpath:
+                        zip_matches.append(entry)
+                if not zip_matches:
+                    raise SidecarStagingError(
+                        f"Archive {archive.name} missing expected binary {spec.member_relpath!r}"
+                    )
+                if len(zip_matches) > 1:
+                    raise SidecarStagingError(
+                        f"Archive {archive.name} contains duplicate entries for {spec.member_relpath!r}"
+                    )
+                info = zip_matches[0]
+                mode = (info.external_attr >> 16) & 0o170000
+                if info.is_dir() or mode not in (0, stat.S_IFREG):
+                    raise SidecarStagingError(
+                        f"Archive entry {spec.member_relpath!r} is not a regular file"
+                    )
+                with zf.open(info, "r") as source, destination_file.open("wb") as target:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        target.write(chunk)
+        except zipfile.BadZipFile as exc:
+            raise SidecarStagingError(
+                f"Corrupt ZIP archive {archive.name}: {exc}"
+            ) from exc
     elif spec.archive_name.endswith((".tar.gz", ".tar.xz")):
-        with tarfile.open(archive, "r:*") as tf:
-            matched: tarfile.TarInfo | None = None
-            for member in tf.getmembers():
-                normalized = member.name.lstrip("./")
-                if normalized == spec.member_relpath:
-                    matched = member
-                    break
-            if matched is None:
-                raise SidecarStagingError(
-                    f"Archive {archive.name} missing expected binary {spec.member_relpath!r}"
-                )
-            if not matched.isfile():
-                raise SidecarStagingError(
-                    f"Archive entry {spec.member_relpath!r} is not a regular file "
-                    f"(type={matched.type!r})"
-                )
-            extracted = tf.extractfile(matched)
-            if extracted is None:
-                raise SidecarStagingError(
-                    f"Unable to read {spec.member_relpath!r} from {archive.name}"
-                )
-            with extracted as source, destination_file.open("wb") as target:
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    target.write(chunk)
+        try:
+            with tarfile.open(archive, "r:*") as tf:
+                tar_matches: list[tarfile.TarInfo] = []
+                for member in tf.getmembers():
+                    normalized = _canonical_archive_member_path(
+                        member.name, archive_name=archive.name
+                    )
+                    if normalized == spec.member_relpath:
+                        tar_matches.append(member)
+                if not tar_matches:
+                    raise SidecarStagingError(
+                        f"Archive {archive.name} missing expected binary {spec.member_relpath!r}"
+                    )
+                if len(tar_matches) > 1:
+                    raise SidecarStagingError(
+                        f"Archive {archive.name} contains duplicate entries for {spec.member_relpath!r}"
+                    )
+                matched = tar_matches[0]
+                if (
+                    matched.issym()
+                    or matched.islnk()
+                    or matched.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                ):
+                    raise SidecarStagingError(
+                        f"Archive entry {spec.member_relpath!r} is not a regular file "
+                        f"(type={matched.type!r})"
+                    )
+                extracted = tf.extractfile(matched)
+                if extracted is None:
+                    raise SidecarStagingError(
+                        f"Unable to read {spec.member_relpath!r} from {archive.name}"
+                    )
+                with extracted as source, destination_file.open("wb") as target:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        target.write(chunk)
+        except (tarfile.TarError, EOFError) as exc:
+            raise SidecarStagingError(
+                f"Corrupt tar archive {archive.name}: {exc}"
+            ) from exc
     else:
         raise SidecarStagingError(f"Unsupported archive format: {spec.archive_name!r}")
 
@@ -292,6 +363,8 @@ def _extract_node_binary(
 
 def verify_staged_binary_version(binary_path: Path, expected_version: str = BUNDLED_NODE_VERSION) -> str:
     """Execute ``<binary> --version`` and require exact pinned version & floor compliance."""
+    env = os.environ.copy()
+    env.pop("NODE_OPTIONS", None)
     try:
         completed = subprocess.run(
             [str(binary_path), "--version"],
@@ -301,6 +374,7 @@ def verify_staged_binary_version(binary_path: Path, expected_version: str = BUND
             encoding="utf-8",
             errors="replace",
             timeout=VERSION_CHECK_TIMEOUT_SECONDS,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise SidecarStagingError(
@@ -330,7 +404,12 @@ def _manifest_matches_staged(
     manifest_path: Path,
     spec: NodeSidecarTarget,
 ) -> bool:
-    if not binary_path.is_file() or not manifest_path.is_file():
+    if (
+        binary_path.is_symlink()
+        or manifest_path.is_symlink()
+        or not binary_path.is_file()
+        or not manifest_path.is_file()
+    ):
         return False
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -351,11 +430,15 @@ def _manifest_matches_staged(
         if manifest.get(key) != expected:
             return False
     binary_sha = manifest.get("binary_sha256")
-    if not isinstance(binary_sha, str) or len(binary_sha) != 64:
+    if (
+        not isinstance(binary_sha, str)
+        or len(binary_sha) != 64
+        or any(ch not in "0123456789abcdef" for ch in binary_sha)
+    ):
         return False
     if sha256_file(binary_path) != binary_sha:
         return False
-    return spec.is_windows or os.name == "nt" or (binary_path.stat().st_mode & 0o111) != 0
+    return spec.is_windows or os.name == "nt" or (binary_path.lstat().st_mode & 0o111) != 0
 
 
 def stage_sidecar(
