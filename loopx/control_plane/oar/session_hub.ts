@@ -198,6 +198,16 @@ interface ManagedSessionEntry {
   readonly persistence: PersistenceHealth;
 }
 
+// --- Upstream-pending OAR compatibility shims (quarantined for removal) ---
+
+/**
+ * Upstream-pending shim: per-request `maxTokens` Cordis patch overlay for DSH.
+ *
+ * Removal trigger: delete `DshMaxTokensOverlay`, `prepareDshMaxTokensOverlay`,
+ * `verifyDshMaxTokensOverlayApplied`, and `dshRequestBudgetError` once
+ * `@botiverse/oar` publishes native per-session `maxTokens` support on `dshRuntime`
+ * (tracked in `botiverse/oar#1341`).
+ */
 interface DshMaxTokensOverlay {
   readonly wrapperCommand: string;
   readonly appliedPath: string;
@@ -257,8 +267,6 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
     );
     const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
     if (process.platform === "win32") {
-      const cmdEscapedReal = command.replaceAll('"', '""');
-      const cmdEscapedPatch = patchPath.replaceAll('"', '""');
       const helperPath = path.join(dir, "dsh-wrapper.mjs");
       writeFileSync(
         helperPath,
@@ -274,8 +282,6 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
         ].join("\n"),
         { mode: 0o600 },
       );
-      void cmdEscapedReal;
-      void cmdEscapedPatch;
       writeFileSync(
         wrapperPath,
         `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
@@ -300,6 +306,21 @@ function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxT
   } catch (error) {
     cleanup();
     throw error;
+  }
+}
+
+function verifyDshMaxTokensOverlayApplied(
+  overlay: DshMaxTokensOverlay,
+  expectedMaxTokens: number,
+): void {
+  const applied =
+    existsSync(overlay.appliedPath) &&
+    readFileSync(overlay.appliedPath, "utf8").trim() === String(expectedMaxTokens);
+  if (!applied) {
+    throw new EffectRuntimeRequestError(
+      "DSH runtime did not apply the requested per-request maxTokens limit",
+      "oar_dsh_output_token_limit_unsupported",
+    );
   }
 }
 
@@ -699,6 +720,15 @@ function extractAcpHandshakeMetadata(records: readonly RawEvent[]): {
   return { configOptions, models, agentCapabilities };
 }
 
+/**
+ * Upstream-pending shim: verify native sandbox readback on Codex resume/fork.
+ *
+ * Removal trigger: for ordinary `read_only` / `workspace_write` sessions, once
+ * `@botiverse/oar` publishes `#1337` (per-session `options.env.OAR_CODEX_SANDBOX`)
+ * to npm and `session_policy.ts` stops using `nativePermissions: "inherit"`,
+ * OAR forwards `sandbox` directly on `thread/resume` and `thread/fork`; retain
+ * readback confirmation only for `writeDirectory` custom profiles.
+ */
 function assertCodexResumePermissions(params: OpenOarSessionParams, session: Session): void {
   if (params.resume === undefined
     || params.permissionMode === "inherit"
@@ -773,7 +803,15 @@ function serializeLiveEvent(event: Event): Record<string, unknown> {
   return { ...(event as unknown as Record<string, unknown>) };
 }
 
-/** Codex may identify commentary only on completion, after sending unphased deltas. */
+/**
+ * Upstream-pending shim: extract Codex `final_answer` phase text while ignoring
+ * `commentary` items that Codex may label only on `item/completed` after sending
+ * unphased deltas.
+ *
+ * Removal trigger: delete `completedCodexChatAnswer` and the `codexChatAnswer`
+ * wire flag once `@botiverse/oar` publishes `PromptRun.textParts` / phase-aware
+ * Codex text observation natively (tracked in `botiverse/oar#1342`).
+ */
 function completedCodexChatAnswer(record: RawEvent, rootId: string, previous: string | undefined): string | undefined {
   if (record.kind !== "frame" || record.sessionId !== rootId || record.agentPath.length ||
       record.body.type !== "item/completed" || !isPlainRecord(record.body.native)) return previous;
@@ -1125,16 +1163,8 @@ export class OarSessionHub {
         throw new EffectRuntimeRequestError("OAR did not resume the archived native session", "oar_session_exists");
       }
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
-      if (dshBudgetOverlay !== null) {
-        const applied =
-          existsSync(dshBudgetOverlay.appliedPath) &&
-          readFileSync(dshBudgetOverlay.appliedPath, "utf8").trim() === String(params.maxTokens);
-        if (!applied) {
-          throw new EffectRuntimeRequestError(
-            "DSH runtime did not apply the requested per-request maxTokens limit",
-            "oar_dsh_output_token_limit_unsupported",
-          );
-        }
+      if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {
+        verifyDshMaxTokensOverlayApplied(dshBudgetOverlay, params.maxTokens);
       }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
