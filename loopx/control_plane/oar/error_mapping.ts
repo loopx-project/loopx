@@ -1,0 +1,179 @@
+/**
+ * Canonical OAR error & failure taxonomy adapter for LoopX.
+ *
+ * Replaces duplicated vendor-specific regex/status failure classifiers across
+ * Python host adapters (`hosts/dsh/host_failure_map.py`, `codex_cli.py`) with
+ * one typed mapping over OAR's structured `FailureClass`, `failureAdvice`, and
+ * typed session errors (`SessionNotFoundError`, `SessionUnavailableError`,
+ * `ResumeCwdError`, `UnsupportedOptionError`, `RuntimeFailureError`,
+ * `ModelConfirmationError`).
+ */
+import { failureAdvice, type FailureAdvice } from "@botiverse/oar/observe";
+import type { FailureClass, TurnOutcome } from "@botiverse/oar";
+
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+
+export type LoopxHostFailureKind =
+  | "auth_failed"
+  | "quota_exhausted"
+  | "rate_limited"
+  | "provider_capacity"
+  | "provider_overloaded"
+  | "contract_rejected"
+  | "transport_lost"
+  | "executor_timeout"
+  | "output_budget_exhausted"
+  | "session_missing"
+  | "unknown";
+
+export type LoopxRecoveryKind = "resume_session" | "invalidate_session" | null;
+
+export interface LoopxMappedOarFailure {
+  readonly failure_class: FailureClass;
+  readonly failure_kind: LoopxHostFailureKind;
+  readonly retryable: boolean;
+  readonly session_invalidated: boolean;
+  readonly recovery_kind: LoopxRecoveryKind;
+  readonly reason: string;
+  readonly status: number | null;
+  readonly resets_at: string | null;
+  readonly rate_limit_type: string | null;
+  readonly credential_problem: string | null;
+  readonly advice: FailureAdvice;
+}
+
+const FAILURE_CLASS_TO_LOOPX_KIND: Readonly<Record<FailureClass, LoopxHostFailureKind>> = {
+  auth: "auth_failed",
+  quota: "quota_exhausted",
+  billing: "quota_exhausted",
+  rate_limited: "rate_limited",
+  overloaded: "provider_overloaded",
+  provider: "provider_overloaded",
+  model_unavailable: "contract_rejected",
+  input_too_large: "contract_rejected",
+  model_refused: "contract_rejected",
+  invalid_request: "contract_rejected",
+  output_schema: "contract_rejected",
+  limit_reached: "output_budget_exhausted",
+  runtime_exited: "transport_lost",
+  unknown: "unknown",
+};
+
+const RESUMABLE_FAILURE_CLASSES = new Set<FailureClass>([
+  "rate_limited",
+  "overloaded",
+  "provider",
+]);
+
+const INVALIDATING_FAILURE_CLASSES = new Set<FailureClass>([
+  "model_unavailable",
+  "output_schema",
+]);
+
+export function mapOarFailureClassToLoopxKind(failureClass: FailureClass): LoopxHostFailureKind {
+  return FAILURE_CLASS_TO_LOOPX_KIND[failureClass] ?? "unknown";
+}
+
+export function mapOarTurnOutcomeToLoopxFailure(
+  outcome: TurnOutcome,
+): LoopxMappedOarFailure | null {
+  if (outcome.kind !== "failed") return null;
+  const failureClass: FailureClass = outcome.failure;
+  const advice = failureAdvice(failureClass);
+  const failureKind = mapOarFailureClassToLoopxKind(failureClass);
+  const sessionInvalidated = INVALIDATING_FAILURE_CLASSES.has(failureClass);
+  const recoveryKind: LoopxRecoveryKind = sessionInvalidated
+    ? "invalidate_session"
+    : RESUMABLE_FAILURE_CLASSES.has(failureClass)
+      ? "resume_session"
+      : null;
+
+  const status = "status" in outcome && typeof outcome.status === "number"
+    ? outcome.status
+    : null;
+  const resetsAt = "resetsAt" in outcome && typeof outcome.resetsAt === "string"
+    ? outcome.resetsAt
+    : null;
+  const rateLimitType = "rateLimitType" in outcome && typeof outcome.rateLimitType === "string"
+    ? outcome.rateLimitType
+    : null;
+  const credentialProblem = "credential" in outcome && typeof outcome.credential === "string"
+    ? outcome.credential
+    : null;
+
+  return {
+    failure_class: failureClass,
+    failure_kind: failureKind,
+    retryable: advice.retry !== "no",
+    session_invalidated: sessionInvalidated,
+    recovery_kind: recoveryKind,
+    reason: typeof outcome.reason === "string" ? outcome.reason : "",
+    status,
+    resets_at: resetsAt,
+    rate_limit_type: rateLimitType,
+    credential_problem: credentialProblem,
+    advice,
+  };
+}
+
+/**
+ * Convert typed OAR session/runtime exceptions into structured
+ * `EffectRuntimeRequestError` codes so Python callers never parse vendor error
+ * messages to distinguish missing sessions, occupied sessions, cwd mismatch, or
+ * unsupported options.
+ */
+export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
+  if (error instanceof EffectRuntimeRequestError) {
+    return error;
+  }
+  const err = error instanceof Error ? error : new Error(String(error));
+  const name = err.name;
+  const record = err as unknown as Record<string, unknown>;
+
+  if (name === "SessionNotFoundError") {
+    return new EffectRuntimeRequestError(
+      err.message || "OAR session not found",
+      "oar_session_not_found",
+    );
+  }
+  if (name === "SessionUnavailableError") {
+    const reason = typeof record.reason === "string" ? record.reason : "unavailable";
+    return new EffectRuntimeRequestError(
+      err.message || `OAR session unavailable (${reason})`,
+      reason === "in_use"
+        ? "oar_session_in_use"
+        : reason === "archived"
+          ? "oar_session_archived"
+          : "oar_session_unavailable",
+    );
+  }
+  if (name === "ResumeCwdError") {
+    return new EffectRuntimeRequestError(
+      err.message || "OAR resume cwd does not match saved session",
+      "oar_resume_cwd_mismatch",
+    );
+  }
+  if (name === "UnsupportedOptionError") {
+    const option = typeof record.option === "string" ? record.option : "unknown";
+    return new EffectRuntimeRequestError(
+      err.message || `OAR runtime refused option '${option}'`,
+      "oar_unsupported_session_option",
+    );
+  }
+  if (name === "ModelConfirmationError") {
+    return new EffectRuntimeRequestError(
+      err.message || "OAR runtime did not confirm requested model",
+      "oar_model_confirmation_failed",
+    );
+  }
+  if (name === "RuntimeFailureError") {
+    return new EffectRuntimeRequestError(
+      err.message || "OAR runtime failure",
+      "oar_runtime_failure",
+    );
+  }
+  return new EffectRuntimeRequestError(
+    err.message || "OAR session host operation failed",
+    "oar_host_error",
+  );
+}

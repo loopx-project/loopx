@@ -63,6 +63,8 @@ def main() -> None:
                 "examples",
                 "README.md",
                 "pyproject.toml",
+                "package.json",
+                "package-lock.json",
                 "LICENSE",
             ):
                 add_tree(tar, REPO_ROOT, name)

@@ -13,7 +13,7 @@ Already use Codex `/goal`? See [what to evaluate with LoopX](#when-to-use-loopx)
 before adding it to a longer job.
 
 You need Python 3.11+ for the exercise. To use LoopX, also install Node.js
-22.22.3+ (24 LTS recommended), LoopX, and an agent host you already use. The
+24.21.0+ (24 LTS), LoopX, and an agent host you already use. The
 tests themselves need no third-party packages or model access.
 
 ## 1. Prepare a small, disposable project

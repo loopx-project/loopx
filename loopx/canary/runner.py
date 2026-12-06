@@ -60,6 +60,10 @@ SERIAL_SMOKE_SCRIPTS = {
         "creates a temporary git repository and can race host git cleanup when "
         "run beside other git-heavy smokes"
     ),
+    "control-plane-integrated-canary-smoke.py": (
+        "enforces a strict <= 60s wall-clock latency budget across real File+SQLite "
+        "loops and false-fails under parallel CPU contention"
+    ),
 }
 PYTHON_BINARIES = {"python", "python3"}
 NODE_BINARIES = {"node"}
