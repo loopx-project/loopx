@@ -56,6 +56,10 @@ flowchart TD
 生命周期 IO 留给 [Codex adapter](../../loopx/control_plane/turn_driver/codex_context.py)。
 一次共享准备调用，不证明所有最终消费者已经迁移。
 
+Codex 分阶段重规划的首读可以附带 `/scheduler_hint/app_automation/host_action`。
+当前捕获明确给出 `none` 时，Host 可直接进入原重规划评审，省去单独读取调度详情。
+字段缺失时，从同一捕获读取调度详情，并按其中的确认、更新或失败动作处理。
+
 ### 三种复用分别看
 
 | 机制 | 复用什么 | 不证明什么 |
