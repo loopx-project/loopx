@@ -246,7 +246,7 @@ export interface StewardSupervisionOptions {
   intervalMs?: number;
   /**
    * Optional static override for automatic supervision:
-   * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `false`).
+   * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `true`).
    * - `false`: hard-disabled; neither periodic ticks nor explicit HTTP ticks may execute automatic effects.
    * - `true`: enabled by default unless `generalSettings().supervisionEnabled` is explicitly set to `false`.
    */
@@ -878,7 +878,8 @@ export class StewardSupervisionService {
   }
 
   /**
-   * Effective supervision switch, wired to Workbench's `general.settings` owner (default OFF).
+   * Effective supervision switch, wired to Workbench's `general.settings` owner (default ON).
+   * Explicit constructor `enabled: false` hard-disables supervision for isolated tests.
    * Re-evaluated live before every automatic effect and on status readback.
    */
   isEnabled(): boolean {
@@ -888,7 +889,7 @@ export class StewardSupervisionService {
     if (stored && typeof stored.supervisionEnabled === 'boolean') {
       return stored.supervisionEnabled;
     }
-    return this.explicitEnabled === true;
+    return true;
   }
 
   /** Synchronize the periodic timer with the current live `isEnabled()` setting. */
@@ -983,6 +984,13 @@ export class StewardSupervisionService {
         granted_at TEXT NOT NULL,
         revoked_at TEXT,
         revoked_reason TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_loop_supervision_policy (
+        scope_key TEXT PRIMARY KEY,
+        auto_grant INTEGER NOT NULL DEFAULT 1,
+        paused_reason TEXT,
         updated_at TEXT NOT NULL
       );
     `);
@@ -1246,6 +1254,95 @@ export class StewardSupervisionService {
     return this.getTaskGrant(task.id)!;
   }
 
+  private loopPolicyKey(scope: { goalId?: string | null; parentThreadId?: string | null }): string | null {
+    const goalId = scope.goalId?.trim();
+    if (goalId) return `goal:${goalId}`;
+    const parentThreadId = scope.parentThreadId?.trim();
+    if (parentThreadId) {
+      try {
+        const resolved = this.opts.dispatch.resolveMainScope({ parentThreadId });
+        if (resolved.goalId) return `goal:${resolved.goalId}`;
+      } catch {
+        // Fallback to thread-scoped key if thread/binding lookup is unavailable.
+      }
+      return `thread:${parentThreadId}`;
+    }
+    return null;
+  }
+
+  /** True when the owner explicitly paused/revoked automatic supervision for this loop. */
+  isLoopAutoSupervisionPaused(scope: { goalId?: string | null; parentThreadId?: string | null }): boolean {
+    const key = this.loopPolicyKey(scope);
+    if (!key) return false;
+    const row = this.opts.store.db
+      .prepare(`SELECT auto_grant FROM steward_loop_supervision_policy WHERE scope_key = ?`)
+      .get(key) as { auto_grant: number } | undefined;
+    return row?.auto_grant === 0;
+  }
+
+  /** Persist per-loop opt-out (`enabled: false`) or resume (`enabled: true`) for automatic dispatch grants. */
+  setLoopAutoSupervision(opts: {
+    goalId?: string | null;
+    parentThreadId?: string | null;
+    enabled: boolean;
+    reason?: string;
+  }): { scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string } {
+    const resolved = this.opts.dispatch.resolveMainScope({
+      goalId: opts.goalId,
+      parentThreadId: opts.parentThreadId,
+    });
+    const scopeKey = this.loopPolicyKey(resolved);
+    if (!scopeKey) throw new HttpError(400, 'loop_scope_required');
+    const nowIso = new Date(this.now()).toISOString();
+    const pausedReason = opts.enabled ? null : (opts.reason?.trim() || 'paused_by_owner');
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           auto_grant = excluded.auto_grant,
+           paused_reason = excluded.paused_reason,
+           updated_at = excluded.updated_at`,
+      )
+      .run(scopeKey, opts.enabled ? 1 : 0, pausedReason, nowIso);
+    this.logEvent(
+      opts.enabled ? 'loop_supervision_resumed' : 'loop_supervision_paused',
+      opts.enabled
+        ? `Resumed automatic loop supervision (${scopeKey})`
+        : `Paused automatic loop supervision (${scopeKey}, ${pausedReason})`,
+      { threadId: resolved.parentThreadId },
+    );
+    return { scopeKey, enabled: opts.enabled, pausedReason, updatedAt: nowIso };
+  }
+
+  /**
+   * Automatically grant safe supervision actions for a newly dispatched `loop` (`main_conversation`)
+   * child task when global supervision is enabled and the owner has not paused/revoked this loop.
+   * Respects readonly boundaries and never auto-grants approval-gated (`awaiting_approval`) tasks.
+   */
+  autoGrantLoopTaskIfEligible(task: StewardTaskRecord): StewardSupervisionGrant | null {
+    if (task.returnRoute?.channel !== 'main_conversation') return null;
+    if (!this.isEnabled()) return null;
+    if (task.supervisionFenced || task.promotedGoalId !== null) return null;
+    if (task.status !== 'running' && task.status !== 'queued_workspace') return null;
+    const scope = {
+      goalId: task.returnRoute.goalId ?? null,
+      parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+    };
+    if (this.isLoopAutoSupervisionPaused(scope)) return null;
+    if (this.getTaskGrant(task.id)) return null;
+    const scopeCwd = canonicalDir(task.resolvedCwd);
+    if (!isWithinWorkdirs(scopeCwd, this.opts.manager.allowedWorkdirs)) return null;
+    const actions: StewardSupervisionAction[] = task.readonly
+      ? ['retry', 'continue']
+      : [...DEFAULT_SUPERVISION_GRANT_ACTIONS];
+    try {
+      return this.grantTaskSupervision(task.id, { actions, scopeCwd });
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Revoke per-task automatic supervision authorization and immediately clear any pending
    * scheduled retry so no further automated turn can fire for this task.
@@ -1265,6 +1362,24 @@ export class StewardSupervisionService {
       )
       .run(nowIso, revokedReason, nowIso, taskId);
     const task = this.opts.dispatch.getTask(taskId);
+    if (revokedReason === 'owner_revoked_in_loop' && task?.returnRoute?.channel === 'main_conversation') {
+      const scopeKey = this.loopPolicyKey({
+        goalId: task.returnRoute.goalId ?? null,
+        parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+      });
+      if (scopeKey) {
+        this.opts.store.db
+          .prepare(
+            `INSERT INTO steward_loop_supervision_policy (scope_key, auto_grant, paused_reason, updated_at)
+             VALUES (?, 0, ?, ?)
+             ON CONFLICT(scope_key) DO UPDATE SET
+               auto_grant = 0,
+               paused_reason = excluded.paused_reason,
+               updated_at = excluded.updated_at`,
+          )
+          .run(scopeKey, revokedReason, nowIso);
+      }
+    }
     const threadIds = new Set<string>();
     if (existing.threadId) threadIds.add(existing.threadId);
     if (task?.threadId) threadIds.add(task.threadId);

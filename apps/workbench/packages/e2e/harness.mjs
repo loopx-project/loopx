@@ -59,7 +59,7 @@ const alive = (pid) => {
   }
 };
 
-/** Wraps a fixture script in an executable shell shim, so `LOOCHAT_*_BIN` can point at a plain name. */
+/** Wraps a fixture script in an executable shell shim, so `LOOPX_WORKBENCH_*_BIN` can point at a plain name. */
 function shim(dir, name, script) {
   const path = join(dir, name);
   writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${join(fixtures, script)}" "$@"\n`, { mode: 0o755 });
@@ -68,7 +68,7 @@ function shim(dir, name, script) {
 
 /**
  * One daemon with its own data dir, workdir and fake agents. Returns the base URL plus handles.
- * `env` is merged into the daemon's environment (extra LOOCHAT_* switches, fake-agent switches).
+ * `env` is merged into the daemon's environment (extra LOOPX_WORKBENCH_* switches, fake-agent switches).
  */
 export async function startDaemon(env = {}, opts = {}) {
   for (const artifact of ['daemon/dist/index.js', 'web/dist/index.html']) {
@@ -76,9 +76,9 @@ export async function startDaemon(env = {}, opts = {}) {
       throw new Error(`Missing ${artifact}. Run npm run test:e2e, or npm run build before running tests directly.`);
     }
   }
-  const dataDir = mkdtempSync(join(tmpdir(), 'loochat-e2e-data-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-workbench-e2e-data-'));
   // A fixed name reads better in screenshots than the random suffix mkdtemp adds.
-  const workdir = opts.workdir ?? mkdtempSync(join(tmpdir(), 'loochat-demo-'));
+  const workdir = opts.workdir ?? mkdtempSync(join(tmpdir(), 'loopx-workbench-demo-'));
   if (opts.workdir) mkdirSync(opts.workdir, { recursive: true });
   const homeDir = join(dataDir, 'home'); mkdirSync(homeDir);
   const binDir = join(dataDir, 'bin');
@@ -95,7 +95,7 @@ export async function startDaemon(env = {}, opts = {}) {
     { mode: 0o755 },
   );
   // An extra CLI for the discovery tests: looks like another copy of agy on PATH.
-  if (env.LOOCHAT_E2E_DISCOVER_AGY2 === '1') shim(binDir, 'agy2', 'fake-agy.mjs');
+  if (env.LOOPX_WORKBENCH_E2E_DISCOVER_AGY2 === '1' || env.LOOCHAT_E2E_DISCOVER_AGY2 === '1') shim(binDir, 'agy2', 'fake-agy.mjs');
 
   const port = await freePort();
   let previewPort = await freePort();
@@ -107,24 +107,24 @@ export async function startDaemon(env = {}, opts = {}) {
     PATH: `${binDir}:${process.env.PATH ?? ''}`,
     // A test hub's agents are the fakes it was given; the machine's real CLIs and accounts
     // must not auto-join it, however the fakes were configured (inline or agents.json).
-    LOOCHAT_AUTO_JOIN: 'off',
-    LOOCHAT_HUB_URL: '',
-    LOOCHAT_HUB_TOKEN: '',
+    LOOPX_WORKBENCH_AUTO_JOIN: 'off',
+    LOOPX_WORKBENCH_HUB_URL: '',
+    LOOPX_WORKBENCH_HUB_TOKEN: '',
     // Core integration tests must provide their own upstream, never the resident service.
-    LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:1',
-    LOOCHAT_TOKEN: TOKEN,
-    LOOCHAT_HOST: '127.0.0.1',
-    LOOCHAT_PORT: String(port),
+    LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:1',
+    LOOPX_WORKBENCH_TOKEN: TOKEN,
+    LOOPX_WORKBENCH_HOST: '127.0.0.1',
+    LOOPX_WORKBENCH_PORT: String(port),
     // Preview grants belong to this test hub, never an ambient resident preview server.
-    LOOCHAT_PREVIEW_PORT: String(previewPort),
-    LOOCHAT_DATA_DIR: dataDir,
-    LOOCHAT_WORKDIRS: workdir,
+    LOOPX_WORKBENCH_PREVIEW_PORT: String(previewPort),
+    LOOPX_WORKBENCH_DATA_DIR: dataDir,
+    LOOPX_WORKBENCH_WORKDIRS: workdir,
     // Serve this repo's own build, never a dist inherited from the ambient environment.
-    LOOCHAT_WEB_DIR: join(repoRoot, 'web', 'dist'),
-    LOOCHAT_PI_BIN: 'fake-pi',
-    LOOCHAT_CLAUDE_ACP_BIN: 'fake-claude',
+    LOOPX_WORKBENCH_WEB_DIR: join(repoRoot, 'web', 'dist'),
+    LOOPX_WORKBENCH_PI_BIN: 'fake-pi',
+    LOOPX_WORKBENCH_CLAUDE_ACP_BIN: 'fake-claude',
     // Quota probes and gateway settings must belong to the fake account too.
-    LOOCHAT_CLAUDE_QUOTA_BIN: join(binDir, 'fake-claude-quota'),
+    LOOPX_WORKBENCH_CLAUDE_QUOTA_BIN: join(binDir, 'fake-claude-quota'),
     CLAUDE_CONFIG_DIR: join(dataDir, 'claude-config'),
     ANTHROPIC_BASE_URL: '',
     ANTHROPIC_AUTH_TOKEN: '',
@@ -132,20 +132,21 @@ export async function startDaemon(env = {}, opts = {}) {
     ANTHROPIC_MODEL: '',
     CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '',
 
-    LOOCHAT_AGY_BIN: 'fake-agy',
-    LOOCHAT_DSH_BIN: 'fake-dsh',
+    LOOPX_WORKBENCH_AGY_BIN: 'fake-agy',
+    LOOPX_WORKBENCH_DSH_BIN: 'fake-dsh',
     PI_CODING_AGENT_DIR: join(dataDir, 'pi-agent'),
-    LOOCHAT_AGY_HOME: join(dataDir, 'agy-home'),
+    LOOPX_WORKBENCH_AGY_HOME: join(dataDir, 'agy-home'),
     ZCODE_DATA_BASE_DIR: dataDir,
     // The person's writing habits note lives here, not in the home directory the test machine has.
-    LOOCHAT_NOTES_DIR: join(dataDir, 'notes'),
+    LOOPX_WORKBENCH_NOTES_DIR: join(dataDir, 'notes'),
     // Its own socket, never the one in the home directory that a real hub on this machine holds.
-    LOOCHAT_SOCKET: join(dataDir, 'daemon.sock'),
+    LOOPX_WORKBENCH_SOCKET: join(dataDir, 'daemon.sock'),
     ...env,
   };
   if (opts.agents !== undefined) {
     // A seeded file exercises persistent registry writes; inline JSON intentionally stays read-only.
     writeFileSync(join(dataDir, 'agents.json'), JSON.stringify({ agents: opts.agents }, null, 2) + '\n', { mode: 0o600 });
+    delete daemonEnv.LOOPX_WORKBENCH_AGENTS_JSON;
     delete daemonEnv.LOOCHAT_AGENTS_JSON;
   }
   const child = spawn(process.execPath, [join(repoRoot, 'daemon', 'dist', 'index.js')], {
@@ -157,7 +158,7 @@ export async function startDaemon(env = {}, opts = {}) {
   child.stderr.on('data', (c) => (log += c));
 
   // A wildcard bind still answers on the loopback; a named host does not, so poll the one asked for.
-  const bound = daemonEnv.LOOCHAT_HOST || '127.0.0.1';
+  const bound = daemonEnv.LOOPX_WORKBENCH_HOST || daemonEnv.LOOCHAT_HOST || '127.0.0.1';
   const base = `http://${bound === '0.0.0.0' || bound === '::' ? '127.0.0.1' : bound}:${port}`;
   const deadline = Date.now() + 20_000;
   for (;;) {
@@ -180,7 +181,7 @@ export async function startDaemon(env = {}, opts = {}) {
     async connectRelay(hub, token) {
       relay?.stop();
       const { RelayClient } = await import('../daemon/dist/relay-client.js');
-      relay = new RelayClient({ hubUrl: hub.base, token, socket: daemonEnv.LOOCHAT_SOCKET, version: 'e2e-node', retryMs: 50 });
+      relay = new RelayClient({ hubUrl: hub.base, token, socket: daemonEnv.LOOPX_WORKBENCH_SOCKET, version: 'e2e-node', retryMs: 50 });
       relay.start();
       const id = token.split('.')[0];
       for (const deadline = Date.now() + 10_000; ; ) {

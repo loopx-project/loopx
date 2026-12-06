@@ -1,5 +1,5 @@
 /**
- * The LoopX steward conversation, on the Python manager service, read through the loochat proxy
+ * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
  * (`/api/loopx/api/chat/*`). One session per person (context_kind "manager"), turns streamed over
  * SSE. The event stream carries the core's own words; unknown kinds pass through as-is instead of
  * being dropped, so a newer core never renders as silence.
@@ -232,7 +232,7 @@ export async function interruptManagerTurn(token: string | undefined, sessionId:
   await call(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/interrupt`, { method: 'POST', body: '{}' });
 }
 
-/** The core speaks `/api/...`; the page can only reach it through the loochat proxy's prefix. */
+/** The core speaks `/api/...`; the page can only reach it through the workbench proxy's prefix. */
 export function proxyPathOfCorePath(path: string): string {
   return path.startsWith('/api/') ? `/api/loopx${path}` : path;
 }

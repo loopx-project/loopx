@@ -123,7 +123,8 @@ import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
 import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
-import { LoopPatrolCard, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { LoopInlineTaskCards } from './components/LoopInlineTaskCards';
+import { LoopPatrolCard, MainConversationDock, type MainDockInlinePanel, type MainDockTab } from './components/MainConversationDock';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
@@ -3107,6 +3108,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return resolveMainConversationGoalId(controller, candidateGoalId);
   }, [selected, api, controllerSuppressed]);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
+  const currentLoopScope = selected && selectedMainGoalId ? `${selected.id}:${selectedMainGoalId}` : null;
+  const currentLoopScopeRef = useRef(currentLoopScope);
+  currentLoopScopeRef.current = currentLoopScope;
+  const [dockPanelState, setDockPanelState] = useState<{ scope: string; panel: MainDockInlinePanel } | null>(null);
+  const handleDockPanelChange = useCallback((panel: MainDockInlinePanel) => {
+    const scope = currentLoopScopeRef.current;
+    if (!scope) return;
+    setDockPanelState((prev) =>
+      prev && prev.scope === scope && prev.panel === panel ? prev : { scope, panel },
+    );
+  }, []);
   const loopMatter = useLoopMatterState({
     api: api && !api.demo ? api : null,
     thread: selected && selectedMainGoalId ? selected : null,
@@ -3116,6 +3128,34 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onChanged: goalsChanged,
     onApprovalsNeeded: () => setMainDockTab('approvals'),
   });
+  const effectiveDockPanel: MainDockInlinePanel =
+    dockPanelState?.scope === currentLoopScope
+      ? dockPanelState.panel
+      : mainDockTab === 'dispatch'
+        ? 'in_progress'
+        : loopMatter.approvalCards.length > 0
+          ? 'approvals'
+          : null;
+  const { approvalExcludedTaskIds, approvalExcludedThreadIds } = useMemo(() => {
+    const taskIds = new Set<string>();
+    const threadIds = new Set<string>();
+    for (const card of loopMatter.approvalCards) {
+      if (card.kind === 'review_escalated') {
+        taskIds.add(card.taskId);
+        if (card.threadId) threadIds.add(card.threadId);
+      } else if (card.kind === 'plan_approval') {
+        for (const tItem of card.tasks) taskIds.add(tItem.taskId);
+      } else if (
+        card.kind === 'thread_approval' ||
+        card.kind === 'thread_input' ||
+        card.kind === 'free_text_question' ||
+        card.kind === 'supervision_alert'
+      ) {
+        threadIds.add(card.threadId);
+      }
+    }
+    return { approvalExcludedTaskIds: taskIds, approvalExcludedThreadIds: threadIds };
+  }, [loopMatter.approvalCards]);
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
@@ -3901,6 +3941,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           {selected && selectedMainGoalId && !controllerSuppressed && (
             <LoopPatrolCard key={`patrol:${selected.id}:${selectedMainGoalId}`} state={loopMatter} />
           )}
+          {selected && selectedMainGoalId && !controllerSuppressed && (
+            <LoopInlineTaskCards
+              key={`inline-tasks:${selected.id}:${selectedMainGoalId}`}
+              tasks={loopMatter.classifiedTasks}
+              agents={agents}
+              hidden={effectiveDockPanel === 'in_progress'}
+              excludeTaskIds={effectiveDockPanel === 'approvals' ? approvalExcludedTaskIds : undefined}
+              excludeThreadIds={effectiveDockPanel === 'approvals' ? approvalExcludedThreadIds : undefined}
+              onOpenThread={pick}
+              onOpenApprovals={() => setMainDockTab('approvals')}
+            />
+          )}
           {selected && !controllerSuppressed && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
@@ -3930,6 +3982,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
+            onActivePanelChange={handleDockPanelChange}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={pick}

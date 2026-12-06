@@ -11,7 +11,7 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
   const browser = await launchBrowser();
   const matter = 'review-matter', sibling = 'confirmed-matter';
   const stamp = '2026-11-01T12:00:00.000Z';
-  const shots = process.env.LOOCHAT_WORKER_REVIEW_SHOTS;
+  const shots = process.env.LOOPX_WORKBENCH_WORKER_REVIEW_SHOTS;
   const addSource = n => {
     const suffix = String(n).padStart(3, '0'), ref = 'om_example_' + suffix;
     store.insertSignal('lark-message:' + ref, {

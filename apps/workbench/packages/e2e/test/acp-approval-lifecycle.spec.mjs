@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { api, launchBrowser, openUi, repoRoot, startDaemon } from '../harness.mjs';
 
 let daemon, browser;
-const shots = process.env.LOOCHAT_E2E_SHOTS_DIR;
+const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
 before(async () => {
   const command = [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-agy.mjs')];
-  daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify([{ id: 'agy', adapter: 'agy', command }]) });
+  daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify([{ id: 'agy', adapter: 'agy', command }]) });
   console.log(`ACP lifecycle daemon PID: ${daemon.pid}`);
   browser = await launchBrowser();
   if (shots) mkdirSync(shots, { recursive: true });

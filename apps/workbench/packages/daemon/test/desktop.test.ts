@@ -71,7 +71,7 @@ function nextMessage(ws: WebSocket): Promise<string> {
   return new Promise((resolve) => ws.once('message', (data: Buffer) => resolve(data.toString('latin1'))));
 }
 
-test('LOOCHAT_DESKTOP_VNC: unset looks at displays :0 to :9 here, off turns it off, host:port names one', () => {
+test('LOOPX_WORKBENCH_DESKTOP_VNC: unset looks at displays :0 to :9 here, off turns it off, host:port names one', () => {
   const unset = parseDesktopSetting(undefined)!;
   assert.equal(unset.length, 20);
   assert.deepEqual(unset[1], { host: '::1', port: 5900 });

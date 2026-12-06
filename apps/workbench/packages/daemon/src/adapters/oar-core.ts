@@ -87,11 +87,11 @@ function resolveTimeouts(overrides?: CoreOarSessionTimeouts): ResolvedTimeouts {
 
 /** Supplied by the Core launcher on the execution machine. Partial or legacy deployments fail closed. */
 export function coreOarHostConfig(env: NodeJS.ProcessEnv = process.env): CoreOarHostConfig | undefined {
-  const root = env.LOOCHAT_OAR_CORE_ROOT;
-  const hostEntry = env.LOOCHAT_OAR_CORE_HOST_ENTRY;
-  const snapshot = env.LOOCHAT_OAR_CORE_ENV;
-  const legacyPython = env.LOOCHAT_OAR_CORE_PYTHON;
-  const legacyEntry = env.LOOCHAT_OAR_CORE_ENTRY;
+  const root = env.LOOPX_WORKBENCH_OAR_CORE_ROOT ?? env.LOOCHAT_OAR_CORE_ROOT;
+  const hostEntry = env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY ?? env.LOOCHAT_OAR_CORE_HOST_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
+  const legacyPython = env.LOOPX_WORKBENCH_OAR_CORE_PYTHON ?? env.LOOCHAT_OAR_CORE_PYTHON;
+  const legacyEntry = env.LOOPX_WORKBENCH_OAR_CORE_ENTRY ?? env.LOOCHAT_OAR_CORE_ENTRY;
   if (
     root === undefined &&
     hostEntry === undefined &&

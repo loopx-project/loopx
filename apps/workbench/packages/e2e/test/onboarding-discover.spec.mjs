@@ -35,7 +35,7 @@ test('onboarding discovery dialog in 4 viewport and theme variations', { timeout
     for (const mobile of [false, true]) {
       for (const colorScheme of ['light', 'dark']) {
         const daemon = await startDaemon({
-          LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [] }),
+          LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [] }),
           PATH: isolated.path,
         });
 
@@ -61,11 +61,11 @@ test('onboarding discovery dialog in 4 viewport and theme variations', { timeout
           await page.waitForTimeout(300);
 
           // Screenshot Step 1 (ask dialog) in 4 variations
-          if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-            mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
+          if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+            mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
             await page.screenshot({
               path: join(
-                process.env.LOOCHAT_E2E_SHOTS_DIR,
+                process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR,
                 `onboard-ask-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`,
               ),
             });
@@ -111,16 +111,16 @@ test('onboarding discovery dialog in 4 viewport and theme variations', { timeout
           });
 
           // Screenshot Step 2 (results dialog) in 4 variations
-          if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
+          if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
             await page.screenshot({
               path: join(
-                process.env.LOOCHAT_E2E_SHOTS_DIR,
+                process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR,
                 `onboard-results-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`,
               ),
             });
             await page.screenshot({
               path: join(
-                process.env.LOOCHAT_E2E_SHOTS_DIR,
+                process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR,
                 `onboard-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`,
               ),
             });
@@ -165,7 +165,7 @@ test('onboarding: clicking later prevents auto-popup after refresh, manual trigg
 
   try {
     daemon = await startDaemon({
-      LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [] }),
+      LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [] }),
       PATH: isolated.path,
     });
 

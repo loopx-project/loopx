@@ -363,12 +363,18 @@ export type OarEnvironment = Readonly<Record<string, string | null>>;
 
 const STRIPPED_OAR_SECRET_KEYS = new Set<string>([
   "LOOPX_OAR_HOST_TOKEN",
+  "LOOPX_WORKBENCH_HUB_TOKEN",
+  "LOOPX_WORKBENCH_TOKEN",
   "LOOCHAT_HUB_TOKEN",
   "CALLI_HUB_TOKEN",
   "LOOCHAT_TOKEN",
   "CALLI_TOKEN",
 ]);
-const STRIPPED_OAR_SECRET_PREFIXES = ["LOOCHAT_OAR_CORE_", "LOOPX_OAR_QUOTA_BRIDGE_"] as const;
+const STRIPPED_OAR_SECRET_PREFIXES = [
+  "LOOPX_WORKBENCH_OAR_CORE_",
+  "LOOCHAT_OAR_CORE_",
+  "LOOPX_OAR_QUOTA_BRIDGE_",
+] as const;
 
 function isStrippedOarSecretKey(key: string): boolean {
   const upper = key.toUpperCase();
@@ -378,12 +384,14 @@ function isStrippedOarSecretKey(key: string): boolean {
   );
 }
 
-/** Build an env deny-overlay masking LoopX/LooChat/Calli bearer secrets from child processes. */
+/** Build an env deny-overlay masking LoopX/Workbench/legacy bearer secrets from child processes. */
 export function oarSecretDenyOverlay(
   ...sources: readonly (Readonly<Record<string, string | null | undefined>> | undefined)[]
 ): Record<string, null> {
   const denied: Record<string, null> = {
     LOOPX_OAR_HOST_TOKEN: null,
+    LOOPX_WORKBENCH_HUB_TOKEN: null,
+    LOOPX_WORKBENCH_TOKEN: null,
     LOOCHAT_HUB_TOKEN: null,
     CALLI_HUB_TOKEN: null,
     LOOCHAT_TOKEN: null,

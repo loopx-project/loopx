@@ -275,7 +275,7 @@ test('@ session mention distinguishes incomplete degraded sources from healthy e
   }
 });
 
-test('StewardOverview renders non-Goal local sessions, triggers peek on click, and surfaces LOOCHAT_LOCAL_SCAN=off gap', async () => {
+test('StewardOverview renders non-Goal local sessions, triggers peek on click, and surfaces LOOPX_WORKBENCH_LOCAL_SCAN=off gap', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;
   const peeked: Array<StewardLedgerItem['jumpTarget']> = [];
@@ -332,7 +332,7 @@ test('StewardOverview renders non-Goal local sessions, triggers peek on click, a
 
     const text = JSON.stringify(renderer!.toJSON());
     assert.match(text, /等待确认发布脚本/);
-    assert.match(text, /LOOCHAT_LOCAL_SCAN=off/);
+    assert.match(text, /LOOPX_WORKBENCH_LOCAL_SCAN=off/);
 
     const row = renderer!.root.findByProps({ className: 'steward-local-row' });
     await act(async () => {

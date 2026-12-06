@@ -26,7 +26,7 @@ async function setup(options: { executable?: string; timeoutMs?: number } = {}) 
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   let now = Date.now();
   const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1, ...options,
-    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOCHAT_TOKEN: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
+    env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOPX_WORKBENCH_TOKEN: 'secret', LOOPX_WORKBENCH_TOOLS_KEY: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
   const service = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
   const socket = borrowingServer(service); await listenPrivate(socket, service.socket);
   const server = createHttpServer({ manager, push, token: 'test', version: 'test', webDir: null });
@@ -37,7 +37,7 @@ async function setup(options: { executable?: string; timeoutMs?: number } = {}) 
   const sent = () => calls().filter(x => x.args[0] === 'im');
   const emit = (type: EventType, data: Record<string, unknown> = {}, turnId = 'turn') => (manager as any).emitThreadEvent(thread.id, turnId, type, data);
   const api = (path: string, method = 'GET', body?: unknown) => fetch(base + '/api/push/' + path, { method, headers: { Authorization: 'Bearer test', 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-  const cli = (args: string[], extra = {}) => exec(process.execPath, [resolve('bin/loochat'), ...args], { env: { ...process.env, ...service.environment(thread.id), ...extra } });
+  const cli = (args: string[], extra = {}) => exec(process.execPath, [resolve('bin/loopx-context'), ...args], { env: { ...process.env, ...service.environment(thread.id), ...extra } });
   return { dir, store, manager, push, service, thread, emit, api, cli, calls, sent, config, advance: (ms: number) => { now += ms; }, async close() {
     push.dispose(); await service.dispose(); await manager.shutdown();
     await new Promise<void>(r => socket.close(() => r())); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true });
@@ -113,9 +113,9 @@ test('real notify CLI authenticates its own thread, enforces Unicode length, acc
   const h = await setup(); try {
     const file = join(h.dir, 'notice'); writeFileSync(file, 'hello'); await h.cli(['notify', '--text-file', file]);
     assert.equal(h.store.getThread(h.thread.id)?.unread, true); assert.equal(h.store.listEventsOfType(h.thread.id, 'agent.notice')[0].data.text, 'hello');
-    await assert.rejects(h.cli(['notify', '--text-file', file], { LOOCHAT_TOOLS_KEY: 'wrong' }), /credentials/);
+    await assert.rejects(h.cli(['notify', '--text-file', file], { LOOPX_WORKBENCH_TOOLS_KEY: 'wrong' }), /credentials/);
     const fromStdin = await new Promise<string>((resolveInput, reject) => {
-      const child = execFile(process.execPath, [resolve('bin/loochat'), 'notify', '--text-file', '-'], { env: { ...process.env, ...h.service.environment(h.thread.id) } }, (error, stdout) => error ? reject(error) : resolveInput(stdout));
+      const child = execFile(process.execPath, [resolve('bin/loopx-context'), 'notify', '--text-file', '-'], { env: { ...process.env, ...h.service.environment(h.thread.id) } }, (error, stdout) => error ? reject(error) : resolveInput(stdout));
       child.stdin!.end('stdin notice');
     });
     assert.equal(JSON.parse(fromStdin).data.text, 'stdin notice');

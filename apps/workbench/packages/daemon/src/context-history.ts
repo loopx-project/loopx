@@ -36,9 +36,9 @@ export function userRequest(data: Record<string, unknown>): string {
   const channel = data.channel as { kind?: string; parts?: Array<{ kind: string; text?: string }> } | undefined;
   if (typeof data.userInput !== 'string' && channel) return channel.parts?.filter(part => part.kind === 'person').map(part => part.text ?? '').join('\n\n') ?? '';
   return String(data.userInput ?? data.displayText ?? data.text ?? '')
-    .replace(/(?:^|\n\n)<(?:loochat|calli)-[a-z-]+>[\s\S]*?<\/(?:loochat|calli)-[a-z-]+>(?=\n|$)/g, '')
-    .replace(/(^\[注释 \d+\][\s\S]*?\n)来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loochat|calli) history [^\n]+ 读\n/gm, '$1')
-    .replace(/(?:^|\n\n)参考(?:消息|会话) [^\n]+：`(?:loochat|calli) references [^`]+`（只读；按返回的 command 继续）。(?=\n|$)/g, '')
+    .replace(/(?:^|\n\n)(?:<loopx-context(?:\s+kind="[a-z-]+")?>[\s\S]*?<\/loopx-context>|<((?:loochat|calli)-[a-z-]+)>[\s\S]*?<\/\1>)(?=\n|$)/g, '')
+    .replace(/(^\[注释 \d+\][\s\S]*?\n)来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history [^\n]+ 读\n/gm, '$1')
+    .replace(/(?:^|\n\n)参考(?:消息|会话) [^\n]+：`(?:loopx-context|loochat|calli) references [^`]+`（只读；按返回的 command 继续）。(?=\n|$)/g, '')
     .trim();
 }
 function isPerson(data: Record<string, unknown>): boolean {

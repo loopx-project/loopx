@@ -33,7 +33,7 @@ function setup(initial: object = {}, missing = false) {
   const personal = { directory: () => directory, manager: { broadcastTodo() {}, startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { turnId: 'accepted' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string, keys: string[]) => { if (failSend) throw new Error('failed'); acceptRouterBatch(store, directory, keys); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
   const opts = { executable: missing ? join(directory, 'absent-cli') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data, FAKE_LARK_LOG: log }, now: () => clock };
   const channel = new LarkChannel(store, personal, opts);
-  return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loochat/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
+  return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loopx-workbench/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
 
 test('missing CLI and unavailable user login return actionable status', async () => {
@@ -135,7 +135,7 @@ test('scheduler waits at startup, observes working hours after sleep, single-fli
 
 test('calendar avoids past/free conflicts; malformed cursor stays visible', async () => {
   assert.deepEqual(calendarSignals([{ event_id: 'past', summary: '准备', start_time: '2026-10-31T02:00:00Z', end_time: '2026-10-31T03:00:00Z' }], new Date('2026-11-01T02:00:00Z')), []);
-  const h = setup(); try { await h.channel.run(); writeFileSync(join(h.directory, '.loochat/lark-cursors.json'), '{broken'); assert.equal((await h.channel.run()).lastError, 'lark_cursor_invalid'); assert.equal(h.sent.length, 1); } finally { await h.close(); }
+  const h = setup(); try { await h.channel.run(); writeFileSync(join(h.directory, '.loopx-workbench/lark-cursors.json'), '{broken'); assert.equal((await h.channel.run()).lastError, 'lark_cursor_invalid'); assert.equal(h.sent.length, 1); } finally { await h.close(); }
 });
 
 test('a different Lark identity gets independent cursors; disabling mid-read does not dispatch', async () => {
@@ -298,7 +298,7 @@ test('a legacy cursor recovers only proven Router delivery and never wakes a new
     const cursor = h.cursor();
     assert.ok(cursor.seen.includes(key));
     cursor.seen.push(missing);
-    writeFileSync(join(h.directory, '.loochat/lark-cursors.json'), JSON.stringify(cursor));
+    writeFileSync(join(h.directory, '.loopx-workbench/lark-cursors.json'), JSON.stringify(cursor));
     h.config({ tasks: [], messages: [...discussion('legacy', '请看这条消息').messages, ...discussion('no-receipt').messages] });
     h.store.db.prepare('DELETE FROM signals WHERE key = ?').run(key);
     h.subscribe('later', topic, [h.worker('new-worker')]);

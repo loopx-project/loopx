@@ -341,7 +341,7 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 - **巡检与锚点重置开销上限：** 受督办集合为空或状态未变时，30 秒循环只做内存/索引级修订号核对，零子进程、零模型调用；`steward.background` 唤醒时通过首轮锚点重置 + 裁剪工具集保证单轮输入开销恒定有界，不随运行天数增长。
 - **热缓存与 `.search/` 安全。** Core 写入沿用 `turn_context_cache.py` 既有签名机制。Workbench 检索遵循 §5.2。对于无法证实索引覆盖当前内容版本和本次查询的获授权来源，直接扫描原文。
 - **崩溃与重启恢复：** 信号游标、15 秒收集窗口、单阻塞恢复计数、同目录 FIFO 写队列、`ConcernRecord`、`session_handoff` 回执、`会话 -> Goal` 移交意图回执与 `steward.background` 锚点元数据全部落盘；重启后先对账在途轮次、效果栅栏与未确认的 Goal 移交回执再发新动作。
-- **类型化故障可观测：** 本机会话扫描关闭（`LOOCHAT_LOCAL_SCAN=off`）、socket `403 unauthorized_caller_role` 拦截、`max_concurrent_steward_lanes` 满载或授权撤销时，CLI 与前端 `StewardOverview` 均展示明确错误码与修复指引。
+- **类型化故障可观测：** 本机会话扫描关闭（`LOOPX_WORKBENCH_LOCAL_SCAN=off`）、socket `403 unauthorized_caller_role` 拦截、`max_concurrent_steward_lanes` 满载或授权撤销时，CLI 与前端 `StewardOverview` 均展示明确错误码与修复指引。
 
 ## 11. 规范交付计划
 

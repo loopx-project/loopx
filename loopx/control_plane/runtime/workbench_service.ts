@@ -40,8 +40,11 @@ try {
   const saved = JSON.parse(readFileSync(join(state, 'launch.json'), 'utf8')) as Partial<Options>;
   const launch = await prepareLaunch(state, { ...serviceCore(saved), action: 'start', appDir: saved.appDir,
     envFile: saved.envFile, port: saved.port });
-  if (saved.corePort != null) launch.env.LOOCHAT_LOOPX_CORE_URL = localCoreUrl(saved.corePort);
-  if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOCHAT_DATA_DIR!, 'coordination/calli.sock')))
+  if (saved.corePort != null) {
+    delete launch.env.LOOCHAT_LOOPX_CORE_URL;
+    launch.env.LOOPX_WORKBENCH_LOOPX_CORE_URL = localCoreUrl(saved.corePort);
+  }
+  if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOPX_WORKBENCH_DATA_DIR!, 'coordination/calli.sock')))
     throw new Error('Another daemon already uses this state; no process was stopped.');
   const fd = openSync(join(state, 'daemon.log'), 'a', 0o600);
   const child = spawn(process.execPath, [launch.entry], { cwd: join(launch.app, 'packages/daemon'),

@@ -12,7 +12,10 @@ import { launchEnvironment, oarHostEnvironment, prepareLaunch, workbench } from 
 import { WorkbenchAutostart, servicePlan, type ServiceRun } from '../../loopx/control_plane/runtime/workbench_autostart.ts';
 
 const nodeHostLifecycle = `export function configuredOarSessionOwner(env) {
-  return env.LOOCHAT_OAR_CORE_ROOT && env.LOOCHAT_OAR_CORE_HOST_ENTRY && env.LOOCHAT_OAR_CORE_ENV ? 'core' : 'standalone';
+  const root = env.LOOPX_WORKBENCH_OAR_CORE_ROOT ?? env.LOOCHAT_OAR_CORE_ROOT;
+  const hostEntry = env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY ?? env.LOOCHAT_OAR_CORE_HOST_ENTRY;
+  const snapshot = env.LOOPX_WORKBENCH_OAR_CORE_ENV ?? env.LOOCHAT_OAR_CORE_ENV;
+  return root && hostEntry && snapshot ? 'core' : 'standalone';
 }`;
 
 function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
@@ -32,17 +35,23 @@ function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
 test('a new daemon does not inherit its enclosing Workbench identity or relay authority', () => {
   const before = { ...process.env };
   try {
-    Object.assign(process.env, { LOOCHAT_TOKEN: 'ambient', LOOCHAT_TOOLS_KEY: 'ambient-tools',
-      CALLI_TOKEN: 'legacy', RAH_SOCKET: 'legacy.sock', LOOCHAT_HUB_URL: 'https://relay.invalid',
-      LOOCHAT_HUB_TOKEN: 'relay-secret', LOOCHAT_AGENTS_JSON: 'ambient-agents' });
-    const env = launchEnvironment({ LOOCHAT_TOKEN: 'explicit', LOOCHAT_LOOPX_CORE_URL: 'http://localhost:9876' }, '/tmp/sample-state', '/tmp/sample-app');
-    assert.equal(env.LOOCHAT_TOKEN, 'explicit');
-    assert.equal(env.LOOCHAT_LOOPX_CORE_URL, 'http://localhost:9876');
-    for (const name of ['LOOCHAT_TOOLS_KEY', 'CALLI_TOKEN', 'RAH_SOCKET', 'LOOCHAT_HUB_URL', 'LOOCHAT_HUB_TOKEN', 'LOOCHAT_AGENTS_JSON']) assert.equal(env[name], undefined);
-    assert.equal(env.LOOCHAT_SOCKET, '/tmp/sample-state/daemon.sock');
-    assert.equal(env.LOOCHAT_LIFECYCLE_SOCKET, '/tmp/sample-state/lifecycle.sock');
-    const relative = launchEnvironment({ LOOCHAT_DATA_DIR: './existing-data' }, '/tmp/sample-state', '/tmp/sample-app');
-    assert.equal(relative.LOOCHAT_DATA_DIR, '/tmp/sample-app/packages/daemon/existing-data');
+    Object.assign(process.env, {
+      LOOPX_WORKBENCH_TOKEN: 'ambient', LOOPX_WORKBENCH_TOOLS_KEY: 'ambient-tools',
+      LOOCHAT_TOKEN: 'legacy-loochat', LOOCHAT_TOOLS_KEY: 'legacy-tools',
+      CALLI_TOKEN: 'legacy', RAH_SOCKET: 'legacy.sock',
+      LOOPX_WORKBENCH_HUB_URL: 'https://relay.invalid', LOOPX_WORKBENCH_HUB_TOKEN: 'relay-secret',
+      LOOPX_WORKBENCH_AGENTS_JSON: 'ambient-agents',
+    });
+    const env = launchEnvironment({ LOOPX_WORKBENCH_TOKEN: 'explicit', LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://localhost:9876' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(env.LOOPX_WORKBENCH_TOKEN, 'explicit');
+    assert.equal(env.LOOPX_WORKBENCH_LOOPX_CORE_URL, 'http://localhost:9876');
+    for (const name of ['LOOPX_WORKBENCH_TOOLS_KEY', 'LOOCHAT_TOKEN', 'LOOCHAT_TOOLS_KEY', 'CALLI_TOKEN', 'RAH_SOCKET', 'LOOPX_WORKBENCH_HUB_URL', 'LOOPX_WORKBENCH_HUB_TOKEN', 'LOOPX_WORKBENCH_AGENTS_JSON']) assert.equal(env[name], undefined);
+    assert.equal(env.LOOPX_WORKBENCH_SOCKET, '/tmp/sample-state/daemon.sock');
+    assert.equal(env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET, '/tmp/sample-state/lifecycle.sock');
+    const relative = launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: './existing-data' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(relative.LOOPX_WORKBENCH_DATA_DIR, '/tmp/sample-app/packages/daemon/existing-data');
+    const legacyRelative = launchEnvironment({ LOOCHAT_DATA_DIR: './legacy-data' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(legacyRelative.LOOPX_WORKBENCH_DATA_DIR, '/tmp/sample-app/packages/daemon/legacy-data');
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key];
     Object.assign(process.env, before);
@@ -51,7 +60,7 @@ test('a new daemon does not inherit its enclosing Workbench identity or relay au
 
 test('the shared OAR host gets Core storage and system paths without Workbench or provider credentials', () => {
   const env = oarHostEnvironment({ HOME: '/core-home', PATH: '/core-bin', LOOPX_OAR_HOST_DIR: '/core-host',
-    OPENAI_API_KEY: 'provider-key', LOOCHAT_HUB_TOKEN: 'relay-key', LOOPX_OAR_HOST_TOKEN: 'daemon-key' });
+    OPENAI_API_KEY: 'provider-key', LOOPX_WORKBENCH_HUB_TOKEN: 'relay-key', LOOCHAT_HUB_TOKEN: 'legacy-relay-key', LOOPX_OAR_HOST_TOKEN: 'daemon-key' });
   assert.deepEqual(env, { HOME: '/core-home', PATH: '/core-bin', LOOPX_OAR_HOST_DIR: '/core-host' });
 });
 
@@ -60,17 +69,22 @@ test('managed launch keeps its Core locator across service restarts and Workbenc
   try {
     const app = workbenchBuild(dir);
     const envFile = join(dir, 'account.env');
-    writeFileSync(envFile, 'HOME=/account\nLOOPX_OAR_HOST_DIR=/other-host\nLOOCHAT_OAR_CORE_ENV=wrong\n');
+    writeFileSync(envFile, 'HOME=/account\nLOOPX_OAR_HOST_DIR=/other-host\nLOOPX_WORKBENCH_OAR_CORE_ENV=wrong\nLOOCHAT_OAR_CORE_ENV=wrong-legacy\n');
     const options = { action: 'start' as const, sourceRoot: dir, pythonExecutable: '/core/bin/python', appDir: app, envFile };
     const launch = await prepareLaunch(dir, options);
     assert.equal(launch.env.HOME, '/account');
-    assert.equal(launch.env.LOOCHAT_OAR_CORE_ROOT, options.sourceRoot);
-    assert.equal(launch.env.LOOCHAT_OAR_CORE_HOST_ENTRY, join(dir, 'loopx/control_plane/oar/session_host_server.ts'));
+    assert.equal(launch.env.LOOPX_WORKBENCH_OAR_CORE_ROOT, options.sourceRoot);
+    assert.equal(launch.env.LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY, join(dir, 'loopx/control_plane/oar/session_host_server.ts'));
+    assert.equal(launch.env.LOOPX_WORKBENCH_OAR_CORE_PYTHON, undefined);
+    assert.equal(launch.env.LOOPX_WORKBENCH_OAR_CORE_ENTRY, undefined);
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_ROOT, undefined);
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_HOST_ENTRY, undefined);
     assert.equal(launch.env.LOOCHAT_OAR_CORE_PYTHON, undefined);
     assert.equal(launch.env.LOOCHAT_OAR_CORE_ENTRY, undefined);
-    assert.deepEqual(JSON.parse(launch.env.LOOCHAT_OAR_CORE_ENV!), oarHostEnvironment(process.env));
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_ENV, undefined);
+    assert.deepEqual(JSON.parse(launch.env.LOOPX_WORKBENCH_OAR_CORE_ENV!), oarHostEnvironment(process.env));
     const restarted = await prepareLaunch(dir, { ...options, oarHostEnv: { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' } });
-    assert.deepEqual(JSON.parse(restarted.env.LOOCHAT_OAR_CORE_ENV!), { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' });
+    assert.deepEqual(JSON.parse(restarted.env.LOOPX_WORKBENCH_OAR_CORE_ENV!), { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -93,7 +107,7 @@ test('--with-core and the Workbench bridge resolve relative OAR storage from the
   const options = { action: 'start' as const, stateDir: dir, sourceRoot: dir, appDir: app,
     pythonExecutable: python, envFile, withCore: true, corePort };
   const launch = await prepareLaunch(dir, options);
-  const host = JSON.parse(launch.env.LOOCHAT_OAR_CORE_ENV!).LOOPX_OAR_HOST_DIR;
+  const host = JSON.parse(launch.env.LOOPX_WORKBENCH_OAR_CORE_ENV!).LOOPX_OAR_HOST_DIR;
   assert.equal(host, resolve('./project-oar-host'));
   // The fixture prints the effective Core host directory into the launcher's log and exits.
   await assert.rejects(workbench(options), /Core failed to start/);
@@ -131,9 +145,9 @@ test('native service restores the selected managed Core port while older registr
   const worker = join(root, 'loopx/control_plane/runtime/workbench_service.ts');
   const envFile = join(dir, '.env');
   const marker = join(dir, 'core-url');
-  writeFileSync(envFile, 'LOOCHAT_LOOPX_CORE_URL=http://localhost:9001\n');
+  writeFileSync(envFile, 'LOOPX_WORKBENCH_LOOPX_CORE_URL=http://localhost:9001\n');
   writeFileSync(join(app, 'packages/daemon/dist/index.js'),
-    `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, process.env.LOOCHAT_LOOPX_CORE_URL);`);
+    `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, process.env.LOOPX_WORKBENCH_LOOPX_CORE_URL);`);
   const saved = { appDir: app, envFile, sourceRoot: root, pythonExecutable: resolveTestPython(),
     oarHostEnv: oarHostEnvironment(process.env) };
   for (const [corePort, expected] of [[undefined, 'http://localhost:9001'], [9123, 'http://127.0.0.1:9123']] as const) {
@@ -202,7 +216,7 @@ test('old PID records cannot authorize a signal; absent status and stop preserve
 
 test('launch rejects overlong Unix socket paths before they can be silently truncated', () => {
   assert.throws(() => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'), /socket path is too long/);
-  assert.throws(() => launchEnvironment({ LOOCHAT_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
+  assert.throws(() => launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
 });
 
 async function allocateLoopbackPort(): Promise<number> {
@@ -449,8 +463,9 @@ test('workbench_autostart includes Linux x86_64 TypeScript V8 flags and verifies
 
 test('stopped launches follow the active release and retain saved external pins', async () => {
   const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-upgrade-'));
-  const { LOOPX_WORKBENCH_DIR, LOOCHAT_HOME } = process.env;
+  const { LOOPX_WORKBENCH_DIR, LOOPX_WORKBENCH_HOME, LOOCHAT_HOME } = process.env;
   delete process.env.LOOPX_WORKBENCH_DIR;
+  delete process.env.LOOPX_WORKBENCH_HOME;
   delete process.env.LOOCHAT_HOME;
   const state = join(root, 'state');
   const active = join(root, 'releases', 'new');
@@ -489,16 +504,19 @@ test('stopped launches follow the active release and retain saved external pins'
     const selected = realpathSync(join(root, 'development'));
     const options = { action: 'start' as const, sourceRoot: active, pythonExecutable: '/core/bin/python', appDir: app(active), discoveryCwd: selected };
     const inferred = await prepareLaunch(state, options);
-    assert.ok(JSON.parse(inferred.env.LOOCHAT_WORKDIR_DISCOVERY!).candidates.includes(selected));
-    assert.equal(inferred.env.LOOCHAT_WORKDIRS, join(state, 'data', 'scratch'));
+    assert.ok(JSON.parse(inferred.env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY!).candidates.includes(selected));
+    assert.equal(inferred.env.LOOPX_WORKBENCH_WORKDIRS, join(state, 'data', 'scratch'));
     assert.deepEqual(inferred.coreScanRoots, []);
     const explicit = await prepareLaunch(state, { ...options, workdirs: [selected] });
     assert.deepEqual(explicit.coreScanRoots, [selected]);
-    assert.equal(explicit.env.LOOCHAT_WORKDIR_DISCOVERY, undefined);
+    assert.equal(explicit.env.LOOPX_WORKBENCH_WORKDIR_DISCOVERY, undefined);
+    writeFileSync(join(state, '.env'), 'LOOPX_WORKBENCH_WORKDIRS=' + selected);
+    assert.deepEqual((await prepareLaunch(state, options)).coreScanRoots, [selected]);
     writeFileSync(join(state, '.env'), 'LOOCHAT_WORKDIRS=' + selected);
     assert.deepEqual((await prepareLaunch(state, options)).coreScanRoots, [selected]);
   } finally {
     if (LOOPX_WORKBENCH_DIR !== undefined) process.env.LOOPX_WORKBENCH_DIR = LOOPX_WORKBENCH_DIR;
+    if (LOOPX_WORKBENCH_HOME !== undefined) process.env.LOOPX_WORKBENCH_HOME = LOOPX_WORKBENCH_HOME;
     if (LOOCHAT_HOME !== undefined) process.env.LOOCHAT_HOME = LOOCHAT_HOME;
     rmSync(root, { recursive: true, force: true });
   }
