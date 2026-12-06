@@ -102,6 +102,15 @@ def prepare_turn_host_request(
     return project, raw_argv, task_validator, context
 
 
+def codex_role_iteration_context(requested: str | None, predecessor: str | None) -> str:
+    from ..control_plane.effect_runtime import effect_runtime_result
+
+    profile = effect_runtime_result("turn.codex_role_context", {
+        "requested": requested, "predecessor": predecessor,
+    })
+    return str(profile["iteration_context"])
+
+
 def bind_codex_role_preview(
     args: argparse.Namespace, plan: dict[str, Any], *, project: Path,
     runtime_root: Path, registry_path: Path, has_validator: bool,
@@ -131,14 +140,15 @@ def bind_codex_role_preview(
         raise ValueError("Native role continuation requires an exact predecessor Turn key")
     if predecessor is not None and predecessor == plan["transaction"]["turn_key"]:
         raise ValueError("Native role continuation requires a new Turn identity")
-    context = "resume" if predecessor is not None else "fresh"
+    if getattr(args, "resume_turn_key", None):
+        codex_role_iteration_context(args.iteration_context, predecessor)
     timeout = args.timeout_seconds
     if (args.host != "codex-cli" or args.execution_mode != "isolated-headless"
-            or args.iteration_context != context or args.codex_sandbox != "workspace-write"
+            or args.codex_sandbox != "workspace-write"
             or timeout is None or not math.isfinite(timeout) or timeout <= 0
             or not has_validator):
         raise ValueError(
-            f"Codex role preview requires isolated-headless, {context} context, workspace-write, a positive deadline and a validator"
+            "Codex role preview requires the isolated Codex host, workspace-write, a positive deadline and a validator"
         )
     if any(getattr(args, key, None) for key in (
         "codex_operation_tools", "codex_mcp_server_json", "quiet_turn", "epoch_prefetch_json", "semantic_unit_fold_json",

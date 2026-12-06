@@ -85,6 +85,21 @@ export interface TurnRecoveryAudit {
   };
 }
 
+interface CodexRoleConfiguration {
+  host: "codex-cli";
+  execution_mode: "isolated-headless";
+  iteration_context: "fresh" | "resume";
+  operator_input: boolean;
+}
+
+export function resolveCodexRoleIterationContext(predecessor: unknown, requested: unknown) {
+  const iteration_context = predecessor == null ? "fresh" : "resume";
+  if (requested != null && requested !== iteration_context) {
+    throw new EffectRuntimeRequestError(`Codex role preview requires ${iteration_context} context`);
+  }
+  return { iteration_context };
+}
+
 export interface TurnJournalInspection {
   ok: true;
   schema_version: typeof TURN_JOURNAL_INSPECTION_SCHEMA_VERSION;
@@ -102,6 +117,7 @@ export interface TurnJournalInspection {
   recovery_decision: TurnRecoveryDecision;
   last_recovery: TurnRecoveryAudit | null;
   recorded_effects: RecordedTurnEffects;
+  codex_role_configuration?: CodexRoleConfiguration;
   effects: [];
 }
 
@@ -887,5 +903,15 @@ export function projectTurnJournalInspection(
 export function interpretTurnJournal(
   request: TurnJournalInspectionRequest,
 ): TurnJournalInspection {
-  return projectTurnJournalInspection(interpretTurnJournalEffect(request));
+  const result = projectTurnJournalInspection(interpretTurnJournalEffect(request));
+  const host = asObject(asObject(request.journal.plan).host);
+  if (result.journal_consistent && Object.hasOwn(host, "codex_role_preview")) {
+    result.codex_role_configuration = {
+      host: "codex-cli",
+      execution_mode: "isolated-headless",
+      ...resolveCodexRoleIterationContext(host.codex_role_predecessor, null),
+      operator_input: host.codex_role_operator_input === true,
+    };
+  }
+  return result;
 }

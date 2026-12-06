@@ -228,6 +228,15 @@ def _handle_turn_command_scoped(
             )
             if args.resume_turn_key is None:
                 raise ValueError("No confirmed journal for the original Turn instance; reconcile before retrying")
+        if getattr(args, "codex_controller_worker_preview", None) is not None:
+            if not args.resume_turn_key:
+                from .turn_host_request import codex_role_iteration_context
+
+                args.iteration_context = codex_role_iteration_context(
+                    args.iteration_context, args.codex_controller_worker_continue_from,
+                )
+        elif args.iteration_context is None:
+            args.iteration_context = "resume"
         if getattr(args, "todo_id", None) is not None and (
             getattr(args, "resume_turn_key", None)
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
