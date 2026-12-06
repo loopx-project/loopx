@@ -22,6 +22,7 @@ from .antigravity_cascade import (
     _idle_total,
     _is_continuation_boundary_system_step,
     _is_detached_background_task_step,
+    _is_same_execution_steering_input,
     _is_transient_continue_input,
     _native_completion_facts,
     _native_user_input_text,
@@ -90,17 +91,31 @@ _INTERRUPTED_ALLOWED_EXTRA_KEYS = frozenset({"customExtensions", "taskDetails"})
 
 def _turn_opening_inputs(indexed: Sequence[IndexedStep]) -> list[IndexedStep]:
     inputs: list[IndexedStep] = []
+    active_seg_pos: int | None = None
     for pos, (i, step) in enumerate(indexed):
         if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
             continue
+        if active_seg_pos is not None:
+            seg_prev = _trailing_effective_step(indexed[active_seg_pos:pos])
+            if (
+                step.get("status") == "CORTEX_STEP_STATUS_DONE"
+                and _is_same_execution_steering_input(
+                    step,
+                    segment_open_step=indexed[active_seg_pos][1],
+                    trailing_effective=seg_prev,
+                )
+            ):
+                continue
         prev = _trailing_effective_step(indexed[:pos]) if pos > 0 else None
         if (
             prev is not None
             and _is_transient_continue_input(step)
             and prev[1].get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
         ):
+            active_seg_pos = pos
             continue
         inputs.append((i, step))
+        active_seg_pos = pos
     return inputs
 
 
@@ -261,7 +276,7 @@ def observe_interrupted_answer(
                     ):
                         return None
                     st = step.get("status")
-                    if step is seg_user or step is terminal:
+                    if step is seg_user or step is terminal or kind == "CORTEX_STEP_TYPE_USER_INPUT":
                         if st != "CORTEX_STEP_STATUS_DONE":
                             return None
                     elif st not in _SETTLED_STEP_STATUSES and not (
@@ -661,7 +676,7 @@ def observe_metadata_review_capacity(
             if loaded is None:
                 return None
             steps, covered = loaded
-            inputs = [i for i, step in steps if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"]
+            inputs = [i for i, _ in _turn_opening_inputs(steps)]
             if inputs or not scan_start:
                 break
         if not inputs or covered != total:
