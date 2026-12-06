@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
+import pytest
 import select
 import socket
 import subprocess
@@ -16,7 +17,9 @@ sys.path.insert(0, str(ROOT / "tests/control_plane"))
 isolate_sqlite_runtime = importlib.import_module("canonical_authority_fixture").isolate_sqlite_runtime
 
 
-def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch):
+# The second run starts the Goal with a picture, the way the composer sends one.
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch, with_picture):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
@@ -66,11 +69,13 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch)
                 ["node", str(Path(__file__).with_suffix(".mjs"))], cwd=ROOT / "apps/workbench",
                 input=json.dumps({"root": str(tmp_path), "project": str(project), "home": str(home),
                                   "core": f"http://localhost:{port}", "registry": str(registry),
-                                  "python": sys.executable, "repository": str(ROOT)}),
+                                  "python": sys.executable, "repository": str(ROOT),
+                                  "withPicture": with_picture}),
                 capture_output=True, text=True, timeout=60,
             )
             assert result.returncode == 0, result.stdout + result.stderr + "\n" + core_log.read_text()
             report = json.loads(result.stdout)
+            assert report["withPicture"] == with_picture
             marker = runtime / "authority" / f"provider-{hashlib.sha256(report['goalId'].encode()).hexdigest()}.json"
             assert json.loads(marker.read_text())["provider"] == "sqlite"
             assert report["completedResults"] == 2
