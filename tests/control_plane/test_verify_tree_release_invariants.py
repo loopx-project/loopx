@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -831,3 +832,26 @@ def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_
     assert guard["effective_action"] == "autonomous_replan_required", guard
     assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
     assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+
+
+def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
+    """Invariant 7: executable TypeScript VerifyTree spine has zero orphan suites, ledgers, or RFC drift."""
+    smoke = REPO_ROOT / "examples" / "control_plane" / "verify-tree-drift-smoke.py"
+    env = dict(os.environ)
+    env["LOOPX_PRIVATE_VERIFY_TREES_DIR"] = ""
+    completed = subprocess.run(
+        [sys.executable, str(smoke), "--offline", "--format", "json"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["ok"] is True, report
+    assert report["packId"] == "loopx-self-host"
+    assert report["findings"] == []
+    bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
+    assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"
