@@ -2875,8 +2875,10 @@ def test_native_vision_authoring_reuse_after_same_turn_todo_selection(tmp_path, 
     _, explicit = read(replay, authoring)
     assert explicit == original
 @pytest.mark.parametrize("version", ["quota_settlement_plan_v1", "quota_settlement_plan_v2"])
-@pytest.mark.parametrize("transition", ["same", "changed", "wrong_binding", "unknown_version", "rebound"])
-def test_native_first_read_reuses_only_observed_writeback_precondition(
+@pytest.mark.parametrize("transition", [
+    "same", "changed", "audit_changed", "audit_closed", "wrong_binding", "unknown_version", "rebound",
+])
+def test_native_first_read_reuses_only_observed_settlement_guidance(
     tmp_path, monkeypatch, decision, version, transition,
 ):
     from test_codex_context_lifecycle import deliver, setup
@@ -2903,6 +2905,17 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     root = "/interaction_contract/cli_channel/settlement_plan"
     precondition = root + "/ordered_steps/0/precondition"
     command = root + "/ordered_steps/0/command_template"
+    audit = "/interaction_contract/cli_channel/vision_continuation_audit"
+    original_audit = {
+        "required": True,
+        "recommended_action": "Use existing Goal evidence before continuing or completing work.",
+        "required_before_closeout": ["Preserve the observed evidence and the accepted stop."],
+        "vision_gap_judge": {
+            "decision": "continue", "done": False,
+            "evidence_read_instruction": "Read the currently applicable outcome and confirm its owner. " * 22,
+        },
+    }
+    cli["vision_continuation_audit"] = deepcopy(original_audit)
 
     def capture(turn):
         identity = {"goal_id": "fixture", "agent_id": "agent", "todo_id": "todo_current",
@@ -2920,10 +2933,15 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     first = capture("first")
     page, facts = read_selection(first["first_read_command"])
     assert facts[precondition] == text and "previously_delivered_fields" not in page
+    assert facts[audit] == original_audit
     deliver(tmp_path, event, [page])
 
     if transition == "changed":
         step["precondition"] += " Await the updated external approval."
+    elif transition == "audit_changed":
+        cli["vision_continuation_audit"]["recommended_action"] = "Inspect the newly required evidence."
+    elif transition == "audit_closed":
+        cli["vision_continuation_audit"]["vision_gap_judge"].update(decision="done", done=True)
     elif transition == "unknown_version":
         plan["schema_version"] = "unknown"
     elif transition == "rebound":
@@ -2934,19 +2952,27 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     assert facts[command] == "loopx refresh-state --turn-instance-id next"
     assert facts["/goal_boundary"] == decision["goal_boundary"]
     assert facts[root + "/identity/effect_id"] == plan["identity"]["effect_id"]
+    reused = set(page.get("previously_delivered_fields", []))
+    if transition in {"same", "audit_changed", "audit_closed"}:
+        assert precondition in reused and precondition not in facts
+    else:
+        assert precondition not in reused and facts[precondition] == step["precondition"]
+    if transition in {"same", "changed"}:
+        assert audit in reused and audit not in facts
+        assert facts[audit + "/required"] is True
+    else:
+        assert audit not in reused and facts[audit] == cli["vision_continuation_audit"]
     if transition != "same":
-        assert precondition not in page.get("previously_delivered_fields", [])
-        assert facts[precondition] == step["precondition"]
         return
 
-    assert set(page["previously_delivered_fields"]) == {goal_text, precondition}
-    assert goal_text not in facts and precondition not in facts
-    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition)
-    assert recovered[precondition] == text
+    assert reused == {goal_text, precondition, audit}
+    assert goal_text not in facts
+    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition + " --select " + audit)
+    assert recovered[precondition] == text and recovered[audit] == original_audit
     codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
     page, facts = read_selection(second["first_read_command"])
     assert "previously_delivered_fields" not in page and facts[precondition] == text
-    assert facts[goal_text] == narrative
+    assert facts[goal_text] == narrative and facts[audit] == original_audit
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("invalidation", ["compact", "journal_write"])

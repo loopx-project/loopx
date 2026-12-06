@@ -16,6 +16,60 @@ const source = {source: "goal_acceptance", reason: "Adopt the current objective.
   content: {status: "loaded", goal_acceptance_contract: {outcome_requirements: {
     schema_version: "loopx_goal_outcomes_v0", outcomes: [outcome]}}}};
 
+test("observed opening reuses the verified CLI audit view without consuming a reference as text", () => {
+  const identity = {goal_id: "goal", agent_id: "agent", todo_id: "todo", effect_id: "next-effect"};
+  const auditAddress = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const auditPointer = "/" + auditAddress.join("/");
+  const audit = {
+    required: true, recommended_action: "Verify current closeout evidence.",
+    required_before_closeout: ["Scope verification"],
+    vision_gap_judge: {done: false, decision: "continue", reason: "Read evidence from the current verified source. ".repeat(32)},
+  };
+  const context = {
+    schema_version: "loopx_turn_envelope_v1", effective_action: "normal_run", ok: true,
+    goal_id: "goal", agent_id: "agent", registry: "registry", runtime_root: "runtime",
+    normal_delivery_allowed: true, selected_todo: {todo_id: "todo"}, heartbeat_receipt: {settlement_identity: identity},
+    vision_continuation_audit: {schema_version: "vision_continuation_audit_v0", ...audit, acceptance_gaps: []},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0", agent_channel: {delivery_allowed: true},
+      cli_channel: {
+        execution_preparation: {state: "ready", todo_id: "todo"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity,
+          ordered_steps: [{kind: "durable_writeback", owner: "agent", precondition: "Verify delivery."}]},
+        vision_continuation_audit: {
+          projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true,
+        },
+      },
+    },
+  };
+  const {interaction_contract: contract} = context;
+  const shown = {...context, interaction_contract: {...contract, cli_channel: {...contract.cli_channel,
+    vision_continuation_audit: audit}}};
+  const consumed = contextReadSectionDigests({context: shown}, [auditAddress]);
+
+  function observed(value: typeof context, consumed_pointers: Record<string, unknown>) {
+    const request = {context: value, consumed_pointers, observe_first_read: true, include_initial_read_plan: true,
+      scope: {goal_id: "goal", agent_id: "agent", session_id: "session", context_epoch: "epoch"},
+      capture_id: "cap", surface: "complete_turn", native_projection: {path: "projection.json", sha256: "a".repeat(64)}};
+    const result = prepareProgressiveContextDelivery(request, [], ["ok", "goal_id", "effective_action"]);
+    const edits = result.changes as {path: string[]; value?: unknown}[];
+    const observed = edits.filter(edit => edit.path[0] === "observed_first_read" && edit.path[1] === "reused");
+    const record = observed.find(edit => edit.path.length === 2)?.value as Record<string, unknown> | undefined;
+    return observed.find(edit => edit.path[2] === auditPointer)?.value ?? record?.[auditPointer];
+  }
+  const before = structuredClone(context);
+  assert.equal(observed(context, {}), undefined);
+  assert.equal(observed(context, consumed), consumed[auditPointer]);
+  assert.deepEqual(context, before);
+
+  const changed = structuredClone(context);
+  changed.vision_continuation_audit.recommended_action = "Apply the fresh approval condition.";
+  assert.equal(observed(changed, consumed), undefined);
+  const wrong = structuredClone(context);
+  wrong.interaction_contract.cli_channel.vision_continuation_audit.projection_ref = "$.other_audit";
+  assert.equal(observed(wrong, consumed), undefined);
+});
+
 test("initial navigation keeps unknown supporting-index obligations whole", () => {
   const known = {coverage_confirmed: false, read_before_dependent_work: true,
     pointers: ["/supporting/evidence"], source: {path: "complete.json", sha256: "fixture-digest"}};
@@ -1003,6 +1057,11 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   assert.ok(opening(compact, {...details, unread_context_index: {
     ...details.unread_context_index, pointers: ["/unrelated/items"],
   }}).includes(agendaPath));
+
+  const agendaCommand = "/interaction_contract/agent_channel/work_context/sources/0/command";
+  assert.ok(!first.includes(agendaCommand));
+  const changedRead = opening({...compact, read_command: "loopx manager-inbox read --different-route"});
+  assert.ok(changedRead.includes(agendaPath) && changedRead.includes(agendaCommand));
 
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
