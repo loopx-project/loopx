@@ -319,19 +319,27 @@ async function handleMethod(
       if (!closeOnDisconnect) {
         return hub.sendPrompt(promptParams, streamSink);
       }
-      let disconnected = false;
+      if (socket.destroyed || socket.readableEnded) {
+        if (!hub.hasActiveTurn(promptParams.sessionKey)) {
+          detachWorkbenchSession(promptParams.sessionKey);
+          await hub.closeSession(promptParams.sessionKey).catch(() => {});
+        }
+        throw new EffectRuntimeRequestError("OAR stream client disconnected", "transport_lost");
+      }
+      let closePromise: Promise<unknown> | null = null;
       const onDisconnect = (): void => {
-        if (disconnected) return;
-        disconnected = true;
-        void hub.closeSession(promptParams.sessionKey).catch(() => {});
+        if (closePromise !== null) return;
+        detachWorkbenchSession(promptParams.sessionKey);
+        closePromise = hub.closeSession(promptParams.sessionKey).catch(() => {});
       };
       socket.once("end", onDisconnect).once("close", onDisconnect);
-      if (socket.destroyed || socket.readableEnded) onDisconnect();
-      else socket.resume();
       try {
         return await hub.sendPrompt(promptParams, streamSink);
       } finally {
         socket.off("end", onDisconnect).off("close", onDisconnect);
+        if (closePromise !== null) {
+          await closePromise;
+        }
       }
     }
     case "oar.deliver":

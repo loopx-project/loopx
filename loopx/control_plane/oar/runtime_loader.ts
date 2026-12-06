@@ -376,7 +376,7 @@ const STRIPPED_OAR_SECRET_PREFIXES = [
   "LOOPX_OAR_QUOTA_BRIDGE_",
 ] as const;
 
-function isStrippedOarSecretKey(key: string): boolean {
+export function isStrippedOarSecretKey(key: string): boolean {
   const upper = key.toUpperCase();
   return (
     STRIPPED_OAR_SECRET_KEYS.has(upper) ||

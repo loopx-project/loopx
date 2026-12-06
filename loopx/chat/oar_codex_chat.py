@@ -224,6 +224,8 @@ def select_codex_chat_backend(
     if oar_client is not None or oar_scripted_turns is not None:
         if oar_client is None:
             ensure_oar_execution_engine()
+            if runtime_env is not None:
+                ensure_oar_execution_engine(runtime_env)
         return CodexChatBackendRoute(backend="oar")
     if os.environ.get(OAR_CODEX_CHAT_ENV, "").strip() != "1":
         return CodexChatBackendRoute(
@@ -231,6 +233,8 @@ def select_codex_chat_backend(
             reasons=("oar_opt_in_not_enabled", *OAR_CODEX_CHAT_UPSTREAM_BLOCKERS),
         )
     ensure_oar_execution_engine()
+    if runtime_env is not None:
+        ensure_oar_execution_engine(runtime_env)
     if not _codex_binary_supports_oar(resolved_binary, client_environment=runtime_env):
         return CodexChatBackendRoute(
             backend="direct_app_server",
@@ -472,18 +476,17 @@ def send_oar_codex_chat_turn(
         from ..capabilities.native_chat.file_discovery import reply_image_directory
 
         image_dir = session.work_dir.resolve() / reply_image_directory(reply_image_turn_id)
-    if output_schema is None:
-        text = _turn_prompt(
-            text,
-            context_summary=session.context_summary,
-            execution_mode=session.execution_mode or native_task,
-            runtime_profile=session.runtime_profile,
-            project_work=session.project_context is not None
-            and session.sandbox == "workspace-write",
-            public_source_read_context=session._public_source_read_context,
-            reply_image_directory=image_dir,
-            reply_documents=reply_documents,
-        )
+    text = _turn_prompt(
+        text,
+        context_summary=session.context_summary,
+        execution_mode=session.execution_mode or native_task,
+        runtime_profile=session.runtime_profile,
+        project_work=session.project_context is not None
+        and session.sandbox == "workspace-write",
+        public_source_read_context=session._public_source_read_context,
+        reply_image_directory=image_dir,
+        reply_documents=reply_documents,
+    )
 
     turn_id = f"oar-turn-{uuid.uuid4().hex[:12]}"
     session.current_turn_id = turn_id
@@ -663,7 +666,7 @@ def send_oar_codex_chat_turn(
         reply_documents=reply_documents,
         envelope_intents=envelope_intents,
     )
-    if output_schema is None and on_event:
+    if on_event:
         if (
             CHAT_REVIEW_OPEN_TAG not in raw_response
             or CHAT_REVIEW_CLOSE_TAG not in raw_response
