@@ -100,6 +100,31 @@ def _turn_argv(command: str) -> list[str]:
     return argv
 
 
+def test_run_once_help_separates_user_inputs_from_recovery_and_validation(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        build_parser().parse_args(["turn", "run-once", "--help"])
+    assert exit_info.value.code == 0
+    help_text = capsys.readouterr().out
+    usage = help_text.split("\n\n", 1)[0]
+    assert "--goal-id GOAL_ID --agent-id AGENT_ID --project PROJECT [options]" in usage
+    assert "--resume-turn-key" not in usage
+
+    headings = [
+        ("Turn and host", ("--host", "--execute")),
+        ("Context and Controller roles", ("--context-strategy-mode", "--codex-controller-worker-preview")),
+        ("Permissions and validation", ("--codex-sandbox", "--validation-command-json")),
+        ("Recovery and orchestration", ("--resume-turn-key", "--confirmed-operation-id")),
+        ("Host adapter configuration", ("--host-command-json",)),
+        ("DeepSeek Harness", ("--dsh-cordis",)),
+    ]
+    remaining = help_text
+    for (heading, options), (next_heading, _) in zip(headings, headings[1:] + [("End of options", ())]):
+        before, separator, remaining = remaining.partition(f"\n{heading}:\n")
+        assert separator, f"{heading} missing after {before[-80:]}"
+        section = remaining.split(f"\n{next_heading}:\n", 1)[0]
+        assert all(option in section for option in options)
+
+
 @pytest.mark.parametrize("command", ["plan", "run-once"])
 @pytest.mark.parametrize(
     "environ, expected_host",
