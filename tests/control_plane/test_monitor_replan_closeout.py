@@ -103,3 +103,35 @@ def test_monitor_closeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provi
     assert "current_agent_next_action" not in hint
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+
+
+def test_replan_with_due_monitor_only_advertises_the_bound_duty(tmp_path, monkeypatch):
+    monitor = quota_todo_item(
+        todo_id="todo_watch", title="Observe an external change", archive_state="active",
+        task_class="continuous_monitor", claimed_by=AGENT, action_kind="monitor",
+        target_key="external-change", cadence="30m", next_due_at="2000-01-01T00:00:00Z",
+        watch_only="true",
+    )
+    call, _, _ = _fixture(tmp_path, monkeypatch, "sqlite", initial_todos=[monitor],
+                          later_vision=True, future_monitor=False)
+
+    first = _guard(call)
+    replay = _guard(call)
+    assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
+    for packet in (first, replay):
+        assert packet["heartbeat_receipt"]["settlement_identity"]["binding_kind"] == "autonomous_replan"
+        assert packet["execution_obligation"]["kind"] == "autonomous_replan_required"
+        assert packet["selected_todo"] is None
+        assert packet["agent_todo_summary"]["monitor_due_count"] == 1
+        lane = packet.get("work_lane_contract") or {}
+        assert not lane.get("must_attempt_work")
+        assert lane.get("obligation") != "attempt_due_monitor"
+
+    rejected = call("quota", "monitor-poll", "--goal-id", GOAL, "--agent-id", AGENT,
+                    "--turn-instance-id", TURN, "--todo-id", monitor["todo_id"],
+                    "--result-hash", "synthetic-observation", "--use-current-task-lease",
+                    "--execute", expected_code=1)
+    assert rejected["error_code"] == "heartbeat_receipt_identity_conflict"
+    saved = call("todo", "list", "--goal-id", GOAL, "--todo-id", monitor["todo_id"])["todo"]
+    assert saved["next_due_at"] == monitor["next_due_at"]
+    assert not saved.get("last_checked_at")
