@@ -8,10 +8,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { CORE_URL_DEFAULT, corePath, coreUrl, proxyToCore } from '../src/adapters/loopx/proxy.js';
 
-test('default core port is 8767 and respects LOOCHAT_LOOPX_CORE_URL', () => {
+test('default core port is 8767 and respects LOOPX_WORKBENCH_LOOPX_CORE_URL (with legacy LOOCHAT_LOOPX_CORE_URL fallback)', () => {
   assert.equal(CORE_URL_DEFAULT, 'http://127.0.0.1:8767');
   assert.equal(coreUrl({}).origin, 'http://127.0.0.1:8767');
-  assert.equal(coreUrl({ LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:9999' }).origin, 'http://127.0.0.1:9999');
+  assert.equal(coreUrl({ LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:9999' }).origin, 'http://127.0.0.1:9999');
+  assert.equal(coreUrl({ LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:9998' }).origin, 'http://127.0.0.1:9998');
+  assert.equal(coreUrl({ LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://127.0.0.1:9999', LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:9998' }).origin, 'http://127.0.0.1:9999');
 });
 
 test('only the core namespaces and unified status routes are forwarded', () => {
@@ -37,12 +39,15 @@ test('only the core namespaces and unified status routes are forwarded', () => {
 test('reports and chat reach the same Core with a stale status URL configured', async (t) => {
   const core = createServer((req, res) => res.end(req.url));
   await new Promise<void>((resolve) => core.listen(0, '127.0.0.1', resolve));
-  const previous = [process.env.LOOCHAT_LOOPX_CORE_URL, process.env.LOOCHAT_LOOPX_STATUS_URL];
-  process.env.LOOCHAT_LOOPX_CORE_URL = `http://127.0.0.1:${(core.address() as AddressInfo).port}`;
+  const keys = ['LOOPX_WORKBENCH_LOOPX_CORE_URL', 'LOOPX_WORKBENCH_LOOPX_STATUS_URL', 'LOOCHAT_LOOPX_CORE_URL', 'LOOCHAT_LOOPX_STATUS_URL'] as const;
+  const previous = keys.map((key) => process.env[key]);
+  process.env.LOOPX_WORKBENCH_LOOPX_CORE_URL = `http://127.0.0.1:${(core.address() as AddressInfo).port}`;
+  process.env.LOOPX_WORKBENCH_LOOPX_STATUS_URL = 'http://127.0.0.1:1';
   process.env.LOOCHAT_LOOPX_STATUS_URL = 'http://127.0.0.1:1';
+  delete process.env.LOOCHAT_LOOPX_CORE_URL;
   const front = createServer((req, res) => void proxyToCore(req, res, corePath(req.url!)!, ''));
   t.after(() => {
-    for (const [i, key] of ['LOOCHAT_LOOPX_CORE_URL', 'LOOCHAT_LOOPX_STATUS_URL'].entries()) {
+    for (const [i, key] of keys.entries()) {
       if (previous[i] === undefined) delete process.env[key];
       else process.env[key] = previous[i];
     }

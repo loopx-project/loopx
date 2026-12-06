@@ -135,13 +135,18 @@ test('native models keep opaque ids, default and supported efforts; login refusa
 });
 
 test('OAR environment removes inherited hub authority and retains explicitly scoped tools', () => {
-  const env = oarEnvironment({}, { LOOCHAT_TOOLS_KEY: 'scoped-test-key', LOOCHAT_TOOLS_SOCKET: '/tmp/test.sock' });
+  const env = oarEnvironment({}, { LOOPX_WORKBENCH_TOOLS_KEY: 'scoped-test-key', LOOPX_WORKBENCH_TOOLS_SOCKET: '/tmp/test.sock' });
+  assert.equal(env.LOOPX_WORKBENCH_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_HUB_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_OAR_CORE_ENV, null);
   assert.equal(env.LOOCHAT_TOKEN, null);
   assert.equal(env.LOOCHAT_HUB_TOKEN, null);
+  assert.equal(env.LOOCHAT_OAR_CORE_ENV, null);
   assert.equal(env.CALLI_HUB_TOKEN, null);
   assert.equal(env.LOOPX_OAR_HOST_TOKEN, null);
+  assert.equal(env.LOOPX_WORKBENCH_TEAM_KEY, null);
   assert.equal(env.LOOCHAT_TEAM_KEY, null);
-  assert.equal(env.LOOCHAT_TOOLS_KEY, 'scoped-test-key');
+  assert.equal(env.LOOPX_WORKBENCH_TOOLS_KEY, 'scoped-test-key');
 });
 
 test('tool argument and output fragments reach the existing timeline as complete values', () => {

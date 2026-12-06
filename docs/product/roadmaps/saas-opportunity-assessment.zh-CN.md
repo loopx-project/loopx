@@ -283,7 +283,7 @@ Phase 4 —— 通过 BYOC 或 managed private 运行 Managed Semantic Control P
 1. **单机持久控制面内核**：File / SQLite `AuthorityStore`、`EffectTurn`、条件 CAS、硬租约与代数围栏、无损 `authority-archive` 导入导出（保证用户语义状态永久可迁移、无锁定）。
 2. **运行时 / 模型 / 沙箱双中立与 `L1-L4` 渐进接入**：覆盖主流编码宿主的 CLI / ACP 适配器、`dsh-loopx-plugin` 与本地 worktree 沙箱隔离。
 3. **跨主机与验证开放协议族（`open_protocol_core`）**：`StorageConfig` + `openPostgresqlStore` SPI、出站 `RemoteAuthority` 线级协议、管家移交/租约契约、`tau_B` + Stop-Hook 反混杂基准套件、`pr-review` / `canary` 及 `a+b` 发版评估门禁。
-4. **本地全渠道工作台与社区领域包契约**：CLI、本地 Desktop / LooChat 工作台与 `domain_pack_contract_v0` 人工确认门模板。
+4. **本地全渠道工作台与社区领域包契约**：CLI、本地 Desktop / LoopX Workbench 工作台与 `domain_pack_contract_v0` 人工确认门模板。
 
 ### 六项闭源商业 Cloud / BYOC 护城河
 

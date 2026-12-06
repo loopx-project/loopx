@@ -250,8 +250,11 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 不能变成逐字段 RPC 增长或全量重写前置条件。
 
 在 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852)（`P0-1`，见
-[L0 会话与额度底座 RFC](session-and-quota-fabric-v0.zh-CN.md)）单栈收敛方向下，本地交互统一收敛至
-`apps/workbench`（分 `F1`–`F6` 六模块吸收旧 `apps/presentation/dashboard` 治理与研究视图，随后推进 `C2`/`C4` 服务与桌面壳瘦身），同时保持 `loopx-core` 的单写者权威。
+[L0 会话与额度底座 RFC](session-and-quota-fabric-v0.zh-CN.md)）单栈收敛方向下，本地交互立即切主至
+`apps/workbench`：`LoopX.app` 现默认打开 `apps/workbench`（保留显式 `LOOPX_DESKTOP_SURFACE=legacy`
+应急回退开关），且 `scripts/install-local.sh` 在 macOS 上自动构建/复用并安装 `LoopX.app`；采取“先切再融能力”策略，
+跨 `F1`–`F6` 逐步分析吸收旧 `apps/presentation/dashboard` 剩余治理与研究视图（在切换节点将旧 `dashboard`
+移入 `deprecated/` 并随能力迁入渐进删减文件，随后完成 `C2` 多余 HTTP 服务退役），同时保持 `loopx-core` 的单写者权威。
 [数字员工工作台、前端底座融合与飞书协作全景路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
 串联六种核心“人 × Agent”交互场景（双轨闲聊+受管 Turn、`Stop`/`Steer`/`Queue` 运行中干预、多角色入群三级通道绑定、忙时并发 `0-Token Fork -> Merge`、Controller 异步 HTML 战报与渐进式托管升级）与五条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
 （[#9899](https://github.com/loopx-project/loopx/pull/9899)）、单仓多 `loop` 目标（[#10072](https://github.com/loopx-project/loopx/pull/10072)）与普通群默认主群平铺三点静默发声及双 `@` 防重、

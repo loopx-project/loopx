@@ -62,7 +62,7 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
     from types import SimpleNamespace
 
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
     from loopx.hosts import oar_client, oar_deadline
     from tests.test_loopx_turn_codex_cli import _request
 
@@ -76,9 +76,9 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
 
     def startup_lock(path, **kwargs):
         startup_limits.append(kwargs["timeout_seconds"])
-        return exclusive_file_lock(path, **kwargs)
+        return exclusive_cross_runtime_file_lock(path, **kwargs)
 
-    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_file_lock", startup_lock)
+    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_cross_runtime_file_lock", startup_lock)
     request = _request()
     with exclusive_file_lock(runtime_dir / locator):
         with pytest.raises(BuiltInHostError) as timed_out:
@@ -844,6 +844,10 @@ def test_daemon_environment_strips_host_and_hub_secrets(tmp_path: Path) -> None:
         environ={
             "PATH": "/usr/bin",
             "LOOPX_OAR_HOST_TOKEN": "stale-token",
+            "LOOPX_WORKBENCH_HUB_TOKEN": "workbench-hub-secret",
+            "LOOPX_WORKBENCH_TOKEN": "workbench-secret",
+            "LOOPX_WORKBENCH_OAR_CORE_TOKEN": "workbench-core-secret",
+            "LOOPX_WORKBENCH_OAR_CORE_ENDPOINT": "http://127.0.0.1:9998",
             "LOOCHAT_HUB_TOKEN": "hub-secret",
             "CALLI_HUB_TOKEN": "calli-hub-secret",
             "LOOCHAT_TOKEN": "loochat-secret",
@@ -858,6 +862,10 @@ def test_daemon_environment_strips_host_and_hub_secrets(tmp_path: Path) -> None:
     assert env["LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME"] == "1"
     assert env["SAFE_VAR"] == "keep-me"
     for secret_key in (
+        "LOOPX_WORKBENCH_HUB_TOKEN",
+        "LOOPX_WORKBENCH_TOKEN",
+        "LOOPX_WORKBENCH_OAR_CORE_TOKEN",
+        "LOOPX_WORKBENCH_OAR_CORE_ENDPOINT",
         "LOOCHAT_HUB_TOKEN",
         "CALLI_HUB_TOKEN",
         "LOOCHAT_TOKEN",
@@ -900,6 +908,8 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
         captured_popen.update(kwargs)
         return _ImmediateExitProc(kwargs["stderr"])
 
+    monkeypatch.setenv("LOOPX_WORKBENCH_HUB_TOKEN", "leaked-workbench-hub-token")
+    monkeypatch.setenv("LOOPX_WORKBENCH_OAR_CORE_SECRET", "leaked-workbench-core-secret")
     monkeypatch.setenv("LOOCHAT_HUB_TOKEN", "leaked-hub-token")
     monkeypatch.setenv("CALLI_TOKEN", "leaked-calli-token")
     monkeypatch.setenv("LOOCHAT_OAR_CORE_SECRET", "leaked-core-secret")
@@ -921,6 +931,8 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
         assert captured_popen["close_fds"] is True
         spawn_env = captured_popen["env"]
         assert isinstance(spawn_env, dict)
+        assert "LOOPX_WORKBENCH_HUB_TOKEN" not in spawn_env
+        assert "LOOPX_WORKBENCH_OAR_CORE_SECRET" not in spawn_env
         assert "LOOCHAT_HUB_TOKEN" not in spawn_env
         assert "CALLI_TOKEN" not in spawn_env
         assert "LOOCHAT_OAR_CORE_SECRET" not in spawn_env

@@ -67,7 +67,7 @@ test('native parsers reject invalid counts and only clean cache/output overlap w
 
 test('Claude, agy and zcode fixtures report mid-turn, deduplicate and flush on completion', { timeout: 25000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-live-adapters-'));
-  const env = { FAKE_LIVE_USAGE: '1', FAKE_TELEMETRY: '1', CLAUDE_CONFIG_DIR: join(dir, 'claude'), LOOCHAT_AGY_HOME: join(dir, 'agy'), ZCODE_DATA_BASE_DIR: dir };
+  const env = { FAKE_LIVE_USAGE: '1', FAKE_TELEMETRY: '1', CLAUDE_CONFIG_DIR: join(dir, 'claude'), LOOPX_WORKBENCH_AGY_HOME: join(dir, 'agy'), ZCODE_DATA_BASE_DIR: dir };
   const adapters: AgentAdapter[] = [new ClaudeAcpAdapter(fixture('acp'), env), new AgyAdapter(fixture('agy'), env), new ZcodeAdapter(fixture('zcode'), env), new ZcodeAdapter(fixture('zcode'), { ...env, FAKE_ZCODE_REQUEST_USAGE: '1', ZCODE_SESSION_DB_PATH: join(dir, 'usage.sqlite') })];
   try {
     for (const adapter of adapters) {

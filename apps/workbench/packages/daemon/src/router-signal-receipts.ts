@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { renamedPath } from './config.js';
 
 /** Only the channel can attach these to an input; JSON sent to the public turns endpoint cannot. */
 export const routerSignalKeys = Symbol('Router signal keys');
@@ -40,11 +41,15 @@ export function routerSourceRef(key: string): string {
 
 // Kept beside the collector cursor, independently of a restored hub database. The empty marker
 // means an attempt may have begun; only the receiver can prove the turn or its business result.
-const witnessDir = (directory: string) => join(directory, '.loochat', 'router-receipts');
+const witnessDir = (directory: string) => renamedPath(join(directory, '.loopx-workbench', 'router-receipts'), join(directory, '.loochat', 'router-receipts'));
 
 export function routerAttemptExists(directory: string, key: string): boolean {
-  try { lstatSync(join(witnessDir(directory), routerSourceRef(key))); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  const ref = routerSourceRef(key);
+  for (const dir of [join(directory, '.loopx-workbench', 'router-receipts'), join(directory, '.loochat', 'router-receipts')]) {
+    try { lstatSync(join(dir, ref)); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  return false;
 }
 
 function syncDirectory(path: string): void {
@@ -55,7 +60,8 @@ function syncDirectory(path: string): void {
 
 function witnessAttempts(directory: string, keys: readonly string[], withdrawing = false): void {
   const root = witnessDir(directory);
-  for (const [parent, child] of [[directory, join(directory, '.loochat')], [join(directory, '.loochat'), root]]) {
+  const metaDir = dirname(root);
+  for (const [parent, child] of [[directory, metaDir], [metaDir, root]]) {
     try { mkdirSync(child, { mode: 0o700 }); syncDirectory(parent); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !lstatSync(child).isDirectory()) throw error;

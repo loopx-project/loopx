@@ -40,7 +40,7 @@ export function newlyWaiting(previous: Set<string> | null, attention: LoopxAtten
   return { now, fresh: [...now].filter(id => !previous.has(id)) };
 }
 
-const KEY = 'loochat.notify.browser';
+const KEY = 'loopx-workbench.notify.browser';
 export const browserAlertsWanted = (): boolean => {
   try { return localStorage.getItem(KEY) === '1'; } catch { return false; }
 };

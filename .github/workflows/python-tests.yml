@@ -419,8 +419,8 @@ jobs:
       - name: Verify upgraded Workbench uses the shared OAR session
         if: matrix.shard == 1 && needs.changes.outputs.workbench_oar_tests == 'true'
         run: |
-          npm ci --prefix apps/workbench --workspace @loopx/loochat --ignore-scripts
-          npm run --prefix apps/workbench build --workspace @loopx/loochat
+          npm ci --prefix apps/workbench --workspace @loopx/workbench-daemon --ignore-scripts
+          npm run --prefix apps/workbench build --workspace @loopx/workbench-daemon
           test -f apps/workbench/packages/daemon/dist/adapters/oar.js
           test -f node_modules/@botiverse/oar/package.json
           python -m pytest -q tests/test_workbench_cli.py::test_upgraded_workbench_service_creates_one_session_on_the_shared_core

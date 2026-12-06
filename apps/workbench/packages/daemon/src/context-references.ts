@@ -23,13 +23,16 @@ export interface ContextReference {
   segments?: ChainSegment[];
   at: string;
 }
-const WIRE = /(?:^|\n\n)<(?:loochat|calli)-references>\n([^\n]*)\n<\/(?:loochat|calli)-references>(?=\n\n|$)/g;
-export const referenceBody = (text: string) => text.replace(WIRE, '').replace(/(?:^|\n\n)<(?:loochat|calli)-reference-reader>[\s\S]*?<\/(?:loochat|calli)-reference-reader>(?=\n|$)/g, '').trim();
+const WIRE = /(?:^|\n\n)(?:<loopx-context kind="references">\n([^\n]*)\n<\/loopx-context>|<(?:loochat|calli)-references>\n([^\n]*)\n<\/(?:loochat|calli)-references>)(?=\n\n|$)/g;
+export const referenceBody = (text: string) => text
+  .replace(WIRE, '')
+  .replace(/(?:^|\n\n)(?:<loopx-context kind="reference-reader">[\s\S]*?<\/loopx-context>|<(?:loochat|calli)-reference-reader>[\s\S]*?<\/(?:loochat|calli)-reference-reader>)(?=\n|$)/g, '')
+  .trim();
 
 /** Display envelopes carry no authority; every caller supplies an independently validated set. */
 export function referenceDisplay(text: string, references: ContextReference[]): string {
   const body = referenceBody(text);
-  return references.length ? `<loochat-references>\n${JSON.stringify(references)}\n</loochat-references>\n\n${body}`.trim() : body;
+  return references.length ? `<loopx-context kind="references">\n${JSON.stringify(references)}\n</loopx-context>\n\n${body}`.trim() : body;
 }
 
 /** Browser attachment metadata and read grants are deliberately separate from prompt text. */
@@ -122,7 +125,7 @@ export class ContextReferences {
     } else {
       for (const match of text.matchAll(WIRE)) {
         let values: unknown;
-        try { values = JSON.parse(match[1]); } catch { throw new HttpError(400, 'invalid context references'); }
+        try { values = JSON.parse(match[1] ?? match[2] ?? ''); } catch { throw new HttpError(400, 'invalid context references'); }
         if (!Array.isArray(values) || values.length > 12) throw new HttpError(400, 'at most 12 references may be attached');
         for (const value of values) {
           const id = value?.id;
@@ -143,7 +146,7 @@ export class ContextReferences {
     const displayText = referenceDisplay(body, references);
     const instructions = references.map(reference => reference.kind === 'directory'
       ? `参考目录 ${JSON.stringify(reference.path)}：只读相关文件，不切换工作目录。`
-      : `参考${reference.kind === 'message' ? '消息' : '会话'} ${JSON.stringify(reference.title)}：\`loochat references ${reference.id}${reference.kind === 'thread' ? reference.turnId ? ` --turn ${shellArgument(reference.turnId)}` : ' --user-inputs' : ''}\`（只读；按返回的 command 继续）。`);
+      : `参考${reference.kind === 'message' ? '消息' : '会话'} ${JSON.stringify(reference.title)}：\`loopx-context references ${reference.id}${reference.kind === 'thread' ? reference.turnId ? ` --turn ${shellArgument(reference.turnId)}` : ' --user-inputs' : ''}\`（只读；按返回的 command 继续）。`);
     return { references, displayText, text: [body, instructions.join('\n')].filter(Boolean).join('\n\n') };
   }
 
@@ -180,7 +183,7 @@ export class ContextReferences {
     if (!this.granted(owner, root.id)) throw new HttpError(403, 'reference is not attached to this conversation');
     this.check(root);
     let reference = root;
-    let prefix = `loochat references ${root.id}`;
+    let prefix = `loopx-context references ${root.id}`;
     let scope = `reference:${root.id}`;
     let nested = false;
     if (input.via !== undefined) {
@@ -208,7 +211,7 @@ export class ContextReferences {
     return { ...result, reference, ...(!nested ? { references: snapshot.references.map(id => {
       const value = this.get(id);
       return { id, kind: value.kind, title: value.title,
-        command: `loochat references ${root.id} --via ${id} --parent-snapshot ${snapshot.id}${value.kind === 'thread' ? ' --user-inputs' : ''}` };
+        command: `loopx-context references ${root.id} --via ${id} --parent-snapshot ${snapshot.id}${value.kind === 'thread' ? ' --user-inputs' : ''}` };
     }) } : {}) };
   }
 
@@ -219,7 +222,7 @@ export class ContextReferences {
     const chain = this.manager.handoverChain({ id: owner });
     if (input.op === 'handover') return { threadId: owner, scope: 'self-and-ancestors',
       segments: await Promise.all(chain.map(async segment => ({ ...segment, ...await this.manager.handoverLocation(segment.id),
-        command: `loochat history ${shellArgument(segment.id)} --user-inputs` }))), missingSource: null };
+        command: `loopx-context history ${shellArgument(segment.id)} --user-inputs` }))), missingSource: null };
     if (input.op !== 'history') throw new HttpError(403, 'history credentials are read-only');
     if (typeof input.target !== 'string' || !input.target) throw new HttpError(400, 'thread id is required');
     let segments = chain.filter(segment => segment.id === input.target);
@@ -264,6 +267,6 @@ export class ContextReferences {
     }
     // Detaching a link invalidates existing tokens instead of making them an authority of their own.
     if (snapshot.segments.some(saved => !segments.some(segment => (segment.lowerSeq ?? 0) <= saved.lowerSeq! && (segment.upperSeq ?? 0) >= saved.upperSeq!))) throw new HttpError(403, 'snapshot is no longer in the authorized chain');
-    return this.history.read(snapshot, input, `loochat history ${shellArgument(input.target)}`);
+    return this.history.read(snapshot, input, `loopx-context history ${shellArgument(input.target)}`);
   }
 }

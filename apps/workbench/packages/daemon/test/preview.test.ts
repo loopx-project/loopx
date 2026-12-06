@@ -73,6 +73,9 @@ test('the route serves a page and its assets to the cookie, and nothing else', a
   const pagePath = new URL(link.url).pathname;
   const page = await fetch(`${base}${pagePath}`, { headers: { Cookie: cookie } });
   assert.equal(page.status, 200);
+  // Legacy cookie name from before the rename is still accepted.
+  const legacyCookie = cookie.replace(/^[^=]+=/, 'loochat-preview=');
+  assert.equal((await fetch(`${base}${pagePath}`, { headers: { Cookie: legacyCookie } })).status, 200);
   assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8');
   assert.equal(page.headers.get('cache-control'), 'no-store');
   assert.match(await page.text(), /大象自行车/);

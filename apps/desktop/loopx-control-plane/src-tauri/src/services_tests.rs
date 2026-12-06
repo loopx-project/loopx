@@ -2186,7 +2186,9 @@ fn connected_runtime_requires_both_healthy_exact_identity_listeners() {
         (serde_json::json!({"release_id":"other"}), true, false),
         (identity.clone(), false, false),
     ] {
-        let endpoints = ServiceEndpoints::allocate(true).unwrap();
+        let endpoints =
+            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
+                .unwrap();
         let servers: Vec<_> = SERVICE_KINDS.into_iter().map(|kind| {
             let listener = std::net::TcpListener::bind(("127.0.0.1", endpoints.port(kind))).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -2230,4 +2232,31 @@ fn connected_runtime_requires_both_healthy_exact_identity_listeners() {
         },
         &endpoints
     ));
+}
+
+#[test]
+fn workbench_launch_url_parser_validates_loopback_origin_and_errors() {
+    let frag = format!("#{}={}", "token", "fixture");
+    let ok_url = format!("http://127.0.0.1:8796/{frag}");
+    let ok = parse_workbench_launch_url(
+        &serde_json::json!({
+            "ok": true,
+            "url": "http://127.0.0.1:8796",
+            "access_url": ok_url,
+        })
+        .to_string(),
+        8796,
+    )
+    .unwrap();
+    assert_eq!(ok.as_str(), ok_url);
+
+    for bad in [
+        r#"{"ok":false,"error":"port busy"}"#.to_string(),
+        serde_json::json!({"ok": true, "access_url": format!("https://127.0.0.1:8796/{frag}")}).to_string(),
+        serde_json::json!({"ok": true, "access_url": format!("http://127.0.0.1:9999/{frag}")}).to_string(),
+        serde_json::json!({"ok": true, "access_url": format!("http://example.invalid:8796/{frag}")}).to_string(),
+        "not-json".to_string(),
+    ] {
+        assert!(parse_workbench_launch_url(&bad, 8796).is_err(), "{bad}");
+    }
 }

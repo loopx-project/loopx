@@ -20,7 +20,7 @@ const wait = async fn => {
 try {
   dir = mkdtempSync(join(tmpdir(), 'loochat-notice-shots-')); mkdirSync(shots, { recursive: true });
   for (const id of ['agy', 'agy2', 'agy3']) quota(id);
-  daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+  daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [
     ...['agy', 'agy2', 'agy3'].map((id, i) => ({ id, adapter: 'agy', label: `Agent ${i + 1}`, command: ['fake-agy'], env: { FAKE_HANDOVER_QUOTA: join(dir, `${id}.json`) } })),
   ] }) });
   browser = await launchBrowser();

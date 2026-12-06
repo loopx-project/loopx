@@ -66,7 +66,9 @@ def main() -> None:
 
         # 1. Without a credential the managed delivery refuses, and names the
         #    fact it refuses on instead of launching on something else.
-        unconfigured = operator_provider_environ(root, environ={})
+        unconfigured = operator_provider_environ(
+            root, environ={"LOOPX_EXECUTION_ENGINE": "legacy"}
+        )
         refusal = managed_executor_binding(
             "dsh", environ=unconfigured, module_probe=_runtime_installed
         )
@@ -82,7 +84,9 @@ def main() -> None:
             api_key="sk-managed-flow-smoke",
             base_url="https://endpoint.smoke.invalid/v1",
         )
-        environ = operator_provider_environ(root, environ={})
+        environ = operator_provider_environ(
+            root, environ={"LOOPX_EXECUTION_ENGINE": "legacy"}
+        )
         planned = managed_executor_binding(
             "dsh", environ=environ, module_probe=_runtime_installed
         )

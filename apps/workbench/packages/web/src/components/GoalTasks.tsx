@@ -686,13 +686,15 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, renderActions, onOpenReport, onChanged }: {
+export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, allowMonitorRunNow = false, renderActions, onOpenReport, onChanged }: {
   token: string | undefined;
   goalId: string;
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
   /** Read-only Goals hide all creation and mutation controls. */
   readOnly?: boolean;
+  /** Allow explicit preview/confirm `Run now` on open continuous_monitor items even when readOnly (e.g. unbound Core Steward Goals). */
+  allowMonitorRunNow?: boolean;
   /** Optional extra per-card action buttons. */
   renderActions?: (task: Task) => ReactNode;
   /** Open a periodic report review inside GoalReports. */
@@ -1044,6 +1046,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, ren
         todoId={inspected.todoId}
         role={inspected.role}
         readOnly={readOnly}
+        allowMonitorRunNow={allowMonitorRunNow}
         availableAgents={actorAgents}
         hasExplicitRegisteredAgents={data?.registeredAgents !== undefined}
         knownTaskIds={knownTaskIds}

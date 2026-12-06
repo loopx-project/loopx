@@ -65,7 +65,7 @@ test('agy ACP: settings and compact stay in one process, queries do not enter th
 
 test('agy ACP: autonomous background turns without cost settle once quiet, but never while a tool is running', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-bg-'));
-  const adapter = new AgyAdapter([process.execPath, fixture], { LOOCHAT_ACP_BACKGROUND_IDLE_MS: '60' });
+  const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS: '60' });
   const events: EmittedEvent[] = [];
   const bgEvents: EmittedEvent[] = [];
   const started: string[] = [];
@@ -131,7 +131,7 @@ test('agy fork: clones SQLite DB (WAL + protobuf BLOB UUIDs), brain and annotati
     const metaBlob = Buffer.concat([Buffer.from([0x0a, 0x24]), Buffer.from(srcId, 'utf8'), Buffer.from([0x12, 0x24]), Buffer.from(srcTraj, 'utf8')]);
     const payloadBlob = Buffer.from(`prefix-${srcId}-mid-${srcTraj}-suffix`, 'utf8');
     db.prepare('INSERT INTO steps VALUES (0, ?, ?)').run(metaBlob, payloadBlob);
-    const adapter = new AgyAdapter([process.execPath, fixture], { LOOCHAT_AGY_HOME: agyHome });
+    const adapter = new AgyAdapter([process.execPath, fixture], { LOOPX_WORKBENCH_AGY_HOME: agyHome });
     assert.equal(adapter.capabilities.fork, true);
     assert.equal(adapter.capabilities.forkInto, true);
     assert.equal(adapter.capabilities.forkAt, false);
@@ -360,7 +360,7 @@ test('agy history & stores: lists CLI and Desktop App sessions, replays transcri
     assert.equal(adapter.capabilities.history, true);
     assert.notEqual(
       sessionStoreKey({ adapter: 'agy', env: { HOME: home } }),
-      sessionStoreKey({ adapter: 'agy', env: { LOOCHAT_AGY_HOME: cliStore } }),
+      sessionStoreKey({ adapter: 'agy', env: { LOOPX_WORKBENCH_AGY_HOME: cliStore } }),
     );
 
     const listed = await adapter.listSessions();
@@ -373,8 +373,8 @@ test('agy history & stores: lists CLI and Desktop App sessions, replays transcri
     assert.equal((await adapter.getSession(appConv))?.cwd, projB);
     assert.equal(await adapter.getSession(childConv), null);
 
-    // Explicit LOOCHAT_AGY_HOME isolates strictly to that store and ignores ~/.gemini/antigravity.
-    const isolated = new AgyAdapter([process.execPath, fixture], { HOME: home, LOOCHAT_AGY_HOME: cliStore });
+    // Explicit LOOPX_WORKBENCH_AGY_HOME isolates strictly to that store and ignores ~/.gemini/antigravity.
+    const isolated = new AgyAdapter([process.execPath, fixture], { HOME: home, LOOPX_WORKBENCH_AGY_HOME: cliStore });
     assert.deepEqual((await isolated.listSessions()).map((s) => s.id), [sharedConv, cliConv]);
 
     const loc = await adapter.sessionLocation(appConv, projB);
