@@ -1381,6 +1381,8 @@ export interface AgentInfo {
     defaultPermissionMode?: string;
     /** False when native model discovery is unavailable; no model picker is offered. */
     modelCatalog?: boolean;
+    /** Installation guidance from the owning machine, including the command for its platform. */
+    cliInstall?: { name: string; install: string; verify: string; docs: string };
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;

@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 /** True if argv[0] resolves to an executable: an absolute/relative path that exists, or a name on PATH. */
-export function commandExists(bin: string): boolean {
+export function commandExists(bin: string, path = process.env.PATH ?? ''): boolean {
   if (!bin) return false;
   if (bin.includes('/') || isAbsolute(bin)) {
     try {
@@ -12,7 +12,7 @@ export function commandExists(bin: string): boolean {
       return false;
     }
   }
-  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const dirs = path.split(delimiter).filter(Boolean);
   return dirs.some((dir) => existsSync(join(dir, bin)));
 }
 

@@ -360,6 +360,8 @@ export interface AgentAdapter {
     modelSwitch?: boolean;
     /** False when the native CLI has no model catalog; keep its defaults without a picker. */
     modelCatalog?: boolean;
+    /** Installation guidance for the machine that owns the adapter. Commands are presentation only. */
+    cliInstall?: { name: string; install: string; verify: string; docs: string };
     /** User-controlled experimental streaming bridge, not a native protocol capability. */
     streamBridge?: StreamBridgeCapability;
     resume: boolean;
