@@ -311,6 +311,27 @@ class ImpactTests(unittest.TestCase):
                         )
                         self.assertNotEqual(bad.returncode, 0, blocked)
 
+    def test_deprecated_dashboard_paths_preserve_presentation_and_full_impact_classification(self) -> None:
+        from scripts.ci.impact_plan import Change, candidate, is_frontend_path, is_full_risk_path
+        from scripts.development_dependencies import _resolve_project_relpath
+
+        pres_kind, _ = candidate([Change("M", "deprecated/dashboard/src/views/dashboard-page.tsx")])
+        self.assertEqual(pres_kind, "presentation")
+        self.assertTrue(is_frontend_path("deprecated/dashboard/src/views/dashboard-page.tsx"))
+
+        full_kind, _ = candidate([Change("M", "deprecated/dashboard/package.json")])
+        self.assertEqual(full_kind, "full")
+        self.assertTrue(is_full_risk_path("deprecated/dashboard/package.json"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps/presentation/dashboard").mkdir(parents=True)
+            (root / "apps/presentation/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "apps/presentation/dashboard")
+            (root / "deprecated/dashboard").mkdir(parents=True)
+            (root / "deprecated/dashboard/package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(_resolve_project_relpath(root, "dashboard"), "deprecated/dashboard")
+
 
 if __name__ == "__main__":
     unittest.main()
