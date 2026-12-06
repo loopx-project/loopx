@@ -190,6 +190,37 @@ function recordedDecisionBindingMatches(row: JsonObject, source: JsonObject, del
   return Object.entries(expected).every(([key, value]) => identity[key] === value);
 }
 
+/** Only the exact receipt-owned creation is attributable when this outcome
+ * discharged the review without a separately accepted Vision path. */
+function successorDecisionTodo(source: JsonObject): string | null {
+  const delta = objectOrNull(objectOrNull(source.autonomous_replan_ack)?.semantic_delta);
+  const vision = objectOrNull(source.agent_vision);
+  if (!delta || !Array.isArray(delta.satisfying_outcomes) ||
+      delta.satisfying_outcomes.includes("fresh_vision_path_outcome") ||
+      !delta.satisfying_outcomes.includes("new_runnable_successor") ||
+      !Array.isArray(delta.outcomes) || !delta.outcomes.includes("new_runnable_successor") ||
+      objectOrNull(source.settlement_identity)?.binding_kind !== "autonomous_replan" ||
+      delta.successor_origin_obligation_id !== source.replan_obligation_id) return null;
+  const todo = delta.successor_todo_id;
+  const binding = objectOrNull(delta.successor_binding);
+  if (typeof todo !== "string" || !ID.test(todo) || !binding ||
+      typeof binding.action_kind !== "string" || !ID.test(binding.action_kind) ||
+      !(typeof binding.target_key === "string" && binding.target_key.trim() ||
+        Array.isArray(binding.explore_result_node_refs) && binding.explore_result_node_refs.some(ref => typeof ref === "string" && ID.test(ref))) ||
+      !Array.isArray(vision?.todo_delta) || !vision.todo_delta.includes(`create:${todo}`)) return null;
+  return todo;
+}
+
+function recordedVisionPath(vision: JsonObject | null): JsonObject | null {
+  try {
+    const [path] = normalizeGoalPathDelta(vision?.path_delta);
+    return path && FRESH_PATH_DISPOSITIONS.has(String(path.outcome)) &&
+      Array.isArray(path.evidence_refs) && path.evidence_refs.length ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 function recordedDecisionSource(row: JsonObject): boolean {
   const source = objectOrNull(row._source_facts);
   const vision = objectOrNull(source?.agent_vision);
@@ -201,7 +232,8 @@ function recordedDecisionSource(row: JsonObject): boolean {
     (vision.goal_id == null || vision.goal_id === row.goal_id) &&
     ack?.schema_version === "autonomous_replan_ack_v0" && ack.recorded === true &&
     delta?.schema_version === "replan_semantic_delta_v0" && delta.accepted === true &&
-    Array.isArray(delta.satisfying_outcomes) && delta.satisfying_outcomes.includes("fresh_vision_path_outcome");
+    (Array.isArray(delta.satisfying_outcomes) && delta.satisfying_outcomes.includes("fresh_vision_path_outcome") ||
+      successorDecisionTodo(source) !== null && recordedVisionPath(vision) !== null);
 }
 
 function acceptedDecisionSource(row: JsonObject): boolean {
@@ -212,12 +244,8 @@ function acceptedDecisionSource(row: JsonObject): boolean {
 function recordedDecision(row: JsonObject): JsonObject | null {
   if (!recordedDecisionSource(row)) return null;
   const source = objectOrNull(row._source_facts)!;
-  let path: JsonObject | null;
-  try {
-    [path] = normalizeGoalPathDelta(objectOrNull(source.agent_vision)?.path_delta);
-  } catch { return null; }
-  if (!path || !FRESH_PATH_DISPOSITIONS.has(String(path.outcome)) ||
-      !Array.isArray(path.evidence_refs) || !path.evidence_refs.length) return null;
+  const path = recordedVisionPath(objectOrNull(source.agent_vision));
+  if (!path) return null;
   const ref = objectOrNull(source.goal_ref);
   if (source.goal_ref != null && (!ref || ref.goal_id !== row.goal_id ||
       typeof ref.goal_instance_id !== "string" || !ID.test(ref.goal_instance_id))) return null;
@@ -264,6 +292,8 @@ function inGoalScope(current: JsonObject | null, recorded: unknown): boolean {
 }
 
 function plannedTodoIds(source: JsonObject): string[] {
+  const successor = successorDecisionTodo(source);
+  if (successor !== null) return [successor];
   // todo_delta predates typed work links and permits descriptive text. A
   // legacy description remains unresolved; it must not poison later reads.
   const declared = Array.isArray(source.planned_todo_ids) ? source.planned_todo_ids : [];

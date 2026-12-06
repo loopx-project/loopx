@@ -8,13 +8,14 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
-from test_replan_successor_durable_ack import AGENT, GOAL, history
+from test_replan_successor_durable_ack import AGENT, GOAL, history, stride_vision
 
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
@@ -117,6 +118,97 @@ def _add(call, obligation_id: str):
         "--text", "Independently verify the source artifact", "--task-class", "advancement_task",
         "--action-kind", "validate", "--target-key", "independent-source-artifact",
         "--operation-id", "periodic-source-successor", "--replan-obligation-id", obligation_id)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_settled_successor_decision_links_its_delivery_in_the_next_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    call, _, _ = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    original = _guard(call)
+    obligation = original["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"]
+    assert original["decision"] == "autonomous_replan_required"
+    created = call(
+        "todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--text", "Verify an independent source", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "independent-source-result",
+        "--operation-id", "source-result-successor", "--replan-obligation-id", obligation,
+        "--turn-instance-id", TURN,
+    )
+    todo = created["todo_id"]
+    opening = tmp_path / "decision.json"
+    stride = original["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision = stride_vision(stride, evidence_ref="evidence:independent-source-basis")
+    opening.write_text(json.dumps({**vision, "todo_delta": [f"create:{todo}"]}))
+    ack = call(
+        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--replan-obligation-id", obligation, "--turn-instance-id", TURN,
+        "--progress-scope", "agent_lane", "--classification", "select_independent_source",
+        "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
+        "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(opening),
+        "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+    )
+    assert ack["autonomous_replan_ack"]["semantic_delta"]["satisfying_outcomes"] == ["new_runnable_successor"]
+    assert ack["settlement_progress"]["state"] == "settled"
+    assert [receipt["step_kind"] for receipt in ack["settlement_result"]["receipts"]] == [
+        "validation", "durable_writeback", "quota_spend",
+    ]
+
+    work_turn = "turn-independent-source-result"
+    admitted = _guard(call, work_turn)
+    assert admitted["normal_delivery_allowed"] and admitted["selected_todo"]["todo_id"] == todo
+    completed = call("todo", "complete", "--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", todo,
+        "--turn-instance-id", work_turn, "--evidence", "evidence:verified-independent-source")
+    assert completed["status"] == "done"
+    work = tmp_path / "delivery.json"
+    work.write_text(json.dumps({
+        "state": "vision_patch_proposed", "vision_patch": {"acceptance_summary": "One source verified. Coverage remains open."},
+        "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
+            "prior_assumption": "The independent source might change the acceptance basis.",
+            "observed_reality": "The source supplied the missing verification.",
+            "changed": ["Use the independently verified source for subsequent coverage."],
+            "evidence_refs": ["evidence:verified-independent-source"]},
+    }))
+    delivery = call(
+        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", todo,
+        "--turn-instance-id", work_turn, "--classification", "verify_independent_source",
+        "--delivery-boundary", "semantic_closeout", "--delivery-batch-scale", "implementation",
+        "--delivery-outcome", "outcome_progress", "--agent-vision-json", str(work),
+        "--progress-result-class", "advanced", "--progress-evidence-id", "evidence:verified-independent-source",
+        "--settle-turn", "--settlement-receipt", "--no-global-sync", "--suppress-external-sinks",
+    )
+    assert delivery["settlement_progress"]["state"] == "settled"
+    original_reentry = _guard(call)
+    assert original_reentry["heartbeat_receipt"]["settlement_identity"] == original["heartbeat_receipt"]["settlement_identity"]
+    assert original_reentry["effective_action"] == "heartbeat_settled_skip"
+
+    capture_dir = tmp_path / "followthrough-capture"
+    next_review = call(
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--turn-instance-id", "turn-review-independent-source", "--decision-output-dir", str(capture_dir),
+    )
+    assert next_review["decision"] == "autonomous_replan_required"
+    capture = capture_dir / "decision.json"
+    review = call(
+        "quota", "replan-view", "--decision-file", str(capture),
+        "--capture-sha256", sha256(capture.read_bytes()).hexdigest(),
+        "--source-hash", next_review["contract_binding"]["content_hash"], "--replan-stage", "review",
+    )
+    followthrough = review["decision_followthrough"]
+    previous = followthrough["previous_decision"]
+    assert previous["turn_instance_id"] == TURN
+    assert previous["replan_obligation_id"] == obligation
+    assert previous["todo_id"] is None
+    assert previous["stride_decision"]["reference_obligation_id"] == obligation
+    assert followthrough["execution_and_goal_gain"] == "unknown"
+    planned, = followthrough["planned_work"]
+    assert planned["todo_id"] == todo and planned["current"]["status"] == "done"
+    ref, = planned["observation_refs"]
+    work_result = call("history", "--goal-id", GOAL, "--agent-id", AGENT, "--evidence-ref", ref)["evidence"]
+    assert work_result["progress_observation"]["evidence_ids"] == ["evidence:verified-independent-source"]
+    previous_result = call("history", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--evidence-ref", previous["evidence_ref"])["evidence"]
+    assert previous_result == previous
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

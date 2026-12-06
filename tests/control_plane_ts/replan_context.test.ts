@@ -535,6 +535,47 @@ test("autonomous decisions return through their own binding and resolve without 
   assert.equal(ordinary.decision_followthrough.previous_decision.evidence_ref, context.decision_followthrough.previous_decision.evidence_ref);
 });
 
+test("an accepted successor emits only its receipt-backed work and preserves the previous decision for incomplete records", () => {
+  const todoId = "todo_source_result";
+  const record = autonomousReviewed(2);
+  const source = record._source_facts as JsonObject;
+  const vision = source.agent_vision as JsonObject;
+  const ack = source.autonomous_replan_ack as JsonObject;
+  const delta = {
+    ...ack.semantic_delta,
+    outcomes: ["new_runnable_successor"], satisfying_outcomes: ["new_runnable_successor"],
+    successor_todo_id: todoId, successor_origin_obligation_id: source.replan_obligation_id,
+    successor_binding: {action_kind: "validate", target_key: "independent-source"},
+  };
+  const path = {...vision, todo_delta: [`create:${todoId}`, "retain:todo_unrelated"]};
+  source.agent_vision = path;
+  source.planned_todo_ids = [todoId, "todo_unrelated"];
+  source.autonomous_replan_ack = {...ack, semantic_delta: delta};
+  const result = subsequent(3, todoId);
+  const context = projectReplanContext({...request, rows: [reviewed(), record, result]});
+  const follow = context.decision_followthrough;
+  assert.equal(follow.previous_decision.replan_obligation_id, source.replan_obligation_id);
+  assert.equal(follow.previous_decision.todo_id, null);
+  assert.deepEqual(follow.planned_work.map((work: JsonObject) => work.todo_id), [todoId]);
+  assert.equal(follow.planned_work[0].observation_refs.length, 1);
+  assert.equal(follow.execution_and_goal_gain, "unknown");
+  assert.deepEqual(validateReplanContext(context), context);
+
+  const invalid = [
+    {agent_vision: {...path, path_delta: undefined}},
+    {agent_vision: {...path, path_delta: {outcome: "replan"}}},
+    {agent_vision: {...path, todo_delta: [`retain:${todoId}`]}},
+    {autonomous_replan_ack: {...ack, semantic_delta: {...delta, successor_todo_id: "todo_unrelated"}}},
+    {autonomous_replan_ack: {...ack, semantic_delta: {...delta, successor_origin_obligation_id: "replan-foreign"}}},
+    {autonomous_replan_ack: {...ack, semantic_delta: {...delta, outcomes: []}}},
+  ];
+  for (const patch of invalid) {
+    const damaged = {...record, _source_facts: {...source, ...patch}};
+    const projected = projectReplanContext({...request, rows: [reviewed(), damaged, result]});
+    assert.equal(projected.decision_followthrough.previous_decision.todo_id, "todo-a");
+  }
+});
+
 test("autonomous followthrough rejects conflicting identities, bindings and acknowledgements", () => {
   const valid = autonomousReviewed();
   const source = valid._source_facts as JsonObject;

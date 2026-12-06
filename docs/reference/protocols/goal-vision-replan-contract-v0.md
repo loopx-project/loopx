@@ -328,6 +328,20 @@ progress references. This read-only history projection also applies with stride
 及其后续进展。stride 为 `off` 时也保留这一只读历史投影，不会启用 stride 策略或
 其 Explore 上下文。
 
+When the admitted Turn discharges its obligation by creating a runnable
+successor, the next review also reads its recorded evidence-linked decision
+when the Vision declares `create:<todo_id>` for the exact successor in the
+accepted ACK and that Todo originates in the same obligation. That receipt
+attributes only the bound successor and its later result. A successor-only
+writeback without a valid path leaves the latest qualified decision available.
+This readback changes neither the ACK's satisfying outcomes nor work authority.
+
+原回合通过创建可执行后继满足重规划义务时，如果记录的 Vision 路径关联了证据，
+并以 `create:<todo_id>` 声明已接受回执中的确切后继，且该 Todo 来自同一义务，
+则下一次审阅回读这项决策。回执只关联所绑定的后继及其后续结果。只有后继、
+缺少有效路径的回写会保留最近一项已通过资格检查的决策。此读回保持回执的
+义务满足结果和工作权限。
+
 The projection uses the existing Goal/Agent/Turn binding and immutable
 history source order; timestamps do not decide causality. The full local index
 supplies append positions. Compact newest-first carriers and the named
