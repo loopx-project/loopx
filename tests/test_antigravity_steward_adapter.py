@@ -5921,3 +5921,273 @@ def test_probe_cascade_running_distinguishes_running_idle_missing_and_fallback(m
         )
         is False
     )
+
+
+def test_same_execution_steering_input_completes_on_trusted_owner_and_fails_closed_otherwise(
+    tmp_path, language_server, monkeypatch
+) -> None:
+    import hashlib
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.chat_agent import CodexChatAgentError
+
+    exec_id = "exec-steered-1"
+    target_uri = (tmp_path / "verify_tree.ts").as_uri()
+    final_body = (
+        "Unified VerifyTree in TypeScript.\n\n<loopx-review-json>"
+        + json.dumps(
+            {
+                "schema_version": "loopx_chat_agent_response_v0",
+                "message": "",
+                "proposals": [],
+                "protected_action": None,
+                "goal_draft": None,
+                "context_handoff": None,
+                "gate": None,
+                "unfinished_work": None,
+            }
+        )
+        + "</loopx-review-json>"
+    )
+
+    def _build_steered_steps(
+        prompt_text: str,
+        *,
+        steering_exec_id: str | None = exec_id,
+        steering_source: str | None = "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+        steering_status: str = "CORTEX_STEP_STATUS_DONE",
+    ) -> list[dict[str, Any]]:
+        steer_meta: dict[str, Any] = {
+            "createdAt": "2026-12-06T12:02:25Z",
+            "sourceTrajectoryStepInfo": {"stepIndex": 2},
+        }
+        if steering_exec_id is not None:
+            steer_meta["executionId"] = steering_exec_id
+        if steering_source is not None:
+            steer_meta["source"] = steering_source
+        return [
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                    "createdAt": "2026-12-06T12:00:31Z",
+                    "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+                    "executionId": exec_id,
+                    "sourceTrajectoryStepInfo": {"stepIndex": 0},
+                },
+                "userInput": {"items": [{"text": prompt_text}]},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                    "createdAt": "2026-12-06T12:01:10Z",
+                    "source": "CORTEX_STEP_SOURCE_MODEL",
+                    "executionId": exec_id,
+                    "sourceTrajectoryStepInfo": {"stepIndex": 1},
+                },
+                "viewFile": {"absolutePathUri": target_uri, "content": "export interface VerifyTree {}"},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "status": steering_status,
+                "metadata": steer_meta,
+                "userInput": {"items": [{"text": "Express VerifyTree in TypeScript, not Python."}]},
+            },
+            {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {
+                    "createdAt": "2026-12-06T12:04:00Z",
+                    "source": "CORTEX_STEP_SOURCE_MODEL",
+                    "executionId": exec_id,
+                    "sourceTrajectoryStepInfo": {"stepIndex": 3},
+                },
+                "plannerResponse": {
+                    "response": final_body,
+                    "stopReason": "STOP_REASON_STOP_PATTERN",
+                },
+            },
+        ]
+
+    # 1. Live trusted_owner turn adopts in-flight explicit owner steering in the same executionId.
+    trusted_adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
+    sent_prompt = trusted_adapter._build_turn_prompt("Analyze VerifyTree")
+    steered_steps = _build_steered_steps(sent_prompt)
+    _native_clock(
+        monkeypatch,
+        language_server,
+        [
+            {"at": 1.0, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steered_steps[:3]},
+            {"at": 2.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": steered_steps},
+        ],
+    )
+    events: list[tuple[str, Any]] = []
+    parsed = trusted_adapter.start_turn("Analyze VerifyTree", lambda k, d: events.append((k, d)))
+    assert parsed["message"] == "Unified VerifyTree in TypeScript."
+    assert not language_server["cancelled"].is_set()
+    assert any(k == "answer.final" for k, _ in events)
+
+    # 2. Feature-off / untrusted restricted profile still rejects multiple USER_INPUT steps.
+    language_server["active"] = False
+    restricted_adapter = adapter_for(tmp_path, runtime_profile="restricted")
+    restricted_prompt = restricted_adapter._build_turn_prompt("Analyze VerifyTree")
+    _native_clock(
+        monkeypatch,
+        language_server,
+        [{"at": 1.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": _build_steered_steps(restricted_prompt)}],
+    )
+    with pytest.raises(CodexChatAgentError) as restricted_err:
+        restricted_adapter.start_turn("Analyze VerifyTree")
+    assert restricted_err.value.error_code == "upstream_transport_failure"
+    assert "native Antigravity input changed" in str(restricted_err.value)
+
+    # 3. Foreign executionId, missing source, or cancelled steering status fails closed on trusted_owner.
+    for bad_kwargs in (
+        {"steering_exec_id": "exec-foreign"},
+        {"steering_exec_id": None},
+        {"steering_source": "CORTEX_STEP_SOURCE_SYSTEM"},
+        {"steering_status": "CORTEX_STEP_STATUS_CANCELED"},
+    ):
+        language_server["active"] = False
+        probe_adapter = adapter_for(tmp_path, runtime_profile="trusted_owner")
+        probe_prompt = probe_adapter._build_turn_prompt("Analyze VerifyTree")
+        _native_clock(
+            monkeypatch,
+            language_server,
+            [{"at": 1.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": _build_steered_steps(probe_prompt, **bad_kwargs)}],
+        )
+        with pytest.raises(CodexChatAgentError) as bad_err:
+            probe_adapter.start_turn("Analyze VerifyTree")
+        assert bad_err.value.error_code == "upstream_transport_failure"
+
+    # 4. Read-only observations (completed_result, interrupted_answer, metadata_review_capacity)
+    #    keep the full steered execution together while still splitting at a later independent turn.
+    later_turn_steps = [
+        *steered_steps,
+        {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-06T12:13:11Z",
+                "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+                "executionId": "exec-later-turn",
+                "sourceTrajectoryStepInfo": {"stepIndex": 4},
+            },
+            "userInput": {"items": [{"text": "Follow-up turn"}]},
+        },
+        {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-06T12:14:00Z",
+                "source": "CORTEX_STEP_SOURCE_MODEL",
+                "executionId": "exec-later-turn",
+                "sourceTrajectoryStepInfo": {"stepIndex": 5},
+            },
+            "plannerResponse": {
+                "response": "Second turn reply.",
+                "stopReason": "STOP_REASON_STOP_PATTERN",
+            },
+        },
+    ]
+    active_obs_steps: list[dict[str, Any]] = steered_steps
+
+    def obs_rpc(_url: str, _token: str, method: str, body: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if method == "GetCascadeTrajectory":
+            return {
+                "trajectory": {"cascadeId": "steered-obs"},
+                "numTotalSteps": len(active_obs_steps),
+                "status": "CASCADE_RUN_STATUS_IDLE",
+            }
+        if method == "GetUserStatus":
+            return {
+                "userStatus": {
+                    "email": "synthetic@invalid.example",
+                    "cascadeModelConfigData": {
+                        "clientModelConfigs": [
+                            {
+                                "modelId": "gemini-4-argon-high",
+                                "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2030-01-01T00:00:00Z"},
+                            }
+                        ]
+                    },
+                }
+            }
+        assert method == "GetCascadeTrajectorySteps"
+        off = int(body.get("stepOffset") or 0)
+        end = int(body.get("endIndex") or len(active_obs_steps))
+        return {"steps": deepcopy(active_obs_steps[off:end])}
+
+    monkeypatch.setattr(native, "time", time)
+    monkeypatch.setattr(native, "discover_antigravity_language_server", lambda **_kw: {"url": "http://127.0.0.1:1", "csrf_token": "tok"})
+    monkeypatch.setattr(native, "_rpc_post", obs_rpc)
+    monkeypatch.setattr(native, "manager_input_matches", lambda text, **_: text == sent_prompt)
+    anchor = {
+        "thread_id": "steered-obs",
+        "start_step_index": 0,
+        "input_sha256": hashlib.sha256(sent_prompt.encode()).hexdigest(),
+    }
+
+    completed = native.AntigravityAdapter.completed_result_observation(
+        cascade_id="steered-obs",
+        request_ref="a" * 24,
+        message="Analyze VerifyTree",
+        started_at="2026-12-06T12:00:00Z",
+        completed_at="2026-12-06T12:05:00Z",
+        work_dir=tmp_path,
+        input_anchor=anchor,
+        include_retained_result=True,
+    )
+    assert completed is not None
+    assert completed["response"]["message"] == "Unified VerifyTree in TypeScript."
+    assert completed["latest_input_verified"] is True
+    assert completed["normal_terminal_verified"] is True
+
+    cap = native.AntigravityAdapter.metadata_review_capacity(
+        cascade_id="steered-obs",
+        model_id="gemini-4-argon-high",
+    )
+    assert cap is not None
+    assert cap["normal_completion"] is True
+    assert cap["execution_id"] == exec_id
+
+    active_obs_steps = later_turn_steps
+    completed_with_later = native.AntigravityAdapter.completed_result_observation(
+        cascade_id="steered-obs",
+        request_ref="a" * 24,
+        message="Analyze VerifyTree",
+        started_at="2026-12-06T12:00:00Z",
+        completed_at="2026-12-06T12:05:00Z",
+        work_dir=tmp_path,
+        input_anchor=anchor,
+    )
+    assert completed_with_later is not None
+    assert completed_with_later["response"]["message"] == "Unified VerifyTree in TypeScript."
+    assert completed_with_later["latest_input_verified"] is False
+    assert completed_with_later["end_step_index"] == 4
+
+    interrupted_steered = [
+        *steered_steps[:3],
+        {
+            "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": "2026-12-06T12:04:05Z",
+                "executionId": exec_id,
+                "sourceTrajectoryStepInfo": {"stepIndex": 3},
+            },
+            "errorMessage": {"error": {"shortError": "EOF"}},
+        },
+    ]
+    active_obs_steps = interrupted_steered
+    interrupted = native.AntigravityAdapter.interrupted_answer_observation(
+        cascade_id="steered-obs",
+        request_ref="a" * 24,
+        message="Analyze VerifyTree",
+        started_at="2026-12-06T12:00:00Z",
+        completed_at="2026-12-06T12:05:00Z",
+        input_anchor=anchor,
+    )
+    assert interrupted is not None
+    assert interrupted["visible_results"] == [{"file_uri": target_uri, "content": "export interface VerifyTree {}"}]
+    assert interrupted["end_step_index"] == 4
