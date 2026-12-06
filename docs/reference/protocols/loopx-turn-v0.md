@@ -529,7 +529,11 @@ physical subdirectory must match the admitted Goal and Todo write scopes.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
 artifact references. The existing project permission profile limits both roles
-and disables native MCP tools for the preview.
+and disables native MCP tools for the preview. An automatic context strategy
+from the CLI or Goal policy is incompatible with a new role preview. The CLI
+rejects that combination before the Turn's start hooks. Use
+`--context-strategy-mode off` for a role preview on a Goal with automatic
+strategy configured.
 
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
@@ -583,6 +587,8 @@ input with the same operation ID and content returns its original receipt.
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+新的双角色预览与 CLI 或 Goal 配置的自动上下文策略互斥，CLI 在 Turn 启动钩子前拒绝。
+Goal 已配置自动策略时，可用 `--context-strategy-mode off` 启动双角色预览。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
 读回尝试序号与角色，省略会话 ID。执行者持有修改锁期间，查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
