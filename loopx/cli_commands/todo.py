@@ -89,6 +89,7 @@ from .todo_settlement import (
     _validated_replan_successor_obligation as _validated_replan_successor_obligation,
     dispatch_todo_complete_post_writeback,
     reconcile_todo_complete_settlement,
+    require_runnable_recovered_successor,
 )
 
 PrintPayload = Callable[
@@ -322,13 +323,15 @@ def handle_todo_command(
             }
         elif args.todo_command == "add":
             validate_todo_add_options(args)
-            replan_obligation_id = _validated_replan_successor_obligation(
+            replan_obligation_id, successor_revision = _validated_replan_successor_obligation(
                 args,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
+                goal_ref=goal_ref,
             )
             add_todo = partial(
                 add_goal_todo,
+                expected_provider_revision=successor_revision,
                 operation_id=args.operation_id,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -394,6 +397,10 @@ def handle_todo_command(
                 runtime_root = resolve_runtime_root(
                     load_registry(registry_path), runtime_root_arg
                 )
+                if successor_revision is not None:
+                    require_runnable_recovered_successor(
+                        preview, runtime_root=runtime_root, goal_id=args.goal_id,
+                    )
                 successor_settlement = read_heartbeat_settlement(
                     runtime_root,
                     goal_id=args.goal_id,
@@ -451,6 +458,11 @@ def handle_todo_command(
                         "replan successor does not match the original Turn obligation"
                     )
             payload = add_todo(dry_run=bool(args.dry_run))
+            if args.dry_run and successor_revision is not None and payload.get("ok"):
+                runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg)
+                require_runnable_recovered_successor(
+                    payload, runtime_root=runtime_root, goal_id=args.goal_id,
+                )
             if replan_obligation_id and payload.get("ok"):
                 payload["replan_transition"] = {
                     "schema_version": "replan_successor_transition_v0",

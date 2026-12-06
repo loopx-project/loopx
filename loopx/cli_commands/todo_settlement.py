@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import shlex
 from typing import Any
@@ -16,8 +16,10 @@ from ..control_plane.agents.capability_gate import (
 )
 from ..control_plane.capability_hooks import PostWritebackHookRegistration
 from ..control_plane.coordination.local_authority import (
-    read_canonical_todo_fields_if_promoted,
+    read_canonical_todos_if_promoted,
 )
+from ..control_plane.effect_program import SettlementBindingKind
+from ..control_plane.goals.goal_frontier.ack_policy import replan_successor_transition_ack
 from ..control_plane.quota.settlement import (
     QuotaSettlementReadback,
     SettlementIdentity,
@@ -30,10 +32,14 @@ from ..control_plane.quota.settlement import (
 )
 from ..control_plane.runtime.time import chronology_key
 from ..control_plane.todos.contract import replan_successor_semantic_binding
+from ..control_plane.todos.goal_todo_projection import summary_items
+from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents, evaluate_todo_resume_conditions
+from ..control_plane.todos.todo_semantics import todo_item_is_actionable_open
 from ..control_plane.turn_driver.journal_store import turn_journal_observed_capabilities
 from ..control_plane.work_items.replan_history_codec import (
     effective_turn_cadence_context,
 )
+from ..control_plane.work_items.replan_semantics_codec import receipt_bound_successor_review
 from ..control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
@@ -141,15 +147,75 @@ def _todo_settlement_plan(
     )
 
 
+def require_runnable_recovered_successor(
+    preview: Mapping[str, Any], *, runtime_root: Path, goal_id: str,
+) -> None:
+    """Qualify the planned Todo before binding or committing its transition."""
+    todo = preview.get("todo")
+    if isinstance(todo, dict) and todo.get("status") == "open" and todo.get("resume_when"):
+        snapshot = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
+        if snapshot.get("provider_revision") != preview.get("provider_revision"):
+            raise ValueError("canonical Todo revision changed before successor validation")
+        condition = evaluate_todo_resume_conditions(
+            [todo], source_items=snapshot["todos"],
+            rollout_events=TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id),
+        ).get(todo["todo_id"])
+        todo = {**todo, "resume_ready": (condition or {}).get("satisfied") is True}
+    if not isinstance(todo, dict) or not todo_item_is_actionable_open(todo):
+        raise ValueError("a receipt-bound replan successor must be runnable before creation")
+
+
+def _original_successor_obligation(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_ref: dict[str, str] | None,
+    requested: str,
+) -> dict[str, Any] | None:
+    turn_id = getattr(args, "turn_instance_id", None)
+    if not turn_id:
+        return None
+    receipt = read_heartbeat_settlement(
+        runtime_root,
+        goal_id=args.goal_id,
+        agent_id=args.claimed_by,
+        todo_id=None,
+        turn_instance_id=turn_id,
+        resolve_original_binding=True,
+        registry_path=registry_path,
+        goal_ref=goal_ref,
+    )
+    if receipt is None or receipt.identity.failure is not None or not receipt.replan_execution_pending:
+        return None
+    identity = receipt.identity.value
+    guard = receipt.semantic_replan_guard or {}
+    review = guard.get("selected_review_source")
+    if (
+        identity is None
+        or identity.binding_kind is not SettlementBindingKind.AUTONOMOUS_REPLAN
+        or identity.replan_obligation_id != requested
+        or guard.get("scope") != "turn_guard"
+        or guard.get("selected_obligation_id") != requested
+    ):
+        return None
+    return receipt_bound_successor_review(
+        obligation_id=requested,
+        agent_id=identity.agent_id,
+        review=review if isinstance(review, dict) else None,
+    )
+
+
 def _validated_replan_successor_obligation(
     args: argparse.Namespace,
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
-) -> str | None:
+    goal_ref: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
     requested = str(getattr(args, "replan_obligation_id", None) or "").strip()
     if not requested:
-        return None
+        return None, None
     if not (
         args.role == "agent"
         and args.task_class == "advancement_task"
@@ -173,10 +239,10 @@ def _validated_replan_successor_obligation(
         )
     registry = load_registry(registry_path)
     runtime_root = resolve_runtime_root(registry, runtime_root_arg)
-    todo_fields = read_canonical_todo_fields_if_promoted(
-        runtime_root=runtime_root,
-        goal_id=args.goal_id,
+    canonical = read_canonical_todos_if_promoted(
+        runtime_root=runtime_root, goal_id=args.goal_id, include_summary=True,
     )
+    todo_fields = canonical["_todo_fields"]
     state_text = ""
     existing_runs, _ = load_index(
         runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl"
@@ -228,6 +294,28 @@ def _validated_replan_successor_obligation(
             registry_path=registry_path,
         ),
     )
+    expected_provider_revision = None
+    if (obligation or {}).get("obligation_id") != requested:
+        recovered = _original_successor_obligation(
+            args,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_ref=goal_ref,
+            requested=requested,
+        )
+        if recovered is not None and not replan_successor_transition_ack(
+            todo_fields.get("agent_todos"),
+            agent_id=args.claimed_by,
+            replan_obligation=recovered,
+            agent_todo_items=summary_items(todo_fields, "agent"),
+        ):
+            # Compare against the snapshot used to establish that a successor
+            # is still owed, including when a second creator races this one.
+            revision = canonical.get("provider_revision")
+            if not isinstance(revision, str) or not revision:
+                raise ValueError("receipt-bound successor requires a canonical provider revision")
+            obligation = recovered
+            expected_provider_revision = revision
     current = str((obligation or {}).get("obligation_id") or "").strip()
     if not current:
         raise ValueError(
@@ -262,7 +350,7 @@ def _validated_replan_successor_obligation(
                 },
             },
         )
-    return current
+    return current, expected_provider_revision
 
 
 def reconcile_todo_complete_settlement(
