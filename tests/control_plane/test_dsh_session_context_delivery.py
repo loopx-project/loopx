@@ -1,17 +1,20 @@
 """File continuity travels through the ordinary DSH Turn and its OAR open."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 
 import pytest
 
 from loopx.cli import main
 from loopx.cli_commands import turn_dsh_host
 from loopx.control_plane.quota.turn_envelope import restore_context_delivery
-from loopx.control_plane.turn_driver.decision_capture import read_context_capture_file, read_context_read_reference
+from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 from loopx.hosts.dsh import turn_host_adapter
+from loopx.hosts.dsh_capabilities import DSH_CONTEXT_READ_OUTPUT_BYTES
 from loopx.hosts.oar_client import OarSessionClient
 from tests.test_loopx_turn_driver import _write_live_fixture
 
@@ -100,13 +103,28 @@ def test_dsh_resumes_with_file_delta_only_after_native_session_readback(tmp_path
             digest = argv[argv.index("--capture-sha256") + 1]
         return path, digest
 
-    def read(command):
-        path, digest = pointer(command)
-        return read_context_capture_file(path, digest, private=True)[2]
+    def read_all_pages(command):
+        _, digest = pointer(command)
+        content = bytearray()
+        while command:
+            argv = shlex.split(command)
+            page_output = subprocess.run(argv, check=True, capture_output=True, timeout=30).stdout
+            assert len(page_output) <= DSH_CONTEXT_READ_OUTPUT_BYTES
+            page = json.loads(page_output)
+            assert page["ok"] and page["sha256"] == digest
+            assert page["offset"] == len(content)
+            content.extend(page["content"].encode())
+            if page["eof"]:
+                assert len(content) == page["total_bytes"]
+                assert hashlib.sha256(content).hexdigest() == digest
+                return json.loads(content)
+            assert page["offset"] < page["next_offset"] == len(content)
+            command = page["next_command"]
+        pytest.fail("context reader ended before EOF")
 
-    delivery = read(refs["command"])
-    baseline = read(refs["baseline_reference"]["command"])
-    current = read(refs["recovery"]["command"])
+    delivery = read_all_pages(refs["command"])
+    baseline = read_all_pages(refs["baseline_reference"]["command"])
+    current = read_all_pages(refs["recovery"]["command"])
     assert delivery["target"]["session_id"] == sessions[0]
     for index, key in enumerate(("base", "target")):
         original = prompts[index]["detail_ref"]["captured_decision"]
