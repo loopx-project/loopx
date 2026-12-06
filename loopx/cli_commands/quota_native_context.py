@@ -274,6 +274,13 @@ def project_saved_context_capture(
         metadata = root.lstat()
         if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
             raise ValueError("saved projection needs a private physical capture root owned by this user")
+        if root.name == "context-delivery":
+            try:
+                from .context_delivery_retention import maybe_prune_context_delivery_root
+
+                maybe_prune_context_delivery_root(root, runtime_root=root.parent)
+            except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
+                pass
         cache = Path(tempfile.mkdtemp(prefix="context-", dir=root))
         # The Host may have captured this guard before native SessionStart.
         # Carry the now-active transport into its selection presentation, not

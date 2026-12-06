@@ -1070,6 +1070,24 @@ host default such as `/tmp`; if that binding cannot be proven, report `unresolve
 LoopX never records raw metrics, paths, provider logs, or the receipt in the
 envelope, and the receipt does not grant launch authority.
 
+To generate a host-verified `benchmark_resource_headroom_receipt_v0` (including
+macOS `vm.swapusage` / `memory_pressure` swap-and-compressor saturation behind
+`Virtualization.framework` or QEMU guests, Linux `/proc/meminfo`, explicit
+runner-resolved persistent/scratch storage roots, file descriptors, and user
+process headroom) instead of hand-crafting synthetic `"sufficient"` receipts:
+
+```bash
+loopx benchmark resource-headroom-probe \
+  --persistent-path <runner-artifact-root> \
+  --temporary-path <runner-scratch-root> \
+  --provider-capacity-state sufficient \
+  --output resource-headroom.json \
+  --format json
+```
+
+Omitting `--persistent-path` or `--temporary-path` intentionally emits
+`unresolved` rather than probing a generic host default such as `/tmp`.
+
 ### Token capacity
 
 Token capacity is optional. Campaigns without a configured token envelope retain

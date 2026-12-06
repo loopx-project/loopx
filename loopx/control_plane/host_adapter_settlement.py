@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -152,7 +152,12 @@ def refresh_host_todo_vision(request: HostTodoSettlementRequest, *, run_cli: Hos
     return run_cli(args)
 
 
-def project_host_interaction(output: str, *, replan_reader_argv: list[str] | None = None) -> str:
+def project_host_interaction(
+    output: str,
+    *,
+    replan_reader_argv: list[str] | None = None,
+    before_recovery_allocate: Callable[[Path, Path], None] | None = None,
+) -> str:
     """Keep admission facts; let the typed host lens choose the transport instructions."""
     try:
         packet = json.loads(output)
@@ -178,7 +183,12 @@ def project_host_interaction(output: str, *, replan_reader_argv: list[str] | Non
 
     from .turn_driver.decision_capture import capture_context_recovery, context_capture_read_command
 
-    reference = capture_context_recovery(full, runtime_root=Path(root), index_and_select=False)
+    reference = capture_context_recovery(
+        full,
+        runtime_root=Path(root),
+        index_and_select=False,
+        before_allocate=before_recovery_allocate,
+    )
     if reference.get("available") is False:
         return raw
     command = context_capture_read_command(Path(reference["path"]), reference["sha256"],

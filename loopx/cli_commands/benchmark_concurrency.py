@@ -15,24 +15,30 @@ from ..capabilities.benchmark_toolkit import (
     build_benchmark_concurrency_status,
     configure_benchmark_concurrency_envelope,
     default_benchmark_concurrency_envelope_path,
+    probe_benchmark_resource_headroom,
     read_benchmark_concurrency_envelope,
     release_benchmark_case,
     render_benchmark_concurrency_markdown,
+    render_benchmark_resource_headroom_markdown,
     tune_benchmark_concurrency_target,
 )
+from ..registry import atomic_write_json
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]], None
 ]
 OutputFormat = Callable[[argparse.Namespace], str]
 
-BENCHMARK_CONCURRENCY_COMMANDS = {
+BENCHMARK_CONCURRENCY_PROJECT_COMMANDS = {
     "concurrency-status",
     "concurrency-configure",
     "concurrency-admit",
     "concurrency-release",
     "concurrency-tune",
     "terminal-reconcile",
+}
+BENCHMARK_CONCURRENCY_COMMANDS = BENCHMARK_CONCURRENCY_PROJECT_COMMANDS | {
+    "resource-headroom-probe",
 }
 
 
@@ -173,6 +179,54 @@ def register_benchmark_concurrency_commands(
     )
     _add_execute_argument(tune_parser)
 
+    probe_parser = benchmark_subparsers.add_parser(
+        "resource-headroom-probe",
+        help=(
+            "Probe host memory/swap saturation, runner-resolved storage roots, "
+            "file descriptors, and process headroom into a public-safe receipt."
+        ),
+    )
+    add_subcommand_format(probe_parser)
+    probe_parser.set_defaults(benchmark_concurrency_parser=probe_parser)
+    probe_parser.add_argument(
+        "--persistent-path",
+        help="Runner-resolved persistent artifact/worktree storage path.",
+    )
+    probe_parser.add_argument(
+        "--temporary-path",
+        help="Runner-resolved temporary scratch storage path.",
+    )
+    probe_parser.add_argument(
+        "--provider-capacity-state",
+        choices=("sufficient", "insufficient", "unresolved"),
+        help="Optional caller-verified provider capacity check state.",
+    )
+    probe_parser.add_argument("--ttl-seconds", type=int, default=300)
+    probe_parser.add_argument(
+        "--min-available-memory-bytes", type=int, default=4 * (1 << 30)
+    )
+    probe_parser.add_argument("--max-swap-used-ratio", type=float, default=0.85)
+    probe_parser.add_argument(
+        "--min-macos-memory-free-percent", type=int, default=20
+    )
+    probe_parser.add_argument(
+        "--min-persistent-free-bytes", type=int, default=10 * (1 << 30)
+    )
+    probe_parser.add_argument(
+        "--min-temporary-free-bytes", type=int, default=5 * (1 << 30)
+    )
+    probe_parser.add_argument("--min-file-descriptors", type=int, default=256)
+    probe_parser.add_argument("--min-process-headroom", type=int, default=64)
+    probe_parser.add_argument(
+        "--output",
+        help="Optional output path to atomically write the receipt JSON.",
+    )
+    probe_parser.add_argument(
+        "--require-sufficient",
+        action="store_true",
+        help="Exit with status 2 unless every emitted check is sufficient.",
+    )
+
 
 def _read_json_argument(value: str) -> Any:
     if value == "-":
@@ -214,6 +268,37 @@ def handle_benchmark_concurrency_command(
 ) -> int | None:
     if args.benchmark_command not in BENCHMARK_CONCURRENCY_COMMANDS:
         return None
+    if args.benchmark_command == "resource-headroom-probe":
+        try:
+            probe_payload = probe_benchmark_resource_headroom(
+                persistent_path=args.persistent_path,
+                temporary_path=args.temporary_path,
+                provider_capacity_state=args.provider_capacity_state,
+                ttl_seconds=args.ttl_seconds,
+                min_available_memory_bytes=args.min_available_memory_bytes,
+                max_swap_used_ratio=args.max_swap_used_ratio,
+                min_macos_memory_free_percent=args.min_macos_memory_free_percent,
+                min_persistent_free_bytes=args.min_persistent_free_bytes,
+                min_temporary_free_bytes=args.min_temporary_free_bytes,
+                min_file_descriptors=args.min_file_descriptors,
+                min_process_headroom=args.min_process_headroom,
+            )
+            if args.output:
+                atomic_write_json(Path(args.output).expanduser(), probe_payload)
+        except (OSError, TypeError, ValueError):
+            args.benchmark_concurrency_parser.error(
+                "invalid benchmark resource headroom probe input"
+            )
+        print_payload(
+            probe_payload,
+            output_format(args),
+            render_benchmark_resource_headroom_markdown,
+        )
+        all_sufficient = all(
+            isinstance(item, dict) and item.get("state") == "sufficient"
+            for item in probe_payload.get("checks", [])
+        )
+        return 0 if (all_sufficient or not args.require_sufficient) else 2
     try:
         if project is None:
             raise ValueError("benchmark project route is required")
