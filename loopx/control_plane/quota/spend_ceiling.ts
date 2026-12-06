@@ -53,6 +53,9 @@ type Reservation = {
   unit: SpendUnit;
   amount: number;
   state: "reserved" | "settled" | "released" | "breached";
+  /** True only when the launch applied a real, same-unit upper bound. A soft
+   * admission reserves a placeholder and has no bound to breach. */
+  bounded: boolean;
   created_at: string;
   terminal_evidence: string | null;
   actual: number | null;
@@ -168,6 +171,9 @@ function decode(value: unknown, goal: string): Store {
       unit: u,
       amount,
       state,
+      // Older records predate the flag; only a positive reservation amount
+      // could have come from an applied bound.
+      bounded: r.bounded === undefined ? amount > 0 : requireBoolean(r.bounded, "bounded"),
       created_at: text(r.created_at, "created_at"),
       terminal_evidence: r.terminal_evidence == null ? null : text(r.terminal_evidence, "terminal_evidence"),
       actual: r.actual == null ? null : nonNegativeSpend(r.actual, u, "actual"),
@@ -220,6 +226,10 @@ export type SpendObservation = {
   observed: number;
   coverage: "complete" | "partial" | "unreadable";
 };
+
+/** One observation per rule scope: the Goal rule reads the Goal's own window
+ * and unit, each Agent rule reads its own. Keyed by ``agent_id ?? ""``. */
+export type SpendObservations = Record<string, SpendObservation | null>;
 
 export type SpendLaunchBound = {
   unit: SpendUnit;
@@ -314,12 +324,15 @@ export function evaluateSpendDecision(input: {
   goalId: string;
   agentId: string | null;
   rules: Rule[];
-  observation: SpendObservation | null;
+  observations: SpendObservations;
   launchBound: SpendLaunchBound | null;
   reservations?: Reservation[];
 }): SpendDecision {
   const rules = input.rules;
+  const scopedObservation = (rule: Rule): SpendObservation | null =>
+    input.observations[rule.agent_id ?? ""] ?? null;
   if (rules.length === 0) {
+    const any = Object.values(input.observations)[0] ?? null;
     return {
       schema_version: SPEND_CEILING_DECISION_SCHEMA,
       goal_id: input.goalId,
@@ -330,8 +343,8 @@ export function evaluateSpendDecision(input: {
       unit: null,
       window: null,
       ceiling: null,
-      observed: input.observation?.observed ?? null,
-      coverage: input.observation?.coverage ?? "unknown",
+      observed: any?.observed ?? null,
+      coverage: any?.coverage ?? "unknown",
       launch_bound: null,
       headroom_before: null,
       warning: null,
@@ -339,17 +352,37 @@ export function evaluateSpendDecision(input: {
   }
   const reservations = input.reservations ?? [];
   const decisions = rules.map(rule => evaluateRule(
-    rule, input.observation, input.launchBound, outstandingForRule(reservations, rule),
+    rule, scopedObservation(rule), input.launchBound, outstandingForRule(reservations, rule),
     input.goalId, input.agentId));
   const denied = decisions.filter(d => d.decision === "deny");
   if (denied.length > 0) {
     return [...denied].sort((a, b) =>
       REASON_PRECEDENCE.indexOf(a.reason_code) - REASON_PRECEDENCE.indexOf(b.reason_code))[0];
   }
-  // Report the tightest admitting rule, keeping any warning raised by a parent.
+  // Report the rule that actually constrains this launch: a hard rule before a
+  // soft one, then the smallest remaining headroom. Ceiling size alone compares
+  // rules with different windows or units as if they were the same measure.
+  const rank = (d: SpendDecision) => (d.mode === "hard" ? 0 : 1);
+  const headroom = (d: SpendDecision) => d.headroom_before ?? Number.POSITIVE_INFINITY;
   const tightest = [...decisions].sort((a, b) =>
-    (a.ceiling ?? 0) - (b.ceiling ?? 0))[0];
+    rank(a) - rank(b) || headroom(a) - headroom(b) || (a.ceiling ?? 0) - (b.ceiling ?? 0))[0];
   return {...tightest, warning: decisions.find(d => d.warning !== null)?.warning ?? null};
+}
+
+/** Decode the per-scope observations. With no configured rule there is no
+ * scope to compare against, so a caller may still report what it measured. */
+function observations(value: unknown, rules: Rule[]): SpendObservations {
+  if (value == null) return {};
+  const p = requireJsonObject(value, "observed spend");
+  const units = new Map(rules.map(rule => [rule.agent_id ?? "", rule.unit] as const));
+  const out: SpendObservations = {};
+  for (const [key, raw] of Object.entries(p)) {
+    if (rules.length > 0 && !units.has(key)) {
+      fail("observed spend is keyed by an applicable scope");
+    }
+    out[key] = observation(raw, units.get(key) ?? null);
+  }
+  return out;
 }
 
 function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservation | null {
@@ -386,8 +419,8 @@ function scope(p: JsonObject, goal: string): {goal_id: string; agent_id: string 
 function reservationView(r: Reservation): JsonObject {
   return {
     request_id: r.request_id, agent_id: r.agent_id, unit: r.unit, amount: r.amount,
-    state: r.state, actual: r.actual, terminal_evidence: r.terminal_evidence,
-    created_at: r.created_at,
+    state: r.state, bounded: r.bounded, actual: r.actual,
+    terminal_evidence: r.terminal_evidence, created_at: r.created_at,
   };
 }
 
@@ -405,9 +438,10 @@ function replayDecision(r: Reservation): SpendDecision {
     ceiling: null,
     observed: r.actual,
     coverage: "replay",
-    launch_bound: r.amount,
+    // Only an applied bound is a bound; a soft admission carries a placeholder.
+    launch_bound: r.bounded ? r.amount : null,
     headroom_before: null,
-    warning: breached ? "settled_above_bound" : null,
+    warning: breached && r.bounded ? "settled_above_bound" : null,
   };
 }
 
@@ -429,9 +463,14 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
     configured: rules.length > 0,
     rule: rule ? ruleView(rule) : null,
     contributing_rules: rules.map(ruleView),
-    enforcement: store.rules.length ? "admission" : "preview_only",
+    // Nothing here stops a launch by itself: a caller must consult the preview
+    // or hold a reservation. Managed Turn admission is a separate integration.
+    enforcement: rules.length ? "manual_admission" : "preview_only",
+    // A Goal read must show every reservation that consumes the Goal ceiling,
+    // including the ones held through an agent rule.
     outstanding_reserved: store.reservations
-      .filter(r => r.state === "reserved" && (r.agent_id === null || r.agent_id === s.agent_id))
+      .filter(r => r.state === "reserved"
+        && (r.agent_id === null || s.agent_id === null || r.agent_id === s.agent_id))
       .map(reservationView),
   };
 }
@@ -461,22 +500,25 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     const current = applicableSpendRule(store.rules, s.agent_id);
     const existing = store.rules.find(r => r.agent_id === s.agent_id) ?? null;
     if (operation === "preview" || operation === "admit") {
-      const ru = current ? current.unit : null;
-      const observed = observation(p.observed, ru);
-      const bound = launchBound(p.launch_bound, ru);
       const rules = applicableSpendRules(store.rules, s.agent_id);
+      const observed = observations(p.observations, rules);
+      const units = new Set(rules.map(r => r.unit));
+      const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
       const decision = evaluateSpendDecision({
         goalId: goal, agentId: s.agent_id, rules,
-        observation: observed, launchBound: bound,
+        observations: observed, launchBound: bound,
         reservations: store.reservations,
       });
       if (operation === "preview") return {...projection(store, s), decision};
-      if (!current) return {...projection(store, s), decision};
+      if (rules.length === 0) return {...projection(store, s), decision};
       if (decision.decision !== "admit") return {...projection(store, s), decision};
-      const boundAmount = bound?.amount ?? 0;
+      // Hold the bound against the unit it was measured in; a soft admission
+      // reserves a placeholder with nothing to breach.
+      const heldUnit = bound ? bound.unit : rules[0].unit;
       const reservation: Reservation = {
         request_id: requestId as string, goal_id: goal, agent_id: s.agent_id,
-        unit: current.unit, amount: boundAmount, state: "reserved",
+        unit: heldUnit, amount: bound ? bound.amount : 0,
+        bounded: bound !== null, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
       };
       store.reservations = [...store.reservations, reservation];
@@ -502,7 +544,8 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         const evidence = text(p.terminal_evidence, "terminal_evidence");
         reservation.actual = actual;
         reservation.terminal_evidence = evidence;
-        reservation.state = actual > reservation.amount ? "breached" : "settled";
+        reservation.state = reservation.bounded && actual > reservation.amount
+          ? "breached" : "settled";
         if (reservation.state === "breached") {
           await atomicWriteJson(path, store);
           return {...projection(store, s), reservation: reservationView(reservation),
@@ -517,6 +560,10 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       conflict("configuration revision conflict; read current policy before changing it");
     }
     if (p.remove === true) {
+      const agentRules = store.rules.filter(r => r.agent_id !== null);
+      if (s.agent_id === null && agentRules.length > 0 && p.approve_reduction !== true) {
+        fail("removing the Goal ceiling with agent ceilings in place requires owner-approved reduction");
+      }
       const rules = store.rules.filter(r => r.agent_id !== s.agent_id);
       store.rules = rules;
       store.revision++;
@@ -535,11 +582,17 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     }
     const goalRule = store.rules.find(r => r.agent_id === null) ?? null;
     if (s.agent_id !== null && goalRule) {
-      const weaker = goalRule.unit !== u && goalRule.mode === "hard" && m === "soft";
+      // Owner approval lowers the rule it names. It never licenses an agent
+      // rule to sit above its parent ceiling.
       const looser = goalRule.unit === u && goalRule.mode === "hard" && m === "soft";
       const larger = goalRule.unit === u && amount > goalRule.amount;
-      if ((weaker || looser || larger) && p.approve_reduction !== true) {
-        fail("an agent rule cannot weaken the Goal ceiling");
+      if (looser || larger) fail("an agent rule cannot weaken the Goal ceiling");
+    }
+    if (s.agent_id === null) {
+      const narrowed = store.rules.some(r => r.agent_id !== null && r.unit === u
+        && ((r.mode === "hard" && m === "soft") || r.amount > amount));
+      if (narrowed && p.approve_reduction !== true) {
+        fail("a Goal ceiling cannot be weakened below an agent ceiling without owner-approved reduction");
       }
     }
     const rule: Rule = {...s, unit: u, mode: m, window: w, amount,
