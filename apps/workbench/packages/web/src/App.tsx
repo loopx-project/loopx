@@ -1,4 +1,5 @@
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
+import { AgentInstallRecovery } from './components/AgentInstallRecovery';
 import { createPortal } from 'react-dom';
 import { GitPanel } from './components/GitPanel';
 import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
@@ -903,14 +904,21 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [historyReady, setHistoryReady] = useState(false);
   // Text handed back to the composer: messages that were waiting when the user pressed stop.
   const [restore, setRestore] = useState<{ text: string; nonce: number; mentions?: AgentMention[] } | null>(null);
+  const [missingCli, setMissingCli] = useState<{ api: Api; agent: string } | null>(null);
+  const [installDraft, setInstallDraft] = useState<{
+    api: Api; agent: string; originId: string | null; cwd: string; generation: number; helperThreadId?: string;
+  } | null>(null);
+  const [draftGeneration, setDraftGeneration] = useState(0);
+  const draftGenerationRef = useRef(0);
   // Text quoted out of a message by selecting it.
   const [handoffTarget, setHandoffTarget] = useState<HandoffTarget | null>(null);
   const handoffActive = Boolean(selectedId && handoffTarget?.thread.id === selectedId);
-  const newDraftSuffix = draftMain ? 'new:main' : draftTeam ? `new:team:${draftTeam}` : 'new';
+  const activeInstallDraft = installDraft?.api === api && view === 'thread' &&
+    (selectedId ? installDraft.helperThreadId === selectedId : installDraft.generation === draftGeneration) ? installDraft : null;
+  const newDraftSuffix = activeInstallDraft ? `new:agent-install:${activeInstallDraft.agent}`
+    : draftMain ? 'new:main' : draftTeam ? `new:team:${draftTeam}` : 'new';
   const composerDraftKey = handoffActive ? (hostId ? `host:${hostId}:handoff:${selectedId}` : `handoff:${selectedId}`) : (hostId ? `host:${hostId}:${selectedId ?? newDraftSuffix}` : selectedId ?? newDraftSuffix);
   const draftKeys = useDraftKeys();
-  const [draftGeneration, setDraftGeneration] = useState(0);
-  const draftGenerationRef = useRef(0);
   const composerScope = JSON.stringify([composerDraftKey, draftGeneration]);
   const composerScopeRef = useRef(composerScope); composerScopeRef.current = composerScope;
   const [noteSignal, setNoteSignal] = useState<{ draftKey: string; note: DraftNote & { nonce: number } } | null>(null);
@@ -1785,9 +1793,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const draftTeamDefinition = draftTeam ? teamDefinitions.find(team => team.id === draftTeam) : undefined;
   const activeAgent = selected?.agent ?? draftTeamDefinition?.entryAgent ?? draftAgent;
   const activeCwd = selected?.cwd ?? draftCwd;
+  const activeAgentInfo = agents.find(agent => agent.id === activeAgent);
+  const activeCliMissing = Boolean(activeAgentInfo?.capabilities.cliInstall &&
+    (!activeAgentInfo.available || (missingCli?.api === api && missingCli.agent === activeAgent)));
+  const installAgent = activeInstallDraft
+    ? agents.find(agent => agent.id === activeInstallDraft.agent)
+    : activeCliMissing ? activeAgentInfo : undefined;
   const commandsKey = `${activeAgent}\n${activeCwd}`;
-  const activeCatalog = useRef({ api, agent: activeAgent });
-  activeCatalog.current = { api, agent: activeAgent };
+  const activeCatalog = useRef({ api, agent: activeAgent, view });
+  activeCatalog.current = { api, agent: activeAgent, view };
   useEffect(() => { setModelLogin(null); }, [api, activeAgent]);
   const acceptModelCatalog = (agent: string, list: ModelOption[], client = api, id = agent) => {
     setModelsByAgent(previous => ({ ...previous, [agent]: list }));
@@ -1799,6 +1813,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setModelLogin(current => current?.scope === api && current.key === agent ? null : current);
   };
   const handleModelError = (error: unknown, agent: string, client = api, key = agent, report = true) => {
+    if (error instanceof ApiError && error.details.code === 'agent_cli_missing') {
+      if (client === api) {
+        setMissingCli({ api, agent });
+        setModelLogin(current => current?.scope === api && current.key === key ? null : current);
+      }
+      return;
+    }
     if (!needsAgentLogin(error)) { if (report) handleError(error); return; }
     modelVersions.current[key] = (modelVersions.current[key] ?? 0) + 1;
     setModelsByAgent(previous => { const next = { ...previous }; delete next[key]; return next; });
@@ -1807,7 +1828,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
   const lastFocusModelRefresh = useRef<{ agent: string; at: number } | null>(null);
   const refreshActiveModels = useCallback((force = false) => {
-    if (!api || !activeAgent || document.hidden) return;
+    if (!api || !activeAgent || activeCliMissing || document.hidden) return;
     const now = Date.now();
     if (!force && lastFocusModelRefresh.current?.agent === activeAgent && now - lastFocusModelRefresh.current.at < 1000) return;
     lastFocusModelRefresh.current = { agent: activeAgent, at: now };
@@ -1819,7 +1840,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         if (activeCatalog.current.api === api && activeCatalog.current.agent === activeAgent && (modelVersions.current[activeAgent] ?? 0) === version) acceptModelCatalog(activeAgent, list);
       })
       .catch(error => { if (activeCatalog.current.api === api && activeCatalog.current.agent === activeAgent && (modelVersions.current[activeAgent] ?? 0) === version) handleModelError(error, activeAgent, api, activeAgent, force); });
-  }, [api, activeAgent]);
+  }, [api, activeAgent, activeCliMissing]);
 
   // Models of an agent other than the thread's own, for choosing what its members start with.
   const modelsAsked = useRef(new Set<string>());
@@ -1838,7 +1859,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   // Models for that agent, loaded once per agent.
   useEffect(() => {
-    if (!api || !activeAgent || modelsByAgent[activeAgent]?.length) return;
+    if (!api || !activeAgent || activeCliMissing || modelsByAgent[activeAgent]?.length) return;
     let live = true;
     const version = modelVersions.current[activeAgent] ?? 0;
     api
@@ -1849,7 +1870,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .catch(error => { if (live && (modelVersions.current[activeAgent] ?? 0) === version) handleModelError(error, activeAgent); });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, activeAgent]);
+  }, [api, activeAgent, activeCliMissing]);
 
   // Model load is a live hint; refresh when the user comes back to the page.
   useEffect(() => {
@@ -2330,7 +2351,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
     setError(null);
     const id = selectedId;
-    const created = (threadId: string) => onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
+    const created = (threadId: string) => {
+      if (!id && activeInstallDraft) {
+        setInstallDraft(current => current === activeInstallDraft ? { ...current, helperThreadId: threadId } : current);
+      }
+      onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
+    };
     try {
       // A Goal main conversation always goes through Core review + confirmation, never down to ordinary chat. The settings chosen
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
@@ -2671,14 +2697,28 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       onOpen: () => openExtensionView(extensionHash(v)),
     }));
 
-  const newThread = (opts: { cwd?: string; sectionId?: string | null; scratch?: boolean; beside?: Thread } = {}) => navigate(() => {
+  const newThread = (opts: {
+    cwd?: string; sectionId?: string | null; scratch?: boolean; beside?: Thread;
+    install?: { agent: string; prompt: string; originId: string | null };
+  } = {}) => navigate(() => {
     void modelPreferences.refresh();
     if (showcase) { showcase.onInstall(); return; }
     setDraftMain(false);
-    const targetKey = hostId ? `host:${hostId}:${opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
+    const suffix = opts.install ? `new:agent-install:${opts.install.agent}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
+    const targetKey = hostId ? `host:${hostId}:${suffix}` : suffix;
     // Directory selection and visible read attachments are separate; restoring the former never recreates the latter.
     replaceAutomaticComposerReference(targetKey, opts.beside ? pendingThreadReference(opts.beside) : null);
     const generation = ++draftGenerationRef.current;
+    if (opts.install) {
+      setDraftTeam(null);
+      setDraftCollaboration(false);
+      setDraftWorktree(false);
+      setDraftWriting(null);
+      const { agent, originId, prompt } = opts.install;
+      selectDraftAgent(offeredAgent(agents, draftAgent, candidate => candidate.id !== agent));
+      setInstallDraft({ api, agent, originId, cwd: opts.cwd ?? '', generation });
+      prefillComposerDraft(targetKey, prompt);
+    }
     composerScopeRef.current = JSON.stringify([targetKey, generation]);
     setDraftGeneration(generation);
     setMessageReference(null); setNoteSignal(null); setRestore(null);
@@ -2692,6 +2732,41 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (opts.scratch) setDraftScratch(true);
     setDraftSectionId(opts.sectionId ?? null);
   });
+
+  const recheckCli = async (agent: string): Promise<boolean> => {
+    const scope = composerScopeRef.current;
+    const isCurrent = () => activeCatalog.current.api === api && activeCatalog.current.view === 'thread' && composerScopeRef.current === scope;
+    const freshAgents = await api.agents();
+    if (!isCurrent()) return false;
+    const fresh = freshAgents.find(item => item.id === agent);
+    if (!fresh?.available) {
+      setAgents(freshAgents);
+      return false;
+    }
+    modelVersions.current[agent] = (modelVersions.current[agent] ?? 0) + 1;
+    try {
+      const models = await api.models(agent, true);
+      if (!isCurrent()) return false;
+      acceptModelCatalog(agent, models);
+    } catch (error) {
+      if (!isCurrent()) return false;
+      if (error instanceof ApiError && error.details.code === 'agent_cli_missing') return false;
+      if (!needsAgentLogin(error)) throw error;
+      handleModelError(error, agent);
+    }
+    setAgents(freshAgents);
+    setMissingCli(current => current?.api === api && current.agent === agent ? null : current);
+    if (activeInstallDraft) {
+      setInstallDraft(null);
+      if (activeInstallDraft.originId) openThreadById(activeInstallDraft.originId);
+      else {
+        setDraftTeam(null);
+        newThread({ cwd: activeInstallDraft.cwd });
+        selectDraftAgent(agent, freshAgents);
+      }
+    }
+    return true;
+  };
 
   const newMain = (opts: { cwd?: string } = {}) => navigate(() => {
     void modelPreferences.refresh();
@@ -3729,7 +3804,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {demo && (showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact={compact} onConnect={askToConnect} />)}
 
-        {modelLogin?.scope === api && <AgentLoginRecovery key={`${modelLogin.key}:${hostId ?? 'local'}`}
+        {view === 'thread' && installAgent?.capabilities.cliInstall && <AgentInstallRecovery
+          key={`${installAgent.id}:${hostId ?? 'local'}`} guide={installAgent.capabilities.cliInstall}
+          prepared={Boolean(activeInstallDraft)} canSend={Boolean(activeAgent && activeAgentInfo?.available)}
+          onFill={prompt => newThread({ cwd: activeCwd, install: { agent: installAgent.id, originId: selected?.id ?? null, prompt } })}
+          onRetry={() => recheckCli(installAgent.id)} />}
+
+        {!activeCliMissing && modelLogin?.scope === api && <AgentLoginRecovery key={`${modelLogin.key}:${hostId ?? 'local'}`}
           api={modelLogin.client} agent={{ id: modelLogin.agent, label: modelLogin.label, login: modelLogin.login }} empty={modelLogin.empty}
           onTerminalLogin={() => openAgentLogin({ id: modelLogin.agent }, modelLogin.client)} onRecovered={list => {
             modelVersions.current[modelLogin.key] = (modelVersions.current[modelLogin.key] ?? 0) + 1;
@@ -3985,7 +4066,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 },
               } : null}
             />
-          </ControllerConversation> : (
+          </ControllerConversation> : activeInstallDraft ? null : (
             <div className={`empty${draftMain ? ' empty-loop-start' : ''}`}>
               {draftMain ? (
                 <>
@@ -4085,7 +4166,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
-          sendDisabled={controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
+          sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
           placeholder={controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}

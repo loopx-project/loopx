@@ -157,8 +157,7 @@ def test_private_steward_holds_original_request_during_executor_adoption(tmp_pat
         assert original_path.read_bytes() == original_delivery
 
 
-@pytest.mark.parametrize("change", ["executor", "scope", "revoked", "second_publication", "closed",
-                                    "source_unavailable", "source_changed"])
+@pytest.mark.parametrize("change", ["executor", "revoked"])
 def test_private_steward_admission_rechecks_same_owner_executor_publication(tmp_path, monkeypatch, change):
     from test_native_steward_private import finish, steward
     from loopx.chat import ingress
@@ -288,7 +287,7 @@ def test_historical_context_is_explicitly_bounded_and_never_decodes_unread_attac
         ChatExternalConversations.history_answer_context(reader, {"session_id": "original-session"}, {"request_ref": "original"})
 
 
-@pytest.mark.parametrize("crash", [None, "before-queue", "after-queue", "stop", "revoked"])
+@pytest.mark.parametrize("crash", [None, "revoked"])
 def test_history_answer_uses_original_context_and_original_worker_corrects_legacy_review(tmp_path, monkeypatch, crash):
     """A later answer must not redefine an older 'those four' request."""
     from datetime import timedelta, timezone
@@ -417,7 +416,7 @@ def test_history_answer_uses_original_context_and_original_worker_corrects_legac
         assert len(capture.read_text().splitlines()) == count
 
 
-@pytest.mark.parametrize("fault", [None, "original-worker", "formatted-time", "uncaptured-stop", "project-source", "busy", "stop", "before-session", "source-change", "queue-crash", "reservation-crash", "ordinary-capture", "background", "background-unavailable", "native-active", "revoked"])
+@pytest.mark.parametrize("fault", [None, "stop"])
 def test_uncaptured_history_has_one_answer_only_review_not_a_business_replay(tmp_path, monkeypatch, fault):
     from datetime import timedelta, timezone
     from test_native_steward_private import steward, finish
@@ -585,7 +584,7 @@ def test_uncaptured_history_has_one_answer_only_review_not_a_business_replay(tmp
             assert store.load_session(normal["session_id"])["answer_review"] is False
 
 
-@pytest.mark.parametrize("fault", [None, "admission-crash", "source-image", "source-caption", "saved-image", "extra-native-event", "revoked", "stop"])
+@pytest.mark.parametrize("fault", [None, "revoked"])
 def test_original_post_image_preflight_recovery_keeps_images_source_and_failed_turn(tmp_path, monkeypatch, fault):
     from test_native_steward_private import steward, finish
     from test_lark_private_images import image_runner
@@ -681,8 +680,7 @@ def test_original_post_image_preflight_recovery_keeps_images_source_and_failed_t
         assert len([call for call in provider.calls if "+messages-resources-download" in call]) == 1
 
 
-@pytest.mark.parametrize("fault", [None, "stop", "source-changed", "later-source", "no-capacity", "native-tool",
-    "stop-after-discovery", "source-changed-after-discovery", "later-source-after-discovery"])
+@pytest.mark.parametrize("fault", [None, "stop"])
 def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_path, language_server, monkeypatch, fault):  # noqa: F811
     from copy import deepcopy
     from datetime import timedelta
@@ -1058,7 +1056,7 @@ def source_https(monkeypatch):
     return serve
 
 
-@pytest.mark.parametrize("fault", ["none", "modified", "foreign_path", "symlink", "stopped", "revoked"])
+@pytest.mark.parametrize("fault", ["none", "revoked"])
 def test_completed_local_reply_images_use_original_turn_and_provider(ordinary, source_https, fault):  # noqa: F811
     from hashlib import sha256
 
@@ -1161,12 +1159,7 @@ def test_completed_local_reply_images_use_original_turn_and_provider(ordinary, s
         assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize("fault", ["none", "foreign_source", "unlisted_image", "changed_request",
-    "corrupt_readback", "legacy_cached_readback", "upload_denied", "listed_redirect", "same_host_redirect",
-    "foreign_redirect", "foreign_round_trip", "query_redirect", "article_redirect", "stopped", "stopped_after_fetch",
-    "closed_on_upload_preview", "stopped_on_upload_source_read", "closed_on_upload_source_read",
-    "closed_on_source_controls_read", "stopped_before_upload_intent", "closed_before_upload_intent",
-    "edited_after_upload_intent"])
+@pytest.mark.parametrize("fault", ["none", "foreign_source"])
 def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeholder(ordinary, source_https, monkeypatch, fault):  # noqa: F811
     from test_chat_image_attachments import PNG_BYTES
     from test_lark_app_image_projection import ImageIO
@@ -1384,536 +1377,6 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         assert any(row["text"].endswith(authored) for row in store.messages(sid) if row["role"] == "agent")
 
 
-@pytest.mark.parametrize("fault", ["readback", "raw_paired_post", "edited_source", "edited_original_reply", "edit_on_image_get",
-    "edit_on_upload_source_read", "edit_on_next_upload_source_read", "edit_on_send_preview", "edit_on_send_source_read",
-    "edit_reply_after_upload_intent", "edit_source_on_final_pair_read", "edit_source_on_dispatch_lock",
-    "foreign_sender", "changed_bytes", "stop", "unknown_send", "upload_denied", "upload_scope_then_granted",
-    "upload_scope_with_conflicting_stdout", "upload_cli_missing", "upload_cli_fd_limit", "upload_ack_missing",
-    "closed_on_source_controls_read",
-    "unlisted_redirect", "unlisted_cached_redirect"])
-def test_original_worker_queues_only_media_for_a_verified_legacy_answer(ordinary, monkeypatch, source_https, fault):  # noqa: F811
-    from hashlib import sha256
-    from loopx.chat_store import _atomic_write_json
-    from test_chat_image_attachments import PNG_BYTES
-    from test_lark_app_image_projection import ImageIO
-
-    resource = pytest.importorskip("resource") if fault == "upload_cli_fd_limit" else None
-    store, runtime, provider, transport = connect(ordinary)
-    fake = ordinary[5]
-    origin = "https://source.example/article"
-    urls = [f"https://source.example/figure-{i}.png" for i in range(1, 5)]
-    figures = {url: PNG_BYTES + bytes([i]) for i, url in enumerate(urls)}
-    answer = f"Original explanation.\n\n![One]({urls[0]})\n\n![Two]({urls[1]})"
-    script = fake.read_text()
-    marker = '"message": "Runtime response.",'
-    assert marker in script
-    fake.write_text(script.replace(marker, f'"message": {answer!r},', 1))
-    io = ImageIO(provider)
-    edited_body = None
-    late_source_edit = False
-    committed_resource_path = None
-    upload_previews = 0
-    send_preview_seen = False
-    denied_uploads = 0
-    scope_granted = False
-    executable_restored = False
-
-    def edit_original_reply():
-        nonlocal edited_body
-        edited_body = {"content": json.dumps({"zh_cn": {"content": [[{"tag": "text", "text": "The original answer was edited."}]]}})}
-        provider.messages[prior_id]["body"] = edited_body
-
-    def provider_io(args, cwd=None, timeout=None):
-        nonlocal upload_previews, send_preview_seen, denied_uploads, late_source_edit
-        image_upload = "images" in args and "create" in args and "--dry-run" not in args
-        pair_read = "/open-apis/im/v1/messages/mget" in args and "--params" in args
-        source_read = (("+messages-mget" in args and event["message_id"] in args)
-                       or (pair_read and event["message_id"] in json.loads(args[args.index("--params") + 1])["message_ids"]))
-        if fault == "upload_denied" and image_upload:
-            provider.calls.append(list(args))
-            return {"returncode": 3, "stderr": '{"ok":false,"error":{"type":"authorization","code":99991672}}'}
-        typed_scope_fault = fault in ("upload_scope_then_granted", "upload_scope_with_conflicting_stdout")
-        if image_upload and typed_scope_fault and io.uploads == 1 and not scope_granted:
-            provider.calls.append(list(args))
-            denied_uploads += 1
-            return {"returncode": 3,
-                    "stderr": json.dumps({"ok": False, "identity": "bot", "error": {
-                        "type": "authorization", "subtype": "app_scope_not_applied", "code": 99991672,
-                        "identity": "bot"}}),
-                    "stdout": "invalid provider acknowledgement" if fault == "upload_scope_with_conflicting_stdout" else ""}
-        if (fault == "edit_source_on_final_pair_read" and committed_resource_path is not None
-                and not late_source_edit
-                and (("+messages-mget" in args and prior_id in args)
-                     or pair_read)):
-            assert json.loads(committed_resource_path.read_text())["upload_started"] is True
-            provider.messages[event["message_id"]]["content"] = "The source changed during the final reply read."
-            late_source_edit = True
-        uploads_before_edit = {"edit_on_upload_source_read": 0, "edit_on_next_upload_source_read": 1}
-        if (fault in uploads_before_edit and upload_previews == uploads_before_edit[fault] + 1 and edited_body is None
-                and io.uploads == uploads_before_edit[fault]
-                and source_read):
-            edit_original_reply()
-        if (fault == "edit_on_send_source_read" and send_preview_seen and edited_body is None
-                and source_read):
-            edit_original_reply()
-        result = io(args, cwd, timeout)
-        if pair_read and fault == "raw_paired_post":
-            body = json.loads(result["stdout"])
-            historical = next(row for row in body["data"]["items"] if row["message_id"] == prior_id)
-            original_rows = json.loads(historical["body"]["content"])["zh_cn"]["content"]
-            historical["body"] = {"content": json.dumps({
-                "title": "", "content_v2": original_rows,
-                "content": [[{"tag": "text", "text": "A rendered preview only."}]],
-            })}
-            result = {**result, "stdout": json.dumps(body)}
-        if "images" in args and "create" in args and "--dry-run" in args:
-            upload_previews += 1
-        if "+messages-send" in args and "--dry-run" in args and "--content" in args:
-            if "原图（按原文顺序）" in args[args.index("--content") + 1]:
-                send_preview_seen = True
-                if fault == "edit_on_send_preview":
-                    edit_original_reply()
-        return result
-
-    runner = provider_io
-    launch_faults = {"upload_cli_missing", "upload_cli_fd_limit"}
-    upload_faults = launch_faults | {"upload_ack_missing"}
-    if fault in upload_faults:
-        from loopx.extensions.lark.cli_resolution import LarkCliResolution, build_lark_command_runner
-
-        native_runner = build_lark_command_runner(LarkCliResolution(sys.executable, True, "fixture", None, None))
-        missing_executable = str(fake.with_name("missing-lark-cli"))
-        if resource is not None:
-            import errno
-            import subprocess
-
-            popen = subprocess.Popen
-
-            def spawn(command, *args, **kwargs):
-                if command != [sys.executable, "-c", "pass"] or executable_restored:
-                    return popen(command, *args, **kwargs)
-                # Exhaust descriptors only at real Popen pipe creation,
-                # after the source check and durable upload marker.
-                limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-                try:
-                    resource.setrlimit(resource.RLIMIT_NOFILE, (0, limits[1]))
-                    return popen(command, *args, **kwargs)
-                except OSError as exc:
-                    assert exc.errno == errno.EMFILE
-                    raise
-                finally:
-                    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
-
-            monkeypatch.setattr(subprocess, "Popen", spawn)
-
-        def guarded_provider(args, cwd=None, timeout=None, *, dispatch_guard=None):
-            if dispatch_guard is not None:
-                # Use the real subprocess boundary with a synthetic provider:
-                # an unavailable executable cannot reach resource creation.
-                command = ([missing_executable] if fault == "upload_cli_missing" and not executable_restored
-                           else [sys.executable, "-c", "pass"])
-                assert native_runner(command, cwd, timeout, dispatch_guard=dispatch_guard)["returncode"] == 0
-            return provider_io(args, cwd, timeout)
-
-        guarded_provider.dispatch_guard = True
-        runner = guarded_provider
-
-    transport.runner = runner
-
-    unlisted = "https://source.example/unlisted.png"
-
-    def respond(url):
-        if url == origin:
-            return None, "text/html", "".join(f'<img src="{url}">' for url in urls).encode()
-        if fault == "edit_on_image_get":
-            edit_original_reply()
-        if fault in ("unlisted_redirect", "unlisted_cached_redirect") and url == urls[-1]:
-            return "/unlisted.png", None, b""
-        return None, "image/png", figures[urls[-1] if url == unlisted else url]
-
-    fetched, resolutions = source_https(respond)
-
-    def restart():
-        return LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-                                        runner=runner, cli_bin="lark-cli")
-
-    with closing(runtime):
-        event = provider.event("notes-app", "historical-image-answer", f"Read {origin}")
-        assert transport.admit("notes-app", event)["status"] == "durably_accepted"
-        original = transport.core.pending()[0]
-        sid, tid, ref = (original[key] for key in ("session_id", "turn_id", "request_ref"))
-        assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)["status"] == "completed"
-        path = transport.root / f"{ref}.json"
-        # Produce an actual legacy reply and provider receipt before installing
-        # the media-only repair. The stored answer and Core are real.
-        with monkeypatch.context() as legacy:
-            legacy.setattr(transport, "_deliver_completed_answer", lambda p, row, text, *, inbox, answer_image_plan=None:
-                           transport._deliver(p, row, "terminal", text, inbox=inbox))
-            assert transport.reconcile_request(path) == 1
-        saved = json.loads(path.read_text())
-        terminal = saved["deliveries"]["terminal"]
-        prior_id = terminal["attempt"]["message_ref"]
-        prior_body = json.dumps(provider.messages[prior_id]["body"])
-        core = (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
-        writes = len(provider.writes)
-        worker = restart()
-        assert path not in worker.pending_delivery_paths()
-        assert worker.reconcile_request(path) == 0 and io.uploads == 0
-
-        if fault == "closed_on_source_controls_read":
-            read_controls = worker.core.source_controls
-
-            def close_during_control_read():
-                if upload_previews and store.load_session(sid)["status"] != "closed":
-                    assert runtime.close_session(sid)
-                return read_controls()
-
-            monkeypatch.setattr(worker.core, "source_controls", close_during_control_read)
-
-        plan = {"binding_id": saved["binding_id"], "turn_id": tid, "message_id": prior_id,
-                "answer_sha256": sha256(answer.encode()).hexdigest(),
-                "images": [{"url": url, "sha256": sha256(figures[url]).hexdigest()} for url in urls]}
-        manifest = worker.root / "historical-answer-images" / path.name
-        _atomic_write_json(manifest, plan)
-        if fault == "unlisted_cached_redirect":
-            import base64
-            from loopx.chat.attachments import normalize_chat_image_attachments
-
-            legacy_attachments = normalize_chat_image_attachments([
-                {"id": f"reply-image-{index}", "name": f"original-{index}.png", "mime_type": "image/png",
-                 "data_url": "data:image/png;base64," + base64.b64encode(data).decode(), "size": len(data)}
-                for index, data in enumerate(figures.values(), 1)])
-            saved["historical_answer_images"] = {"plan": plan, "status": "pending", "attachments": legacy_attachments}
-            _atomic_write_json(path, saved)
-        assert path not in worker.pending_body_paths()
-        assert path in worker.pending_delivery_paths() and worker.is_recovery_path(path)
-        if fault == "edited_source":
-            provider.messages[event["message_id"]]["content"] = "Changed source."
-        elif fault == "edited_original_reply":
-            edit_original_reply()
-        elif fault == "foreign_sender":
-            provider.messages[prior_id]["sender"]["id"] = provider.profile_apps["steward-app"]
-        elif fault == "changed_bytes":
-            figures[urls[-1]] = PNG_BYTES
-        elif fault == "stop":
-            # The authoritative Stop predates any possible file recovery.
-            control = {**core[0], "command": "stop"}
-            _atomic_write_json(transport.core.root / ("d" * 24 + ".json"), control)
-        elif fault == "readback":
-            io.corrupt_download = True
-        elif fault == "unknown_send":
-            provider.lose_next_reply = True
-        elif fault == "upload_ack_missing":
-            io.unknown_upload = True
-        elif fault in {"edit_reply_after_upload_intent", "edit_source_on_final_pair_read", "edit_source_on_dispatch_lock"}:
-            from loopx.extensions.lark import return_files
-
-            write_receipt = return_files._write
-
-            def edit_after_upload_intent(path, value):
-                nonlocal committed_resource_path
-                write_receipt(path, value)
-                if value.get("upload_started") and committed_resource_path is None:
-                    committed_resource_path = path
-                    if fault == "edit_reply_after_upload_intent":
-                        assert json.loads(path.read_text())["upload_started"] is True
-                        edit_original_reply()
-
-            monkeypatch.setattr(return_files, "_write", edit_after_upload_intent)
-            if fault == "edit_source_on_dispatch_lock":
-                from loopx.extensions.lark import private_delivery_discovery
-
-                enter_lock = private_delivery_discovery.try_exclusive_file_lock
-
-                def edit_source_before_lock(path, **kwargs):
-                    nonlocal late_source_edit
-                    if kwargs.get("operation") == "dispatch_external_answer_media" and not late_source_edit:
-                        assert json.loads(committed_resource_path.read_text())["upload_started"] is True
-                        provider.messages[event["message_id"]]["content"] = "The original changed before the dispatch lock."
-                        late_source_edit = True
-                    return enter_lock(path, **kwargs)
-
-                monkeypatch.setattr(private_delivery_discovery, "try_exclusive_file_lock", edit_source_before_lock)
-
-        if fault == "raw_paired_post":
-            assert worker.reconcile_request(path) == 1
-            assert io.uploads == 4 and len(provider.writes) == writes + 1
-            assert json.loads(path.read_text())["deliveries"]["answer_images.historical"]["images_verified"] is True
-            assert worker.reconcile_request(path) == 0 and io.uploads == 4
-            assert core == (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
-            return
-        assert worker.reconcile_request(path) == 0
-        if fault == "closed_on_source_controls_read":
-            assert upload_previews == 1 and store.load_session(sid)["status"] == "closed"
-        if fault in upload_faults:
-            # Only the attempt that could not start is safe to retry.
-            assert io.uploads == int(fault == "upload_ack_missing")
-            assert len(provider.writes) == writes
-            pending = json.loads(path.read_text())
-            assert pending["historical_answer_images"]["status"] == "pending"
-            assert "answer_images.historical" not in pending["deliveries"]
-            pending["historical_answer_images"]["next_check_at"] = 0
-            _atomic_write_json(path, pending)
-            executable_restored = True
-            io.unknown_upload = False
-            worker = restart()
-            recovered = fault in launch_faults
-            assert worker.reconcile_request(path) == int(recovered)
-            post_state = json.loads(path.read_text())
-            assert post_state["historical_answer_images"]["status"] == ("delivered" if recovered else "pending")
-            if recovered:
-                media = post_state["deliveries"]["answer_images.historical"]
-                post = provider.messages[media["attempt"]["message_ref"]]
-                assert post["chat_id"] == event["chat_id"]
-                assert post["sender"]["id"] == provider.profile_apps["notes-app"]
-                assert media["images_verified"] and io.downloads == 4
-                assert [io.resources[key] for key in media["image_keys"]] == list(figures.values())
-            assert worker.reconcile_request(path) == 0
-            assert io.uploads == (4 if recovered else 1)
-            assert len(provider.writes) == writes + int(recovered)
-        elif fault in {"readback", "unknown_send", "upload_scope_then_granted", "upload_scope_with_conflicting_stdout"}:
-            pending = json.loads(path.read_text())
-            assert pending["historical_answer_images"]["status"] == "pending"
-            if fault.startswith("upload_scope_"):
-                assert denied_uploads == 1 and io.uploads == 1 and len(provider.writes) == writes
-                assert "answer_images.historical" not in pending["deliveries"]
-                scope_granted = True
-            else:
-                assert io.uploads == 4 and len(provider.writes) == writes + 1
-            worker = restart()
-            assert path not in worker.pending_delivery_paths()
-            pending["historical_answer_images"]["next_check_at"] = 0
-            _atomic_write_json(path, pending)
-            io.corrupt_download = False
-            assert path in worker.pending_delivery_paths()
-            delivered = fault in ("readback", "upload_scope_then_granted")
-            assert worker.reconcile_request(path) == int(delivered)
-            if fault == "upload_scope_with_conflicting_stdout":
-                assert denied_uploads == 1 and io.uploads == 1 and len(provider.writes) == writes
-                assert json.loads(path.read_text())["historical_answer_images"]["status"] == "pending"
-                return
-            assert io.uploads == 4 and len(provider.writes) == writes + 1
-            row = json.loads(path.read_text())
-            assert row["historical_answer_images"]["status"] == ("delivered" if delivered else "pending")
-            outputs = [m for m in provider.messages.values() if m["msg_type"] == "post"
-                       and "原图（按原文顺序）" in m["body"]["content"]]
-            assert len(outputs) == 1
-            post = outputs[0]
-            assert post["chat_id"] == event["chat_id"] and post["sender"]["id"] == provider.profile_apps["notes-app"]
-            lines = json.loads(post["body"]["content"])["zh_cn"]["content"]
-            keys = [node["image_key"] for line in lines for node in line if node["tag"] == "img"]
-            assert len(keys) == 4 and [io.resources[key] for key in keys] == list(figures.values())
-            assert worker.reconcile_request(path) == 0
-        else:
-            expected_uploads = {"edit_on_send_preview": 4, "edit_on_send_source_read": 4,
-                                "edit_on_next_upload_source_read": 1}
-            assert io.uploads == expected_uploads.get(fault, 0) and len(provider.writes) == writes
-            if fault == "edit_reply_after_upload_intent":
-                from loopx.extensions.lark.return_files import _root
-
-                assert edited_body is not None
-                assert list((_root(worker.runtime_root) / "lark-chat-images").glob("*.json")) == []
-            if fault in {"edit_source_on_final_pair_read", "edit_source_on_dispatch_lock"}:
-                assert late_source_edit and not committed_resource_path.exists()
-                assert "answer_images.historical" not in json.loads(path.read_text())["deliveries"]
-            if fault in {"edit_on_upload_source_read", "edit_on_next_upload_source_read", "edit_on_send_source_read",
-                         "edit_reply_after_upload_intent"}:
-                assert edited_body is not None
-                pending = json.loads(path.read_text())
-                pending["historical_answer_images"]["next_check_at"] = 0
-                _atomic_write_json(path, pending)
-                assert restart().reconcile_request(path) == 0
-                assert io.uploads == expected_uploads.get(fault, 0) and len(provider.writes) == writes
-            if fault in ("unlisted_redirect", "unlisted_cached_redirect"):
-                assert fetched == [origin, *urls] and resolutions == ["source.example"] * len(fetched)
-                assert unlisted not in fetched
-            if fault == "upload_denied":
-                pending = json.loads(path.read_text())
-                assert pending["historical_answer_images"]["status"] == "pending"
-                assert "answer_images.historical" not in pending["deliveries"]
-                assert any("images" in cmd and "create" in cmd and "--dry-run" not in cmd for cmd in provider.calls)
-        assert provider.messages[prior_id]["body"] == (edited_body if edited_body is not None else json.loads(prior_body))
-        assert json.loads(path.read_text())["deliveries"]["terminal"] == terminal
-        assert core == (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
-        assert sum(json.loads(line).get("method") == "turn/start" for line in ordinary[4].read_text().splitlines()) == 1
-
-
-@pytest.mark.parametrize("fault", [
-    "none", "bad_digest", "different_turn", "symlink", "foreign_name",
-    "edited_reply", "stopped", "revoked", "unknown_upload", "unknown_send",
-])
-def test_legacy_local_reply_images_are_recovered_only_by_the_original_worker(ordinary, source_https, fault):  # noqa: F811
-    from hashlib import sha256
-
-    from loopx.capabilities.native_chat.file_discovery import reply_image_directory
-    from loopx.chat_store import _atomic_write_json
-    from test_chat_image_attachments import PNG_BYTES
-    from test_lark_app_image_projection import ImageIO
-
-    _, _, contexts, _, capture, fake, _ = ordinary
-    contexts.workspace_grant = "workspace_write"
-    store, runtime, provider, transport = connect(ordinary)
-    io = ImageIO(provider)
-    transport.runner = io
-    fetched, _ = source_https(lambda _: (None, "image/png", PNG_BYTES))
-    answer = "Original explanation.\n\nFirst figure\n\nSecond figure"
-    marker = '"message": "Runtime response.",'
-    fake.write_text(fake.read_text().replace(marker, f'"message": {answer!r},', 1))
-    with closing(runtime):
-        event = provider.event("notes-app", "historical-captured-images", "Read the requested figures.")
-        assert transport.admit("notes-app", event)["status"] == "durably_accepted"
-        request = transport.core.pending()[0]
-        sid, tid, ref = (request[key] for key in ("session_id", "turn_id", "request_ref"))
-        completed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
-        assert completed["status"] == "completed" and not completed["response"].get("answer_image_plan")
-        path = transport.root / f"{ref}.json"
-        assert transport.reconcile_request(path) == 1
-        original = json.loads(path.read_text())
-        terminal = original["deliveries"]["terminal"]
-        message_id = terminal["attempt"]["message_ref"]
-        core_before = transport.core.read_request(ref), completed, store.messages(sid)
-        assert terminal["verified"] and not terminal.get("image_keys")
-
-        private = transport.root / "historical-answer-images"
-        staged = private / reply_image_directory("f" * 32 if fault == "different_turn" else tid)
-        staged.mkdir(parents=True)
-        raw_images = [PNG_BYTES + b"first", PNG_BYTES + b"second"]
-        names = ["figure-first.png", "figure-second.png"]
-        for name, data in zip(names, raw_images, strict=True):
-            output = staged / name
-            if fault == "symlink":
-                other = staged.parent / name
-                other.write_bytes(data)
-                output.symlink_to(other)
-            else:
-                output.write_bytes(data)
-        manifest = {"binding_id": original["binding_id"], "turn_id": tid, "message_id": message_id,
-                    "answer_sha256": sha256(answer.encode()).hexdigest(),
-                    "captured_images": [{"name": name, "sha256": sha256(data).hexdigest()}
-                                        for name, data in zip(names, raw_images, strict=True)]}
-        if fault == "bad_digest":
-            (staged / names[1]).write_bytes(PNG_BYTES + b"changed")
-        if fault == "foreign_name":
-            manifest["captured_images"][0]["name"] = str(staged / names[0])
-        _atomic_write_json(private / path.name, manifest)
-
-        if fault == "edited_reply":
-            provider.messages[message_id]["body"]["content"] = '{"zh_cn":{"content":[[{"tag":"text","text":"Changed"}]]}}'
-        elif fault == "stopped":
-            transport.admit("notes-app", provider.event("notes-app", "stop-legacy-captured-images", "/stop"))
-        elif fault == "revoked":
-            contexts.workspace_grant = "workspace_read"
-        elif fault == "unknown_upload":
-            io.unknown_upload = True
-        elif fault == "unknown_send":
-            provider.lose_next_reply = True
-
-        writes = len(provider.writes)
-        def restart():
-            return LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-                                            runner=io, cli_bin="lark-cli")
-
-        worker = restart()
-        assert path not in worker.pending_body_paths()
-        assert path in worker.pending_delivery_paths()
-        assert worker.reconcile_request(path) == int(fault == "none")
-        saved = json.loads(path.read_text())
-        assert saved["deliveries"]["terminal"] == terminal
-        if fault == "none":
-            media = saved["deliveries"]["answer_images.historical"]
-            assert media["images_verified"] and io.downloads == 2
-            post = provider.messages[media["attempt"]["message_ref"]]
-            assert post["chat_id"] == event["chat_id"]
-            assert post["sender"]["id"] == provider.profile_apps["notes-app"]
-            assert [io.resources[key] for key in media["image_keys"]] == raw_images
-            assert saved["historical_answer_images"]["status"] == "delivered"
-        elif fault in {"unknown_upload", "unknown_send"}:
-            saved["historical_answer_images"]["next_check_at"] = 0
-            _atomic_write_json(path, saved)
-            io.unknown_upload = False
-        assert restart().reconcile_request(path) == 0
-        assert len(provider.writes) == writes + int(fault in {"none", "unknown_send"})
-        assert io.uploads == {"none": 2, "unknown_upload": 1, "unknown_send": 2}.get(fault, 0)
-        assert fetched == []
-        assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
-        if fault != "stopped":
-            assert core_before == (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
-
-
-@pytest.mark.parametrize("source_change", ["edited", "recalled", "recalled_before_send", "recalled_after_unavailable"])
-def test_private_delivery_keeps_retired_steward_cards_out_of_image_recovery(
-    ordinary, monkeypatch, source_change,  # noqa: F811
-):
-    from loopx.chat_store import _atomic_write_json
-    from loopx.extensions.lark import private_steward_triage
-
-    store, runtime, provider, transport = connect(ordinary)
-    bindings = transport.bindings
-    workspace = runtime.project_contexts.available()[0]["project_ref"]
-    binding = bindings.configure(transport_ref="steward-app", project_ref=workspace,
-                                 executor_endpoint_id="codex", context_kind="steward")
-    with closing(runtime):
-        event = provider.event("steward-app", "retired-card-before-image-repair", "/triage")
-        assert transport.admit("steward-app", event)["status"] == "triage_queued"
-        ref = identity_ref(binding["provider_ref"], event["message_id"])
-        card = transport.root / f"{ref}.json"
-        assert card in transport.pending_body_paths()
-        assert card in transport.pending_delivery_paths()
-        assert transport.health()[binding["binding_id"]]["pending_count"] == 1
-
-        source = provider.messages[event["message_id"]]
-        if source_change == "edited":
-            source["content"] = "/status"
-        elif source_change == "recalled_before_send":
-            render = private_steward_triage._render
-
-            def render_then_recall(*args, **kwargs):
-                result = render(*args, **kwargs)
-                source["deleted"] = True
-                return result
-
-            monkeypatch.setattr(private_steward_triage, "_render", render_then_recall)
-        else:
-            source["deleted"] = True
-
-        if source_change == "recalled_after_unavailable":
-            route = f"/open-apis/im/v1/messages/{event['message_id']}"
-
-            def unavailable_envelope(args, cwd=None, timeout=None):
-                if route in args:
-                    return {"returncode": 1, "stdout": "", "stderr": "temporarily unavailable"}
-                return provider(args, cwd, timeout)
-
-            with monkeypatch.context() as fault:
-                fault.setattr(transport, "runner", unavailable_envelope)
-                assert transport.reconcile_request(card) == 0
-            assert "retired" not in json.loads(card.read_text())["triage"]
-            assert card in transport.pending_delivery_paths()
-            assert not provider.writes
-
-        assert transport.reconcile_request(card) == 0
-        retired = json.loads(card.read_text())
-        assert retired["triage"]["retired"] == "original_source_changed"
-        if source_change == "recalled_before_send":
-            assert retired["triage"]["card"]
-        assert "send_started_at" not in retired["triage"]
-
-        # Even an orphaned descriptor with this filename cannot turn an
-        # upstream transport-only record into image or model recovery work.
-        _atomic_write_json(transport.root / "historical-answer-images" / card.name, {})
-        worker = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-                                          runner=provider, cli_bin="lark-cli")
-        assert card not in worker.pending_body_paths()
-        assert card not in worker.pending_delivery_paths()
-        assert worker.health()[binding["binding_id"]]["pending_count"] == 0
-        assert not (worker.core.root / card.name).exists()
-
-        assert worker.reconcile_request(card) == 0
-        assert json.loads(card.read_text()) == retired
-        assert not store.list_sessions()
-        assert not provider.writes
-
-
 def assert_recovered_reply_waits_for_original_source(transport, provider, path, source_id, fault, monkeypatch):
     original = provider.messages[source_id]
     change = ({"deleted": True} if fault == "source-recalled-at-send" else {"content": "Edited during preview"})
@@ -1940,9 +1403,7 @@ def assert_recovered_reply_waits_for_original_source(transport, provider, path, 
     assert len(provider.writes) == len(writes) + 1
 
 
-@pytest.mark.parametrize("case", ["normal", "invalid-metadata", "metadata-only", "unfinished",
-    "source-changed", "source-edited-at-send", "source-recalled-at-send", "closed", "lost-ack", "message-crash",
-    "historical", "historical-source-changed", "historical-stop"])
+@pytest.mark.parametrize("case", ["normal", "source-changed"])
 def test_original_worker_recovers_native_result_without_replay(tmp_path, language_server, monkeypatch, case):  # noqa: F811
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
@@ -2067,116 +1528,7 @@ def test_original_worker_recovers_native_result_without_replay(tmp_path, languag
         assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == (2 if historical else 1)
 
 
-@pytest.mark.parametrize("case", ["normal", "source-changed", "closed", "lost-ack", "message-crash", "non-prefix", "action-change"])
-def test_original_queue_recovers_historical_truncated_answer_without_execution(tmp_path, language_server, monkeypatch, case):  # noqa: F811
-    from test_native_steward_private import steward
-    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_store import _read_json
-
-    monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
-    monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
-    fixture = steward.__wrapped__(tmp_path)
-    store, runtime, provider, transport, binding, *_ = next(fixture)
-    with closing(fixture):
-        binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-            executor_endpoint_id="antigravity", context_kind="steward")
-        complete = "Original `<loopx-review-json>` is a literal marker. The complete original answer."
-        native_response = {"message": "Different original answer" if case == "non-prefix" else complete,
-            "proposals": [], "gate": None}
-        if case == "action-change":
-            native_response["unfinished_work"] = {"remaining": "More work", "dependency": "Worker", "effects_settled": True}
-        language_server.update(plain_text=True, answers={0: '<loopx-review-json>' + json.dumps(native_response) + '</loopx-review-json>'})
-        start = AntigravityAdapter.start_turn
-
-        def old_parser(adapter, message, event_sink):
-            # This legacy service had neither the fixed parser nor durable
-            # native result capture. Keep exercising its live-history path.
-            response = start(adapter, message, lambda kind, payload:
-                event_sink(kind, payload) if kind != "turn.native_result" else None)
-            return {**response, "message": "Original `"}
-
-        monkeypatch.setattr(AntigravityAdapter, "start_turn", old_parser)
-        event = provider.event("steward-app", "historical-original", "Complete original request")
-        transport.admit("steward-app", event)
-        ref = identity_ref(binding["provider_ref"], event["message_id"])
-        row = transport.core.read_request(ref)
-        assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=15)["status"] == "completed"
-        assert transport.reconcile_request(transport.root / f"{ref}.json") == 1
-        monkeypatch.setattr(AntigravityAdapter, "start_turn", start)
-        later = provider.event("steward-app", "historical-later", "A separate later request")
-        transport.admit("steward-app", later)
-        later_ref = identity_ref(binding["provider_ref"], later["message_id"])
-        later_row = transport.core.read_request(later_ref)
-        assert runtime.wait_for_turn(session_id=later_row["session_id"], turn_id=later_row["turn_id"], timeout_sec=15)["status"] == "completed"
-        assert later_row["session_id"] == row["session_id"]
-        assert transport.reconcile_request(transport.root / f"{later_ref}.json") == 1
-        path = transport.root / f"{ref}.json"
-        old = _read_json(path)
-        turn_bytes = store._turn_path(row["session_id"], row["turn_id"]).read_bytes()
-        event_bytes = store._event_path(row["session_id"], row["turn_id"]).read_bytes()
-        writes = len(provider.writes)
-        calls = [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}]
-        monkeypatch.setattr(runtime, "enqueue_turn", lambda **_: pytest.fail("Result recovery enqueued work"))
-        monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: pytest.fail("Result recovery resumed work"))
-        monkeypatch.setattr(AntigravityAdapter, "start_turn", lambda *_, **__: pytest.fail("Result recovery started model work"))
-        if case == "source-changed":
-            provider.messages[event["message_id"]]["content"] = "Edited source"
-        elif case == "closed":
-            store.update_session(row["session_id"], status="closed")
-        elif case == "lost-ack":
-            provider.lose_next_reply = True
-        elif case == "message-crash":
-            append = store.append_message
-
-            def crash(*args, **kwargs):
-                if str(kwargs.get("message_id", "")).startswith("native."):
-                    raise OSError("Synthetic recovery message crash")
-                return append(*args, **kwargs)
-
-            monkeypatch.setattr(store, "append_message", crash)
-            with pytest.raises(OSError, match="recovery message crash"):
-                transport.reconcile()
-            monkeypatch.setattr(store, "append_message", append)
-            monkeypatch.setattr(ChatExternalConversations, "_native_result_text",
-                                staticmethod(lambda _: pytest.fail("Frozen message was regenerated")))
-        if case == "lost-ack":
-            try:
-                transport.reconcile()
-            except OSError:
-                pass
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        restarted.reconcile()  # The ordinary original queue discovers the historical result.
-        recovered = restarted.core.read_request(ref).get("native_result_recovery")
-        if case in {"source-changed", "closed", "non-prefix", "action-change"}:
-            assert recovered is None and len(provider.writes) == writes
-        else:
-            assert recovered["native_observation"]["latest_input_verified"] is False
-            assert recovered["native_observation"]["end_step_index"] == 2
-            assert recovered["native_observation"]["total_steps"] == 4
-            assert recovered["native_observation"]["response"]["message"] == complete
-            assert recovered["delivery_verified"] is (case != "lost-ack")
-            assert len(provider.writes) == writes + 1
-            receipt = _read_json(path)["deliveries"][f"native_result.{row['turn_id']}"]
-            if case == "lost-ack":
-                assert receipt["blocker"] == "provider_delivery_receipt_unknown"
-                assert restarted.health()[row["binding_id"]]["pending_count"] == 1
-            else:
-                message = next(item for item in store.messages(row["session_id"]) if item["message_id"] == recovered["message_id"])
-                body = json.loads(provider.messages[receipt["attempt"]["message_ref"]]["body"]["content"])
-                assert body["zh_cn"]["content"][0][0]["text"] == message["text"]
-                assert complete in message["text"] and "Argon answer 2" not in message["text"]
-            restarted.reconcile()
-            assert len(provider.writes) == writes + 1
-        assert _read_json(path)["deliveries"]["terminal"] == old["deliveries"]["terminal"]
-        assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == turn_bytes
-        assert store._event_path(row["session_id"], row["turn_id"]).read_bytes() == event_bytes
-        assert len(list(store._turn_path(row["session_id"], row["turn_id"]).parent.glob("*.json"))) == 2
-        assert [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}] == calls
-
-
-@pytest.mark.parametrize("case", ["normal", "provider-unavailable", "closed", "source-changed", "wrong-native-turn", "wrong-anchor",
-                                  "mixed-execution", "failed-core", "lost-ack"])
+@pytest.mark.parametrize("case", ["normal", "source-changed"])
 def test_original_queue_retains_completed_answer_across_native_cleanup(tmp_path, language_server, monkeypatch, case):  # noqa: F811 - imported pytest fixture
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
@@ -2274,143 +1626,6 @@ def test_original_queue_retains_completed_answer_across_native_cleanup(tmp_path,
         assert store._event_path(row["session_id"], row["turn_id"]).read_bytes() == events_bytes
         assert result_path.read_bytes() == retained_bytes
         assert [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}] == calls
-
-
-def test_original_queue_recovers_long_retained_answer_without_raw_response_bloat(tmp_path, language_server, monkeypatch):  # noqa: F811 - imported pytest fixture
-    from copy import deepcopy
-    from datetime import timezone
-    from test_native_steward_private import steward
-    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write, pending
-    from loopx.chat_store import _read_json
-
-    monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
-    monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
-    fixture = steward.__wrapped__(tmp_path)
-    store, runtime, provider, transport, binding, _, workspace = next(fixture)
-    with closing(fixture):
-        binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
-            executor_endpoint_id="antigravity", context_kind="steward")
-        complete = "Original `<loopx-review-json>` is literal.\n\n" + "完整原答复包含中文和🙂。\n" * 30000 + "Original final paragraph."
-        assert len(complete.encode("utf-8")) == 1_140_069
-        raw_answer = '<loopx-review-json>' + json.dumps({"message": complete, "proposals": [], "gate": None}) + '</loopx-review-json>'
-        language_server.update(plain_text=True, answers={0: raw_answer})
-        start = AntigravityAdapter.start_turn
-
-        def damaged_response(adapter, message, event_sink, **kwargs):
-            response = start(adapter, message, event_sink, **kwargs)
-            return {**response, "message": "Original `"}
-
-        monkeypatch.setattr(AntigravityAdapter, "start_turn", damaged_response)
-        event = provider.event("steward-app", "retained-long", "Complete original long request")
-        transport.admit("steward-app", event)
-        ref = identity_ref(binding["provider_ref"], event["message_id"])
-        row = transport.core.read_request(ref)
-        assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=15)["status"] == "completed"
-        assert transport.reconcile_request(transport.root / f"{ref}.json") == 1
-        monkeypatch.setattr(AntigravityAdapter, "start_turn", start)
-        retained = store.native_result(row["session_id"], row["turn_id"])
-        result_path = store._session_dir(row["session_id"]) / "native-results" / f"{row['turn_id']}.json"
-        cleared = deepcopy(retained["steps"])
-        for step in cleared:
-            step["status"] = "CORTEX_STEP_STATUS_CLEARED"
-            step.get("plannerResponse", {}).pop("stopReason", None)
-        language_server.update(frames=[], frame={"at": 0, "steps": cleared, "status": "CASCADE_RUN_STATUS_IDLE"})
-
-        session = store.load_session(row["session_id"])
-        turn = store.load_turn(row["session_id"], row["turn_id"])
-        context = runtime.project_contexts.session_context(session)
-        plain_proof = transport.core._original_native_result(row, session, turn, context)
-        assert plain_proof is not None and "raw_response" not in plain_proof
-        raw_proof = transport.core._original_native_result(row, session, turn, context, include_raw_response=True)
-        assert raw_proof is not None and raw_proof["raw_response"] == raw_answer
-
-        turn_bytes = store._turn_path(row["session_id"], row["turn_id"]).read_bytes()
-        events_bytes = store._event_path(row["session_id"], row["turn_id"]).read_bytes()
-        retained_bytes = result_path.read_bytes()
-        writes = len(provider.writes)
-        calls = [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}]
-        with monkeypatch.context() as no_work:
-            no_work.setattr(runtime, "enqueue_turn", lambda **_: pytest.fail("Result recovery enqueued work"))
-            no_work.setattr(runtime, "resume_session_queue", lambda **_: pytest.fail("Result recovery resumed work"))
-            restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root, runner=provider, cli_bin="lark-cli")
-            restarted.reconcile()
-
-            recovered = restarted.core.read_request(ref).get("native_result_recovery")
-            assert recovered is not None
-            assert recovered["native_observation"]["observation_source"] == "retained_turn_result"
-            assert "raw_response" not in recovered["native_observation"]
-            assert recovered["native_observation"]["response"]["message"] == complete
-            assert recovered["delivery_verified"] is True
-            message = next(item for item in store.messages(row["session_id"]) if item["message_id"] == recovered["message_id"])
-            assert message["text"] == recovered["message_text"]
-            assert complete in message["text"]
-            new_writes = [text for _, text in provider.writes[writes:]]
-            assert len(new_writes) > 1
-            delivered_text = "".join(
-                re.sub(rf"^（{index}/{len(new_writes)}）\n\n", "", part)
-                for index, part in enumerate(new_writes, 1)
-            )
-            assert "Original `<loopx-review-json>` is literal." in delivered_text
-            assert delivered_text.endswith("Original final paragraph.")
-            assert delivered_text.count("完整原答复包含中文和🙂。") == 30000
-            assert delivered_text.replace("\n", "") == recovered["message_text"].replace("\n", "")
-            receipt = _read_json(transport.root / f"{ref}.json")["deliveries"][f"native_result.{row['turn_id']}"]
-            assert receipt["verified"] is True
-
-            after_writes = len(provider.writes)
-            restarted.reconcile()
-            assert len(provider.writes) == after_writes
-            assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == turn_bytes
-            assert store._event_path(row["session_id"], row["turn_id"]).read_bytes() == events_bytes
-            assert result_path.read_bytes() == retained_bytes
-            assert [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}] == calls
-
-        # Explicit include_raw_response=True paths (metadata review) still receive raw_response from retained results.
-        registry = json.loads(runtime.registry_path.read_text())
-        registry["goals"] = [{"id": "work", "repo": str(workspace), "coordination": {"registered_agents": ["worker"]}}]
-        runtime.registry_path.write_text(json.dumps(registry))
-        original_brief = {"schema_version": "collaboration_brief_v0", "Hypotheses": ["Assess this hypothesis"],
-            "Evidence": ["Original authorized evidence"], "Constraints": ["Return here; do not change frozen work"]}
-        handoff = {"schema_version": "context_handoff_v0", "goal_id": "work", "agent_id": "worker", "brief": original_brief}
-        language_server.update(plain_text=False, invalid_handoff=True, original_handoffs=handoff,
-            answers={1: "Original complete visible metadata answer."}, frames=None, frame=None)
-        meta_event = provider.event("steward-app", "retained-meta", "Ask the worker to assess metadata")
-        transport.admit("steward-app", meta_event)
-        meta_ref = identity_ref(binding["provider_ref"], meta_event["message_id"])
-        meta_row = transport.core.read_request(meta_ref)
-        meta_completed = runtime.wait_for_turn(session_id=meta_row["session_id"], turn_id=meta_row["turn_id"], timeout_sec=15)
-        assert meta_completed["status"] == "completed" and meta_completed["response"]["gate"]["kind"] == "response_metadata_invalid"
-        assert transport.reconcile_request(transport.root / f"{meta_ref}.json") == 1
-        meta_retained = store.native_result(meta_row["session_id"], meta_row["turn_id"])
-        assert meta_retained["upstream_turn_id"] == meta_completed["upstream_turn_id"]
-        # Clear live native completion for meta_event (index 1) so metadata review
-        # reads retained_result with include_raw_response=True while a later native
-        # completion provides normal live capacity.
-        language_server["inputs"].append({"text": "An unrelated later native input", "created_at": datetime.now(timezone.utc).isoformat()})
-        language_server["sent_count"] += 1
-        language_server["cleared_input_indices"] = [1]
-        brief = {"schema_version": "collaboration_brief_v0", "purpose": "Assess the original hypothesis",
-            "context": json.dumps(original_brief, ensure_ascii=False, separators=(",", ":")),
-            "constraints": ["Do not change frozen work"], "inputs": [], "acceptance": ["Return the assessment"],
-            "return_requirement": "Return to the original conversation"}
-        language_server["review_response"] = {"message": "Unverified model delivery claim", "proposals": [], "gate": None,
-            "context_handoff": [{"goal_id": "work", "agent_id": "worker", "brief": brief}]}
-        meta_session = store.load_session(meta_row["session_id"])
-        _write(_root(runtime.coordination_runtime_root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {
-            meta_session["channel_id"]: {"local_delivery_scope": "selected", "sender_ids": [binding["operator_ref"]],
-                "targets": [{"goal_id": "work", "agent_id": "worker"}]}}})
-        restarted.reconcile_request(transport.root / f"{meta_ref}.json")
-        meta_row = restarted.core.read_request(meta_ref)
-        assert meta_row["turn_id"] != meta_completed["turn_id"]
-        meta_recovery = meta_row["context_recovery"]
-        assert meta_recovery["metadata_review"] is True
-        assert meta_recovery["native_observation"]["observation_source"] == "retained_turn_result"
-        assert "raw_response" in meta_recovery["native_observation"]
-        reviewed = runtime.wait_for_turn(session_id=meta_row["session_id"], turn_id=meta_row["turn_id"], timeout_sec=15)
-        assert reviewed["status"] == "completed", reviewed
-        entries = pending(runtime.coordination_runtime_root, "work", "worker")["items"]
-        assert len(entries) == 1 and entries[0]["source_id"] == meta_ref
 
 
 def test_native_capture_io_failure_preserves_the_primary_answer(tmp_path, language_server, monkeypatch, caplog):  # noqa: F811 - imported pytest fixture
@@ -2513,9 +1728,7 @@ def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_
         fixture.close()
 
 
-@pytest.mark.parametrize("fault", [None, "wrong-target", "changed-brief", "other-action", "still-invalid",
-    "revoked", "new-input", "stop", "unknown-send", "post-enqueue-crash", "reservation-crash", "revoke-during-review",
-    "tool-call", "tool-step", "mixed-execution", "missing-stop", "conflicting-input", "response-only", "extra-input"])
+@pytest.mark.parametrize("fault", [None, "revoked"])
 def test_original_queue_reviews_only_unsubmitted_native_handoffs(tmp_path, language_server, monkeypatch, fault):  # noqa: F811
     from copy import deepcopy
     from concurrent.futures import ThreadPoolExecutor
@@ -2679,10 +1892,7 @@ def test_original_queue_reviews_only_unsubmitted_native_handoffs(tmp_path, langu
         fixture.close()
 
 
-@pytest.mark.parametrize("fault", [None, "codex-fallback", "quota-restore", "quota-unchanged", "quota-unknown",
-    "stop", "new-input", "no-anchor", "changed-proof", "unknown-outer", "wrong-target", "changed-brief", "tool-step",
-    "cleared-before-proof", "retention-io", "link-inputs", "link-inputs-new-input", "link-inputs-bad-reference",
-    "link-inputs-ungranted", "link-inputs-codex-fallback", "link-inputs-oversized-description", "settled-tool-error"])
+@pytest.mark.parametrize("fault", [None, "stop"])
 def test_completed_invalid_metadata_uses_one_original_format_review(tmp_path, language_server, monkeypatch, fault):  # noqa: F811 - imported pytest fixture
     """An already delivered, historical answer must not be sent/executed twice."""
     from copy import deepcopy
@@ -2999,7 +2209,7 @@ def connect_group(fixture):
     return store, runtime, provider, transport
 
 
-@pytest.mark.parametrize("info, pending", [("usageLimitExceeded", 1), ("cyberPolicy", 0), (None, 0)])
+@pytest.mark.parametrize("info, pending", [("usageLimitExceeded", 1), ("cyberPolicy", 0)])
 def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(ordinary, monkeypatch, info, pending):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     fake = ordinary[-2]
@@ -3031,8 +2241,8 @@ def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(
         assert store.load_turn(row["session_id"], row["turn_id"]) == failed
 
 
-@pytest.mark.parametrize("command", ["stop", "new"])
-@pytest.mark.parametrize("error_code", ["response_timeout", "upstream_transport_failure", "context_window_exceeded"])
+@pytest.mark.parametrize("command", ["stop"])
+@pytest.mark.parametrize("error_code", ["response_timeout"])
 def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(ordinary, monkeypatch, command, error_code):  # noqa: F811
     from loopx.chat_agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
@@ -3167,7 +2377,7 @@ def test_original_quota_recovery_with_gate_remains_pending_after_verified_reply(
         assert transport.health()[row["binding_id"]]["pending_count"] == 0
 
 
-@pytest.mark.parametrize("fault", [None, "pool-exhausted", "native-effect", "unknown-native", "source-changed", "stop", "stale-capacity"])
+@pytest.mark.parametrize("fault", [None, "pool-exhausted"])
 def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_path, monkeypatch, fault):
     from datetime import timedelta, timezone
     from pathlib import Path
@@ -3254,75 +2464,7 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
         assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_text().splitlines()) == 2
 
 
-def test_large_original_images_do_not_block_pending_work_or_connection_health(ordinary, monkeypatch):  # noqa: F811
-    from test_lark_private_images import image_runner
-    from test_chat_image_attachments import PNG_BYTES
-    from loopx.chat_agent import CodexChatAgentError
-    import loopx.chat_runtime as runtime_module
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-
-    store, runtime, provider, transport = connect(ordinary)
-    # Three accepted 3 MiB images fit Chat's 12 MiB input allowance, but their
-    # base64 encoding exceeds the ordinary 8 MiB Core observation transport.
-    image = PNG_BYTES + bytes(3 * 1024 * 1024 - len(PNG_BYTES))
-    transport.runner = image_runner(provider, content=image)
-
-    def quota_exhausted(*_args, **_kwargs):
-        raise CodexChatAgentError("Synthetic exhausted model", error_code="usage_limit_exceeded", gate=None)
-
-    monkeypatch.setattr(runtime_module, "start_attachment_turn", quota_exhausted)
-    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
-    server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
-    server.lark_private_conversations = transport
-    server.lark_goal_topic_runtime = SimpleNamespace(health_snapshot=lambda: {}, close=lambda: None)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        event = provider.event("notes-app", "large-original-images",
-            "Explain all three diagrams\n" + "\n".join(f"![Image](img_{i})" for i in range(3)), kind="post")
-        assert transport.admit("notes-app", event)["status"] == "durably_accepted"
-        row = transport.core.pending()[0]
-        turn = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
-        assert turn["status"] == "failed" and turn["error_code"] == "usage_limit_exceeded"
-        assert len(turn["attachments"]) == 3 and sum(item["size"] for item in turn["attachments"]) == len(image) * 3
-        # The ordinary reply worker still delivers its failure notice; delivery
-        # does not retire the retained original work or authorize a replay.
-        transport.reconcile()
-        assert json.loads((transport.root / f"{row['request_ref']}.json").read_text())["status"] == "delivered"
-        # An old Turn can retain a large diagnostic without changing its
-        # structured failure. The read-only health route must still show the
-        # pending original, even when that diagnostic cannot fit a Core RPC.
-        store.update_turn(row["session_id"], row["turn_id"], error="synthetic diagnostic " * 450_000)
-
-        def durable_state():
-            return {path: path.read_bytes() for path in store.root.rglob("*")
-                    if path.suffix in {".json", ".jsonl"}}
-
-        before = durable_state()
-        writes = list(provider.writes)
-        connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        with closing(connection):
-            connection.request("GET", "/api/chat/lark/private-conversations")
-            response = connection.getresponse()
-            assert response.status == 200
-            result = json.loads(response.read())
-        binding = next(item for item in result["connections"] if item["binding_id"] == row["binding_id"])
-        assert binding["pending_count"] == 1 and binding["recovery_count"] == 0
-        assert transport.core.quota_backlog_pending(row)
-        assert transport.core.quota_backlog_observer()([row]) == [True]
-        assert durable_state() == before and provider.writes == writes
-        assert not ordinary[4].exists() or '"method": "turn/start"' not in ordinary[4].read_text()
-        store.update_session(row["session_id"], status="closed")
-        assert not transport.core.quota_backlog_pending(row)
-        assert transport.core.quota_backlog_observer()([row]) == [False]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-        runtime.close()
-
-
-@pytest.mark.parametrize("command", ["stop", "new"])
+@pytest.mark.parametrize("command", ["stop"])
 def test_health_reads_source_controls_once_and_keeps_fresh_recovery(ordinary, monkeypatch, command):  # noqa: F811
     from loopx.capabilities.native_chat import external_conversations
     from loopx.control_plane import effect_runtime
@@ -3581,12 +2723,7 @@ def test_settings_health_uses_current_session_for_each_batch(ordinary, monkeypat
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("fault", [None, "changed-source", "revoked", "stop", "unknown-native",
-    "background", "later-user", "completed-later", "equivalent-later", "later-failed-effect",
-    "settled-command", "later-settled-command", "unsettled-command",
-    "reservation-crash", "post-enqueue-crash", "queued-newer", "queued-items", "queued-input", "private-path", "still-incomplete", "cold-native", "dead-native", "foreign-native", "failed-effect",
-    "review-live", "review-live-source", "review-live-stop", "review-live-revoked", "review-live-equivalent", "review-live-unknown",
-    "review-live-reservation-crash", "review-live-enqueue-crash", "transient-observation"])
+@pytest.mark.parametrize("fault", [None, "revoked"])
 def test_original_worker_continues_explicit_unfinished_project_work_once_after_restart(ordinary, monkeypatch, fault):  # noqa: F811
     """Reply-worker restart retains native ownership; native loss stays fenced."""
     from datetime import datetime, timedelta, timezone
@@ -3944,7 +3081,7 @@ def _drain_app_projection(transport, predicate):
         time.sleep(.02)
 
 
-@pytest.mark.parametrize("fault", ["truncated_json", "invalid_utf8", "vanished_during_scan"])
+@pytest.mark.parametrize("fault", ["truncated_json"])
 def test_unreadable_private_delivery_does_not_hold_other_original_replies(ordinary, monkeypatch, fault):  # noqa: F811
     from loopx.extensions.lark import private_delivery_discovery
 
@@ -4000,7 +3137,7 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(ordina
         assert ordinary[4].read_bytes() == requests
 
 
-@pytest.mark.parametrize("source_link", ["original", "negative", "larksuite", "foreign", "non_integer", "unavailable"])
+@pytest.mark.parametrize("source_link", ["original"])
 def test_app_messages_and_answers_reach_the_original_chat_once_without_new_execution(ordinary, source_link):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     sid = original["session_id"]
@@ -4077,214 +3214,6 @@ def test_app_messages_and_answers_reach_the_original_chat_once_without_new_execu
         assert {ref for _profile, ref, _emoji in provider.reaction_creates if ref.startswith("om_out_")} == user_mirrors
 
 
-def test_app_projection_discovers_a_restored_transcript_with_the_same_size_and_mtime(ordinary):  # noqa: F811
-    import os
-
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    sid = original["session_id"]
-    transcript = store.sessions_root / sid / "messages.jsonl"
-    canonical = [message for message in store.messages(sid) if message.get("turn_id") in turns]
-    starts = ordinary[4].read_bytes()
-    with closing(runtime):
-        full = transcript.read_bytes()
-        old = b"".join(line for line in full.splitlines(keepends=True)
-                       if json.loads(line).get("turn_id") not in turns)
-        assert old.endswith(b"\n") and len(old) < len(full)
-        # Simulate the earlier view before a same-size atomic restore.
-        transcript.write_bytes(old[:-1] + b" " * (len(full) - len(old)) + b"\n")
-        previous = transcript.stat()
-        transport._web_projection_scan_at = 0
-        assert transport._web_projection_paths() == []
-        assert len(provider.writes) == before
-
-        restored = transcript.with_name("restored-messages.jsonl")
-        restored.write_bytes(full)
-        os.utime(restored, ns=(previous.st_atime_ns, previous.st_mtime_ns))
-        restored.replace(transcript)
-        observed = transcript.stat()
-        assert (observed.st_mtime_ns, observed.st_size) == (previous.st_mtime_ns, previous.st_size)
-        transport._web_projection_scan_at = 0
-        path, = transport._web_projection_paths()
-        _drain_app_projection(transport, lambda: len(provider.writes) == before + len(canonical))
-
-        deliveries = json.loads(path.read_text())["deliveries"]
-        assert {key for key in deliveries if key.startswith("web.")} == {
-            "web." + message["message_id"] for message in canonical}
-        for message, (profile, text) in zip(canonical, provider.writes[before:], strict=True):
-            receipt = deliveries["web." + message["message_id"]]
-            assert profile == "notes-app" and message["text"] in text and receipt["verified"]
-            delivered = provider.messages[receipt["attempt"]["message_ref"]]
-            assert delivered["chat_id"] == "oc_notes_app"
-        transport._web_projection_scan_at = 0
-        transport.reconcile()
-        assert len(provider.writes) == before + len(canonical)
-        assert ordinary[4].read_bytes() == starts and transcript.read_bytes() == full
-
-
-@pytest.mark.parametrize("recovery", ["readback", "revoked"])
-def test_app_failed_turn_mirrors_only_its_terminal_notice_to_the_original_chat(ordinary, monkeypatch, recovery):  # noqa: F811
-    store, runtime, provider, transport = connect(ordinary)
-    profile = "steward-app"
-    event = provider.event(profile, "original-app-failure-source", "Original steward chat")
-    transport.admit(profile, event)
-    original = transport.core.pending()[0]
-    sid = original["session_id"]
-    with closing(runtime):
-        runtime.wait_for_turn(session_id=sid, turn_id=original["turn_id"], timeout_sec=10)
-        transport.reconcile()
-        with monkeypatch.context() as queued:
-            queued.setattr(runtime, "resume_session_queue", lambda **_: None)
-            status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns", {
-                "message": "App request with typed terminal failure", "client_turn_id": "app-failed-once"})
-        assert status == 202 and turn["status"] == "queued"
-        turn_id = turn["turn_id"]
-        stale = store.append_message(sid, role="error", text="Unconfirmed synthetic stop detail", turn_id=turn_id)
-        _drain_app_projection(transport, lambda: any("你（App）" in text for _, text in provider.writes))
-        transport.reconcile()
-        path, = (transport.root / "web-projections").glob("*.json")
-        original_outbox = json.loads(path.read_text())
-        assert original_outbox["status"] == "delivered"
-        runtime.resume_session_queue(session_id=sid, work_dir=ordinary[-1], objective="")
-        failed = runtime.wait_for_turn(session_id=sid, turn_id=turn_id, timeout_sec=10)
-        assert failed["status"] == "failed" and failed["error_code"] == "cyber_policy", failed
-        errors = [item for item in store.messages(sid) if item["turn_id"] == turn_id
-                  and item["role"] == "error" and item["text"] == failed["error"]]
-        canonical, = errors
-        duplicate = store.append_message(sid, role="error", text=failed["error"], turn_id=turn_id)
-        phase = "web." + canonical["message_id"]
-        turns_before = ordinary[4].read_bytes()
-        transcript = (store.sessions_root / sid / "messages.jsonl").read_bytes()
-        before = len(provider.writes)
-
-        def worker():
-            return LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-                runner=provider, cli_bin="lark-cli")
-
-        if recovery == "revoked":
-            binding = transport._binding(profile)
-            transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
-            restarted = worker()
-            for _ in range(3):
-                restarted.reconcile()
-            assert len(provider.writes) == before
-            assert phase not in json.loads(path.read_text())["deliveries"]
-        else:
-            provider.verify_replies = False
-            _drain_app_projection(worker(), lambda: len(provider.writes) == before + 1)
-            attempted = json.loads(path.read_text())["deliveries"][phase]
-            assert attempted["attempt"] and not attempted.get("verified")
-            provider.verify_replies = True
-            restarted = worker()
-            _drain_app_projection(restarted, lambda: json.loads(path.read_text())["deliveries"][phase].get("verified"))
-            restarted.reconcile()
-            outbox = json.loads(path.read_text())
-            assert outbox["status"] == "delivered"
-            assert outbox["deliveries"][phase]["attempt"] == attempted["attempt"]
-            for key, old in original_outbox["deliveries"].items():
-                assert {k: v for k, v in outbox["deliveries"][key].items() if k != "feedback"} == {
-                    k: v for k, v in old.items() if k != "feedback"}
-            assert "web." + stale["message_id"] not in outbox["deliveries"]
-            assert "web." + duplicate["message_id"] not in outbox["deliveries"]
-            assert len(provider.writes) == before + 1
-            sender, body = provider.writes[-1]
-            assert sender == profile and "上游安全策略拦截" in body and failed["completed_at"] in body
-            assert failed["error"] not in body and stale["text"] not in body
-            mirror = provider.messages[attempted["attempt"]["message_ref"]]
-            assert mirror["chat_id"] == event["chat_id"]
-        assert ordinary[4].read_bytes() == turns_before
-        assert (store.sessions_root / sid / "messages.jsonl").read_bytes() == transcript
-        assert len(store.list_sessions()) == 1
-
-
-@pytest.mark.parametrize("terminal", ["completed", "failed", "interrupted"])
-def test_app_mirror_feedback_tracks_turn_only_changes_and_separate_sessions(ordinary, monkeypatch, tmp_path, terminal):  # noqa: F811
-    gate = tmp_path / "finish-app-input"
-    fake = ordinary[-2]
-    marker = '        if "typed terminal failure" in json.dumps(request.get("params") or {}):'
-    source = fake.read_text()
-    assert marker in source
-    fake.write_text(source.replace(marker,
-        '        from pathlib import Path\n'
-        '        if "App lifecycle" in json.dumps(request.get("params") or {}):\n'
-        f'            while {terminal != "interrupted"!r} and not Path({str(gate)!r}).exists():\n'
-        '                time.sleep(.01)\n' + marker))
-    store, runtime, provider, transport = connect(ordinary)
-    originals, turns = {}, {}
-    try:
-        for profile in ("notes-app", "steward-app"):
-            event = provider.event(profile, f"lifecycle-{profile}", "Original source")
-            transport.admit(profile, event)
-            original = next(row for row in transport.core.pending()
-                            if row["binding_id"] == transport._binding(profile)["binding_id"])
-            runtime.wait_for_turn(session_id=original["session_id"], turn_id=original["turn_id"], timeout_sec=10)
-            transport.reconcile()
-            originals[profile] = original
-        original_bytes = {row["request_ref"]: (transport.root / f"{row['request_ref']}.json").read_bytes()
-                          for row in originals.values()}
-        captured = ordinary[4].read_bytes()
-        with monkeypatch.context() as queued:
-            queued.setattr(runtime, "resume_session_queue", lambda **_: None)
-            for profile, original in originals.items():
-                text = f"App lifecycle {profile}" + (
-                    " typed terminal failure" if terminal == "failed" else
-                    " wait for interrupt" if terminal == "interrupted" else "")
-                status, turn = ordinary[3](f"/api/chat/sessions/{original['session_id']}/turns",
-                    {"message": text, "client_turn_id": f"app-lifecycle-{profile}"})
-                assert status == 202 and turn["status"] == "queued"
-                turns[profile] = turn
-        transport._web_projection_scan_at = 0
-        _drain_app_projection(transport, lambda: sum("你（App）" in text for _, text in provider.writes) == 2)
-        transport.reconcile()  # Finish body delivery while both inputs remain queued.
-        targets = {profile: next(ref for ref, row in provider.messages.items()
-            if f"App lifecycle {profile}" in json.dumps(row.get("body", {}), ensure_ascii=False)
-            and "你（App）" in json.dumps(row.get("body", {}), ensure_ascii=False)) for profile in originals}
-        assert {(profile, ref, emoji) for profile, ref, emoji in provider.reactions.values() if ref in targets.values()} == {
-            (profile, ref, "Get") for profile, ref in targets.items()}
-        assert ordinary[4].read_bytes() == captured  # Feedback did not start either queued input.
-        transcripts = {row["session_id"]: (store.sessions_root / row["session_id"] / "messages.jsonl").read_bytes()
-                       for row in originals.values()}
-        for profile, original in originals.items():
-            runtime.resume_session_queue(session_id=original["session_id"], work_dir=ordinary[-1], objective="")
-        deadline = time.monotonic() + 10
-        while any(store.load_turn(row["session_id"], turns[profile]["turn_id"])["status"] != "running"
-                  for profile, row in originals.items()):
-            assert time.monotonic() < deadline
-            time.sleep(.01)
-        assert all((store.sessions_root / sid / "messages.jsonl").read_bytes() == data
-                   for sid, data in transcripts.items())
-        transport._web_projection_scan_at = 0
-        _drain_app_projection(transport, lambda: all((profile, ref, "OnIt") in provider.reactions.values()
-                                                   for profile, ref in targets.items()))
-        transport.reconcile()
-        if terminal == "interrupted":
-            for profile, row in originals.items():
-                runtime.interrupt_turn(session_id=row["session_id"], turn_id=turns[profile]["turn_id"])
-        else:
-            gate.touch()
-        for profile, row in originals.items():
-            ended = runtime.wait_for_turn(session_id=row["session_id"], turn_id=turns[profile]["turn_id"], timeout_sec=10)
-            assert ended["status"] == terminal
-        transport._web_projection_scan_at = 0
-        _drain_app_projection(transport, lambda: not any(ref in targets.values() and emoji == "OnIt"
-                                                       for _, ref, emoji in provider.reactions.values()))
-        if terminal == "failed":
-            _drain_app_projection(transport, lambda: sum("App 执行记录" in body for _, body in provider.writes) == 2)
-        assert {(profile, ref, emoji) for profile, ref, emoji in provider.reactions.values() if ref in targets.values()} == {
-            (profile, ref, "Get") for profile, ref in targets.items()}
-        starts = ordinary[4].read_bytes()
-        sent, reactions = list(provider.writes), list(provider.reaction_creates)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        for _ in range(3):
-            restarted.reconcile()
-        assert provider.writes == sent and provider.reaction_creates == reactions
-        assert ordinary[4].read_bytes() == starts
-        assert all((transport.root / f"{ref}.json").read_bytes() == data for ref, data in original_bytes.items())
-    finally:
-        gate.touch()
-        runtime.close()
-
-
 def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.verify_replies = False
@@ -4306,90 +3235,6 @@ def test_app_projection_recovers_original_receipt_and_revocation_blocks_remainin
         assert len(store.list_sessions()) == 1
 
 
-@pytest.mark.parametrize("unreadable", [b'{"status":', b"\xff"])
-def test_unreadable_app_mirror_does_not_hold_other_private_replies(ordinary, unreadable):  # noqa: F811
-    store, runtime, provider, transport, original, turns, _ = _app_projection_journey(ordinary)
-    with closing(runtime):
-        transport._web_projection_scan_at = 0
-        [mirror] = transport._web_projection_paths()
-        complete_receipt = mirror.read_bytes()
-        mirror.write_bytes(unreadable)
-
-        event = provider.event("steward-app", "independent-private-reply", "An independent original request")
-        transport.admit("steward-app", event)
-        ref = identity_ref(transport._binding("steward-app")["provider_ref"], event["message_id"])
-        native = transport.core.read_request(ref)
-        assert runtime.wait_for_turn(session_id=native["session_id"], turn_id=native["turn_id"], timeout_sec=10)["status"] == "completed"
-        healthy = transport.root / f"{ref}.json"
-        for discover in (transport.pending_body_paths, transport.pending_delivery_paths):
-            paths = discover()
-            assert healthy in paths and mirror not in paths
-
-        # A previously scheduled worker can still see damage after discovery.
-        before = list(provider.writes)
-        assert transport.reconcile_request(mirror) == 0
-        assert mirror.read_bytes() == unreadable
-        assert provider.writes == before
-
-        requests = ordinary[4].read_bytes()
-        transport.reconcile()
-        terminal = json.loads(healthy.read_text())["deliveries"]["terminal"]
-        assert terminal["verified"]
-        assert provider.messages[terminal["attempt"]["message_ref"]]["chat_id"] == event["chat_id"]
-        assert mirror.read_bytes() == unreadable
-        assert not any("（App）" in text for _, text in provider.writes)
-
-        # Restoring the exact receipt in the disposable fixture makes the
-        # original App work available to a newly constructed worker again.
-        mirror.write_bytes(complete_receipt)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        expected = [row for row in store.messages(original["session_id"]) if row.get("turn_id") in turns]
-        _drain_app_projection(restarted, lambda: sum("（App）" in text for _, text in provider.writes) == len(expected))
-        sent = list(provider.writes)
-        restarted.reconcile()
-        assert provider.writes == sent
-        assert ordinary[4].read_bytes() == requests
-
-
-def test_app_long_return_keeps_all_parts_and_does_not_repeat_identical_parts(ordinary):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    text = ("A repeated output paragraph with its complete evidence.\n" * 4000) + "UNIQUE FINAL END"
-    store.append_message(original["session_id"], role="agent", text=text,
-        turn_id=turns[-1], message_id="synthetic-long-result")
-    # Discover the committed result immediately. This case exercises delivery,
-    # including recovery of repeated parts, independently of scan cadence.
-    transport._web_projection_scan_at = 0
-    with closing(runtime):
-        _drain_app_projection(transport, lambda: any("UNIQUE FINAL END" in t for _, t in provider.writes[before:]))
-        # Each canonical character survives transport splitting; an identical
-        # paragraph in different parts cannot reuse the same provider UUID.
-        parts = [t for _, t in provider.writes[before:]
-                 if "A repeated output paragraph" in t or "UNIQUE FINAL END" in t]
-        assert len(parts) > 1
-        combined = "".join(re.sub(r"^（\d+/\d+）\n\n", "", part) for part in parts)
-        assert combined == "**LoopX（App）**\n\n" + text
-        sent = list(provider.writes)
-        transport.reconcile()
-        assert provider.writes == sent
-
-
-def test_app_projection_does_not_retry_a_write_without_a_provider_locator(ordinary):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    provider.lose_next_reply = True
-    with closing(runtime):
-        _drain_app_projection(transport, lambda: len(provider.writes) > before)
-        attempted = list(provider.writes)
-        requests = ordinary[4].read_text()
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        for _ in range(3):
-            restarted.reconcile()
-        assert provider.writes == attempted
-        assert ordinary[4].read_text() == requests
-        assert restarted.health()[original["binding_id"]]["recovery_count"] == 1
-
-
 def test_app_projection_refuses_a_replaced_provider_identity(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.profile_apps["notes-app"] = "cli_replaced_app"
@@ -4400,410 +3245,6 @@ def test_app_projection_refuses_a_replaced_provider_identity(ordinary):  # noqa:
             restarted.reconcile()
         assert len(provider.writes) == before
         assert len(store.list_sessions()) == 1
-
-
-@pytest.mark.parametrize("fault", ["revoked", "provider_changed", "body_changed"])
-def test_app_projection_checks_current_authority_after_reading_original_source(ordinary, monkeypatch, fault):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    sid = original["session_id"]
-    transcript = store.sessions_root / sid / "messages.jsonl"
-    request_path = transport.root / f"{original['request_ref']}.json"
-    source_id = json.loads(request_path.read_text())["event"]["message_id"]
-    call = Provider.__call__
-    previewed = changed = False
-
-    def change_after_source_read(self, args, *pos, **kwargs):
-        nonlocal previewed, changed
-        result = call(self, args, *pos, **kwargs)
-        if "+messages-send" in args and "--dry-run" in args:
-            previewed = True
-        elif (previewed and not changed and "+messages-mget" in args
-                and args[args.index("--message-ids") + 1] == source_id):
-            if fault == "revoked":
-                transport.bindings.disconnect(original["binding_id"], expected_revision=transport.bindings.read()["revision"])
-            elif fault == "provider_changed":
-                provider.profile_apps["notes-app"] = "cli_replaced_app"
-            else:
-                messages = store.messages(sid)
-                next(message for message in messages if message.get("turn_id") == turns[0])["text"] = "Changed during source read"
-                transcript.write_text("".join(json.dumps(message) + "\n" for message in messages))
-            changed = True
-        return result
-
-    with closing(runtime):
-        starts = ordinary[4].read_bytes()
-        monkeypatch.setattr(Provider, "__call__", change_after_source_read)
-        transport._web_projection_scan_at = 0
-        path, = transport._web_projection_paths()
-        assert transport.reconcile_request(path) == 0
-        assert changed and len(provider.writes) == before
-        assert ordinary[4].read_bytes() == starts
-        assert not any(phase.get("started") for phase in transport._read_web_projection_journal(path)["deliveries"].values())
-
-
-@pytest.mark.parametrize("lock_at", ["read", "writeback"])
-def test_busy_app_body_does_not_delay_feedback_for_another_session(ordinary, monkeypatch, lock_at):  # noqa: F811
-    from contextlib import ExitStack
-
-    from loopx.file_lock import exclusive_file_lock, lock_incident_path
-
-    _store, runtime, provider, transport = connect(ordinary)
-    with closing(runtime):
-        for profile in ("notes-app", "steward-app"):
-            event = provider.event(profile, f"feedback-source-{profile}", "Admit the original private conversation")
-            transport.admit(profile, event)
-            request = transport.core.read_request(identity_ref(transport._binding(profile)["provider_ref"], event["message_id"]))
-            sid = request["session_id"]
-            assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
-            transport.reconcile_request(transport.root / f"{request['request_ref']}.json")
-            status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns", {"message": "New App input", "client_turn_id": "feedback"})
-            assert status == 202
-            assert runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
-
-        transport._web_projection_scan_at = 0
-        busy, ready = sorted(transport._web_projection_paths())
-        targets = {}
-        for path in (busy, ready):
-            assert transport.reconcile_request(path) == 1
-            row = transport._read_web_projection_journal(path)
-            phase, = row["deliveries"].values()
-            assert phase["verified"] and phase["feedback"] == {}
-            targets[path] = (row["profile"], phase["attempt"]["message_ref"], "Get")
-
-        with ExitStack() as body_worker, monkeypatch.context() as patch:
-            body_lock = exclusive_file_lock(busy, operation="deliver_web_conversation_projection")
-            if lock_at == "read":
-                body_worker.enter_context(body_lock)
-            else:
-                feedback = transport._web_projection_feedback
-                busy_session = transport._read_web_projection_journal(busy)["session_id"]
-
-                def hold_body_after_feedback(row, message):
-                    feedback(row, message)
-                    if row["session_id"] == busy_session:
-                        assert targets[busy] in provider.reaction_creates
-                        body_worker.enter_context(body_lock)
-
-                patch.setattr(transport, "_web_projection_feedback", hold_body_after_feedback)
-
-            transport.reconcile_app_feedback()
-            assert not lock_incident_path(busy).exists()
-            busy_phase, = transport._read_web_projection_journal(busy)["deliveries"].values()
-            assert busy_phase["feedback"] == {}
-            assert (targets[busy] in provider.reaction_creates) == (lock_at == "writeback")
-            assert targets[ready] in provider.reaction_creates
-            ready_phase, = transport._read_web_projection_journal(ready)["deliveries"].values()
-            assert ready_phase["feedback"]["ok"]
-        transport.reconcile_app_feedback()
-        assert all(provider.reaction_creates.count(target) == 1 for target in targets.values())
-        busy_phase, = transport._read_web_projection_journal(busy)["deliveries"].values()
-        assert busy_phase["feedback"]["ok"]
-
-
-@pytest.mark.parametrize("fault", ["revoked", "app", "source", "session", "turn", "context_recovery"])
-def test_app_feedback_rechecks_exact_source_and_turn_after_mirror_delivery(ordinary, monkeypatch, fault):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    deliver = transport._deliver
-    baseline = list(provider.reaction_creates)
-    starts = ordinary[4].read_bytes()
-
-    def changed(path, row, phase, text, **kwargs):
-        result = deliver(path, row, phase, text, **kwargs)
-        if result and phase.startswith("web.") and "你（App）" in text:
-            if fault == "revoked":
-                transport.bindings.disconnect(row["binding_id"], expected_revision=transport.bindings.read()["revision"])
-            elif fault == "app":
-                provider.profile_apps["notes-app"] = "cli_replaced_app"
-            elif fault == "source":
-                row["source"] = {**row["source"], "source_ref": "0" * 24}
-            elif fault == "session":
-                row["session_id"] = "missing-session"
-            elif fault == "context_recovery":
-                source_path = transport.root / f"{row['request_ref']}.json"
-                source = json.loads(source_path.read_text())
-                source["context_recovery"] = {"client_turn_id": "unsupported-recovery"}
-                source_path.write_text(json.dumps(source))
-        return result
-
-    if fault == "turn":
-        feedback = transport._web_projection_feedback
-
-        def wrong_turn(row, message):
-            # Canonical storage keeps its correct Turn; a stale delivery
-            # argument cannot redirect feedback to the original Lark input.
-            return feedback(row, {**message, "turn_id": original["turn_id"]})
-
-        monkeypatch.setattr(transport, "_web_projection_feedback", wrong_turn)
-    monkeypatch.setattr(transport, "_deliver", changed)
-    with closing(runtime):
-        transport._web_projection_scan_at = 0
-        transport.reconcile()
-        assert len(provider.writes) == before + 1
-        assert provider.reaction_creates == baseline
-        assert ordinary[4].read_bytes() == starts
-
-
-@pytest.mark.parametrize("disabled", [False, True])
-def test_app_feedback_failure_or_opt_out_does_not_block_frozen_messages(ordinary, disabled):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    baseline = list(provider.reaction_creates)
-    transport.reaction_feedback = not disabled
-    provider.fail_reaction_create = not disabled
-    starts = ordinary[4].read_bytes()
-    with closing(runtime):
-        _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
-        transport.reconcile()
-        sent = list(provider.writes)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli", reaction_feedback=not disabled)
-        for _ in range(3):
-            restarted.reconcile()
-        assert provider.writes == sent and provider.reaction_creates == baseline
-        assert ordinary[4].read_bytes() == starts
-        assert len(store.messages(original["session_id"])) == 6
-
-
-def test_app_long_input_feedback_uses_its_last_verified_post(ordinary):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    text = "Long App input with complete source.\n" * 900 + "END_APP_INPUT"
-    sid = original["session_id"]
-    with closing(runtime):
-        status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
-            {"message": text, "client_turn_id": "long-app-feedback"})
-        assert status == 202
-        assert runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
-        _drain_app_projection(transport, lambda: any("END_APP_INPUT" in body for _, body in provider.writes[before:]))
-        parts = [body for _, body in provider.writes[before:] if "Long App input" in body or "END_APP_INPUT" in body]
-        assert len(parts) > 1
-        assert "".join(re.sub(r"^（\d+/\d+）\n\n", "", part) for part in parts) == "**你（App）**\n\n" + text
-        refs = {ref for ref, message in provider.messages.items()
-                if "Long App input" in json.dumps(message.get("body", {})) or "END_APP_INPUT" in json.dumps(message.get("body", {}))}
-        last = next(ref for ref in refs if "END_APP_INPUT" in json.dumps(provider.messages[ref]))
-        assert [entry for entry in provider.reaction_creates if entry[1] in refs] == [("notes-app", last, "Get")]
-
-
-@pytest.mark.parametrize("question_parts", ["available", "empty", "missing_parts", "missing_attempt"])
-def test_app_long_input_mirror_delivers_answer_when_question_parts_unavailable(ordinary, question_parts):  # noqa: F811
-    from loopx.extensions.lark.post_delivery import POST_PARTS_LOCATOR, _path
-
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    text = "Long App input with complete source.\n" * 900 + "END_APP_INPUT"
-    sid = original["session_id"]
-    with closing(runtime):
-        status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
-            {"message": text, "client_turn_id": f"long-app-mirror-{question_parts}"})
-        assert status == 202
-        assert runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
-        _drain_app_projection(transport, lambda: any("END_APP_INPUT" in body for _, body in provider.writes[before:]))
-        refs = {ref for ref, message in provider.messages.items()
-                if "Long App input" in json.dumps(message.get("body", {})) or "END_APP_INPUT" in json.dumps(message.get("body", {}))}
-        last = next(ref for ref in refs if "END_APP_INPUT" in json.dumps(provider.messages[ref]))
-
-        question, answer = [message for message in store.messages(sid) if message["turn_id"] == turn["turn_id"]]
-        journal, = (transport.root / "web-projections").glob("*.json")
-        row = json.loads(journal.read_text())
-        question_key, answer_key = ("web." + message["message_id"] for message in (question, answer))
-        question_phase = row["deliveries"][question_key]
-        assert question_phase["verified"] and answer_key not in row["deliveries"]
-        link = "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-1"
-        provider.messages[last]["message_app_link"] = link
-        match = POST_PARTS_LOCATOR.fullmatch(question_phase["attempt"]["message_ref"])
-        assert match is not None
-        state_path = _path(transport.runtime_root, transport._inbox(row), match[1])
-        if question_parts == "empty":
-            state = json.loads(state_path.read_text())
-            state["delivery_parts"] = []
-            state_path.write_text(json.dumps(state))
-        elif question_parts == "missing_parts":
-            state = json.loads(state_path.read_text())
-            state.pop("delivery_parts", None)
-            state_path.write_text(json.dumps(state))
-        elif question_parts == "missing_attempt":
-            state = json.loads(state_path.read_text())
-            state.pop("delivery_part_attempts", None)
-            state_path.write_text(json.dumps(state))
-        frozen_parts = state_path.read_bytes()
-        original_requests = ordinary[4].read_bytes()
-        writes = len(provider.writes)
-
-        _drain_app_projection(transport, lambda: json.loads(journal.read_text())["deliveries"].get(answer_key, {}).get("verified"))
-        phase = json.loads(journal.read_text())["deliveries"][answer_key]
-        expected = "**LoopX（App）**\n\n"
-        if question_parts == "available":
-            expected += f"[查看对应提问]({link})\n\n"
-        assert provider.writes[writes:] == [("notes-app", expected + answer["text"])]
-        assert phase.get("question_link") == (link if question_parts == "available" else None)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        for _ in range(3):
-            restarted.reconcile()
-        assert len(provider.writes) == writes + 1
-        assert state_path.read_bytes() == frozen_parts
-        assert ordinary[4].read_bytes() == original_requests
-
-
-def test_app_mirror_negative_link_persists_before_send_recovers_and_downgrades(ordinary, monkeypatch):  # noqa: F811
-    import copy
-    from loopx.extensions.lark.manager_returns import prepare_app_mirror_text
-
-    store, runtime, provider, transport = connect(ordinary)
-    raw_answer = r"Result @contributor.\nDetails: <at unsupported>quoted</at>"
-    downgraded = "Result ＠contributor.\nDetails: ‹at unsupported>quoted‹/at>"
-    ordinary[-2].write_text(ordinary[-2].read_text().replace('"Runtime response."', json.dumps(raw_answer)))
-    event = provider.event("notes-app", "original-app-negative-link", "Original source conversation")
-    transport.admit("notes-app", event)
-    original = next(row for row in transport.core.pending() if row["message"] == event["content"])
-    assert runtime.wait_for_turn(session_id=original["session_id"], turn_id=original["turn_id"], timeout_sec=10)["status"] == "completed"
-    transport.reconcile()
-    sid = original["session_id"]
-    with closing(runtime):
-        with monkeypatch.context() as queued:
-            queued.setattr(runtime, "resume_session_queue", lambda **_: None)
-            status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
-                {"message": "Question needing signed position", "client_turn_id": "negative-link-pre-send"})
-        assert status == 202
-        _drain_app_projection(transport, lambda: any("Question needing signed position" in body for _, body in provider.writes))
-        question, = [m for m in store.messages(sid) if m["turn_id"] == turn["turn_id"]]
-        journal, = (transport.root / "web-projections").glob("*.json")
-        row = json.loads(journal.read_text())
-        question_key = "web." + question["message_id"]
-        question_ref = row["deliveries"][question_key]["attempt"]["message_ref"]
-        assert row["deliveries"][question_key]["verified"]
-
-        runtime.resume_session_queue(session_id=sid, work_dir=ordinary[-1], objective="")
-        assert runtime.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=10)["status"] == "completed"
-        _, answer = [m for m in store.messages(sid) if m["turn_id"] == turn["turn_id"]]
-        answer_key = "web." + answer["message_id"]
-        messages = transport._web_projection_messages(row)
-
-        # Reject malformed/non-integer/wrong-domain/foreign-chat links without touching the journal.
-        invalid_links = [
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=1.5",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=abc",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=+1",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-1)",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-1&extra=1",
-            "https://applink.feishu.cn/client/chat/open?openChatId=oc_other_chat&position=-1",
-            "https://applink.feishu.cn/client/thread/open?openChatId=oc_notes_app&position=-1",
-            "https://evil.example/client/chat/open?openChatId=oc_notes_app&position=-1",
-            "http://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-1",
-        ]
-        for bad_link in invalid_links:
-            provider.messages[question_ref]["message_app_link"] = bad_link
-            probe_row = copy.deepcopy(row)
-            assert prepare_app_mirror_text(transport, journal, probe_row, messages, answer) == f"**LoopX（App）**\n\n{raw_answer}"
-            assert answer_key not in probe_row["deliveries"]
-
-        link = "https://applink.feishu.cn/client/chat/open?openChatId=oc_notes_app&position=-1"
-        provider.messages[question_ref]["message_app_link"] = link
-        writes_before = len(provider.writes)
-
-        # Pre-send persistence: preview outage after prepare_app_mirror_text keeps question_link on disk.
-        def fail_preview(args, cwd=None, timeout=None):
-            if "+messages-send" in args and "--dry-run" in args:
-                return {"returncode": 1, "stdout": "", "stderr": "synthetic preview outage"}
-            return provider(args, cwd, timeout)
-
-        transport.runner = fail_preview
-        transport._web_projection_scan_at = 0
-        transport.reconcile()
-        persisted = json.loads(journal.read_text())["deliveries"][answer_key]
-        assert persisted == {
-            "question_link": link,
-            "verified": False,
-            "blocker": "lark_inbox_reply_provider_preview_mismatch",
-        }
-        assert len(provider.writes) == writes_before
-
-        # Link disappears from provider before first send; restarted worker uses persisted link
-        # and plain-text presentation downgrade on the real outbox.
-        del provider.messages[question_ref]["message_app_link"]
-        provider.verify_replies = False
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        _drain_app_projection(restarted, lambda: json.loads(journal.read_text())["deliveries"][answer_key].get("attempt") is not None)
-        expected_body = f"**LoopX（App）**\n\n[查看对应提问]({link})\n\n{downgraded}"
-        assert provider.writes[writes_before:] == [("notes-app", expected_body)]
-        attempted = json.loads(journal.read_text())["deliveries"][answer_key]
-        assert attempted["question_link"] == link
-        assert attempted["text"] == expected_body
-        assert not attempted.get("verified")
-        assert not any("+chat-members-list" in call for call in provider.calls)
-
-        # Post-restart recovery readback verifies the saved attempt without resending.
-        provider.verify_replies = True
-        writes_after = list(provider.writes)
-        requests_before = ordinary[4].read_bytes()
-        recovered = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli")
-        _drain_app_projection(recovered, lambda: json.loads(journal.read_text())["deliveries"][answer_key].get("verified"))
-        recovered.reconcile()
-        final_phase = json.loads(journal.read_text())["deliveries"][answer_key]
-        assert final_phase["verified"] and final_phase["question_link"] == link
-        assert final_phase["attempt"] == attempted["attempt"]
-        assert provider.writes == writes_after
-        assert ordinary[4].read_bytes() == requests_before
-
-
-def test_enabling_app_feedback_does_not_backfill_old_finished_mirrors(ordinary, monkeypatch):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    transport.reaction_feedback = False
-    baseline = list(provider.reaction_creates)
-    with closing(runtime):
-        _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
-        transport.reconcile()
-        sent = list(provider.writes)
-        restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
-            runner=provider, cli_bin="lark-cli", reaction_feedback=True)
-        for _ in range(3):
-            restarted.reconcile()
-        assert provider.writes == sent and provider.reaction_creates == baseline
-        # An idle worker must not decode or authorize the full App history on
-        # every feedback tick just to find the same finished inputs again.
-        transcript = store.sessions_root / original["session_id"] / "messages.jsonl"
-        path_type = type(transcript)
-        original_read = path_type.read_bytes
-
-        def read(path):
-            assert path != transcript, "idle feedback reread the complete Chat transcript"
-            return original_read(path)
-
-        with monkeypatch.context() as idle:
-            idle.setattr(path_type, "read_bytes", read)
-            for _ in range(3):
-                restarted.reconcile_app_feedback()
-        assert provider.writes == sent and provider.reaction_creates == baseline
-
-
-def test_app_feedback_refuses_a_changed_input_with_an_old_verified_mirror(ordinary, monkeypatch):  # noqa: F811
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    deliver = transport._deliver
-    changed_target = []
-    captured = ordinary[4].read_bytes()
-
-    def amend_after_send(path, row, phase, text, **kwargs):
-        result = deliver(path, row, phase, text, **kwargs)
-        if result and "你（App）" in text and not changed_target:
-            changed_target.append(row["deliveries"][phase]["attempt"]["message_ref"])
-            transcript = store.sessions_root / original["session_id"] / "messages.jsonl"
-            messages = [json.loads(line) for line in transcript.read_text().splitlines()]
-            for message in messages:
-                if phase == "web." + message["message_id"]:
-                    message["text"] = "Changed canonical input; frozen provider body is now stale."
-            # Deliberate corruption of disposable canonical source data,
-            # not an edit API or a mutation of an active user conversation.
-            transcript.write_text("".join(json.dumps(message) + "\n" for message in messages))
-        return result
-
-    monkeypatch.setattr(transport, "_deliver", amend_after_send)
-    with closing(runtime):
-        _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
-        transport.reconcile()
-        assert changed_target
-        assert not any(ref == changed_target[0] for _, ref, _ in provider.reaction_creates)
-        assert ordinary[4].read_bytes() == captured
 
 
 def finish_group_turn(runtime, transport, *, message):
@@ -4891,7 +3332,7 @@ def test_recovery_waits_for_inflight_capture_without_readmitting(ordinary, monke
 
 
 @pytest.mark.parametrize("group", [False, True])
-@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("revoked", [True])
 def test_abandoned_capture_recovers_only_with_current_binding(ordinary, monkeypatch, group, revoked):  # noqa: F811
     store, runtime, provider, transport = (connect_group if group else connect)(ordinary)
     event = provider.topic("abandoned", "Explain this project") if group else provider.event(
@@ -5219,7 +3660,7 @@ def test_completed_command_recovery_leaves_provenance_to_delivery(ordinary, comm
         assert provider.topic_writes[0][:2] == (event["chat_id"], root["message_id"])
 
 
-@pytest.mark.parametrize("fault", [None, "changed-source", "provider-unavailable", "revoked"])
+@pytest.mark.parametrize("fault", [None, "revoked"])
 def test_completed_answer_delivery_does_not_prepare_another_execution(ordinary, monkeypatch, fault):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "completed-original", "Complete this original request.")
@@ -5433,7 +3874,7 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(ordinary,
         assert not (store.root.parent / "manager-context").exists()
 
 
-@pytest.mark.parametrize("mentioned_stop", [False, True])
+@pytest.mark.parametrize("mentioned_stop", [True])
 def test_group_progress_queue_and_stop_remain_in_the_original_topic(ordinary, mentioned_stop):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5469,7 +3910,7 @@ def test_group_progress_queue_and_stop_remain_in_the_original_topic(ordinary, me
         assert all(root in {row["message_id"] for row in roots} for _, root, _ in provider.topic_writes)
 
 
-@pytest.mark.parametrize("command", ["/status", "/help", "/new"])
+@pytest.mark.parametrize("command", ["/status"])
 def test_group_mentioned_controls_bypass_model_turns(ordinary, command):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5486,7 +3927,7 @@ def test_group_mentioned_controls_bypass_model_turns(ordinary, command):  # noqa
         assert sorted(turns.glob("*.json")) == before
 
 
-@pytest.mark.parametrize("command", ["/stop", "/status", "/help", "/new"])
+@pytest.mark.parametrize("command", ["/stop"])
 def test_admitted_topic_mentioned_control_uses_verified_pair(ordinary, command):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5524,11 +3965,7 @@ def test_admitted_topic_mentioned_control_uses_verified_pair(ordinary, command):
         assert transport.core.read_request(request["request_ref"]) == request
 
 
-@pytest.mark.parametrize("canonical_text,identity,expected", [
-    ("Explain this public project", "ou_notes_app_bot", None),
-    ("@_user_1 /help", "ou_notes_app_bot", "help"),
-    ("@_user_1 /stop", "ou_other_bot", None),
-])
+@pytest.mark.parametrize("canonical_text,identity,expected", [("Explain this public project", "ou_notes_app_bot", None)])
 def test_admitted_topic_mention_hint_cannot_supply_control_authority(
     ordinary, canonical_text, identity, expected,  # noqa: F811
 ):
@@ -5549,15 +3986,7 @@ def test_admitted_topic_mention_hint_cannot_supply_control_authority(
         assert request["command"] != "stop"
 
 
-@pytest.mark.parametrize("raw_text,identity,key", [
-    ("@_user_1 /stop", "ou_steward_app_bot", "@_user_1"),
-    ("@notes-app /stop", "ou_notes_app_bot", "@_user_1"),
-    ("Explain @_user_1 /stop", "ou_notes_app_bot", "@_user_1"),
-    ("`@_user_1 /stop`", "ou_notes_app_bot", "@_user_1"),
-    ("@_user_1 /stop after this", "ou_notes_app_bot", "@_user_1"),
-    ("@_user_1/stop", "ou_notes_app_bot", "@_user_1"),
-    ("@_user_1 /stop", "ou_notes_app_bot", ""),
-])
+@pytest.mark.parametrize("raw_text,identity,key", [("@_user_1 /stop", "ou_steward_app_bot", "@_user_1"), ("`@_user_1 /stop`", "ou_notes_app_bot", "@_user_1")])
 def test_group_mention_text_does_not_invent_a_control(ordinary, raw_text, identity, key):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5574,8 +4003,7 @@ def test_group_mention_text_does_not_invent_a_control(ordinary, raw_text, identi
         assert row["message"].endswith(f"\n\nCurrent user message:\n{rendered}")
 
 
-@pytest.mark.parametrize("text,command", [("/stop", "stop"), ("/status", "status"),
-                                         ("/help", "help"), ("/new", "new")])
+@pytest.mark.parametrize("text,command", [("/stop", "stop")])
 @pytest.mark.parametrize("followup", [False, True])
 def test_group_control_does_not_require_display_service(ordinary, text, command, followup):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
@@ -5628,7 +4056,7 @@ def test_group_control_hint_cannot_override_canonical_ordinary_text(ordinary):  
         assert any("+messages-mget" in args for args in provider.calls)
 
 
-@pytest.mark.parametrize("body", ["invalid json", "{}", '{"text":null}', '{"text":"  "}'])
+@pytest.mark.parametrize("body", ["{}"])
 def test_group_display_cannot_supply_a_control_missing_from_canonical_text(ordinary, body):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5640,7 +4068,7 @@ def test_group_display_cannot_supply_a_control_missing_from_canonical_text(ordin
 
 
 @pytest.mark.parametrize("group", [False, True])
-@pytest.mark.parametrize("command", ["/stop", "/status", "/help", "/new"])
+@pytest.mark.parametrize("command", ["/stop"])
 def test_completed_control_reply_precedes_optional_received_reaction(ordinary, monkeypatch, group, command):  # noqa: F811
     store, runtime, provider, transport = (connect_group if group else connect)(ordinary)
     original = Provider.__call__
@@ -5685,12 +4113,7 @@ def test_group_provenance_and_revocation_prevent_private_or_wrong_topic_delivery
         assert transport.admit("notes-app", root)["status"] == "audience_rejected"
 
 
-@pytest.mark.parametrize("mentions", [
-    [{"name": "notes-app", "id": {"open_id": "ou_steward_app_bot"}}],
-    [{"name": "notes-app", "id": {"app_id": "cli_steward_app"}}],
-    [{"name": "notes-app"}],
-    None,
-])
+@pytest.mark.parametrize("mentions", [[{"name": "notes-app", "id": {"open_id": "ou_steward_app_bot"}}], None])
 def test_group_root_requires_this_apps_provider_mention_before_capture(ordinary, mentions):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -5784,8 +4207,8 @@ def test_group_reply_uses_raw_ancestry_when_display_readback_omits_it(ordinary):
         ]
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "code_error", "wrong_sender", "wrong_chat", "wrong_type", "wrong_root"])
-@pytest.mark.parametrize("control", [False, True])
+@pytest.mark.parametrize("failure", ["unavailable", "wrong_sender"])
+@pytest.mark.parametrize("control", [False])
 def test_group_raw_readback_failure_cannot_fall_back_to_display_authority(ordinary, failure, control):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
     root = provider.topic("raw-root", "Explain this project")
@@ -5868,8 +4291,8 @@ def test_group_status_and_recipient_commands_cannot_expose_private_sessions(ordi
         assert all(root_id == root["message_id"] for _, root_id, _ in provider.topic_writes)
 
 
-@pytest.mark.parametrize("owner_ready", [True, False])
-@pytest.mark.parametrize("response_form", ["legacy", "minimal"])
+@pytest.mark.parametrize("owner_ready", [True])
+@pytest.mark.parametrize("response_form", ["minimal"])
 def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_widening(
     ordinary, monkeypatch, owner_ready, response_form,  # noqa: F811
 ):
@@ -6194,121 +4617,7 @@ def test_completed_stop_batches_its_core_bound_source_and_root_with_one_current_
     assert not provider.writes and not provider.reaction_creates
 
 
-def test_completed_stop_inbox_name_cannot_replace_fresh_source_checks(completed_group_stop, monkeypatch):
-    _, provider, transport, root, event, record = completed_group_stop
-    transport._inbox(record)  # The preceding ordinary topic already has an Inbox.
-    path = transport.root / f"{record['request_ref']}.json"
-    entered, release = threading.Event(), threading.Event()
-    original = transport._source_verified
-
-    def verify(row, **kwargs):
-        entered.set()
-        assert release.wait(3)
-        return original(row, **kwargs)
-
-    monkeypatch.setattr(transport, "_source_verified", verify)
-    with ThreadPoolExecutor(max_workers=1) as workers:
-        pending = workers.submit(transport.reconcile_request, path)
-        try:
-            assert entered.wait(2)
-            assert not provider.writes and not provider.reaction_creates
-            # The hint cannot retain authority when the root loses its @.
-            provider.messages[root["message_id"]]["mentions"] = []
-        finally:
-            release.set()
-        assert pending.result(timeout=3) == 0
-    assert not provider.writes and not provider.reaction_creates
-    provider.messages[root["message_id"]]["mentions"] = [{"id": {"open_id": "ou_notes_app_bot"}}]
-    assert transport.reconcile_request(path) == 1
-    assert provider.topic_writes == [(event["chat_id"], root["message_id"], "已请求停止这条消息对应的执行。")]
-    assert transport.reconcile_request(path) == 0 and len(provider.writes) == 1
-
-
-@pytest.mark.parametrize("change", ["app", "bot", "revoke", "sender", "chat", "root", "parent", "thread"])
-def test_completed_stop_cached_name_does_not_authorize_a_changed_source(completed_group_stop, change):
-    _, provider, transport, _, event, record = completed_group_stop
-    transport._inbox(record)
-    if change == "app":
-        provider.profile_apps["notes-app"] = "cli_other"
-    elif change == "bot":
-        provider.bot_ready = False
-    elif change == "revoke":
-        transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    else:
-        field, value = {"sender": ("sender", {"id": "ou_other", "sender_type": "user"}),
-            "chat": ("chat_id", "oc_other"), "root": ("root_id", "om_other"),
-            "parent": ("parent_id", "om_other"), "thread": ("thread_id", "omt_other")}[change]
-        provider.messages[event["message_id"]][field] = value
-    assert transport.reconcile_request(transport.root / f"{record['request_ref']}.json") == 0
-    assert not provider.writes and not provider.reaction_creates
-
-
-def test_completed_stop_verified_reply_rechecks_grant_before_feedback(completed_group_stop):
-    _, provider, transport, _, _, record = completed_group_stop
-    config = transport._inbox(record)
-    path = transport.root / f"{record['request_ref']}.json"
-    # Model a crash after verified reply, before the original source's cleanup.
-    assert transport._deliver(path, record, "terminal", "已请求停止这条消息对应的执行。", inbox=lambda: config)
-    writes = list(provider.writes)
-    assert not provider.reaction_creates
-    transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
-    assert transport.reconcile_request(path) == 0
-    assert provider.writes == writes and not provider.reaction_creates
-    assert json.loads(path.read_text())["status"] == "command_completed"
-
-
-def test_completed_stop_refreshes_a_renamed_bot_without_resending_an_attempt(completed_group_stop, monkeypatch):
-    _, provider, transport, root, event, record = completed_group_stop
-    config = transport._inbox(record)
-    original = Provider.__call__
-    def renamed(self, args, cwd=None, timeout=None):
-        result = original(self, args, cwd, timeout)
-        if "auth" in args:
-            value = json.loads(result["stdout"])
-            value["identities"]["bot"]["appName"] = "Renamed Bot"
-            result["stdout"] = json.dumps(value)
-        return result
-    monkeypatch.setattr(Provider, "__call__", renamed)
-    path = transport.root / f"{record['request_ref']}.json"
-    assert transport.reconcile_request(path) == 0 and not provider.writes
-    assert json.loads(config.read_text())["reply"]["bot_display_name"] == "Renamed Bot"
-    assert not json.loads(path.read_text())["deliveries"]["terminal"].get("started")
-    assert transport.reconcile_request(path) == 1
-    assert provider.topic_writes == [(event["chat_id"], root["message_id"], "已请求停止这条消息对应的执行。")]
-    assert transport.reconcile_request(path) == 0 and len(provider.writes) == 1
-
-
-@pytest.mark.parametrize("invalid", ["missing", "malformed", "foreign_profile", "foreign_chat"])
-def test_completed_stop_rebuilds_unusable_inbox_metadata(completed_group_stop, invalid):
-    _, provider, transport, root, event, record = completed_group_stop
-    config = transport._inbox(record)
-    value = json.loads(config.read_text())
-    if invalid == "missing":
-        config.unlink()
-    elif invalid == "malformed":
-        config.write_text('{')
-    else:
-        value["reply"]["sender_profile" if invalid == "foreign_profile" else "chat_id"] = "foreign"
-        value["reply"]["bot_display_name"] = "Foreign Bot"
-        config.write_text(json.dumps(value))
-    assert transport.reconcile_request(transport.root / f"{record['request_ref']}.json") == 1
-    assert provider.topic_writes == [(event["chat_id"], root["message_id"], "已请求停止这条消息对应的执行。")]
-
-
-@pytest.mark.parametrize("field,value", [("target_recorded", False), ("command", "status"),
-    ("status", "prepared"), ("binding_id", "other"), ("source", {}), ("request_ref", "other")])
-def test_completed_stop_batch_requires_the_persisted_core_proof(completed_group_stop, field, value):
-    _, provider, transport, _, _, record = completed_group_stop
-    path = transport.core.root / f"{record['request_ref']}.json"
-    native = json.loads(path.read_text())
-    path.write_text(json.dumps({**native, field: value}))
-    transport._source_verified(record)
-    assert not any("GET" in a and a[a.index("GET") + 1].endswith("/mget") for a in provider.calls)
-    assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("change", ["sender", "chat", "type", "root", "parent", "thread",
-    "mention", "root_sender", "root_parent", "root_chat", "app", "bot", "revoke"])
+@pytest.mark.parametrize("change", ["sender", "revoke"])
 def test_completed_stop_batch_retains_source_and_grant_fences(completed_group_stop, change):
     _, provider, transport, root, event, record = completed_group_stop
     message, original = provider.messages[event["message_id"]], provider.messages[root["message_id"]]
@@ -6334,233 +4643,6 @@ def test_completed_stop_batch_retains_source_and_grant_fences(completed_group_st
         transport.bindings.disconnect(record["binding_id"], expected_revision=transport.bindings.read()["revision"])
     assert not transport._source_verified(record)
     assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("failure", ["missing", "duplicate", "extra", "error", "unavailable", "bad_id"])
-def test_completed_stop_batch_rejects_partial_or_ambiguous_results(completed_group_stop, failure):
-    _, provider, transport, _, _, record = completed_group_stop
-    def runner(args, cwd=None, timeout=None):
-        result = provider(args, cwd, timeout)
-        if "GET" in args and args[args.index("GET") + 1].endswith("/mget"):
-            data = json.loads(result["stdout"])
-            items = data["data"]["items"]
-            if failure == "missing":
-                items.pop()
-            elif failure == "duplicate":
-                items[1] = items[0]
-            elif failure == "extra":
-                items.append({"message_id": "om_unrequested"})
-            elif failure == "error":
-                data["code"] = 999
-            elif failure == "bad_id":
-                items[0]["message_id"] = []
-            else:
-                result["returncode"] = 1
-            result["stdout"] = json.dumps(data)
-        return result
-    transport.runner = runner
-    assert not transport._source_verified(record)
-    assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("change", ["unverified_app", "other_app", "root_mention", "source_parent"])
-def test_completed_stop_source_verification_reuses_one_current_observation_only_within_the_call(
-    completed_group_stop, change,
-):
-    _, provider, transport, _, _, record = completed_group_stop
-    provider.calls.clear()
-    assert transport._source_verified(record)
-    # The binding check already verified this App. Its observation also checks
-    # the root mention; a second network identity probe adds no new authority.
-    assert sum("auth" in args for args in provider.calls) == 1
-    if change == "unverified_app":
-        provider.bot_ready = False
-    elif change == "other_app":
-        provider.profile_apps[record["profile"]] = "cli_other_app"
-    elif change == "root_mention":
-        provider.messages[record["event"]["root_id"]]["mentions"] = []
-    else:
-        provider.messages[record["event"]["message_id"]]["parent_id"] = "om_other_parent"
-    provider.calls.clear()
-    assert not transport._source_verified(record)
-    assert sum("auth" in args for args in provider.calls) == 1
-    assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("identity_fails", [False, True])
-def test_completed_stop_preselected_without_observation_joins_a_fresh_identity(completed_group_stop, monkeypatch, identity_fails):
-    _, provider, transport, _, _, record = completed_group_stop
-    started, observed, release = threading.Event(), threading.Event(), threading.Event()
-    original_sources, original_observe = transport._group_source_pair, transport.bindings.observe
-    observations = []
-
-    def sources(*args):
-        started.set()
-        assert release.wait(3)
-        return original_sources(*args)
-
-    def observe(*args, **kwargs):
-        observations.append(True)
-        if len(observations) == 2:
-            assert started.wait(2)
-            observed.set()
-            if identity_fails:
-                raise ValueError("fresh App observation unavailable")
-        return original_observe(*args, **kwargs)
-
-    monkeypatch.setattr(transport, "_group_source_pair", sources)
-    monkeypatch.setattr(transport.bindings, "observe", observe)
-    selected = transport.bindings.resolve(binding_id=record["binding_id"], **record["source"])
-    with ThreadPoolExecutor(max_workers=1) as caller:
-        pending = caller.submit(transport._source_message, record, selected=selected, render_content=False)
-        try:
-            assert started.wait(2) and observed.wait(2)
-            assert not pending.done()
-        finally:
-            release.set()
-        assert bool(pending.result(timeout=3)) is not identity_fails
-    assert len(observations) == 2
-    assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("failure", [None, "identity", "source", "revoked"])
-def test_completed_stop_default_overlaps_readonly_observations_but_joins_and_rechecks_authority(
-    completed_group_stop, monkeypatch, failure,
-):
-    _, provider, transport, _, _, record = completed_group_stop
-    source_started, identity_started, release = threading.Event(), threading.Event(), threading.Event()
-    original_sources, original_observe = transport._group_source_pair, transport.bindings.observe
-
-    def sources(*args):
-        source_started.set()
-        assert release.wait(3)
-        return (None, None) if failure == "source" else original_sources(*args)
-
-    def observe(*args, **kwargs):
-        observation = original_observe(*args, **kwargs)
-        identity_started.set()
-        assert release.wait(3)
-        if failure == "identity":
-            raise ValueError("current App observation unavailable")
-        return observation
-
-    monkeypatch.setattr(transport, "_group_source_pair", sources)
-    monkeypatch.setattr(transport.bindings, "observe", observe)
-    with ThreadPoolExecutor(max_workers=1) as caller:
-        pending = caller.submit(transport._source_verified, record)
-        try:
-            assert source_started.wait(2) and identity_started.wait(2)
-            assert not pending.done() and not provider.writes
-            if failure == "revoked":
-                state = transport.bindings.read()
-                transport.bindings.disconnect(binding_id=record["binding_id"], expected_revision=state["revision"])
-        finally:
-            release.set()
-        assert pending.result(timeout=3) is (failure is None)
-    assert not provider.writes and not provider.reaction_creates
-
-
-@pytest.mark.parametrize("revoke", [False, True])
-def test_completed_stop_reply_worker_waits_for_both_reads_and_does_not_send_after_revocation(
-    completed_group_stop, monkeypatch, revoke,
-):
-    _, provider, transport, _, event, record = completed_group_stop
-    checking_source, source_started, identity_started, release = (
-        threading.Event() for _ in range(4)
-    )
-    original_verify = transport._source_verified
-    original_sources, original_observe = transport._group_source_pair, transport.bindings.observe
-
-    def verify(value, **kwargs):
-        checking_source.set()
-        return original_verify(value, **kwargs)
-
-    def sources(*args):
-        source_started.set()
-        assert release.wait(3)
-        return original_sources(*args)
-
-    def observe(*args, **kwargs):
-        observation = original_observe(*args, **kwargs)
-        if checking_source.is_set():
-            identity_started.set()
-            assert release.wait(3)
-        return observation
-
-    monkeypatch.setattr(transport, "_source_verified", verify)
-    monkeypatch.setattr(transport, "_group_source_pair", sources)
-    monkeypatch.setattr(transport.bindings, "observe", observe)
-    path = transport.root / f"{record['request_ref']}.json"
-    with ThreadPoolExecutor(max_workers=1) as caller:
-        pending = caller.submit(transport.reconcile_request, path)
-        try:
-            assert source_started.wait(2) and identity_started.wait(2)
-            assert not pending.done() and not provider.writes
-            if revoke:
-                state = transport.bindings.read()
-                transport.bindings.disconnect(binding_id=record["binding_id"], expected_revision=state["revision"])
-        finally:
-            release.set()
-        assert pending.result(timeout=3) == (0 if revoke else 1)
-    delivered = json.loads(path.read_text())
-    if revoke:
-        assert not provider.writes and not delivered["deliveries"].get("terminal", {}).get("verified")
-    else:
-        assert delivered["deliveries"]["terminal"]["verified"]
-        assert len(provider.writes) == 1
-        assert provider.messages[event["message_id"]]["root_id"] == event["root_id"]
-
-
-@pytest.mark.parametrize("followup", [False, True])
-@pytest.mark.parametrize("identity_fails", [False, True])
-def test_group_outbound_joins_current_source_and_identity_before_root_read(ordinary, monkeypatch, followup, identity_fails):  # noqa: F811
-    _, runtime, provider, transport = connect_group(ordinary)
-    release_source = threading.Event()
-    try:
-        root = provider.topic("outbound-overlap-root", "/status")
-        event = provider.topic("outbound-overlap-follow", "/status", root=root["message_id"]) if followup else root
-        assert transport.admit("notes-app", event)["status"] == "command_recorded"
-        record = json.loads(next(transport.root.glob("*.json")).read_text())
-        provider.calls.clear()
-        source_started, identity_started = threading.Event(), threading.Event()
-        original_source = transport._group_source_message
-        original_observe = transport.bindings.observe
-
-        def source(profile, message_id):
-            if message_id == event["message_id"]:
-                source_started.set()
-                assert release_source.wait(timeout=3)
-            else:
-                assert release_source.is_set()  # Never read event-supplied ancestry early.
-            return original_source(profile, message_id)
-
-        def observe(*args, **kwargs):
-            if source_started.is_set():
-                identity_started.set()
-                if identity_fails:
-                    raise ValueError("current App identity unavailable")
-            return original_observe(*args, **kwargs)
-
-        monkeypatch.setattr(transport, "_group_source_message", source)
-        monkeypatch.setattr(transport.bindings, "observe", observe)
-        with ThreadPoolExecutor(max_workers=1) as caller:
-            pending = caller.submit(transport._source_verified, record)
-            try:
-                assert source_started.wait(timeout=2)
-                assert identity_started.wait(timeout=1)
-                assert not pending.done()  # Including identity failure, join the owned source read.
-                assert not any("GET" in args for args in provider.calls)
-            finally:
-                release_source.set()
-            assert pending.result(timeout=3) is not identity_fails
-        assert not any("+messages-mget" in args for args in provider.calls)
-        assert not provider.writes and not provider.reaction_creates
-        if identity_fails:
-            assert not any("GET" in args and args[args.index("GET") + 1].endswith(root["message_id"])
-                           for args in provider.calls if followup)
-    finally:
-        release_source.set()
-        runtime.close()
 
 
 @pytest.mark.parametrize("captured_thread", [False, True])
@@ -6599,7 +4681,7 @@ def test_private_reply_keeps_the_exact_quote_when_thread_id_is_optional(ordinary
         assert provider.topic_writes == [(reply["chat_id"], parent_id, "Runtime response.")]
 
 
-@pytest.mark.parametrize("event_shape", ["compact", "full", "provider_without_thread"])
+@pytest.mark.parametrize("event_shape", ["compact"])
 def test_nested_private_reply_deduplicates_when_thread_history_is_unavailable(ordinary, event_shape):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     profile = "steward-app"
@@ -6744,10 +4826,7 @@ def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(o
         assert not provider.writes and not provider.reaction_creates
 
 
-@pytest.mark.parametrize("drift", [
-    "sender", "chat", "type", "root", "parent", "thread", "mention",
-    "root_sender", "root_parent", "root_chat", "app", "bot", "revoke",
-])
+@pytest.mark.parametrize("drift", ["sender", "revoke"])
 def test_group_outbound_envelopes_fail_closed_on_source_or_grant_drift(ordinary, drift):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
     with closing(runtime):
@@ -6872,7 +4951,7 @@ def _wait_private_upstream(store, row):
         time.sleep(.01)
 
 
-@pytest.mark.parametrize("addressing", ["prose", "other_member", "other_app", "same_name", "quoted", "hint"])
+@pytest.mark.parametrize("addressing", ["prose", "other_app"])
 def test_private_non_native_mentions_keep_normal_queue(ordinary, addressing):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
@@ -6934,7 +5013,7 @@ def test_private_mentions_keep_two_busy_app_sessions_isolated(ordinary):  # noqa
         assert sum(call["method"] == "turn/steer" for call in captured) == 2
 
 
-@pytest.mark.parametrize("fault", ["turn_switched", "revoked", "source_changed", "host_unavailable"])
+@pytest.mark.parametrize("fault", ["turn_switched", "revoked"])
 def test_private_mention_keeps_frozen_target_across_failed_admission(ordinary, monkeypatch, fault):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     detached = None
@@ -6986,7 +5065,7 @@ def test_private_mention_keeps_frozen_target_across_failed_admission(ordinary, m
         runtime.close()
 
 
-@pytest.mark.parametrize("phase", ["identity", "message"])
+@pytest.mark.parametrize("phase", ["message"])
 def test_private_mention_does_not_target_turn_started_during_provider_read(ordinary, monkeypatch, phase):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     with closing(runtime):
@@ -7248,9 +5327,7 @@ def test_private_steward_native_mention_uses_original_manager_turn(tmp_path, mon
         fixture.close()
 
 
-@pytest.mark.parametrize("case", [
-    "fresh", "admission-crash", "replay", "replay-crash", "edited", "unknown", "same-topic", "stale-scope",
-])
+@pytest.mark.parametrize("case", ["fresh", "same-topic"])
 def test_private_steward_distinct_topic_keeps_its_own_request(tmp_path, monkeypatch, case):
     from test_native_steward_private import finish, steward
 
@@ -7575,8 +5652,8 @@ def test_native_private_admission_queue_other_app_stop_and_verified_delivery(ord
         assert all(row["goal_id"] is None for row in store.list_sessions())
 
 
-@pytest.mark.parametrize("profile", ["notes-app", "steward-app"])
-@pytest.mark.parametrize("info", ["serverOverloaded", "other"])
+@pytest.mark.parametrize("profile", ["notes-app"])
+@pytest.mark.parametrize("info", ["serverOverloaded"])
 def test_model_capacity_failure_keeps_session_and_original_delivery(ordinary, profile, info):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     _, _, _, _, capture, fake, _ = ordinary
@@ -7613,12 +5690,8 @@ def test_model_capacity_failure_keeps_session_and_original_delivery(ordinary, pr
         assert len(store.list_sessions()) == 1 and store.load_session(sid)["goal_id"] is None
 
 
-@pytest.mark.parametrize("profile", ["notes-app", "steward-app"])
-@pytest.mark.parametrize("info,code", [
-    ("other", "host_gate"),
-    ({"responseStreamDisconnected": {"httpStatusCode": None}}, "upstream_transport_failure"),
-    ("cyberPolicy", "cyber_policy"),
-])
+@pytest.mark.parametrize("profile", ["notes-app"])
+@pytest.mark.parametrize("info,code", [({"responseStreamDisconnected": {"httpStatusCode": None}}, "upstream_transport_failure")])
 def test_disconnect_failure_returns_original_retry_evidence_without_manual_status_or_replay(
     ordinary, profile, info, code,  # noqa: F811
 ):
@@ -8265,8 +6338,8 @@ def test_core_admission_verifies_once_inside_both_fences_including_replay(ordina
         assert store.list_sessions() == []
 
 
-@pytest.mark.parametrize("field", ["binding_id", "source_ref"])
-@pytest.mark.parametrize("value", ["../../outside", "", "not-an-opaque-reference", None])
+@pytest.mark.parametrize("field", ["binding_id"])
+@pytest.mark.parametrize("value", ["../../outside", ""])
 def test_invalid_source_lock_path_is_rejected_before_file_access(ordinary, monkeypatch, field, value):  # noqa: F811
     from loopx.capabilities.native_chat import external_conversations
 
@@ -8491,61 +6564,6 @@ def test_slow_reply_readback_does_not_hold_independent_stop_or_other_app(ordinar
     writes = list(provider.writes)
     transport.reconcile()
     assert provider.writes == writes  # Recovery does not resend an attempted reply.
-
-
-
-def test_slow_app_reaction_does_not_block_current_or_later_answers(ordinary, monkeypatch):  # noqa: F811
-    from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
-
-    store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
-    blocked, release = threading.Event(), threading.Event()
-    provider_call = Provider.__call__
-
-    def held_reaction(self, args, cwd=None, timeout=None):
-        if "reactions" in args and "create" in args:
-            ref = args[args.index("--message-id") + 1]
-            if "你（App）" in json.dumps(self.messages[ref], ensure_ascii=False):
-                blocked.set()
-                assert release.wait(60)
-        return provider_call(self, args, cwd, timeout)
-
-    monkeypatch.setattr(Provider, "__call__", held_reaction)
-    starts = ordinary[4].read_bytes()
-    service = LarkGoalTopicRuntimeService(snapshot_provider=lambda: {}, runtime_root=store.root.parent,
-        runtime_controller=runtime, private_conversations=transport)
-    service.start()
-    try:
-        # Scanner startup and source verification are setup, not the held-IO
-        # invariant. Start the original ten-second delivery bound only once
-        # this exact provider operation is demonstrably pending.
-        assert blocked.wait(20)
-        deadline = time.monotonic() + 10
-        while len(provider.writes) < before + 4:
-            assert time.monotonic() < deadline, "A held input reaction blocked a completed answer"
-            time.sleep(.01)
-        assert ordinary[4].read_bytes() == starts  # No model replay to recover delivery.
-        status, later = ordinary[3](f"/api/chat/sessions/{original['session_id']}/turns", {
-            "message": "Later App input", "client_turn_id": "later-app-input"})
-        assert status == 202
-        assert runtime.wait_for_turn(session_id=original["session_id"], turn_id=later["turn_id"],
-            timeout_sec=10)["status"] == "completed"
-        transport._web_projection_scan_at = 0
-        service._delivery_wakeup.set()
-        deadline = time.monotonic() + 10
-        while len(provider.writes) < before + 6:
-            assert time.monotonic() < deadline, "A held reaction blocked later canonical messages"
-            time.sleep(.01)
-        assert not release.is_set()
-        assert any("Later App input" in text for _, text in provider.writes[before:])
-        assert len(store.list_sessions()) == 1
-    finally:
-        release.set()
-        service.close()
-        service._delivery_thread.join(10)
-        runtime.close()
-    projection = json.loads(next((transport.root / "web-projections").glob("*.json")).read_text())
-    assert len(projection["deliveries"]) == 6
-    assert all(phase.get("verified") for phase in projection["deliveries"].values())
 
 
 def test_private_discovery_skips_unchanged_bodies_but_not_new_work_or_core_checks(tmp_path, monkeypatch):

@@ -269,27 +269,12 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
             "misalignment_policy_violation",
             "Codex 上游返回了策略违规拦截，本轮未完成。",
         ),
-        "usageLimitExceeded": (
-            "usage_limit_exceeded",
-            "Codex 上游用量已达限制，本轮未完成。",
-        ),
-        "rateLimitExceeded": (
-            "rate_limit_exceeded",
-            "Codex 上游请求频率受限，本轮未完成。",
-        ),
-        "serverOverloaded": (
-            "server_overloaded",
-            "当前模型繁忙，本轮未完成。",
-        ),
-        "contextWindowExceeded": (
-            "context_window_exceeded",
-            "Codex 上下文超过限制，本轮未完成。",
-        ),
+        "usageLimitExceeded": ("usage_limit_exceeded", "Codex 上游用量已达限制，本轮未完成。"),
+        "rateLimitExceeded": ("rate_limit_exceeded", "Codex 上游请求频率受限，本轮未完成。"),
+        "serverOverloaded": ("server_overloaded", "当前模型繁忙，本轮未完成。"),
+        "contextWindowExceeded": ("context_window_exceeded", "Codex 上下文超过限制，本轮未完成。"),
         "unauthorized": ("unauthorized", "Codex 上游身份验证失败，本轮未完成。"),
-        "badRequest": (
-            "upstream_invalid_request",
-            "Codex 上游拒绝了本轮请求参数。",
-        ),
+        "badRequest": ("upstream_invalid_request", "Codex 上游拒绝了本轮请求参数。"),
     }
     selected = known.get(info) if isinstance(info, str) else None
     # Reuse the v2 envelope validator. A prior retry is not the terminal

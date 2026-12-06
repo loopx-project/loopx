@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -1754,6 +1755,24 @@ test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTE
 
 test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "oar-host-server-"));
+  const openSockets: ReturnType<typeof createConnection>[] = [];
+  let child: ChildProcess | undefined;
+  t.after(async () => {
+    for (const socket of openSockets) socket.destroy();
+    const server = child;
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      const killTimer = setTimeout(() => server.kill("SIGKILL"), 3_000);
+      killTimer.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
@@ -1766,7 +1785,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       privateHelper, dir]);
     pythonArgs.push("--python", python);
   }
-  const child = spawn(
+  child = spawn(
     process.execPath,
     [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test", ...pythonArgs],
     {
@@ -1779,28 +1798,6 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal }));
-  });
-  const openSockets: ReturnType<typeof createConnection>[] = [];
-  // Node's t.after() runs hooks in FIFO order: keep socket teardown, child
-  // exit wait, and tempDir removal in one ordered cleanup hook so retireRuntime
-  // never races with rm(dir) and triggers ENOTEMPTY.
-  t.after(async () => {
-    for (const sock of openSockets) sock.destroy();
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }, 3_000);
-      killTimer.unref();
-      await childExit;
-      clearTimeout(killTimer);
-    } else {
-      await childExit;
-    }
-    await rm(dir, { recursive: true, force: true });
-  });
 
   // Wait for locator publication.
   let info: { host: string; port: number; token: string } | null = null;
@@ -2118,6 +2115,9 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   const shutdownFrame = await waitForFrame((f) => f.request_id === "shutdown-1" && "ok" in f);
   assert.equal(shutdownFrame.ok, true);
   keepAliveSock.destroy();
-  const exited = await childExit;
-  assert.equal(exited.code, 0, "session_host_server must exit cleanly with code 0 after oar.shutdown");
+  // Keep the locator directory until the host has finished its shutdown cleanup.
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
+  }
+  assert.equal(child.exitCode, 0, "session_host_server must exit cleanly after oar.shutdown");
 });

@@ -1,9 +1,12 @@
 import {AuthorityJournalScan} from "./authority_journal_scan.ts";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import {sqliteAuthorityRuntime} from "./sqlite_runtime.ts";
 import {
   acquireSqliteAuthorityHandle,
+  closeSqliteAuthorityHandles,
   type SqliteAuthorityPooledHandle,
 } from "./sqlite_authority_pool.ts";
 import { dirname, join } from "node:path";
@@ -30,6 +33,12 @@ import {
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 
 export const SQLITE_AUTHORITY_STORE_SCHEMA = "loopx_sqlite_authority_store_v2";
+/**
+ * Retained WAL file-size cap applied when SQLite resets the WAL after a
+ * completed checkpoint. This bounds retained disk space after reset rather
+ * than acting as a hard cap while a live reader pins WAL frames.
+ */
+export const SQLITE_AUTHORITY_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
 const IDENTITY = /^sqlite:[0-9a-f]{32}$/;
 const REVISION = /^sqlite:([0-9a-f]{32}):([1-9]\d*)$/;
 const DIGEST = BARE_SHA256_PATTERN;
@@ -161,6 +170,654 @@ function fileBytes(path: string): number {
   return existsSync(path) ? statSync(path).size : 0;
 }
 
+function checkSymlinkTarget(dbPath: string): void {
+  try {
+    statSync(dbPath);
+  } catch (statError) {
+    const code = safeErrnoCode(statError);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      protocol("SQLite authority database path is a dangling symlink");
+    }
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority database symlink target could not be accessed (${code}); verify directory and file permissions`,
+    );
+  }
+}
+
+/**
+ * Pre-create a new authority DB file with 0o600 permissions before SQLite
+ * opens it so a default process umask (e.g. 022) never exposes a world-readable
+ * database file. Rejects dangling symlinks before SQLite can create their
+ * targets with default umask permissions while preserving access errors for
+ * unreachable symlink targets. Must only run BEFORE opening a `DatabaseSync` on
+ * `dbPath` so no POSIX `fcntl` lock is ever released by closing a duplicate fd.
+ */
+function ensurePrivateAuthorityDbFile(dbPath: string): void {
+  if (process.platform === "win32") return;
+  let existing;
+  try {
+    existing = lstatSync(dbPath, { throwIfNoEntry: false });
+  } catch (error) {
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority database file could not be created with 0600 permissions (${safeErrnoCode(error)}); verify directory ownership and permissions`,
+    );
+  }
+  if (existing) {
+    if (existing.isSymbolicLink()) checkSymlinkTarget(dbPath);
+    return;
+  }
+  try {
+    const fd = openSync(dbPath, fsConstants.O_CREAT | fsConstants.O_RDWR | fsConstants.O_EXCL, 0o600);
+    closeSync(fd);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority database file could not be created with 0600 permissions (${safeErrnoCode(error)}); verify directory ownership and permissions`,
+      );
+    }
+    let raced;
+    try {
+      raced = lstatSync(dbPath, { throwIfNoEntry: false });
+    } catch (statError) {
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority database file could not be verified after creation (${safeErrnoCode(statError)}); verify directory ownership and permissions`,
+      );
+    }
+    if (raced?.isSymbolicLink()) checkSymlinkTarget(dbPath);
+  }
+}
+
+function ensureAuthorityDirectory(directory: string): void {
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority directory could not be prepared (${safeErrnoCode(error)}); verify directory ownership and permissions`,
+    );
+  }
+}
+
+class SqliteAuthorityPermissionError extends Error {
+  readonly detached: boolean;
+
+  constructor(message: string, detached = false) {
+    super(message);
+    this.name = "SqliteAuthorityPermissionError";
+    this.detached = detached;
+  }
+}
+
+interface VerifiedFileId {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+interface VerifiedHandleTarget {
+  readonly configuredPath: string;
+  readonly file: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  wal: VerifiedFileId | null;
+  shm: VerifiedFileId | null;
+}
+
+type PreOpenTargetCheck =
+  | { readonly ok: true; readonly dev: bigint; readonly ino: bigint }
+  | { readonly ok: false; readonly code: string };
+
+interface PendingModeTightenTarget {
+  readonly path: string;
+  readonly dev: string;
+  readonly ino: string;
+}
+
+const openedTargetByHandle = new WeakMap<DatabaseSync, VerifiedHandleTarget>();
+const targetCaptureErrorCodeByHandle = new WeakMap<DatabaseSync, string>();
+const journalSizeLimitByHandle = new WeakMap<DatabaseSync, number>();
+
+const SAFE_ERRNO_CODE = /^[A-Z0-9_]+$/;
+
+function safeErrnoCode(error: unknown, fallback = "EUNKNOWN"): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" && SAFE_ERRNO_CODE.test(code) ? code : fallback;
+}
+
+function capturePreOpenTargetStat(dbPath: string): PreOpenTargetCheck | null {
+  if (process.platform === "win32") return null;
+  try {
+    const info = statSync(dbPath, { bigint: true });
+    if (!info.isFile()) return { ok: false, code: "ENOTREGULAR" };
+    return { ok: true, dev: info.dev, ino: info.ino };
+  } catch (error) {
+    return { ok: false, code: safeErrnoCode(error) };
+  }
+}
+
+function nonCreatingWriteOpenLocation(dbPath: string): string {
+  // Windows extended-length, device, and volume-GUID paths (\\?\Volume{...}\..., \\.\...)
+  // cannot be losslessly round-tripped through file:// URLs; preserve them natively.
+  if (process.platform === "win32" && (dbPath.startsWith("\\\\?\\") || dbPath.startsWith("\\\\.\\"))) {
+    return dbPath;
+  }
+  return `${pathToFileURL(dbPath).href}?mode=rw`;
+}
+
+function captureOpenedDatabaseTarget(
+  db: DatabaseSync,
+  configuredPath: string,
+  preOpen: PreOpenTargetCheck | null,
+): void {
+  if (process.platform === "win32") return;
+  if (!preOpen) {
+    targetCaptureErrorCodeByHandle.set(db, "EUNVERIFIED");
+    return;
+  }
+  if (!preOpen.ok) {
+    targetCaptureErrorCodeByHandle.set(db, preOpen.code);
+    return;
+  }
+  try {
+    const rows = db.prepare("PRAGMA database_list").all() as Array<{ name?: unknown; file?: unknown }>;
+    const main = rows.find((row) => row.name === "main");
+    const file = typeof main?.file === "string" ? main.file : "";
+    if (!file) {
+      targetCaptureErrorCodeByHandle.set(db, "ENOFILE");
+      return;
+    }
+    const info = lstatSync(file, { bigint: true });
+    if (!info.isFile()) {
+      targetCaptureErrorCodeByHandle.set(db, "ENOTREGULAR");
+      return;
+    }
+    if (info.dev !== preOpen.dev || info.ino !== preOpen.ino) {
+      targetCaptureErrorCodeByHandle.set(db, "ETARGETCHANGED");
+      return;
+    }
+    const configuredInfo = statSync(configuredPath, { bigint: true });
+    if (!configuredInfo.isFile() || configuredInfo.dev !== info.dev || configuredInfo.ino !== info.ino) {
+      targetCaptureErrorCodeByHandle.set(db, "ETARGETCHANGED");
+      return;
+    }
+    let wal: VerifiedFileId | null = null;
+    let shm: VerifiedFileId | null = null;
+    for (const [kind, sidecarPath] of [["wal", `${file}-wal`], ["shm", `${file}-shm`]] as const) {
+      const sidecarStat = lstatSync(sidecarPath, { bigint: true, throwIfNoEntry: false });
+      if (!sidecarStat) continue;
+      if (!sidecarStat.isFile()) {
+        targetCaptureErrorCodeByHandle.set(db, "ENOTREGULAR");
+        return;
+      }
+      const id: VerifiedFileId = { dev: sidecarStat.dev, ino: sidecarStat.ino };
+      if (kind === "wal") wal = id;
+      else shm = id;
+    }
+    openedTargetByHandle.set(db, { configuredPath, file, dev: info.dev, ino: info.ino, wal, shm });
+    targetCaptureErrorCodeByHandle.delete(db);
+  } catch (error) {
+    targetCaptureErrorCodeByHandle.set(db, safeErrnoCode(error));
+  }
+}
+
+function handleHasUnverifiedMetadata(db: DatabaseSync): boolean {
+  return targetCaptureErrorCodeByHandle.has(db);
+}
+
+/**
+ * Executed in a short-lived child process ONLY on the cold path where an
+ * existing `.sqlite`, `-wal`, or `-shm` file exposes disallowed mode bits
+ * (e.g. `0644`). Running `open(O_NOFOLLOW)` + `fstat` + `fchmod` + `close` in
+ * a separate OS process binds the permission change directly to the verified
+ * inode without following symlinks and without releasing any POSIX `fcntl`
+ * locks held by the parent process's open SQLite handles.
+ */
+const TIGHTEN_VERIFIED_INODES_SCRIPT = `
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+const { main, targets } = JSON.parse(readFileSync(0, "utf8"));
+const checkMain = () => {
+  const st = lstatSync(main.file, { bigint: true });
+  if (!st.isFile() || st.dev !== BigInt(main.dev) || st.ino !== BigInt(main.ino)) {
+    const err = new Error("target changed");
+    err.code = "ETARGETCHANGED";
+    throw err;
+  }
+  const configured = statSync(main.configuredPath, { bigint: true });
+  if (!configured.isFile() || configured.dev !== BigInt(main.dev) || configured.ino !== BigInt(main.ino)) {
+    const err = new Error("configured path retargeted");
+    err.code = "ETARGETCHANGED";
+    throw err;
+  }
+};
+const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+try {
+  for (const item of targets) {
+    checkMain();
+    let fd = -1;
+    try {
+      fd = openSync(item.path, openFlags);
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile()) {
+        const err = new Error("not regular file");
+        err.code = "ENOTREGULAR";
+        throw err;
+      }
+      if (st.dev !== BigInt(item.dev) || st.ino !== BigInt(item.ino)) {
+        const err = new Error("inode changed");
+        err.code = "ETARGETCHANGED";
+        throw err;
+      }
+      checkMain();
+      const cur = Number(st.mode & 0o777n);
+      const next = cur & 0o600;
+      if (next !== cur) {
+        if (st.nlink > 1n) {
+          const err = new Error("multiple hard links");
+          err.code = "EMULTILINK";
+          throw err;
+        }
+        fchmodSync(fd, next);
+        const after = fstatSync(fd, { bigint: true });
+        const afterMode = Number(after.mode & 0o777n);
+        if ((afterMode & 0o600) !== afterMode) {
+          const err = new Error("mode unchanged after chmod");
+          err.code = "EMODEUNCHANGED";
+          throw err;
+        }
+      }
+    } finally {
+      if (fd >= 0) closeSync(fd);
+    }
+  }
+} catch (err) {
+  const code = typeof err?.code === "string" ? err.code : "EUNKNOWN";
+  process.stderr.write(JSON.stringify({ code }));
+  process.exit(1);
+}
+`;
+
+function parseHelperFailureCode(error: unknown): string {
+  const stderr = (error as { stderr?: unknown } | undefined)?.stderr;
+  if (typeof stderr === "string" && stderr.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(stderr.trim()) as { code?: unknown };
+      if (typeof parsed.code === "string" && SAFE_ERRNO_CODE.test(parsed.code)) {
+        return parsed.code;
+      }
+    } catch {
+      // Fall through to error.code.
+    }
+  }
+  return safeErrnoCode(error);
+}
+
+function tightenVerifiedFilesNoFollow(
+  main: VerifiedHandleTarget,
+  targets: readonly PendingModeTightenTarget[],
+): void {
+  const payload = JSON.stringify({
+    main: {
+      configuredPath: main.configuredPath,
+      file: main.file,
+      dev: main.dev.toString(),
+      ino: main.ino.toString(),
+    },
+    targets,
+  });
+  try {
+    execFileSync(
+      process.execPath,
+      ["--no-warnings", "--input-type=module", "-e", TIGHTEN_VERIFIED_INODES_SCRIPT],
+      {
+        input: payload,
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 10_000,
+        env: { ...process.env, NODE_OPTIONS: "" },
+      },
+    );
+  } catch (error) {
+    const code = parseHelperFailureCode(error);
+    if (code === "ETARGETCHANGED" || code === "ENOENT" || code === "ENOTDIR") {
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority database file changed during permission tightening (${code})`,
+        true,
+      );
+    }
+    if (code === "ELOOP" || code === "EMLINK" || code === "ENOTREGULAR") {
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority file path is not a regular file (${code})`,
+        true,
+      );
+    }
+    if (code === "EMULTILINK") {
+      throw new SqliteAuthorityPermissionError(
+        "SQLite authority file has multiple hard links and cannot safely have its permissions changed (EMULTILINK)",
+      );
+    }
+    if (code === "EMODEUNCHANGED") {
+      throw new SqliteAuthorityPermissionError(
+        "SQLite authority database file permissions remained non-private after chmod (EMODEUNCHANGED); filesystem may not enforce POSIX modes",
+      );
+    }
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority database file permissions could not be tightened to 0600 (${code}); verify file ownership and mode`,
+    );
+  }
+}
+
+function isConfirmedDetachmentCode(code: string | undefined): boolean {
+  return code === "ETARGETCHANGED" || code === "ENOENT" || code === "ENOTDIR" || code === "ENOTREGULAR";
+}
+
+function isDetachedPermissionError(error: unknown): boolean {
+  return error instanceof SqliteAuthorityPermissionError && error.detached;
+}
+
+function canGuardDetachedClose(mainFile: string): boolean {
+  try {
+    const walStat = lstatSync(`${mainFile}-wal`, { throwIfNoEntry: false });
+    if (!walStat || !walStat.isFile() || walStat.size <= 0) return false;
+    const shmStat = lstatSync(`${mainFile}-shm`, { throwIfNoEntry: false });
+    if (shmStat && !shmStat.isFile()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Evict a detached write handle without letting SQLite's last-connection WAL
+ * teardown unlink replacement `-wal` / `-shm` sidecars at the pathname.
+ * Holding a transient read-only snapshot lock on the main database while closing
+ * the detached writer blocks exclusive WAL teardown; closing the read-only guard
+ * afterward never unlinks WAL or SHM files. Only opens the guard when a non-empty
+ * regular `-wal` exists (and `-shm`, if present, is a regular file) so empty or
+ * symlinked sidecars are never opened or normalized by SQLite.
+ */
+function releaseDetachedWriteHandle(
+  handle: SqliteAuthorityPooledHandle,
+  db: DatabaseSync,
+  fallbackPath: string,
+): void {
+  const targetFile = openedTargetByHandle.get(db)?.file ?? fallbackPath;
+  if (process.platform === "win32" || !canGuardDetachedClose(targetFile)) {
+    handle.release(false);
+    return;
+  }
+  let guard: DatabaseSync | null = null;
+  try {
+    const { driver: sqlite } = sqliteAuthorityRuntime();
+    if (existsSync(targetFile)) {
+      guard = new sqlite.DatabaseSync(targetFile, { readOnly: true, allowExtension: false });
+      guard.exec("BEGIN");
+      try {
+        guard.prepare("PRAGMA schema_version").get();
+      } catch {
+        // Shared lock acquired or replacement unreadable; either way proceed to close writer safely.
+      }
+    }
+  } catch {
+    if (guard) {
+      try { guard.close(); } catch { /* ignore */ }
+      guard = null;
+    }
+  }
+  try {
+    handle.release(false);
+  } finally {
+    if (guard) {
+      try { guard.exec("ROLLBACK"); } catch { /* ignore */ }
+      try { guard.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
+function assertConfirmedTargetUnchanged(db: DatabaseSync): void {
+  if (process.platform === "win32") return;
+  const captureCode = targetCaptureErrorCodeByHandle.get(db);
+  if (isConfirmedDetachmentCode(captureCode)) {
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority database target is detached (${captureCode})`,
+      true,
+    );
+  }
+  const verified = openedTargetByHandle.get(db);
+  if (!verified) return;
+  let mainStat;
+  let configuredStat;
+  try {
+    mainStat = lstatSync(verified.file, { bigint: true });
+    configuredStat = statSync(verified.configuredPath, { bigint: true });
+  } catch (error) {
+    const code = safeErrnoCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new SqliteAuthorityPermissionError(
+        "SQLite authority database file disappeared before checkpoint fence (ETARGETCHANGED)",
+        true,
+      );
+    }
+    // Preserve transient metadata error tolerance (e.g. EIO) for read-only checkpoint inspection.
+    return;
+  }
+  if (
+    !mainStat.isFile() ||
+    mainStat.dev !== verified.dev ||
+    mainStat.ino !== verified.ino ||
+    !configuredStat.isFile() ||
+    configuredStat.dev !== verified.dev ||
+    configuredStat.ino !== verified.ino
+  ) {
+    throw new SqliteAuthorityPermissionError(
+      "SQLite authority database file changed before checkpoint fence (ETARGETCHANGED)",
+      true,
+    );
+  }
+  for (const [kind, sidecarPath] of [["wal", `${verified.file}-wal`], ["shm", `${verified.file}-shm`]] as const) {
+    const expected = kind === "wal" ? verified.wal : verified.shm;
+    if (expected === null) continue;
+    let st;
+    try {
+      st = lstatSync(sidecarPath, { bigint: true, throwIfNoEntry: false });
+    } catch (error) {
+      const code = safeErrnoCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new SqliteAuthorityPermissionError(
+          "SQLite authority sidecar disappeared before checkpoint fence (ETARGETCHANGED)",
+          true,
+        );
+      }
+      // Preserve transient metadata error tolerance (e.g. EIO) for read-only checkpoint inspection.
+      return;
+    }
+    if (!st || !st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) {
+      throw new SqliteAuthorityPermissionError(
+        "SQLite authority sidecar changed before checkpoint fence (ETARGETCHANGED)",
+        true,
+      );
+    }
+  }
+}
+
+/**
+ * Verify and strip disallowed group/other/exec permission bits on the resolved
+ * `.sqlite`, `-wal`, and `-shm` files owned by the validated `db` handle.
+ *
+ * Fast path (`0600` / `0400`): performs only path-based `lstat`/`stat` checks
+ * with no file descriptors opened and no subprocess spawned.
+ * Cold path (disallowed bits detected): performs a no-follow `O_NOFOLLOW` +
+ * `fstat` inode check + `fchmod` + post-`fstat` check in a short-lived helper
+ * process (passing target paths over stdin so they never appear in process
+ * arguments) so permission updates are bound to the verified inode without
+ * releasing SQLite's POSIX `fcntl` locks and without ever adding permission
+ * bits (e.g. `0400` stays `0400`).
+ *
+ * When `failClosed` is true (pre-COMMIT for schema bootstrap and admitted new
+ * writes), any unverifiable target, non-regular sidecar, inode swap, or chmod
+ * failure throws `SqliteAuthorityPermissionError` so the write rolls back.
+ * When `failClosed` is false (post-COMMIT verification & safety net), returns
+ * `true` if detachment of the database, configured path, or a tracked sidecar
+ * was confirmed so the caller can evict the handle and trigger receipt
+ * reconciliation (`ambiguous`); non-detachment tightening errors are swallowed
+ * so an intact commit never turns ambiguous.
+ */
+function ensurePrivateAuthorityModes(db: DatabaseSync, failClosed: boolean): boolean {
+  if (process.platform === "win32") return false;
+  let detached = false;
+  try {
+    const verified = openedTargetByHandle.get(db);
+    if (!verified) {
+      const code = targetCaptureErrorCodeByHandle.get(db) ?? "EUNVERIFIED";
+      if (isConfirmedDetachmentCode(code)) detached = true;
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority database file permissions could not be verified (${code})`,
+        detached,
+      );
+    }
+
+    let mainStat;
+    let configuredStat;
+    try {
+      mainStat = lstatSync(verified.file, { bigint: true });
+      configuredStat = statSync(verified.configuredPath, { bigint: true });
+    } catch (error) {
+      const code = safeErrnoCode(error);
+      if (code === "ENOENT" || code === "ENOTDIR") detached = true;
+      throw new SqliteAuthorityPermissionError(
+        `SQLite authority database file permissions could not be verified (${code})`,
+        detached,
+      );
+    }
+    if (
+      !mainStat.isFile() ||
+      mainStat.dev !== verified.dev ||
+      mainStat.ino !== verified.ino ||
+      !configuredStat.isFile() ||
+      configuredStat.dev !== verified.dev ||
+      configuredStat.ino !== verified.ino
+    ) {
+      detached = true;
+      throw new SqliteAuthorityPermissionError(
+        "SQLite authority database file changed before permission verification could complete (ETARGETCHANGED)",
+        true,
+      );
+    }
+
+    const toTighten: PendingModeTightenTarget[] = [];
+    const mainMode = Number(mainStat.mode & 0o777n);
+    const mainNeedsTightening = (mainMode & 0o600) !== mainMode;
+    if (mainNeedsTightening) {
+      if (mainStat.nlink > 1n) {
+        throw new SqliteAuthorityPermissionError(
+          "SQLite authority file has multiple hard links and cannot safely have its permissions changed (EMULTILINK)",
+        );
+      }
+      toTighten.push({
+        path: verified.file,
+        dev: mainStat.dev.toString(),
+        ino: mainStat.ino.toString(),
+      });
+    }
+
+    const newlyBoundSidecars: Array<readonly ["wal" | "shm", VerifiedFileId]> = [];
+    for (const [kind, sidecar] of [["wal", `${verified.file}-wal`], ["shm", `${verified.file}-shm`]] as const) {
+      let st;
+      try {
+        st = lstatSync(sidecar, { bigint: true, throwIfNoEntry: false });
+      } catch (error) {
+        throw new SqliteAuthorityPermissionError(
+          `SQLite authority sidecar permissions could not be verified (${safeErrnoCode(error)})`,
+        );
+      }
+      const expected = kind === "wal" ? verified.wal : verified.shm;
+      if (!st) {
+        if (expected !== null) {
+          detached = true;
+          throw new SqliteAuthorityPermissionError(
+            "SQLite authority sidecar file disappeared while database connection was open (ETARGETCHANGED)",
+            true,
+          );
+        }
+        continue;
+      }
+      if (!st.isFile()) {
+        detached = true;
+        throw new SqliteAuthorityPermissionError(
+          "SQLite authority sidecar path is not a regular file",
+          true,
+        );
+      }
+      if (expected !== null && (st.dev !== expected.dev || st.ino !== expected.ino)) {
+        detached = true;
+        throw new SqliteAuthorityPermissionError(
+          "SQLite authority sidecar file changed while database connection was open (ETARGETCHANGED)",
+          true,
+        );
+      }
+      const mode = Number(st.mode & 0o777n);
+      if ((mode & 0o600) !== mode) {
+        // When the main database is already private (0600/0400), SQLite creates
+        // new sidecars with private modes; an unbound loose sidecar indicates
+        // external tampering rather than a file created by this handle.
+        if (expected === null && !mainNeedsTightening) {
+          detached = true;
+          throw new SqliteAuthorityPermissionError(
+            "SQLite authority sidecar appeared unbound with non-private permissions (ETARGETCHANGED)",
+            true,
+          );
+        }
+        if (st.nlink > 1n) {
+          throw new SqliteAuthorityPermissionError(
+            "SQLite authority file has multiple hard links and cannot safely have its permissions changed (EMULTILINK)",
+          );
+        }
+        toTighten.push({
+          path: sidecar,
+          dev: st.dev.toString(),
+          ino: st.ino.toString(),
+        });
+      }
+      if (expected === null) {
+        newlyBoundSidecars.push([kind, { dev: st.dev, ino: st.ino }]);
+      }
+    }
+
+    if (toTighten.length > 0) {
+      tightenVerifiedFilesNoFollow(verified, toTighten);
+    }
+    for (const [kind, id] of newlyBoundSidecars) {
+      if (kind === "wal") verified.wal = id;
+      else verified.shm = id;
+    }
+    return false;
+  } catch (error) {
+    if (!failClosed) return detached || isDetachedPermissionError(error);
+    if (error instanceof SqliteAuthorityPermissionError) throw error;
+    throw new SqliteAuthorityPermissionError(
+      `SQLite authority database file permissions could not be verified (${safeErrnoCode(error)})`,
+      detached,
+    );
+  }
+}
+
+function normalizeJournalSizeLimitBytes(limitBytes: number | undefined): number {
+  if (limitBytes === undefined) return SQLITE_AUTHORITY_JOURNAL_SIZE_LIMIT_BYTES;
+  if (!Number.isFinite(limitBytes) || limitBytes < 0) {
+    throw new RangeError(`journalSizeLimitBytes must be a non-negative finite integer, received ${limitBytes}`);
+  }
+  const normalized = Math.floor(limitBytes);
+  if (!Number.isSafeInteger(normalized)) {
+    throw new RangeError(
+      `journalSizeLimitBytes must be within 0..${Number.MAX_SAFE_INTEGER}, received ${limitBytes}`,
+    );
+  }
+  return normalized;
+}
+
+function ensureJournalSizeLimit(db: DatabaseSync, limitBytes: number): void {
+  if (journalSizeLimitByHandle.get(db) === limitBytes) return;
+  db.exec(`PRAGMA journal_size_limit = ${limitBytes};`);
+  journalSizeLimitByHandle.set(db, limitBytes);
+}
+
 /** One local database per goal. No network filesystem or cross-host authority. */
 export class SqliteAuthorityStore implements AuthorityStore {
   readonly providerKind = "sqlite" as const;
@@ -168,13 +825,19 @@ export class SqliteAuthorityStore implements AuthorityStore {
   readonly goalId: string;
   readonly existingOnly: boolean;
   readonly expectedIdentity: string | undefined;
+  readonly journalSizeLimitBytes: number;
   readonly readAuthoritySnapshot?: () => Promise<AuthorityStoreSnapshotResult>;
 
-  constructor(directory: string, goalId: string, options: {existingOnly?: boolean; expectedIdentity?: string} = {}) {
+  constructor(
+    directory: string,
+    goalId: string,
+    options: {existingOnly?: boolean; expectedIdentity?: string; journalSizeLimitBytes?: number} = {},
+  ) {
     this.goalId = requireAuthorityStoreId(goalId, "goal id");
     this.path = sqliteAuthorityPath(directory, this.goalId);
     this.existingOnly = options.existingOnly ?? false;
     this.expectedIdentity = options.expectedIdentity;
+    this.journalSizeLimitBytes = normalizeJournalSizeLimitBytes(options.journalSizeLimitBytes);
     // Only an already selected read-only store offers the paired read. General
     // stores retain their existing identity/initialization and load behavior.
     if (this.existingOnly) this.readAuthoritySnapshot = this.readSnapshot.bind(this);
@@ -189,9 +852,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
     return acquireSqliteAuthorityHandle(this.path, "ro", () => {
       const {driver: sqlite} = sqliteAuthorityRuntime();
       if (!existsSync(this.path)) return null;
-      const db = new sqlite.DatabaseSync(this.path, {readOnly: true});
+      const db = new sqlite.DatabaseSync(this.path, {readOnly: true, allowExtension: false});
       try {
-        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA query_only = ON;");
         return db;
       } catch (error) { db.close(); throw error; }
     });
@@ -207,7 +870,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
     if (inTransaction) {
       try { handle.db.exec("ROLLBACK"); } catch { ok = false; }
     }
-    handle.release(ok);
+    handle.release(ok && !handleHasUnverifiedMetadata(handle.db));
   }
 
   /**
@@ -222,20 +885,68 @@ export class SqliteAuthorityStore implements AuthorityStore {
   private openWriteTransaction(
     keepTransactionOpen: boolean,
   ): {handle: SqliteAuthorityPooledHandle; identity: string} {
-    const handle = acquireSqliteAuthorityHandle(this.path, "rw", () => {
-      const {driver: sqlite} = sqliteAuthorityRuntime();
-      if (this.existingOnly && !existsSync(this.path)) protocol("Selected SQLite authority database is missing");
-      mkdirSync(dirname(this.path), {recursive: true, mode: 0o700});
-      const db = new sqlite.DatabaseSync(this.path, {readOnly: false});
+    const configureWriteHandle = (db: DatabaseSync, preOpen: PreOpenTargetCheck | null): DatabaseSync => {
       try {
-        db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
+        db.exec(
+          "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; " +
+          "PRAGMA temp_store = MEMORY;",
+        );
+        ensureJournalSizeLimit(db, this.journalSizeLimitBytes);
         this.ensureWalMode(db);
+        captureOpenedDatabaseTarget(db, this.path, preOpen);
         return db;
       } catch (error) { db.close(); throw error; }
+    };
+
+    const handle = acquireSqliteAuthorityHandle(this.path, "rw", () => {
+      const {driver: sqlite} = sqliteAuthorityRuntime();
+      if (this.existingOnly) {
+        if (!existsSync(this.path)) protocol("Selected SQLite authority database is missing");
+        const preOpen = capturePreOpenTargetStat(this.path);
+        const db = new sqlite.DatabaseSync(nonCreatingWriteOpenLocation(this.path), {
+          readOnly: false,
+          allowExtension: false,
+        });
+        return configureWriteHandle(db, preOpen);
+      }
+
+      // On POSIX, when the database already appears to exist (or stat fails with
+      // a non-ENOENT error such as transient EIO), try opening directly via
+      // non-creating ?mode=rw so pre-open metadata errors never block cold-reopen
+      // exact replay. When stat reports ENOENT, skip this shortcut so concurrent
+      // creation routes through private pre-creation and a fresh pre-open stat.
+      if (process.platform !== "win32") {
+        const preExisting = capturePreOpenTargetStat(this.path);
+        if (preExisting && (preExisting.ok || preExisting.code !== "ENOENT")) {
+          let existingDb: DatabaseSync | null = null;
+          try {
+            existingDb = new sqlite.DatabaseSync(nonCreatingWriteOpenLocation(this.path), {
+              readOnly: false,
+              allowExtension: false,
+            });
+          } catch {
+            existingDb = null;
+          }
+          if (existingDb) return configureWriteHandle(existingDb, preExisting);
+        }
+      }
+
+      ensureAuthorityDirectory(dirname(this.path));
+      ensurePrivateAuthorityDbFile(this.path);
+      const preOpen = capturePreOpenTargetStat(this.path);
+      // On POSIX (after 0600 pre-create), open with URI mode=rw (no SQLITE_OPEN_CREATE)
+      // so SQLite can never create a file outside the explicit private creation step.
+      const openLocation =
+        process.platform !== "win32"
+          ? nonCreatingWriteOpenLocation(this.path)
+          : this.path;
+      const db = new sqlite.DatabaseSync(openLocation, {readOnly: false, allowExtension: false});
+      return configureWriteHandle(db, preOpen);
     })!;
     const db = handle.db;
     let inTransaction = false;
     try {
+      ensureJournalSizeLimit(db, this.journalSizeLimitBytes);
       db.exec("BEGIN IMMEDIATE");
       inTransaction = true;
       const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
@@ -251,6 +962,10 @@ export class SqliteAuthorityStore implements AuthorityStore {
         initialized = true;
       }
       const identity = this.identity(db);
+      if (initialized) {
+        // Fail closed on mode tightening only when committing schema bootstrap.
+        ensurePrivateAuthorityModes(db, true);
+      }
       if (!keepTransactionOpen) {
         db.exec(initialized ? "COMMIT" : "ROLLBACK");
         inTransaction = false;
@@ -260,12 +975,26 @@ export class SqliteAuthorityStore implements AuthorityStore {
         db.exec("BEGIN IMMEDIATE");
         inTransaction = true;
       }
+      if (initialized) {
+        // Post-COMMIT verification & sidecar binding for the initialization commit.
+        if (ensurePrivateAuthorityModes(db, false)) {
+          throw new SqliteAuthorityPermissionError(
+            "SQLite authority database detached during initialization commit (ETARGETCHANGED)",
+            true,
+          );
+        }
+      }
       return {handle, identity};
     } catch (error) {
       if (inTransaction) {
         try { db.exec("ROLLBACK"); } catch { /* close abandons active transaction */ }
       }
-      handle.release(false);
+      if (isDetachedPermissionError(error)) {
+        releaseDetachedWriteHandle(handle, db, this.path);
+        closeSqliteAuthorityHandles(this.path);
+      } else {
+        handle.release(false);
+      }
       throw error;
     }
   }
@@ -532,18 +1261,28 @@ export class SqliteAuthorityStore implements AuthorityStore {
     const opened = this.openWriteTransaction(true);
     const handle = opened.handle;
     let healthy = true;
+    let detached = false;
     try {
+      assertConfirmedTargetUnchanged(handle.db);
       const current = this.current(handle.db, opened.identity);
       if (!current) throw new Error("checkpoint authority head is missing");
+      assertConfirmedTargetUnchanged(handle.db);
       const result = save({head: current.state.projection,
         provider_revision: current.provider_revision, cursor: current.state.cursor.toString()}, current.identity);
       if (result instanceof Promise) throw new Error("checkpoint save must be synchronous");
       return result;
     } catch (error) {
       healthy = false;
+      if (isDetachedPermissionError(error)) detached = true;
       throw error;
     } finally {
-      this.releaseReadHandle(handle, true, healthy);
+      if (detached) {
+        try { handle.db.exec("ROLLBACK"); } catch { /* ignore */ }
+        releaseDetachedWriteHandle(handle, handle.db, this.path);
+        closeSqliteAuthorityHandles(this.path);
+      } else {
+        this.releaseReadHandle(handle, true, healthy);
+      }
     }
   }
 
@@ -563,6 +1302,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
     let transactionOpen = false;
     let committing = false;
     let healthy = true;
+    let detached = false;
     try {
       const opened = this.openWriteTransaction(true);
       handle = opened.handle;
@@ -604,6 +1344,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
         return {status: "conflict", conflict_kind: conflict, current_provider_revision: revision,
           current_cursor: cursor?.toString() ?? null};
       }
+      // Enforce private modes BEFORE any INSERT so large writes cannot spill
+      // uncommitted pages into a group- or world-readable WAL file.
+      ensurePrivateAuthorityModes(db, true);
       const next = (cursor ?? 0n) + 1n;
       if (next > MAX_SEQUENCE) protocol("SQLite authority sequence exhausted");
       const before = current?.state ?? {cursor: 0n, projection: {}, digest: ""};
@@ -633,18 +1376,42 @@ export class SqliteAuthorityStore implements AuthorityStore {
       db.prepare(`INSERT INTO head VALUES (1, ?, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET cursor = excluded.cursor, projection = excluded.projection,
           state_digest = excluded.state_digest`).run(next.toString(), nextStateJson, stateDigest);
+      // Re-verify target and sidecar identity immediately before COMMIT.
+      ensurePrivateAuthorityModes(db, true);
       committing = true;
       db.exec("COMMIT"); transactionOpen = false;
+      if (ensurePrivateAuthorityModes(db, false)) {
+        healthy = false;
+        detached = true;
+        return {
+          status: "ambiguous",
+          reason_code: "commit_outcome_unknown",
+          reason: "SQLite COMMIT outcome is unknown; reconcile by operation receipt",
+        };
+      }
       return {status: "applied", provider_revision: `${identity}:${next}`, cursor: next.toString()};
     } catch (error) {
       healthy = false;
+      if (isDetachedPermissionError(error)) detached = true;
       if (transactionOpen) { try { handle?.db.exec("ROLLBACK"); } catch { /* close also abandons the transaction */ } }
       if (committing) return {status: "ambiguous", reason_code: "commit_outcome_unknown",
         reason: "SQLite COMMIT outcome is unknown; reconcile by operation receipt"};
       return {status: "failed", reason_code: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError
         ? "provider_protocol_violation" : "provider_transaction_failed",
-      reason: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError ? error.message : "SQLite transaction failed before COMMIT"};
-    } finally { handle?.release(healthy && !transactionOpen); }
+      reason: error instanceof AuthorityStoreProtocolError || error instanceof SyntaxError || error instanceof SqliteAuthorityPermissionError
+        ? error.message : "SQLite transaction failed before COMMIT"};
+    } finally {
+      if (handle) {
+        if (detached) {
+          releaseDetachedWriteHandle(handle, handle.db, this.path);
+          // Evict any idle pooled ro/rw handles that may still be bound to an unlinked WAL
+          // so subsequent receipt reconciliation reads durable state from the live path.
+          closeSqliteAuthorityHandles(this.path);
+        } else {
+          handle.release(healthy && !transactionOpen && !handleHasUnverifiedMetadata(handle.db));
+        }
+      }
+    }
   }
 
   async readReceipt(operationId: string): Promise<AuthorityStoreReceiptResult> {

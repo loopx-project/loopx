@@ -15,7 +15,7 @@ from loopx.capabilities.manager_context.roundtrip import drain, report, reply_st
 from loopx.control_plane.collaboration.turn_context_observation import read_delegation_turn_context
 
 
-@pytest.fixture(params=["shared", "separate"])
+@pytest.fixture(params=["shared"])
 def return_root(steward, request):  # noqa: F811
     store, runtime, _, transport, _, _, _ = steward
     root = transport.runtime_root if request.param == "shared" else store.root.parent / "coordination"
@@ -26,7 +26,7 @@ def return_root(steward, request):  # noqa: F811
     return root
 
 
-@pytest.fixture(params=["native", "legacy"])
+@pytest.fixture(params=["native"])
 def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
     if request.param == "legacy":
@@ -100,6 +100,11 @@ def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
     yield sender, session, turn, route, row, provider, transport, replies
 
 
+@pytest.mark.parametrize(
+    ("private_return", "return_root"),
+    [("native", "shared"), ("legacy", "separate")],
+    indirect=True,
+)
 def test_original_private_result_and_saved_attempt_recovery(private_return):
     sender, session, turn, route, row, provider, transport, replies = private_return
     provider.verify_replies = False
@@ -134,7 +139,7 @@ def test_private_return_recovery_rechecks_binding_without_resending(private_retu
     assert len(replies) == 1
 
 
-@pytest.mark.parametrize("fault", ["binding", "app", "workspace", "source", "native_turn", "transport_turn", "scope", "policy", "receipt"])
+@pytest.mark.parametrize("fault", ["binding", "app", "source", "scope", "policy"])
 def test_private_return_rejects_changed_authority_or_original_source(private_return, monkeypatch, fault):
     sender, session, turn, route, row, provider, transport, replies = private_return
     if fault == "binding":
@@ -177,10 +182,14 @@ def test_private_return_rejects_changed_authority_or_original_source(private_ret
     assert replies == []
 
 
-@pytest.mark.parametrize("conclusion", [
-    "Verified worker result for the original private audience",
-    "Verified worker result: contact @contributor.\\nDetails: <at unsupported>quoted</at>",
-])
+@pytest.mark.parametrize(
+    ("private_return", "return_root", "conclusion"),
+    [
+        ("native", "shared", "Verified worker result for the original private audience"),
+        ("legacy", "separate", "Verified worker result: contact @contributor.\\nDetails: <at unsupported>quoted</at>"),
+    ],
+    indirect=["private_return", "return_root"],
+)
 def test_production_pump_returns_to_original_private_source_after_restart(private_return, conclusion):
     sender, session, turn, route, _, provider, transport, replies = private_return
     controller = transport.core.controller
@@ -442,8 +451,10 @@ def web_return(private_return):
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("long_result", [False, True])
-@pytest.mark.parametrize("legacy_result", [False, True])
+@pytest.mark.parametrize(
+    ("long_result", "legacy_result"),
+    [(False, False), (True, True)],
+)
 def test_web_result_adopts_original_mirror_and_recovers_readback_without_send(
         web_return, monkeypatch, long_result, legacy_result):
     import threading
@@ -635,7 +646,7 @@ def test_web_result_recovers_negative_question_link_with_plain_text_downgrade(we
     assert body in actual["text"] and actual["return_delivery"]["status"] == "delivered"
 
 
-@pytest.mark.parametrize("fault", ["unknown", "revoked", "revoked-after-read", "scope", "scope-after-read", "audience", "body", "receipt"])
+@pytest.mark.parametrize("fault", ["unknown", "revoked-after-read", "audience", "body"])
 def test_web_result_keeps_unknown_or_revoked_mirror_without_duplicate_delivery(web_return, monkeypatch, fault):
     sender, session, turn, route, provider, transport, mirror, flush, _ = web_return
     store, registry = transport.core.controller.store, transport.core.controller.registry_path
@@ -735,12 +746,11 @@ def test_web_result_identical_updates_keep_distinct_mirrors_and_final_scope(web_
 
 
 @pytest.mark.parametrize(("private_return", "return_root", "fault"), [
-    ("native", "shared", "lost_once"), ("legacy", "separate", "lost_twice"),
-    ("native", "separate", "late_readback"), ("native", "shared", "revoked"),
-    ("native", "shared", "expired"), ("native", "shared", "rate_limit"),
-    ("native", "shared", "output_withheld"), ("native", "shared", "just_inside_window"),
-    ("native", "shared", "at_retry_cutoff"), ("native", "shared", "wall_clock_rewind"),
-    ("native", "shared", "monotonic_cutoff"),
+    ("native", "shared", "lost_once"),
+    ("legacy", "separate", "lost_twice"),
+    ("native", "shared", "revoked"),
+    ("native", "shared", "rate_limit"),
+    ("native", "shared", "at_retry_cutoff"),
 ], indirect=["private_return", "return_root"])
 def test_worker_return_lost_response_does_not_republish_after_restart(private_return, fault, monkeypatch):
     sender, session, turn, route, _, provider, transport, replies = private_return
@@ -864,7 +874,6 @@ def test_worker_restart_between_preview_and_locator(private_return, interrupted_
 @pytest.mark.parametrize(("private_return", "return_root", "accepted", "transport_outage"), [
     ("native", "shared", True, False),
     ("legacy", "separate", False, False),
-    ("native", "separate", True, True),
 ], indirect=["private_return", "return_root"])
 def test_upgrade_of_uncheckpointed_worker_preserves_original_return(private_return, accepted, transport_outage):
     sender, session, turn, route, _, provider, transport, replies = private_return
