@@ -9,7 +9,7 @@ This is not a scan of model inputs or a certificate from a session ID/journal.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
 import json
@@ -64,6 +64,7 @@ from .codex_context_history_replay import (
 @contextmanager
 def _snapshot(
     event: Mapping[str, object], *, additional_writer_versions: tuple[str, ...] = (),
+    verify_workspace: Callable[[BinaryIO, int, int], bool] | None = None,
 ) -> Iterator[tuple[dict[str, object], BinaryIO]]:
     path = Path(str(event.get("transcript_path") or ""))
     if not path.is_absolute() or path.resolve(strict=True) != path:
@@ -91,7 +92,6 @@ def _snapshot(
         if (
             first.get("type") != "session_meta"
             or meta.get("id") != event.get("session_id")
-            or meta.get("cwd") != event.get("cwd")
             or meta.get("forked_from_id")
             or meta.get("history_mode") != "paginated"
             or meta.get("cli_version")
@@ -113,6 +113,10 @@ def _snapshot(
         stream.seek(info.st_size - 1)
         if stream.read(1) != b"\n":
             raise ValueError("native replay observation ends within a record")
+        if meta.get("cwd") != event.get("cwd") and (
+            verify_workspace is None or not verify_workspace(stream, len(first_raw), info.st_size)
+        ):
+            raise ValueError("unqualified native replay workspace")
         # cli_version describes the original writer, not the current host.
         # Qualify the supported replay records below, including after upgrade.
         facts: dict[str, object] = {
