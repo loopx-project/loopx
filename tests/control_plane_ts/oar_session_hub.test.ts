@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { scriptedRuntime } from "@botiverse/oar/testing";
+import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {
@@ -1714,7 +1715,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   const privateHelper = path.resolve(import.meta.dirname, "../../loopx/control_plane/runtime/private_permissions.py");
   const pythonArgs: string[] = [];
   if (process.platform === "win32") {
-    const python = execFileSync("python", ["-I", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+    const python = resolveTestPython();
     execFileSync(python, ["-I", "-c",
       "import runpy, sys; from pathlib import Path; runpy.run_path(sys.argv[1])[\"protect_private_path\"](Path(sys.argv[2]), directory=True)",
       privateHelper, dir]);
