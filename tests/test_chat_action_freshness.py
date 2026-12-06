@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,7 +20,13 @@ def _setup_goal(tmp_path: Path, goal_id: str = "steward-hygiene-goal") -> tuple[
     project = tmp_path / "project"
     state = project / ".loopx" / "goals" / goal_id / "ACTIVE_GOAL_STATE.md"
     state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text("# Synthetic Steward Hygiene Goal\n", encoding="utf-8")
+    state.write_text(
+        "---\nstatus: active\nupdated_at: 2026-01-01T00:00:00+00:00\n---\n\n"
+        "# Synthetic Steward Hygiene Goal\n\n"
+        "## Objective\n\nExercise proposal freshness.\n\n"
+        "## Agent Todo\n\n## User Todo\n",
+        encoding="utf-8",
+    )
     registry = project / ".loopx" / "registry.json"
     registry.parent.mkdir(parents=True, exist_ok=True)
     registry.write_text(
@@ -30,9 +38,13 @@ def _setup_goal(tmp_path: Path, goal_id: str = "steward-hygiene-goal") -> tuple[
                     {
                         "id": goal_id,
                         "display_name": "Steward Hygiene Goal",
+                        "domain": "steward-hygiene",
+                        "status": "active",
                         "repo": str(project),
                         "state_file": str(state.relative_to(project)),
-                        "coordination": {"registered_agents": ["steward"]},
+                        "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+                        "authority_sources": [],
+                        "coordination": {"registered_agents": ["steward"], "agent_model": "peer_v1"},
                     }
                 ],
             }
@@ -180,3 +192,128 @@ def test_monitor_update_marks_stale_when_target_todo_updated_after_proposal(tmp_
     apply_res = service.apply(str(proposal["proposal_id"]))
     assert apply_res["proposal"]["status"] == "stale"
     assert apply_res["proposal"]["stale"]["reason"] == "target_todo_updated"
+
+
+def test_no_change_monitor_poll_preserves_pending_edit_and_recoverable_stale_fence(tmp_path: Path) -> None:
+    """A routine no-change `quota monitor-poll` must NOT hide a pending edit or its regenerate path."""
+    registry, runtime = _setup_goal(tmp_path)
+    project_registry = tmp_path / "project" / ".loopx" / "registry.json"
+    created = add_goal_todo(
+        registry_path=registry,
+        goal_id="steward-hygiene-goal",
+        role="agent",
+        text="Monitor open PRs",
+        task_class="continuous_monitor",
+        claimed_by="steward",
+        monitor_metadata={
+            "cadence": "30m",
+            "watch_only": True,
+            "target_key": "open-prs",
+            "next_due_at": "2026-01-01T00:00:00Z",
+            "last_result_hash": "unchanged-digest-1",
+        },
+    )
+    todo_id = str(created["todo_id"])
+
+    store = ChatActionStore(tmp_path / "actions")
+    service = ChatActionService(
+        store=store, registry_path=registry, runtime_root_override=runtime
+    )
+    proposal = service.preview(
+        {
+            "action_kind": "monitor.update",
+            "summary": "Edit monitor cadence/target",
+            "idempotency_key": "monitor-edit-poll-1",
+            "context": {"kind": "manager", "goal_id": "steward-hygiene-goal"},
+            "normalized_parameters": {
+                "goal_id": "steward-hygiene-goal",
+                "todo_id": todo_id,
+                "agent_id": "steward",
+                "operation": "edit",
+                "target": "Monitor open PRs with stricter filter",
+            },
+        }
+    )
+    proposal_id = str(proposal["proposal_id"])
+    assert isinstance(proposal.get("context"), dict)
+    assert proposal["context"].get("target_monitor_config_digest")
+
+    # Also simulate a legacy monitor.update proposal lacking target_monitor_config_digest.
+    legacy = service.preview(
+        {
+            "action_kind": "monitor.update",
+            "summary": "Legacy monitor edit",
+            "idempotency_key": "monitor-edit-poll-legacy-1",
+            "context": {"kind": "manager", "goal_id": "steward-hygiene-goal"},
+            "normalized_parameters": {
+                "goal_id": "steward-hygiene-goal",
+                "todo_id": todo_id,
+                "agent_id": "steward",
+                "operation": "edit",
+                "target": "Legacy edit target",
+            },
+        }
+    )
+    legacy_id = str(legacy["proposal_id"])
+    raw_store = json.loads(store.path.read_text(encoding="utf-8"))
+    past_created = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    raw_store["proposals"][proposal_id]["created_at"] = past_created
+    raw_store["proposals"][legacy_id]["created_at"] = past_created
+    raw_store["proposals"][legacy_id]["context"].pop("target_monitor_config_digest", None)
+    store.path.write_text(json.dumps(raw_store, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Run a REAL no-change `quota monitor-poll` advancing updated_at & next_due_at without changing config.
+    poll_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "--registry",
+            str(project_registry),
+            "--runtime-root",
+            str(runtime),
+            "quota",
+            "monitor-poll",
+            "--goal-id",
+            "steward-hygiene-goal",
+            "--agent-id",
+            "steward",
+            "--todo-id",
+            todo_id,
+            "--target-key",
+            "open-prs",
+            "--result-hash",
+            "unchanged-digest-1",
+            "--execute",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert poll_proc.returncode == 0, f"stdout={poll_proc.stdout}\nstderr={poll_proc.stderr}"
+    poll_payload = json.loads(poll_proc.stdout)
+    assert poll_payload["ok"] is True
+
+    # Neither proposal may be marked target_todo_updated or hidden by a routine no-change poll.
+    loaded = service.load(proposal_id)
+    assert loaded is not None and loaded["status"] == "preview_ready"
+    loaded_legacy = service.load(legacy_id)
+    assert loaded_legacy is not None and loaded_legacy["status"] == "preview_ready"
+    ready_ids = {p["proposal_id"] for p in service.list_proposals(goal_id="steward-hygiene-goal", context_kind=None, status="preview_ready")}
+    assert {proposal_id, legacy_id}.issubset(ready_ids)
+
+    # Clicking apply on the old preview still triggers the canonical compare-and-write fence,
+    # transitioning to ordinary recoverable `stale` (NOT `target_todo_updated`), and `regenerate`
+    # creates a fresh applyable preview from the updated monitor revision.
+    apply_res = service.apply(proposal_id)
+    assert apply_res["proposal"]["status"] == "stale"
+    stale_info = apply_res["proposal"].get("stale") or {}
+    assert stale_info.get("reason") not in {"target_todo_updated", "proposal_expired"}
+
+    regenerated = service.regenerate(proposal_id)
+    assert regenerated["status"] == "preview_ready"
+    assert regenerated["regenerated_from"] == proposal_id
+    applied_after_regen = service.apply(str(regenerated["proposal_id"]))
+    assert applied_after_regen["proposal"]["status"] == "applied"

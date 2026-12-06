@@ -28,7 +28,11 @@ from .chat_action_store import (
 )
 from .chat.goal_lifecycle_actions import ChatGoalLifecycleActionMixin
 from .chat.monitor_actions import ChatMonitorActionMixin
-from .chat.proposal_freshness import list_proposals_with_freshness, project_proposal_freshness
+from .chat.proposal_freshness import (
+    capture_monitor_config_digest,
+    list_proposals_with_freshness,
+    project_proposal_freshness,
+)
 from .chat_store import ChatSessionStore, TERMINAL_TURN_STATES
 from .chat.todo_actions import ChatTodoActionMixin
 from .chat.todo_creation import ChatTodoCreationMixin
@@ -1393,11 +1397,15 @@ class ChatActionService(
                     "The selected Agent trust scope and workspace route are compatible.",
                 ]
             )
+        preview_context = dict(context)
+        monitor_cfg_digest = capture_monitor_config_digest(self, action_kind, normalized)
+        if monitor_cfg_digest is not None:
+            preview_context["target_monitor_config_digest"] = monitor_cfg_digest
         proposal = self.store.create_preview(
             action_kind=action_kind,
             summary=_text(request.get("summary"), field="summary", limit=600),
             normalized_parameters=normalized,
-            context=dict(context),
+            context=preview_context,
             expected_state_fingerprint=fingerprint,
             permission_classification=permission,
             validation_evidence=evidence,
