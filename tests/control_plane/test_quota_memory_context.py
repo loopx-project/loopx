@@ -202,6 +202,19 @@ def test_quota_contribution_is_bound_to_the_projected_authority(changed: str) ->
     assert project_turn_context(other) == {}
 
 
+@pytest.mark.parametrize(("ingest", "summary_bytes"), [(False, 64_782), (True, 63_622)])
+def test_recall_preserves_guidance_at_previous_byte_boundary(ingest: bool, summary_bytes: int) -> None:
+    guard, recall = quota_context()
+    guard["goal_boundary"]["capabilities"]["reward_memory"]["automatic_ingest"] = ingest
+    recall["experiment"]["automatic_ingest"] = ingest
+    guidance = recall["context"]["guidance"]
+    guidance[0]["content_summary"] = "x" * summary_bytes
+
+    result = memory_context_result(guard, recall)
+    assert result["context_fields"]["reward_memory_recall"]["context"]["guidance"] == guidance
+    assert len(json.dumps(result, separators=(",", ":")).encode()) <= 65_536
+
+
 @pytest.mark.parametrize("size", [40_000, 70_000])
 def test_quota_recall_size_limit_preserves_independently_enabled_ingest(size: int) -> None:
     guard, recall = quota_context()
