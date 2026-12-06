@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
@@ -7,7 +8,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, visibleWorkspaceChips, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
@@ -243,8 +244,7 @@ export function Sidebar({
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
   const [kindFilter, setKindFilter] = useState<SidebarKindFilter>(() => {
     try {
-      const saved = localStorage.getItem(`${storagePrefix}.kindFilter`);
-      return saved === 'main' || saved === 'ordinary' ? saved : 'all';
+      return savedKindFilter(localStorage.getItem(`${storagePrefix}.kindFilter`));
     } catch {
       return 'all';
     }
@@ -265,9 +265,8 @@ export function Sidebar({
   // machine's own list (the merged view) shows threads only.
   const everyRow = merged ? threads : withExternalSessions(threads, external);
   const kindFilteredRows = filterThreadsByKind(everyRow, kindFilter);
-  // Compact workspace chips: the project roots in the list, real projects first, so one row
-  // can show the few that matter and fold the rest into a menu.
-  const workspaceChips = merged ? [] : buildWorkspaceChips(kindFilteredRows, {
+  // Workspace chips come from every row so toggling ∞ Loop combines orthogonally without shifting chips.
+  const workspaceChips = merged ? [] : buildWorkspaceChips(everyRow, {
     personalDirectory,
     label: (cwd) => (cwd === personalDirectory ? t('personal.private') : folderName(cwd)),
     needsYouGoals,
@@ -275,12 +274,19 @@ export function Sidebar({
     forks,
   });
   const activeWsFilter = workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
-  // Two folders fit beside "All" when the row also carries the overflow button; a third when it does not.
-  const wsHasMore = workspaceChips.length > 3;
-  const wsSlots = wsHasMore ? 2 : 3;
-  const wsVisible = visibleWorkspaceChips(workspaceChips, activeWsFilter, wsSlots);
-  const wsHidden = workspaceChips.filter((c) => !wsVisible.some((v) => v.key === c.key));
+  const wsPrimaryCount = workspaceChips.filter((c) => c.primary).length;
+  const wsSlots = compact ? 5 : (wsPrimaryCount > 3 || workspaceChips.length > wsPrimaryCount ? 2 : 3);
+  const wsLayout = layoutWorkspaceStrip(workspaceChips, activeWsFilter, wsSlots);
+  const showWsChips = workspaceChips.length >= 2 || activeWsFilter !== null;
   const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
+  const [wsSheetOpen, setWsSheetOpen] = useState(false);
+  const [wsSecOpen, setWsSecOpen] = useState(false);
+  useEffect(() => {
+    if (!wsSheetOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setWsSheetOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [wsSheetOpen]);
   const withExternal = activeWsFilter
     ? kindFilteredRows.filter((thread) => !thread.scratch && (projectDir(thread).real || projectDir(thread).cwd).replace(/\/+$/, '') === activeWsFilter)
     : kindFilteredRows;
@@ -442,7 +448,11 @@ export function Sidebar({
       <button className="thread-item" onClick={() => (open ? open() : onSelect(thread.id))} title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}>
         <span className="thread-text">
           <span className="thread-head">
-            <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
+            {loopRow && (dotTone === 'running' || dotTone === 'waiting') ? (
+              <span className={`thread-row-loop is-${dotTone}`} aria-hidden="true"><LooMark size={10} /></span>
+            ) : (
+              <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
+            )}
             <span className="thread-title">{title}</span>
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
@@ -466,6 +476,8 @@ export function Sidebar({
     const session = thread.external!;
     const key = `${session.agent}:${session.sessionId}`;
     const busy = importingExternal === key;
+    const loopRow = isLoopxRow(thread);
+    const dotTone = busy ? 'running' : 'idle';
     return (
       <div key={thread.id} className="thread-row external">
         <button
@@ -476,7 +488,11 @@ export function Sidebar({
         >
           <span className="thread-text">
             <span className="thread-head">
-              <span className={`thread-row-dot is-${busy ? 'running' : 'idle'}`} aria-hidden="true" />
+              {loopRow && busy ? (
+                <span className="thread-row-loop is-running" aria-hidden="true"><LooMark size={10} /></span>
+              ) : (
+                <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
+              )}
               <span className="thread-title">{thread.title}</span>
               {flat && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
             </span>
@@ -783,7 +799,7 @@ export function Sidebar({
 
   const empty = (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
-      {loading ? t('sidebar.loading') : search.trim() ? t('sidebar.noMatch') : compact ? t('sidebar.emptyPhone') : t('sidebar.empty')}
+      {loading ? t('sidebar.loading') : (search.trim() || (everyRow.length > 0 && (kindFilter === 'main' || activeWsFilter !== null))) ? t('sidebar.noMatch') : compact ? t('sidebar.emptyPhone') : t('sidebar.empty')}
     </p>
   );
 
@@ -1089,51 +1105,42 @@ export function Sidebar({
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (
           <div className="sidebar-surface-controls">
-            <div className={`sidebar-segment${onOpenSteward ? ' sidebar-segment-3' : ''}`} role="group" aria-label={t('sidebar.kindFilter.label')} data-testid="sidebar-segment">
-              <button
-                type="button"
-                className={`sidebar-seg-btn${!stewardActive && kindFilter !== 'main' ? ' active' : ''}`}
-                data-testid="sidebar-seg-chat"
-                aria-pressed={!stewardActive && kindFilter !== 'main'}
-                onClick={() => chooseKindFilter('all')}
-              >
-                <span>{t('sidebar.modeChat')}</span>
-              </button>
-              <button
-                type="button"
-                className={`sidebar-seg-btn${!stewardActive && kindFilter === 'main' ? ' active' : ''}`}
-                data-testid="sidebar-seg-loop"
-                aria-pressed={!stewardActive && kindFilter === 'main'}
-                onClick={() => chooseKindFilter(kindFilter === 'main' ? 'all' : 'main')}
-              >
-                <span>{t('sidebar.modeLoop')}</span>
-              </button>
-              {onOpenSteward && (
-                <button
-                  type="button"
-                  className={`sidebar-seg-btn${stewardActive ? ' active' : ''}`}
-                  data-testid="sidebar-seg-steward"
-                  aria-pressed={Boolean(stewardActive)}
-                  title={t('sidebar.steward')}
-                  onClick={onOpenSteward}
-                >
-                  {needsYouGoals && needsYouGoals.size > 0 && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
-                  <span>{t('sidebar.modeSteward')}</span>
-                </button>
-              )}
-            </div>
-            {workspaceChips.length >= 2 && (
-              <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
-                <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
+            <div className="sidebar-ws-block" role="group" aria-label={t('sidebar.workspaces')}>
+              <div className="sidebar-ws-strip" data-testid="sidebar-ws-strip">
+                <div className="sidebar-ws-track">
                   <button
                     type="button"
-                    className={`sidebar-ws-chip${activeWsFilter === null ? ' active' : ''}`}
-                    aria-pressed={activeWsFilter === null}
-                    onClick={() => setWorkspaceFilter(null)}
+                    className={`sidebar-ws-chip is-pinned${!stewardActive && kindFilter !== 'main' && activeWsFilter === null ? ' active' : ''}`}
+                    data-testid="sidebar-filter-all"
+                    aria-pressed={!stewardActive && kindFilter !== 'main' && activeWsFilter === null}
+                    onClick={() => { chooseKindFilter('all'); setWorkspaceFilter(null); }}
                   >
                     {t('sidebar.workspacesAll')}
                   </button>
-                  {wsVisible.map((ws) => (
+                  <button
+                    type="button"
+                    className={`sidebar-ws-chip is-pinned is-loop${!stewardActive && kindFilter === 'main' ? ' active' : ''}`}
+                    data-testid="sidebar-filter-loop"
+                    aria-pressed={!stewardActive && kindFilter === 'main'}
+                    onClick={() => chooseKindFilter(kindFilter === 'main' ? 'all' : 'main')}
+                  >
+                    <LooMark size={compact ? 14 : 12.5} />
+                    <span>{t('sidebar.modeLoop')}</span>
+                  </button>
+                  {onOpenSteward && (
+                    <button
+                      type="button"
+                      className={`sidebar-ws-chip is-pinned is-steward${stewardActive ? ' active' : ''}`}
+                      data-testid="sidebar-filter-steward"
+                      aria-pressed={Boolean(stewardActive)}
+                      title={t('sidebar.steward')}
+                      onClick={onOpenSteward}
+                    >
+                      {needsYouGoals && needsYouGoals.size > 0 && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                      <span>{t('sidebar.modeSteward')}</span>
+                    </button>
+                  )}
+                  {showWsChips && wsLayout.visible.map((ws) => (
                     <button
                       key={ws.key}
                       type="button"
@@ -1147,52 +1154,109 @@ export function Sidebar({
                       <span className="sidebar-ws-chip-label">{ws.label}</span>
                     </button>
                   ))}
-                  {wsHidden.length > 0 && (
-                    <button
-                      type="button"
-                      className={`sidebar-ws-chip sidebar-ws-more${wsMenu !== null ? ' on' : ''}`}
-                      data-testid="sidebar-ws-more"
-                      aria-haspopup="menu"
-                      aria-expanded={wsMenu !== null}
-                      aria-label={t('sidebar.workspacesMore', wsHidden.length)}
-                      onClick={(e) => {
-                        if (wsMenu !== null) { setWsMenu(null); return; }
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setWsMenu([rect.right, rect.bottom + 6]);
-                      }}
-                    >
-                      <span>+{wsHidden.length}</span>
-                      <IconChevron size={12} open={wsMenu !== null} />
-                    </button>
-                  )}
                 </div>
-                {wsMenu && (
-                  <Menu
-                    label={t('sidebar.workspaces')}
-                    x={wsMenu[0]}
-                    y={wsMenu[1]}
-                    corner="top-right"
-                    dense
-                    items={[
-                      ...wsHidden.filter((c) => c.primary).map((c) => ({
-                        id: c.key,
-                        label: c.label,
-                        checked: activeWsFilter === c.key,
-                        onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
-                      })),
-                      ...(wsHidden.some((c) => c.primary) && wsHidden.some((c) => !c.primary) ? ['separator' as const] : []),
-                      ...wsHidden.filter((c) => !c.primary).map((c) => ({
-                        id: c.key,
-                        label: c.label,
-                        checked: activeWsFilter === c.key,
-                        onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
-                      })),
-                    ]}
-                    onClose={() => setWsMenu(null)}
-                  />
+                {showWsChips && wsLayout.hasMore && (
+                  <button
+                    type="button"
+                    className={`sidebar-ws-chip sidebar-ws-more${(compact ? wsSheetOpen : wsMenu !== null) ? ' on' : ''}`}
+                    data-testid="sidebar-ws-more"
+                    aria-haspopup={compact ? 'dialog' : 'menu'}
+                    aria-expanded={compact ? wsSheetOpen : wsMenu !== null}
+                    aria-label={wsLayout.moreCount > 0 ? t('sidebar.workspacesMore', wsLayout.moreCount) : t('sidebar.workspacesSecondary', wsLayout.secondary.length)}
+                    onMouseDown={(e) => { if (!compact && wsMenu !== null) e.stopPropagation(); }}
+                    onClick={(e) => {
+                      if (compact) {
+                        setWsSecOpen(wsLayout.secondary.some((c) => c.key === activeWsFilter));
+                        setWsSheetOpen(true);
+                        return;
+                      }
+                      if (wsMenu !== null) { setWsMenu(null); return; }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setWsMenu([Math.max(8, rect.right - 200), rect.bottom + 6]);
+                    }}
+                  >
+                    {wsLayout.moreCount > 0 && <span>+{wsLayout.moreCount}</span>}
+                    <IconChevron size={12} open={compact ? wsSheetOpen : wsMenu !== null} />
+                  </button>
                 )}
               </div>
-            )}
+              {!compact && wsMenu && (
+                <Menu
+                  label={t('sidebar.workspaces')}
+                  x={wsMenu[0]}
+                  y={wsMenu[1]}
+                  dense
+                  items={[
+                    ...wsLayout.hiddenPrimary.map((c) => ({
+                      id: c.key,
+                      label: c.label,
+                      checked: activeWsFilter === c.key,
+                      onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
+                    })),
+                    ...(wsLayout.hiddenPrimary.length > 0 && wsLayout.secondary.length > 0 ? ['separator' as const] : []),
+                    ...(wsLayout.secondary.length > 0 ? [{
+                      id: 'secondary-workspaces',
+                      label: t('sidebar.workspacesSecondary', wsLayout.secondary.length),
+                      submenu: wsLayout.secondary.map((c) => ({
+                        id: c.key,
+                        label: c.label,
+                        checked: activeWsFilter === c.key,
+                        onSelect: () => setWorkspaceFilter(activeWsFilter === c.key ? null : c.key),
+                      })),
+                    }] : []),
+                  ]}
+                  onClose={() => setWsMenu(null)}
+                />
+              )}
+              {compact && wsSheetOpen && typeof document !== 'undefined' && createPortal(
+                <div className="sidebar-ws-sheet-backdrop" data-testid="sidebar-ws-sheet-backdrop" onClick={() => setWsSheetOpen(false)}>
+                  <div className="sidebar-ws-sheet" role="dialog" aria-modal="true" aria-label={t('sidebar.workspaces')} data-testid="sidebar-ws-sheet" onClick={(e) => e.stopPropagation()}>
+                    <div className="sidebar-ws-sheet-handle" aria-hidden="true" />
+                    <div className="sidebar-ws-sheet-head">
+                      <span className="sidebar-ws-sheet-title">{t('sidebar.workspaces')}</span>
+                      <button type="button" className="round-btn" aria-label={t('common.close')} onClick={() => setWsSheetOpen(false)}>
+                        <IconClose size={16} />
+                      </button>
+                    </div>
+                    <div className="sidebar-ws-sheet-list">
+                      <button type="button" className={`sidebar-ws-sheet-row${activeWsFilter === null ? ' active' : ''}`} onClick={() => { setWorkspaceFilter(null); setWsSheetOpen(false); }}>
+                        <span className="sidebar-ws-sheet-name">{t('sidebar.workspacesAll')}</span>
+                        <span className="sidebar-ws-sheet-trail">{activeWsFilter === null && <IconCheck size={15} />}</span>
+                      </button>
+                      {wsLayout.primary.map((c) => (
+                        <button key={c.key} type="button" className={`sidebar-ws-sheet-row${activeWsFilter === c.key ? ' active' : ''}`} onClick={() => { setWorkspaceFilter(activeWsFilter === c.key ? null : c.key); setWsSheetOpen(false); }}>
+                          {c.waiting && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                          {!c.waiting && c.running && <span className="sidebar-ws-dot is-running" aria-hidden="true" />}
+                          <span className="sidebar-ws-sheet-name">{c.label}</span>
+                          <span className="sidebar-ws-sheet-trail">
+                            <span className="sidebar-ws-sheet-count">{c.count}</span>
+                            {activeWsFilter === c.key && <IconCheck size={15} />}
+                          </span>
+                        </button>
+                      ))}
+                      {wsLayout.secondary.length > 0 && (
+                        <>
+                          <button type="button" className="sidebar-ws-sheet-toggle" data-testid="sidebar-ws-secondary-toggle" aria-expanded={wsSecOpen} onClick={() => setWsSecOpen((v) => !v)}>
+                            <span>{t('sidebar.workspacesSecondary', wsLayout.secondary.length)}</span>
+                            <IconChevron size={13} open={wsSecOpen} />
+                          </button>
+                          {wsSecOpen && wsLayout.secondary.map((c) => (
+                            <button key={c.key} type="button" className={`sidebar-ws-sheet-row is-secondary${activeWsFilter === c.key ? ' active' : ''}`} onClick={() => { setWorkspaceFilter(activeWsFilter === c.key ? null : c.key); setWsSheetOpen(false); }}>
+                              <span className="sidebar-ws-sheet-name">{c.label}</span>
+                              <span className="sidebar-ws-sheet-trail">
+                                <span className="sidebar-ws-sheet-count">{c.count}</span>
+                                {activeWsFilter === c.key && <IconCheck size={15} />}
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>,
+                document.body,
+              )}
+            </div>
           </div>
         )}
         {!down && groups}
