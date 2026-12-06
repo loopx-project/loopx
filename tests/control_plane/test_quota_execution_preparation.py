@@ -913,7 +913,7 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
-    "same-execution", "released-execution", "after-ready-same-execution",
+    "same-execution", "wrong-directory-same-execution", "released-execution", "after-ready-same-execution",
     "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
     "reencoded-released-execution", "legacy-marked-released-execution",
     "ssh-same-execution", "delta-only-same-execution",
@@ -1147,6 +1147,18 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                 projection = shlex.split(receipt["ready_context_command_template"].replace(
                     "<capture_sha256>", ready["capture_sha256"]))
                 assert projection[projection.index("--prepared-claim-operation-id") + 1] == original_id
+                if case == "wrong-directory-same-execution":
+                    wrong = projection.copy()
+                    capture_parent = Path(wrong[wrong.index("--capture-file") + 1]).parent
+                    assert capture_parent != native
+                    wrong[wrong.index("--codex-context-dir") + 1] = str(capture_parent)
+                    journal_before = (native / "session.json").read_bytes()
+                    refused = subprocess.run(wrong, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+                    rejected = json.loads(refused.stdout)
+                    assert refused.returncode == 1 and rejected["ok"] is False, rejected
+                    assert "original native session" in rejected["reason"]
+                    assert rejected["heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
+                    assert (native / "session.json").read_bytes() == journal_before
                 release = ["task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
                     "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"]]
                 replacement_args = ["task-lease", "acquire", "--goal-id", GOAL, "--todo-id", TODO,

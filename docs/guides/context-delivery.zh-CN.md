@@ -132,6 +132,10 @@ Full 表示完整保存视图可用，不要求判断任何问题前先遍历所
 使用当前响应返回的路径、摘要与命令。原生响应的 `recovery` 指向当前完整必要视图；
 `context_details` 则可指向包含延后证据的原始 capture。不能交换两份文件的 hash。
 
+恢复原生任务租约时，执行返回的 `readiness_command`，把它返回的摘要代入
+`ready_context_command_template`，并保留模板里的原生上下文目录。就绪捕获的暂存目录
+保存来源文件，原生会话接收并观察投影。投影发布失败时，仍可回读原回执。
+
 - 已知 JSON Pointer 直接选择，相关字段用重复 `--select` 批量读取。
 - 未知 pointer 先对最近的已知父节点执行 `--list /interaction_contract --list-depth 2`，
   等价于 `--list --select /interaction_contract --list-depth 2`。重复的 `--list POINTER`

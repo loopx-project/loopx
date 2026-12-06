@@ -302,6 +302,12 @@ def project_saved_context_capture(
             include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)
+        if prepared_claim is not None and not prepared.published_natively:
+            return _saved_context_transport_failure(
+                QuotaDecisionTransportError("Ready context was not published to the original native session. "
+                    "Use the native context directory from ready_context_command_template."),
+                args=args, receipt=receipt, recovery=full_reference, reader_argv=reader_argv,
+            )
         projected = prepared.delivery
         initial_read_plan = prepared.initial_read_plan
         native_prepared = True

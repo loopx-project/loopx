@@ -1012,6 +1012,7 @@ class NativeContextPreparation:
 
     delivery: dict[str, Any]
     initial_read_plan: dict[str, Any] | None = None
+    published_natively: bool = False
 
 
 def _preserve_preparation_readback(state: dict[str, Any], recovery: dict[str, Any], *, capture_sha256: str) -> None:
@@ -1312,7 +1313,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         directory=directory, progressive=progressive,
                         prefix_layout_output_bytes=first_read_output_bytes
                         if include_work_opening and not include_vision_detail else None)
-                return NativeContextPreparation(result, read_plan)
+                return NativeContextPreparation(result, read_plan, published_natively=True)
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
                 if check_saved_source:
                     raise QuotaDecisionTransportError(
