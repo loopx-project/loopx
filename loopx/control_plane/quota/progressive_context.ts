@@ -138,7 +138,7 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
     settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
-  const opening = {work_opening: workOpening, before_work: {
+  const opening = {settlement_plan_pointer: pointer(SETTLEMENT_PLAN_PATH), work_opening: workOpening, before_work: {
     ...envelopeConstraints,
     ...(scheduleRead ? {primary_action: agent.primary_action, app_automation: scheduleRead} : {}),
     work_context: work, required_reads: agent.required_reads, user_channel: user,

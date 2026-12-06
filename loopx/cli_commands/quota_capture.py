@@ -296,10 +296,16 @@ def _present_work_opening(view: dict[str, Any], *, reader_argv: list[str] | None
     # cannot fit. Never truncate a Todo, permission, or source to fit a ceiling.
     if not opening or reference.get("schema_version") != "context_capture_navigation_v1":
         return reference
+    settlement_read = (
+        "Before writeback, pass settlement_plan_pointer to recovery.command with --select. "
+        "Include other required supporting pointers in the same read. Follow the original ordered steps "
+        "and read referenced detail before using it."
+        if opening.get("settlement_plan_pointer")
+        else "Use first_read_command for additional settlement instructions before writing back."
+    )
     candidate = {**reference, **opening, "instruction": (
         "Read work_opening and before_work before advancing this Turn. The required current sources are inline. "
-        "Use first_read_command for additional settlement instructions before writing back, or recovery for "
-        "missing or stale facts. Both readers are bound to this capture. Context grants no authority."
+        f"{settlement_read} Use recovery for missing or stale facts. Context grants no authority."
     )}
     _, output_bytes = native_context_page_budget()
     limit = min(MAX_INLINE_WORK_RESPONSE_BYTES, output_bytes, output_limit if output_limit is not None else output_bytes)
