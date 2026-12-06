@@ -44,7 +44,11 @@ from ...work_items.autonomous_replan_obligation import (
 from ...work_items.lifecycle_recovery import attach_receipt_replan_context
 from ...work_items.replan_history_codec import project_replan_history
 from ...work_items.replan_semantics_codec import project_replan_semantics
-from ..goal_vision_policy import completed_todo_replan_threshold, goal_vision_repeats_advancement_until_closed
+from ..goal_vision_policy import (
+    GoalVisionAdvancementPolicy,
+    completed_todo_replan_threshold,
+    goal_vision_repeats_advancement_until_closed,
+)
 from ..goal_vision_read_model import (
     VISION_ACCEPTANCE_GAP_TRIGGER as VISION_ACCEPTANCE_GAP_TRIGGER,
     VISION_SUCCESSOR_GAP_TRIGGER as VISION_SUCCESSOR_GAP_TRIGGER,
@@ -113,6 +117,8 @@ PayloadView = Mapping[str, object]
 
 class GoalFrontierProjectionContext(dict[str, object]):
     """Typed goal-frontier context keeping ``dict`` compatibility for callers."""
+
+    acknowledged_idle_vision: bool = False
 
     @overload
     def __getitem__(self, key: Literal["schema_version"]) -> str: ...
@@ -965,6 +971,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     capability_obligation: Payload | None = None,
     vision_settlement_query: bool = False,
     _frontier_counts: dict[str, int] | None = None,
+    _vision_acknowledged: bool | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
 
@@ -1023,7 +1030,10 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             user_open_count=_open_todo_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
-            vision_gap_acknowledged=_vision_gap_acknowledged(compact_acceptance_gaps, latest_replan_ack),
+            vision_gap_acknowledged=(
+                _vision_gap_acknowledged(compact_acceptance_gaps, latest_replan_ack)
+                if _vision_acknowledged is None else _vision_acknowledged
+            ),
             agent_advancement_count=agent_counts.get("advancement", 0),
             total_frontier_advancement=total_frontier_advancement,
             acceptance_gap_count=len(compact_acceptance_gaps),
@@ -1352,6 +1362,7 @@ def build_goal_frontier_projection_context_from_status(
         replan_scope = autonomous_replan_scope_decision(
             replan_obligation, agent_id=agent_id, registered_agent_ids=registered_agent_ids,
         )
+    vision_acknowledged = _vision_gap_acknowledged(acceptance_gaps, effective_replan_ack)
     bounded_research = _as_dict(status_payload.get("bounded_research_frontier"))
     frontier_replan_obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
@@ -1359,7 +1370,7 @@ def build_goal_frontier_projection_context_from_status(
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
-        acceptance_gaps=acceptance_gaps,
+        acceptance_gaps=acceptance_gaps, _vision_acknowledged=vision_acknowledged,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
@@ -1419,7 +1430,7 @@ def build_goal_frontier_projection_context_from_status(
     )
     if latest_replan_ack_feedback:
         goal_frontier_projection["replan_ack_feedback"] = latest_replan_ack_feedback
-    return GoalFrontierProjectionContext({
+    context = GoalFrontierProjectionContext({
         "schema_version": "goal_frontier_projection_context_v0",
         "replan_obligation": replan_obligation,
         "replan_scope": replan_scope,
@@ -1438,6 +1449,26 @@ def build_goal_frontier_projection_context_from_status(
             *([lifecycle_candidate] if lifecycle_candidate else []),
         ],
     })
+    # The convergence count excludes watch-only Monitors. Quiet fallback
+    # needs the full scoped inventory so their scheduler remains authoritative.
+    work_counts = _as_dict(_as_dict(agent_todo_summary).get("work_counts"))
+    deferred = _as_dict(goal_frontier_projection["deferred_successors"])
+    context.acknowledged_idle_vision = (
+        vision_acknowledged
+        and agent_id is not None
+        and work_counts.get("agent_id") == agent_id
+        and work_counts.get("complete") is True
+        and work_counts.get("open") == _open_todo_count(user_todo_summary) == 0
+        and deferred.get("counts_complete") is True
+        and deferred.get("ready_count") == deferred.get("blocked_count") == deferred.get("unknown_count") == 0
+        and any(
+            gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER
+            and gap.get("agent_id") == agent_id
+            and gap.get("advancement_policy") == GoalVisionAdvancementPolicy.AS_NEEDED.value
+            for gap in acceptance_gaps
+        )
+    )
+    return context
 
 
 def compact_replan_obligation(replan_obligation: PayloadView) -> Payload:

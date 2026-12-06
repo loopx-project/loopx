@@ -741,6 +741,7 @@ def _agent_scope_no_candidate_frontier(
     work_lane_contract: dict[str, object] | None,
     candidate_should_run: bool,
     vision_wait_state: Mapping[str, object] | None = None,
+    acknowledged_idle_vision: bool = False,
 ) -> dict[str, object] | None:
     if not candidate_should_run or not _agent_identity_has_scoped_lane(agent_identity):
         return None
@@ -780,4 +781,14 @@ def _agent_scope_no_candidate_frontier(
     for rule in _AGENT_SCOPE_NO_CANDIDATE_RULES:
         if (frontier := rule(context)) is not None:
             return frontier
-    return None
+    if not acknowledged_idle_vision:
+        return None
+    return build_agent_scope_frontier_payload(
+        agent_id=agent_id,
+        action=AgentScopeFrontierAction.AGENT_SCOPE_WAIT,
+        quiet_noop_allowed=True,
+        spend_policy="no quota spend while the acknowledged Vision has no actionable work",
+        reason="the current Vision evidence was already reviewed and the agent frontier is empty",
+        recommended_action="Wait for new evidence, a delegation, or eligible work before starting another Turn.",
+        candidate_counts=context.counts(),
+    )

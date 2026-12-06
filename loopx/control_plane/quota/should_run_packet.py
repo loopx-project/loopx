@@ -969,6 +969,11 @@ def _resolve_quota_should_run_route(
                 agent_lane_next_action=agent_lane_next_action,
                 work_lane_contract=prepared.work_lane_contract,
                 vision_wait_state=prepared.goal_frontier_projection.get("vision_wait_state"),
+                acknowledged_idle_vision=(
+                    prepared.acknowledged_idle_vision
+                    and effective_action == EffectiveAction.NORMAL_RUN.value
+                    and not delivery_preemptions
+                ),
                 # A satisfied dependency is readiness, not admission. The
                 # existing scoped fallback above qualifies an independent
                 # successor under a user gate; an unqualified ready row must
