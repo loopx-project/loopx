@@ -26,7 +26,7 @@ _LEGACY_DASHBOARD_CANDIDATES: tuple[str, ...] = (
 
 
 def _legacy_dashboard_relpath(repo_root: Path | None = None) -> str:
-    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
+    root = repo_root if repo_root is not None else Path.home() / "loopx"
     for candidate in _LEGACY_DASHBOARD_CANDIDATES:
         if (root / candidate / "package.json").is_file():
             return candidate
