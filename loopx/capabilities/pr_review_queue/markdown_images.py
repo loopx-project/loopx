@@ -54,8 +54,25 @@ _HTML_TYPE6_START_PATTERN = re.compile(
 _LIST_ITEM_MARKER_PATTERN = re.compile(r"^( {0,3})((?:[-+*])|(\d{1,9})[.)])(?:([ \t]+)|$)")
 
 
-def _match_html_block_start(plain: str) -> tuple[bool, re.Pattern[str] | None, bool]:
-    """Return ``(matched, end_pattern_or_none, suppresses_html_img)`` per CommonMark §4.6 Types 1–6."""
+def _is_html_type7_start(plain: str) -> bool:
+    """CommonMark §4.6 Type 7: 0-3 spaces + complete single-line open/closing tag + optional spaces/tabs."""
+    lead = len(plain) - len(plain.lstrip(" "))
+    if lead > 3 or lead >= len(plain) or plain[lead] != "<":
+        return False
+    close_match = _HTML_CLOSE_TAG_PATTERN.match(plain, lead)
+    if close_match is not None:
+        return not plain[close_match.end() :].strip(" \t")
+    parsed_tag = _parse_html_open_tag(plain, lead)
+    if parsed_tag is None:
+        return False
+    tag_name, _, tag_end = parsed_tag
+    if tag_name in _HTML_TYPE1_END_PATTERNS:
+        return False
+    return not plain[tag_end:].strip(" \t")
+
+
+def _match_html_block_start(plain: str, *, in_paragraph: bool = False) -> tuple[bool, re.Pattern[str] | None, bool]:
+    """Return ``(matched, end_pattern_or_none, suppresses_html_img)`` per CommonMark §4.6 Types 1–7."""
     m1 = _HTML_TYPE1_START_PATTERN.match(plain)
     if m1 is not None:
         tag = m1.group(1).lower()
@@ -69,6 +86,8 @@ def _match_html_block_start(plain: str) -> tuple[bool, re.Pattern[str] | None, b
     if _HTML_TYPE5_START_PATTERN.match(plain):
         return True, _HTML_TYPE5_END_PATTERN, True
     if _HTML_TYPE6_START_PATTERN.match(plain):
+        return True, None, False
+    if not in_paragraph and _is_html_type7_start(plain):
         return True, None, False
     return False, None, False
 
@@ -283,7 +302,7 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
             in_paragraph = False
             entries.append((len(stack), "", entered_new_container, False))
             continue
-        matched_html, end_pat, suppress_img = _match_html_block_start(rest)
+        matched_html, end_pat, suppress_img = _match_html_block_start(rest, in_paragraph=in_paragraph)
         if matched_html:
             closed_here = end_pat is not None and bool(end_pat.search(rest))
             emitted = ""
@@ -864,6 +883,75 @@ def _extract_raw_html_block_images(text: str) -> list[str]:
     return found
 
 
+def _contains_markdown_link(text: str, definitions: Mapping[str, str]) -> bool:
+    """Return True if ``text`` contains a valid Markdown link (which invalidates an outer link per CommonMark §6.3)."""
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            code_end = _find_code_span_end(text, i)
+            if code_end is not None:
+                i = code_end
+                continue
+            while i < n and text[i] == "`":
+                i += 1
+            continue
+        if ch == "<":
+            scanned = _scan_inline_angle(text, i)
+            if scanned is not None:
+                i = scanned[1]
+                continue
+        if ch == "!" and i + 1 < n and text[i + 1] == "[":
+            close_alt = _find_image_alt_end(text, i + 1)
+            if close_alt is not None:
+                alt_text = text[i + 2 : close_alt]
+                after = close_alt + 1
+                if after < n and text[after] == "(":
+                    parsed_tail = _parse_inline_link_tail(text, after)
+                    if parsed_tail is not None:
+                        i = parsed_tail[1]
+                        continue
+                if after < n and text[after] == "[":
+                    parsed_ref = _parse_link_label_bracket(text, after)
+                    if parsed_ref is not None:
+                        ref_label, ref_end = parsed_ref
+                        lookup = _normalize_link_label(alt_text if not ref_label else ref_label)
+                        if lookup and lookup in definitions:
+                            i = ref_end
+                            continue
+                elif after >= n or text[after] != "[":
+                    lookup = _normalize_link_label(alt_text)
+                    if lookup and lookup in definitions:
+                        i = after
+                        continue
+            i += 2
+            continue
+        if ch == "[":
+            close_label = _find_image_alt_end(text, i)
+            if close_label is not None:
+                label_text = text[i + 1 : close_label]
+                after = close_label + 1
+                if after < n and text[after] == "(" and _parse_inline_link_tail(text, after) is not None:
+                    return True
+                if after < n and text[after] == "[":
+                    parsed_ref = _parse_link_label_bracket(text, after)
+                    if parsed_ref is not None:
+                        ref_label, _ = parsed_ref
+                        lookup = _normalize_link_label(label_text if not ref_label else ref_label)
+                        if lookup and lookup in definitions:
+                            return True
+                elif after >= n or text[after] != "[":
+                    lookup = _normalize_link_label(label_text)
+                    if lookup and lookup in definitions:
+                        return True
+        i += 1
+    return False
+
+
 def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> list[str]:
     """Scan a single Markdown inline segment left-to-right per CommonMark §6 precedence."""
     found: list[str] = []
@@ -927,7 +1015,7 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
             if close_label is not None:
                 label_text = text[i + 1 : close_label]
                 after = close_label + 1
-                if after < n and text[after] == "(":
+                if after < n and text[after] == "(" and not _contains_markdown_link(label_text, definitions):
                     parsed_tail = _parse_inline_link_tail(text, after)
                     if parsed_tail is not None:
                         _, tail_end = parsed_tail
@@ -935,7 +1023,7 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                         found.extend(_extract_inline_block_images(label_text, definitions))
                         i = tail_end
                         continue
-                if after < n and text[after] == "[":
+                if after < n and text[after] == "[" and not _contains_markdown_link(label_text, definitions):
                     parsed_ref = _parse_link_label_bracket(text, after)
                     if parsed_ref is not None:
                         ref_label, ref_end = parsed_ref

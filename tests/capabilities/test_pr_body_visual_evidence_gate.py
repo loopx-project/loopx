@@ -521,6 +521,67 @@ def test_merge_readiness_handles_link_titles_gfm_table_cells_inline_raw_html_and
         assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 1
 
 
+def test_merge_readiness_handles_nested_links_and_type7_html_blocks() -> None:
+    # Nested Markdown link invalidates the outer link per CommonMark §6.3, so the outer tail renders its image.
+    # Type 7 HTML blocks suppress Markdown syntax until a blank line, allow raw <img>, and cannot interrupt paragraphs.
+    valid_bodies = [
+        '[outer [inner](https://example.com/in)](https://example.com/out "![Real](https://example.com/real.png)")\n',
+        '[outer [inner][r]](https://example.com/out "![Real](https://example.com/real.png)")\n\n[r]: https://example.com/in\n',
+        '<custom-note>\n<img src="https://example.com/yes.png">\n</custom-note>\n',
+        "<custom-note>\n\n![Restored](https://example.com/restored.png)\n</custom-note>\n",
+        "Intro paragraph\n<custom-note>\n![InPara](https://example.com/in-para.png)\n</custom-note>\n",
+        "<custom-note> inline text\n![Rendered](https://example.com/inline-tag.png)\n",
+    ]
+    for body in valid_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True, f"Expected ready=True for body={body!r}"
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 1
+
+    # Literal Markdown inside a Type 7 HTML block (no blank line) and valid outer links with fake title must fail closed.
+    zero_image_bodies = [
+        "<custom-note>\n![Literal](https://example.com/no.png)\n</custom-note>\n",
+        "</custom-note>\n![Literal](https://example.com/no.png)\n",
+        '[outer [not-a-link]](https://example.com/out "![Fake](https://example.com/fake.png)")\n',
+        '[outer <https://example.com/in>](https://example.com/out "![Fake](https://example.com/fake.png)")\n',
+    ]
+    for body in zero_image_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is False, f"Expected ready=False for body={body!r}"
+        assert "missing_ui_visual_evidence_in_pr_body" in packet["blocking_reasons"]
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 0
+
+    # Standalone <img> starts Type 7 HTML block: following Markdown line without blank is literal, raw <img> renders.
+    assert extract_pr_body_image_refs(
+        '<img src="https://example.com/a.png">\n![B](https://example.com/b.png)\n'
+    ) == ["https://example.com/a.png"]
+    assert extract_pr_body_image_refs(
+        '<img src="https://example.com/a.png">\n<img src="https://example.com/b.png">\n'
+    ) == ["https://example.com/a.png", "https://example.com/b.png"]
+
+
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
         (
