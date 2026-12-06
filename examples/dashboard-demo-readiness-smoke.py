@@ -10,9 +10,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+from legacy_dashboard_paths import legacy_dashboard_dir, legacy_dashboard_relpath
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DASHBOARD_DIR = REPO_ROOT / "apps" / "presentation" / "dashboard"
+DASHBOARD_RELPATH = legacy_dashboard_relpath(REPO_ROOT)
+DASHBOARD_DIR = legacy_dashboard_dir(REPO_ROOT)
 
 BASE_COMMANDS = [
     ("launchagent status output", [sys.executable, "examples/macos-dashboard-launchagent-status-smoke.py"], REPO_ROOT),
@@ -69,14 +72,14 @@ def ensure_dashboard_dependencies(env: dict[str, str]) -> bool:
     if shutil.which("npm", path=env.get("PATH")) is None:
         print(
             "dashboard demo-readiness smoke requires npm; install Node/npm "
-            "before running apps/presentation/dashboard smokes"
+            f"before running {DASHBOARD_RELPATH} smokes"
         )
         return False
     tsc_bin = DASHBOARD_DIR / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
     if not tsc_bin.exists():
         print(
             "dashboard npm dependencies are missing; run "
-            "`cd apps/presentation/dashboard && npm ci` before "
+            f"`cd {DASHBOARD_RELPATH} && npm ci` before "
             "`npm run smoke:demo-readiness -- --skip-browser`"
         )
         return False
