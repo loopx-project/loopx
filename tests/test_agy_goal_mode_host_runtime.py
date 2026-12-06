@@ -892,6 +892,12 @@ def _make_release_snapshot(release_dir: Path, repo_root: Path) -> None:
         pkg_dir / "hosts",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    for root_entry in ("node_modules", "package.json"):
+        src = repo_root / root_entry
+        if src.exists():
+            dst = release_dir / root_entry
+            if not dst.exists():
+                dst.symlink_to(src, target_is_directory=src.is_dir())
 
 
 def test_release_snapshot_hooks_and_launchd_survive_upgrades_without_site_packages_loopx(
