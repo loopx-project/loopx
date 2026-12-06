@@ -560,8 +560,12 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     ...context,
     LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
-    LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
+    LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
+    LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined,
   };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('LOOCHAT_OAR_CORE_') || key.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')) env[key] = undefined;
+  }
   if (context?.LOOCHAT_BIN_DIR) env.PATH = `${context.LOOCHAT_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
   return env;
 }

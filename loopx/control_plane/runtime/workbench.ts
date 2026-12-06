@@ -405,11 +405,11 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
-  if (!options.pythonExecutable || !isAbsolute(options.pythonExecutable) || !isAbsolute(options.sourceRoot))
-    throw new Error('Managed Workbench requires the Core interpreter and source location from the loopx workbench CLI.');
+  if (!isAbsolute(options.sourceRoot))
+    throw new Error('Managed Workbench requires the Core source location from the loopx workbench CLI.');
   const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
-  env.LOOCHAT_OAR_CORE_PYTHON = options.pythonExecutable;
-  env.LOOCHAT_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
+  env.LOOCHAT_OAR_CORE_ROOT = options.sourceRoot;
+  env.LOOCHAT_OAR_CORE_HOST_ENTRY = join(options.sourceRoot, 'loopx/control_plane/oar/session_host_server.ts');
   env.LOOCHAT_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
   env.LOOCHAT_PORT = String(port);
   env.LOOCHAT_HOST = config.LOOCHAT_HOST || process.env.WORKBENCH_HOST || '127.0.0.1';

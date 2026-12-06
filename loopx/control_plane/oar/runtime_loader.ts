@@ -368,11 +368,14 @@ const STRIPPED_OAR_SECRET_KEYS = new Set<string>([
   "LOOCHAT_TOKEN",
   "CALLI_TOKEN",
 ]);
-const STRIPPED_OAR_SECRET_PREFIX = "LOOCHAT_OAR_CORE_";
+const STRIPPED_OAR_SECRET_PREFIXES = ["LOOCHAT_OAR_CORE_", "LOOPX_OAR_QUOTA_BRIDGE_"] as const;
 
 function isStrippedOarSecretKey(key: string): boolean {
   const upper = key.toUpperCase();
-  return STRIPPED_OAR_SECRET_KEYS.has(upper) || upper.startsWith(STRIPPED_OAR_SECRET_PREFIX);
+  return (
+    STRIPPED_OAR_SECRET_KEYS.has(upper) ||
+    STRIPPED_OAR_SECRET_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
 }
 
 /** Build an env deny-overlay masking LoopX/LooChat/Calli bearer secrets from child processes. */

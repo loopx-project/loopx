@@ -88,7 +88,7 @@ _PRIVATE_HOST_ENV_KEYS = frozenset({
     "LOOCHAT_TOKEN",
     "CALLI_TOKEN",
 })
-_PRIVATE_HOST_ENV_PREFIX = "LOOCHAT_OAR_CORE_"
+_PRIVATE_HOST_ENV_PREFIXES = ("LOOCHAT_OAR_CORE_", "LOOPX_OAR_QUOTA_BRIDGE_")
 
 StreamEventCallback = Callable[[dict[str, object]], None]
 
@@ -308,7 +308,7 @@ def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, s
     return {
         key: value
         for key, value in source.items()
-        if key not in _PRIVATE_HOST_ENV_KEYS and not key.startswith(_PRIVATE_HOST_ENV_PREFIX)
+        if key not in _PRIVATE_HOST_ENV_KEYS and not key.startswith(_PRIVATE_HOST_ENV_PREFIXES)
     }
 
 

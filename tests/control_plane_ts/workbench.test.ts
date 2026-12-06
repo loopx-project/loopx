@@ -60,8 +60,10 @@ test('managed launch keeps its Core locator across service restarts and Workbenc
     const options = { action: 'start' as const, sourceRoot: dir, pythonExecutable: '/core/bin/python', appDir: app, envFile };
     const launch = await prepareLaunch(dir, options);
     assert.equal(launch.env.HOME, '/account');
-    assert.equal(launch.env.LOOCHAT_OAR_CORE_PYTHON, options.pythonExecutable);
-    assert.equal(launch.env.LOOCHAT_OAR_CORE_ENTRY, join(dir, 'loopx/hosts/workbench_oar.py'));
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_ROOT, options.sourceRoot);
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_HOST_ENTRY, join(dir, 'loopx/control_plane/oar/session_host_server.ts'));
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_PYTHON, undefined);
+    assert.equal(launch.env.LOOCHAT_OAR_CORE_ENTRY, undefined);
     assert.deepEqual(JSON.parse(launch.env.LOOCHAT_OAR_CORE_ENV!), oarHostEnvironment(process.env));
     const restarted = await prepareLaunch(dir, { ...options, oarHostEnv: { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' } });
     assert.deepEqual(JSON.parse(restarted.env.LOOCHAT_OAR_CORE_ENV!), { PATH: '/registered-bin', LOOPX_OAR_HOST_DIR: '/registered-host' });
