@@ -296,12 +296,18 @@ PR 新 head 仍取消本 PR 的旧运行；正在执行的 main 资格验证会�
 仅用最新 push 替换等待中的主干后继，不中断运行中的候选，也不积压每个中间提交。
 该策略不取消定时、手动和 merge queue 的资格验证；发布仍保持原有串行规则。
 
-Trusted obsolete-PR cleanup runs in the separate **CI Maintenance** workflow on
-`pull_request_target` close/synchronize events. It never checks out PR content
-and retains the same PR/repository/head checks before cancellation. A green
-maintenance run means cleanup completed, not that Python tests passed. Its
-concurrency group is separate from current-head qualification; `Python Tests`
-still receives PR close events to cancel the old qualification lane.
+Obsolete-PR cleanup and read-only diff-base inspection run in the separate
+**CI Maintenance** workflow on `pull_request` events (`opened`, `reopened`,
+`edited`, `synchronize`, `closed`) so public-repository default event policies
+allow both same-repository and external fork PRs without `pull_request_target`
+startup rejection. It never checks out PR content; read-only diff inspection
+runs for both same-repository and fork PRs, while `actions: write` cleanup runs
+for same-repository close/synchronize events (external fork PR lanes retire via
+`Python Tests` per-PR concurrency) and retains the same PR/repository/head
+checks before cancellation. A green maintenance run means maintenance completed,
+not that Python tests passed. Its concurrency group is separate from current-head
+qualification; `Python Tests` still receives PR close events to cancel the old
+qualification lane.
 Delayed PR events can create runs after the close timestamp. Cleanup also retires
 those runs when their source repository, branch and exact head match the still
 closed PR and no open PR shares that branch. Later runs at a different head stay
@@ -321,7 +327,7 @@ all three shards. The merger rejects missing unit coverage or incomplete browser
 acceptance. This removes two duplicate unit-coverage invocations per full or
 presentation run.
 
-旧 PR 清理独立为 CI Maintenance，保留原有来源与 head 校验，也不执行 PR 代码。
+旧 PR 清理与只读基线比对独立为基于 `pull_request` 触发的 CI Maintenance，兼容公共仓库默认事件策略，使本仓 PR 与外部 Fork PR 均可触发只读基线检查而不出现 `pull_request_target` 启动拒绝；需要 `actions: write` 的旧运行清理仅对本仓 PR 执行（外部 Fork PR 由 `Python Tests` 的同 PR 并发组自动取消），保留原有来源与 head 校验，也不执行 PR 代码。
 清理成功不再显示为一次 Python Tests 成功。Dashboard 的单元覆盖率只在第 1 片
 执行一次，三个浏览器分片与验收凭证仍全部必需；缺少单元覆盖率仍拒绝聚合。
 这减少了两次重复命令，实际等待时间与端到端耗时仍需上线后测量。

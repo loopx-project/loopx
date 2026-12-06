@@ -19,14 +19,32 @@ def workflow(name: str) -> dict:
     return yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
 
 
-def event(name: str, *, pr: int = 101, tag: str = "", backend: bool = True) -> dict:
+def event(
+    name: str,
+    *,
+    pr: int = 101,
+    tag: str = "",
+    backend: bool = True,
+    head_repo: str | None = "owner/fixture",
+) -> dict:
     return {
         "github": SimpleNamespace(
             event_name=name,
+            repository="owner/fixture",
             ref=f"refs/pull/{pr}/merge" if name == "pull_request" else "refs/heads/main",
             # Pull-request webhooks expose number at the payload root as well
             # as inside pull_request; the shared concurrency owner uses both.
-            event=SimpleNamespace(action="opened", number=pr, pull_request=SimpleNamespace(number=pr), release=SimpleNamespace(tag_name=tag)),
+            event=SimpleNamespace(
+                action="opened",
+                number=pr,
+                pull_request=SimpleNamespace(
+                    number=pr,
+                    head=SimpleNamespace(
+                        repo=SimpleNamespace(full_name=head_repo) if head_repo is not None else None,
+                    ),
+                ),
+                release=SimpleNamespace(tag_name=tag),
+            ),
         ),
         "inputs": SimpleNamespace(tag=tag),
         "cancelled": lambda: False,
@@ -121,12 +139,12 @@ def test_cancelled_main_aggregates_stop_while_other_event_gates_remain_required(
 
 @pytest.mark.parametrize("owner,name,prefix", [
     ("python-tests", "pull_request", "python-tests-pull_request"),
-    ("ci-maintenance", "pull_request_target", "ci-maintenance"),
+    ("ci-maintenance", "pull_request", "ci-maintenance"),
 ])
 def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, prefix: str) -> None:
     concurrency = workflow(owner)["concurrency"]
     first, second = event(name, pr=101), event(name, pr=102)
-    # pull_request_target uses the base ref, so the payload number must keep
+    # Closed PR events use the base ref, so the payload number must keep
     # distinct PRs apart even when their refs match.
     first["github"].ref = second["github"].ref = "refs/heads/main"
     assert expression(concurrency["group"], first) == f"{prefix}-pr-101"
@@ -136,22 +154,30 @@ def test_python_pr_supersession_uses_the_payload_number(owner: str, name: str, p
 
 def test_cleanup_concurrency_cannot_replace_current_qualification() -> None:
     qualification = expression(workflow("python-tests")["concurrency"]["group"], event("pull_request"))
-    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request_target"))
+    cleanup = expression(workflow("ci-maintenance")["concurrency"]["group"], event("pull_request"))
     assert qualification != cleanup
 
 
+@pytest.mark.parametrize("head_repo", ["owner/fixture", "fork-contributor/fixture", None])
 @pytest.mark.parametrize("action", ["opened", "reopened", "edited", "synchronize", "closed"])
-def test_diff_inspection_uses_trusted_code_and_read_only_scope(action: str) -> None:
+def test_diff_inspection_and_cleanup_support_external_fork_prs_safely(
+    action: str, head_repo: str | None,
+) -> None:
     policy = workflow("ci-maintenance")
-    job = policy["jobs"]["inspect-pr-diff"]
-    context = event("pull_request_target")
+    inspect_job = policy["jobs"]["inspect-pr-diff"]
+    cleanup_job = policy["jobs"]["cancel-obsolete-pr"]
+    context = event("pull_request", head_repo=head_repo)
     context["github"].event.action = action
-    assert action in policy[True]["pull_request_target"]["types"]
-    assert expression(job["if"], context) is (action != "closed")
+    assert "pull_request_target" not in policy[True]
+    assert action in policy[True]["pull_request"]["types"]
+    assert bool(expression(inspect_job["if"], context)) is (action != "closed")
+    assert bool(expression(cleanup_job["if"], context)) is (
+        action in {"closed", "synchronize"} and head_repo == "owner/fixture"
+    )
     assert policy["permissions"] == {"contents": "read"}
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert job["timeout-minutes"] <= 2
-    assert all(step["uses"].startswith("actions/github-script@") for step in job["steps"])
+    assert inspect_job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert inspect_job["timeout-minutes"] <= 2
+    assert all(step["uses"].startswith("actions/github-script@") for step in inspect_job["steps"])
 
 
 def _run_diff_inspection(mode: str, branch: str = "main") -> dict:
