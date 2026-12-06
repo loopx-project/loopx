@@ -46,6 +46,56 @@ def _action_kind(item: dict[str, object]) -> str | None:
     )["review_action_kind"]
 
 
+@pytest.mark.parametrize("signal", [{"mergeability": "CONFLICTING"}, {"merge_state": "DIRTY"}])
+@pytest.mark.parametrize(("decision", "kind"), [
+    ("REVIEW_REQUIRED", "review_pull_request_exact_head"),
+    ("CHANGES_REQUESTED", "rereview_pull_request_exact_head"),
+])
+def test_conflict_keeps_review_action_and_blocks_merge(signal, decision, kind):
+    from loopx.capabilities.pr_review_queue.merge_readiness import build_merge_readiness
+
+    item = _concluded_item(conclusion={"valid": False}, decision=decision) | signal
+    result = materialize_review_execution(item, fresh_audit_exact_heads=set())
+    assert result["review_action_kind"] == kind
+    assert result["review_plan"] and "gh pr diff 1 --patch" in result["evidence_commands"]
+    assert _action_kind(item | {"is_draft": True}) is None
+    readiness = build_merge_readiness(repository="owner/repo", expected_exact_head=f"1@{item['head_oid']}",
+                                     item=item, review_threads={}, source="fixture")
+    assert readiness["ready"] is False
+    assert "merge_state_requires_update" in readiness["blocking_reasons"]
+
+
+@pytest.mark.parametrize(("paths", "overrides", "effort"), [
+    (["docs/guide.md"], {}, "medium"),
+    (["docs/guide.md"], {"changedFiles": 2}, None),
+    (["docs/guide.md"], {"additions": None}, None),
+    (["docs/guide.md"], {"additions": 900}, "xhigh"),
+    (["docs/guide.md", "src/api.ts"], {}, None),
+    (["docs/helper.py"], {}, None),
+    (["docs/SKILL.md"], {}, None),
+    (["CONTRIBUTING.md"], {}, None),
+])
+def test_review_effort_advice_preserves_exact_head_review(paths, overrides, effort):
+    from loopx.pr_review import build_pr_review_packet, render_pr_review_markdown
+
+    row = {
+        "number": 1, "state": "OPEN", "headRefOid": "a" * 40,
+        "changedFiles": len(paths), "files": [{"path": path} for path in paths],
+        "additions": 5, "deletions": 1, **overrides,
+    }
+    packet = build_pr_review_packet(pull_requests=[row], limit=1, source="fixture",
+                                    repository="example/sample", wait_for_ci=False)
+    item = packet["pull_requests"][0]
+    plan = item["review_plan"]
+    assert plan["suggested_reasoning_effort"] == effort
+    assert plan["target"]["head_oid"] == row["headRefOid"]
+    assert item["review_action_kind"] == "review_pull_request_exact_head"
+    assert "validation_matrix" in plan["required_evidence_ids"]
+    assert item["evidence_commands"] and item["review_template"]
+    markdown = render_pr_review_markdown(packet)
+    assert ("suggested starting reasoning effort" in markdown) == bool(effort)
+
+
 @pytest.mark.parametrize("state,draft,reason", [
     ("OPEN", True, "Draft"),
     ("CLOSED", False, "closed"),

@@ -76,6 +76,54 @@ def _read_git(args: list[str], *, cwd: Path) -> bytes:
     ).stdout
 
 
+def _origin_matches_repository(repository: str, cwd: Path) -> bool:
+    remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
+    match = re.fullmatch(
+        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+        r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
+    )
+    return bool(match and match[1].casefold() == repository.casefold())
+
+
+def compare_rebased_review(
+    *, repository: str, head: str, base: str, approval: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Qualify a single-commit rebase using local Git objects from this repository."""
+    old_head = approval["head_oid"]
+    if not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in (head, base, old_head)):
+        return None
+    cwd = Path.cwd()
+    try:
+        if not _origin_matches_repository(repository, cwd):
+            return None
+        # No patch generation, checkout, fetch or execution of PR content.
+        def commit(oid: str) -> tuple[str, str, str]:
+            metadata = _read_git(
+                ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %ct %P", oid, "--"],
+                cwd=cwd,
+            )
+            # Reject root and merge commits, which lack a unique direct parent.
+            tree, committed_at, parent = metadata.decode("ascii").split()
+            return tree, committed_at, parent
+
+        old_tree, old_time, old_parent = commit(old_head)
+        tree, _, parent = commit(head)
+        submitted_at = datetime.fromisoformat(approval["submitted_at"].replace("Z", "+00:00"))
+        if (tree != old_tree or parent != base or parent == old_parent
+                or submitted_at.timestamp() < int(old_time)):
+            return None
+        _read_git(["merge-base", "--is-ancestor", old_parent, parent], cwd=cwd)
+        base_trees = _read_git(["rev-parse", f"{old_parent}^{{tree}}", f"{parent}^{{tree}}"],
+                               cwd=cwd).decode("ascii").splitlines()
+        if len(base_trees) != 2 or base_trees[0] != base_trees[1]:
+            return None
+        return {"prior_head_oid": old_head, "head_oid": head, "prior_base_oid": old_parent,
+                "base_oid": base, "base_tree_oid": base_trees[0], "head_tree_oid": tree,
+                "prior_review_url": approval["url"], "prior_review_id": approval["review_id"]}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def _recover_git_pr_files(
     *, repository: str, snapshot: dict[str, Any], observed: list[dict[str, Any]],
     cwd: Path | None,
@@ -88,12 +136,7 @@ def _recover_git_pr_files(
         return None
     head, base = cast(str, head), cast(str, base)
     try:
-        remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
-        match = re.fullmatch(
-            r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-            r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
-        )
-        if not match or match[1].casefold() != repository.casefold():
+        if not _origin_matches_repository(repository, cwd):
             return None
         for oid in (head, base):
             _read_git(["cat-file", "-e", f"{oid}^{{commit}}"], cwd=cwd)
