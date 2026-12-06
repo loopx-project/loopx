@@ -23,6 +23,7 @@ from loopx.capabilities.agent_turn_recall.runtime import (
     run_configured_agent_turn_recall,
 )
 from loopx.capabilities.agent_turn_recall.core import (
+    MAX_FRESHNESS_ITEMS,
     build_agent_turn_recall_preview,
     build_agent_turn_situation,
     run_agent_turn_recall,
@@ -516,6 +517,18 @@ def test_same_turn_receipt_round_trip_reuses_private_context(tmp_path: Path) -> 
     assert deduplicated["provider_call_count"] == 0
     assert deduplicated["same_turn_receipt_reused"] is True
 
+    # A retry replays the stored guidance but re-projects the diagnostic from
+    # the current packet: `freshness_detail` is excluded from the fingerprint,
+    # so it can legitimately differ between two callers of the same Turn.
+    current = _stale_situation(_stale_decision_warning())
+    reprojected = _deduplicated_payload(
+        loaded or {}, goal_id="goal", agent_id="pilot", situation=current
+    )
+    assert reprojected is not None
+    assert reprojected["context"]["guidance"] == [{"content_summary": "Use the scoped workflow."}]
+    assert reprojected["context"]["situation"] == current
+    assert reprojected["turn_recall_id"] == deduplicated["turn_recall_id"]
+
 
 def test_recall_receipt_identity_includes_goal_and_agent(tmp_path: Path) -> None:
     first = agent_turn_recall_receipt_path(
@@ -602,6 +615,52 @@ def test_configured_turn_recall_injects_content_and_deduplicates(
     assert second["context"] == first["context"]
     assert second["provider_call_count"] == 0
     assert provider.calls == 1
+
+    # A same-Turn retry can be blocked on a different stale decision. The
+    # diagnostic is re-projected from the new packet; identity, guidance and
+    # the stored receipt stay as they were.
+    first_kind = _stale_decision_warning()
+    first_kind["items"][0]["decision_kind"] = "human_reward"
+    blocked = quota_decision()
+    blocked["decision_freshness_warning"] = first_kind
+    initial = run_configured_agent_turn_recall(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal",
+        agent_id="pilot",
+        quota_decision=blocked,
+        turn_instance_id="turn-blocked",
+        observed_at="2026-08-02T10:05:00+00:00",
+        execute=True,
+        provider=provider,
+    )
+    # A blocked turn still records a receipt so its retry cannot call the
+    # provider again.
+    assert initial["status"] == "not_available"
+    assert initial["context"]["situation"]["conflict_state"] == "unresolved"
+    calls_after_initial = provider.calls
+
+    switched = _stale_decision_warning()
+    switched["items"][0]["decision_kind"] = "operator_gate"
+    switched["items"][0]["reason"] = "operator gate changed after the sampled decision"
+    blocked_again = quota_decision()
+    blocked_again["decision_freshness_warning"] = switched
+    retried = run_configured_agent_turn_recall(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal",
+        agent_id="pilot",
+        quota_decision=blocked_again,
+        turn_instance_id="turn-blocked",
+        observed_at="2026-08-02T10:06:00+00:00",
+        execute=True,
+        provider=provider,
+    )
+    assert retried["status"] == "deduplicated"
+    assert retried["provider_call_count"] == 0 and provider.calls == calls_after_initial
+    assert retried["turn_recall_id"] == initial["turn_recall_id"]
+    assert retried["context"]["guidance"] == initial["context"]["guidance"]
+    retried_item = retried["context"]["situation"]["freshness_detail"]["items"][0]
+    assert retried_item["decision_kind"] == "operator_gate"
+    assert "operator gate changed" in retried_item["reason"]
 
 
 def test_checkpoint_transport_failure_preserves_turn_and_recovers(
@@ -745,3 +804,209 @@ def test_expiry_survives_candidate_review_and_activation(tmp_path: Path) -> None
     )
 
     assert active["lifecycle"] == {"state": "active", "expires_at": expires_at}
+
+
+def _stale_decision_warning(*, age_days: float = 21.0) -> dict[str, Any]:
+    """The exact shape `decision_freshness_warning` emits for a stale decision."""
+    return {
+        "source": "run_history",
+        "window_days": 7,
+        "message": (
+            "decision-point rebase required before reusing sampled reward/gate "
+            "state; refresh registry, ACTIVE_GOAL_STATE, quota, policy, and run "
+            "status first"
+        ),
+        "rebase_required_count": 1,
+        "global_rebase_required_count": 2,
+        "global_stale_count": 1,
+        "items": [
+            {
+                "goal_id": "goal",
+                "decision_kind": "human_reward",
+                "freshness_state": "stale_rebase_required",
+                "decision_at": "2026-11-12T02:20:05+00:00",
+                "classification": "human_reward_approved",
+                "age_days": age_days,
+                "newer_event_count_7d": 2,
+                "reason": (
+                    "decision older than freshness window and newer sampled "
+                    "events exist; rebase at decision point"
+                ),
+            }
+        ],
+    }
+
+
+def _stale_situation(
+    warning: dict[str, Any], *, turn: str = "2026-08-02T10:01:00+00:00"
+):
+    decision = quota_decision()
+    decision["decision_freshness_warning"] = warning
+    return build_agent_turn_situation(
+        decision,
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id=turn,
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+
+
+def test_stale_decision_reaches_the_agent_with_actionable_detail() -> None:
+    """A blocked recall must say which decision went stale and what to do next.
+
+    `conflict_state: "unresolved"` alone forces the agent to guess. A human
+    reading `loopx status` gets the decision kind, its age and the reason; the
+    agent drives the turn and needs the same facts to rebase before it reuses
+    stale reward/gate state.
+    """
+    situation = _stale_situation(_stale_decision_warning())
+
+    # The guard still reports a conflict; this change adds detail, it does not
+    # relax the block.
+    assert situation["conflict_state"] == "unresolved"
+
+    detail = situation["freshness_detail"]
+    assert detail["rebase_required_count"] == 1
+    assert detail["window_days"] == 7
+    assert detail["message"].startswith("decision-point rebase required")
+
+    items = detail["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["decision_kind"] == "human_reward"
+    assert item["freshness_state"] == "stale_rebase_required"
+    assert item["decision_at"] == "2026-11-12T02:20:05+00:00"
+    assert item["age_days"] == 21.0
+    assert item["newer_event_count_7d"] == 2
+    assert "rebase at decision point" in item["reason"]
+
+
+def test_freshness_detail_is_absent_when_nothing_is_stale() -> None:
+    """No warning means no detail; the situation must not grow a null field."""
+    situation = build_agent_turn_situation(
+        quota_decision(),
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id="2026-08-02T10:01:00+00:00",
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+    assert situation["conflict_state"] == "clear"
+    assert "freshness_detail" not in situation
+
+
+def test_wall_clock_age_does_not_break_same_turn_deduplication() -> None:
+    """`age_days` drifts every minute; the recall id must not drift with it.
+
+    Otherwise a blocked turn never deduplicates: each retry would look like new
+    work, rewrite the receipt and hand `reward_memory` a new revision ref.
+    """
+    first = _stale_situation(_stale_decision_warning(age_days=21.0))
+    drift = _stale_situation(_stale_decision_warning(age_days=21.01))
+    later = _stale_situation(
+        _stale_decision_warning(age_days=21.01), turn="2026-08-02T10:04:00+00:00"
+    )
+
+    assert first["freshness_detail"]["items"][0]["age_days"] == 21.0
+    assert drift["freshness_detail"]["items"][0]["age_days"] == 21.01
+    assert first["situation_fingerprint"] == drift["situation_fingerprint"]
+    assert first["turn_recall_id"] == drift["turn_recall_id"]
+    # A real material change still moves the recall id.
+    assert first["situation_fingerprint"] == later["situation_fingerprint"]
+    assert first["turn_recall_id"] != later["turn_recall_id"]
+    # Blocking itself stays part of the fingerprint.
+    clear = build_agent_turn_situation(
+        quota_decision(),
+        goal_id="goal",
+        agent_id="pilot",
+        turn_instance_id="2026-08-02T10:01:00+00:00",
+        workspace_ref="workspace:example",
+        project_ref="github:example/repo",
+    )
+    assert first["situation_fingerprint"] != clear["situation_fingerprint"]
+
+
+def test_freshness_detail_rejects_untyped_and_unsafe_fields() -> None:
+    """`--quota-decision-json` is caller data, so the projection validates it."""
+    warning = {
+        "rebase_required_count": 1,
+        "window_days": 7,
+        "message": "rebase before reuse; see /Users/someone/private/notes.md",
+        "items": [
+            {
+                "decision_kind": "/Users/someone/private/decision.json",
+                "freshness_state": "whatever",
+                "decision_at": "/Users/someone/private/time",
+                "age_days": {"nested": "dict"},
+                "newer_event_count_7d": True,
+                "reason": "token ghp_exampleexampleexampleexample1234 should not leak",
+            },
+            "not-a-mapping",
+            {
+                "decision_kind": "operator_gate",
+                "freshness_state": "rebase_required",
+                "decision_at": "2026-11-12T02:20:05Z",
+                "age_days": 10**400,
+                "newer_event_count_7d": 1.5,
+                "reason": "rebase at decision point",
+            },
+        ],
+    }
+
+    detail = _stale_situation(warning)["freshness_detail"]
+
+    # Nothing unsafe survives, and nothing invalid is invented.
+    assert "message" not in detail
+    assert len(detail["items"]) == 1
+    item = detail["items"][0]
+    assert item["decision_kind"] == "operator_gate"
+    assert item["freshness_state"] == "rebase_required"
+    assert item["decision_at"] == "2026-11-12T02:20:05+00:00"
+    assert "age_days" not in item
+    assert "newer_event_count_7d" not in item
+    assert item["reason"] == "rebase at decision point"
+
+
+def test_minimal_warning_omits_absent_keys() -> None:
+    """A sparse warning must not be padded with `null` rows."""
+    detail = _stale_situation({"rebase_required_count": 1})["freshness_detail"]
+    assert detail == {"rebase_required_count": 1}
+
+
+def test_freshness_detail_is_bounded_and_public_safe() -> None:
+    """The detail reaches a model prompt, so it stays small and scrubbed."""
+    warning = _stale_decision_warning()
+    item = {
+        "decision_kind": "human_reward",
+        "freshness_state": "stale_rebase_required",
+        "decision_at": "2026-11-12T02:20:05+00:00",
+        "age_days": 21.0,
+        "newer_event_count_7d": 2,
+        "reason": "y" * 4000,
+        "unrelated_private_field": "must not be forwarded",
+    }
+    warning["items"] = [dict(item) for _ in range(12)]
+    warning["items"][0]["decision_kind"] = "z" * 70000
+
+    situation = _stale_situation(warning)
+
+    detail = situation["freshness_detail"]
+    assert len(detail["items"]) <= MAX_FRESHNESS_ITEMS == 3
+    allowed = {
+        "decision_kind",
+        "freshness_state",
+        "decision_at",
+        "age_days",
+        "newer_event_count_7d",
+        "reason",
+    }
+    for compact in detail["items"]:
+        assert set(compact) <= allowed
+        assert len(compact["reason"]) <= 320
+        if "decision_kind" in compact:
+            assert len(compact["decision_kind"]) <= 80
+    # The oversized tag was dropped instead of reaching the prompt.
+    assert "decision_kind" not in detail["items"][0]
+    encoded = json.dumps(situation, ensure_ascii=False).encode("utf-8")
+    assert len(encoded) < 64 * 1024
