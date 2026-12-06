@@ -11,10 +11,10 @@ import type {
 } from '../api';
 import {
   ActionError,
-  applyCoreAction,
   cancelCoreAction,
   deferCoreAction,
   deriveCoreActionActions,
+  executeCoreActionProposal,
   regenerateCoreAction,
   rejectCoreAction,
   sanitizeProposalParameters,
@@ -181,7 +181,10 @@ export interface CoreActionProposalCardProps {
   onDismiss?: (proposalId: string) => Promise<unknown> | void;
 }
 
-function coreActionLabel(action: CoreActionCardAction): string {
+function coreActionLabel(
+  action: CoreActionCardAction,
+  state: { isStale: boolean; isGated: boolean; status: string },
+): string {
   switch (action) {
     case 'apply':
       return t('loopx.coreAction.apply');
@@ -192,16 +195,25 @@ function coreActionLabel(action: CoreActionCardAction): string {
     case 'cancel':
       return t('loopx.coreAction.cancel');
     case 'regenerate':
-      return t('loopx.coreAction.regenerate');
+      if (state.isGated) return t('loopx.coreAction.recheck');
+      if (state.status === 'failed') return t('loopx.coreAction.retryApply');
+      return t('loopx.coreAction.apply');
     case 'dismiss':
       return t('loopx.coreAction.dismiss');
   }
 }
 
+const INTERNAL_DRY_RUN_EVIDENCE_RE = /^Canonical LoopX .*dry-run validated/i;
+
+function visibleCoreActionEvidence(evidence: string[]): string[] {
+  return evidence.filter((line) => !INTERNAL_DRY_RUN_EVIDENCE_RE.test(line.trim()));
+}
+
 /**
  * Reusable approval card for all 15 Core TypedActions (`StewardInlineCards` + `GoalDetails`).
  * Drives visible actions strictly from Core's real state machine & `availableTransitions`,
- * handling HTTP 409 stale (regenerate / local dismiss) and HTTP 409 protected_action (gate refresh).
+ * completing reviewed stale/drifted actions in one click via refresh + safety check + apply,
+ * while stopping safely on gates or changed intent.
  */
 export function CoreActionProposalCard({
   proposal,
@@ -214,11 +226,13 @@ export function CoreActionProposalCard({
   const [current, setCurrent] = useState<CoreActionProposal>(proposal);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(proposal.error);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     setCurrent(proposal);
     setError(proposal.error);
+    setReviewNotice(null);
     setDismissed(false);
   }, [
     proposal.proposalId,
@@ -243,10 +257,12 @@ export function CoreActionProposalCard({
   const allowedActions = deriveCoreActionActions(current);
   const tone = coreActionBadgeTone(current.actionKind);
   const paramEntries = summarizeProposalParams(current.parameters);
+  const evidenceLines = visibleCoreActionEvidence(current.evidence);
 
   const run = async (action: CoreActionCardAction) => {
     setBusy(action);
     setError(null);
+    setReviewNotice(null);
     try {
       if (action === 'dismiss') {
         await onDismiss?.(current.proposalId);
@@ -255,8 +271,16 @@ export function CoreActionProposalCard({
         return;
       }
       let next: CoreActionProposal;
-      if (action === 'apply') {
-        next = await applyCoreAction(token, current.proposalId);
+      if (action === 'apply' || (action === 'regenerate' && !isGated)) {
+        const result = await executeCoreActionProposal(token, current);
+        next = result.proposal;
+        if (result.outcome === 'needs_review') {
+          if (result.reason === 'changed') {
+            setReviewNotice(t('loopx.coreAction.changedReviewNotice'));
+          } else if (result.reason === 'failed' && result.proposal.error) {
+            setError(result.proposal.error);
+          }
+        }
       } else if (action === 'reject') {
         next = await rejectCoreAction(token, current.proposalId);
       } else if (action === 'defer') {
@@ -264,6 +288,7 @@ export function CoreActionProposalCard({
       } else if (action === 'cancel') {
         next = await cancelCoreAction(token, current.proposalId);
       } else {
+        // Gated proposals only recheck readiness; never auto-apply across a gate.
         next = await regenerateCoreAction(token, current.proposalId);
       }
       setCurrent(next);
@@ -278,7 +303,7 @@ export function CoreActionProposalCard({
         };
         setCurrent(staleProposal);
         onProposalUpdated?.(staleProposal);
-        setError(t('loopx.coreAction.staleNotice'));
+        setReviewNotice(t('loopx.coreAction.changedReviewNotice'));
       } else if (err instanceof ActionError && err.isGated) {
         const mergedGate = err.gate ?? err.proposal?.gate ?? current.gate;
         const gatedProposal: CoreActionProposal = err.proposal
@@ -342,9 +367,9 @@ export function CoreActionProposalCard({
         </dl>
       )}
 
-      {current.evidence.length > 0 && (
+      {evidenceLines.length > 0 && (
         <ul className="steward-card-list" aria-label={t('loopx.coreAction.evidenceTitle')}>
-          {current.evidence.map((line, idx) => (
+          {evidenceLines.map((line, idx) => (
             <li key={`${current.proposalId}-ev-${idx}`}>{line}</li>
           ))}
         </ul>
@@ -365,13 +390,13 @@ export function CoreActionProposalCard({
         </p>
       ) : null}
 
-      {isStale && (
+      {reviewNotice && (
         <p className="steward-card-stale-notice" role="status">
-          {t('loopx.coreAction.staleNotice')}
+          {reviewNotice}
         </p>
       )}
 
-      {error && !isStale && (
+      {error && (
         <p className="steward-card-err" role="alert">
           {error}
         </p>
@@ -387,7 +412,7 @@ export function CoreActionProposalCard({
             disabled={busy !== null}
             onClick={() => void run(action)}
           >
-            {coreActionLabel(action)}
+            {busy === action ? t('common.loading') : coreActionLabel(action, { isStale, isGated, status: current.status })}
           </button>
         ))}
         {current.goalId && onOpenGoal && (
