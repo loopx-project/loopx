@@ -706,13 +706,10 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
         indexes.append((runtime_index, None, "runtime_release_ledger"))
     if goals_exists:
         index_glob = f"{goal_id}/runs/index.jsonl" if goal_id else "*/runs/index.jsonl"
-        try:
-            indexes.extend(
-                (path, path.parent.parent.name, "goal_run_history_legacy")
-                for path in goals_dir.glob(index_glob)
-            )
-        except OSError:
-            pass
+        indexes.extend(
+            (path, path.parent.parent.name, "goal_run_history_legacy")
+            for path in goals_dir.glob(index_glob)
+        )
     for index_path, current_goal_id, source in indexes:
         try:
             lines = index_path.read_text(encoding="utf-8").split("\n")

@@ -813,3 +813,17 @@ def test_doctor_and_skill_readback_helpers_survive_unreadable_targets(tmp_path: 
             }
         finally:
             locked_target.chmod(restore_mode)
+
+    nested_parent = tmp_path / "nested"
+    nested_skill = nested_parent / "skill"
+    nested_skill.mkdir(parents=True)
+    (nested_skill / "SKILL.md").write_text("required phrase\n", encoding="utf-8")
+    nested_parent.chmod(0o000)
+    try:
+        assert skill_install_readback.hash_skill_tree(nested_skill) == {
+            "available": False,
+            "sha256": None,
+            "file_count": 0,
+        }
+    finally:
+        nested_parent.chmod(0o700)
