@@ -8,17 +8,23 @@ import { launchEnvironment, workbench } from '../../loopx/control_plane/runtime/
 test('a new daemon does not inherit its enclosing Workbench identity or relay authority', () => {
   const before = { ...process.env };
   try {
-    Object.assign(process.env, { LOOCHAT_TOKEN: 'ambient', LOOCHAT_TOOLS_KEY: 'ambient-tools',
-      CALLI_TOKEN: 'legacy', RAH_SOCKET: 'legacy.sock', LOOCHAT_HUB_URL: 'https://relay.invalid',
-      LOOCHAT_HUB_TOKEN: 'relay-secret', LOOCHAT_AGENTS_JSON: 'ambient-agents' });
-    const env = launchEnvironment({ LOOCHAT_TOKEN: 'explicit', LOOCHAT_LOOPX_CORE_URL: 'http://localhost:9876' }, '/tmp/sample-state', '/tmp/sample-app');
-    assert.equal(env.LOOCHAT_TOKEN, 'explicit');
-    assert.equal(env.LOOCHAT_LOOPX_CORE_URL, 'http://localhost:9876');
-    for (const name of ['LOOCHAT_TOOLS_KEY', 'CALLI_TOKEN', 'RAH_SOCKET', 'LOOCHAT_HUB_URL', 'LOOCHAT_HUB_TOKEN', 'LOOCHAT_AGENTS_JSON']) assert.equal(env[name], undefined);
-    assert.equal(env.LOOCHAT_SOCKET, '/tmp/sample-state/daemon.sock');
-    assert.equal(env.LOOCHAT_LIFECYCLE_SOCKET, '/tmp/sample-state/lifecycle.sock');
-    const relative = launchEnvironment({ LOOCHAT_DATA_DIR: './existing-data' }, '/tmp/sample-state', '/tmp/sample-app');
-    assert.equal(relative.LOOCHAT_DATA_DIR, '/tmp/sample-app/packages/daemon/existing-data');
+    Object.assign(process.env, {
+      LOOPX_WORKBENCH_TOKEN: 'ambient', LOOPX_WORKBENCH_TOOLS_KEY: 'ambient-tools',
+      LOOCHAT_TOKEN: 'legacy-loochat', LOOCHAT_TOOLS_KEY: 'legacy-tools',
+      CALLI_TOKEN: 'legacy', RAH_SOCKET: 'legacy.sock',
+      LOOPX_WORKBENCH_HUB_URL: 'https://relay.invalid', LOOPX_WORKBENCH_HUB_TOKEN: 'relay-secret',
+      LOOPX_WORKBENCH_AGENTS_JSON: 'ambient-agents',
+    });
+    const env = launchEnvironment({ LOOPX_WORKBENCH_TOKEN: 'explicit', LOOPX_WORKBENCH_LOOPX_CORE_URL: 'http://localhost:9876' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(env.LOOPX_WORKBENCH_TOKEN, 'explicit');
+    assert.equal(env.LOOPX_WORKBENCH_LOOPX_CORE_URL, 'http://localhost:9876');
+    for (const name of ['LOOPX_WORKBENCH_TOOLS_KEY', 'LOOCHAT_TOKEN', 'LOOCHAT_TOOLS_KEY', 'CALLI_TOKEN', 'RAH_SOCKET', 'LOOPX_WORKBENCH_HUB_URL', 'LOOPX_WORKBENCH_HUB_TOKEN', 'LOOPX_WORKBENCH_AGENTS_JSON']) assert.equal(env[name], undefined);
+    assert.equal(env.LOOPX_WORKBENCH_SOCKET, '/tmp/sample-state/daemon.sock');
+    assert.equal(env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET, '/tmp/sample-state/lifecycle.sock');
+    const relative = launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: './existing-data' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(relative.LOOPX_WORKBENCH_DATA_DIR, '/tmp/sample-app/packages/daemon/existing-data');
+    const legacyRelative = launchEnvironment({ LOOCHAT_DATA_DIR: './legacy-data' }, '/tmp/sample-state', '/tmp/sample-app');
+    assert.equal(legacyRelative.LOOPX_WORKBENCH_DATA_DIR, '/tmp/sample-app/packages/daemon/legacy-data');
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key];
     Object.assign(process.env, before);
@@ -43,5 +49,5 @@ test('old PID records cannot authorize a signal; absent status and stop preserve
 
 test('launch rejects overlong Unix socket paths before they can be silently truncated', () => {
   assert.throws(() => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'), /socket path is too long/);
-  assert.throws(() => launchEnvironment({ LOOCHAT_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
+  assert.throws(() => launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
 });

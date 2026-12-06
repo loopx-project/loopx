@@ -10,7 +10,7 @@ try {
   const saved = JSON.parse(readFileSync(join(state, 'launch.json'), 'utf8'));
   const launch = await prepareLaunch(state, { action: 'start', sourceRoot: '', appDir: saved.appDir,
     envFile: saved.envFile, port: saved.port });
-  if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOCHAT_DATA_DIR!, 'coordination/calli.sock')))
+  if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOPX_WORKBENCH_DATA_DIR!, 'coordination/calli.sock')))
     throw new Error('Another daemon already uses this state; no process was stopped.');
   const fd = openSync(join(state, 'daemon.log'), 'a', 0o600);
   const child = spawn(process.execPath, [launch.entry], { cwd: join(launch.app, 'packages/daemon'),

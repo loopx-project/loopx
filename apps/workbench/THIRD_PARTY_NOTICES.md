@@ -35,13 +35,13 @@ inline/resumable login at `c9802662b5219395b14e65ba30dfff21230df91b`).
 
 Quote-paste handling is adapted from Calli `b456a10716221f06baee5d62a02f87dd626df460`;
 quoted side-chat model selection from `80eb16edbd3e2cc3e2a3c887a2560fe39b6ab209`,
-including the current local SideChat preference/catalog refinements. Existing Loochat
+including the current local SideChat preference/catalog refinements. Existing LoopX Workbench
 message-draft protections and machine-scoped provenance are retained.
 
 Antigravity model-family/effort selection and legacy preference compatibility are adapted from
 Calli `d89d2656d707ba9b152178be4343f9112fd87c72`; the ACP conversation transport and
 its protocol fixtures from `96f3dade4c603778d48a494f53753b888b5e1c26`. The port retains
-Loochat's typed login recovery and prompt-submission lifecycle.
+LoopX Workbench's typed login recovery and prompt-submission lifecycle.
 
 Collaboration mail batching and progress semantics are adapted from Calli
 `edf2708` and `2ee2853`; member composer controls from `26ad76d`; the shared
@@ -64,7 +64,7 @@ cache skeleton, floating side-card/note scoping, and Liquid Glass chrome are
 adapted from Calli (`cb2b6d6..68cffdb`, including `8aa0b7e`, `0a0f65c`,
 `3ceb7c0`, `66ef16e`, `e081081`, `a0df5bb`, `a6ae44f`, `78213cf`, `68f558d`,
 `4a64ae9`, `8c8e66f`, `438b490`, `af054cf`, `7496298`, `f9cef93`, `5fddb74`,
-`dc49405`, `68cffdb`). LoopX keeps its `loochat` protocol/CLI naming, Control
+`dc49405`, `68cffdb`). LoopX keeps its `loopx-context` protocol/CLI naming, Control
 Plane Steward/Goal workflows, and Composer draft-ownership semantics.
 
 MIT License

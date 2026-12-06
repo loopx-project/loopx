@@ -225,11 +225,11 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
     token = "test-only-with-core-secret"
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     (state / ".env").write_text(
-        f"LOOCHAT_HOST=127.0.0.1\nLOOCHAT_TOKEN={token}\nCALLI_AGENTS_JSON={agents}\nLOOCHAT_AUTO_JOIN=off\n"
-        f"LOOCHAT_WORKDIRS={project}\n"
-        "LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n"
-        "LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n"
-        "LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n",
+        f"LOOPX_WORKBENCH_HOST=127.0.0.1\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\nLOOPX_WORKBENCH_AUTO_JOIN=off\n"
+        f"LOOPX_WORKBENCH_WORKDIRS={project}\n"
+        "LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n",
         encoding="utf-8",
     )
     env = {"HOME": str(home)}
@@ -246,7 +246,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         module = child_argv.index("-m")
         assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
-        # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
+        # Managed Core receives LOOPX_WORKBENCH_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
         from loopx.chat_actions import goal_workspace_ref
         proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
         proj_payload = json.loads(proj_raw.decode("utf-8"))
@@ -471,12 +471,12 @@ def test_native_autostart_recovery_and_disable(workbench_tmp_path):
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     token = 'native-test-only-secret'
     (state / '.env').write_text(
-        f'HOME={home}\nLOOCHAT_TOKEN={token}\nLOOCHAT_AGENTS_JSON={agents}\n'
-        f'LOOCHAT_WORKDIRS={tmp_path}\nLOOCHAT_HOST=127.0.0.1\n'
-        'LOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOCHAT_AUTO_JOIN=off\n'
-        'LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n'
-        'LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n'
-        'LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n', encoding='utf-8')
+        f'HOME={home}\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\n'
+        f'LOOPX_WORKBENCH_WORKDIRS={tmp_path}\nLOOPX_WORKBENCH_HOST=127.0.0.1\n'
+        'LOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n', encoding='utf-8')
     native_file = None
     try:
         # Idle detached start migrates to supervision and retains the conversation.
