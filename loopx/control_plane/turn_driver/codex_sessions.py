@@ -336,14 +336,17 @@ def _store_codex_cli_session(
         )
 
 
-def adopt_codex_session_candidate(
+def adopt_native_session_candidate(
     runtime_root: Path,
     candidate: Mapping[str, Any],
     goal_admission: FirstPartyHostGoalAdmission | None,
+    *,
+    host: str = "codex-cli",
 ) -> bool:
     """Adopt a validated candidate if the original binding is still current."""
     lineage = candidate["lineage"]
     scope = candidate["session_scope"]
+    session_file = builtin_native_session_file(host)
     previous = candidate["previous_binding"]
     identity = (
         candidate["session_id"],
@@ -354,17 +357,17 @@ def adopt_codex_session_candidate(
     def commit() -> bool:
         try:
             _store_codex_cli_session(
-                runtime_root, lineage=lineage, session_scope=scope,
-                session_id=identity[0], goal_ref=identity[1],
+                runtime_root, lineage=lineage, session_scope=scope, session_file=session_file,
+                host=host, session_id=identity[0], goal_ref=identity[1],
                 session_profile_digest=identity[2], expected_document=previous,
             )
         except _SessionBindingChanged:
             current = _read_codex_cli_session_document(
-                runtime_root, lineage=lineage, session_scope=scope,
+                runtime_root, lineage=lineage, session_scope=scope, session_file=session_file,
             )
             # A lost reply after successful adoption is safe to read back.
             # A different writer wins without letting this Turn overwrite it.
-            binding = _session_document_value(current, lineage=lineage, session_scope=scope)
+            binding = _session_document_value(current, lineage=lineage, session_scope=scope, host=host)
             return binding is not None and (
                 binding["session_id"], binding.get("goal_ref"), binding.get("session_profile_digest"),
             ) == identity
