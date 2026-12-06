@@ -20,6 +20,7 @@ MONITOR_SEMANTIC_CONFIG_FIELDS: tuple[str, ...] = (
     "status",
     "done",
     "archive_state",
+    "target_key",
     "cadence",
     "watch_only",
     "expires_at",
@@ -79,6 +80,8 @@ def monitor_semantic_config_digest(todo: Mapping[str, object]) -> str:
             payload[field] = str(value or "active").strip().lower()
         elif field == "watch_only":
             payload[field] = _normalize_optional_bool(value)
+        elif field == "target_key":
+            payload[field] = value.strip() or None if isinstance(value, str) else value
         else:
             payload[field] = value
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")

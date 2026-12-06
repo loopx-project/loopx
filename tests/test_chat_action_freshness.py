@@ -317,3 +317,68 @@ def test_no_change_monitor_poll_preserves_pending_edit_and_recoverable_stale_fen
     assert regenerated["regenerated_from"] == proposal_id
     applied_after_regen = service.apply(str(regenerated["proposal_id"]))
     assert applied_after_regen["proposal"]["status"] == "applied"
+
+
+def test_monitor_update_marks_stale_when_unobserved_monitor_target_key_changes(tmp_path: Path) -> None:
+    """Replacing target_key on an unobserved monitor supersedes pending edits for the old target."""
+    registry, runtime = _setup_goal(tmp_path)
+    created = add_goal_todo(
+        registry_path=registry,
+        goal_id="steward-hygiene-goal",
+        role="agent",
+        text="Monitor stale open PRs",
+        task_class="continuous_monitor",
+        claimed_by="steward",
+        monitor_metadata={
+            "target_key": "open-prs-v1",
+            "cadence": "30m",
+            "watch_only": True,
+        },
+    )
+    todo_id = str(created["todo_id"])
+
+    store = ChatActionStore(tmp_path / "actions")
+    service = ChatActionService(
+        store=store, registry_path=registry, runtime_root_override=runtime
+    )
+    proposal = service.preview(
+        {
+            "action_kind": "monitor.update",
+            "summary": "Change monitor cadence",
+            "idempotency_key": "monitor-edit-target-key-1",
+            "context": {"kind": "manager", "goal_id": "steward-hygiene-goal"},
+            "normalized_parameters": {
+                "goal_id": "steward-hygiene-goal",
+                "todo_id": todo_id,
+                "agent_id": "steward",
+                "operation": "edit",
+                "cadence": "15m",
+            },
+        }
+    )
+    proposal_id = str(proposal["proposal_id"])
+    before = service.load(proposal_id)
+    assert before is not None and before["status"] == "preview_ready"
+
+    # Update ONLY target_key on the unobserved monitor through canonical Todo mutation.
+    update_goal_todo(
+        registry_path=registry,
+        goal_id="steward-hygiene-goal",
+        role="agent",
+        todo_id=todo_id,
+        monitor_metadata={"target_key": "open-prs-v2"},
+        agent_id="steward",
+    )
+
+    after = service.load(proposal_id)
+    assert after is not None
+    assert after["status"] == "stale"
+    assert isinstance(after["stale"], dict)
+    assert after["stale"]["reason"] == "target_todo_updated"
+    assert after["stale"]["superseded_by"] == "monitor_config_changed"
+    assert after["stale"]["todo_id"] == todo_id
+    assert service.list_proposals(goal_id="steward-hygiene-goal", context_kind=None, status="preview_ready") == []
+
+    apply_res = service.apply(proposal_id)
+    assert apply_res["proposal"]["status"] == "stale"
+    assert apply_res["proposal"]["stale"]["reason"] == "target_todo_updated"
