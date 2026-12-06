@@ -28,12 +28,14 @@ authorized: a diff read, green CI, or pull-request metadata is not a substitute.
    surface.
 2. Apply `completion_gate` literally, and re-read the remote head immediately
    before the decision.
-3. For this repository, run `python3 scripts/check_rfc_bilingual.py --base
-   origin/main --head HEAD` from the exact reviewed checkout before merge;
-   substitute the PR's actual target branch and verify local HEAD matches the
-   remote reviewed head. The source-checkout `loopx canary premerge` includes
-   the same direct blocking check. A failed check holds merge regardless of CI
-   waiting or authorized admin bypass. Working-tree changes cannot satisfy it.
+3. For this repository, resolve and verify `PR_BASE_REF` against the current
+   PR's actual target branch, verify local `HEAD` matches the remote reviewed
+   head, and run
+   `: "${PR_BASE_REF:?set the verified PR target ref}" && uv run --extra test python scripts/check_rfc_bilingual.py --base "$PR_BASE_REF" --head HEAD`
+   from that exact reviewed checkout before merge. The source-checkout
+   `loopx canary premerge` includes the same direct blocking check. A failed
+   check holds merge regardless of CI waiting or authorized admin bypass.
+   Working-tree changes cannot satisfy it.
 4. Record the readiness result immediately before merge: run `loopx --format
    json pr-review --repo OWNER/REPO --check-merge-readiness NUMBER@HEAD_OID`.
    Normal merge requires `ready=true` and `admin_bypass_required=false`.
@@ -135,8 +137,9 @@ The existing benchmark exceptions retain these boundaries:
   scoring, task semantics, leaderboard/submission behavior, permission boundaries
   or launch jobs.
 
-Before any non-trivial self-merge, run
-`uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
+Before any non-trivial self-merge, resolve and verify `PR_BASE_REF` against the
+current PR's actual target branch and run
+`: "${PR_BASE_REF:?set the verified PR target ref}" && uv run --extra test loopx canary premerge --from-git-diff --git-diff-base "$PR_BASE_REF"`
 or equivalent risk-based validation. The PR comment names changed surfaces,
 checks, failures/skips, manual holds and why coverage is sufficient. One
 hand-picked smoke is insufficient for runtime, quota/status, scheduler, todo,
@@ -155,6 +158,13 @@ continue the next safe project batch.
   boundary, permission, benchmark validity, or installed-user risk.
 - **Design judgment:** reusable contract or ad hoc patch, and the cleaner
   general alternative when one exists.
+- **Bounded future-facing refactoring & adversarial check:** report `applied`,
+  `deferred`, or `unnecessary` with the concrete boundary considered —
+  explicitly checking (a) what duplicate authority or redundant layer can be
+  deleted without breaking callers or contracts ("delete half without breaking
+  anything" lens), (b) whether the diff's implicit invariants were
+  boundary-proven or tested for counterexamples, and (c) whether repaired bugs
+  are locked in by property/mutation tests rather than one-off examples.
 
 Findings still lead. This layer decides whether a broad change should be split,
 held, self-merged with owner authorization, or followed by a focused cleanup.
@@ -165,6 +175,9 @@ Use the narrowest meaningful validation, but do not skip it:
 
 - a syntax or compile check for each changed language;
 - the capability-owned smoke or test suite for each changed surface;
+- for bug fixes or contract hardening, a property, parameterized boundary, or
+  mutation test (with retained minimal counterexample) that fails if the fix is
+  reverted or inverted;
 - a CLI or schema smoke when a command, packet, or schema changed;
 - diff hygiene: `git diff --check <base>...HEAD` or the local equivalent;
 - a public and private boundary scan when public docs, fixtures, evidence, or
