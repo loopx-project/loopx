@@ -19,6 +19,21 @@ DEFAULT_DEMO_GOAL_ID = "demo-goal"
 DEFAULT_DEMO_OBJECTIVE = "Keep this demo goal organized and verifiable."
 DEFAULT_DEMO_USER_TODO = "Decide whether this demo goal is worth wiring into a real project."
 DEFAULT_DEMO_AGENT_TODO = "Run one read-only project map before making any code changes."
+_LEGACY_DASHBOARD_CANDIDATES: tuple[str, ...] = (
+    "deprecated/dashboard",
+    "apps/presentation/dashboard",
+)
+
+
+def _legacy_dashboard_relpath(repo_root: Path | None = None) -> str:
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
+    for candidate in _LEGACY_DASHBOARD_CANDIDATES:
+        if (root / candidate / "package.json").is_file():
+            return candidate
+    for candidate in _LEGACY_DASHBOARD_CANDIDATES:
+        if (root / candidate).is_dir():
+            return candidate
+    return _LEGACY_DASHBOARD_CANDIDATES[-1]
 
 
 def _first_queue_item(status_payload: dict[str, Any], goal_id: str) -> dict[str, Any] | None:
@@ -160,7 +175,7 @@ def run_demo(
         ],
         "canonical_dashboard_status_url": "http://127.0.0.1:8766/status.json",
         "dashboard_app_commands": [
-            "cd ~/loopx/apps/presentation/dashboard",
+            f"cd ~/loopx/{_legacy_dashboard_relpath()}",
             "npm install",
             "npm run dev",
         ],
