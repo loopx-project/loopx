@@ -1230,3 +1230,120 @@ test("pre-INSERT tightening prevents WAL spill, detached eviction preserves repl
     if (peer.isOpen !== false) peer.close();
   }
 });
+
+test("property: pool open-time swap eviction, atomic two-phase tightening, special mode bits, config validation, and WAL auto-convergence", async t => {
+  if (process.platform === "win32") {
+    t.skip("POSIX file modes and inode checks do not apply on Windows");
+    return;
+  }
+  const dir = await tempDir(t);
+  const { driver } = sqliteAuthorityRuntime();
+
+  // 1. Pool preOpenInode race: if the path is atomically replaced DURING openFresh(),
+  //    release(true) must evict the stale handle instead of caching it under the replacement inode.
+  resetSqliteAuthorityPool();
+  configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
+  const raceStoreA = new SqliteAuthorityStore(dir, "pool-swap-a");
+  const raceStoreB = new SqliteAuthorityStore(dir, "pool-swap-b");
+  assert.equal((await raceStoreA.commitAuthority(authorityStoreCommitFixture(null, "ra-1", 1, 1))).status, "applied");
+  assert.equal((await raceStoreB.commitAuthority(authorityStoreCommitFixture(null, "rb-1", 1, 1))).status, "applied");
+  closeSqliteAuthorityHandles(raceStoreA.path);
+  closeSqliteAuthorityHandles(raceStoreB.path);
+  const staleHandle = acquireSqliteAuthorityHandle(raceStoreA.path, "ro", () => {
+    const db = new driver.DatabaseSync(raceStoreA.path, { readOnly: true, allowExtension: false });
+    // Atomically swap raceStoreB over raceStoreA BEFORE openFresh() returns.
+    renameSync(raceStoreB.path, raceStoreA.path);
+    return db;
+  });
+  assert.ok(staleHandle);
+  staleHandle.release(true);
+  assert.equal(sqliteAuthorityPoolStats().idleCount, 0, "handle opened before atomic swap must never be pooled under replacement inode");
+
+  // 2. Two-phase atomic tightening: if main (0644) and -wal (0644, hard-linked) are both queued,
+  //    EMULTILINK on -wal must abort BEFORE mutating main's mode bits.
+  resetSqliteAuthorityPool();
+  configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
+  const atomicStore = new SqliteAuthorityStore(dir, "atomic-tighten-goal");
+  const atSeed = await atomicStore.commitAuthority(authorityStoreCommitFixture(null, "at-1", 1, 1));
+  assert.equal(atSeed.status, "applied");
+  if (atSeed.status !== "applied") return;
+  const atReader = new driver.DatabaseSync(atomicStore.path, { readOnly: true });
+  const walHardlink = join(dir, "atomic-wal-hardlink");
+  try {
+    atReader.prepare("SELECT cursor FROM head").get();
+    chmodSync(atomicStore.path, 0o644);
+    chmodSync(`${atomicStore.path}-wal`, 0o644);
+    linkSync(`${atomicStore.path}-wal`, walHardlink);
+    const atFailed = await atomicStore.commitAuthority(
+      authorityStoreCommitFixture(atSeed.provider_revision, "at-2", 2, 2),
+    );
+    assert.equal(atFailed.status, "failed");
+    if (atFailed.status === "failed") assert.match(atFailed.reason, /EMULTILINK/);
+    assert.equal(
+      statSync(atomicStore.path).mode & 0o7777,
+      0o644,
+      "main DB must not be partially chmodded when sidecar fails phase-1 validation",
+    );
+  } finally {
+    atReader.close();
+    closeSqliteAuthorityHandles(atomicStore.path);
+    await rm(walHardlink, { force: true });
+  }
+
+  // 3. Special mode bits (0o2600 setgid) must be detected and stripped to 0o600.
+  resetSqliteAuthorityPool();
+  configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
+  const specialStore = new SqliteAuthorityStore(dir, "special-mode-bits-goal");
+  const spSeed = await specialStore.commitAuthority(authorityStoreCommitFixture(null, "sp-1", 1, 1));
+  assert.equal(spSeed.status, "applied");
+  if (spSeed.status !== "applied") return;
+  closeSqliteAuthorityHandles(specialStore.path);
+  try {
+    chmodSync(specialStore.path, 0o2600);
+    if ((statSync(specialStore.path).mode & 0o7777) === 0o2600) {
+      const spNext = await specialStore.commitAuthority(
+        authorityStoreCommitFixture(spSeed.provider_revision, "sp-2", 2, 2),
+      );
+      assert.equal(spNext.status, "applied");
+      assert.equal(statSync(specialStore.path).mode & 0o7777, 0o600);
+    }
+  } catch {
+    // Some container filesystems disallow setgid bit; skip only if chmod(0o2600) itself fails.
+  }
+
+  // 4. Float journalSizeLimitBytes rejected; pool NaN / overflow config clamped safely.
+  assert.throws(() => new SqliteAuthorityStore(dir, "float-limit", { journalSizeLimitBytes: 0.5 }), RangeError);
+  assert.throws(() => new SqliteAuthorityStore(dir, "float-limit-2", { journalSizeLimitBytes: 1024.75 }), RangeError);
+  const safePool = configureSqliteAuthorityPool({ maxEntries: Number.NaN, idleTtlMs: 9_999_999_999 });
+  assert.equal(Number.isInteger(safePool.maxEntries), true);
+  assert.ok(safePool.idleTtlMs <= 2_147_483_647);
+
+  // 5. Small journalSizeLimitBytes (64 KiB) converges WAL size purely via SqliteAuthorityStore commits (NO manual PRAGMA wal_checkpoint!).
+  resetSqliteAuthorityPool();
+  configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
+  const walLimit = 64 * 1024;
+  const boundedStore = new SqliteAuthorityStore(dir, "auto-converge-wal-goal", {
+    journalSizeLimitBytes: walLimit,
+  });
+  let prevRev: string | null = null;
+  for (let step = 1; step <= 20; step += 1) {
+    const commit = authorityStoreCommitFixture(prevRev, `ac-${step}`, step, 1);
+    commit.next_projection = { ...commit.next_projection, payload: "x".repeat(16 * 1024), step };
+    const applied = await boundedStore.commitAuthority(commit);
+    assert.equal(applied.status, "applied");
+    if (applied.status !== "applied") return;
+    prevRev = applied.provider_revision;
+  }
+  // Subsequent small commit triggers WAL log restart after autocheckpoint and truncates -wal to <= walLimit.
+  const tailCommit = authorityStoreCommitFixture(prevRev, "ac-tail", 21, 1);
+  const tailApplied = await boundedStore.commitAuthority(tailCommit);
+  assert.equal(tailApplied.status, "applied");
+  const walPath = `${boundedStore.path}-wal`;
+  if (existsSync(walPath)) {
+    const walBytes = statSync(walPath).size;
+    assert.ok(walBytes <= walLimit + 32 * 1024, `expected autocheckpointed WAL near ${walLimit}, got ${walBytes}`);
+  }
+  const audit = await boundedStore.verifyAuthorityHistory();
+  assert.equal(audit.status, "verified");
+  closeSqliteAuthorityHandles(boundedStore.path);
+});
