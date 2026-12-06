@@ -238,6 +238,18 @@ def assert_turn_host_request_version(request: Mapping[str, Any]) -> None:
         raise ValueError("complete Host request requires work_contract without an executor adapter")
 
 
+def turn_host_source_check_wire(request: Mapping[str, Any], *, operation: str) -> dict[str, Any]:
+    wire = {"payload": request["work_contract"]}
+    if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
+        wire["complete_host_request"] = {key: request[key] for key in (
+            "schema_version", "turn_key", "source_decision_hash", "detail_ref",
+        ) if key in request}
+    elif "turn_envelope" in request or operation != "complete_host_lineage":
+        # An explicit historical adapter still requires full validation.
+        wire["envelope"] = _wire_mapping(request.get("turn_envelope"))
+    return wire
+
+
 def complete_turn_host_source(
     request: Mapping[str, Any], *, operation: str = "host_context",
     include_session_lineage: bool = False,
@@ -251,15 +263,7 @@ def complete_turn_host_source(
         if required_write_scope is not None:
             raise ValueError("A Codex write directory requires the complete admitted work source.")
         return None
-    wire = {}
-    if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
-        wire["complete_host_request"] = {key: request[key] for key in (
-            "schema_version", "turn_key", "source_decision_hash", "detail_ref",
-        ) if key in request}
-    elif "turn_envelope" in request or operation != "complete_host_lineage":
-        # An explicit historical adapter still requires full validation.
-        wire["envelope"] = _wire_mapping(request.get("turn_envelope"))
-    checked = _turn_envelope_result(operation, payload=request["work_contract"], **wire,
+    checked = _turn_envelope_result(operation, **turn_host_source_check_wire(request, operation=operation),
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
