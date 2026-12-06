@@ -25,6 +25,7 @@ import {
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
   evaluateSchedulerHeartbeatFollowup,
+  renderSchedulerHeartbeatFollowupMarkdown,
   SCHEDULER_HEARTBEAT_FOLLOWUP_REQUEST_SCHEMA,
   SCHEDULER_HEARTBEAT_FOLLOWUP_RESULT_SCHEMA,
 } from "../../loopx/control_plane/scheduler/heartbeat_followup.ts";
@@ -135,6 +136,14 @@ test("receipt-bound ACK returns the legacy public projection from one native tra
   assert.equal(result.used_current_hint, true);
   assert.equal(result.current_hint_source, "quota.should-run.scheduler_hint");
   assert.deepEqual(result.before, before);
+  assert.deepEqual(result.post_ack_contract, {
+    owner: "host",
+    next_action: "wait_for_next_scheduler_tick_or_material_state_transition",
+    do_not_apply_successor_rrule_from_ack_response: true,
+    next_rrule_source: "future_quota_should-run_only",
+    current_turn_instruction: "Follow the original Turn contract for any work or settlement still due.",
+  });
+  assert.match(renderSchedulerHeartbeatFollowupMarkdown(result), /Follow the original Turn contract/);
   const commit = result.scheduler_commit as Record<string, unknown>;
   assert.equal(commit.status, "written");
   const event = result.scheduler_ack_event as Record<string, unknown>;
