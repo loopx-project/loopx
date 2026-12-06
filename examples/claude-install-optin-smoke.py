@@ -38,7 +38,7 @@ def _install_py(args, **kw):
 
 
 def _isolated_host_env(home: Path) -> dict[str, str]:
-    return {
+    env = {
         "HOME": str(home),
         "PATH": os.environ.get("PATH", os.defpath),
         "SHELL": "/bin/zsh",
@@ -48,6 +48,17 @@ def _isolated_host_env(home: Path) -> dict[str, str]:
         "CLAUDE_HOME": str(home / ".claude"),
         "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
     }
+    npm_cache = os.environ.get("npm_config_cache") or os.environ.get("NPM_CONFIG_CACHE")
+    if not npm_cache:
+        host_npm_cache = Path.home() / ".npm"
+        if host_npm_cache.is_dir():
+            npm_cache = str(host_npm_cache)
+    if npm_cache:
+        env["npm_config_cache"] = npm_cache
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    return env
 
 
 def main() -> int:
