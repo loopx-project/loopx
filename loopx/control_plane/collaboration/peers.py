@@ -747,8 +747,10 @@ def read_inbox(
         observed_goal = dict(goal_scope.goal)
         observed_goal_ref = dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None
 
-    native_continuation = snapshot.get("native_child_continuation") is True
-    outgoing_continuation = snapshot.get("outgoing_continuation") is True
+    include_context = request_id is None and not any(snapshot.get(route) is True for route in (
+        "native_child_continuation", "outgoing_continuation",
+        "peer_return_continuation", "incoming_attention_continuation",
+    ))
     for child_result in result.get("native_child_results", {}).get("items", []):
         command = [*loopx_cli_argv(), "--registry", str(registry), "--runtime-root", str(root),
                    "--format", "json", "native-child", "acknowledge-result",
@@ -778,7 +780,7 @@ def read_inbox(
                     "deliveries": snapshot["deliveries"], "work_observations": work,
                     "native_child_result_ids": snapshot.get("native_child_result_ids", []),
                     **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
-                    "include_context": request_id is None and not native_continuation, "read_command": read_command,
+                    "include_context": include_context, "read_command": read_command,
                 }, scope=goal_scope)
             except EffectRuntimeResponseAmbiguous as exc:
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
@@ -810,7 +812,7 @@ def read_inbox(
                 peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
-    if request_id is None and not native_continuation and not outgoing_continuation and not snapshot.get("peer_return_continuation"):
+    if include_context:
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
