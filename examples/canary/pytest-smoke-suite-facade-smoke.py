@@ -59,6 +59,8 @@ def main() -> int:
                 "1",
                 "--loopx-smoke-timeout",
                 "60",
+                # This single catalog fixture only needs space for its fixture and JUnit report.
+                "--loopx-min-free-tmp-mib=0",
                 "--junitxml",
                 str(junit_path),
             ],
