@@ -636,7 +636,19 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const obligation = requireJsonObject(request.obligation, "obligation");
   if (request.operation === "receipt_review_source") {
     const triggers = Array.isArray(obligation.triggers) ? obligation.triggers : [];
-    const kind = receiptReviewKind(obligation);
+    // Linking the incoming request removes its planning trigger. When it
+    // accompanied an ordinary Vision gap, the admission receipt can preserve
+    // the original Vision outcomes and stop without preserving a stale inbox.
+    const delegatedVisionReview = triggers.some(trigger => object(trigger).kind === "vision_acceptance_gap") &&
+      triggers.every(value => {
+        const trigger = object(value);
+        return trigger.kind === "vision_acceptance_gap" ||
+          (trigger.kind === "unlinked_incoming_delegation" &&
+            trigger.agent_id === obligation.agent_id &&
+            typeof trigger.frontier_revision === "string" &&
+            /^[a-f0-9]{64}:[1-9][0-9]*$/.test(trigger.frontier_revision));
+      });
+    const kind = receiptReviewKind(obligation) ?? (delegatedVisionReview ? "vision_acceptance_gap" : null);
     // A simple review stores only its kind and complete stop contract. Other
     // mixed, restricted, lifecycle and capability obligations must retain
     // source-specific evidence and discharge rules through their own owners.
