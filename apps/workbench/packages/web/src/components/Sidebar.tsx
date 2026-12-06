@@ -295,7 +295,7 @@ export function Sidebar({
           threads: source.threads.filter((item) =>
             keptRoots.has(item.id) ||
             (item.forkGroup ? keptRoots.has(item.forkGroup) : false) ||
-            (item.coordination ? keptRoots.has(item.coordination.rootId) : false),
+            (kindFilter !== 'main' && item.coordination ? keptRoots.has(item.coordination.rootId) : false),
           ),
         };
       })
@@ -511,7 +511,7 @@ export function Sidebar({
       <span className="stack-line">
         {shown.map((c, i) => (
           <span key={c.id} className={`stack-chip${dimQuiet && c.quiet ? ' dim' : ''}`} style={{ zIndex: shown.length - i }}>
-            <AgentMark path={c.mark as string} size={compact ? 14 : 13} />
+            <AgentMark path={c.mark as string} size={compact ? 12.5 : 11.5} />
           </span>
         ))}
         {chips.length > shown.length && <span className="stack-more" aria-hidden="true">+{chips.length - shown.length}</span>}
@@ -596,7 +596,7 @@ export function Sidebar({
             {(waiting || working) > 0 && <span className="team-note">{waiting ? t('sidebar.waitingCount', waiting) : t('team.running', working)}</span>}
           </>
         )}
-        <IconChevron size={13} open={open} />
+        <IconChevron size={11.5} open={open} />
       </button>
     );
   };
@@ -624,11 +624,11 @@ export function Sidebar({
         <span className={`handover-member-badge${hasStatus ? ' has-status' : ''}`}>
           <span className="handover-member-tile">
             {agent?.icon
-              ? <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}><AgentMark path={agent.icon} size={compact ? 14.5 : 13.5} /></span>
+              ? <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}><AgentMark path={agent.icon} size={compact ? 12.5 : 11.5} /></span>
               : known ? <span className="agent-tag" title={thread.agent}>{thread.agent.slice(0, 2)}</span> : null}
           </span>
           {done
-            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={8} /></span>
+            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={7.5} /></span>
             : mark
               ? <span className={`dot ${mark}`} role="img" aria-label={statusLabel} title={statusLabel} />
               : null}
@@ -636,7 +636,7 @@ export function Sidebar({
         </span>
       );
     };
-    const kindSize = compact ? 10.5 : 9.5;
+    const kindSize = compact ? 9.5 : 8.5;
     return (
       <div className="handover-members">
         {sortedForks.map(({ thread: f }) => {
@@ -699,19 +699,23 @@ export function Sidebar({
         )}
         {!on?.open && onForkSubchat && forkItems.length > 0 && hiddenCount === 0 && (
           <button type="button" className="fork-add-row" onClick={() => onForkSubchat(keyThread)}>
-            <IconPlus size={12} />
+            <IconPlus size={11} />
             <span>{t('sidebar.addForkSubchat')}</span>
           </button>
         )}
       </div>
     );
   };
-  // Topic row plus collapsible Calli sub-conversation drawer (fork/handoff/ask branches and team members).
+  // Topic row plus flat collapsible sub-conversation drawer. Loop rows keep internal subtasks/team
+  // in the conversation's bottom pills; only manual user-created fork/handoff branches appear quietly here.
   const entry = (thread: Thread, on?: Elsewhere, inDone = false) => {
     if (thread.external) return externalRow(thread);
-    const team = on?.open
-      ? (mergedMembersByHost?.get(on.hostId ?? null)?.get(thread.id) ?? [])
-      : (members?.get(thread.id) ?? []);
+    const loopRow = isLoopxRow(thread);
+    const team = loopRow
+      ? []
+      : on?.open
+        ? (mergedMembersByHost?.get(on.hostId ?? null)?.get(thread.id) ?? [])
+        : (members?.get(thread.id) ?? []);
     const forkItems = on?.open
       ? (mergedForksByHost?.get(on.hostId ?? null)?.get(thread.id) ?? []).filter((f) => !team.some((m) => m.id === f.thread.id))
       : forksOf(thread, team);
@@ -762,7 +766,7 @@ export function Sidebar({
   const doneShown = (list: Thread[]) => (doneFoldOpen() ? list : list.filter((t) =>
     t.id === selectedId ||
     forks?.get(t.id)?.some((f) => f.thread.id === selectedId) ||
-    members?.get(t.id)?.some((m) => m.id === selectedId),
+    (!isLoopxRow(t) && (members?.get(t.id)?.some((m) => m.id === selectedId) ?? false)),
   ));
   const doneFold = (count: number, rows: React.ReactNode) =>
     count > 0 && (
@@ -825,7 +829,7 @@ export function Sidebar({
             doneFoldOpen() ||
             thread.id === selectedId ||
             mergedForksByHost?.get(on)?.get(thread.id)?.some((f) => f.thread.id === selectedId) ||
-            mergedMembersByHost?.get(on)?.get(thread.id)?.some((m) => m.id === selectedId),
+            (!isLoopxRow(thread) && (mergedMembersByHost?.get(on)?.get(thread.id)?.some((m) => m.id === selectedId) ?? false)),
           )
           .map(({ thread, hostId: on }) => (
             <Fragment key={`${on ?? ''}:${thread.id}`}>

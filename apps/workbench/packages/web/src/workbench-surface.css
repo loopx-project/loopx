@@ -840,66 +840,108 @@
   --radius-xl: 18px;
 }
 
-/* Collapsible Calli sub-conversation & handoff-branch group: flat hairline card aligned with .thread-row */
-.handover-group {
-  margin: 2px 8px;
-  border: 1px solid transparent;
-  border-radius: 10px;
+/* Flat, borderless sub-conversation & handoff-branch drawer directly on the sidebar canvas:
+   zero nested white card box, subtle left guide line, quiet monochrome stack & lower-tier sub-rows. */
+.handover-group,
+.handover-group.open {
+  margin: 1px 8px;
+  padding: 0;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent !important;
 }
 
 .handover-group > .thread-row {
   margin: 0;
 }
 
-.handover-group.open {
-  margin: 4px 8px;
-  padding: 3px;
-  border-color: var(--border);
-  background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
-}
-
 .handover-toggle {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
-  min-height: 26px;
-  padding: 0 10px;
+  min-height: 24px;
+  padding: 0 8px 0 22px;
   border: 0;
   border-radius: 7px;
-  background: none;
-  color: var(--muted);
+  background: transparent;
+  color: var(--faint);
   font: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   text-align: left;
   cursor: pointer;
 }
 
 .handover-toggle:hover {
   background: var(--hover);
-  color: var(--text);
+  color: var(--muted);
+}
+
+.handover-toggle > svg {
+  color: var(--faint);
+  opacity: 0.72;
+}
+
+.handover-toggle:hover > svg {
+  color: var(--muted);
+  opacity: 1;
 }
 
 .stack-line {
   isolation: isolate;
 }
 
+.stack-chip,
 .handover-group.open .stack-chip {
-  background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
+  width: 15px;
+  height: 15px;
+  background: var(--sidebar);
+  color: var(--faint);
+  opacity: 0.78;
+}
+
+.stack-chip + .stack-chip {
+  margin-left: -4px;
+}
+
+.stack-chip.dim {
+  opacity: 0.56;
+}
+
+.handover-toggle:hover .stack-chip {
+  color: var(--muted);
+  opacity: 0.92;
+}
+
+.stack-more {
+  margin-left: 4px;
+  font-size: 10.5px;
+  color: var(--faint);
+  opacity: 0.85;
 }
 
 .handover-members {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 2px 0 1px;
+  margin: 1px 0 4px 22px;
+  padding: 1px 0 1px 8px;
+  border-left: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
 }
 
-.handover-member {
-  min-height: 30px;
-  padding: 3px 8px;
+.handover-member,
+.handover-member:has(.handover-member-badge) {
+  min-height: 27px;
+  padding: 2px 6px;
+  gap: 7px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.handover-member:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .handover-member.active {
@@ -908,34 +950,121 @@
   font-weight: 500;
 }
 
+.sidebar .handover-member-badge {
+  --badge-kind-cut: 5.8px;
+  --badge-status-cut: 4.5px;
+  width: 19px;
+  height: 19px;
+}
+
+.sidebar .handover-member-tile {
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 4.2%, transparent);
+  color: var(--faint);
+}
+
+.sidebar .handover-member:hover .handover-member-tile,
+.sidebar .handover-member.active .handover-member-tile {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--muted);
+}
+
+.sidebar .handover-member .fork-kind-ico {
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  color: var(--faint);
+}
+
+.sidebar .handover-member.active .fork-kind-ico {
+  color: var(--muted);
+}
+
+.sidebar .handover-member .fork-done-mark {
+  background: var(--sidebar);
+}
+
+.sidebar .handover-member .fork-tag-pill {
+  max-width: 92px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 450;
+  line-height: 1.45;
+}
+
+.handover-member-name {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.handover-member.active .handover-member-name {
+  color: var(--text);
+}
+
 .handover-member-time {
-  font-size: 11px;
+  font-size: 10.5px;
+  color: var(--faint);
+  opacity: 0.78;
 }
 
 .handover-members .fork-add-row,
 .handover-members .fork-peek-more {
+  min-height: 25px;
+  padding: 0 6px;
+  border: 0;
   border-radius: 7px;
-  padding: 0 10px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+.handover-members .fork-add-row:hover,
+.handover-members .fork-peek-more:hover {
+  background: var(--hover);
+  color: var(--muted);
 }
 
 .compact .handover-toggle {
-  min-height: 32px;
-  padding: 0 10px;
-  font-size: 13px;
+  min-height: 30px;
+  padding: 0 8px 0 22px;
+  font-size: 12px;
 }
 
-.compact .handover-member {
-  min-height: 38px;
-  padding: 4px 10px;
+.compact .stack-chip,
+.compact .handover-group.open .stack-chip {
+  width: 17px;
+  height: 17px;
+}
+
+.compact .stack-chip + .stack-chip {
+  margin-left: -5px;
+}
+
+.compact .handover-member,
+.compact .handover-member:has(.handover-member-badge) {
+  min-height: 34px;
+  padding: 3px 8px;
+}
+
+.compact .handover-member-badge {
+  --badge-kind-cut: 6.4px;
+  --badge-status-cut: 4.8px;
+  width: 21px;
+  height: 21px;
 }
 
 .compact .handover-member-name {
-  font-size: 13.5px;
+  font-size: 12.5px;
 }
 
-.compact .handover-members .fork-add-row {
-  min-height: 34px;
-  font-size: 13px;
+.compact .handover-members .fork-add-row,
+.compact .handover-members .fork-peek-more {
+  min-height: 30px;
+  font-size: 12px;
 }
 
 /* Clean flat context window usage popover (light & dark, desktop & mobile) */

@@ -247,6 +247,52 @@ test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, f
     await act(async () => { remoteBranchBtn.props.onClick(); });
     assert.deepEqual(openedElsewhere, [['gpu', 'remote-fork']]);
     await act(async () => { renderer.unmount(); });
+
+    // 4) Loop rows never stuff internal team members or dispatched subtasks into the sidebar drawer:
+    //    a loop with only team/dispatched stays a clean single row; a loop with manual forks shows only the manual forks.
+    const loopWithTeamOnly = make('loop-team-only', {
+      title: 'Clean single-row loop',
+      loopxInfo: { goalId: 'g-2', goalTitle: 'Clean loop', missing: false, basis: 'workbench', source: 'binding' },
+    });
+    const loopTeamChild = make('loop-team-member', { title: 'Internal teammate', status: 'running' });
+    const loopDispatchedChild = make('loop-dispatched', { title: 'Dispatched subtask', status: 'running' });
+    const loopManualFork = make('loop-manual-fork', { title: 'Manual handoff branch', agent: 'claude', forkGroup: 'loop-team-only', forkKind: 'handoff', updatedAt: '2026-03-06T12:00:00Z' });
+    const ordinaryWithTeam = make('chat-with-team', { title: 'Ordinary chat with team' });
+    const chatTeamChild = make('chat-team-member', { title: 'Chat teammate', status: 'running' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [loopWithTeamOnly, ordinaryWithTeam],
+        members: new Map([
+          [loopWithTeamOnly.id, [loopTeamChild]],
+          [ordinaryWithTeam.id, [chatTeamChild]],
+        ]),
+        dispatchedChildren: new Map([[loopWithTeamOnly.id, [loopDispatchedChild]]]),
+        agents, sections: [], selectedId: null,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-member' }).length, 0, 'loop internal team members stay out of sidebar drawer');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-dispatched' }).length, 0, 'loop dispatched subtasks stay out of sidebar drawer');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-team-member' }).length, 1, 'ordinary chat keeps team members in sidebar drawer');
+    await act(async () => { renderer.unmount(); });
+
+    // When a loop ALSO has a user-created manual fork, only the manual fork shows under the loop row (collapsed by default when idle).
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [loopWithTeamOnly],
+        members: new Map([[loopWithTeamOnly.id, [loopTeamChild]]]),
+        forks: new Map([[loopWithTeamOnly.id, [{ thread: loopManualFork }]]]),
+        agents, sections: [], selectedId: null,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const loopToggle = renderer.root.findByProps({ className: 'handover-toggle' });
+    assert.equal(loopToggle.props['aria-expanded'], false, 'idle manual fork on a loop starts collapsed');
+    await act(async () => { loopToggle.props.onClick(); });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-manual-fork' }).length, 1, 'manual fork expands on click');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-member' }).length, 0, 'internal team member remains excluded from loop drawer');
+    await act(async () => { renderer.unmount(); });
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
