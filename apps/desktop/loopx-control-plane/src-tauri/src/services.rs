@@ -2053,7 +2053,9 @@ pub(crate) fn node_environment() -> (bool, Option<String>) {
 }
 
 fn node_environment_in_path(search_path: Option<&OsStr>) -> (bool, Option<String>) {
-    let executable = resolve_executable_path("node", search_path);
+    let executable = search_path.and_then(|path| {
+        env::split_paths(path).find_map(|directory| node_executable_in_dir(&directory))
+    });
     let found = executable.is_some();
     let version = executable.and_then(|node| {
         let banner = probe_node_executable_banner(&node)?;

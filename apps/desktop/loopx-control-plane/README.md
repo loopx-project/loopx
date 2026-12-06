@@ -396,6 +396,7 @@ and requires automatic return to the original route without write requests:
 
 ```sh
 uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo run --example webcontent_recovery
 # Negative control: framework-only reload is expected to exit 1.
@@ -1002,6 +1003,8 @@ ancestry change adds no new UI control or configuration step.
 ![Packaged QA workspace with zero Goals](docs/assets/native-ancestry-qa.jpg)
 
 ```bash
+uv run --extra test python scripts/desktop_runtime_bundle.py
+uv run --extra test python scripts/desktop_node_sidecar.py
 cd apps/desktop/loopx-control-plane/src-tauri
 cargo fmt --check
 cargo test

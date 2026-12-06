@@ -413,7 +413,7 @@ def _manifest_matches_staged(
         return False
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(manifest, dict):
         return False

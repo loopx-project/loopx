@@ -822,6 +822,34 @@ fn promote_prefers_stable_over_same_version_prerelease_and_env_reports_semver_ba
 
 #[test]
 #[cfg(unix)]
+fn node_diagnostics_follow_the_first_executable_on_path() {
+    let root = tempfile::tempdir().expect("diagnostics fixture");
+    let shadow = root.path().join("shadow");
+    fs::create_dir(&shadow).expect("shadow directory");
+    fs::write(shadow.join("node"), "not executable").expect("non-executable file");
+    assert_eq!(
+        node_environment_in_path(Some(shadow.as_os_str())),
+        (false, None)
+    );
+
+    let qualified = root.path().join("qualified");
+    node_fixture(&qualified, "24.21.0");
+    let path = env::join_paths([shadow, qualified]).expect("fixture PATH");
+    let launched = Command::new("node")
+        .env("PATH", &path)
+        .arg("--version")
+        .output()
+        .expect("launch Node from PATH");
+    assert!(launched.status.success());
+    assert_eq!(launched.stdout, b"v24.21.0\n");
+    assert_eq!(
+        node_environment_in_path(Some(&path)),
+        (true, Some("24.21.0".into()))
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn older_system_node_does_not_shadow_qualifying_node24_or_nvm() {
     let home = tempfile::tempdir().expect("home fixture");
     let local_bin = home.path().join(".local/bin");

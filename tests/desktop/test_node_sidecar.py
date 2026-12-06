@@ -584,7 +584,8 @@ class NodeSidecarStagingTests(unittest.TestCase):
         valid_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
         # Corrupt manifest mutations must all fail verify_only and self-heal on re-stage.
-        mutations: list[tuple[str, str]] = [
+        mutations: list[tuple[str, str | bytes]] = [
+            ("invalid_utf8", b"\xff"),
             ("truncated_json", "{not-json"),
             ("non_dict_json", "[]"),
             ("wrong_schema", json.dumps({**valid_manifest, "schema_version": "v0"})),
@@ -593,9 +594,11 @@ class NodeSidecarStagingTests(unittest.TestCase):
             ("non_hex_sha", json.dumps({**valid_manifest, "binary_sha256": "z" * 64})),
             ("short_sha", json.dumps({**valid_manifest, "binary_sha256": "abcd"})),
         ]
-        for label, bad_text in mutations:
+        for label, bad_contents in mutations:
             with self.subTest(manifest_mutation=label):
-                manifest_path.write_text(bad_text, encoding="utf-8")
+                manifest_path.write_bytes(
+                    bad_contents.encode("utf-8") if isinstance(bad_contents, str) else bad_contents
+                )
                 with self.assertRaises(sidecar.SidecarStagingError):
                     sidecar.stage_sidecar(
                         stage_root,
@@ -612,6 +615,7 @@ class NodeSidecarStagingTests(unittest.TestCase):
                     targets=tmap,
                 )
                 self.assertEqual(healed.read_bytes(), payload)
+                self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8")), valid_manifest)
 
         # Symlinked staged binary or manifest must be rejected by verify_only (POSIX).
         if os.name != "nt":

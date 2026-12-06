@@ -110,6 +110,29 @@ def _is_transient_continue_input(step: JsonMap) -> bool:
     )
 
 
+def _is_same_execution_steering_input(
+    step: JsonMap, *, segment_open_step: JsonMap, trailing_effective: IndexedStep | None,
+) -> bool:
+    """Return True for an explicit in-flight steering USER_INPUT in the same execution."""
+    seg_meta, step_meta = _subdict(segment_open_step, "metadata"), _subdict(step, "metadata")
+    seg_exec, prompt = seg_meta.get("executionId"), _native_user_input_text(step)
+    return (
+        segment_open_step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+        and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+        and not _is_transient_continue_input(step)
+        and trailing_effective is not None
+        and trailing_effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        and step_meta.get("source") == "CORTEX_STEP_SOURCE_USER_EXPLICIT"
+        and seg_meta.get("source") in (None, "CORTEX_STEP_SOURCE_USER_EXPLICIT")
+        and isinstance(seg_exec, str) and bool(seg_exec.strip())
+        and step_meta.get("executionId") == seg_exec
+        and isinstance(prompt, str) and bool(prompt.strip())
+        and step.get("status") in {
+            "CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_RUNNING", "CORTEX_STEP_STATUS_PENDING",
+        }
+    )
+
+
 def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
     """Return True for a settled host-injected system/checkpoint step at retry boundaries."""
     source = _subdict(step, "metadata").get("source")
@@ -122,20 +145,11 @@ def _is_continuation_boundary_system_step(step: JsonMap) -> bool:
 
 def _is_detached_background_task_step(step: JsonMap) -> bool:
     """Return True for a tool/generic task step Antigravity explicitly moved to background."""
-    if (
-        step.get("status") != "CORTEX_STEP_STATUS_RUNNING"
-        or step.get("type") in _NON_TOOL_STEP_TYPES
-    ):
+    if step.get("status") != "CORTEX_STEP_STATUS_RUNNING" or step.get("type") in _NON_TOOL_STEP_TYPES:
         return False
     task_details = _subdict(step, "taskDetails")
-    task_id = task_details.get("id")
-    moved_at = task_details.get("movedToBackgroundAt")
-    return (
-        isinstance(task_id, str)
-        and bool(task_id.strip())
-        and isinstance(moved_at, str)
-        and bool(moved_at.strip())
-    )
+    task_id, moved_at = task_details.get("id"), task_details.get("movedToBackgroundAt")
+    return isinstance(task_id, str) and bool(task_id.strip()) and isinstance(moved_at, str) and bool(moved_at.strip())
 
 
 def _trailing_effective_step(steps: Sequence[IndexedStep]) -> IndexedStep | None:
@@ -184,6 +198,11 @@ def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[Inde
     for pos, (idx, step) in enumerate(current_steps):
         if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
             effective = _trailing_effective_step(segments[-1])
+            if segments[-1] and _is_same_execution_steering_input(
+                step, segment_open_step=segments[-1][0][1], trailing_effective=effective,
+            ):
+                segments[-1].append((idx, step))
+                continue
             if (
                 not _is_transient_continue_input(step)
                 or _transient_continuation_budget_exhausted(segments)
@@ -205,7 +224,7 @@ def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
     )
     return (
         settled
-        and not (step is final and step.get("status") != "CORTEX_STEP_STATUS_DONE")
+        and not ((step is final or step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT") and step.get("status") != "CORTEX_STEP_STATUS_DONE")
         and not (
             step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
             and (step is final or (_is_dict(error) and error.get("shouldShowUser") is True))
@@ -271,7 +290,8 @@ def _turn_steps_allow_completion(
                 step.get("status") in _SETTLED_STEP_STATUSES
                 or (step is not seg[0][1] and _is_detached_background_task_step(step))
             ) or (
-                step is seg[0][1] and step.get("status") != "CORTEX_STEP_STATUS_DONE"
+                (step is seg[0][1] or step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT")
+                and step.get("status") != "CORTEX_STEP_STATUS_DONE"
             ):
                 return False
             if seg_exec is not None:
@@ -493,12 +513,8 @@ def _turn_progress_snapshot(
         run_cmd = step.get("runCommand")
         cmd_dict = run_cmd if _is_dict(run_cmd) else {}
         progress.append((
-            index,
-            step.get("status"),
-            response_text,
-            planner_dict.get("thinking"),
-            cmd_dict.get("combinedOutput"),
-            cmd_dict.get("exitCode"),
+            index, step.get("status"), response_text, planner_dict.get("thinking"),
+            cmd_dict.get("combinedOutput"), cmd_dict.get("exitCode"),
         ))
     return progress
 
@@ -509,72 +525,43 @@ def _native_completion_facts(cascade_id: str, current: Sequence[IndexedStep]) ->
     for index, step in current:
         metadata = _subdict(step, "metadata")
         fact: JsonDict = {
-            "type": step.get("type"),
-            "status": step.get("status"),
+            "type": step.get("type"), "status": step.get("status"),
             "metadata": {
-                "createdAt": metadata.get("createdAt"),
-                "executionId": metadata.get("executionId"),
+                "createdAt": metadata.get("createdAt"), "executionId": metadata.get("executionId"),
                 "sourceTrajectoryStepInfo": {"stepIndex": index},
             },
         }
         if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
             fact["userInput"] = step.get("userInput")
         if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
-            fact["errorMessage"] = {
-                "shouldShowUser": _subdict(step, "errorMessage").get("shouldShowUser"),
-            }
+            fact["errorMessage"] = {"shouldShowUser": _subdict(step, "errorMessage").get("shouldShowUser")}
         if _is_detached_background_task_step(step):
             task_details = _subdict(step, "taskDetails")
-            fact["taskDetails"] = {
-                "id": task_details["id"],
-                "movedToBackgroundAt": task_details["movedToBackgroundAt"],
-            }
+            fact["taskDetails"] = {"id": task_details["id"], "movedToBackgroundAt": task_details["movedToBackgroundAt"]}
         if index == current[-1][0]:
             planner = _subdict(step, "plannerResponse")
             fact["plannerResponse"] = {
-                key: planner[key]
-                for key in ("response", "modifiedResponse", "stopReason", "toolCalls")
-                if key in planner
+                key: planner[key] for key in ("response", "modifiedResponse", "stopReason", "toolCalls") if key in planner
             }
         facts.append(fact)
-    return {
-        "thread_id": cascade_id,
-        "start_step_index": current[0][0],
-        "total_steps": current[-1][0] + 1,
-        "steps": facts,
-    }
+    return {"thread_id": cascade_id, "start_step_index": current[0][0], "total_steps": current[-1][0] + 1, "steps": facts}
 
 
 def _parse_native_final_response(
-    raw: str,
-    *,
-    work_dir: Path,
-    team_plan_context: JsonMap | None = None,
+    raw: str, *, work_dir: Path, team_plan_context: JsonMap | None = None,
     parse_response_fn: Callable[..., JsonDict] = parse_agent_response,
 ) -> JsonDict:
     """Parse only after the caller verifies this input's normal native final."""
     parsed = parse_response_fn(raw, protected_paths=[work_dir], team_plan_context=team_plan_context)
     if not parsed.get("message") and not any(
-        parsed.get(key)
-        for key in (
-            "proposals",
-            "context_handoff",
-            "protected_action",
-            "gate",
-            "goal_draft",
-            "unfinished_work",
-        )
+        parsed.get(key) for key in ("proposals", "context_handoff", "protected_action", "gate", "goal_draft", "unfinished_work")
     ):
         # Unlike a generic prefix, this is the verified final planner's prose.
         # Salvage text only: missing message never opts into compact metadata.
         openings, _, _ = _review_openings(raw)
         visible = raw[: openings[0]] if openings else ""
         if visible.strip():
-            return parse_response_fn(
-                visible,
-                protected_paths=[work_dir],
-                team_plan_context=team_plan_context,
-            )
+            return parse_response_fn(visible, protected_paths=[work_dir], team_plan_context=team_plan_context)
     return parsed
 
 
@@ -590,11 +577,8 @@ def _idle_total(snapshot: JsonMap, cascade_id: str) -> int | None:
 
 
 def _open_idle_cascade(
-    cascade_id: str,
-    *,
-    timeout: float,
-    discover_fn: DiscoverFn = discover_antigravity_language_server,
-    rpc_post_fn: RpcPostFn = _rpc_post,
+    cascade_id: str, *, timeout: float,
+    discover_fn: DiscoverFn = discover_antigravity_language_server, rpc_post_fn: RpcPostFn = _rpc_post,
 ) -> tuple[str, str, CascadeReader, AntigravityRpcResponseDict, int] | None:
     found = discover_fn()
     if found is None:
@@ -602,13 +586,7 @@ def _open_idle_cascade(
     url, token = str(found["url"]), str(found["csrf_token"])
 
     def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
-        return rpc_post_fn(
-            url,
-            token,
-            method,
-            {"cascadeId": cascade_id, **payload},
-            timeout=timeout,
-        )
+        return rpc_post_fn(url, token, method, {"cascadeId": cascade_id, **payload}, timeout=timeout)
 
     before = read("GetCascadeTrajectory")
     total = _idle_total(before, cascade_id)
@@ -777,13 +755,13 @@ def _process_turn_steps(
     # Read-only review checks its entire suffix and verifies one input at completion.
     segments = [] if read_only_review else _split_turn_segments(current_steps)
     if segments is None or (
-        segments and sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in segments[0]) > 1
+        runtime_profile == "restricted"
+        and any(sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in seg) > 1 for seg in segments)
     ):
         on_retire_active_turn()
         raise CodexChatAgentError(
             "The native Antigravity input changed; no result was adopted or invocation cancelled.",
-            gate=None,
-            error_code="upstream_transport_failure",
+            gate=None, error_code="upstream_transport_failure",
         )
     active_segment_start = segments[-1][0][0] if segments and segments[-1] else 0
     latest_response_text = ""
@@ -937,13 +915,10 @@ def _verify_idle_terminal(
             timeout_fn("idle")
         return False
     if read_only_review:
-        inputs = [
-            step for _, step in current_steps if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
-        ]
+        inputs = [step for _, step in current_steps if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"]
         execution = _subdict(inputs[0], "metadata").get("executionId") if len(inputs) == 1 else None
         if (
-            not execution
-            or _native_user_input_text(inputs[0]) != full_prompt
+            not execution or _native_user_input_text(inputs[0]) != full_prompt
             or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN"
             or any(
                 step.get("status") != "CORTEX_STEP_STATUS_DONE"
@@ -953,8 +928,7 @@ def _verify_idle_terminal(
         ):
             raise CodexChatAgentError(
                 "The format review lacks exact normal text-only completion; no actions were admitted.",
-                gate=None,
-                error_code="upstream_transport_failure",
+                gate=None, error_code="upstream_transport_failure",
             )
     if (
         final.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"

@@ -370,6 +370,32 @@ export async function applyGoalTodo(token: string | undefined, input: TodoDraftI
   return parseTodoCreateResult(raw);
 }
 
+/**
+ * Single-interaction Todo creation: runs Core dry-run first, stops cleanly if an identical
+ * task already exists, and otherwise applies immediately (retrying once on 409 stale).
+ */
+export async function createGoalTodoOneClick(
+  token: string | undefined,
+  input: TodoDraftInput,
+  signal?: AbortSignal,
+): Promise<TodoCreateResult> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const preview = await dryRunGoalTodo(token, input, signal);
+    if (preview.alreadyExists || !preview.previewId) {
+      return preview;
+    }
+    try {
+      return await applyGoalTodo(token, { ...input, previewId: preview.previewId }, signal);
+    } catch (cause) {
+      if (attempt === 0 && cause instanceof TodoApiError && cause.status === 409) {
+        continue;
+      }
+      throw cause;
+    }
+  }
+  throw new TodoApiError(409, 'action_stale', 'Goal state changed while creating task');
+}
+
 export interface TodoValidationRevision {
   revision: string | null;
   sha256: string | null;
@@ -634,6 +660,37 @@ export async function applyTodoMutation(
     body: '{}',
   });
   return parseTodoActionProposal(envelope.proposal);
+}
+
+/**
+ * Single-interaction Todo/monitor mutation: runs Core preview first to enforce server-side
+ * authority and validation gates, then applies immediately (retrying once on 409 stale).
+ */
+export async function executeTodoMutationOneClick(
+  token: string | undefined,
+  request: TodoMutationRequest,
+  signal?: AbortSignal,
+): Promise<TodoActionProposal> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const preview = await previewTodoMutation(token, request, signal);
+    if (preview.error || preview.status === 'failed' || preview.status === 'gated') {
+      return preview;
+    }
+    try {
+      const applied = await applyTodoMutation(token, preview.proposalId, signal);
+      if (applied.stale) {
+        if (attempt === 0) continue;
+        return applied;
+      }
+      return applied;
+    } catch (cause) {
+      if (attempt === 0 && cause instanceof TodoApiError && cause.code === 'action_stale') {
+        continue;
+      }
+      throw cause;
+    }
+  }
+  throw new TodoApiError(409, 'action_stale', 'Task state changed before applying');
 }
 
 // ---------------------------------------------------------------- delivery work map

@@ -10,13 +10,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import plistlib
 import shutil
 import stat
 import subprocess
 import tempfile
+from pathlib import Path
 
 RECEIPT_NAME = ".loopx-desktop-app-build.json"
 BUNDLE_NAME = "LoopX.app"
@@ -93,6 +93,7 @@ def can_reuse_installed_app(app_path: Path, expected_fingerprint: str) -> bool:
         receipt.get("schema_version") == "loopx_desktop_app_build_v1"
         and receipt.get("source_fingerprint") == expected_fingerprint
         and receipt.get("default_surface") == "workbench"
+        and receipt.get("custom_protocol") is True
     )
 
 
@@ -189,6 +190,7 @@ def stage_app_bundle(
 
     receipt = {
         "schema_version": "loopx_desktop_app_build_v1",
+        "custom_protocol": True,
         "default_surface": "workbench",
         "source_fingerprint": fingerprint,
         "release_id": release_id,
@@ -235,11 +237,19 @@ def build_release_binary(desktop_dir: Path, target_dir: Path) -> Path:
     manifest = desktop_dir / "src-tauri" / "Cargo.toml"
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    # Thin local shell installs reuse the installed CLI and host Node 24 rather than
-    # embedding runtime-source.tar.gz or requiring a pre-staged loopx-node sidecar.
+    # Thin installs use the installed CLI and host Node, with the Workbench UI
+    # embedded via Tauri's custom protocol so it can start without a dev server.
     env["TAURI_CONFIG"] = json.dumps({"bundle": {"resources": [], "externalBin": []}})
     subprocess.run(
-        [cargo, "build", "--release", "--manifest-path", str(manifest)],
+        [
+            cargo,
+            "build",
+            "--release",
+            "--features",
+            "tauri/custom-protocol",
+            "--manifest-path",
+            str(manifest),
+        ],
         cwd=desktop_dir / "src-tauri",
         env=env,
         check=True,
@@ -248,6 +258,55 @@ def build_release_binary(desktop_dir: Path, target_dir: Path) -> Path:
     if not binary.is_file():
         raise RuntimeError(f"Expected compiled desktop binary missing: {binary}")
     return binary
+
+
+def clear_stale_managed_runtime_selection(
+    *,
+    release_id: str | None,
+    home: Path | None = None,
+) -> bool:
+    """Drop a remembered desktop runtime-selection.json pinned to an older local release.
+
+    LoopX.app remembers explicit CLI selections under
+    `~/Library/Application Support/io.loopx.control-plane/runtime-selection.json`.
+    When `install-local.sh` promotes a newer managed release under
+    `~/.local/share/loopx/releases/<release_id>/scripts/loopx`, leaving an older
+    release pinned causes LoopX.app to stall aligning the older CLI against the
+    newly upgraded Core service. Custom executables outside the managed releases
+    root are always preserved.
+    """
+    if platform.system() != "Darwin" or not release_id:
+        return False
+    resolved_home = (home or Path.home()).resolve()
+    selection_path = (
+        resolved_home
+        / "Library"
+        / "Application Support"
+        / BUNDLE_IDENTIFIER
+        / "runtime-selection.json"
+    )
+    if not selection_path.is_file():
+        return False
+    try:
+        payload = json.loads(selection_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    executable = payload.get("executable")
+    if not isinstance(executable, str) or not executable.strip():
+        return False
+    releases_root = (resolved_home / ".local" / "share" / "loopx" / "releases").resolve()
+    exe_path = Path(executable)
+    try:
+        rel = exe_path.resolve().relative_to(releases_root)
+    except ValueError:
+        return False
+    if not rel.parts or rel.parts[0] == release_id:
+        return False
+    try:
+        selection_path.unlink()
+        return True
+    except OSError:
+        return False
 
 
 def install_desktop_app(
@@ -264,12 +323,14 @@ def install_desktop_app(
     fingerprint = source_fingerprint(desktop_dir)
 
     if can_reuse_installed_app(target_app, fingerprint):
+        cleared_selection = clear_stale_managed_runtime_selection(release_id=release_id)
         return {
             "ok": True,
             "reused": True,
             "app_path": str(target_app),
             "default_surface": "workbench",
             "source_fingerprint": fingerprint,
+            "cleared_stale_runtime_selection": cleared_selection,
         }
 
     binary = prebuilt_binary.resolve() if prebuilt_binary else build_release_binary(desktop_dir, target_dir)
@@ -284,12 +345,14 @@ def install_desktop_app(
         )
         install_staged_bundle(staged, target_app)
 
+    cleared_selection = clear_stale_managed_runtime_selection(release_id=release_id)
     return {
         "ok": True,
         "reused": False,
         "app_path": str(target_app),
         "default_surface": "workbench",
         "source_fingerprint": fingerprint,
+        "cleared_stale_runtime_selection": cleared_selection,
     }
 
 

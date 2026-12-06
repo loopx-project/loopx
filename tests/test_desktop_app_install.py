@@ -5,14 +5,11 @@ import json
 import os
 import plistlib
 import subprocess
-import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from scripts import desktop_app_install as installer
 
-from scripts import desktop_app_install as installer  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _make_fake_desktop_dir(tmp_path: Path) -> Path:
@@ -40,30 +37,6 @@ def test_source_fingerprint_ignores_target_and_detects_source_edits(tmp_path: Pa
     assert installer.source_fingerprint(desktop) == fp1
     (desktop / "src-tauri" / "src" / "lib.rs").write_text("pub fn run() { /* changed */ }\n", encoding="utf-8")
     assert installer.source_fingerprint(desktop) != fp1
-
-
-def test_build_release_binary_clears_bundled_resources_and_external_bin_for_thin_install(
-    tmp_path: Path, monkeypatch
-):
-    desktop = _make_fake_desktop_dir(tmp_path)
-    target_dir = tmp_path / "cargo-target"
-    captured_env: dict[str, str] = {}
-
-    def fake_run(cmd, *, cwd, env, check):
-        captured_env.update(env)
-        out = target_dir / "release" / installer.EXECUTABLE_NAME
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(b"binary")
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/cargo" if name == "cargo" else None)
-    monkeypatch.setattr(installer.subprocess, "run", fake_run)
-
-    built = installer.build_release_binary(desktop, target_dir)
-    assert built == target_dir / "release" / installer.EXECUTABLE_NAME
-    tauri_cfg = json.loads(captured_env["TAURI_CONFIG"])
-    assert tauri_cfg["bundle"]["resources"] == []
-    assert tauri_cfg["bundle"]["externalBin"] == []
 
 
 def test_install_desktop_app_stages_bundle_and_reuses_matching_fingerprint(tmp_path: Path):
@@ -97,6 +70,7 @@ def test_install_desktop_app_stages_bundle_and_reuses_matching_fingerprint(tmp_p
 
     receipt = json.loads((app_path / "Contents" / "Resources" / installer.RECEIPT_NAME).read_text(encoding="utf-8"))
     assert receipt["default_surface"] == "workbench"
+    assert receipt["custom_protocol"] is True
     assert receipt["source_fingerprint"] == first["source_fingerprint"]
 
     # Second run with unchanged sources reuses cleanly without rebuilding
@@ -138,3 +112,94 @@ def test_resolve_app_dir_never_writes_system_applications_under_temp_home(tmp_pa
     monkeypatch.setenv("HOME", str(tmp_path))
     resolved = installer.resolve_app_dir(None)
     assert resolved == (tmp_path / "Applications").resolve()
+
+
+def test_thin_release_build_embeds_workbench_without_bundled_resources_or_sidecar(tmp_path, monkeypatch):
+    desktop = _make_fake_desktop_dir(tmp_path)
+    target_dir = tmp_path / "cargo-target"
+    recorded: dict[str, object] = {}
+
+    def fake_run(cmd, *, cwd, env, check):
+        recorded["cmd"] = list(cmd)
+        recorded["cwd"] = cwd
+        recorded["env"] = dict(env)
+        recorded["check"] = check
+        out = target_dir / "release" / installer.EXECUTABLE_NAME
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"#!/bin/sh\nexit 0\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/cargo" if name == "cargo" else None)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    binary = installer.build_release_binary(desktop, target_dir)
+    assert binary == target_dir / "release" / installer.EXECUTABLE_NAME
+    cmd = recorded["cmd"]
+    assert isinstance(cmd, list)
+    assert "--release" in cmd
+    idx = cmd.index("--features")
+    assert cmd[idx + 1] == "tauri/custom-protocol"
+    assert recorded["env"]["CARGO_TARGET_DIR"] == str(target_dir)
+    assert json.loads(recorded["env"]["TAURI_CONFIG"]) == {"bundle": {"resources": [], "externalBin": []}}
+
+
+def test_can_reuse_rejects_legacy_receipt_missing_custom_protocol(tmp_path):
+    desktop = _make_fake_desktop_dir(tmp_path)
+    fake_bin = tmp_path / "loopx-control-plane"
+    fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    app_dir = tmp_path / "Applications"
+
+    installed = installer.install_desktop_app(
+        desktop,
+        app_dir=app_dir,
+        target_dir=tmp_path / "cargo-target",
+        release_id="20261206T111800Z",
+        prebuilt_binary=fake_bin,
+    )
+    app_path = Path(str(installed["app_path"]))
+    fp = str(installed["source_fingerprint"])
+    assert installer.can_reuse_installed_app(app_path, fp) is True
+
+    # Simulate pre-fix #10254 receipt compiled without tauri/custom-protocol
+    receipt_path = app_path / "Contents" / "Resources" / installer.RECEIPT_NAME
+    legacy = json.loads(receipt_path.read_text(encoding="utf-8"))
+    legacy.pop("custom_protocol", None)
+    receipt_path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert installer.can_reuse_installed_app(app_path, fp) is False
+
+
+def test_clear_stale_managed_runtime_selection_only_drops_older_managed_releases(tmp_path, monkeypatch):
+    monkeypatch.setattr(installer.platform, "system", lambda: "Darwin")
+    selection = tmp_path / "Library" / "Application Support" / installer.BUNDLE_IDENTIFIER / "runtime-selection.json"
+    selection.parent.mkdir(parents=True)
+
+    # Older managed release -> cleared
+    old_exe = tmp_path / ".local" / "share" / "loopx" / "releases" / "20261205T143601Z" / "scripts" / "loopx"
+    old_exe.parent.mkdir(parents=True)
+    old_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    selection.write_text(
+        json.dumps({"schema_version": "desktop_runtime_selection_v1", "executable": str(old_exe)}),
+        encoding="utf-8",
+    )
+    assert installer.clear_stale_managed_runtime_selection(release_id="20261206T105736Z", home=tmp_path) is True
+    assert not selection.exists()
+
+    # Same release -> preserved
+    selection.write_text(
+        json.dumps({"schema_version": "desktop_runtime_selection_v1", "executable": str(old_exe)}),
+        encoding="utf-8",
+    )
+    assert installer.clear_stale_managed_runtime_selection(release_id="20261205T143601Z", home=tmp_path) is False
+    assert selection.exists()
+
+    # Custom executable outside managed releases root -> preserved
+    custom_exe = tmp_path / "dev" / "loopx" / "scripts" / "loopx"
+    custom_exe.parent.mkdir(parents=True)
+    custom_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    selection.write_text(
+        json.dumps({"schema_version": "desktop_runtime_selection_v1", "executable": str(custom_exe)}),
+        encoding="utf-8",
+    )
+    assert installer.clear_stale_managed_runtime_selection(release_id="20261206T105736Z", home=tmp_path) is False
+    assert selection.exists()

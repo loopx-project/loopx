@@ -88,7 +88,6 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-    TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
