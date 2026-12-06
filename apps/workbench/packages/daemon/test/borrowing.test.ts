@@ -23,7 +23,7 @@ import { turnAnswer } from '../src/coordination.js';
 import type { ToolJob } from '../src/tool-jobs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cli = join(here, '../bin/loochat');
+const cli = join(here, '../bin/loopx-context');
 const exec = promisify(execFile);
 const wait = async (check: () => boolean, timeout = 15000) => {
   const until = Date.now() + timeout;
@@ -86,7 +86,7 @@ test('Claude ACP process borrows native image generation through the scoped CLI,
     await wait(() => h.manager.threadView(h.root.id).status !== 'running');
     const second = h.store.listEventsOfType(h.root.id, 'turn.started').at(-1)!;
     assert.equal(second.data.text, 'next request', 'do not repeat the hint');
-    assert.equal((await h.runCli(['tools', 'skill'])).name, 'loochat-tools');
+    assert.equal((await h.runCli(['tools', 'skill'])).name, 'loopx-context-tools');
     const job = JSON.parse(turnAnswer(events, started.turnId));
     assert.equal(job.state, 'succeeded');
     assert.equal(h.manager.getThread(job.threadId).agent, 'art-account');

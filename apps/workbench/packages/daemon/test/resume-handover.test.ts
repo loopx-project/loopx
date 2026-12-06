@@ -67,7 +67,7 @@ test('an exhausted Codex account auto-forks to a lightweight continuation on the
     assert.equal(manager.getThread(next.id).forkGroup, thread.id);
     const starts = store.listEvents(next.id, 0, -1).filter(e => e.type === 'turn.started');
     assert.equal(starts.length, 1);
-    assert.match(String(starts[0].data.text), /<loochat-fork-anchor>/);
+    assert.match(String(starts[0].data.text), /<loopx-context kind="fork-anchor">/);
     assert.match(String(starts[0].data.text), /warm up/);
     assert.equal(String(starts[0].data.displayText ?? starts[0].data.text), 'quota-exhausted');
     assert.ok(store.listEvents(next.id, 0, -1).some(e => e.type === 'turn.done'));
@@ -115,6 +115,6 @@ test('manual cross-account continuation via POST /fork carries the failed ask wi
     const start = store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')!;
     assert.match(String(start.data.text), /out of plan: finish the report/);
     assert.match(String(start.data.text), /keep it short/);
-    assert.match(String(start.data.text), /<loochat-fork-anchor>/);
+    assert.match(String(start.data.text), /<loopx-context kind="fork-anchor">/);
   } finally { await manager.shutdown(); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

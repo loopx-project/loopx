@@ -48,22 +48,23 @@ test('the socket and ~/.loopx/loochat stay where an installation from before the
   assert.equal(homeDirectory(home), join(home, '.loopx', 'loochat'));
 });
 
-test('a message that already asks for progress under the old mark is not asked twice', () => {
-  const old = 'hello\n\n<limi-progress>\n...\n</limi-progress>';
-  assert.equal(progressInstructions(old), old);
-  assert.match(progressInstructions('hello'), /<loochat-progress>/);
+test('a message that already asks for progress under an old mark is not asked twice', () => {
+  for (const old of ['hello\n\n<limi-progress>\n...\n</limi-progress>', 'hello\n\n<loochat-progress>\n...\n</loochat-progress>']) {
+    assert.equal(progressInstructions(old), old);
+  }
+  assert.match(progressInstructions('hello'), /<loopx-context kind="progress">/);
 });
 
-test('limi still runs the CLI, and reads the hub address and token under their old names', async () => {
+test('loopx-context, loochat and limi all run the CLI, and read the hub address and token under their old names', async () => {
   const run = (bin: string, env: Record<string, string>) =>
     exec(process.execPath, [join(here, '../bin', bin), 'team', 'ls'], { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env } })
       .then(() => '', (err: { stderr: string }) => err.stderr);
   // No hub listens there: getting as far as connecting shows the token was found.
   const env = { LIMI_URL: 'http://127.0.0.1:9', RAH_TOKEN: 'token-0123456789abcdef' };
-  for (const bin of ['loochat', 'limi']) {
+  for (const bin of ['loopx-context', 'loochat', 'limi']) {
     const stderr = await run(bin, env);
     assert.doesNotMatch(stderr, /Set LOOCHAT_TOKEN/, bin);
     assert.match(stderr, /fetch failed|ECONNREFUSED/, bin);
   }
-  assert.match(await run('loochat', { LIMI_URL: 'http://127.0.0.1:9' }), /Set LOOCHAT_TOKEN/);
+  assert.match(await run('loopx-context', { LIMI_URL: 'http://127.0.0.1:9' }), /Set LOOCHAT_TOKEN/);
 });

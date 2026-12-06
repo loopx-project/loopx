@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const execFileAsync = promisify(execFile);
-const LOOCHAT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loochat');
+const LOOCHAT_BIN = resolve(dirname(fileURLToPath(import.meta.url)), '../bin/loopx-context');
 import { AttachmentStore } from '../src/attachments.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -982,13 +982,13 @@ test('main-dispatch CLI supports --model, falls back to default available coding
         ),
       (err: any) => {
         const stderr = String(err?.stderr ?? '');
-        assert.match(stderr, /loochat main-dispatch/);
+        assert.match(stderr, /loopx-context main-dispatch/);
         assert.doesNotMatch(stderr, /Enable collaboration/i);
         return true;
       },
     );
 
-    // 5. Running `loochat main-dispatch` outside a Goal main conversation produces a clear message without mentioning enabling collaboration.
+    // 5. Running `loopx-context main-dispatch` outside a Goal main conversation produces a clear message without mentioning enabling collaboration.
     await assert.rejects(
       () =>
         execFileAsync(

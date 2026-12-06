@@ -224,7 +224,7 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         {team.members.map(m => <button className="agent-member" key={m.id} onClick={() => setMemberId(m.id)}>
           <div className="agent-member-line"><strong>{m.name}{(m.thread?.forkKind === 'handoff' || m.thread?.handover) && <span className="auto-member-mark" role="img" aria-label={t('auto.transferred')} title={t('auto.transferred')}><IconHandover size={13} /></span>}</strong><span className={m.thread?.waiting ? 'coord-attention' : ''}>{memberStatus(m)}</span></div>
           <div className="coord-caption">{m.thread?.agent}{m.hostLabel ? ` · ${m.hostLabel}` : ''} · {m.thread?.cwd.split('/').slice(-2).join('/')}</div>
-          <p>{m.latest?.result?.split(/<(?:loochat|limi)-(?:coordination|team)>/)[0].slice(-160) || m.latest?.text.slice(0, 160) || t('team.waitingTask')}</p>
+          <p>{m.latest?.result?.split(/<loopx-context kind="(?:coordination(?:-note)?|team)">|<(?:loochat|limi)-(?:coordination(?:-note)?|team)>/)[0].slice(-160) || m.latest?.text.slice(0, 160) || t('team.waitingTask')}</p>
           {m.thread?.unread && <span className="coord-unread">{t('team.newOutput')}</span>}
         </button>)}
       </> : thread ? <ThreadView historyApi={threadApi} historyThreadId={thread.id} historyTitle={thread.title} items={timeline.items} roots={[thread.cwd, thread.cwdReal]} loadImage={id => optimistic.imageBlob(id) ? Promise.resolve(optimistic.imageBlob(id)!) : threadApi.attachment(thread.id, id)} loadFile={path => threadApi.threadFile(thread.id, path)} hasOlder={older} loadingOlder={loadingOlder} olderError={olderError || undefined} onLoadOlder={() => void loadOlder()} /> : <div className="agent-panel-empty">{t('team.childGone')}</div>}

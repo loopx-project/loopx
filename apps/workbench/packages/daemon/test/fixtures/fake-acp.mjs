@@ -358,10 +358,10 @@ rl.on('line', (line) => {
       const blocks = msg.params.prompt;
       let text = blocks.filter((p) => p.type === 'text').map((p) => p.text).join('');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
-      if (text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
+      if (text.includes('[LoopX interrupted-turn context]\n') || text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
       const askBody = text
-        .replace(/<loochat-fork-anchor>[\s\S]*?<\/loochat-fork-anchor>/g, '')
-        .replace(/<loochat-forks>[\s\S]*?<\/loochat-forks>/g, '');
+        .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
+        .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
       const lifecycle = text.match(/approval lifecycle (after-cancel|error|end|exit)/)?.[1];
       if (lifecycle) {
         if (lifecycle === 'after-cancel') {
@@ -495,7 +495,7 @@ rl.on('line', (line) => {
       // With the board's consent a turn is asked for a `[进度]` line; "report 待验收 …" writes one.
       const progress = /^report (进行中|待验收|需要你)\s*(.*)/.exec(text.split('\n')[0]);
       if (progress) {
-        const asked = text.includes('<loochat-progress>');
+        const asked = text.includes('<loopx-context kind="progress">') || text.includes('<loochat-progress>');
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: asked ? `已处理。\n\n[进度] ${progress[1]}：${progress[2]}` : '已处理。' } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
         return;
@@ -514,7 +514,7 @@ rl.on('line', (line) => {
         return;
       }
       if (text.split('\n')[0] === 'borrow-image') {
-        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loochat'), ...args], {
+        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], {
           input: JSON.stringify({ prompt: 'a paper fox' }), encoding: 'utf8',
         }));
         const tool = cli('tools', 'search', '生图')[0];
@@ -523,12 +523,12 @@ rl.on('line', (line) => {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
-      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
+      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
       if (mainDispatchMatch) {
         const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
         const binDir = process.env.LOOCHAT_BIN_DIR;
         const cliArgs = [
-          join(binDir || '', 'loochat'),
+          join(binDir || '', 'loopx-context'),
           'main-dispatch',
           '--agent', targetAgent.trim(),
           '--title', rawTitle.trim(),
@@ -611,7 +611,7 @@ rl.on('line', (line) => {
       if (!dsh || !text.includes('approve')) update({ sessionUpdate: 'tool_call_update', toolCallId: callId('t1'), status: 'completed', rawOutput: 'a.txt' });
       let visibleReplyText = text;
       if (process.env.FAKE_ACP_VISIBLE_ECHO === '1') {
-        const stripped = text.replace(/<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<loochat-/)[0].trim();
+        const stripped = text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<(?:loopx-context|loochat-)/)[0].trim();
         const delegatedObjective = stripped.includes('Acceptance criteria (done_when)') || stripped.includes('<steward_report') || stripped.startsWith('[Read-only task]')
           ? /(?:^|\n)Task:\s*[^\n]+\n([^\n]+)/.exec(stripped)?.[1]?.trim()
           : null;

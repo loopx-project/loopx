@@ -36,14 +36,14 @@ For agents:
 
 - Read freely. A matter's state is in its \`matter.md\` frontmatter, its continuation note in
   the body.
-- Change matters only through the \`loochat todo\` command (see \`loochat todo --help\`). Never edit
+- Change matters only through the \`loopx-context todo\` command (see \`loopx-context todo --help\`). Never edit
   a matter's \`matter.md\` by hand: LoopX overwrites it from its database, and hand edits are
   lost. A matter's \`artifacts/\` is different — working material (drafts, agendas, one-pagers)
   that LoopX's proactive runs may write there.
 - \`profile.md\` is the person's own notes; do not rewrite it unless asked.
 
 说明（中文）：这是 LoopX 为人维护的私人目录；\`matters/\` 下每个事项的 \`matter.md\` 由 LoopX 从数据库
-镜像生成，事项只能用 \`loochat todo\` 命令修改，不要直接改 \`matter.md\`。事项的 \`artifacts/\` 是工作材料
+镜像生成，事项只能用 \`loopx-context todo\` 命令修改，不要直接改 \`matter.md\`。事项的 \`artifacts/\` 是工作材料
 （草稿、提纲、一页纸），LoopX 的主动准备会写进去；\`profile.md\` 由人自己写。
 `;
 

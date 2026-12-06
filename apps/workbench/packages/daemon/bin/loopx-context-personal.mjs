@@ -1,31 +1,31 @@
 import { readFileSync } from 'node:fs';
-import { transport } from './loochat-tools.mjs';
-export const personalHelp = `loochat plan [--range hour|day|week|month]
-loochat prep add EVENT_ID
-loochat threads say ID --text-file FILE|-
-loochat threads stop ID
+import { transport } from './loopx-context-tools.mjs';
+export const personalHelp = `loopx-context plan [--range hour|day|week|month]
+loopx-context prep add EVENT_ID
+loopx-context threads say ID --text-file FILE|-
+loopx-context threads stop ID
 plan and prep are assistant-only; threads say/stop require the current human-initiated assistant turn.
-loochat dispatch --agent ID --cwd DIR --task-file FILE|- [--matter ID] [--title TEXT] [--model ID] [--now]
+loopx-context dispatch --agent ID --cwd DIR --task-file FILE|- [--matter ID] [--title TEXT] [--model ID] [--now]
 dispatch is assistant-only. Without --now it proposes a Start card; --now is only for an explicit request in the current human-initiated turn. Signals, reports and reviews never authorize it. Never dispatch pushing remotes, messaging others, deletion or payment.
-loochat todo
-loochat todo show ID
-loochat todo delegate ID
-loochat todo add --owner agent|me --text-file FILE|- [--parent ID] [--due TIME] [--horizon week|month|none] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--thread THREAD_ID ...]
-loochat todo update ID --rev N [--state open|waiting|done] [--waiting-on TEXT] [--due TIME] [--horizon week|month|none] [--follow-up TIME] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--note-file FILE|-] [--thread THREAD_ID ...] [--unlink THREAD_ID ...]
-loochat todo delete ID --rev N
-loochat todo propose-done ID --rev N --evidence-file FILE|-
-loochat signals show KEY
-loochat signals material KEY
-loochat profile show
-loochat threads [--since TIME] [--limit N]
-loochat threads show THREAD_ID [--before TURN_CURSOR] [--turns N]
-loochat threads show THREAD_ID --turn TURN_ID [--offset N --snapshot SEQ]
-loochat wish --text-file FILE|-
-loochat quiet
-loochat review on|off|status
-loochat review next TIME
-loochat settings
-loochat settings set KEY VALUE [--file FILE|-]
+loopx-context todo
+loopx-context todo show ID
+loopx-context todo delegate ID
+loopx-context todo add --owner agent|me --text-file FILE|- [--parent ID] [--due TIME] [--horizon week|month|none] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--thread THREAD_ID ...]
+loopx-context todo update ID --rev N [--state open|waiting|done] [--waiting-on TEXT] [--due TIME] [--horizon week|month|none] [--follow-up TIME] [--lane you|doing|wait|later|none] [--importance high|normal|low|none] [--urgent-until TIME|none] [--source-file FILE|- | --signal KEY] [--subscribe KIND:REF ...] [--unsubscribe KIND:REF ...] [--note-file FILE|-] [--thread THREAD_ID ...] [--unlink THREAD_ID ...]
+loopx-context todo delete ID --rev N
+loopx-context todo propose-done ID --rev N --evidence-file FILE|-
+loopx-context signals show KEY
+loopx-context signals material KEY
+loopx-context profile show
+loopx-context threads [--since TIME] [--limit N]
+loopx-context threads show THREAD_ID [--before TURN_CURSOR] [--turns N]
+loopx-context threads show THREAD_ID --turn TURN_ID [--offset N --snapshot SEQ]
+loopx-context wish --text-file FILE|-
+loopx-context quiet
+loopx-context review on|off|status
+loopx-context review next TIME
+loopx-context settings
+loopx-context settings set KEY VALUE [--file FILE|-]
 settings lists every personal domain (watch IDs are masked); set changes one field and echoes its domain.
 Settable keys: personal.agent|model (none clears), lark.enabled|intervalMin, lark.people|chats (名字:ID, comma-separated), brief.enabled|morning|evening (HH:mm), prep.enabled|leadMin, push.enabled|waiting|failure|notice (true/false), proactive.mode (off|observe|auto), proactive.repos (absolute paths, comma-separated, can only add).
 The personal directory, the push recipient and address, and removing allowed repos can only be changed by the person on the web page.
@@ -52,7 +52,7 @@ Read before writing: stale rev returns 409. For me commitments use propose-done;
 --thread links existing threads (repeat it for several); a me item that links threads other than the current one is written directly, otherwise it is a suggestion the person confirms.
 delete removes one item; delete its sub-items first. Finished me items are not deleted.
 threads lists threads with turns since TIME (default: local midnight six days ago), newest first: title, status, done, progress line, first and last ask, end of the last answer, linked todos.
-threads show pages one thread's history like loochat history; read only what a summary needs.
+threads show pages one thread's history like loopx-context history; read only what a summary needs.
 After changing a todo, update its continuation note before ending the turn (maximum 4000 Unicode characters).
 Note sections: ## 欠谁什么 / ## 定了什么（包括否决的路线和原因） / ## 做到哪（已完成的、可能仍在执行的，比如已提交但未确认的表单） / ## 下一步
 Do not store credentials in notes. TIME is ISO 8601; missing timezone means daemon local time. An empty TIME clears it.

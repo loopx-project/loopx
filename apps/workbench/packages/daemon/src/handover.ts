@@ -72,15 +72,15 @@ export function handoverBrief(info: {
   return [
     '# 接手',
     '',
-    `你接手 ${info.from} 在 hub 对话 ${info.threadId} 里的任务，看不到原对话。需要时自己读（找不到 loochat 就用 "$LOOCHAT_BIN_DIR/loochat"）：`,
-    `- \`loochat history ${info.threadId} --turns 6\`：按轮读成对问答和工具调用`,
+    `你接手 ${info.from} 在 hub 对话 ${info.threadId} 里的任务，看不到原对话。需要时自己读（找不到 loopx-context 就用 "$LOOCHAT_BIN_DIR/loopx-context"）：`,
+    `- \`loopx-context history ${info.threadId} --turns 6\`：按轮读成对问答和工具调用`,
     '',
     `工作目录 ${place}。沿用它和未提交的改动，先用 git status、git diff 对齐现状再继续。`,
-    ...(info.lead ? ['', '你现在是本次协作的主控：成员的结果会投给你，用 `loochat status` 查看成员和未交回的任务。'] : []),
+    ...(info.lead ? ['', '你现在是本次协作的主控：成员的结果会投给你，用 `loopx-context status` 查看成员和未交回的任务。'] : []),
   ].join('\n');
 }
 
-/** A few lines of where the thread stood, for the copyable brief. The rest is in `loochat history`. */
+/** A few lines of where the thread stood, for the copyable brief. The rest is in `loopx-context history`. */
 export function synthesizeBrief(events: StoredEvent[]): string {
   const { asks, lastFailed, lastAnswer, why, plan, files } = logFacts(events);
   const ask = lastFailed ? asks.at(-2) : asks.at(-1);
@@ -107,12 +107,12 @@ export interface ChainSegment {
 }
 
 /** The mark of the 0-token lightweight fork continuation anchor block. */
-export const FORK_ANCHOR_MARK = '<loochat-fork-anchor>';
+export const FORK_ANCHOR_MARK = '<loopx-context kind="fork-anchor">';
 
 /**
  * 0-Token continuation anchor assembled directly from the source thread's hub event log
  * (zero LLM calls). Captures modified files, open plan entries, and the last 3 turns as paired
- * user/assistant Q&A alongside a paired `loochat history --turns 6` pointer.
+ * user/assistant Q&A alongside a paired `loopx-context history --turns 6` pointer.
  */
 export function buildForkAnchor(
   source: {
@@ -179,8 +179,8 @@ export function buildForkAnchor(
   }
   lines.push(
     '',
-    `说明：若本轮是接着来源会话继续做，请直接基于以上锚点继续，并按需运行 \`loochat history ${source.id} --turns 6\` 读取更早轮次的成对问答（不要只靠 \`--user-inputs\` 猜结论；\`--user-inputs\` 仅作轮次目录用于定位 \`--turn <turnId>\`）。若本轮开启的是全新独立话题，可忽略上述锚点。`,
-    '</loochat-fork-anchor>',
+    `说明：若本轮是接着来源会话继续做，请直接基于以上锚点继续，并按需运行 \`loopx-context history ${source.id} --turns 6\` 读取更早轮次的成对问答（不要只靠 \`--user-inputs\` 猜结论；\`--user-inputs\` 仅作轮次目录用于定位 \`--turn <turnId>\`）。若本轮开启的是全新独立话题，可忽略上述锚点。`,
+    '</loopx-context>',
   );
   return lines.join('\n');
 }

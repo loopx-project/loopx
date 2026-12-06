@@ -15,7 +15,7 @@ import { ThreadManager } from '../src/threads.js';
 import { sessionEnvironment } from '../src/adapters/types.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cli = join(here, '../bin/loochat');
+const cli = join(here, '../bin/loopx-context');
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-handover-reader-'));
   const registry = new AgentRegistry(['pi', 'claude', 'codex', 'agy', 'traex', 'zcode'].map(adapter => ({
@@ -152,7 +152,7 @@ test('handover CLI reads ancestors without collaboration, pages safely and rejec
     assert.ok('summary' in summary);
     // The same clean brief the auto handover sends: where to look, a few lines of progress.
     assert.match(summary.summary, /# 接手/);
-    assert.match(summary.summary, /loochat history /);
+    assert.match(summary.summary, /loopx-context history /);
     assert.match(summary.summary, /看不到原对话/);
     assert.match(summary.summary, /git status、git diff 对齐现状再继续/);
     assert.doesNotMatch(summary.summary, new RegExp(env.LOOCHAT_HANDOVER_KEY));

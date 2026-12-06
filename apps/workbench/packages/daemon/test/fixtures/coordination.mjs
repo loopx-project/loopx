@@ -3,8 +3,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 // Deliberately use the same CLI a real agent would execute, with its injected environment.
 export function coordinationFixture(text) {
-  const body = text.split(/<loochat-(?:coordination(?:-note)?|team)>/)[0].trim();
-  if (text.includes('<loochat-team>')) {
+  const body = text.split(/<loopx-context kind="(?:coordination(?:-note)?|team)">|<loochat-(?:coordination(?:-note)?|team)>/)[0].trim();
+  if (text.includes('<loopx-context kind="team">') || text.includes('<loochat-team>')) {
     if (body.endsWith('TEAM_ENV')) return `loochat-ready:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)}`;
     if (body.endsWith('TEAM_FINISH')) return 'Task finished after continuation.';
     if (body.endsWith('TEAM_STOP')) return '@dev slow\n@reviewer TEAM_MULTI_REVIEW';
@@ -44,16 +44,16 @@ export function coordinationFixture(text) {
   if (body === 'LOOCHAT_ENV' || body.endsWith('\nLOOCHAT_ENV')) return `loochat-ready:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)};cwd:${process.cwd()}`;
   if (body === 'LOOCHAT_HANDOVER_ENV' || body.startsWith('LOOCHAT_HANDOVER_ENV\n')) {
     const ready = Boolean(process.env.LOOCHAT_HANDOVER_SOCKET && process.env.LOOCHAT_HANDOVER_KEY);
-    return `handover-ready:${ready};collaboration:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)};${ready ? execFileSync('loochat', ['handover'], { encoding: 'utf8' }).trim() : ''}`;
+    return `handover-ready:${ready};collaboration:${Boolean(process.env.LOOCHAT_TEAM_SOCKET && process.env.LOOCHAT_TEAM_KEY)};${ready ? execFileSync('loopx-context', ['handover'], { encoding: 'utf8' }).trim() : ''}`;
   }
   const command = /LOOCHAT_COMMAND:([A-Za-z0-9+/=]+)/.exec(body);
   if (command && !body.startsWith('[协作消息')) {
     const { args, text: message = '' } = JSON.parse(Buffer.from(command[1], 'base64').toString());
-    return execFileSync('loochat', args, { input: message, encoding: 'utf8' }).trim();
+    return execFileSync('loopx-context', args, { input: message, encoding: 'utf8' }).trim();
   }
   if (body.endsWith('LOOCHAT_WRITE')) {
     writeFileSync('review-document.md', '# Design\n\nFirst draft.\n');
-    execFileSync('loochat', ['send', 'reviewer', '--message-file', '-', '--request-id', 'review-draft'], { input: 'LOOCHAT_REVIEW', encoding: 'utf8' });
+    execFileSync('loopx-context', ['send', 'reviewer', '--message-file', '-', '--request-id', 'review-draft'], { input: 'LOOCHAT_REVIEW', encoding: 'utf8' });
     return '文档初稿已写入 review-document.md，已请求审查。';
   }
   if (body.endsWith('LOOCHAT_REVIEW')) return `审查完成：${readFileSync('review-document.md', 'utf8').includes('First draft') ? '请补充异常处理。' : '未找到初稿。'}`;

@@ -30,7 +30,7 @@ test('personal files: ensure scaffolds once and never overwrites what is already
     await files.ensure();
     assert.match(readFileSync(join(dir, '.gitignore'), 'utf8'), /(^|\n)\.loochat\/(\n|$)/);
     const agents = readFileSync(join(dir, 'AGENTS.md'), 'utf8');
-    assert.match(agents, /loochat todo/);
+    assert.match(agents, /loopx-context todo/);
     assert.match(agents, /matters/);
     const profile = readFileSync(join(dir, 'profile.md'), 'utf8');
     for (const heading of ['我在意什么', '老板和 PM', '周报节奏', '重要的判断', '不要打扰我的时间']) {

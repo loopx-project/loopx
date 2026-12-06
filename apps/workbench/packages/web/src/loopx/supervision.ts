@@ -208,6 +208,7 @@ export function selectTasksForStandingSupervision(
 const PROTOCOL_NOISE_PATTERNS: RegExp[] = [
   /<\/?closeout\b/i,
   /<\/?steward_report\b/i,
+  /<\/?loopx-context\b/i,
   /<\/?loochat-loopx\b/i,
   /\bmerged="yes\|no\|n\/a"/i,
   /\bdeployed="yes\|no\|n\/a"/i,

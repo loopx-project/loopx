@@ -464,7 +464,7 @@ export class PersonalExplore {
       // The person's own words only: display text, hub-injected turns filtered out, agent output never read.
       const texts = this.store.userTurns(thread.id, 3, cutoff)
         .map(turn => turn.text)
-        .filter(text => text.trim() && !/^(# 交接信息|# 接手|飞书 · )/.test(text) && !text.includes('<loochat-'))
+        .filter(text => text.trim() && !/^(# 交接信息|# 接手|飞书 · )/.test(text) && !text.includes('<loopx-context') && !text.includes('<loochat-'))
         .reverse();
       const dir = basename(thread.cwd) || thread.cwd;
       dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);

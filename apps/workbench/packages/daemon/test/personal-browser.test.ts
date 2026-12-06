@@ -19,7 +19,7 @@ import { Workdirs } from '../src/workdirs.js';
 const here = dirname(fileURLToPath(import.meta.url));
 const fakeChrome = join(here, 'fixtures/fake-chrome.mjs');
 const fakeAgentBrowser = join(here, 'fixtures/fake-agent-browser.mjs');
-const cli = join(here, '../bin/loochat');
+const cli = join(here, '../bin/loopx-context');
 
 type LogEntry = { pid?: number; display?: string; args?: string[]; hubSecrets?: string[]; opened?: string; exited?: boolean };
 
@@ -165,7 +165,7 @@ async function service(h: ReturnType<typeof harness>) {
     } };
 }
 
-test('agents find the browser on demand through loochat tools, with usage only when described', async () => {
+test('agents find the browser on demand through loopx-context tools, with usage only when described', async () => {
   const h = harness();
   const s = await service(h);
   const prev = process.env.LOOCHAT_AGENT_BROWSER;
@@ -173,26 +173,29 @@ test('agents find the browser on demand through loochat tools, with usage only w
   try {
     for (const query of ['浏览器', '邮箱', 'gmail', 'browser']) {
       const found = await s.borrowing.command(s.root.id, { op: 'tools.search', query }) as any[];
-      assert.deepEqual(found.map(t => t.id), ['loochat/browser'], query);
+      assert.deepEqual(found.map(t => t.id), ['loopx/browser'], query);
       assert.equal(found[0].usage, undefined, 'search stays short');
     }
     assert.deepEqual(await s.borrowing.command(s.root.id, { op: 'tools.search', query: '生图' }), []);
-    const spec = await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loochat/browser' }) as any;
+    const spec = await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loopx/browser' }) as any;
     assert.equal(spec.mode, 'direct');
     assert.equal(spec.availability, 'available');
     assert.equal(spec.running, false, 'describing does not start Chrome');
-    assert.ok(spec.usage.some((line: string) => line.includes('loochat browser snapshot')));
+    assert.ok(spec.usage.some((line: string) => line.includes('loopx-context browser snapshot')));
+    // Legacy loochat/browser ID continues to describe and reject direct tools.run.
+    assert.equal((await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loochat/browser' }) as any).id, 'loopx/browser');
     assert.equal(h.launches().length, 0);
+    await assert.rejects(s.borrowing.command(s.root.id, { op: 'tools.run', tool: 'loopx/browser', requestId: 'x', input: {} }), /used directly/);
     await assert.rejects(s.borrowing.command(s.root.id, { op: 'tools.run', tool: 'loochat/browser', requestId: 'x', input: {} }), /used directly/);
 
     process.env.LOOCHAT_AGENT_BROWSER = '/nonexistent/agent-browser';
-    const missing = await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loochat/browser' }) as any;
+    const missing = await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loopx/browser' }) as any;
     assert.equal(missing.availability, 'unavailable');
     assert.match(missing.reason, /征得同意后运行 npm install -g agent-browser/);
     assert.ok(missing.usage.length, 'usage is there for after the install');
     // Installing it later is enough: each look checks again, without restarting LoopX.
     process.env.LOOCHAT_AGENT_BROWSER = fakeAgentBrowser;
-    assert.equal((await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loochat/browser' }) as any).availability, 'available');
+    assert.equal((await s.borrowing.command(s.root.id, { op: 'tools.describe', tool: 'loopx/browser' }) as any).availability, 'available');
   } finally {
     if (prev === undefined) delete process.env.LOOCHAT_AGENT_BROWSER; else process.env.LOOCHAT_AGENT_BROWSER = prev;
     await s.close(); h.close();
@@ -203,7 +206,7 @@ const run = (args: string[], env: NodeJS.ProcessEnv) => new Promise<{ code: numb
   execFile(process.execPath, [cli, ...args], { env }, (err, stdout, stderr) => resolve({ code: err ? (err as any).code ?? 1 : 0, stdout, stderr }));
 });
 
-test('loochat browser passes agent-browser commands through, connected to the person\'s browser', async () => {
+test('loopx-context browser passes agent-browser commands through, connected to the person\'s browser', async () => {
   const h = harness();
   const s = await service(h);
   try {
@@ -219,7 +222,7 @@ test('loochat browser passes agent-browser commands through, connected to the pe
     assert.deepEqual(seen.args, ['get', 'attr', '@e3', 'href', '--help'], 'arguments, --help included, belong to agent-browser');
     assert.equal(seen.cdp, String(port));
     assert.equal(seen.boundaries, '1');
-    assert.equal(seen.session, 'loochat');
+    assert.equal(seen.session, 'loopx-workbench');
     assert.equal(seen.idle, '600000');
     assert.equal(h.launches().length, 1, 'later commands reuse the running browser');
 

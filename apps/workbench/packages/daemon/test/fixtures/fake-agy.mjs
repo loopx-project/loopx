@@ -153,7 +153,7 @@ let advanceIndex = 0;
 let advanceScript = '';
 function runTurn(text) {
   // Fixture commands belong to the current ask, not the interrupted request in its envelope.
-  if (text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
+  if (text.includes('[LoopX interrupted-turn context]\n') || text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
   step({ step_index: stepIndex++, state: 'DONE', step_type: 'user_input' });
   if (process.env.FAKE_AGY_WEB && text.startsWith('Search the web using')) {
     const index = stepIndex++;
@@ -193,12 +193,11 @@ function runTurn(text) {
     return;
   }
   const body = text
-    .replace(/<loochat-context>[\s\S]*?<\/loochat-context>/g, '')
-    .replace(/<loochat-fork-anchor>[\s\S]*?<\/loochat-fork-anchor>/g, '')
-    .replace(/<loochat-forks>[\s\S]*?<\/loochat-forks>/g, '')
-    .split(/<loochat-(?:coordination|team|tools|todo|progress)>/)[0]
+    .replace(/<loopx-context(?:\s+kind="(?:fork-anchor|forks)")?>[\s\S]*?<\/loopx-context>/g, '')
+    .replace(/<loochat-(?:context|fork-anchor|forks)>[\s\S]*?<\/loochat-(?:context|fork-anchor|forks)>/g, '')
+    .split(/<loopx-context kind="(?:coordination|team|tools|todo|progress)">|<loochat-(?:coordination|team|tools|todo|progress)>/)[0]
     .trim();
-  const isForkContinuation = text.includes('<loochat-fork-anchor>');
+  const isForkContinuation = text.includes('<loopx-context kind="fork-anchor">') || text.includes('<loochat-fork-anchor>');
   // FAKE_AGY_ADVANCE names a script file consumed one line per turn, in order: "wait:<what>[:<minutes>]"
   // ends the reply with a `[进度] 等外部` line, "doing:<note>" with `[进度] 进行中`, "review" / "blocked"
   // with their stages, "error:<message>" fails the turn, "plain:<text>" answers with no progress

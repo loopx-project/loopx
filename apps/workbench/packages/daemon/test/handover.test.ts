@@ -15,7 +15,7 @@ const ev = (turnId: string | null, type: StoredEvent['type'], data: Record<strin
 
 test('the brief handover points at the source and tells the successor to align before going on', () => {
   const head = handoverBrief({ threadId: 'src', from: 'Claude Code 3', cwd: '/work', worktree: { root: '/work', branch: 'feat' }, lead: true });
-  assert.match(head, /loochat history src/);
+  assert.match(head, /loopx-context history src/);
   assert.match(head, /分支 feat/);
   assert.match(head, /主控/);
   assert.doesNotMatch(handoverBrief({ threadId: 'src', from: 'pi', cwd: '/work' }), /主控/);
@@ -65,7 +65,7 @@ test('a handover or imported turn is not listed as the thread\u2019s last ask or
 
 test('the brief handover points at the source and keeps progress to a few lines', () => {
   const head = handoverBrief({ threadId: 'src', from: 'Claude Code 3', cwd: '/work', worktree: { root: '/work', branch: 'feat' }, lead: true });
-  assert.match(head, /loochat history src/);
+  assert.match(head, /loopx-context history src/);
   assert.match(head, /分支 feat/);
   assert.match(head, /主控/);
   assert.doesNotMatch(handoverBrief({ threadId: 'src', from: 'pi', cwd: '/work' }), /主控/);
@@ -95,9 +95,9 @@ test('buildForkAnchor builds a compact 0-token anchor pointing back to the paren
     ],
   );
   assert.ok(anchor);
-  assert.match(anchor, /^<loochat-fork-anchor>/);
-  assert.match(anchor, /loochat history src-1/);
+  assert.match(anchor, /^<loopx-context kind="fork-anchor">/);
+  assert.match(anchor, /loopx-context history src-1/);
   assert.match(anchor, /检查日志/);
   assert.match(anchor, /日志里发现超时/);
-  assert.match(anchor, /<\/loochat-fork-anchor>$/);
+  assert.match(anchor, /<\/loopx-context>$/);
 });
