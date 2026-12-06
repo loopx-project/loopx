@@ -395,9 +395,10 @@ class NodeSidecarPropertyTests(unittest.TestCase):
 
             # Failed manifest commit rolls back binary_path so no mismatched pair is left on disk.
             rollback_root = self.root / "rollback-repo"
-            (rollback_root / sidecar.SIDECAR_BINARIES_RELDIR).mkdir(parents=True, exist_ok=True)
-            rollback_manifest = rollback_root / sidecar.SIDECAR_BINARIES_RELDIR / spec.manifest_filename
-            rollback_binary = rollback_root / sidecar.SIDECAR_BINARIES_RELDIR / spec.staged_filename
+            rollback_bin_dir = rollback_root / "apps/desktop/loopx-control-plane/src-tauri/binaries"
+            rollback_bin_dir.mkdir(parents=True, exist_ok=True)
+            rollback_manifest = rollback_bin_dir / tmap[self.linux_triple].manifest_filename
+            rollback_binary = rollback_bin_dir / tmap[self.linux_triple].staged_filename
             rollback_manifest.mkdir()
             with self.assertRaises(sidecar.SidecarStagingError):
                 sidecar.stage_sidecar(rollback_root, target_triple=self.linux_triple, archive_override=archive, skip_exec_verify=True, targets=tmap)
