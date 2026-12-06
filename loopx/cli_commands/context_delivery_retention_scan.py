@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -677,6 +678,7 @@ def _collect_active_continuity_references(
     resolved_root: Path,
     max_scan_bytes: int,
     read_json: _JsonObjectReader = _read_regular_json_object,
+    on_dir_json: Callable[[Path, dict[str, object]], None] | None = None,
 ) -> tuple[set[str], set[str], int] | None:
     """Read active continuity JSONs under a strict byte budget; return None to fail closed."""
     protected: set[str] = set()
@@ -699,30 +701,89 @@ def _collect_active_continuity_references(
                 return None
             if bytes_used + file_stat.st_size > max_scan_bytes:
                 return None
-            loaded = read_json(path, uid=uid)
+            loaded = read_json(
+                path,
+                uid=uid,
+                max_bytes=min(_MAX_CAPTURE_JSON_BYTES, max_scan_bytes - bytes_used),
+            )
             if loaded is None:
                 return None
-            bytes_used += file_stat.st_size
-            parsed, _ = loaded
+            parsed, raw = loaded
+            bytes_used += len(raw)
             found_names, found_digests = _extract_capture_names_and_digests(
                 parsed, abs_root=abs_root, resolved_root=resolved_root
             )
             protected.update(found_names)
             active_digests.update(found_digests)
+            if on_dir_json is not None:
+                on_dir_json(subdir, parsed)
     return protected, active_digests, bytes_used
 
 
-def _file_contains_any_needle(
-    path: Path,
-    *,
+_FAST_NEEDLE_PREFIXES: tuple[bytes, ...] = (
+    b"decision-",
+    b"recovery-",
+    b"settlement-",
+    b"context-",
+    b"prepared-",
+    b"readiness-",
+)
+
+
+@lru_cache(maxsize=8)
+def _compile_needle_groups(
     needles: tuple[bytes, ...],
-    overlap: int,
-    uid: int | None,
-    expected_size: int,
-    budget_remaining: int,
+) -> tuple[tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...], tuple[bytes, ...]]:
+    groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
+    covered: set[bytes] = set()
+    for pfx in _FAST_NEEDLE_PREFIXES:
+        sub = frozenset(n for n in needles if n.startswith(pfx))
+        if sub:
+            covered.update(sub)
+            lengths = tuple(sorted({len(n) for n in sub}))
+            groups.append((pfx, lengths, sub))
+    other = tuple(n for n in needles if n not in covered)
+    return tuple(groups), other
+
+
+def _scan_window_needles(
+    window: bytes,
+    groups: tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...],
+    other: tuple[bytes, ...],
+    matched_out: set[bytes] | None,
+) -> bool:
+    found = False
+    for pfx, lengths, sub in groups:
+        pos, step = window.find(pfx), len(pfx)
+        while pos != -1:
+            for length in lengths:
+                hit = window[pos : pos + length]
+                if hit in sub:
+                    if matched_out is None:
+                        return True
+                    matched_out.add(hit)
+                    found = True
+            pos = window.find(pfx, pos + step)
+    for needle in other:
+        if needle in window:
+            if matched_out is None:
+                return True
+            matched_out.add(needle)
+            found = True
+    return found
+
+
+def _stream_file_for_needles(
+    path: Path, *, needles: tuple[bytes, ...], overlap: int, uid: int | None,
+    expected_size: int, budget_remaining: int,
+    matched_out: set[bytes] | None = None, zero_size_status: str = "not_capture",
 ) -> tuple[str, int]:
-    """Stream a regular file in 64 KiB chunks; fail closed on unreadable or budget overrun."""
-    if expected_size > budget_remaining:
+    """Stream a regular file in bounded 64 KiB chunks under strict byte budget."""
+    if expected_size <= 0:
+        return zero_size_status, 0
+    if expected_size > _MAX_CAPTURE_JSON_BYTES:
+        return "not_capture", 0
+    if budget_remaining < 0 or expected_size > budget_remaining:
         return "budget_exceeded", 0
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -733,29 +794,56 @@ def _file_contains_any_needle(
     try:
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) or (uid is not None and info.st_uid != uid):
                 return "not_capture", 0
-            if uid is not None and info.st_uid != uid:
-                return "not_capture", 0
-            if info.st_size <= 0 or info.st_size > _MAX_CAPTURE_JSON_BYTES:
+            if info.st_size <= 0:
+                return zero_size_status, 0
+            if info.st_size > _MAX_CAPTURE_JSON_BYTES:
                 return "not_capture", 0
             if info.st_size > budget_remaining:
                 return "budget_exceeded", 0
+            if not needles:
+                return "miss", 0
+            groups, other = _compile_needle_groups(needles)
             tail = b""
             while True:
-                chunk = stream.read(_REF_SCAN_CHUNK_BYTES)
+                read_len = min(_REF_SCAN_CHUNK_BYTES, (budget_remaining - bytes_read) + 1)
+                chunk = stream.read(read_len)
                 if not chunk:
                     break
                 bytes_read += len(chunk)
                 if bytes_read > budget_remaining:
                     return "budget_exceeded", bytes_read
                 window = tail + chunk
-                if any(needle in window for needle in needles):
+                hit = _scan_window_needles(window, groups, other, matched_out)
+                if matched_out is None and hit:
                     return "match", bytes_read
+                if matched_out is not None and all(n in matched_out for n in needles):
+                    return "all_matched", bytes_read
                 tail = window[-overlap:] if overlap > 0 else b""
-            return "miss", bytes_read
+            return ("match" if matched_out else "miss"), bytes_read
     except OSError:
         return "unreadable", bytes_read
+
+
+def _file_contains_any_needle(
+    path: Path, *, needles: tuple[bytes, ...], overlap: int, uid: int | None,
+    expected_size: int, budget_remaining: int,
+) -> tuple[str, int]:
+    return _stream_file_for_needles(
+        path, needles=needles, overlap=overlap, uid=uid, expected_size=expected_size,
+        budget_remaining=budget_remaining, matched_out=None, zero_size_status="not_capture",
+    )
+
+
+def _scan_file_for_needle_matches(
+    path: Path, *, needles: tuple[bytes, ...], overlap: int, uid: int | None,
+    expected_size: int, budget_remaining: int, matched_out: set[bytes],
+) -> tuple[str, int]:
+    return _stream_file_for_needles(
+        path, needles=needles, overlap=overlap, uid=uid, expected_size=expected_size,
+        budget_remaining=budget_remaining, matched_out=matched_out, zero_size_status="miss",
+    )
 
 
 def _scan_dir_entries_for_needles(
@@ -779,9 +867,7 @@ def _scan_dir_entries_for_needles(
 
 
 def _collect_root_entries(
-    root: Path,
-    *,
-    uid: int | None,
+    root: Path, *, uid: int | None,
 ) -> tuple[dict[str, list[_ShallowDirectory]], list[Path], int] | None:
     by_prefix: dict[str, list[_ShallowDirectory]] = {
         prefix: [] for prefix in CONTEXT_DELIVERY_EPHEMERAL_PREFIXES
@@ -798,9 +884,7 @@ def _collect_root_entries(
                     entry_stat = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(
-                    entry_stat.st_mode
-                ):
+                if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(entry_stat.st_mode):
                     continue
                 if uid is not None and entry_stat.st_uid != uid:
                     continue
@@ -811,11 +895,8 @@ def _collect_root_entries(
                 ephemeral_count += 1
                 by_prefix[prefix].append(
                     _ShallowDirectory(
-                        mtime=entry_stat.st_mtime,
-                        mtime_ns=entry_stat.st_mtime_ns,
-                        name=name,
-                        path=Path(entry.path),
-                        prefix=prefix,
+                        mtime=entry_stat.st_mtime, mtime_ns=entry_stat.st_mtime_ns,
+                        name=name, path=Path(entry.path), prefix=prefix,
                     )
                 )
     except OSError:
@@ -824,9 +905,7 @@ def _collect_root_entries(
 
 
 def _expand_protected_closure(
-    seed_names: set[str],
-    *,
-    owned_by_name: Mapping[str, _CandidateDirectory],
+    seed_names: set[str], *, owned_by_name: Mapping[str, _CandidateDirectory],
 ) -> set[str]:
     protected = set(seed_names)
     queue: deque[str] = deque(seed_names)
@@ -843,23 +922,16 @@ def _expand_protected_closure(
 
 
 def _partition_shallow_candidates(
-    shallow_by_prefix: Mapping[str, list[_ShallowDirectory]],
-    *,
-    protected_names: frozenset[str] | set[str],
-    current_now: float,
-    min_age_seconds: float,
-    keep_recent_per_prefix: int,
+    shallow_by_prefix: Mapping[str, list[_ShallowDirectory]], *,
+    protected_names: frozenset[str] | set[str], current_now: float,
+    min_age_seconds: float, keep_recent_per_prefix: int,
 ) -> tuple[list[_ShallowDirectory], list[_ShallowDirectory]]:
     cutoff = current_now - min_age_seconds
     aged_shallow: list[_ShallowDirectory] = []
     kept_shallow: list[_ShallowDirectory] = []
     for prefix in CONTEXT_DELIVERY_EPHEMERAL_PREFIXES:
-        kept_shallow.extend(
-            item for item in shallow_by_prefix[prefix] if item.name in protected_names
-        )
-        group = [
-            item for item in shallow_by_prefix[prefix] if item.name not in protected_names
-        ]
+        kept_shallow.extend(i for i in shallow_by_prefix[prefix] if i.name in protected_names)
+        group = [i for i in shallow_by_prefix[prefix] if i.name not in protected_names]
         if not group:
             continue
         group.sort(key=lambda item: (item.mtime, item.name))
@@ -868,22 +940,15 @@ def _partition_shallow_candidates(
             kept_shallow.extend(group)
             continue
         for candidate in group[:excess]:
-            if candidate.mtime <= cutoff:
-                aged_shallow.append(candidate)
-            else:
-                kept_shallow.append(candidate)
+            (aged_shallow if candidate.mtime <= cutoff else kept_shallow).append(candidate)
         kept_shallow.extend(group[excess:])
     aged_shallow.sort(key=lambda item: (item.mtime, item.name))
     return aged_shallow, kept_shallow
 
 
 def _candidate_is_directly_protected(
-    owned: _CandidateDirectory,
-    *,
-    protected: set[str],
-    active_digests: set[str],
-    runtime_root: Path | None,
-    settlement_cache: dict[tuple[str, str, str, str], bool],
+    owned: _CandidateDirectory, *, protected: set[str], active_digests: set[str],
+    runtime_root: Path | None, settlement_cache: dict[tuple[str, str, str, str], bool],
 ) -> bool:
     return (
         owned.name in protected

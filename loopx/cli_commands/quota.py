@@ -395,6 +395,15 @@ def handle_quota_command(
             )
         print_payload(payload, args.format, render_quota_receipt)
         return 0 if payload["ok"] else 1
+    if args.quota_command == "context-prune":
+        from .quota_context_prune import handle_context_prune_command
+
+        return handle_context_prune_command(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            print_payload=print_payload,
+        )
     native_result = handle_native_context_command(
         args,
         print_payload=print_payload,
