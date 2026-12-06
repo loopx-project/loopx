@@ -9,7 +9,7 @@ import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
-import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
+import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_requirements.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboundActionSelection, selectedWorkTodoId}
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
@@ -18,7 +18,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedSuggestedOutcomeIds, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -1673,29 +1673,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...source, "content", "outcome_context");
     const sourceRow = object(_source), content = object(sourceRow?.content);
     const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
-    const outcomes = requirements?.outcomes, navigation = object(content?.outcome_context);
-    const identityAgent = object(context.agent_identity)?.agent_id;
-    const agentId = context.agent_id ?? identityAgent;
-    const suggested = navigation?.suggested_outcome_ids;
-    // Reuse the acceptance owner's relationship navigation; do not infer scope
-    // from ownership or prose. This only expands the starting read: other
-    // outcomes and the original required-read obligations remain available.
-    const expand = sourceRow?.source === "goal_acceptance" && content?.ok !== false
-      && content?.status === "loaded" && content.decision_read_from_provider === true
-      && content.legacy_fallback_used === false && content.read_complete !== false
-      && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
-      && navigation?.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
-      && typeof context.goal_id === "string" && navigation.goal_id === context.goal_id
-      && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
-      && (context.agent_id === undefined || identityAgent === undefined || context.agent_id === identityAgent)
-      && typeof object(context.selected_todo)?.todo_id === "string"
-      && navigation.todo_id === object(context.selected_todo)?.todo_id
-      && navigation.outcome_revision === requirements.revision
-      && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
-      && Array.isArray(outcomes) && Array.isArray(suggested)
-      && suggested.every(id => typeof id === "string"
-        && outcomes.filter(value => object(value)?.id === id).length === 1);
-    const expanded = new Set(expand ? suggested as string[] : []);
+    const outcomes = requirements?.outcomes;
+    // Use the same captured relationship basis as staged review.
+    const expanded = capturedSuggestedOutcomeIds(context, sourceRow ?? {}, requirements) ?? new Set<string>();
     const requirementsPath = [...source, "content", "goal_acceptance_contract", "outcome_requirements"];
     if (requirements?.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE) {
       for (const field of [
