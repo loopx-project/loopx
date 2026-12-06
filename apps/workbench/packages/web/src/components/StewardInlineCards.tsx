@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import type {
   Api,
   StewardGovernanceTier,
@@ -23,6 +23,7 @@ import {
   type CoreActionProposal,
 } from '../loopx/actions';
 import type { ManagerMessage } from '../loopx/manager';
+import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
 import { cleanCardDisplayText } from '../loopx/supervision';
 import { IconChevron, IconChevronRight } from './icons';
 
@@ -908,8 +909,14 @@ export function StewardInlineCards({
   );
 }
 
-type DockTab = 'needs_you' | 'in_progress' | 'reviewing' | 'concerns' | 'ledger' | null;
+type DockTab = 'needs_you' | 'in_progress' | 'reviewing' | 'concerns' | 'monitors' | 'ledger' | null;
 type DockTierFilter = 'all' | StewardGovernanceTier;
+
+function formatMonitorDueLabel(iso: string | null | undefined): string {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return t('loopx.monitors.unscheduled');
+  if (Date.parse(iso) <= Date.now()) return `${t('loopx.monitors.dueNow')} · ${formatDateTime(iso)}`;
+  return formatDateTime(iso);
+}
 
 function ledgerItemTier(item: StewardLedgerItem): StewardGovernanceTier {
   if (item.governanceTier) return item.governanceTier;
@@ -934,6 +941,9 @@ export function StewardStatusDock({
   surface,
   ledger,
   api,
+  token,
+  stewardGoalId,
+  stewardMonitorCount,
   onChanged,
   onOpenGoal,
   onOpenThread,
@@ -944,6 +954,9 @@ export function StewardStatusDock({
   surface: StewardSurfaceSnapshot | null;
   ledger?: StewardLedgerSnapshot | null;
   api?: Api;
+  token?: string;
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onChanged: () => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
@@ -954,6 +967,44 @@ export function StewardStatusDock({
   const [dockTier, setDockTier] = useState<DockTierFilter>('all');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [trayError, setTrayError] = useState<Record<string, string>>({});
+  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
+  const [monitorsError, setMonitorsError] = useState<string | null>(null);
+  const [monitorsRev, setMonitorsRev] = useState(0);
+  const [triggeredMonitors, setTriggeredMonitors] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    setMonitorState((prev) => (prev && prev.goalId === stewardGoalId ? prev : null));
+    setMonitorsError(null);
+    setTriggeredMonitors({});
+    setTrayError({});
+  }, [token, stewardGoalId]);
+  useEffect(() => {
+    if (!stewardGoalId) {
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = stewardGoalId;
+    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
+      (data) => {
+        if (!active) return;
+        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
+        setMonitorsError(null);
+      },
+      (err) => {
+        if (!active || controller.signal.aborted) return;
+        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
+        setMonitorsError(err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, stewardGoalId, monitorsRev]);
+  const loadedMonitors = monitorState && monitorState.goalId === stewardGoalId ? monitorState.items : null;
+  const loadedMonitorGoalId = monitorState && monitorState.goalId === stewardGoalId ? monitorState.goalId : null;
+  const monitorCount = loadedMonitors !== null ? loadedMonitors.length : (stewardMonitorCount ?? 0);
+  const showMonitorsPill = Boolean(stewardGoalId && (monitorCount > 0 || monitorsError || openTab === 'monitors'));
   const needsYouCount = waitingGoals.length + (surface?.counts.needsYou ?? 0);
   const inProgressItems = surface?.inProgress ?? [];
   const reviewingItems = surface?.stewardReviewing ?? [];
@@ -1039,7 +1090,8 @@ export function StewardStatusDock({
     inProgressItems.length === 0 &&
     reviewingItems.length === 0 &&
     concernCount === 0 &&
-    ledgerItems.length === 0
+    ledgerItems.length === 0 &&
+    !showMonitorsPill
   ) {
     return null;
   }
@@ -1198,6 +1250,83 @@ export function StewardStatusDock({
         </section>
       )}
 
+      {openTab === 'monitors' && stewardGoalId && (
+        <section className="steward-tray" data-dock-tray="monitors">
+          {monitorsError && <p className="steward-card-err" role="alert">{monitorsError}</p>}
+          {loadedMonitors === null || !loadedMonitorGoalId ? (
+            <p className="steward-tray-sub" role="status">{t('common.loading')}</p>
+          ) : loadedMonitors.length === 0 ? (
+            <p className="steward-tray-sub">{t('loopx.monitors.empty')}</p>
+          ) : (
+            <ul className="steward-tray-list">
+              {loadedMonitors.map((task) => {
+                const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
+                const isBusy = busyKey === actionKey;
+                const err = trayError[actionKey];
+                const triggered = triggeredMonitors[task.id] === true;
+                const rowGoalId = loadedMonitorGoalId;
+                return (
+                  <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
+                    <div className="steward-tray-row is-static">
+                      <span className="steward-tray-title" title={task.text}>{task.text}</span>
+                      <span className="steward-tray-sub">
+                        {task.cadence ? `${task.cadence} · ` : ''}
+                        {formatMonitorDueLabel(task.nextDueAt)}
+                        {triggered ? ` · ${t('loopx.stewardMonitors.triggered')}` : ''}
+                      </span>
+                      {err && <p className="steward-card-err" role="alert">{err}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      className="steward-tray-stop"
+                      data-monitor-run-now={task.id}
+                      disabled={isBusy || rowGoalId !== stewardGoalId}
+                      aria-busy={isBusy}
+                      onClick={() => {
+                        if (rowGoalId !== stewardGoalId) return;
+                        void runTrayAction(actionKey, async () => {
+                          const res = await executeTodoMutationOneClick(token, {
+                            goalId: rowGoalId,
+                            todoId: task.id,
+                            role: task.role,
+                            taskClass: task.taskClass,
+                            kind: 'run_now',
+                            summary: `${t('loopx.monitors.runNow')}: ${task.text}`,
+                            ...(task.owner ? { agentId: task.owner } : {}),
+                          });
+                          if (res.error || res.status === 'failed' || res.status === 'gated') {
+                            throw new Error(res.error ?? t('loopx.coreAction.gatedNotice'));
+                          }
+                          setTriggeredMonitors((prev) => ({ ...prev, [task.id]: true }));
+                          setMonitorsRev((v) => v + 1);
+                        });
+                      }}
+                    >
+                      {t('loopx.monitors.runNow')}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {onOpenGoal && (
+            <div className="steward-tray-item">
+              <button
+                type="button"
+                className="steward-tray-more"
+                onClick={() => {
+                  setOpenTab(null);
+                  onOpenGoal(stewardGoalId);
+                }}
+              >
+                <span>{t('loopx.stewardMonitors.openGoal')}</span>
+                <IconChevronRight size={12} />
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
       {openTab === 'ledger' && ledgerItems.length > 0 && (
         <section className="steward-tray" data-dock-tray="ledger">
           <div className="steward-tier-filters is-compact" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
@@ -1288,6 +1417,12 @@ export function StewardStatusDock({
           <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="concerns" aria-expanded={openTab === 'concerns'} onClick={() => toggle('concerns')}>
             <span>{t('loopx.stewardDock.concerns', concernCount)}</span>
             <IconChevron size={13} open={openTab === 'concerns'} />
+          </button>
+        )}
+        {showMonitorsPill && (
+          <button type="button" className="steward-ask-orb is-neutral" data-dock-pill="monitors" aria-expanded={openTab === 'monitors'} onClick={() => toggle('monitors')}>
+            <span>{t('loopx.stewardDock.monitors', monitorCount)}</span>
+            <IconChevron size={13} open={openTab === 'monitors'} />
           </button>
         )}
         {ledgerItems.length > 0 && (

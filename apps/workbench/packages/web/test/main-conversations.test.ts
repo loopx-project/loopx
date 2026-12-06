@@ -1279,7 +1279,42 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'need' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'working' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'sidebar-seg-steward' }).length, 0);
     emptyRenderer.unmount();
+
+    // When onOpenSteward is provided, Steward is promoted into the top segmented control alongside Chat and loop.
+    let stewardOpened = 0;
+    let stewardRenderer!: ReactTestRenderer;
+    await act(async () => {
+      stewardRenderer = create(
+        createElement(Sidebar, {
+          threads: [],
+          sections: [],
+          agents: [],
+          selectedId: null,
+          onSelect() {},
+          onNew() {},
+          onNewMain() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+          onOpenSteward() { stewardOpened += 1; },
+          stewardActive: true,
+          needsYouGoals: new Set(['g1']),
+        }),
+      );
+      await tick();
+    });
+    const seg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
+    assert.ok(String(seg.props.className).includes('sidebar-segment-3'));
+    const stewardSeg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' });
+    assert.equal(stewardSeg.props['aria-pressed'], true);
+    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
+    await act(async () => { stewardSeg.props.onClick(); });
+    assert.equal(stewardOpened, 1);
+    stewardRenderer.unmount();
   } finally {
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
