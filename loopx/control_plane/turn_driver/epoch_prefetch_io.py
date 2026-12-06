@@ -7,6 +7,7 @@ integration remain owned by `quota/stage_then_swap.ts` and `epoch_prefetch.py`.
 """
 from __future__ import annotations
 
+import codecs
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -66,14 +67,18 @@ def _normalize_json_object(value: object) -> dict[str, object] | None:
     return normalized
 
 
-def _utf8_prefix(data: bytes, max_bytes: int) -> tuple[str, bool]:
-    if len(data) <= max_bytes:
-        return data.decode("utf-8", errors="replace"), False
-    clipped = data[:max_bytes]
-    # Back off past any split UTF-8 continuation bytes so output stays valid text.
-    while clipped and (clipped[-1] & 0xC0) == 0x80:
-        clipped = clipped[:-1]
-    return clipped.decode("utf-8", errors="replace"), True
+def _utf8_prefix(data: bytes | bytearray, max_bytes: int, *, truncated: bool = False) -> tuple[str, bool]:
+    if len(data) > max_bytes:
+        data = data[:max_bytes]
+        truncated = True
+    # A byte cap may split a valid character. Replace incomplete input only at real EOF.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    text = decoder.decode(data, final=not truncated)
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, truncated
+    # Replacement characters can expand malformed bytes beyond the delivery limit.
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
 def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -201,8 +206,7 @@ def run_bounded_prefetch_subprocess(
                 process.stderr.close()
 
     latency_ms = max(0, int(round((time.monotonic() - start) * 1000)))
-    output_text, utf8_truncated = _utf8_prefix(bytes(stdout_kept), max_output_bytes)
-    truncated = truncated or utf8_truncated
+    output_text, truncated = _utf8_prefix(stdout_kept, max_output_bytes, truncated=truncated)
     stderr_text = stderr_kept.decode("utf-8", errors="replace").strip()
     error_observation: str | None = None
     if timed_out:
