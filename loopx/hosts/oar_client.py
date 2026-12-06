@@ -279,7 +279,8 @@ def _source_fingerprint() -> str:
         subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
         # Node also caches the JSON contracts imported by the authority reducers.
         sources.extend(Path(directory) / name for name in filenames if name.endswith((".ts", ".json")))
-    sources.extend(path for path in (root / "package.json", root / "package-lock.json", oar_package_manifest_path())
+    sources.extend(path for path in (root / "package.json", root / "package-lock.json", oar_package_manifest_path(),
+                                     control_plane_dir / "runtime" / "private_permissions.py")
                    if path.is_file())
     for path in sorted(sources):
         rel = path.relative_to(root).as_posix()
@@ -842,6 +843,8 @@ class OarSessionClient:
                 "--fingerprint",
                 fingerprint,
             ]
+            if sys.platform == "win32":
+                cmd.extend(["--python", sys.executable])
             # Capture startup stderr in an unlinked TemporaryFile so the daemon
             # never deadlocks on a full pipe and never hits EPIPE after startup
             # when the client closes its handle.

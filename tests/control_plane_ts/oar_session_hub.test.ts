@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -1711,9 +1711,18 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
+  const privateHelper = path.resolve(import.meta.dirname, "../../loopx/control_plane/runtime/private_permissions.py");
+  const pythonArgs: string[] = [];
+  if (process.platform === "win32") {
+    const python = execFileSync("python", ["-I", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+    execFileSync(python, ["-I", "-c",
+      "import runpy, sys; from pathlib import Path; runpy.run_path(sys.argv[1])[\"protect_private_path\"](Path(sys.argv[2]), directory=True)",
+      privateHelper, dir]);
+    pythonArgs.push("--python", python);
+  }
   const child = spawn(
     process.execPath,
-    [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test"],
+    [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test", ...pythonArgs],
     {
       env: {
         ...process.env,
@@ -1740,6 +1749,9 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   }
   assert.ok(info, "session_host_server did not publish locator");
   assert.equal(info.token, token);
+  if (pythonArgs.length) {
+    execFileSync(pythonArgs[1]!, ["-I", privateHelper, "--verify-snapshot", infoPath]);
+  }
 
   // 1) Wrong-length and same-length wrong tokens are rejected as unauthorized.
   const sendOnce = (payload: Record<string, unknown>) =>
