@@ -48,13 +48,16 @@ test('Workbench and a concurrently starting Python client publish one Core host'
   // Stop Python after it acquired its production startup lock and before it
   // starts Node, so Workbench sees an empty locator while Python owns startup.
   const python = spawn('python3', ['-u', '-c', [
+    'from contextlib import contextmanager',
     'from loopx.hosts import oar_client',
-    'probe = oar_client.probe_oar_node',
-    'def wait_for_workbench(**kwargs):',
-    '    print("locked")',
-    '    input()',
-    '    return probe(**kwargs)',
-    'oar_client.probe_oar_node = wait_for_workbench',
+    'startup_lock = oar_client.exclusive_cross_runtime_file_lock',
+    '@contextmanager',
+    'def wait_for_workbench(*args, **kwargs):',
+    '    with startup_lock(*args, **kwargs) as acquired:',
+    '        print("locked")',
+    '        input()',
+    '        yield acquired',
+    'oar_client.exclusive_cross_runtime_file_lock = wait_for_workbench',
     'client = oar_client.OarSessionClient()',
     'print(client.health()["pid"])',
     'input()',
