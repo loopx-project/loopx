@@ -106,7 +106,7 @@ CODE_EXTENSIONS = (
 UI_PREFIXES = (
     "apps/presentation/dashboard/",
     "deprecated/dashboard/",
-    "apps/workbench/",
+    "apps/workbench/packages/web/",
     "apps/web/",
     "apps/frontend/",
     "apps/site/",
