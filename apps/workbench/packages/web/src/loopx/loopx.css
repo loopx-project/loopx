@@ -2002,3 +2002,12 @@
   }
   .main-dock-tray-body { max-height: 48vh; }
 }
+
+.steward-work-steps { min-width: 0; margin: 8px 0; }
+.steward-work-steps > button { min-height: 44px; }
+.steward-work-steps-note { color: var(--muted); font-size: 12px; }
+.steward-work-steps ol { margin: 0; padding-left: 22px; }
+.steward-work-steps li { margin: 10px 0; min-width: 0; }
+.steward-work-step-head { display: flex; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere; }
+.steward-work-step-head small { color: var(--muted); }
+.steward-work-steps pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 240px; overflow-y: auto; }
