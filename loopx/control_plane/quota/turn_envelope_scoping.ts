@@ -19,11 +19,12 @@
  */
 import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
-import {canonicalHash, shellQuote} from "./turn_envelope_codec.ts";
+import {canonicalHash, isNonEmptyFilePath, shellQuote} from "./turn_envelope_codec.ts";
 
 const object = (value: unknown): JsonObject => jsonObject(value) ?? {};
 
@@ -497,6 +498,32 @@ type ExploreColdReadBase = {
   goalId: string;
   agentId: string;
 };
+
+/** A measured Todo can reuse settled evidence before optional Explore authoring.
+ * The built-in model recovers the original instructions from this Turn's capture. */
+export function capturedHostExploreGuidanceReadCommand(
+  decision: JsonObject, context: JsonObject, header: JsonObject, readerArgv: unknown,
+): string | null {
+  const agent = object(object(decision.interaction_contract).agent_channel);
+  const todo = object(decision.selected_todo), measured = object(context.stride_meta_goal);
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true
+      || agent.delivery_allowed !== true || context.complete !== true
+      || decision.replan_action_packet != null || decision.autonomous_replan_obligation != null
+      || object(decision.contract_binding).include_vision_detail === true
+      || stringList(todo.required_capabilities).includes("explore")
+      || !Array.isArray(context.sources)) return null;
+  if (!nonEmptyString(todo.todo_id) || object(measured.meta_goal).todo_id !== todo.todo_id
+      || !nonEmptyString(object(measured.latest_verification).evidence_ref)) return null;
+
+  const capture = object(object(header.detail_ref).captured_decision);
+  if (!isNonEmptyFilePath(capture.path) || capture.turn_key !== header.turn_key
+      || typeof capture.sha256 !== "string" || !BARE_SHA256_PATTERN.test(capture.sha256)
+      || !Array.isArray(readerArgv) || readerArgv.length === 0
+      || !readerArgv.every(arg => typeof arg === "string" && arg.length > 0 && !/[\x00-\x1f]/.test(arg))) return null;
+
+  return [...readerArgv, "--format", "json", "quota", "context-read",
+    "--capture-file", capture.path, "--capture-sha256", capture.sha256].map(shellQuote).join(" ");
+}
 
 function compactExploreGraphBoilerplate(
   sources: unknown[],

@@ -256,6 +256,13 @@ def complete_turn_host_source(
         wire["complete_host_request"] = {key: request[key] for key in (
             "schema_version", "turn_key", "source_decision_hash", "detail_ref",
         ) if key in request}
+        capture = _wire_mapping(_wire_mapping(request.get("detail_ref")).get("captured_decision"))
+        if include_model_context and "sha256" in capture:
+            from ...command_invocation import current_loopx_cli_argv
+            from ..turn_driver.native_context_profile import private_capture_supported
+
+            if private_capture_supported():
+                wire["model_context_reader_argv"] = current_loopx_cli_argv()
     elif "turn_envelope" in request or operation != "complete_host_lineage":
         # An explicit historical adapter still requires full validation.
         wire["envelope"] = _wire_mapping(request.get("turn_envelope"))

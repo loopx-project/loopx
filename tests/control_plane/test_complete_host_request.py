@@ -4,6 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+import shlex
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +52,81 @@ def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_ho
     assert_host_capture_readback(rendered["detail_ref"], wire["detail_ref"])
     assert rendered["turn_key"] == wire["turn_key"]
     assert internal == before
+
+
+@pytest.mark.parametrize("mode", ["optional", "required_explore", "required_attachment", "custom"])
+def test_measured_host_reads_referenced_explore_guidance_from_original_capture(
+    complete_host_request, tmp_path, mode,
+):
+    from loopx.capabilities.explore.turn_context import project_settlement_attachment
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.quota.effect_program import build_turn_scoped_cli_settlement_plan
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.decision_capture import private_capture_supported
+
+    if not private_capture_supported():
+        pytest.skip("private byte-bound readers are unavailable")
+    legacy, original = complete_host_request
+    source = deepcopy({key: value for key, value in original.items()
+                       if key not in {"schema_version", "contract_binding"}})
+    todo = source["selected_todo"]
+    if mode == "required_explore":
+        todo["required_capabilities"] = ["explore"]
+    interaction = source["interaction_contract"]
+    registry = tmp_path / "project" / ".loopx" / "registry.json"
+    configure_goal(registry_path=registry, goal_id=source["goal_id"], execute=True, explore_mode="evidence")
+    plan = build_turn_scoped_cli_settlement_plan(
+        goal_id=source["goal_id"], agent_id=source["agent_identity"]["agent_id"], todo_id=todo["todo_id"],
+        turn_instance_id="optional-host-source", scoped_cli_args="", lifecycle_actor_args="",
+    ).as_dict()
+    interaction["cli_channel"]["settlement_plan"] = project_settlement_attachment(plan, registry_path=registry)
+    steps = interaction["cli_channel"]["settlement_plan"]["ordered_steps"]
+    step_index, attachment_index, attachment = next(
+        (step_index, attachment_index, attachment)
+        for step_index, step in enumerate(steps)
+        for attachment_index, attachment in enumerate(step.get("optional_attachments", []))
+        if step["kind"] == "durable_writeback" and attachment["capability_id"] == "explore"
+    )
+    if mode == "required_attachment":
+        attachment["required"] = True
+    if mode == "custom":
+        attachment["guidance"] = "Retain this caller-authored Explore contract. " * 20
+    guidance = attachment["guidance"]
+    context = interaction["agent_channel"]["work_context"]
+    measurement = {
+        "meta_goal": {"todo_id": todo["todo_id"]},
+        "latest_verification": {"evidence_ref": "fixture:validation", "actual_value": 104},
+    }
+    context["stride_meta_goal"] = measurement
+    context["sources"].append({
+        "source": "turn_start_capability_hook", "hook_id": "explore.turn_context",
+        "kind": "explore_turn_context", "capability_id": "explore",
+        "content": {"graph": {"result_writeback_guidance": guidance}},
+    })
+    contract = compose_turn_decision(source)
+    request = _captured_request((legacy, contract), tmp_path / "explore attachment")
+    canonical_graph = contract["interaction_contract"]["agent_channel"]["work_context"]["sources"][-1]["content"]["graph"]
+    assert "result_writeback_guidance_ref" in canonical_graph
+    model = json.loads(_prompt(request).split("Turn request:\n", 1)[1])
+    model_context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+    assert model_context["stride_meta_goal"] == measurement
+    graph = model_context["sources"][-1]["content"]["graph"]
+    if mode != "optional":
+        assert graph["result_writeback_guidance"] == guidance
+        assert "result_writeback_guidance_cold_read_command" not in graph
+        return
+
+    assert "result_writeback_guidance" not in graph
+    assert "result_writeback_guidance_ref" not in graph
+    reader = shlex.split(graph["result_writeback_guidance_cold_read_command"])
+    capture = request["detail_ref"]["captured_decision"]
+    pointer = f"/interaction_contract/cli_channel/settlement_plan/ordered_steps/{step_index}/optional_attachments/{attachment_index}/guidance"
+    assert reader[reader.index("--capture-file") + 1] == capture["path"]
+    assert reader[reader.index("--capture-sha256") + 1] == capture["sha256"]
+    page = json.loads(subprocess.check_output(reader, text=True, timeout=30))
+    assert page["sha256"] == capture["sha256"] and page["eof"]
+    assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": guidance}]
 
 
 def test_powershell_model_reads_the_literal_original_capture(complete_host_request, tmp_path, monkeypatch):
