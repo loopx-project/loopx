@@ -194,20 +194,53 @@ def _resolve_existing_storage_anchor(raw_path: Path | str | None) -> Path | None
     if raw_path is None:
         return None
     text = str(raw_path).strip()
-    if not text:
+    if not text or "\x00" in text:
         return None
     try:
-        candidate = Path(text).expanduser().resolve()
-    except OSError:
+        expanded = Path(text).expanduser()
+        if not expanded.is_absolute():
+            expanded = Path.cwd() / expanded
+    except (OSError, RuntimeError, ValueError):
         return None
-    current = candidate
-    while True:
-        if current.exists():
-            return current
-        parent = current.parent
-        if parent == current:
+    parts = expanded.parts
+    if not parts:
+        return None
+    try:
+        current = Path(parts[0]).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not current.is_dir():
+        return None
+    anchor_dir = current
+    creating_missing = False
+    for part in parts[1:]:
+        if part in ("", "."):
+            continue
+        if creating_missing:
+            if part == "..":
+                return None
+            continue
+        next_path = current / part
+        try:
+            os.lstat(next_path)
+        except FileNotFoundError:
+            if part == "..":
+                return None
+            creating_missing = True
+            continue
+        except (OSError, ValueError):
             return None
-        current = parent
+        try:
+            resolved_next = next_path.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not resolved_next.is_dir():
+            return None
+        current = resolved_next
+        anchor_dir = resolved_next
+    if not os.access(anchor_dir, os.W_OK | os.X_OK):
+        return None
+    return anchor_dir
 
 
 def _probe_storage_state(

@@ -156,7 +156,7 @@ def project_host_interaction(
     output: str,
     *,
     replan_reader_argv: list[str] | None = None,
-    before_recovery_allocate: Callable[[Path, Path], None] | None = None,
+    before_recovery_allocate: Callable[[Path, Path, Mapping[str, Any]], None] | None = None,
 ) -> str:
     """Keep admission facts; let the typed host lens choose the transport instructions."""
     try:

@@ -276,9 +276,21 @@ def project_saved_context_capture(
             raise ValueError("saved projection needs a private physical capture root owned by this user")
         if root.name == "context-delivery":
             try:
-                from .context_delivery_retention import maybe_prune_context_delivery_root
+                from .context_delivery_retention import (
+                    maybe_prune_context_delivery_root,
+                    protected_context_delivery_names,
+                )
 
-                maybe_prune_context_delivery_root(root, runtime_root=root.parent)
+                maybe_prune_context_delivery_root(
+                    root,
+                    runtime_root=root.parent,
+                    protected_names=protected_context_delivery_names(
+                        root,
+                        path,
+                        getattr(args, "reference_file", None),
+                        payload,
+                    ),
+                )
             except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
                 pass
         cache = Path(tempfile.mkdtemp(prefix="context-", dir=root))

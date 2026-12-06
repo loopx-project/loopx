@@ -590,7 +590,7 @@ def capture_context_recovery(
     *,
     runtime_root: Path,
     index_and_select: bool = True,
-    before_allocate: Callable[[Path, Path], None] | None = None,
+    before_allocate: Callable[[Path, Path, PayloadView], None] | None = None,
 ) -> Payload:
     """Publish exact write-time facts through the existing generic file reader.
 
@@ -617,7 +617,7 @@ def capture_context_recovery(
             protect_private_path(root, directory=True)
         if before_allocate is not None:
             try:
-                before_allocate(root, runtime_root)
+                before_allocate(root, runtime_root, value)
             except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
                 pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))

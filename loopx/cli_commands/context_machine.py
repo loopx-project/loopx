@@ -44,11 +44,20 @@ def _private_transport_root(runtime_root: Path) -> str:
     return str(root)
 
 
-def prune_context_delivery_before_allocate(root: Path, runtime_root: Path) -> None:
+def prune_context_delivery_before_allocate(
+    root: Path, runtime_root: Path, value: object = None
+) -> None:
     """Run bounded opportunistic retention pruning before allocating a new capture directory."""
-    from .context_delivery_retention import maybe_prune_context_delivery_root
+    from .context_delivery_retention import (
+        maybe_prune_context_delivery_root,
+        protected_context_delivery_names,
+    )
 
-    maybe_prune_context_delivery_root(root, runtime_root=runtime_root)
+    maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        protected_names=protected_context_delivery_names(root, value),
+    )
 
 
 def capture_context_recovery(
