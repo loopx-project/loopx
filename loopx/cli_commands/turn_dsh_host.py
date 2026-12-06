@@ -179,6 +179,8 @@ def build_dsh_host_runner(
         env=credential,
         decision_capture_dir=(runtime_root / "goals" / args.goal_id / "turns" / "decisions"
                               if getattr(args, "dsh_context_pages", False) else None),
+        session_context_root=(runtime_root / "context-delivery"
+                              if getattr(args, "dsh_context_pages", False) else None),
         **{
             key: value
             for key, value in {
