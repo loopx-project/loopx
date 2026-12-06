@@ -3,7 +3,6 @@ import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated
 /** Model presentation: requirements stay inline, supporting material is
  * addressed in the immutable source. This plan changes no canonical state. */
 import {isDeepStrictEqual} from "node:util";
-import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
@@ -268,7 +267,6 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
   const identity = interaction ? readySettlementIdentity(context, interaction, plan) : undefined;
   const identityAgent = jsonObject(context.agent_identity)?.agent_id;
   const agent = context.agent_id ?? identityAgent;
-  const goalRef = parseExactGoalRef(context.goal_ref);
   const readyForWorkReuse = interaction?.schema_version === "loopx_interaction_contract_v0"
     && identity !== undefined && orderedSettlementSteps(plan) !== undefined
     && context.ok === true && context.should_run === true
@@ -291,7 +289,7 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const route = [context.goal_id, context.registry, context.runtime_root];
       if (selectedSources !== 1 || work?.selected_todo_text_verified !== true ||
           typeof selectedId !== "string" || !selectedId ||
-          !todo || authority?.decision_read_from_provider !== true ||
+          typeof todo?.note !== "string" || authority?.decision_read_from_provider !== true ||
           authority.legacy_fallback_used !== false || typeof authority.source_authority !== "string" ||
           !authority.source_authority || !route.every((part): part is string => typeof part === "string" && !!part)) return [];
       const full = content.ok === true && content.matched === true && content.ambiguous === false &&
@@ -301,20 +299,8 @@ function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactB
       const compact = work.selected_todo_ref === "selected_todo" &&
         known(content, ["todo", "authority_read"]) && (todo.todo_id === undefined || todo.todo_id === selectedId);
       if (!full && !compact) return [];
-      const sourceIdentity = [...route, authority.source_authority, selectedId];
-      const bodies: ReusableReadField[] = [];
-      if (typeof todo.note === "string") {
-        bodies.push({path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
-          sourceIdentity, appendText: true});
-      }
-      // Reuse only the previously read requirements. Current readiness,
-      // source revision, lane decision and settlement route stay in the opening.
-      if (typeof todo.text === "string" && readyForWorkReuse
-          && goalRef.kind === "parsed" && goalRef.value.goalId.value === context.goal_id) {
-        bodies.push({path: [...path, "todo", "text"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
-          sourceIdentity: [...sourceIdentity, goalRef.value.goalInstanceId.value]});
-      }
-      return bodies;
+      return [{path: [...path, "todo", "note"], freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+        sourceIdentity: [...route, authority.source_authority, selectedId], appendText: true}];
     }
     if (source?.kind === "agent_preferences")
       return [{path, freshKeys: ["ok", "revision", "instruction"], minimumBytes: MIN_REUSABLE_BODY_BYTES}];

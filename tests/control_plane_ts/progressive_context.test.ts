@@ -303,7 +303,7 @@ test("ready opening reuses only observed acceptance guidance on its bound source
   assert.equal(proof({...current, runtime_root: "different-runtime"}), undefined);
 });
 
-test("ready native work reuses exact Todo requirements with the same authoritative source", () => {
+test("ready native work keeps current Todo requirements in the opening", () => {
   const text = "Preserve the exact validation and stop requirements. ".repeat(60);
   const taskId = "todo-1";
   const identity = {effect_id: "effect-1", goal_id: "goal-1", agent_id: "agent-1", todo_id: taskId};
@@ -329,52 +329,21 @@ test("ready native work reuses exact Todo requirements with the same authoritati
   };
   const path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content", "todo", "text"];
   const address = "/" + path.join("/");
-  const seen = contextReadSectionDigests({context}, [path.slice(0, -1)]);
-  assert.match(seen[address], /^[a-f0-9]{64}$/);
-  const opened = (current: Omit<typeof context, "goal_ref"> & {goal_ref?: typeof context.goal_ref}, observed = seen) => {
-    const request = {
+  const {goal_ref, ...legacy} = context;
+  const recreated = {...context, goal_ref: {...goal_ref, goal_instance_id: "ginst_" + "b".repeat(32)}};
+  for (const current of [legacy, context, recreated]) {
+    assert.ok(initialContextReadPointers(current, []).includes(address));
+    const seen = contextReadSectionDigests({context: current}, [path]);
+    const {changes} = prepareProgressiveContextDelivery({
       scope: {goal_id: "goal-1", agent_id: "agent-1", session_id: "session-1", context_epoch: "epoch-1"},
       capture_id: "capture-2", surface: "quota_packet", context: current,
-      include_initial_read_plan: true, observe_first_read: true, consumed_pointers: observed,
+      include_initial_read_plan: true, observe_first_read: true, consumed_pointers: seen,
       native_projection: {path: "capture.json", sha256: "a".repeat(64)},
+    }, [], ["ok", "effective_action", "selected_todo"]) as {
+      changes: {path: (string | number)[]}[];
     };
-    const {changes} = prepareProgressiveContextDelivery(request, [], ["ok", "effective_action", "selected_todo"]) as {
-      changes: {path: (string | number)[]; value?: unknown}[];
-    };
-    return changes.filter(edit => edit.path[0] === "observed_first_read");
-  };
-  const current = structuredClone(context);
-  current.interaction_contract.cli_channel.execution_preparation.lease_epoch = 2;
-  current.interaction_contract.agent_channel.work_context.sources[0]!.content.authority_read.provider_revision = "rev-2";
-  const retained = opened(current).find(edit => edit.path.at(-1) === "reused");
-  assert.deepEqual(retained?.value, {[address]: seen[address]});
-  assert.deepEqual(opened(current, {}), []);
-  const recreated = {...current, goal_ref: {...current.goal_ref, goal_instance_id: "ginst_" + "b".repeat(32)}};
-  assert.deepEqual(opened(recreated), [], "the prior Goal lifetime cannot suppress the recreated Todo body");
-  assert.ok(initialContextReadPointers(recreated, []).includes(address));
-  const recreatedSeen = contextReadSectionDigests({context: recreated}, [path]);
-  assert.match(recreatedSeen[address], /^[a-f0-9]{64}$/);
-  assert.deepEqual(opened(recreated, recreatedSeen).find(edit => edit.path.at(-1) === "reused")?.value,
-    {[address]: recreatedSeen[address]});
-  const {goal_ref, ...legacy} = current;
-  for (const unbound of [legacy, {...current, goal_ref: {...goal_ref, goal_id: "other-goal"}},
-    {...current, goal_ref: {...goal_ref, goal_instance_id: "invalid"}}]) {
-    assert.deepEqual(opened(unbound, contextReadSectionDigests({context: unbound}, [path])), []);
-    assert.ok(initialContextReadPointers(unbound, []).includes(address));
+    assert.ok(!changes.some(edit => edit.path[0] === "observed_first_read"));
   }
-  current.interaction_contract.agent_channel.work_context.sources[0]!.content.todo.text += " New mandatory condition.";
-  assert.deepEqual(opened(current), []); // Never append or reuse partial requirements.
-  current.interaction_contract.agent_channel.work_context.sources[0]!.content.todo.text = text;
-  assert.deepEqual(opened({...current, runtime_root: "other-runtime"}), []);
-  assert.deepEqual(opened({...current, agent_identity: {agent_id: "other-agent"}} as typeof current), []);
-  current.interaction_contract.user_channel.action_required = true;
-  assert.deepEqual(opened(current), []);
-  current.interaction_contract.user_channel.action_required = false;
-  current.interaction_contract.cli_channel.execution_preparation.state = "claim_required";
-  assert.deepEqual(opened(current), []);
-  current.interaction_contract.cli_channel.execution_preparation.state = "ready";
-  current.interaction_contract.cli_channel.settlement_plan.schema_version = "future_plan";
-  assert.deepEqual(opened(current), []);
 });
 
 test("exact repeated Todo rows preserve membership without collapsing distinct evidence or revisions", () => {
