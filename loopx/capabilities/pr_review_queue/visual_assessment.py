@@ -5,10 +5,10 @@ This helper owns no rendering, scoring, execution or approval authority.
 """
 
 from collections.abc import Mapping, Sequence
-import re
 from typing import Any
 
-from .review_body import _visible_lines, normalized_review_prose, review_section_text
+from .markdown_images import extract_markdown_image_refs
+from .review_body import normalized_review_prose, review_section_text
 
 PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION = "pr_body_visual_evidence_v0"
 _UI_PRESENTATION_PREFIXES = ("apps/", "frontend/", "web/", "ui/")
@@ -31,12 +31,6 @@ _UI_TEST_PATH_MARKERS = (
     ".test.",
     ".spec.",
     ".stories.",
-)
-_INLINE_CODE_SPAN_PATTERN = re.compile(r"`[^`]*`")
-_MARKDOWN_IMAGE_PATTERN = re.compile(r"!\[[^\]]*\]\(\s*<?([^\s)>]+)>?[^)]*\)")
-_HTML_IMG_SRC_PATTERN = re.compile(
-    r"""<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""",
-    re.IGNORECASE,
 )
 
 
@@ -61,25 +55,8 @@ def ui_presentation_paths(paths: Sequence[str]) -> list[str]:
 
 
 def extract_pr_body_image_refs(body: object) -> list[str]:
-    """Extract visible rendered image references from a PR description (ignoring comments, fences, and inline code)."""
-    text = body if isinstance(body, str) else str(body or "")
-    if not text.strip():
-        return []
-    refs: list[str] = []
-    seen: set[str] = set()
-    for line in _visible_lines(text):
-        unquoted = _INLINE_CODE_SPAN_PATTERN.sub("", line)
-        for match in _MARKDOWN_IMAGE_PATTERN.finditer(unquoted):
-            url = match.group(1).strip()
-            if url and url not in seen:
-                seen.add(url)
-                refs.append(url)
-        for match in _HTML_IMG_SRC_PATTERN.finditer(unquoted):
-            url = (match.group(1) or match.group(2) or match.group(3) or "").strip()
-            if url and url not in seen:
-                seen.add(url)
-                refs.append(url)
-    return refs
+    """Extract visible rendered image references from a PR description (GFM inline, reference, and HTML img)."""
+    return extract_markdown_image_refs(body)
 
 
 def assess_pr_body_visual_evidence(

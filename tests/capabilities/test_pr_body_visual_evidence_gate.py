@@ -93,6 +93,83 @@ def test_extract_pr_body_image_refs_ignores_comments_and_fenced_code_blocks() ->
     ]
 
 
+def test_extract_pr_body_image_refs_supports_gfm_reference_images_and_rejects_non_rendered_variants() -> None:
+    reference_body = (
+        "## Visual Evidence\n\n"
+        "![Before Desktop][before-img]\n"
+        "![After   Desktop][]\n"
+        "![narrow-view]\n"
+        "[![Linked [v2]](https://example.com/linked_(1).png \"title\")](https://example.com/details)\n"
+        "<img\n  alt=\"Multiline\"\n  src=\"https://example.com/multiline.png\"\n/>\n\n"
+        "[BEFORE-IMG]: https://example.com/before.png \"Desktop before\"\n"
+        "[after desktop]: <https://example.com/after.png>\n"
+        "[narrow-view]:\n"
+        "  https://example.com/narrow.png\n"
+        "  'Narrow after'\n"
+    )
+    assert extract_pr_body_image_refs(reference_body) == [
+        "https://example.com/before.png",
+        "https://example.com/after.png",
+        "https://example.com/narrow.png",
+        "https://example.com/linked_(1).png",
+        "https://example.com/multiline.png",
+    ]
+
+    # Non-rendered variants must still return empty:
+    # - link (no `!`), undefined ref, definition inside fence/comment, double-backtick code span,
+    # - escaped `\!`, and link reference definition interrupting a paragraph without a blank line.
+    non_rendered_body = (
+        "Plain link [Before][defined-link]\n"
+        "Undefined ref ![Missing][no-such-def]\n"
+        "Double backtick ``![Code][defined-link]`` and ``![Inline](https://example.com/code.png)``\n"
+        "Escaped \\![Escaped][defined-link] and \\![Escaped](https://example.com/escaped.png)\n"
+        "![CommentedDef][commented-def]\n"
+        "![FencedDef][fenced-def]\n\n"
+        "[defined-link]: https://example.com/link-only.png\n"
+        "<!--\n[commented-def]: https://example.com/commented.png\n-->\n"
+        "```markdown\n"
+        "[fenced-def]: https://example.com/fenced.png\n"
+        "```\n\n"
+        "![NoBlankBeforeDef][interrupted]\n"
+        "[interrupted]: https://example.com/interrupted.png\n\n"
+        "    ![IndentedCodeBlock](https://example.com/indented-code.png)\n"
+    )
+    assert extract_pr_body_image_refs(non_rendered_body) == []
+
+    # Indented list-item continuation paragraph IS rendered by GFM, unlike a top-level indented code block.
+    list_continuation_body = "- Desktop evidence:\n\n    ![Desktop](https://example.com/list-desktop.png)\n"
+    assert extract_pr_body_image_refs(list_continuation_body) == [
+        "https://example.com/list-desktop.png",
+    ]
+
+
+def test_merge_readiness_passes_ui_pr_with_reference_style_screenshots() -> None:
+    pr = _base_pr(
+        files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+        body=(
+            "## Visual Evidence\n\n"
+            "| Before | After |\n"
+            "| --- | --- |\n"
+            "| ![Before][before] | ![After][after] |\n\n"
+            "[before]: https://example.com/before.png\n"
+            "[after]: https://example.com/after.png\n"
+        ),
+    )
+    packet = build_pr_merge_readiness_packet(
+        pull_request=pr,
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert packet["ready"] is True
+    assert packet["blocking_reasons"] == []
+    assert packet["pr_body_visual_evidence"]["status"] == "present"
+    assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
+
 def test_merge_readiness_blocks_ui_pr_without_embedded_screenshots_even_under_admin_bypass() -> None:
     pr = _base_pr(
         files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
