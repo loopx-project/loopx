@@ -958,6 +958,13 @@ function projectReplanView(
     // The current nested review syntax belongs to authoring, not duplicate
     // decision evidence. Top-level required_fields cannot describe that shape.
     for (const key of ["decision_followthrough", "explore_basis", "decision_value_review"]) delete stride[key];
+    // The writer's rule uses this basis to decide whether a review is
+    // required. Keep its captured identity and read route without the findings.
+    const explore = jsonObject(context.explore_basis);
+    if (explore) stride.explore_basis = retain({
+      ...pickOwn(explore, ["availability", "revision"]),
+      read_action: reads?.explore ?? null,
+    }, explore, ["availability", "revision"]);
     const contract = {...originalContract};
     if (contract.vision_authoring) {
       const originalAuthoring = jsonObject(contract.vision_authoring) ?? {};
