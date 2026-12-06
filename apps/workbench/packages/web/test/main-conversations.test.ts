@@ -1218,9 +1218,29 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     });
     const needGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'need' });
     const workingGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'working' });
-    const recentGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'recent' });
     assert.equal(needGroup.findAllByProps({ 'data-thread-id': 'th-need' }).length, 1);
     assert.equal(workingGroup.findAllByProps({ 'data-thread-id': 'th-work' }).length, 1);
+    // By time, the default: after the status groups every other thread follows its own clock, newest
+    // first, under day labels only; no folder heading tears the list apart, and the pinned row is
+    // simply among them.
+    assert.equal(groupedRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
+    const timeOrder = groupedRenderer.root
+      .findAllByProps({ 'data-thread-id': 'th-pin' }).length === 1
+      && groupedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').map((node) => node.props['data-thread-id']);
+    assert.deepEqual(timeOrder, ['th-need', 'th-work', 'th-pin', 'th-new', 'th-sec', 'th-old']);
+    assert.equal(groupedRenderer.root.findAllByProps({ className: 'group-name' }).length, 0, 'no folder or section headings in the time list');
+    assert.equal(groupedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-order-btn' })[0].props['aria-pressed'], true);
+
+    // The order button asks for folders: sections and projects come back with their "+" actions,
+    // each following its newest conversation, inside the Recent group.
+    await act(async () => {
+      groupedRenderer.root.findByProps({ 'data-testid': 'sidebar-order-btn' }).props.onClick();
+      await tick();
+    });
+    const recentGroup = groupedRenderer.root.findByProps({ 'data-status-group': 'recent' });
+    assert.equal(groupedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-order-btn' })[0].props['aria-pressed'], false);
+    const [storedOrderKey] = [...storageMap.keys()].filter((key) => key.endsWith('.activity'));
+    assert.equal(storedOrderKey && storageMap.get(storedOrderKey), '0', 'the choice sticks per device');
     // Pinned stays in its own top-level group, not inside Recent.
     assert.equal(recentGroup.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 0);
     assert.equal(groupedRenderer.root.findAllByProps({ 'data-thread-id': 'th-pin' }).length, 1);

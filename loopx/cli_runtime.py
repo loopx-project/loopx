@@ -1118,7 +1118,8 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 	if args.command == "workbench":
 		from .cli_commands.workbench import handle_workbench_command
 
-		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format,
+			explicit_registry=registry_path if registry_was_configured else None)
 	elif args.command == "workflow-skills":
 		from .cli_commands.workflow_skills import handle_workflow_skills_command
 

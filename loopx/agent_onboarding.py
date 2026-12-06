@@ -508,6 +508,7 @@ def build_agent_onboarding_packet(
         registered_agents=registered_agents,
         available_capabilities=available_capabilities,
         fresh_agent_default=True,
+        resolve_local_executable=True,
     )
     selected_agent_id = host_loop_activation.get("agent_id")
     activation_allowed = bool(host_loop_activation.get("activation_allowed"))

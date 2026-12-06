@@ -156,7 +156,12 @@ export function computeOarHostFingerprint(sourceRoot: string): string {
   };
   walk(controlPlaneDir);
 
-  for (const manifest of [join(root, 'package.json'), join(root, 'package-lock.json'), oarPackageManifestPath(root)]) {
+  for (const manifest of [
+    join(root, 'package.json'),
+    join(root, 'package-lock.json'),
+    oarPackageManifestPath(root),
+    join(controlPlaneDir, 'runtime', 'private_permissions.py'),
+  ]) {
     if (isRegularFile(manifest)) pushFile(manifest);
   }
 

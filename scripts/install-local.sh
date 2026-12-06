@@ -290,7 +290,7 @@ copy_apps() {
     copy_path "$src" "$dst"
     return
   fi
-  # Application dependencies and build outputs never belong to a release.
+  # Never copy development dependencies or build outputs from a working checkout.
   # Exclude them before copying so staging does not pay to copy and delete them.
   "${LOOPX_PYTHON:-python3}" - "$src" "$dst" <<'PY'
 from pathlib import Path
@@ -796,14 +796,16 @@ if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
   # A release may not silently turn a missing/corrupt bundle into a local build.
   "${LOOPX_PYTHON:-python3}" "$repo_root/scripts/chat_bundle.py" verify --source
 fi
+previous_release=""
 chat_bundle_args=(ensure)
 if [[ -L "$bin_dir/loopx" ]]; then
-  previous_chat_assets="$("${LOOPX_PYTHON:-python3}" - "$bin_dir/loopx" <<'PYTHON'
+  previous_release="$("${LOOPX_PYTHON:-python3}" - "$bin_dir/loopx" <<'PYTHON'
 from pathlib import Path
 import sys
-print(Path(sys.argv[1]).resolve().parents[1] / "loopx/web/chat")
+print(Path(sys.argv[1]).resolve().parents[1])
 PYTHON
 )"
+  previous_chat_assets="$previous_release/loopx/web/chat"
   if [[ -f "$previous_chat_assets/index.html" ]]; then
     chat_bundle_args+=(--previous "$previous_chat_assets")
   fi
@@ -866,6 +868,20 @@ copy_path "$repo_root/MANIFEST.in" "$release_tmp/MANIFEST.in"
 printf '%s\n' "$LOOPX_PYTHON" >"$release_tmp/.loopx-python"
 find "$release_tmp" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$release_tmp" -name '*.pyc' -type f -delete
+# Source installs build the shipped Workbench in staging, before switching the CLI.
+# Published runtime artifacts have their own prebuilt delivery contract.
+if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" != "1" && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
+      && -f "$release_tmp/apps/workbench/package-lock.json" ]]; then
+  workbench_args=("$release_tmp/apps/workbench")
+  if [[ -n "${previous_release:-}" ]]; then
+    workbench_args+=(--previous "$previous_release/apps/workbench")
+  fi
+  if command -v node >/dev/null && command -v npm >/dev/null; then
+    "$LOOPX_PYTHON" "$repo_root/scripts/workbench_bundle.py" "${workbench_args[@]}"
+  else
+    echo "loopx installer: skipping optional Workbench build (Node.js and npm are required)" >&2
+  fi
+fi
 PYTHONPATH="$release_tmp" "${LOOPX_PYTHON:-python3}" \
   "$release_tmp/scripts/render-manpage.py" \
   --output "$release_tmp/man/loopx.1"

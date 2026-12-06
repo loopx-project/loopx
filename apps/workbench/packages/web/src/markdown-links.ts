@@ -1,4 +1,5 @@
 import type { Root, Content, PhrasingContent } from 'mdast';
+import { findPathRefs, splitAtRefs } from './path-refs';
 
 /**
  * Punctuation that closes a URL in prose but never belongs to one: full-width marks (this
@@ -176,4 +177,54 @@ function descend(node: Content | Root, index: ThreadLinkIndex) {
     next.push(child);
   }
   if (changed) (node as { children: Content[] }).children = next;
+}
+
+/**
+ * Turns the paths an answer writes out into file links, those the daemon says are there (see
+ * path-presence.ts): a path in prose, and a code span that is a whole path. A `file:` label before a
+ * path goes with it, so the link shows the path alone. A link's own label is left alone, and code
+ * blocks stay as they were run.
+ */
+export function pathLinks(linkable: (path: string) => boolean) {
+  return () => (tree: Root) => {
+    walkPaths(tree, linkable);
+  };
+}
+
+function walkPaths(node: Content | Root, linkable: (path: string) => boolean): void {
+  const children = 'children' in node ? (node.children as Content[]) : undefined;
+  if (!children) return;
+  for (const child of children) {
+    if (child.type === 'link') continue; // its label already goes somewhere
+    walkPaths(child, linkable);
+  }
+  const next: Content[] = [];
+  let changed = false;
+  for (const child of children) {
+    if (child.type === 'text') {
+      const replaced = linkTextPaths(child.value, linkable);
+      if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
+    }
+    if (child.type === 'inlineCode') {
+      const ref = findPathRefs(child.value)[0];
+      if (ref && ref.start === 0 && ref.end === child.value.length && linkable(ref.path)) {
+        next.push({ type: 'link', url: `file://${ref.path}`, children: [child] } as Content);
+        changed = true;
+        continue;
+      }
+    }
+    next.push(child);
+  }
+  if (changed) (node as { children: Content[] }).children = next;
+}
+
+/** Splits one text node into text and file links for every path in it that is there. */
+function linkTextPaths(value: string, linkable: (path: string) => boolean): PhrasingContent[] | null {
+  const refs = findPathRefs(value);
+  if (!refs.length) return null;
+  const parts = splitAtRefs(value, refs, ref => linkable(ref.path));
+  if (parts.length === 1) return null;
+  return parts.map(part => typeof part === 'string'
+    ? { type: 'text', value: part }
+    : { type: 'link', url: `file://${part.path}`, children: [{ type: 'text', value: part.text }] });
 }

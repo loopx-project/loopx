@@ -309,6 +309,7 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
+        metadata={"Version": manifest.__version__},
         files=[asset, store_item],
         read_text=lambda _name: None,
     )

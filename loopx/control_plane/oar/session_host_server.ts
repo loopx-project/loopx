@@ -11,10 +11,12 @@
  * before the terminal `{"ok":true,"request_id":...,"result":...}\n` frame.
  */
 import { encodeOarCollection } from "./session_wire.ts";
+import { execFileSync } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import { writeSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
+import { isAbsolute, resolve } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { effectRuntimeErrorPayload, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -83,6 +85,19 @@ if (!isSupportedOarNodeVersion(process.versions.node)) {
 
 const infoPath = parseArg("--info");
 const fingerprint = parseArg("--fingerprint");
+// Python owns the native private-IO ACL contract. Never discover an interpreter
+// from the daemon PATH (which may differ from the launching Core installation).
+const locatorPython = process.platform === "win32" ? parseArg("--python") : undefined;
+if (locatorPython !== undefined && !isAbsolute(locatorPython)) {
+  failStartup("invalid_python_path", "OAR locator permissions require an absolute Python executable");
+}
+function prepareLocatorTemporary(temporary: string): void {
+  if (locatorPython === undefined) return;
+  execFileSync(locatorPython, [
+    "-I", resolve(import.meta.dirname, "../runtime/private_permissions.py"),
+    "--protect-locator", temporary,
+  ], { timeout: 5_000, windowsHide: true, stdio: "ignore" });
+}
 const token = requireNonEmptyString(process.env.LOOPX_OAR_HOST_TOKEN, "OAR host token");
 delete process.env.LOOPX_OAR_HOST_TOKEN;
 const tokenBytes = Buffer.from(token, "utf8");
@@ -670,7 +685,7 @@ server.listen(0, "127.0.0.1", async () => {
         port: address.port,
         token,
         node_version: process.version,
-      });
+      }, prepareLocatorTemporary);
       await realpath(infoPath);
     });
     publicationComplete = true;

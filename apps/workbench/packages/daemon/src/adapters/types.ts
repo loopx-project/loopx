@@ -578,6 +578,8 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
  */
 export function sessionStoreKey(instance: { adapter: string; env?: Record<string, string> }): string {
   switch (instance.adapter) {
+    case 'agy':
+      return `agy:${instance.env?.LOOCHAT_AGY_HOME ?? instance.env?.HOME ?? ''}`;
     case 'claude':
       return `claude:${instance.env?.CLAUDE_CONFIG_DIR ?? ''}`;
     case 'codex':
