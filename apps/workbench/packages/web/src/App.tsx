@@ -4277,6 +4277,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                       draftPlan: draftPlan && draftPlan.threadId === selected.id ? draftPlan : null,
                       onOpenChildThread: openThreadById,
                       onOpenApprovals: () => setMainDockTab('approvals'),
+                      onNeedModels: (agentId) => needModels(agentId),
                       onConfirmPlan: handlePlanCardConfirm,
                       onCancelPlan: handlePlanCardCancel,
                     }

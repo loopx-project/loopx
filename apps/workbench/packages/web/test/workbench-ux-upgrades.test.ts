@@ -8,6 +8,7 @@ import { ImageStrip } from '../src/components/ImageStrip.js';
 import { Lightbox, type LightboxImage } from '../src/components/Lightbox.js';
 import { ComposerMenu } from '../src/components/ComposerMenu.js';
 import {
+  formatPresetOptionDisplay,
   TimelinePatrolCard,
   TimelinePlanCard,
   type TimelinePlanCardSubmit,
@@ -606,7 +607,8 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
     assert.equal(afterT1[0]!.tasks.length, 2);
   }
 
-  // Render TimelinePlanCard, switch task 0 preset to Claude custom preset, switch remember to 'thread', confirm.
+  // Render TimelinePlanCard: default state shows muted single-value chips + Start / Edit / Cancel,
+  // with zero inline nested `.timeline-plan-chooser` dropdowns.
   const agents: AgentInfo[] = [
     { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
     { id: 'claude', label: 'Claude', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
@@ -642,19 +644,68 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
     );
   });
 
-  // Open preset chooser for task 0 and pick custom-claude
-  const presetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
-  assert.equal(presetChips.length, 2);
-  await act(async () => { presetChips[0]!.props.onClick(); });
-  const claudeOpt = renderer.root.findByProps({ 'data-preset-id': 'custom-claude' });
-  await act(async () => { claudeOpt.props.onClick(); });
+  // Default card: 3 action buttons (Start / Edit / Cancel), 3 muted chips per task, zero inline choosers,
+  // multi-task shows quiet task count and indices, and no edit sheet open yet.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-start' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-edit' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-cancel' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' }).length, 2);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-workspace-chip' }).length, 2);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-permission-chip' }).length, 2);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chooser' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-env-chooser' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ className: 'timeline-plan-chooser' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-count' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-task-num' }).length, 2);
 
-  // Switch task 1 workspace to readonly via env chip
-  const envChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-env-chip' });
-  await act(async () => { envChips[1]!.props.onClick(); });
+  // Click preset chip on task 0 -> opens standalone PlanEditSheet (zero inline chooser inside card).
+  const presetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
+  await act(async () => { presetChips[0]!.props.onClick(); });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chooser' }).length, 0);
+
+  // Preset option deduplication: built-in presets with name === detail render ONLY one text node (zero duplicate detail),
+  // whereas custom short-name preset ('Claude 深度') shows both name and muted detail once.
+  const builtinCodexOpt = renderer.root.findByProps({ 'data-preset-id': 'builtin:codex' });
+  assert.equal(builtinCodexOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-name' }).length, 1);
+  assert.equal(builtinCodexOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-detail' }).length, 0);
+  const customClaudeOpt = renderer.root.findByProps({ 'data-preset-id': 'custom-claude' });
+  assert.equal(customClaudeOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-name' }).length, 1);
+  assert.equal(customClaudeOpt.findAllByProps({ 'data-testid': 'plan-edit-preset-detail' }).length, 1);
+  assert.equal(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-name' })), 'Claude 深度');
+  assert.match(textOf(customClaudeOpt.findByProps({ 'data-testid': 'plan-edit-preset-detail' })), /Claude.*Claude Sonnet 4\.5/);
+
+  // Pick custom-claude for task 0, switch to task 1 tab inside sheet and set workspace to readonly, then apply ('完成').
+  await act(async () => { customClaudeOpt.props.onClick(); });
+  const taskTabs = renderer.root.findAllByProps({ 'data-testid': 'plan-edit-task-tab' });
+  assert.equal(taskTabs.length, 2);
+  await act(async () => { taskTabs[1]!.props.onClick(); });
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-card-ws-readonly' }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' }).props.onChange({ target: { value: 'readonly' } });
   });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
+  });
+
+  // Sheet closes and card chips reflect the updated defaults immediately.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
+  const updatedPresetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
+  assert.match(textOf(updatedPresetChips[0]!), /Claude.*Claude Sonnet 4\.5/);
+
+  // Opening sheet via Edit button and clicking Cancel discards uncommitted edits cleanly.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 1);
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onChange({ target: { value: 'codex' } });
+  });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-edit-cancel' }).props.onClick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-edit-sheet' }).length, 0);
+  assert.match(textOf(renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' })[0]!), /Claude.*Claude Sonnet 4\.5/);
 
   // Minimalist footer: 3 side-by-side remember pills are gone; replaced by a single-line checkbox + progressive global toggle.
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-once' }).length, 0);
@@ -701,7 +752,34 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
   renderer.unmount();
 });
 
-test('TimelinePlanCard supports progressive global remember, hides remember checkbox for readonly-only plans, and normalizes permissions by agent capabilities', async () => {
+test('formatPresetOptionDisplay deduplicates identical name/detail labels and keeps distinct custom names', () => {
+  const agents: AgentInfo[] = [
+    { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: {} } as AgentInfo,
+    { id: 'claude', label: 'Claude', icon: '', available: true, capabilities: {} } as AgentInfo,
+  ];
+  const modelsByAgent: Record<string, ModelOption[]> = {
+    codex: [{ id: 'gpt-5.4', label: 'GPT-5.4' }],
+  };
+  // Identical (case-insensitive) -> detail must be null (no duplicated text).
+  const dup = formatPresetOptionDisplay(
+    { name: 'codex · gpt-5.4 · 高', agent: 'codex', model: 'gpt-5.4', effort: 'high' },
+    agents,
+    modelsByAgent,
+  );
+  assert.equal(dup.primary, 'codex · gpt-5.4 · 高');
+  assert.equal(dup.detail, null);
+
+  // Distinct custom short name -> keeps primary name and muted detail.
+  const custom = formatPresetOptionDisplay(
+    { name: 'Codex 主力', agent: 'codex', model: 'gpt-5.4', effort: 'high' },
+    agents,
+    modelsByAgent,
+  );
+  assert.equal(custom.primary, 'Codex 主力');
+  assert.equal(custom.detail, 'Codex · GPT-5.4 · 高');
+});
+
+test('TimelinePlanCard hides single-task count/number clutter, hides remember checkbox for readonly-only plans, and normalizes permissions via PlanEditSheet by agent capabilities', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const agents: AgentInfo[] = [
     {
@@ -744,7 +822,7 @@ test('TimelinePlanCard supports progressive global remember, hides remember chec
     autoDispatchWithPreset: false,
   };
 
-  // 1. Readonly-only plan hides the remember checkbox row and submits rememberScope='none'.
+  // 1. Single-task readonly plan hides task count badge, task number circle, and remember checkbox, and submits rememberScope='none'.
   const roTask = makeTask({
     id: 'tp-ro',
     planId: 'plan_ro',
@@ -781,36 +859,44 @@ test('TimelinePlanCard supports progressive global remember, hides remember chec
       }),
     );
   });
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-task-count' }).length, 0);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-task-num' }).length, 0);
   assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 0);
   await act(async () => {
     await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
   });
   assert.equal((roSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'none');
 
-  // 2. Switching preset from read_only claude -> traex (no read_only/ask) normalizes permission to auto_edit & workspace to new,
-  //    then switching to oar normalizes to full_access, and pi normalizes to auto_edit, while progressive global toggle submits 'global'.
+  // 2. Open PlanEditSheet via Edit button, switch from read_only claude -> traex (no read_only/ask):
+  //    permission normalizes to auto_edit & workspace to new; select dropdowns only expose supported modes.
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-edit' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-preset-id': 'p-traex-ro' }).props.onClick();
   });
-  // Now writable -> remember checkbox appears; env chooser hides unsupported ask/read_only pills.
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
+  const permSelect = roRenderer.root.findByProps({ 'data-testid': 'plan-edit-permission' });
+  const permOptionValues = permSelect.findAllByType('option').map((opt) => opt.props.value);
+  assert.deepEqual(permOptionValues, ['auto_edit', 'full_access']);
+  const wsSelect = roRenderer.root.findByProps({ 'data-testid': 'plan-edit-workspace' });
+  const wsOptionValues = wsSelect.findAllByType('option').map((opt) => opt.props.value);
+  assert.deepEqual(wsOptionValues, ['new', 'shared']);
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-env-chip' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
   });
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-read_only' }).length, 0);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-ask' }).length, 0);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-ws-readonly' }).length, 0);
-  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-auto_edit' }).length, 1);
+  // Now writable -> remember checkbox appears on card.
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
 
-  // Switch to OAR (only supports full_access) and check global remember.
+  // 3. Switch to OAR (only supports full_access, no effort selector) via workspace chip -> sheet -> apply, check global remember.
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-workspace-chip' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-preset-id': 'p-oar' }).props.onClick();
+  });
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-edit-effort' }).length, 0);
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
   });
   await act(async () => {
     roRenderer.root.findByProps({ 'data-testid': 'plan-card-remember-checkbox' }).props.onChange({ target: { checked: true } });
@@ -842,12 +928,15 @@ test('TimelinePlanCard supports progressive global remember, hides remember chec
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.readonly, false);
   assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.workspace, 'new');
 
-  // Switch to Pi (empty permissionModes -> normalizes full_access to auto_edit).
+  // 4. Switch to Pi via permission chip -> Agent dropdown (empty permissionModes -> normalizes full_access to auto_edit).
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-permission-chip' }).props.onClick();
   });
   await act(async () => {
-    roRenderer.root.findByProps({ 'data-preset-id': 'p-pi' }).props.onClick();
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-agent' }).props.onChange({ target: { value: 'pi' } });
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-edit-done' }).props.onClick();
   });
   await act(async () => {
     await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();

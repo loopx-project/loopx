@@ -169,6 +169,7 @@ interface Props {
     draftPlan?: { id: string; initialTitle: string; createdAt: string } | null;
     onOpenChildThread: (threadId: string) => void;
     onOpenApprovals?: () => void;
+    onNeedModels?: (agentId: string) => void;
     onConfirmPlan?: (payload: TimelinePlanCardSubmit) => Promise<void> | void;
     onCancelPlan?: (planId: string | null) => Promise<void> | void;
   } | null;
@@ -548,6 +549,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         onOpenChildThread: loopOverlays.onOpenChildThread,
         onOpenEntity,
         onOpenApprovals: loopOverlays.onOpenApprovals,
+        onNeedModels: loopOverlays.onNeedModels,
         onConfirmPlan: loopOverlays.onConfirmPlan,
         onCancelPlan: loopOverlays.onCancelPlan,
       }
@@ -597,6 +599,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             modelsByAgent={loopOverlays.modelsByAgent}
             settings={loopOverlays.dispatchPresets}
             createdAt={loopOverlays.draftPlan.createdAt}
+            onNeedModels={loopOverlays.onNeedModels}
             onConfirm={(payload) => loopOverlays.onConfirmPlan?.(payload)}
             onCancel={(pid) => loopOverlays.onCancelPlan?.(pid)}
           />

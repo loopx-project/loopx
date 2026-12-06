@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   buildBuiltinDispatchPresets,
   builtinPresetId,
@@ -8,6 +9,7 @@ import {
   supportedDispatchPermissionModes,
   type DispatchPreset,
   type DispatchPresetSettings,
+  type OrderedDispatchPreset,
 } from '../../../daemon/src/dispatch-presets';
 import type {
   AgentInfo,
@@ -27,7 +29,19 @@ import { clockLabel } from '../timeline';
 import type { DispatchPresetSaveScope } from './DispatchPresetDialog';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { taskPermissionLabel, taskWorkspaceName } from './LoopInlineTaskCards';
-import { AgentMark, IconCheck, IconChevron, IconClose, IconPlus } from './icons';
+import { effortsForModel } from './Pickers';
+import {
+  AgentMark,
+  IconAgent,
+  IconCheck,
+  IconChevron,
+  IconClose,
+  IconEye,
+  IconFolder,
+  IconList,
+  IconPlus,
+  IconWorktree,
+} from './icons';
 
 export interface PlanCardTaskDraft {
   id: string;
@@ -64,7 +78,7 @@ function workspaceChipLabel(ws: 'new' | 'shared' | 'readonly'): string {
   return t('planCard.workspaceNew');
 }
 
-function formatPresetChipLabel(
+export function formatPresetChipLabel(
   item: Pick<PlanCardTaskDraft, 'agent' | 'model' | 'effort'>,
   agents: readonly AgentInfo[],
   modelsByAgent: Record<string, ModelOption[]>,
@@ -79,13 +93,561 @@ function formatPresetChipLabel(
   return [agentLabel, modelLabel, effortLabel].filter(Boolean).join(' · ');
 }
 
-const EMPTY_MODELS: Record<string, ModelOption[]> = {};
+function normalizePresetDisplayText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
 /**
- * In-timeline Dispatch Plan Card: renders either a persisted `awaiting_approval` backend plan
- * or a user-initiated manual dispatch draft plan directly in the conversation stream.
- * Each task row supports inline preset chip switching (`Agent · model · effort`) and
- * permission/workspace switching, with remember policy + Start/Cancel actions.
+ * Formats a preset option for single-line display with strict deduplication:
+ * when `preset.name` matches `formatPresetChipLabel(preset)` (case-insensitively),
+ * only the single label is shown and `detail` is omitted (`null`).
+ */
+export function formatPresetOptionDisplay(
+  preset: Pick<DispatchPreset, 'name' | 'agent' | 'model' | 'effort'>,
+  agents: readonly AgentInfo[],
+  modelsByAgent: Record<string, ModelOption[]>,
+): { primary: string; detail: string | null } {
+  const name = preset.name.trim();
+  const detail = formatPresetChipLabel(preset, agents, modelsByAgent).trim();
+  if (!name) return { primary: detail || preset.agent, detail: null };
+  if (!detail || normalizePresetDisplayText(name) === normalizePresetDisplayText(detail)) {
+    return { primary: name, detail: null };
+  }
+  return { primary: name, detail };
+}
+
+const EMPTY_MODELS: Record<string, ModelOption[]> = {};
+
+export interface PlanEditSheetProps {
+  mode: 'approval' | 'draft';
+  rows: readonly PlanCardTaskDraft[];
+  initialTaskIndex?: number;
+  agents: readonly AgentInfo[];
+  availableAgents: readonly AgentInfo[];
+  modelsByAgent: Record<string, ModelOption[]>;
+  orderedPresets: readonly OrderedDispatchPreset[];
+  defaultPreset: DispatchPreset | null;
+  onNeedModels?: (agentId: string) => void;
+  onApply: (nextRows: PlanCardTaskDraft[]) => void;
+  onClose: () => void;
+}
+
+/**
+ * Standalone lightweight dispatch settings editor rendered in a top-level Portal overlay:
+ * centered compact dialog on desktop (`max-width: 460px`), smooth bottom sheet on mobile.
+ */
+export function PlanEditSheet({
+  mode,
+  rows,
+  initialTaskIndex = 0,
+  agents,
+  availableAgents,
+  modelsByAgent,
+  orderedPresets,
+  defaultPreset,
+  onNeedModels,
+  onApply,
+  onClose,
+}: PlanEditSheetProps) {
+  const titleId = useId();
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const pressedOutside = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const [draftRows, setDraftRows] = useState<PlanCardTaskDraft[]>(() => rows.map((row) => ({ ...row })));
+  const [activeIdx, setActiveIdx] = useState(() =>
+    Math.min(Math.max(0, initialTaskIndex), Math.max(0, rows.length - 1)),
+  );
+
+  const normalizePerm = (perm: StewardTaskPermissionMode, agentId: string): StewardTaskPermissionMode =>
+    normalizeDispatchPermissionForAgent(perm, agents.find((a) => a.id === agentId));
+
+  // Request model catalogs for available agents when editor opens so model & effort dropdowns hydrate live.
+  useEffect(() => {
+    if (!onNeedModels) return;
+    for (const agent of availableAgents) {
+      if (agent.capabilities?.modelCatalog !== false) {
+        onNeedModels(agent.id);
+      }
+    }
+  }, [availableAgents, onNeedModels]);
+
+  // Escape dismissal, focus restoration, and body scroll lock on real DOM.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    sheetRef.current?.focus({ preventScroll: true });
+    const prevOverflow = document.body?.style ? document.body.style.overflow : '';
+    if (document.body?.style) {
+      document.body.style.overflow = 'hidden';
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      if (document.body?.style) {
+        document.body.style.overflow = prevOverflow;
+      }
+      previous?.focus?.({ preventScroll: true });
+    };
+  }, []);
+
+  const safeIdx = Math.min(activeIdx, Math.max(0, draftRows.length - 1));
+  const activeRow = draftRows[safeIdx];
+  if (!activeRow) return null;
+
+  const updateActiveRow = (patch: Partial<PlanCardTaskDraft>) => {
+    setDraftRows((prev) => prev.map((row, i) => (i === safeIdx ? { ...row, ...patch } : row)));
+  };
+
+  const applyPresetToActive = (preset: DispatchPreset) => {
+    const normalizedPerm = normalizePerm(preset.permissionMode, preset.agent);
+    const nextWorkspace: PlanCardTaskDraft['workspace'] =
+      normalizedPerm === 'read_only'
+        ? 'readonly'
+        : activeRow.workspace === 'readonly'
+          ? 'new'
+          : activeRow.workspace;
+    updateActiveRow({
+      presetId: preset.id,
+      agent: preset.agent,
+      model: preset.model,
+      effort: preset.effort,
+      permissionMode: normalizedPerm,
+      workspace: nextWorkspace,
+    });
+    onNeedModels?.(preset.agent);
+  };
+
+  const addDraftRow = () => {
+    if (draftRows.length >= 8) return;
+    const agentId = defaultPreset?.agent ?? availableAgents[0]?.id ?? 'codex';
+    const permissionMode = normalizePerm(defaultPreset?.permissionMode ?? 'auto_edit', agentId);
+    const nextIdx = draftRows.length;
+    setDraftRows((prev) => [
+      ...prev,
+      {
+        id: `draft_${Date.now().toString(36)}_${prev.length + 1}`,
+        title: '',
+        objective: '',
+        presetId: defaultPreset?.id ?? null,
+        agent: agentId,
+        model: defaultPreset?.model ?? null,
+        effort: defaultPreset?.effort ?? null,
+        permissionMode,
+        workspace: permissionMode === 'read_only' ? 'readonly' : 'new',
+      },
+    ]);
+    setActiveIdx(nextIdx);
+  };
+
+  const removeDraftRow = (idx: number) => {
+    if (draftRows.length <= 1) return;
+    setDraftRows((prev) => prev.filter((_, i) => i !== idx));
+    setActiveIdx((cur) => (cur >= idx ? Math.max(0, cur - 1) : cur));
+  };
+
+  const activeAgentInfo = agents.find((a) => a.id === activeRow.agent);
+  const selectableAgents = availableAgents.some((a) => a.id === activeRow.agent)
+    ? availableAgents
+    : [
+        ...availableAgents,
+        ...(activeAgentInfo
+          ? [activeAgentInfo]
+          : [{ id: activeRow.agent, label: activeRow.agent, icon: '', available: true, capabilities: {} } as AgentInfo]),
+      ];
+
+  const activeModels = modelsByAgent[activeRow.agent] ?? [];
+  const selectableModels = activeModels.filter((m) => m.id !== 'default');
+  const defaultAlias = activeModels.find((m) => m.id === 'default');
+  const defaultModelOptionLabel = defaultAlias?.description
+    ? `${t('dispatchPreset.primaryModel')} (${defaultAlias.description})`
+    : t('dispatchPreset.primaryModel');
+  const hasUnlistedModel =
+    Boolean(activeRow.model) &&
+    activeRow.model !== 'default' &&
+    !selectableModels.some((m) => m.id === activeRow.model);
+
+  const activeEfforts = effortsForModel(
+    activeModels,
+    activeRow.model,
+    activeAgentInfo?.capabilities?.effortLevels ?? [],
+  );
+  const supportedPerms = supportedDispatchPermissionModes(activeAgentInfo);
+  const supportsReadOnly = supportedPerms.includes('read_only');
+  const workspaceOptions: ReadonlyArray<'new' | 'shared' | 'readonly'> = supportsReadOnly
+    ? ['new', 'shared', 'readonly']
+    : ['new', 'shared'];
+
+  const handleAgentChange = (nextAgent: string) => {
+    const nextAgentInfo = agents.find((a) => a.id === nextAgent);
+    const nextModels = modelsByAgent[nextAgent] ?? [];
+    const nextEfforts = effortsForModel(nextModels, null, nextAgentInfo?.capabilities?.effortLevels ?? []);
+    const nextEffort = activeRow.effort && nextEfforts.includes(activeRow.effort) ? activeRow.effort : null;
+    const nextPerm = normalizePerm(activeRow.permissionMode, nextAgent);
+    const nextWorkspace: PlanCardTaskDraft['workspace'] =
+      nextPerm === 'read_only' ? 'readonly' : activeRow.workspace === 'readonly' ? 'new' : activeRow.workspace;
+    updateActiveRow({
+      presetId: null,
+      agent: nextAgent,
+      model: null,
+      effort: nextEffort,
+      permissionMode: nextPerm,
+      workspace: nextWorkspace,
+    });
+    onNeedModels?.(nextAgent);
+  };
+
+  const handleModelChange = (rawValue: string) => {
+    const nextModel = rawValue || null;
+    const nextEfforts = effortsForModel(activeModels, nextModel, activeAgentInfo?.capabilities?.effortLevels ?? []);
+    const nextEffort = activeRow.effort && nextEfforts.includes(activeRow.effort) ? activeRow.effort : null;
+    updateActiveRow({ presetId: null, model: nextModel, effort: nextEffort });
+  };
+
+  const handleWorkspaceChange = (ws: PlanCardTaskDraft['workspace']) => {
+    if (ws === 'readonly') {
+      const nextPerm = normalizePerm('read_only', activeRow.agent);
+      updateActiveRow({
+        presetId: null,
+        workspace: nextPerm === 'read_only' ? 'readonly' : 'new',
+        permissionMode: nextPerm,
+      });
+      return;
+    }
+    updateActiveRow({
+      presetId: null,
+      workspace: ws,
+      ...(activeRow.permissionMode === 'read_only'
+        ? { permissionMode: normalizePerm('auto_edit', activeRow.agent) }
+        : {}),
+    });
+  };
+
+  const handlePermissionChange = (rawPerm: StewardTaskPermissionMode) => {
+    const perm = normalizePerm(rawPerm, activeRow.agent);
+    const nextWorkspace: PlanCardTaskDraft['workspace'] =
+      perm === 'read_only' ? 'readonly' : activeRow.workspace === 'readonly' ? 'new' : activeRow.workspace;
+    updateActiveRow({ presetId: null, permissionMode: perm, workspace: nextWorkspace });
+  };
+
+  const handleApply = () => {
+    const normalized = draftRows.map((row) => {
+      const perm = normalizePerm(row.permissionMode, row.agent);
+      const workspace: PlanCardTaskDraft['workspace'] =
+        perm === 'read_only' ? 'readonly' : row.workspace === 'readonly' ? 'new' : row.workspace;
+      return { ...row, permissionMode: perm, workspace };
+    });
+    onApply(normalized);
+  };
+
+  const sheet = (
+    <div
+      className="plan-edit-scrim"
+      data-testid="plan-edit-scrim"
+      onPointerDown={(e) => {
+        pressedOutside.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (pressedOutside.current && e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        ref={sheetRef}
+        tabIndex={-1}
+        className="plan-edit-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        data-testid="plan-edit-sheet"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="plan-edit-handle" aria-hidden="true" />
+        <header className="plan-edit-head">
+          <h2 id={titleId} className="plan-edit-title">{t('planCard.editTitle')}</h2>
+          <button
+            type="button"
+            className="icon-btn plan-edit-close"
+            data-testid="plan-edit-close"
+            aria-label={t('common.close')}
+            onClick={onClose}
+          >
+            <IconClose size={15} />
+          </button>
+        </header>
+
+        <div className="plan-edit-body">
+          {(draftRows.length > 1 || mode === 'draft') && (
+            <div className="plan-edit-task-bar">
+              {draftRows.length > 1 && (
+                <div className="plan-edit-task-tabs" role="tablist" aria-label={t('planCard.title')}>
+                  {draftRows.map((row, idx) => (
+                    <div key={row.id} className={`plan-edit-task-tab-wrap${idx === safeIdx ? ' is-active' : ''}`}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={idx === safeIdx}
+                        className="plan-edit-task-tab"
+                        data-testid="plan-edit-task-tab"
+                        data-task-index={idx}
+                        onClick={() => setActiveIdx(idx)}
+                      >
+                        <span className="plan-edit-task-tab-num">{idx + 1}.</span>
+                        <span className="plan-edit-task-tab-text">{row.title.trim() || t('planCard.taskPlaceholder')}</span>
+                      </button>
+                      {mode === 'draft' && draftRows.length > 1 && (
+                        <button
+                          type="button"
+                          className="plan-edit-task-tab-del"
+                          data-testid="plan-edit-remove-task"
+                          aria-label={t('planCard.removeTask')}
+                          onClick={() => removeDraftRow(idx)}
+                        >
+                          <IconClose size={11} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {mode === 'draft' && draftRows.length < 8 && (
+                <button
+                  type="button"
+                  className="plan-edit-add-task"
+                  data-testid="plan-edit-add-task"
+                  onClick={addDraftRow}
+                >
+                  <IconPlus size={12} />
+                  <span>{t('planCard.addTask')}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {mode === 'draft' && (
+            <div className="plan-edit-field">
+              <label htmlFor={`${titleId}-task-title`} className="plan-edit-label">
+                {t('planCard.taskTitleLabel')}
+              </label>
+              <input
+                id={`${titleId}-task-title`}
+                type="text"
+                className="plan-edit-control"
+                data-testid="plan-edit-title-input"
+                placeholder={t('planCard.taskPlaceholder')}
+                value={activeRow.title}
+                onChange={(e) => updateActiveRow({ title: e.target.value, objective: e.target.value })}
+              />
+            </div>
+          )}
+
+          {orderedPresets.length > 0 && (
+            <div className="plan-edit-section">
+              <span className="plan-edit-label">{t('planCard.presetsLabel')}</span>
+              <div
+                className="plan-edit-presets"
+                role="listbox"
+                aria-label={t('planCard.presetsLabel')}
+                data-testid="plan-edit-presets"
+              >
+                {orderedPresets.map((entry) => {
+                  const presetPerm = normalizePerm(entry.preset.permissionMode, entry.preset.agent);
+                  const selected =
+                    entry.preset.id === activeRow.presetId ||
+                    (activeRow.presetId === null &&
+                      entry.preset.agent === activeRow.agent &&
+                      (entry.preset.model ?? null) === (activeRow.model ?? null) &&
+                      (entry.preset.effort ?? null) === (activeRow.effort ?? null) &&
+                      presetPerm === activeRow.permissionMode);
+                  const pAgent = agents.find((a) => a.id === entry.preset.agent);
+                  const display = formatPresetOptionDisplay(entry.preset, agents, modelsByAgent);
+                  return (
+                    <button
+                      key={entry.preset.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      className={`plan-edit-preset-item${selected ? ' is-selected' : ''}`}
+                      data-testid="plan-edit-preset-option"
+                      data-preset-id={entry.preset.id}
+                      onClick={() => applyPresetToActive(entry.preset)}
+                    >
+                      <span className="plan-edit-preset-left">
+                        <span className="plan-edit-preset-icon" aria-hidden="true">
+                          {pAgent?.icon ? <AgentMark path={pAgent.icon} size={13} /> : <IconAgent size={13} />}
+                        </span>
+                        <span className="plan-edit-preset-name" data-testid="plan-edit-preset-name">
+                          {display.primary}
+                        </span>
+                        {display.detail && (
+                          <span className="plan-edit-preset-detail" data-testid="plan-edit-preset-detail">
+                            {display.detail}
+                          </span>
+                        )}
+                      </span>
+                      {selected && (
+                        <span className="plan-edit-preset-check" aria-hidden="true">
+                          <IconCheck size={14} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="plan-edit-fields">
+            <div className={`plan-edit-grid${activeEfforts.length > 0 ? ' is-two' : ''}`}>
+              <div className="plan-edit-field">
+                <label htmlFor={`${titleId}-agent`} className="plan-edit-label">
+                  {t('planCard.agentLabel')}
+                </label>
+                <select
+                  id={`${titleId}-agent`}
+                  className="plan-edit-control"
+                  data-testid="plan-edit-agent"
+                  value={activeRow.agent}
+                  onChange={(e) => handleAgentChange(e.target.value)}
+                >
+                  {selectableAgents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>
+                      {agent.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {activeEfforts.length > 0 && (
+                <div className="plan-edit-field">
+                  <label htmlFor={`${titleId}-effort`} className="plan-edit-label">
+                    {t('planCard.effortLabel')}
+                  </label>
+                  <select
+                    id={`${titleId}-effort`}
+                    className="plan-edit-control"
+                    data-testid="plan-edit-effort"
+                    value={activeRow.effort ?? ''}
+                    onChange={(e) => updateActiveRow({ presetId: null, effort: e.target.value || null })}
+                  >
+                    <option value="">{t('planCard.effortDefault')}</option>
+                    {activeEfforts.map((level) => (
+                      <option key={level} value={level}>
+                        {EFFORT_LABELS[level] ?? level}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="plan-edit-field">
+              <label htmlFor={`${titleId}-model`} className="plan-edit-label">
+                {t('planCard.modelLabel')}
+              </label>
+              <select
+                id={`${titleId}-model`}
+                className="plan-edit-control"
+                data-testid="plan-edit-model"
+                value={activeRow.model === 'default' ? '' : (activeRow.model ?? '')}
+                onChange={(e) => handleModelChange(e.target.value)}
+              >
+                <option value="">{defaultModelOptionLabel}</option>
+                {selectableModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+                {hasUnlistedModel && activeRow.model && (
+                  <option value={activeRow.model}>{activeRow.model}</option>
+                )}
+              </select>
+            </div>
+
+            <div className="plan-edit-grid is-two">
+              <div className="plan-edit-field">
+                <label htmlFor={`${titleId}-workspace`} className="plan-edit-label">
+                  {t('planCard.workspaceLabel')}
+                </label>
+                <select
+                  id={`${titleId}-workspace`}
+                  className="plan-edit-control"
+                  data-testid="plan-edit-workspace"
+                  value={workspaceOptions.includes(activeRow.workspace) ? activeRow.workspace : workspaceOptions[0]}
+                  onChange={(e) => handleWorkspaceChange(e.target.value as PlanCardTaskDraft['workspace'])}
+                >
+                  {workspaceOptions.map((ws) => (
+                    <option key={ws} value={ws}>
+                      {workspaceChipLabel(ws)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="plan-edit-field">
+                <label htmlFor={`${titleId}-permission`} className="plan-edit-label">
+                  {t('planCard.permissionLabel')}
+                </label>
+                <select
+                  id={`${titleId}-permission`}
+                  className="plan-edit-control"
+                  data-testid="plan-edit-permission"
+                  value={supportedPerms.includes(activeRow.permissionMode) ? activeRow.permissionMode : supportedPerms[0]}
+                  onChange={(e) => handlePermissionChange(e.target.value as StewardTaskPermissionMode)}
+                >
+                  {supportedPerms.map((perm) => (
+                    <option key={perm} value={perm}>
+                      {permissionChipLabel(perm)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer className="plan-edit-foot">
+          <button
+            type="button"
+            className="timeline-plan-btn is-subtle"
+            data-testid="plan-edit-cancel"
+            onClick={onClose}
+          >
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            className="timeline-plan-btn is-primary"
+            data-testid="plan-edit-done"
+            onClick={handleApply}
+          >
+            {t('planCard.done')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+
+  const canPortal =
+    typeof document !== 'undefined' &&
+    typeof HTMLElement !== 'undefined' &&
+    document.body instanceof HTMLElement;
+  return canPortal ? createPortal(sheet, document.body) : sheet;
+}
+
+/**
+ * In-timeline Dispatch Plan Card: minimalist default-value card anchored in the conversation stream.
+ * Shows one quiet default per dimension (Agent/model, workspace, permission) as borderless neutral pills,
+ * with a clean Start / Edit / Cancel footer and a standalone `PlanEditSheet` overlay for adjustments.
  */
 export function TimelinePlanCard({
   mode,
@@ -97,6 +659,7 @@ export function TimelinePlanCard({
   modelsByAgent = EMPTY_MODELS,
   settings: rawSettings = EMPTY_DISPATCH_PRESET_SETTINGS,
   createdAt,
+  onNeedModels,
   onConfirm,
   onCancel,
 }: {
@@ -109,6 +672,7 @@ export function TimelinePlanCard({
   modelsByAgent?: Record<string, ModelOption[]>;
   settings?: DispatchPresetSettings;
   createdAt?: string;
+  onNeedModels?: (agentId: string) => void;
   onConfirm: (payload: TimelinePlanCardSubmit) => Promise<void> | void;
   onCancel: (planId: string | null) => Promise<void> | void;
 }) {
@@ -168,8 +732,8 @@ export function TimelinePlanCard({
           objective: task.objective || task.title,
           presetId: matched?.preset.id ?? null,
           agent: agentId,
-          model: task.model ?? null,
-          effort: task.effort ?? null,
+          model: task.agent ? (task.model ?? null) : (defaultPreset?.model ?? null),
+          effort: task.agent ? (task.effort ?? null) : (defaultPreset?.effort ?? null),
           permissionMode,
           workspace,
         };
@@ -195,32 +759,12 @@ export function TimelinePlanCard({
 
   const [rememberChecked, setRememberChecked] = useState(false);
   const [rememberTarget, setRememberTarget] = useState<'thread' | 'global'>('thread');
-  const [openEditor, setOpenEditor] = useState<{ idx: number; kind: 'preset' | 'env' } | null>(null);
+  const [editSheetIdx, setEditSheetIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const updateRow = (idx: number, patch: Partial<PlanCardTaskDraft>) => {
     setRows((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
-  };
-
-  const applyPreset = (idx: number, preset: DispatchPreset) => {
-    const normalizedPerm = normalizePerm(preset.permissionMode, preset.agent);
-    const currentWorkspace = rows[idx]?.workspace ?? 'new';
-    const nextWorkspace: PlanCardTaskDraft['workspace'] =
-      normalizedPerm === 'read_only'
-        ? 'readonly'
-        : currentWorkspace === 'readonly'
-          ? 'new'
-          : currentWorkspace;
-    updateRow(idx, {
-      presetId: preset.id,
-      agent: preset.agent,
-      model: preset.model,
-      effort: preset.effort,
-      permissionMode: normalizedPerm,
-      workspace: nextWorkspace,
-    });
-    setOpenEditor(null);
   };
 
   const addDraftTask = () => {
@@ -244,7 +788,6 @@ export function TimelinePlanCard({
 
   const removeDraftTask = (idx: number) => {
     setRows((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
-    setOpenEditor((cur) => (cur?.idx === idx ? null : cur));
   };
 
   const hasWritableTask = rows.some((row) => row.permissionMode !== 'read_only' && row.workspace !== 'readonly');
@@ -357,6 +900,8 @@ export function TimelinePlanCard({
 
   const timeStr = createdAt ? clockLabel(createdAt) : '';
   const activeCount = rows.filter((r) => r.title.trim().length > 0).length || rows.length;
+  const isMultiTask = rows.length > 1;
+  const headerLabel = mode === 'draft' ? t('planCard.title') : t('planCard.startLikeThis');
 
   return (
     <div
@@ -365,39 +910,51 @@ export function TimelinePlanCard({
       data-plan-mode={mode}
       data-plan-id={planId ?? undefined}
     >
-      <section className="timeline-plan-card" aria-label={t('planCard.title')}>
+      <section className="timeline-plan-card" aria-label={headerLabel}>
         <header className="timeline-plan-head">
           <div className="timeline-plan-head-left">
-            <span className="timeline-plan-title">{t('planCard.title')}</span>
-            <span className="timeline-plan-badge">{t('planCard.taskCount', rows.length)}</span>
+            <span className="timeline-plan-eyebrow-icon" aria-hidden="true">
+              <IconList size={13} />
+            </span>
+            <span className="timeline-plan-eyebrow">{headerLabel}</span>
+            {isMultiTask && (
+              <span className="timeline-plan-count" data-testid="plan-card-task-count">
+                · {t('planCard.taskCount', rows.length)}
+              </span>
+            )}
+          </div>
+          <div className="timeline-plan-head-right">
+            {mode === 'draft' && rows.length < 8 && (
+              <button
+                type="button"
+                className="timeline-plan-add-btn"
+                data-testid="plan-card-add-task"
+                disabled={busy}
+                onClick={addDraftTask}
+              >
+                <IconPlus size={12} />
+                <span>{t('planCard.addTask')}</span>
+              </button>
+            )}
             {timeStr && <time className="timeline-plan-time" dateTime={createdAt}>{timeStr}</time>}
           </div>
-          {mode === 'draft' && rows.length < 8 && (
-            <button
-              type="button"
-              className="timeline-plan-add-btn"
-              data-testid="plan-card-add-task"
-              disabled={busy}
-              onClick={addDraftTask}
-            >
-              <IconPlus size={12} />
-              <span>{t('planCard.addTask')}</span>
-            </button>
-          )}
         </header>
 
         <div className="timeline-plan-list">
           {rows.map((row, idx) => {
             const agentInfo = agents.find((a) => a.id === row.agent);
-            const presetOpen = openEditor?.idx === idx && openEditor.kind === 'preset';
-            const envOpen = openEditor?.idx === idx && openEditor.kind === 'env';
             const presetText = formatPresetChipLabel(row, agents, modelsByAgent);
-            const envText = `${workspaceChipLabel(row.workspace)} · ${permissionChipLabel(row.permissionMode)}`;
+            const workspaceText = workspaceChipLabel(row.workspace);
+            const permText = permissionChipLabel(row.permissionMode);
 
             return (
               <div key={row.id} className="timeline-plan-task" data-testid="plan-card-task" data-task-index={idx}>
                 <div className="timeline-plan-task-top">
-                  <span className="timeline-plan-num" aria-hidden="true">{idx + 1}</span>
+                  {isMultiTask && (
+                    <span className="timeline-plan-num" data-testid="plan-card-task-num" aria-hidden="true">
+                      {idx + 1}.
+                    </span>
+                  )}
                   {mode === 'draft' ? (
                     <input
                       type="text"
@@ -416,7 +973,7 @@ export function TimelinePlanCard({
                   ) : (
                     <span className="timeline-plan-task-title">{row.title}</span>
                   )}
-                  {mode === 'draft' && rows.length > 1 && (
+                  {mode === 'draft' && isMultiTask && (
                     <button
                       type="button"
                       className="icon-btn timeline-plan-remove"
@@ -432,121 +989,49 @@ export function TimelinePlanCard({
                 <div className="timeline-plan-chips">
                   <button
                     type="button"
-                    className={`timeline-plan-chip is-preset${presetOpen ? ' is-open' : ''}`}
+                    className="timeline-plan-chip"
                     data-testid="plan-card-preset-chip"
-                    aria-expanded={presetOpen}
+                    title={t('planCard.editChipHint')}
                     disabled={busy}
-                    onClick={() => setOpenEditor(presetOpen ? null : { idx, kind: 'preset' })}
+                    onClick={() => setEditSheetIdx(idx)}
                   >
-                    {agentInfo?.icon && <AgentMark path={agentInfo.icon} size={12} />}
+                    <span className="timeline-plan-chip-icon" aria-hidden="true">
+                      {agentInfo?.icon ? <AgentMark path={agentInfo.icon} size={12} /> : <IconAgent size={12} />}
+                    </span>
                     <span className="timeline-plan-chip-text">{presetText || t('planCard.presetPlaceholder')}</span>
-                    <IconChevron size={11} open={presetOpen} />
                   </button>
 
                   <button
                     type="button"
-                    className={`timeline-plan-chip${envOpen ? ' is-open' : ''}`}
-                    data-testid="plan-card-env-chip"
-                    aria-expanded={envOpen}
+                    className="timeline-plan-chip"
+                    data-testid="plan-card-workspace-chip"
+                    title={t('planCard.editChipHint')}
                     disabled={busy}
-                    onClick={() => setOpenEditor(envOpen ? null : { idx, kind: 'env' })}
+                    onClick={() => setEditSheetIdx(idx)}
                   >
-                    <span className="timeline-plan-chip-text">{envText}</span>
-                    <IconChevron size={11} open={envOpen} />
+                    <span className="timeline-plan-chip-icon" aria-hidden="true">
+                      {row.workspace === 'new' ? (
+                        <IconWorktree size={12} />
+                      ) : row.workspace === 'readonly' ? (
+                        <IconEye size={12} />
+                      ) : (
+                        <IconFolder size={12} />
+                      )}
+                    </span>
+                    <span className="timeline-plan-chip-text">{workspaceText}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="timeline-plan-chip"
+                    data-testid="plan-card-permission-chip"
+                    title={t('planCard.editChipHint')}
+                    disabled={busy}
+                    onClick={() => setEditSheetIdx(idx)}
+                  >
+                    <span className="timeline-plan-chip-text">{permText}</span>
                   </button>
                 </div>
-
-                {presetOpen && (
-                  <div className="timeline-plan-chooser" data-testid="plan-card-preset-chooser" role="listbox" aria-label={t('planCard.choosePreset')}>
-                    {orderedPresets.map((entry) => {
-                      const selected =
-                        entry.preset.id === row.presetId ||
-                        (row.presetId === null &&
-                          entry.preset.agent === row.agent &&
-                          (entry.preset.model ?? null) === (row.model ?? null) &&
-                          (entry.preset.effort ?? null) === (row.effort ?? null));
-                      const pAgent = agents.find((a) => a.id === entry.preset.agent);
-                      const pLabel = formatPresetChipLabel(entry.preset, agents, modelsByAgent);
-                      return (
-                        <button
-                          key={entry.preset.id}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          className={`timeline-plan-opt${selected ? ' is-selected' : ''}`}
-                          data-testid="plan-card-preset-option"
-                          data-preset-id={entry.preset.id}
-                          onClick={() => applyPreset(idx, entry.preset)}
-                        >
-                          <span className="timeline-plan-opt-main">
-                            {pAgent?.icon && <AgentMark path={pAgent.icon} size={13} />}
-                            <span className="timeline-plan-opt-name">{entry.preset.name}</span>
-                            <span className="timeline-plan-opt-sub">{pLabel}</span>
-                          </span>
-                          {selected && <IconCheck size={13} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {envOpen && (() => {
-                  const supportedPerms = supportedDispatchPermissionModes(agentInfo);
-                  const supportsReadOnly = supportedPerms.includes('read_only');
-                  const workspaceOptions: ReadonlyArray<'new' | 'shared' | 'readonly'> = supportsReadOnly
-                    ? ['new', 'shared', 'readonly']
-                    : ['new', 'shared'];
-                  return (
-                    <div className="timeline-plan-chooser is-env" data-testid="plan-card-env-chooser">
-                      <div className="timeline-plan-env-group">
-                        <span className="timeline-plan-env-label">{t('planCard.workspaceLabel')}</span>
-                        <div className="timeline-plan-env-pills">
-                          {workspaceOptions.map((ws) => (
-                            <button
-                              key={ws}
-                              type="button"
-                              className={`timeline-plan-mini-pill${row.workspace === ws ? ' is-active' : ''}`}
-                              data-testid={`plan-card-ws-${ws}`}
-                              onClick={() =>
-                                updateRow(idx, {
-                                  workspace: ws,
-                                  ...(ws === 'readonly'
-                                    ? { permissionMode: 'read_only' }
-                                    : row.permissionMode === 'read_only'
-                                      ? { permissionMode: normalizePerm('auto_edit', row.agent) }
-                                      : {}),
-                                })
-                              }
-                            >
-                              {workspaceChipLabel(ws)}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="timeline-plan-env-group">
-                        <span className="timeline-plan-env-label">{t('planCard.permissionLabel')}</span>
-                        <div className="timeline-plan-env-pills">
-                          {supportedPerms.map((perm) => (
-                            <button
-                              key={perm}
-                              type="button"
-                              className={`timeline-plan-mini-pill${row.permissionMode === perm ? ' is-active' : ''}`}
-                              data-testid={`plan-card-perm-${perm}`}
-                              onClick={() =>
-                                updateRow(idx, {
-                                  permissionMode: perm,
-                                  workspace: perm === 'read_only' ? 'readonly' : row.workspace === 'readonly' ? 'new' : row.workspace,
-                                })
-                              }
-                            >
-                              {permissionChipLabel(perm)}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
               </div>
             );
           })}
@@ -558,65 +1043,92 @@ export function TimelinePlanCard({
           </p>
         )}
 
-        <footer className={`timeline-plan-foot${hasWritableTask ? '' : ' is-actions-only'}`}>
-          {hasWritableTask && (
-            <div className="timeline-plan-remember-row" data-testid="plan-card-remember-row">
-              <label className="timeline-plan-remember-check">
-                <input
-                  type="checkbox"
-                  checked={rememberChecked}
-                  data-testid="plan-card-remember-checkbox"
-                  disabled={busy}
-                  onChange={(e) => setRememberChecked(e.target.checked)}
-                />
-                <span className="timeline-plan-remember-text">
-                  {rememberChecked && rememberTarget === 'global'
-                    ? t('planCard.rememberAutoGlobal')
-                    : t('planCard.rememberAutoThread')}
+        {hasWritableTask && (
+          <div className="timeline-plan-remember-row" data-testid="plan-card-remember-row">
+            <label className="timeline-plan-remember-check">
+              <input
+                type="checkbox"
+                checked={rememberChecked}
+                data-testid="plan-card-remember-checkbox"
+                disabled={busy}
+                onChange={(e) => setRememberChecked(e.target.checked)}
+              />
+              <span className="timeline-plan-remember-text">
+                {rememberChecked && rememberTarget === 'global'
+                  ? t('planCard.rememberAutoGlobal')
+                  : t('planCard.rememberAutoThread')}
+              </span>
+            </label>
+            {rememberChecked && (
+              <button
+                type="button"
+                className="timeline-plan-scope-link"
+                data-testid="plan-card-remember-scope-toggle"
+                data-remember-target={rememberTarget}
+                disabled={busy}
+                onClick={() => setRememberTarget((cur) => (cur === 'thread' ? 'global' : 'thread'))}
+              >
+                <span className="timeline-plan-scope-dot" aria-hidden="true">·</span>
+                <span>
+                  {rememberTarget === 'thread'
+                    ? t('planCard.switchToGlobal')
+                    : t('planCard.switchToThread')}
                 </span>
-              </label>
-              {rememberChecked && (
-                <button
-                  type="button"
-                  className="timeline-plan-scope-link"
-                  data-testid="plan-card-remember-scope-toggle"
-                  data-remember-target={rememberTarget}
-                  disabled={busy}
-                  onClick={() => setRememberTarget((cur) => (cur === 'thread' ? 'global' : 'thread'))}
-                >
-                  <span className="timeline-plan-scope-dot" aria-hidden="true">·</span>
-                  <span>
-                    {rememberTarget === 'thread'
-                      ? t('planCard.switchToGlobal')
-                      : t('planCard.switchToThread')}
-                  </span>
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="timeline-plan-actions">
-            <button
-              type="button"
-              className="ghost timeline-plan-cancel"
-              data-testid="plan-card-cancel"
-              disabled={busy}
-              onClick={() => void handleCancel()}
-            >
-              {t('common.cancel')}
-            </button>
-            <button
-              type="button"
-              className="primary timeline-plan-start"
-              data-testid="plan-card-start"
-              disabled={busy}
-              onClick={() => void handleConfirm()}
-            >
-              {busy ? t('planCard.starting') : t('planCard.startDispatch', activeCount)}
-            </button>
+              </button>
+            )}
           </div>
+        )}
+
+        <footer className="timeline-plan-actions">
+          <button
+            type="button"
+            className="timeline-plan-btn is-primary"
+            data-testid="plan-card-start"
+            disabled={busy}
+            onClick={() => void handleConfirm()}
+          >
+            {busy ? t('planCard.starting') : t('planCard.startDispatch', activeCount)}
+          </button>
+          <button
+            type="button"
+            className="timeline-plan-btn is-secondary"
+            data-testid="plan-card-edit"
+            disabled={busy}
+            onClick={() => setEditSheetIdx(0)}
+          >
+            {t('planCard.edit')}
+          </button>
+          <button
+            type="button"
+            className="timeline-plan-btn is-subtle"
+            data-testid="plan-card-cancel"
+            disabled={busy}
+            onClick={() => void handleCancel()}
+          >
+            {t('common.cancel')}
+          </button>
         </footer>
       </section>
+
+      {editSheetIdx !== null && (
+        <PlanEditSheet
+          mode={mode}
+          rows={rows}
+          initialTaskIndex={editSheetIdx}
+          agents={agents}
+          availableAgents={availableAgents}
+          modelsByAgent={modelsByAgent}
+          orderedPresets={orderedPresets}
+          defaultPreset={defaultPreset}
+          onNeedModels={onNeedModels}
+          onApply={(nextRows) => {
+            setRows(nextRows);
+            setEditSheetIdx(null);
+            if (error) setError(null);
+          }}
+          onClose={() => setEditSheetIdx(null)}
+        />
+      )}
     </div>
   );
 }
@@ -925,6 +1437,7 @@ export function renderTimelineOverlayEntries(
     onOpenChildThread: (threadId: string) => void;
     onOpenEntity?: (target: EntityTarget) => void;
     onOpenApprovals?: () => void;
+    onNeedModels?: (agentId: string) => void;
     onConfirmPlan?: (payload: TimelinePlanCardSubmit) => Promise<void> | void;
     onCancelPlan?: (planId: string | null) => Promise<void> | void;
   },
@@ -943,6 +1456,7 @@ export function renderTimelineOverlayEntries(
           modelsByAgent={opts.modelsByAgent}
           settings={opts.dispatchPresets}
           createdAt={entry.at}
+          onNeedModels={opts.onNeedModels}
           onConfirm={(payload) => opts.onConfirmPlan?.(payload)}
           onCancel={(pid) => opts.onCancelPlan?.(pid)}
         />
