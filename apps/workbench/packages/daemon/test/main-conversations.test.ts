@@ -965,17 +965,34 @@ test('main-dispatch CLI supports --model, falls back to default available coding
     assert.match(ctx, /无需开启聊天协作/);
     assert.match(ctx, /默认纳入本 loop 自动督办/);
 
-    // 2. Omitting --agent falls back to the machine's default available coding agent (skipping unavailable claude -> codex).
+    // 2. Omitting --agent falls back to the machine's default available coding agent (skipping unavailable claude -> codex)
+    //    and pauses on awaiting_approval until the owner confirms the first-time plan card (and optionally remembers).
     h.claude.isAvailable = false;
     const autoOut = await execFileAsync(
       process.execPath,
       [LOOPX_CONTEXT_BIN, 'main-dispatch', '--title', 'Auto Agent Task', '--model', 'codex-fast', '--message', 'Run build checks', '--request-id', 'cli-auto-1'],
       { env: { ...process.env, ...env } },
     );
-    const autoJson = JSON.parse(autoOut.stdout) as { result: { task: { agent: string; model: string | null; id: string }; threadId: string } };
+    const autoJson = JSON.parse(autoOut.stdout) as { result: { task: { agent: string; model: string | null; id: string; planId: string; status: string }; threadId: string | null } };
     assert.equal(autoJson.result.task.agent, 'codex');
     assert.equal(autoJson.result.task.model, 'codex-fast');
+    assert.equal(autoJson.result.task.status, 'awaiting_approval');
+    assert.equal(autoJson.result.threadId, null);
+
+    // Approving with rememberScope='thread' launches codex-fast AND allows subsequent CLI main-dispatch without --agent to launch directly.
+    await h.ledger.dispatch.approvePlan(autoJson.result.task.planId, undefined, { rememberScope: 'thread' });
     await waitFor(() => h.codex.starts.some((s) => s.model === 'codex-fast'));
+
+    const autoDirectOut = await execFileAsync(
+      process.execPath,
+      [LOOPX_CONTEXT_BIN, 'main-dispatch', '--title', 'Second Auto Agent Task', '--message', 'Run lint checks', '--request-id', 'cli-auto-2'],
+      { env: { ...process.env, ...env } },
+    );
+    const autoDirectJson = JSON.parse(autoDirectOut.stdout) as { result: { task: { agent: string; model: string | null; status: string }; threadId: string | null } };
+    assert.equal(autoDirectJson.result.task.status, 'running');
+    assert.equal(autoDirectJson.result.task.agent, 'codex');
+    assert.equal(autoDirectJson.result.task.model, 'codex-fast');
+    assert.ok(autoDirectJson.result.threadId);
 
     // 3. Explicit --agent retains priority even when another agent is higher priority.
     h.claude.isAvailable = true;

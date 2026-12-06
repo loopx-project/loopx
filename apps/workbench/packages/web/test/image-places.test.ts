@@ -55,3 +55,11 @@ test('a path mid-sentence is cut with the space it leaned on; a longer word arou
   assert.match(draw('Report at /tmp/r.png ready.'), /^<p>Report at\s+ready\.<\/p>/);
   assert.equal(draw('Not x/tmp/r.pngx but /tmp/r.png.'), '<p>Not x/tmp/r.pngx but </p><i>[/tmp/r.png]</i>');
 });
+
+test('multi-bullet and multi-paragraph image-only lists coalesce into one horizontal strip without empty bullets', () => {
+  const bullets = draw('对比截图：\n\n- `captures/a.png`\n- `captures/b.png`\n- `captures/c.png`\n\n确认一下。');
+  assert.equal(bullets, '<p>对比截图：</p><i>[captures/a.png,captures/b.png,captures/c.png]</i><p>确认一下。</p>');
+
+  const paragraphs = draw('captures/a.png\n\ncaptures/b.png');
+  assert.equal(paragraphs, '<i>[captures/a.png,captures/b.png]</i>');
+});
