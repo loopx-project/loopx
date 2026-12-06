@@ -341,6 +341,71 @@ def test_merge_readiness_passes_ui_pr_when_blockquote_interrupts_paragraph() -> 
     ]
 
 
+def test_merge_readiness_passes_ui_pr_with_list_item_nested_blockquote_reference_defs() -> None:
+    ordinary_blockquote = (
+        "> [before]: https://example.com/before.png\n"
+        "> [after]: https://example.com/after.png\n\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    list_nested_blockquote = (
+        "- > [before]: https://example.com/before.png\n"
+        "- > [after]: https://example.com/after.png\n\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    deep_nested = (
+        "> - > [before]: https://example.com/before.png\n"
+        "> - > [after]: https://example.com/after.png\n"
+        ">\n"
+        "> ![Before][before]\n"
+        "> ![After][after]\n"
+    )
+    for body in (ordinary_blockquote, list_nested_blockquote, deep_nested):
+        pr = _base_pr(
+            files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+            body=body,
+        )
+        packet = build_pr_merge_readiness_packet(
+            pull_request=pr,
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
+    # Fences and HTML blocks inside list-nested blockquotes still suppress hidden images and close cleanly.
+    assert extract_pr_body_image_refs(
+        "- > ```txt\n"
+        "  > ![Fake](https://example.com/fake.png)\n"
+        "  > ```\n"
+        "  > [real]: https://example.com/real.png\n"
+        "  >\n"
+        "  > ![Real][real]\n"
+    ) == ["https://example.com/real.png"]
+    assert extract_pr_body_image_refs(
+        "- > <div>\n"
+        "  > hi\n"
+        "  > </div>\n"
+        "  [after]: https://example.com/after.png\n\n"
+        "![After][after]\n"
+    ) == ["https://example.com/after.png"]
+    # Lazy continuation and 5-space indented code inside list items still suppress non-rendered images.
+    assert extract_pr_body_image_refs(
+        "- > Quoted paragraph\n"
+        "  [lazy]: https://example.com/lazy.png\n\n"
+        "![Lazy][lazy]\n"
+    ) == []
+    assert extract_pr_body_image_refs("-     ![Code](https://example.com/code.png)\n") == []
+    assert extract_pr_body_image_refs("- Item:\n\n      ![Code](https://example.com/code.png)\n") == []
+
+
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [
         (
