@@ -267,7 +267,7 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
 
   const menuItems = (row: McpRow): MenuEntry[] => {
     const removable = row.places
-      .filter((place) => place.writable)
+      .filter((place) => place.writable && !place.server.readOnly)
       .map((place) => ({
         id: `remove:${place.machine.id ?? ''}:${place.agentId}`,
         label: t('mcp.removeFrom', `${place.machine.label} · ${place.machine.agents.find((a) => a.id === place.agentId)?.label ?? place.agentId}`),
@@ -356,8 +356,8 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
 
       <div className="skills-list">
         {readErrors.map(({ key, message }) => <p className="skill-sync-error" key={key}>{message}</p>)}
-        {rows.length === 0 && (loading || readErrors.length === 0) && (
-          <div className="panel-empty">{loading ? t('mcp.loading') : search || line !== null ? t('mcp.noMatch') : t('mcp.empty')}</div>
+        {rows.length === 0 && (loading || Boolean(search.trim()) || line !== null || readErrors.length === 0) && (
+          <div className="panel-empty">{loading ? t('mcp.loading') : search.trim() || line !== null ? t('mcp.noMatch') : t('mcp.empty')}</div>
         )}
         {groups.map(([group, groupRows]) => (
           <section key={group} className="mcp-group">

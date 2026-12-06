@@ -330,10 +330,11 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
   await t.test('rejects foreign session keys and releases a handle with the wrong resume or fork identity', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-core-invariants-'));
     const calls: string[] = [];
+    let openNativeId = 'wrong-native';
     const mock = await createMockOarHost(dir, (req, reply) => {
       calls.push(req.method);
       if (req.method === 'oar.open_session') {
-        reply({ ok: true, request_id: req.request_id, result: { session_key: 'owned-1', native_session_id: 'wrong-native', capabilities: {} } });
+        reply({ ok: true, request_id: req.request_id, result: { session_key: 'owned-1', native_session_id: openNativeId, capabilities: {} } });
       } else if (req.method === 'oar.close_session') {
         reply({ ok: true, request_id: req.request_id, result: { closed: true } });
       }
@@ -370,6 +371,14 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
       /expected native session/,
     );
     assert.deepEqual(calls, ['oar.open_session', 'oar.close_session'], 'a fork returning its parent must release the handle');
+
+    calls.length = 0;
+    openNativeId = '   ';
+    await assert.rejects(
+      backend.openSession({ runtimeId: 'opencode', cwd: dir, permissionMode: 'unrestricted_explicit', resume: 'source-id', fork: {}, env: {} }),
+      /expected native session/,
+    );
+    assert.deepEqual(calls, ['oar.open_session', 'oar.close_session'], 'whitespace-only native session id must release the handle');
   });
 
   await t.test('projects safe status fields, rejects sibling readings, and returns null for ended/missing sessions', async () => {

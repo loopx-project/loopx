@@ -108,6 +108,42 @@ export function oarEnvironment(env: Record<string, string>, context?: Record<str
   return Object.fromEntries(Object.entries(sessionEnvironment(env, context)).map(([key, value]) => [key, value ?? null]));
 }
 
+export interface OarProbeTimeouts {
+  readonly installationMs?: number;
+  readonly modelsMs?: number;
+  readonly inventoryMs?: number;
+  readonly quotaMs?: number;
+  readonly checkUpdateMs?: number;
+}
+
+const DEFAULT_PROBE_TIMEOUTS = {
+  installationMs: 15_000,
+  modelsMs: 15_000,
+  inventoryMs: 15_000,
+  quotaMs: 20_000,
+  checkUpdateMs: 10_000,
+} as const;
+
+class ProbeTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProbeTimeoutError';
+  }
+}
+
+function withProbeTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  void promise.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ProbeTimeoutError(message)), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, deadline]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 function commandKind(source?: string): SlashCommand['kind'] | undefined {
   const normalized = source?.trim().toLowerCase();
   if (!normalized) return undefined;
@@ -122,7 +158,7 @@ export function mapOarCommands(items: readonly CommandEntry[]): SlashCommand[] {
   const seen = new Set<string>();
   const out: SlashCommand[] = [];
   for (const entry of items) {
-    const name = entry.name.replace(/^\/+/, '').trim();
+    const name = entry.name.trim().replace(/^\/+/, '').trim();
     if (!name || seen.has(name)) continue;
     seen.add(name);
     const hint = entry.argumentHint?.trim();
@@ -163,10 +199,11 @@ export function mapOarSkills(items: readonly SkillEntry[], observedAt?: string):
 export function mapOarMcpServers(items: readonly McpServerEntry[]): McpServerInfo[] {
   const out: McpServerInfo[] = [];
   for (const entry of items) {
-    const name = (entry.name || entry.id).trim();
+    const name = entry.name?.trim() || entry.id?.trim() || '';
     if (!name) continue;
     const config: Record<string, unknown> = {};
-    if (entry.id && entry.id.trim() && entry.id.trim() !== name) config.id = entry.id.trim();
+    const id = entry.id?.trim();
+    if (id && id !== name) config.id = id;
     if (entry.status !== undefined) config.status = entry.status;
     if (entry.authStatus !== undefined) config.authStatus = entry.authStatus;
     if (entry.enabled !== undefined) config.enabled = entry.enabled;
@@ -220,32 +257,38 @@ export function mapOarAccountUsage(
   label: string,
   checkedAt = new Date().toISOString(),
 ): PlanQuota {
+  const validCheckedAt = typeof checkedAt === 'string' && checkedAt.trim() && !Number.isNaN(Date.parse(checkedAt))
+    ? checkedAt
+    : new Date().toISOString();
   if (snapshot.kind === 'reauth_required') throw agentLoginRequired(label);
   if (snapshot.kind === 'unavailable') {
     return {
       windows: [],
-      checkedAt,
+      checkedAt: validCheckedAt,
       note: snapshot.reason === 'access_token_expired'
         ? `${label} access token expired; sign in again to refresh usage.`
         : `${label} plan usage is currently unavailable.`,
     };
   }
   if (snapshot.kind === 'unsupported') {
-    return { windows: [], checkedAt, note: unsupportedQuotaNote(label, snapshot) };
+    return { windows: [], checkedAt: validCheckedAt, note: unsupportedQuotaNote(label, snapshot) };
   }
 
   const windows: QuotaWindow[] = [];
-  for (const w of snapshot.windows) {
+  for (const w of snapshot.windows ?? []) {
     if (typeof w.usedRatio !== 'number' || !Number.isFinite(w.usedRatio)) continue;
-    const scope = w.scope?.kind === 'model' || w.scope?.kind === 'models' ? w.scope.name.trim() || undefined : undefined;
-    const windowLabel = oarWindowLabel(w.label, scope);
+    const scope = w.scope?.kind === 'model' || w.scope?.kind === 'models' ? w.scope.name?.trim() || undefined : undefined;
+    const windowLabel = typeof w.label === 'string' ? oarWindowLabel(w.label, scope) : '';
     if (!windowLabel) continue;
     const usedPercent = Math.round(Math.max(0, Math.min(1, w.usedRatio)) * 1000) / 10;
+    const resetsAt = typeof w.resetsAt === 'string' && w.resetsAt.trim() && !Number.isNaN(Date.parse(w.resetsAt))
+      ? w.resetsAt.trim()
+      : undefined;
     windows.push({
       label: windowLabel,
       ...(scope ? { scope } : {}),
       usedPercent,
-      ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
     });
   }
 
@@ -266,7 +309,7 @@ export function mapOarAccountUsage(
     ...(balances.length ? { balances } : {}),
     ...(plan ? { plan } : {}),
     ...(notes.length ? { note: notes.join(' · ') } : {}),
-    checkedAt,
+    checkedAt: validCheckedAt,
   };
 }
 
@@ -300,6 +343,7 @@ export class OarAdapter implements AgentAdapter {
   private runtime?: Promise<Runtime>;
   private probe?: { at: number; pending: boolean; value: Promise<AvailableInstallation | null> };
   private lastSnapshot: InstallationSnapshot | null = null;
+  private readonly probeTimeouts: Required<OarProbeTimeouts>;
 
   constructor(
     readonly id: OarAgentId,
@@ -307,10 +351,18 @@ export class OarAdapter implements AgentAdapter {
     private readonly env: Record<string, string> = {},
     private readonly runtimeLoader: (id: OarAgentId) => Promise<Runtime> = loadRuntime,
     private readonly customBackend?: OarSessionBackend,
+    probeTimeouts?: OarProbeTimeouts,
   ) {
     const meta = OAR_AGENTS.find(agent => agent.adapter === id)!;
     this.label = meta.label;
     this.installGuide = meta.installGuide;
+    this.probeTimeouts = {
+      installationMs: probeTimeouts?.installationMs ?? DEFAULT_PROBE_TIMEOUTS.installationMs,
+      modelsMs: probeTimeouts?.modelsMs ?? DEFAULT_PROBE_TIMEOUTS.modelsMs,
+      inventoryMs: probeTimeouts?.inventoryMs ?? DEFAULT_PROBE_TIMEOUTS.inventoryMs,
+      quotaMs: probeTimeouts?.quotaMs ?? DEFAULT_PROBE_TIMEOUTS.quotaMs,
+      checkUpdateMs: probeTimeouts?.checkUpdateMs ?? DEFAULT_PROBE_TIMEOUTS.checkUpdateMs,
+    };
   }
 
   private resolveSessionBackend(installed: AvailableInstallation): OarSessionBackend {
@@ -360,10 +412,17 @@ export class OarAdapter implements AgentAdapter {
 
   private installation(refresh = false): Promise<AvailableInstallation | null> {
     if (this.probe && (this.probe.pending || (!refresh && Date.now() - this.probe.at < 30_000))) return this.probe.value;
+    let clearCache = false;
     const value = (async () => {
       try {
         const runtime = await this.engine();
-        const result = await runtime.installation?.({ env: this.environment() });
+        const result = runtime.installation
+          ? await withProbeTimeout(
+              runtime.installation({ env: this.environment() }),
+              this.probeTimeouts.installationMs,
+              `${this.label} installation probe timed out.`,
+            )
+          : undefined;
         this.lastSnapshot = result ?? null;
         if (result?.kind !== 'available') {
           this.unavailableReason = result?.kind === 'unsupported' ? result.reason : undefined;
@@ -374,6 +433,7 @@ export class OarAdapter implements AgentAdapter {
         this.syncCapabilities(runtime, result);
         return result;
       } catch (error) {
+        if (error instanceof ProbeTimeoutError) clearCache = true;
         this.lastSnapshot = null;
         this.unavailableReason = error instanceof Error ? error.message : 'OAR runtime unavailable';
         this.syncCapabilities(null, null);
@@ -381,7 +441,11 @@ export class OarAdapter implements AgentAdapter {
       }
     })();
     const probe = { at: Date.now(), pending: true, value };
-    probe.value = value.finally(() => { probe.pending = false; });
+    probe.value = value.finally(() => {
+      probe.at = Date.now();
+      probe.pending = false;
+      if (clearCache && this.probe === probe) this.probe = undefined;
+    });
     this.probe = probe;
     return probe.value;
   }
@@ -397,9 +461,17 @@ export class OarAdapter implements AgentAdapter {
     const installed = await (options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh));
     if (!installed) return [];
     const runtime = await this.engine();
-    const result = await runtime.listModels?.(installed, { env: this.environment(), timeoutMs: 15000 });
+    const result = runtime.listModels
+      ? await withProbeTimeout(
+          runtime.listModels(installed, { env: this.environment(), timeoutMs: this.probeTimeouts.modelsMs }),
+          this.probeTimeouts.modelsMs,
+          `${this.label} model catalog timed out.`,
+        )
+      : undefined;
     if (result?.kind === 'unauthenticated') throw agentLoginRequired(this.label);
-    if (result?.kind === 'unsupported') throw new Error(result.reason);
+    if (result?.kind === 'unsupported') {
+      throw Object.assign(new Error(result.reason), { details: { code: 'agent_unsupported' } });
+    }
     return result?.models.filter(model => !model.disabled).map(model => ({
       id: model.id, label: model.displayName ?? model.id,
       efforts: (model.effortLevels ?? []).filter((value): value is typeof EFFORT_LEVELS[number] => EFFORT_LEVELS.some(level => level === value)),
@@ -413,11 +485,15 @@ export class OarAdapter implements AgentAdapter {
     try {
       const runtime = await this.engine();
       if (typeof runtime.commands !== 'function') return [];
-      const result = await runtime.commands(installed, {
-        ...(cwd ? { cwd } : {}),
-        env: this.environment(),
-        timeoutMs: 15_000,
-      });
+      const result = await withProbeTimeout(
+        runtime.commands(installed, {
+          ...(cwd ? { cwd } : {}),
+          env: this.environment(),
+          timeoutMs: this.probeTimeouts.inventoryMs,
+        }),
+        this.probeTimeouts.inventoryMs,
+        `${this.label} commands probe timed out.`,
+      );
       if (result.kind !== 'ok') return [];
       return mapOarCommands(result.items);
     } catch {
@@ -430,11 +506,15 @@ export class OarAdapter implements AgentAdapter {
     if (!installed) return null;
     const runtime = await this.engine();
     if (typeof runtime.skills !== 'function') return null;
-    const result = await runtime.skills(installed, {
-      ...(cwd ? { cwd } : {}),
-      env: this.environment(),
-      timeoutMs: 15_000,
-    });
+    const result = await withProbeTimeout(
+      runtime.skills(installed, {
+        ...(cwd ? { cwd } : {}),
+        env: this.environment(),
+        timeoutMs: this.probeTimeouts.inventoryMs,
+      }),
+      this.probeTimeouts.inventoryMs,
+      `${this.label} skills probe timed out.`,
+    );
     if (result.kind === 'unsupported') return null;
     if (result.kind === 'unavailable') throw new Error(result.reason);
     return { items: mapOarSkills(result.items, result.observedAt), partial: result.partial };
@@ -445,11 +525,15 @@ export class OarAdapter implements AgentAdapter {
     if (!installed) return null;
     const runtime = await this.engine();
     if (typeof runtime.mcpServers !== 'function') return null;
-    const result = await runtime.mcpServers(installed, {
-      ...(cwd ? { cwd } : {}),
-      env: this.environment(),
-      timeoutMs: 15_000,
-    });
+    const result = await withProbeTimeout(
+      runtime.mcpServers(installed, {
+        ...(cwd ? { cwd } : {}),
+        env: this.environment(),
+        timeoutMs: this.probeTimeouts.inventoryMs,
+      }),
+      this.probeTimeouts.inventoryMs,
+      `${this.label} MCP probe timed out.`,
+    );
     if (result.kind === 'unsupported') return null;
     if (result.kind === 'unavailable') throw new Error(result.reason);
     return { items: mapOarMcpServers(result.items), partial: result.partial };
@@ -460,33 +544,47 @@ export class OarAdapter implements AgentAdapter {
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
     const runtime = await this.engine();
     if (typeof runtime.accountUsage !== 'function') throw new Error(`${this.label} does not report plan usage.`);
-    const snapshot = await runtime.accountUsage(installed, {
-      env: this.environment(),
-      timeoutMs: 20_000,
-      limitResetDetails: false,
-    });
+    const snapshot = await withProbeTimeout(
+      runtime.accountUsage(installed, {
+        env: this.environment(),
+        timeoutMs: this.probeTimeouts.quotaMs,
+        limitResetDetails: false,
+      }),
+      this.probeTimeouts.quotaMs,
+      `${this.label} plan usage probe timed out.`,
+    );
     return mapOarAccountUsage(snapshot, this.label);
   }
 
   async forkSession(agentSessionId: string, cwd: string, forkRef?: string, intoCwd?: string): Promise<string> {
     if (intoCwd && intoCwd !== cwd) throw new Error(`${this.label} does not support forking into another directory.`);
     if (forkRef !== undefined) throw new Error(`${this.label} can only fork a whole conversation.`);
-    if (!agentSessionId.trim()) throw new Error('A native session id is required to fork.');
+    const sourceId = agentSessionId.trim();
+    if (!sourceId) throw new Error('A native session id is required to fork.');
     const installed = await this.installation();
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
     const runtime = await this.engine();
     const refused = installedSessionCapabilities(runtime, installed).refusedSessionOptions?.fork;
     if (refused) throw new Error(refused);
     const copy = await this.openSession(installed, {
-      cwd, resume: agentSessionId, fork: {}, env: this.environment(),
+      cwd, resume: sourceId, fork: {}, env: this.environment(),
     });
+    let primaryError: unknown;
     try {
-      if (!copy.agentSessionId || copy.agentSessionId === agentSessionId) {
+      const forkedId = copy.agentSessionId?.trim() ?? '';
+      if (!forkedId || forkedId === sourceId) {
         throw new Error(`${this.label} did not return a new session id for the fork.`);
       }
-      return copy.agentSessionId;
+      return forkedId;
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
-      await copy.close();
+      if (primaryError !== undefined) {
+        await copy.close().catch(() => {});
+      } else {
+        await copy.close();
+      }
     }
   }
 
@@ -510,11 +608,17 @@ export class OarAdapter implements AgentAdapter {
         const runtime = await this.engine();
         if (typeof runtime.checkUpdate === 'function') {
           try {
-            const check = await runtime.checkUpdate(target, { timeoutMs: 10_000 });
-            update = mapOarUpdateCheck(check);
-            if (check.kind === 'ok' && !version) version = check.installed;
-          } catch {
-            update = { status: 'unavailable', reason: 'lookup_failed' };
+            const check = await withProbeTimeout(
+              runtime.checkUpdate(target, { timeoutMs: this.probeTimeouts.checkUpdateMs }),
+              this.probeTimeouts.checkUpdateMs,
+              `${this.label} update check timed out.`,
+            );
+            if (check) {
+              update = mapOarUpdateCheck(check);
+              if (check.kind === 'ok' && !version) version = check.installed;
+            }
+          } catch (error) {
+            update = { status: 'unavailable', reason: error instanceof ProbeTimeoutError ? 'timeout' : 'lookup_failed' };
           }
         }
       } catch {
@@ -582,7 +686,7 @@ export class OarAdapter implements AgentAdapter {
       return session;
     } catch (error) {
       // A failed thread-store write leaves no manager entry to release this session.
-      await session.close();
+      await session.close().catch(() => {});
       throw error;
     }
   }
@@ -620,13 +724,18 @@ export class LocalOarBackend implements OarSessionBackend {
       ...(params.launchArgs?.length ? { launchArgs: [...params.launchArgs] } : {}),
       retainedBytes: params.retainedBytes,
     });
-    return new OarSession(native);
+    try {
+      return new OarSession(native);
+    } catch (error) {
+      await native.dispose().catch(() => {});
+      throw error;
+    }
   }
 }
 
 class OarSession implements OarManagedSession {
   private readonly driver: OarSessionDriver;
-  private readonly unwatchLifecycle?: () => void;
+  private unwatchLifecycle?: () => void;
   private exited = false;
 
   constructor(private readonly session: Session) {
@@ -640,10 +749,17 @@ class OarSession implements OarManagedSession {
       this.unwatchLifecycle = this.session.events(event => {
         if (event.kind === 'exited') {
           this.exited = true;
+          this.detachLifecycle();
           this.driver.notifyClosed();
         }
       }, { cursor: { sessionId: this.session.id, afterSeq } });
     }
+  }
+
+  private detachLifecycle(): void {
+    const unsub = this.unwatchLifecycle;
+    this.unwatchLifecycle = undefined;
+    unsub?.();
   }
 
   get agentSessionId() { return this.session.id; }
@@ -676,12 +792,13 @@ class OarSession implements OarManagedSession {
   }
 
   async cancel() {
-    if (!this.driver.cancelBeforeDispatch()) assertOarAbortConfirmed(await this.session.abort());
+    if (this.driver.cancelBeforeDispatch() || this.isClosed || !this.driver.hasActiveTurn) return;
+    assertOarAbortConfirmed(await this.session.abort());
   }
 
   close(): Promise<void> {
     return this.driver.closeOnce(async () => {
-      this.unwatchLifecycle?.();
+      this.detachLifecycle();
       await this.session.dispose();
     });
   }

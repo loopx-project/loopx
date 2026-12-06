@@ -240,8 +240,8 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
 
       <div className="skills-list">
         {readErrors.map(({ key, message }) => <p className="skill-sync-error" key={key}>{message}</p>)}
-        {rows.length === 0 && (loading || readErrors.length === 0) && (
-          <div className="panel-empty">{loading ? t('skills.loading') : search ? t('skills.noMatch') : t('skills.empty')}</div>
+        {rows.length === 0 && (loading || Boolean(search.trim()) || readErrors.length === 0) && (
+          <div className="panel-empty">{loading ? t('skills.loading') : search.trim() ? t('skills.noMatch') : t('skills.empty')}</div>
         )}
         {rows.map((row) => (
           <div key={row.name} className="skills-grid skills-row" style={gridStyle} role="row">

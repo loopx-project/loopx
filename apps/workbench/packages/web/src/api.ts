@@ -1569,6 +1569,7 @@ export interface SkillPlace {
   digest: string;
   agents: string[];
   readOnly?: boolean;
+  description?: string;
   scope?: string;
   source?: string;
   plugin?: string;

@@ -327,6 +327,20 @@ export class CoreOarHostBackend implements OarSessionBackend {
     this.timeouts = resolveTimeouts(timeouts);
   }
 
+  private closeLeakedSession(sessionKey: string, connectionToken: symbol): Promise<void> {
+    return this.client
+      .request(
+        'oar.close_session',
+        { session_key: sessionKey },
+        {
+          timeoutMs: this.timeouts.closeMs,
+          existingHostOnly: true,
+          expectedConnection: connectionToken,
+        },
+      )
+      .then(() => undefined, () => undefined);
+  }
+
   async openSession(params: OarOpenSessionRequest): Promise<CoreOarSession> {
     const rawParams = params as unknown as Record<string, unknown>;
     if ('sessionKey' in rawParams || 'session_key' in rawParams) {
@@ -339,42 +353,23 @@ export class CoreOarHostBackend implements OarSessionBackend {
     const { result, connectionToken } = await this.client.request('oar.open_session', wireParams, {
       timeoutMs: this.timeouts.openMs,
       onLateResult: (lateResult, lateToken) => {
-        const leakedKey = typeof lateResult.session_key === 'string' ? lateResult.session_key : '';
+        const leakedKey = typeof lateResult.session_key === 'string' ? lateResult.session_key.trim() : '';
         if (!leakedKey) return;
-        void this.client
-          .request(
-            'oar.close_session',
-            { session_key: leakedKey },
-            {
-              timeoutMs: this.timeouts.closeMs,
-              existingHostOnly: true,
-              expectedConnection: lateToken,
-            },
-          )
-          .catch(() => {});
+        void this.closeLeakedSession(leakedKey, lateToken);
       },
     });
-    const sessionKey = typeof result.session_key === 'string' ? result.session_key : '';
-    const nativeSessionId = typeof result.native_session_id === 'string' ? result.native_session_id : '';
+    const rawSessionKey = typeof result.session_key === 'string' ? result.session_key : '';
+    const sessionKey = rawSessionKey.trim();
+    const nativeSessionId = typeof result.native_session_id === 'string' ? result.native_session_id.trim() : '';
     const capabilities =
       result.capabilities && typeof result.capabilities === 'object'
         ? (result.capabilities as Record<string, unknown>)
         : {};
-    const unexpectedIdentity = params.resume && (params.fork ? nativeSessionId === params.resume : nativeSessionId !== params.resume);
+    const expectedResume = params.resume?.trim();
+    const unexpectedIdentity = expectedResume
+      && (params.fork ? nativeSessionId === expectedResume : nativeSessionId !== expectedResume);
     if (!sessionKey || !nativeSessionId || unexpectedIdentity) {
-      if (sessionKey) {
-        await this.client
-          .request(
-            'oar.close_session',
-            { session_key: sessionKey },
-            {
-              timeoutMs: this.timeouts.closeMs,
-              existingHostOnly: true,
-              expectedConnection: connectionToken,
-            },
-          )
-          .catch(() => {});
-      }
+      if (rawSessionKey) await this.closeLeakedSession(rawSessionKey, connectionToken);
       throw new Error('OAR did not confirm the expected native session.');
     }
     return new CoreOarSession(

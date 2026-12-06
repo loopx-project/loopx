@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, normalize, resolve, relative, isAbsolute } from 'node:path';
 import type { AgentAdapter, ReadOnlySkillInfo } from './adapters/types.js';
 import { HttpError } from './errors.js';
@@ -35,6 +35,8 @@ export interface SkillInPlace {
   digest: string;
   /** True when reported by a runtime's read-only inventory (cannot be deleted or exported as a hub-managed directory). */
   readOnly?: boolean;
+  /** Per-location description reported by a read-only runtime inventory. */
+  description?: string;
   scope?: string;
   source?: string;
   plugin?: string;
@@ -226,6 +228,13 @@ interface LocationIndexEntry extends SkillLocationInfo {
   skills: Map<string, SkillInPlace>;
 }
 
+function compareSkillLocations(a: SkillInPlace, b: SkillInPlace): number {
+  const roDiff = Number(Boolean(a.readOnly)) - Number(Boolean(b.readOnly));
+  if (roDiff !== 0) return roDiff;
+  if (a.mtime !== b.mtime) return a.mtime < b.mtime ? 1 : -1;
+  return a.path.localeCompare(b.path);
+}
+
 function readOnlySkillMtime(item: ReadOnlySkillInfo): string {
   if (item.path && isAbsolute(item.path)) {
     try {
@@ -317,7 +326,7 @@ export class SkillsManager {
       for (const [name, place] of entry.skills) {
         let skill = skills.get(name);
         if (!skill) {
-          skill = { name, description: this.readMeta(join(entry.path, name)).description, ...place, locations: [], agents: [] };
+          skill = { name, description: '', ...place, locations: [], agents: [] };
           skills.set(name, skill);
         }
         skill.locations.push({ ...place, agents: [...entry.agents] });
@@ -387,6 +396,7 @@ export class SkillsManager {
           fileCount: 0,
           digest: '',
           readOnly: true,
+          description: item.description,
           ...(item.scope ? { scope: item.scope } : {}),
           ...(item.source ? { source: item.source } : {}),
           ...(item.plugin ? { plugin: item.plugin } : {}),
@@ -396,17 +406,17 @@ export class SkillsManager {
         let skill = skills.get(item.name);
         if (!skill) {
           const { agents: _agents, ...summaryPlace } = place;
-          skill = { name: item.name, description: item.description, ...summaryPlace, locations: [place], agents: [id] };
+          skill = { name: item.name, ...summaryPlace, description: item.description, locations: [place], agents: [id] };
           skills.set(item.name, skill);
         } else {
           const existingPlace = skill.locations.find((l) => l.readOnly && l.path === place.path);
           if (existingPlace) {
             if (!existingPlace.agents.includes(id)) existingPlace.agents.push(id);
+            if (!existingPlace.description && item.description) existingPlace.description = item.description;
           } else {
             skill.locations.push(place);
           }
           if (!skill.agents.includes(id)) skill.agents.push(id);
-          if (!skill.description && item.description) skill.description = item.description;
         }
       }
     }
@@ -414,11 +424,13 @@ export class SkillsManager {
     // What the skill is here is its newest writable copy (else newest read-only entry); the mismatch
     // the page points at is older writable copies. The agents it reaches stay the union.
     for (const skill of skills.values()) {
-      skill.locations.sort((a, b) => Number(Boolean(a.readOnly)) - Number(Boolean(b.readOnly)) || (a.mtime < b.mtime ? 1 : -1));
+      skill.locations.sort(compareSkillLocations);
       const { agents: _reachedThrough, ...primary } = skill.locations[0];
       Object.assign(skill, primary);
       if (!primary.readOnly) {
         skill.description = this.readMeta(join(skill.path, skill.name)).description;
+      } else {
+        skill.description = primary.description ?? '';
       }
     }
     return {
@@ -547,7 +559,7 @@ export class SkillsManager {
     const { skills } = this.scanWritable();
     const skill = skills.get(name);
     if (!skill) throw new HttpError(404, `没有技能 ${name}`);
-    skill.locations.sort((a, b) => (a.mtime < b.mtime ? 1 : -1));
+    skill.locations.sort(compareSkillLocations);
     const { agents: _reachedThrough, ...newest } = skill.locations[0];
     Object.assign(skill, newest);
     skill.description = this.readMeta(join(skill.path, skill.name)).description;
@@ -571,23 +583,56 @@ export class SkillsManager {
       const wanted = isAbsolute(path) ? resolve(path) : path;
       const place = skill.locations.find((l) => l.path === path || (isAbsolute(l.path) && resolve(l.path) === wanted));
       if (!place) throw new HttpError(404, `${name} 不在 ${path}`);
-      return { ...skill, ...place };
+      const selected: SkillSummary = { ...skill, ...place };
+      selected.description = place.readOnly
+        ? (place.description ?? '')
+        : this.readMeta(join(place.path, skill.name)).description;
+      return selected;
     }
     return skill;
   }
 
-  /** Read a read-only skill's markdown if its runtime reported a real file or skill dir; fall back to description. */
+  /** Read up to `maxBytes` of a regular non-symlink file without buffering the whole file in memory. */
+  private readBoundedRegularFile(filePath: string, maxBytes: number): string | null {
+    const lstat = lstatSync(filePath);
+    if (!lstat.isFile()) return null;
+    const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const length = Math.min(Math.max(stat.size, 0), maxBytes);
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const read = readSync(fd, buf, offset, length - offset, offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      return buf.subarray(0, offset).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** Read a read-only skill's markdown if its runtime reported a real regular file or skill dir; fall back to description. */
   private readReadOnlyDoc(locationPath: string, fallback: string): string {
     if (!isAbsolute(locationPath)) return fallback;
     try {
-      const stat = statSync(locationPath);
-      if (stat.isFile()) return readFileSync(locationPath).subarray(0, MAX_SKILL_MD).toString('utf8');
-      if (stat.isDirectory()) {
+      const lstat = lstatSync(locationPath);
+      if (lstat.isSymbolicLink()) return fallback;
+      if (lstat.isFile()) return this.readBoundedRegularFile(locationPath, MAX_SKILL_MD) ?? fallback;
+      if (lstat.isDirectory()) {
         const md = join(locationPath, 'SKILL.md');
-        if (existsSync(md)) return readFileSync(md).subarray(0, MAX_SKILL_MD).toString('utf8');
+        const mdLstat = lstatSync(md);
+        if (!mdLstat.isFile()) return fallback;
+        const rootReal = realpathSync(locationPath);
+        const mdReal = realpathSync(md);
+        const inside = relative(rootReal, mdReal);
+        if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return fallback;
+        return this.readBoundedRegularFile(md, MAX_SKILL_MD) ?? fallback;
       }
     } catch {
-      // Unreadable or virtual path: return the runtime's reported description cleanly.
+      // Unreadable, non-regular, or virtual path: return the runtime's reported description cleanly.
     }
     return fallback;
   }

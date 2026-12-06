@@ -77,6 +77,10 @@ export class OarSessionDriver {
     return this.closing !== undefined;
   }
 
+  get hasActiveTurn(): boolean {
+    return this.activeTurn !== undefined;
+  }
+
   onClosed(listener: () => void): () => void {
     if (this.isClosed) {
       this.notifyClosed();
