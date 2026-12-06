@@ -51,10 +51,11 @@ def readiness_material_state(
     conclusion = _mapping(item.get("review_conclusion"))
     checks = _mapping(item.get("checks"))
     counts = _mapping(checks.get("counts"))
+    visual = _mapping(item.get("pr_body_visual_evidence"))
     number = item.get("number")
     head_oid = _text(item.get("head_oid")).casefold()
     exact_head = f"{number}@{head_oid}" if isinstance(number, int) and head_oid else None
-    return {
+    state = {
         "repository": _text(repository).casefold(),
         "exact_head": exact_head,
         "base_oid": _text(item.get("base_oid")).casefold() or None,
@@ -98,6 +99,13 @@ def readiness_material_state(
         },
         "wait_for_ci": wait_for_ci,
     }
+    if visual.get("required") is True:
+        state["pr_body_visual_evidence"] = {
+            "required": True,
+            "status": _text(visual.get("status")),
+            "embedded_image_count": int(visual.get("embedded_image_count") or 0),
+        }
+    return state
 
 
 def readiness_material_fingerprint(material_state: Mapping[str, Any]) -> str:

@@ -1,0 +1,212 @@
+"""Verify fail-closed PR-body visual evidence gating for rendered UI changes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from loopx.canary.premerge import classify_premerge_surfaces
+from loopx.capabilities.pr_review_queue.merge_readiness import build_merge_readiness
+from loopx.capabilities.pr_review_queue.visual_assessment import (
+    assess_pr_body_visual_evidence,
+    extract_pr_body_image_refs,
+    ui_presentation_paths,
+)
+from loopx.pr_review_merge_readiness import build_pr_merge_readiness_packet
+
+HEAD_OID = "a" * 40
+
+
+def _base_pr(*, files: list[dict[str, object]], body: str | None = None, omit_body: bool = False) -> dict[str, object]:
+    pr: dict[str, object] = {
+        "number": 42,
+        "title": "feat(ui): update panel",
+        "url": "https://github.com/demo-org/demo-repo/pull/42",
+        "state": "OPEN",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "headRefName": "codex/ui-panel",
+        "headRefOid": HEAD_OID,
+        "baseRefName": "main",
+        "baseRefOid": "b" * 40,
+        "author": {"login": "contributor"},
+        "files": files,
+        "changedFiles": len(files),
+        "reviews": [
+            {
+                "state": "APPROVED",
+                "author": {"login": "reviewer"},
+                "submittedAt": "2026-12-06T12:00:00Z",
+                "commit": {"oid": HEAD_OID},
+                "body": (
+                    f"Reviewed head: `42@{HEAD_OID}`\n\n"
+                    "### 动机 / Motivation\n" + ("动机说明" * 15) + "\n\n"
+                    "### 改动思路 / Approach\n" + ("改动思路说明" * 20) + "\n\n"
+                    "### 具体改动 / Changes\n" + ("具体改动详细描述" * 30) + "\n\n"
+                    "### 对主干的风险 / Risks\n" + ("风险评估与回归边界分析" * 20) + "\n\n"
+                    "### 我的整体评价 / Verdict\n" + ("整体评价与验收结论完整通过" * 10) + "\n\n"
+                    "English Verdict: APPROVE\n"
+                ),
+            }
+        ],
+    }
+    if not omit_body:
+        pr["body"] = body or ""
+    return pr
+
+
+def test_ui_presentation_paths_selects_rendered_ui_and_excludes_tests_and_backend() -> None:
+    paths = [
+        "apps/workbench/packages/web/src/components/Sidebar.tsx",
+        "apps/workbench/packages/web/src/loopx/loopx.css",
+        "apps/workbench/packages/web/test/main-conversations.test.tsx",
+        "apps/workbench/packages/daemon/src/steward-ledger.ts",
+        "loopx/pr_review.py",
+        "docs/product/guide.md",
+    ]
+    assert ui_presentation_paths(paths) == [
+        "apps/workbench/packages/web/src/components/Sidebar.tsx",
+        "apps/workbench/packages/web/src/loopx/loopx.css",
+    ]
+
+
+def test_extract_pr_body_image_refs_ignores_comments_and_fenced_code_blocks() -> None:
+    body = (
+        "<!-- ![hidden](https://example.com/hidden.png) -->\n"
+        "```markdown\n"
+        "![fenced](https://example.com/fenced.png)\n"
+        "<img src=\"https://example.com/fenced-html.png\" />\n"
+        "```\n"
+        "Text-only visual evidence note.\n"
+    )
+    assert extract_pr_body_image_refs(body) == []
+
+    visible_body = (
+        "![Before](https://gist.githubusercontent.com/demo/1/raw/before.png)\n"
+        "<img alt=\"After\" src=\"https://gist.githubusercontent.com/demo/1/raw/after.png\" />\n"
+    )
+    assert extract_pr_body_image_refs(visible_body) == [
+        "https://gist.githubusercontent.com/demo/1/raw/before.png",
+        "https://gist.githubusercontent.com/demo/1/raw/after.png",
+    ]
+
+
+def test_merge_readiness_blocks_ui_pr_without_embedded_screenshots_even_under_admin_bypass() -> None:
+    pr = _base_pr(
+        files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+        body="## Visual Evidence\nTested locally on desktop.",
+    )
+    packet = build_pr_merge_readiness_packet(
+        pull_request=pr,
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert packet["ready"] is False
+    assert "missing_ui_visual_evidence_in_pr_body" in packet["blocking_reasons"]
+    assert packet["authority"]["admin_bypass_overrides_this_gate"] is False
+    assert packet["pr_body_visual_evidence"]["status"] == "missing"
+    assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 0
+
+
+def test_merge_readiness_passes_ui_pr_with_embedded_screenshots() -> None:
+    pr = _base_pr(
+        files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+        body=(
+            "## Visual Evidence\n"
+            "![Before](https://example.com/before.png)\n"
+            "![After](https://example.com/after.png)\n"
+        ),
+    )
+    packet = build_pr_merge_readiness_packet(
+        pull_request=pr,
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert packet["ready"] is True
+    assert packet["blocking_reasons"] == []
+    assert packet["pr_body_visual_evidence"]["status"] == "present"
+    assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
+
+def test_merge_readiness_non_ui_pr_and_omitted_body_fixture_remain_unblocked() -> None:
+    non_ui = _base_pr(
+        files=[{"path": "loopx/pr_review.py", "additions": 5, "deletions": 1}],
+        body="Backend-only change.",
+    )
+    non_ui_packet = build_pr_merge_readiness_packet(
+        pull_request=non_ui,
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert non_ui_packet["ready"] is True
+    assert non_ui_packet["pr_body_visual_evidence"]["status"] == "not_required"
+
+    omitted_body_pr = _base_pr(
+        files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+        omit_body=True,
+    )
+    omitted_packet = build_pr_merge_readiness_packet(
+        pull_request=omitted_body_pr,
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        reviewer_login="reviewer",
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert omitted_packet["ready"] is True
+    assert omitted_packet["pr_body_visual_evidence"]["status"] == "not_inspected"
+
+
+def test_premerge_surface_classification_adds_first_screen_visual_evidence_hold(tmp_path: Path) -> None:
+    classification = classify_premerge_surfaces(
+        ["apps/workbench/packages/web/src/components/Sidebar.tsx"],
+        repo_root=tmp_path,
+    )
+    assert "ui_presentation" in classification["surfaces"]
+    holds = [h for h in classification["manual_holds"] if h["kind"] == "first_screen_visual_evidence"]
+    assert len(holds) == 1
+    assert holds[0]["path"] == "apps/workbench/packages/web/src/components/Sidebar.tsx"
+    assert "before/after screenshots" in holds[0]["reason"]
+
+
+def test_build_merge_readiness_direct_visual_evidence_block() -> None:
+    visual = assess_pr_body_visual_evidence(
+        "No screenshots yet",
+        ["apps/workbench/packages/web/src/loopx/loopx.css"],
+    )
+    assert visual["status"] == "missing"
+    readiness = build_merge_readiness(
+        repository="demo-org/demo-repo",
+        expected_exact_head=f"42@{HEAD_OID}",
+        item={
+            "number": 42,
+            "head_oid": HEAD_OID,
+            "state": "OPEN",
+            "is_draft": False,
+            "review_decision": "APPROVED",
+            "merge_state": "CLEAN",
+            "mergeability": "MERGEABLE",
+            "review_conclusion": {"valid": True, "status": "valid", "state": "APPROVED", "verdict": "APPROVE"},
+            "checks": {"total": 0, "counts": {}},
+            "pr_body_visual_evidence": visual,
+        },
+        review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+        source="fixture",
+        wait_for_ci=False,
+    )
+    assert readiness["ready"] is False
+    assert readiness["blocking_reasons"] == ["missing_ui_visual_evidence_in_pr_body"]
