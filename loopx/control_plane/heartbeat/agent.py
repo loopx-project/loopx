@@ -91,6 +91,7 @@ def build_peer_identity_required_error(
     brief: bool,
     thin: bool,
     registered_agents: list[str],
+    policy_args: str = "",
 ) -> str:
     mode_arg = (
         " --thin"
@@ -105,7 +106,7 @@ def build_peer_identity_required_error(
     )
     base = (
         f"{cli_bin} heartbeat-prompt{mode_arg} "
-        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}"
+        f"--goal-id {shlex.quote(goal_id)}{active_state_arg}{policy_args}"
     )
     examples = "; ".join(
         f"`{base} --agent-id {shlex.quote(agent)} "
