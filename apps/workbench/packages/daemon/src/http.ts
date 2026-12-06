@@ -1176,7 +1176,20 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (stewardPlanMatch[2] === 'approve') {
         const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
         const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId, overrides));
+        const rememberScope = body.rememberScope !== undefined
+          ? (body.rememberScope as 'none' | 'thread' | 'global')
+          : undefined;
+        const rememberPresetId = typeof body.rememberPresetId === 'string' ? body.rememberPresetId : undefined;
+        const rememberPresetName = typeof body.rememberPresetName === 'string' ? body.rememberPresetName : undefined;
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            rememberScope,
+            rememberPresetId,
+            rememberPresetName,
+          }),
+        );
       }
       const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
       return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
@@ -1200,7 +1213,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
         workspace: body.workspace,
         ownerStep: body.ownerStep ?? null,
-        requireApproval: body.requireApproval === true,
+        requireApproval: typeof body.requireApproval === 'boolean' ? body.requireApproval : undefined,
         targetKind: body.targetKind,
         targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
         expectedLastTurnId: body.expectedLastTurnId,

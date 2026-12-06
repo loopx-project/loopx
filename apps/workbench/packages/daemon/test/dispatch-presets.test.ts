@@ -12,9 +12,12 @@ import {
   builtinPresetId,
   DISPATCH_PRESETS_SETTING_KEY,
   EMPTY_DISPATCH_PRESET_SETTINGS,
+  hasRememberedAutoDispatchPreset,
+  normalizeDispatchPermissionForAgent,
   orderDispatchPresets,
   readDispatchPresetSettings,
   resolvePersistedDispatchPreset,
+  supportedDispatchPermissionModes,
 } from '../src/dispatch-presets.js';
 import { Store } from '../src/store.js';
 import { StewardDispatchService } from '../src/steward-dispatch.js';
@@ -101,6 +104,222 @@ test('applyDispatchPresetPatch persists custom presets, defaults, builtin snapsh
   settings = applyDispatchPresetPatch(settings, { deletePresetId: 'p_fast' });
   assert.equal(settings.customPresets.length, 0);
   assert.equal(settings.globalDefaultPresetId, null);
+});
+
+test('supportedDispatchPermissionModes and normalizeDispatchPermissionForAgent align with adapter capabilities', () => {
+  const claude = { capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } };
+  const traex = { capabilities: { permissionModes: ['auto_edit', 'full_access'] } };
+  const oar = { capabilities: { permissionModes: ['full_access'], defaultPermissionMode: 'full_access' } };
+  const pi = { capabilities: { permissionModes: [] } };
+
+  assert.deepEqual(supportedDispatchPermissionModes(claude), ['auto_edit', 'ask', 'full_access', 'read_only']);
+  assert.deepEqual(supportedDispatchPermissionModes(traex), ['auto_edit', 'full_access']);
+  assert.deepEqual(supportedDispatchPermissionModes(oar), ['full_access']);
+  assert.deepEqual(supportedDispatchPermissionModes(pi), ['auto_edit']);
+
+  assert.equal(normalizeDispatchPermissionForAgent('read_only', claude), 'read_only');
+  assert.equal(normalizeDispatchPermissionForAgent('read_only', traex), 'auto_edit');
+  assert.equal(normalizeDispatchPermissionForAgent('ask', traex), 'auto_edit');
+  assert.equal(normalizeDispatchPermissionForAgent('auto_edit', oar), 'full_access');
+  assert.equal(normalizeDispatchPermissionForAgent('full_access', pi), 'auto_edit');
+  assert.equal(normalizeDispatchPermissionForAgent('read_only', pi), 'auto_edit');
+});
+
+test('first-time writable main-dispatch without preset pauses on awaiting_approval, rememberScope enables direct dispatch, and high-risk ownerStep still blocks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dispatch-auto-remember-'));
+  const store = new Store(join(dir, 'hub.db'));
+  try {
+    const createdThreads: Array<Record<string, unknown>> = [];
+    const fakeManager = {
+      allowedWorkdirs: [dir],
+      workdirsConfig: () => ({ workdirs: [dir] }),
+      subscribe: () => () => undefined,
+      listAgents: async () => [
+        { id: 'claude', label: 'Claude', adapter: 'claude', available: true, hidden: false },
+        { id: 'codex', label: 'Codex', adapter: 'codex', available: true, hidden: false },
+        { id: 'agy', label: 'Agy', adapter: 'agy', available: true, hidden: false },
+      ],
+      createThread: async (opts: Record<string, unknown>) => {
+        createdThreads.push(opts);
+        return {
+          id: `th_${createdThreads.length}`,
+          agent: opts.agent,
+          cwd: opts.cwd,
+          title: opts.title,
+          model: opts.model ?? null,
+          effort: opts.effort ?? null,
+          status: 'idle',
+        };
+      },
+      startTurn: async () => ({ turnId: `turn_${createdThreads.length}` }),
+      notifyCoordination: () => undefined,
+    } as unknown as ThreadManager;
+
+    const dispatch = new StewardDispatchService({ store, manager: fakeManager });
+    store.createThread({ id: 'main-A', agent: 'claude', cwd: dir, title: 'Main A', permissionMode: 'auto_edit', model: null, effort: null });
+    store.createThread({ id: 'main-B', agent: 'claude', cwd: dir, title: 'Main B', permissionMode: 'auto_edit', model: null, effort: null });
+    store.createThread({ id: 'main-C', agent: 'claude', cwd: dir, title: 'Main C', permissionMode: 'auto_edit', model: null, effort: null });
+
+    const routeA = { channel: 'main_conversation', goalId: 'g1', parentThreadId: 'main-A', originId: 'main-A' };
+    const routeB = { channel: 'main_conversation', goalId: 'g2', parentThreadId: 'main-B', originId: 'main-B' };
+    const routeC = { channel: 'main_conversation', goalId: 'g3', parentThreadId: 'main-C', originId: 'main-C' };
+
+    // 1. Fresh thread with NO remembered preset, no explicit --agent, writable -> auto awaiting_approval plan card!
+    const firstA = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'First writable dispatch',
+      objective: 'Implement feature',
+      doneWhen: ['Tests pass'],
+      returnRoute: routeA,
+    });
+    assert.equal(firstA.task.status, 'awaiting_approval');
+    assert.equal(firstA.threadId, null);
+    assert.ok(firstA.task.planId);
+    assert.equal(createdThreads.length, 0);
+
+    // 2. Readonly dispatch on fresh thread starts directly without plan card.
+    const roFresh = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'Readonly inspect',
+      objective: 'Audit files',
+      readonly: true,
+      returnRoute: routeB,
+    });
+    assert.equal(roFresh.task.status, 'running');
+    assert.ok(roFresh.threadId);
+
+    // 3. Explicit --agent on fresh thread starts directly without plan card.
+    const explicitFresh = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      agent: 'codex',
+      title: 'Explicit agent task',
+      objective: 'Run directly',
+      doneWhen: ['Done'],
+      returnRoute: routeB,
+    });
+    assert.equal(explicitFresh.task.status, 'running');
+    assert.equal(explicitFresh.task.agent, 'codex');
+    dispatch.markTaskCompleted(explicitFresh.task.id);
+
+    // 4. Explicit requireApproval: false starts directly without plan card (unless ownerStep is set).
+    const explicitBypass = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'Explicit no approval',
+      objective: 'Skip card explicitly',
+      doneWhen: ['Done'],
+      requireApproval: false,
+      returnRoute: routeB,
+    });
+    assert.equal(explicitBypass.task.status, 'running');
+    dispatch.markTaskCompleted(explicitBypass.task.id);
+
+    // 5. Approve firstA with overrides + rememberScope: 'thread' -> launches & enables autoDispatchByThread['main-A'].
+    const approvedA = await dispatch.approvePlan(
+      firstA.task.planId!,
+      [
+        {
+          taskId: firstA.task.id,
+          agent: 'agy',
+          model: 'gemini-4-neon',
+          effort: 'high',
+          permissionMode: 'auto_edit',
+        },
+      ],
+      { rememberScope: 'thread' },
+    );
+    assert.equal(approvedA.tasks[0]!.status, 'running');
+    assert.equal(approvedA.tasks[0]!.agent, 'agy');
+    assert.equal(approvedA.tasks[0]!.model, 'gemini-4-neon');
+    assert.equal(approvedA.tasks[0]!.effort, 'high');
+    assert.equal(approvedA.dispatchPresets?.autoDispatchByThread?.['main-A'], true);
+    assert.equal(approvedA.dispatchPresets?.autoDispatchWithPreset, false);
+    dispatch.markTaskCompleted(approvedA.tasks[0]!.id);
+
+    const checkA = hasRememberedAutoDispatchPreset(approvedA.dispatchPresets!, 'main-A');
+    assert.equal(checkA.autoDispatch, true);
+    assert.equal(checkA.scope, 'thread');
+    assert.equal(checkA.preset?.agent, 'agy');
+
+    // 6. Second main-dispatch on main-A without --agent now starts directly using remembered thread preset!
+    const secondA = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'Second writable dispatch on A',
+      objective: 'Follow-up implementation',
+      doneWhen: ['Verified'],
+      returnRoute: routeA,
+    });
+    assert.equal(secondA.task.status, 'running');
+    assert.ok(secondA.threadId);
+    assert.equal(secondA.task.agent, 'agy');
+    assert.equal(secondA.task.model, 'gemini-4-neon');
+    assert.equal(secondA.task.effort, 'high');
+    dispatch.markTaskCompleted(secondA.task.id);
+
+    // 7. High-risk ownerStep (money/outward/irreversible) MUST still require approval even with remembered auto-dispatch!
+    for (const step of ['money', 'outward', 'irreversible'] as const) {
+      const risky = await dispatch.sessionHandoff({
+        mode: 'spawn',
+        cwd: dir,
+        title: `Risky ${step}`,
+        objective: `Execute ${step} operation`,
+        doneWhen: ['Confirmed'],
+        ownerStep: step,
+        returnRoute: routeA,
+      });
+      assert.equal(risky.task.status, 'awaiting_approval', `ownerStep=${step} must never be bypassed`);
+      assert.equal(risky.threadId, null);
+    }
+
+    // 8. Another thread (main-B) without thread or global remember STILL pauses on awaiting_approval.
+    const firstB = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'First writable dispatch on B',
+      objective: 'Wait for B preset',
+      doneWhen: ['Done'],
+      returnRoute: routeB,
+    });
+    assert.equal(firstB.task.status, 'awaiting_approval');
+
+    // 9. Approve firstB with rememberScope: 'global' -> opens global autoDispatchWithPreset & launches directly on main-C!
+    const approvedB = await dispatch.approvePlan(
+      firstB.task.planId!,
+      [
+        {
+          taskId: firstB.task.id,
+          agent: 'codex',
+          model: 'gpt-5.4',
+          effort: 'medium',
+          permissionMode: 'auto_edit',
+        },
+      ],
+      { rememberScope: 'global' },
+    );
+    assert.equal(approvedB.dispatchPresets?.autoDispatchWithPreset, true);
+    assert.ok(approvedB.dispatchPresets?.globalDefaultPresetId);
+    dispatch.markTaskCompleted(approvedB.tasks[0]!.id);
+
+    const directC = await dispatch.sessionHandoff({
+      mode: 'spawn',
+      cwd: dir,
+      title: 'First writable dispatch on C after global remember',
+      objective: 'Should launch directly via global default',
+      doneWhen: ['Done'],
+      returnRoute: routeC,
+    });
+    assert.equal(directC.task.status, 'running');
+    assert.equal(directC.task.agent, 'codex');
+    assert.equal(directC.task.model, 'gpt-5.4');
+    assert.equal(directC.task.effort, 'medium');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('StewardDispatchService resolves thread preset -> global preset -> fallback and respects explicit args', async () => {

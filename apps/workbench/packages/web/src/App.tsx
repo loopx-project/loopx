@@ -3418,46 +3418,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   const handlePlanCardConfirm = useCallback(async (payload: TimelinePlanCardSubmit) => {
     if (!api || !selected || !selectedMainGoalId) return;
-    if (payload.remember !== 'once' && payload.primaryPreset) {
-      const preset = payload.primaryPreset;
-      const isCustom = dispatchPresets.customPresets.some((p) => p.id === preset.id);
-      const isBuiltin = Boolean(preset.builtin || preset.id.startsWith('builtin:'));
-      let effectiveId = preset.id;
-      let nextSettings = dispatchPresets;
-      if (!isCustom && !isBuiltin) {
-        nextSettings = await api.patchDispatchPresets({
-          upsertPreset: {
-            id: preset.id,
-            name: preset.name,
-            agent: preset.agent,
-            model: preset.model,
-            effort: preset.effort,
-            permissionMode: preset.permissionMode,
-          },
-        });
-        effectiveId = preset.id;
-      }
-      nextSettings = await api.patchDispatchPresets({
-        ...(payload.remember === 'thread'
-          ? { threadDefault: { threadId: selected.id, presetId: effectiveId } }
-          : { globalDefaultPresetId: effectiveId }),
-        ...(isBuiltin
-          ? {
-              builtinSnapshot: {
-                id: effectiveId,
-                agent: preset.agent,
-                model: preset.model,
-                effort: preset.effort,
-                permissionMode: preset.permissionMode,
-              },
-            }
-          : {}),
-      });
-      setDispatchPresets(nextSettings);
-    }
-
     if (payload.mode === 'approval' && payload.planId) {
-      await api.stewardApprovePlan(payload.planId, payload.overrides);
+      const approved = await api.stewardApprovePlan(payload.planId, payload.overrides, {
+        rememberScope: payload.rememberScope,
+        ...(payload.primaryPreset?.id ? { rememberPresetId: payload.primaryPreset.id } : {}),
+        ...(payload.primaryPreset?.name ? { rememberPresetName: payload.primaryPreset.name } : {}),
+      });
+      if (approved.dispatchPresets) {
+        setDispatchPresets(approved.dispatchPresets);
+      }
     } else {
       const binding = goalOf(selected);
       const cwd = binding?.workspace ?? selected.cwd;
@@ -3486,11 +3455,74 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           originId: selected.id,
         },
       });
+      if (payload.rememberScope !== 'none' && payload.primaryPreset) {
+        const preset = payload.primaryPreset;
+        const isCustom = dispatchPresets.customPresets.some((p) => p.id === preset.id);
+        const isBuiltin = Boolean(preset.builtin || preset.id.startsWith('builtin:'));
+        let effectiveId = preset.id;
+        let nextSettings = dispatchPresets;
+        if (!isCustom && !isBuiltin) {
+          nextSettings = await api.patchDispatchPresets({
+            upsertPreset: {
+              id: preset.id,
+              name: preset.name,
+              agent: preset.agent,
+              model: preset.model,
+              effort: preset.effort,
+              permissionMode: preset.permissionMode,
+            },
+          });
+          effectiveId = preset.id;
+        }
+        nextSettings = await api.patchDispatchPresets({
+          ...(payload.rememberScope === 'thread'
+            ? {
+                threadDefault: { threadId: selected.id, presetId: effectiveId },
+                threadAutoDispatch: { threadId: selected.id, enabled: true },
+              }
+            : {
+                globalDefaultPresetId: effectiveId,
+                autoDispatchWithPreset: true,
+              }),
+          ...(isBuiltin
+            ? {
+                builtinSnapshot: {
+                  id: effectiveId,
+                  agent: preset.agent,
+                  model: preset.model,
+                  effort: preset.effort,
+                  permissionMode: preset.permissionMode,
+                },
+              }
+            : {}),
+        });
+        setDispatchPresets(nextSettings);
+      }
       setDraftPlan(null);
     }
     loopMatterRef.current.reloadNow();
     void refreshThreads();
   }, [api, dispatchPresets, refreshThreads, selected, selectedMainGoalId]);
+
+  const inlinePlanIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!selected || !selectedMainGoalId || controllerSuppressed) return ids;
+    for (const item of loopMatter.classifiedTasks) {
+      if (item.task.status === 'awaiting_approval') {
+        ids.add(item.task.planId || item.task.id);
+      }
+    }
+    return ids;
+  }, [selected, selectedMainGoalId, controllerSuppressed, loopMatter.classifiedTasks]);
+
+  const focusInlinePlanCard = useCallback((planId: string) => {
+    const root = scrollerRef.current ?? document;
+    const escaped = planId.replace(/"/g, '\\"');
+    const el =
+      root.querySelector(`[data-testid="timeline-plan-card"][data-plan-id="${escaped}"]`) ??
+      root.querySelector('[data-testid="timeline-plan-card"]');
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, []);
 
   const handlePlanCardCancel = useCallback(async (planId: string | null) => {
     if (planId && api) {
@@ -4344,6 +4376,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
+            inlinePlanIds={inlinePlanIds}
+            onFocusInlinePlan={focusInlinePlanCard}
             onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogMode('presets'); setDispatchDialogOpen(true); }}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}

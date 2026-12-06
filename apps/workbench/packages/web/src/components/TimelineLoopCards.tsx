@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react';
 import {
   buildBuiltinDispatchPresets,
+  builtinPresetId,
   EMPTY_DISPATCH_PRESET_SETTINGS,
+  normalizeDispatchPermissionForAgent,
   orderDispatchPresets,
+  supportedDispatchPermissionModes,
   type DispatchPreset,
   type DispatchPresetSettings,
 } from '../../../daemon/src/dispatch-presets';
 import type {
   AgentInfo,
   ModelOption,
+  StewardPlanRememberScope,
   StewardPlanTaskOverride,
   StewardSupervisionEventRecord,
   StewardTaskPermissionMode,
@@ -43,6 +47,7 @@ export interface TimelinePlanCardSubmit {
   tasks: PlanCardTaskDraft[];
   overrides: StewardPlanTaskOverride[];
   remember: DispatchPresetSaveScope;
+  rememberScope: StewardPlanRememberScope;
   primaryPreset: DispatchPreset | null;
 }
 
@@ -134,6 +139,8 @@ export function TimelinePlanCard({
   );
 
   const defaultPreset = orderedPresets[0]?.preset ?? null;
+  const normalizePerm = (perm: StewardTaskPermissionMode, agentId: string): StewardTaskPermissionMode =>
+    normalizeDispatchPermissionForAgent(perm, agents.find((a) => a.id === agentId));
 
   const [rows, setRows] = useState<PlanCardTaskDraft[]>(() => {
     if (mode === 'approval' && initialTasks && initialTasks.length > 0) {
@@ -144,46 +151,50 @@ export function TimelinePlanCard({
             (entry.preset.model ?? null) === (task.model ?? null) &&
             (entry.preset.effort ?? null) === (task.effort ?? null),
         );
+        const agentId = task.agent || defaultPreset?.agent || availableAgents[0]?.id || 'codex';
+        const rawPerm: StewardTaskPermissionMode = task.permissionMode ?? (task.readonly ? 'read_only' : 'auto_edit');
+        const permissionMode = normalizePerm(rawPerm, agentId);
         const workspace: PlanCardTaskDraft['workspace'] =
-          task.workspacePolicy === 'existing' || task.workspacePolicy === 'existing_queue'
-            ? 'shared'
-            : task.workspacePolicy === 'none'
-              ? 'readonly'
+          permissionMode === 'read_only'
+            ? 'readonly'
+            : task.workspacePolicy === 'existing' || task.workspacePolicy === 'existing_queue'
+              ? 'shared'
               : task.workspacePolicy === 'new'
                 ? 'new'
-                : task.readonly
-                  ? 'readonly'
-                  : 'new';
+                : 'new';
         return {
           id: task.id,
           title: task.title,
           objective: task.objective || task.title,
           presetId: matched?.preset.id ?? null,
-          agent: task.agent || defaultPreset?.agent || availableAgents[0]?.id || 'codex',
+          agent: agentId,
           model: task.model ?? null,
           effort: task.effort ?? null,
-          permissionMode: task.permissionMode ?? (task.readonly ? 'read_only' : 'auto_edit'),
+          permissionMode,
           workspace,
         };
       });
     }
     const baseTitle = initialDraftTitle.trim();
+    const agentId = defaultPreset?.agent ?? availableAgents[0]?.id ?? 'codex';
+    const permissionMode = normalizePerm(defaultPreset?.permissionMode ?? 'auto_edit', agentId);
     return [
       {
         id: `draft_${Date.now().toString(36)}`,
         title: baseTitle,
         objective: baseTitle,
         presetId: defaultPreset?.id ?? null,
-        agent: defaultPreset?.agent ?? availableAgents[0]?.id ?? 'codex',
+        agent: agentId,
         model: defaultPreset?.model ?? null,
         effort: defaultPreset?.effort ?? null,
-        permissionMode: defaultPreset?.permissionMode ?? 'auto_edit',
-        workspace: defaultPreset?.permissionMode === 'read_only' ? 'readonly' : 'new',
+        permissionMode,
+        workspace: permissionMode === 'read_only' ? 'readonly' : 'new',
       },
     ];
   });
 
-  const [remember, setRemember] = useState<DispatchPresetSaveScope>('once');
+  const [rememberChecked, setRememberChecked] = useState(false);
+  const [rememberTarget, setRememberTarget] = useState<'thread' | 'global'>('thread');
   const [openEditor, setOpenEditor] = useState<{ idx: number; kind: 'preset' | 'env' } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -193,18 +204,28 @@ export function TimelinePlanCard({
   };
 
   const applyPreset = (idx: number, preset: DispatchPreset) => {
+    const normalizedPerm = normalizePerm(preset.permissionMode, preset.agent);
+    const currentWorkspace = rows[idx]?.workspace ?? 'new';
+    const nextWorkspace: PlanCardTaskDraft['workspace'] =
+      normalizedPerm === 'read_only'
+        ? 'readonly'
+        : currentWorkspace === 'readonly'
+          ? 'new'
+          : currentWorkspace;
     updateRow(idx, {
       presetId: preset.id,
       agent: preset.agent,
       model: preset.model,
       effort: preset.effort,
-      permissionMode: preset.permissionMode,
-      workspace: preset.permissionMode === 'read_only' ? 'readonly' : rows[idx]?.workspace === 'readonly' ? 'new' : (rows[idx]?.workspace ?? 'new'),
+      permissionMode: normalizedPerm,
+      workspace: nextWorkspace,
     });
     setOpenEditor(null);
   };
 
   const addDraftTask = () => {
+    const agentId = defaultPreset?.agent ?? availableAgents[0]?.id ?? 'codex';
+    const permissionMode = normalizePerm(defaultPreset?.permissionMode ?? 'auto_edit', agentId);
     setRows((prev) => [
       ...prev,
       {
@@ -212,11 +233,11 @@ export function TimelinePlanCard({
         title: '',
         objective: '',
         presetId: defaultPreset?.id ?? null,
-        agent: defaultPreset?.agent ?? availableAgents[0]?.id ?? 'codex',
+        agent: agentId,
         model: defaultPreset?.model ?? null,
         effort: defaultPreset?.effort ?? null,
-        permissionMode: defaultPreset?.permissionMode ?? 'auto_edit',
-        workspace: defaultPreset?.permissionMode === 'read_only' ? 'readonly' : 'new',
+        permissionMode,
+        workspace: permissionMode === 'read_only' ? 'readonly' : 'new',
       },
     ]);
   };
@@ -226,10 +247,27 @@ export function TimelinePlanCard({
     setOpenEditor((cur) => (cur?.idx === idx ? null : cur));
   };
 
+  const hasWritableTask = rows.some((row) => row.permissionMode !== 'read_only' && row.workspace !== 'readonly');
+
   const handleConfirm = async () => {
     if (busy) return;
     const validRows = rows
-      .map((row) => ({ ...row, title: row.title.trim(), objective: (row.objective || row.title).trim() }))
+      .map((row) => {
+        const normalizedPerm = normalizePerm(row.permissionMode, row.agent);
+        const workspace: PlanCardTaskDraft['workspace'] =
+          normalizedPerm === 'read_only'
+            ? 'readonly'
+            : row.workspace === 'readonly'
+              ? 'new'
+              : row.workspace;
+        return {
+          ...row,
+          title: row.title.trim(),
+          objective: (row.objective || row.title).trim(),
+          permissionMode: normalizedPerm,
+          workspace,
+        };
+      })
       .filter((row) => row.title.length > 0);
     if (validRows.length === 0) {
       setError(t('planCard.emptyTitleError'));
@@ -238,16 +276,42 @@ export function TimelinePlanCard({
     setBusy(true);
     setError(null);
     try {
-      const first = validRows[0]!;
-      const primaryPreset =
-        orderedPresets.find((entry) => entry.preset.id === first.presetId)?.preset ??
+      const validHasWritable = validRows.some(
+        (row) => row.permissionMode !== 'read_only' && row.workspace !== 'readonly',
+      );
+      const effectiveRememberScope: StewardPlanRememberScope =
+        validHasWritable && rememberChecked ? rememberTarget : 'none';
+      const effectiveRemember: DispatchPresetSaveScope =
+        effectiveRememberScope === 'none' ? 'once' : effectiveRememberScope;
+      const primaryRow =
+        validRows.find((row) => row.permissionMode !== 'read_only' && row.workspace !== 'readonly') ??
+        validRows[0]!;
+      const matchedPreset =
+        orderedPresets.find((entry) => entry.preset.id === primaryRow.presetId)?.preset ??
         orderedPresets.find(
           (entry) =>
-            entry.preset.agent === first.agent &&
-            (entry.preset.model ?? null) === (first.model ?? null) &&
-            (entry.preset.effort ?? null) === (first.effort ?? null),
+            entry.preset.agent === primaryRow.agent &&
+            (entry.preset.model ?? null) === (primaryRow.model ?? null) &&
+            (entry.preset.effort ?? null) === (primaryRow.effort ?? null),
         )?.preset ??
         null;
+      const primaryPreset: DispatchPreset | null = matchedPreset
+        ? {
+            ...matchedPreset,
+            agent: primaryRow.agent,
+            model: primaryRow.model,
+            effort: primaryRow.effort,
+            permissionMode: primaryRow.permissionMode,
+          }
+        : {
+            id: builtinPresetId(primaryRow.agent),
+            name: formatPresetChipLabel(primaryRow, agents, modelsByAgent) || primaryRow.agent,
+            agent: primaryRow.agent,
+            model: primaryRow.model,
+            effort: primaryRow.effort,
+            permissionMode: primaryRow.permissionMode,
+            builtin: true,
+          };
       const overrides: StewardPlanTaskOverride[] = validRows.map((row) => ({
         taskId: row.id,
         agent: row.agent,
@@ -267,7 +331,8 @@ export function TimelinePlanCard({
         planId,
         tasks: validRows,
         overrides,
-        remember,
+        remember: effectiveRemember,
+        rememberScope: effectiveRememberScope,
         primaryPreset,
       });
     } catch (err) {
@@ -425,52 +490,63 @@ export function TimelinePlanCard({
                   </div>
                 )}
 
-                {envOpen && (
-                  <div className="timeline-plan-chooser is-env" data-testid="plan-card-env-chooser">
-                    <div className="timeline-plan-env-group">
-                      <span className="timeline-plan-env-label">{t('planCard.workspaceLabel')}</span>
-                      <div className="timeline-plan-env-pills">
-                        {(['new', 'shared', 'readonly'] as const).map((ws) => (
-                          <button
-                            key={ws}
-                            type="button"
-                            className={`timeline-plan-mini-pill${row.workspace === ws ? ' is-active' : ''}`}
-                            data-testid={`plan-card-ws-${ws}`}
-                            onClick={() =>
-                              updateRow(idx, {
-                                workspace: ws,
-                                ...(ws === 'readonly' ? { permissionMode: 'read_only' } : {}),
-                              })
-                            }
-                          >
-                            {workspaceChipLabel(ws)}
-                          </button>
-                        ))}
+                {envOpen && (() => {
+                  const supportedPerms = supportedDispatchPermissionModes(agentInfo);
+                  const supportsReadOnly = supportedPerms.includes('read_only');
+                  const workspaceOptions: ReadonlyArray<'new' | 'shared' | 'readonly'> = supportsReadOnly
+                    ? ['new', 'shared', 'readonly']
+                    : ['new', 'shared'];
+                  return (
+                    <div className="timeline-plan-chooser is-env" data-testid="plan-card-env-chooser">
+                      <div className="timeline-plan-env-group">
+                        <span className="timeline-plan-env-label">{t('planCard.workspaceLabel')}</span>
+                        <div className="timeline-plan-env-pills">
+                          {workspaceOptions.map((ws) => (
+                            <button
+                              key={ws}
+                              type="button"
+                              className={`timeline-plan-mini-pill${row.workspace === ws ? ' is-active' : ''}`}
+                              data-testid={`plan-card-ws-${ws}`}
+                              onClick={() =>
+                                updateRow(idx, {
+                                  workspace: ws,
+                                  ...(ws === 'readonly'
+                                    ? { permissionMode: 'read_only' }
+                                    : row.permissionMode === 'read_only'
+                                      ? { permissionMode: normalizePerm('auto_edit', row.agent) }
+                                      : {}),
+                                })
+                              }
+                            >
+                              {workspaceChipLabel(ws)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="timeline-plan-env-group">
+                        <span className="timeline-plan-env-label">{t('planCard.permissionLabel')}</span>
+                        <div className="timeline-plan-env-pills">
+                          {supportedPerms.map((perm) => (
+                            <button
+                              key={perm}
+                              type="button"
+                              className={`timeline-plan-mini-pill${row.permissionMode === perm ? ' is-active' : ''}`}
+                              data-testid={`plan-card-perm-${perm}`}
+                              onClick={() =>
+                                updateRow(idx, {
+                                  permissionMode: perm,
+                                  workspace: perm === 'read_only' ? 'readonly' : row.workspace === 'readonly' ? 'new' : row.workspace,
+                                })
+                              }
+                            >
+                              {permissionChipLabel(perm)}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
-                    <div className="timeline-plan-env-group">
-                      <span className="timeline-plan-env-label">{t('planCard.permissionLabel')}</span>
-                      <div className="timeline-plan-env-pills">
-                        {(['auto_edit', 'ask', 'full_access', 'read_only'] as const).map((perm) => (
-                          <button
-                            key={perm}
-                            type="button"
-                            className={`timeline-plan-mini-pill${row.permissionMode === perm ? ' is-active' : ''}`}
-                            data-testid={`plan-card-perm-${perm}`}
-                            onClick={() =>
-                              updateRow(idx, {
-                                permissionMode: perm,
-                                workspace: perm === 'read_only' ? 'readonly' : row.workspace === 'readonly' ? 'new' : row.workspace,
-                              })
-                            }
-                          >
-                            {permissionChipLabel(perm)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             );
           })}
@@ -482,23 +558,42 @@ export function TimelinePlanCard({
           </p>
         )}
 
-        <footer className="timeline-plan-foot">
-          <div className="timeline-plan-remember" role="radiogroup" aria-label={t('planCard.rememberLabel')}>
-            {(['once', 'thread', 'global'] as const).map((scope) => (
-              <button
-                key={scope}
-                type="button"
-                role="radio"
-                aria-checked={remember === scope}
-                className={`timeline-plan-rem-pill${remember === scope ? ' is-active' : ''}`}
-                data-testid={`plan-card-remember-${scope}`}
-                disabled={busy}
-                onClick={() => setRemember(scope)}
-              >
-                {t(`dispatchPreset.scope.${scope}`)}
-              </button>
-            ))}
-          </div>
+        <footer className={`timeline-plan-foot${hasWritableTask ? '' : ' is-actions-only'}`}>
+          {hasWritableTask && (
+            <div className="timeline-plan-remember-row" data-testid="plan-card-remember-row">
+              <label className="timeline-plan-remember-check">
+                <input
+                  type="checkbox"
+                  checked={rememberChecked}
+                  data-testid="plan-card-remember-checkbox"
+                  disabled={busy}
+                  onChange={(e) => setRememberChecked(e.target.checked)}
+                />
+                <span className="timeline-plan-remember-text">
+                  {rememberChecked && rememberTarget === 'global'
+                    ? t('planCard.rememberAutoGlobal')
+                    : t('planCard.rememberAutoThread')}
+                </span>
+              </label>
+              {rememberChecked && (
+                <button
+                  type="button"
+                  className="timeline-plan-scope-link"
+                  data-testid="plan-card-remember-scope-toggle"
+                  data-remember-target={rememberTarget}
+                  disabled={busy}
+                  onClick={() => setRememberTarget((cur) => (cur === 'thread' ? 'global' : 'thread'))}
+                >
+                  <span className="timeline-plan-scope-dot" aria-hidden="true">·</span>
+                  <span>
+                    {rememberTarget === 'thread'
+                      ? t('planCard.switchToGlobal')
+                      : t('planCard.switchToThread')}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="timeline-plan-actions">
             <button

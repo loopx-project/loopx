@@ -590,6 +590,7 @@ import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/sr
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -1972,11 +1973,26 @@ export class Api {
   stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
     return this.request('POST', '/api/steward/tasks/plan', input);
   }
-  stewardApprovePlan(planId: string, overrides?: readonly StewardPlanTaskOverride[]): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+  stewardApprovePlan(
+    planId: string,
+    overrides?: readonly StewardPlanTaskOverride[],
+    opts?: {
+      rememberScope?: StewardPlanRememberScope;
+      rememberPresetId?: string | null;
+      rememberPresetName?: string | null;
+    },
+  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
+    const body: Record<string, unknown> = {};
+    if (overrides?.length) body.overrides = overrides;
+    if (opts?.rememberScope && opts.rememberScope !== 'none') {
+      body.rememberScope = opts.rememberScope;
+      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
+      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
+    }
     return this.request(
       'POST',
       `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
-      overrides?.length ? { overrides } : {},
+      body,
     );
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {

@@ -3827,8 +3827,7 @@
   gap: 5px;
 }
 
-.timeline-plan-mini-pill,
-.timeline-plan-rem-pill {
+.timeline-plan-mini-pill {
   height: 25px;
   padding: 0 9px;
   border: 1px solid var(--border);
@@ -3836,13 +3835,12 @@
   background: var(--surface);
   color: var(--muted);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: border-color 0.14s, background 0.14s, color 0.14s;
 }
 
-.timeline-plan-mini-pill.is-active,
-.timeline-plan-rem-pill.is-active {
+.timeline-plan-mini-pill.is-active {
   border-color: var(--wb-link, #0070f3);
   background: color-mix(in srgb, var(--wb-link, #0070f3) 10%, var(--surface));
   color: var(--wb-link, #0070f3);
@@ -3860,16 +3858,74 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 9px 12px;
+  gap: 8px 12px;
+  padding: 8px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface-2, var(--bg));
 }
 
-.timeline-plan-remember {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+.timeline-plan-foot.is-actions-only {
+  justify-content: flex-end;
+}
+
+.timeline-plan-remember-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.timeline-plan-remember-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.timeline-plan-remember-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--wb-link, #0070f3);
+  cursor: pointer;
+}
+
+.timeline-plan-remember-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-plan-scope-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--faint, var(--muted));
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.14s;
+}
+
+.timeline-plan-scope-link:hover:not(:disabled) {
+  color: var(--wb-link, #0070f3);
+}
+
+.timeline-plan-scope-dot {
+  opacity: 0.7;
 }
 
 .timeline-plan-actions {

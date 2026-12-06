@@ -154,7 +154,9 @@ export function DispatchPresetDialog({
   const [scope, setScope] = useState<DispatchPresetSaveScope>(() =>
     requireObjective ? 'once' : threadDefaultPresetId ? 'thread' : 'global',
   );
-  const [autoDispatch, setAutoDispatch] = useState(settings.autoDispatchWithPreset);
+  const [autoDispatch, setAutoDispatch] = useState(
+    () => Boolean(settings.autoDispatchWithPreset || (threadId && settings.autoDispatchByThread?.[threadId])),
+  );
   const [customOpen, setCustomOpen] = useState(false);
 
   // Custom parameter editor state (reusing ModelCatalogLoader, ModelPicker, EffortSlider, PermissionPicker).
@@ -301,8 +303,11 @@ export function DispatchPresetDialog({
     setLocalError(null);
 
     // Persist thread/global default and auto-dispatch preference when requested.
-    const needsPersist =
-      scope !== 'once' || autoDispatch !== settings.autoDispatchWithPreset;
+    const prevAutoForScope =
+      scope === 'thread'
+        ? Boolean(threadId && settings.autoDispatchByThread?.[threadId])
+        : settings.autoDispatchWithPreset;
+    const needsPersist = scope !== 'once' || autoDispatch !== prevAutoForScope;
     if (needsPersist) {
       try {
         let currentSettings = settings;
@@ -324,11 +329,18 @@ export function DispatchPresetDialog({
         }
         const patch = {
           ...(scope === 'thread' && effectivePresetId
-            ? { threadDefault: { threadId, presetId: effectivePresetId } }
+            ? {
+                threadDefault: { threadId, presetId: effectivePresetId },
+                threadAutoDispatch: { threadId, enabled: autoDispatch },
+              }
             : {}),
           ...(scope === 'global' && effectivePresetId
-            ? { globalDefaultPresetId: effectivePresetId }
+            ? {
+                globalDefaultPresetId: effectivePresetId,
+                autoDispatchWithPreset: autoDispatch,
+              }
             : {}),
+          ...(scope === 'once' ? { autoDispatchWithPreset: autoDispatch } : {}),
           ...(scope !== 'once' && activePreset?.builtin && effectivePresetId
             ? {
                 builtinSnapshot: {
@@ -340,7 +352,6 @@ export function DispatchPresetDialog({
                 },
               }
             : {}),
-          autoDispatchWithPreset: autoDispatch,
         };
         const saved = await api.patchDispatchPresets(patch);
         onSettingsChange(saved);

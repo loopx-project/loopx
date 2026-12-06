@@ -1140,3 +1140,105 @@ test('POST /api/steward/plans/:planId/approve applies per-task overrides for mod
     await h.cleanup();
   }
 });
+
+test('POST /api/steward/plans/:planId/approve persists rememberScope=thread over HTTP and enables direct main-conversation handoff', async () => {
+  const h = await createDispatchHarness({
+    autoFinish: true,
+    models: [
+      { id: 'gpt-5', label: 'GPT-5', effortLevels: ['low', 'medium', 'high'] },
+      { id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', effortLevels: ['low', 'medium', 'high'] },
+    ],
+    effortLevels: ['low', 'medium', 'high'],
+  });
+  try {
+    const parentThread = await h.manager.createThread({
+      agent: 'codex',
+      cwd: h.gitRepo,
+      title: 'Main Loop',
+    });
+    const route = {
+      channel: 'main_conversation',
+      parentThreadId: parentThread.id,
+      originId: parentThread.id,
+    };
+
+    // 1. First HTTP handoff without explicit agent & without preset -> awaiting_approval.
+    const firstRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'spawn',
+        cwd: h.gitRepo,
+        title: 'First HTTP main dispatch',
+        objective: 'Check first-time approval gate',
+        doneWhen: ['Verified'],
+        returnRoute: route,
+      }),
+    });
+    assert.equal(firstRes.status, 200);
+    const firstBody = (await firstRes.json()) as { task: Record<string, any>; threadId: string | null };
+    assert.equal(firstBody.task.status, 'awaiting_approval');
+    assert.equal(firstBody.threadId, null);
+
+    // Reject invalid rememberScope with 400.
+    const badScopeRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(firstBody.task.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rememberScope: 'invalid_scope' }),
+    });
+    assert.equal(badScopeRes.status, 400);
+
+    // 2. Approve with overrides + rememberScope: 'thread' -> launches and persists preset + autoDispatchByThread.
+    const approveRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(firstBody.task.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overrides: [
+          {
+            taskId: firstBody.task.id,
+            agent: 'codex',
+            model: 'gpt-5.4-pro',
+            effort: 'high',
+            permissionMode: 'auto_edit',
+          },
+        ],
+        rememberScope: 'thread',
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approveBody = (await approveRes.json()) as {
+      id: string;
+      tasks: Array<Record<string, any>>;
+      dispatchPresets?: {
+        threadDefaults: Record<string, string>;
+        autoDispatchByThread?: Record<string, boolean>;
+        autoDispatchWithPreset: boolean;
+      };
+    };
+    assert.equal(approveBody.tasks[0]!.status, 'running');
+    assert.equal(approveBody.dispatchPresets?.autoDispatchByThread?.[parentThread.id], true);
+    assert.ok(approveBody.dispatchPresets?.threadDefaults[parentThread.id]);
+
+    // 3. Second HTTP handoff without explicit agent now starts directly using remembered preset!
+    const secondRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'spawn',
+        cwd: h.gitRepo,
+        title: 'Second HTTP main dispatch',
+        objective: 'Should launch directly after thread remember',
+        doneWhen: ['Verified'],
+        returnRoute: route,
+      }),
+    });
+    assert.equal(secondRes.status, 200);
+    const secondBody = (await secondRes.json()) as { task: Record<string, any>; threadId: string | null };
+    assert.equal(secondBody.task.status, 'running');
+    assert.ok(secondBody.threadId);
+    assert.equal(secondBody.task.model, 'gpt-5.4-pro');
+    assert.equal(secondBody.task.effort, 'high');
+  } finally {
+    await h.cleanup();
+  }
+});

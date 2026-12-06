@@ -12,11 +12,13 @@ import {
   TimelinePlanCard,
   type TimelinePlanCardSubmit,
 } from '../src/components/TimelineLoopCards.js';
+import { MainConversationDock } from '../src/components/MainConversationDock.js';
 import {
   classifyLoopTask,
   readTaskSeenMap,
   recordLoopTaskSeen,
   type ClassifiedLoopTask,
+  type LoopMatterState,
 } from '../src/loopx/supervision.js';
 import {
   formatPatrolEventDisplay,
@@ -29,8 +31,10 @@ import type {
   Api,
   DispatchPresetSettings,
   ModelOption,
+  StewardInlineCard,
   StewardSupervisionEventRecord,
   StewardTaskRecord,
+  Thread,
 } from '../src/api.js';
 
 function textOf(children: unknown): string {
@@ -652,10 +656,33 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
     renderer.root.findByProps({ 'data-testid': 'plan-card-ws-readonly' }).props.onClick();
   });
 
-  // Select remember policy = 'thread' and click start
+  // Minimalist footer: 3 side-by-side remember pills are gone; replaced by a single-line checkbox + progressive global toggle.
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-once' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-thread' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-global' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-scope-toggle' }).length, 0);
+
+  // Check remember checkbox -> defaults to 'thread' and reveals subtle '· 设为全局' toggle on the same line.
+  const checkbox = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-checkbox' });
+  assert.equal(checkbox.props.checked, false);
   await act(async () => {
-    renderer.root.findByProps({ 'data-testid': 'plan-card-remember-thread' }).props.onClick();
+    checkbox.props.onChange({ target: { checked: true } });
   });
+  let toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
+  assert.equal(toggle.props['data-remember-target'], 'thread');
+
+  // Click progressive toggle -> switches to 'global', then click again -> back to 'thread'.
+  await act(async () => {
+    toggle.props.onClick();
+  });
+  toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
+  assert.equal(toggle.props['data-remember-target'], 'global');
+  await act(async () => {
+    toggle.props.onClick();
+  });
+  toggle = renderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' });
+  assert.equal(toggle.props['data-remember-target'], 'thread');
+
   await act(async () => {
     await renderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
   });
@@ -665,11 +692,303 @@ test('interleaveTimelineOverlays groups awaiting_approval tasks into chronologic
   assert.equal(res.mode, 'approval');
   assert.equal(res.planId, 'plan_abc');
   assert.equal(res.remember, 'thread');
+  assert.equal(res.rememberScope, 'thread');
   assert.equal(res.overrides[0]!.agent, 'claude');
   assert.equal(res.overrides[0]!.model, 'claude-sonnet-4-5');
   assert.equal(res.overrides[0]!.effort, 'high');
   assert.equal(res.overrides[1]!.workspace, 'none');
   assert.equal(res.overrides[1]!.readonly, true);
+  renderer.unmount();
+});
+
+test('TimelinePlanCard supports progressive global remember, hides remember checkbox for readonly-only plans, and normalizes permissions by agent capabilities', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const agents: AgentInfo[] = [
+    {
+      id: 'claude',
+      label: 'Claude',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: ['medium', 'high'], permissionModes: ['ask', 'auto_edit', 'full_access'] },
+    } as unknown as AgentInfo,
+    {
+      id: 'traex',
+      label: 'TraeX',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: ['medium'], permissionModes: ['auto_edit', 'full_access'] },
+    } as unknown as AgentInfo,
+    {
+      id: 'oar',
+      label: 'OAR',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: [], permissionModes: ['full_access'], defaultPermissionMode: 'full_access' },
+    } as unknown as AgentInfo,
+    {
+      id: 'pi',
+      label: 'Pi',
+      icon: '',
+      available: true,
+      capabilities: { effortLevels: [], permissionModes: [] },
+    } as unknown as AgentInfo,
+  ];
+  const settings: DispatchPresetSettings = {
+    customPresets: [
+      { id: 'p-traex-ro', name: 'TraeX Preset', agent: 'traex', model: 'traex-1', effort: 'medium', permissionMode: 'read_only' },
+      { id: 'p-oar', name: 'OAR Preset', agent: 'oar', model: null, effort: null, permissionMode: 'auto_edit' },
+      { id: 'p-pi', name: 'Pi Preset', agent: 'pi', model: null, effort: null, permissionMode: 'full_access' },
+    ],
+    globalDefaultPresetId: null,
+    threadDefaults: {},
+    autoDispatchWithPreset: false,
+  };
+
+  // 1. Readonly-only plan hides the remember checkbox row and submits rememberScope='none'.
+  const roTask = makeTask({
+    id: 'tp-ro',
+    planId: 'plan_ro',
+    title: 'Inspect logs read-only',
+    status: 'awaiting_approval',
+    readonly: true,
+    agent: 'claude',
+    permissionMode: 'read_only',
+    workspacePolicy: 'none',
+  });
+  const roClassified: ClassifiedLoopTask[] = [{
+    task: roTask,
+    bucket: 'needs_you',
+    stateKey: 'waiting',
+    tone: 'waiting',
+    isWaiting: true,
+    isReviewing: false,
+    activeGrant: null,
+    supervisable: false,
+  }];
+  let roSubmitted: TimelinePlanCardSubmit | null = null;
+  let roRenderer!: ReactTestRenderer;
+  await act(async () => {
+    roRenderer = create(
+      createElement(TimelinePlanCard, {
+        mode: 'approval',
+        planId: 'plan_ro',
+        initialTasks: roClassified,
+        agents,
+        settings,
+        threadId: 'main-1',
+        onConfirm: async (payload) => { roSubmitted = payload; },
+        onCancel: async () => undefined,
+      }),
+    );
+  });
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 0);
+  await act(async () => {
+    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
+  });
+  assert.equal((roSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'none');
+
+  // 2. Switching preset from read_only claude -> traex (no read_only/ask) normalizes permission to auto_edit & workspace to new,
+  //    then switching to oar normalizes to full_access, and pi normalizes to auto_edit, while progressive global toggle submits 'global'.
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-preset-id': 'p-traex-ro' }).props.onClick();
+  });
+  // Now writable -> remember checkbox appears; env chooser hides unsupported ask/read_only pills.
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-remember-row' }).length, 1);
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-env-chip' }).props.onClick();
+  });
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-read_only' }).length, 0);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-ask' }).length, 0);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-ws-readonly' }).length, 0);
+  assert.equal(roRenderer.root.findAllByProps({ 'data-testid': 'plan-card-perm-auto_edit' }).length, 1);
+
+  // Switch to OAR (only supports full_access) and check global remember.
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-preset-id': 'p-oar' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-remember-checkbox' }).props.onChange({ target: { checked: true } });
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-remember-scope-toggle' }).props.onClick();
+  });
+  let oarSubmitted: TimelinePlanCardSubmit | null = null;
+  await act(async () => {
+    roRenderer.update(
+      createElement(TimelinePlanCard, {
+        mode: 'approval',
+        planId: 'plan_ro',
+        initialTasks: roClassified,
+        agents,
+        settings,
+        threadId: 'main-1',
+        onConfirm: async (payload) => { oarSubmitted = payload; },
+        onCancel: async () => undefined,
+      }),
+    );
+  });
+  await act(async () => {
+    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
+  });
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.rememberScope, 'global');
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.agent, 'oar');
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.permissionMode, 'full_access');
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.readonly, false);
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.workspace, 'new');
+
+  // Switch to Pi (empty permissionModes -> normalizes full_access to auto_edit).
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-testid': 'plan-card-preset-chip' }).props.onClick();
+  });
+  await act(async () => {
+    roRenderer.root.findByProps({ 'data-preset-id': 'p-pi' }).props.onClick();
+  });
+  await act(async () => {
+    await roRenderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
+  });
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.agent, 'pi');
+  assert.equal((oarSubmitted as TimelinePlanCardSubmit | null)?.overrides[0]?.permissionMode, 'auto_edit');
+  roRenderer.unmount();
+});
+
+test('MainConversationDock deduplicates pending plan_approval cards already rendered inline as TimelinePlanCard while keeping summary pill and non-inline approvals', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const thread = {
+    id: 'main-dedupe',
+    title: 'Dedupe Loop',
+    agent: 'claude',
+    cwd: '/work/demo',
+    cwdReal: '/work/demo',
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-12-06T10:00:00Z',
+    updatedAt: '2026-12-06T10:00:00Z',
+  } as unknown as Thread;
+  const agents: AgentInfo[] = [
+    { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: {} } as AgentInfo,
+  ];
+  const inlinePlanTask = makeTask({
+    id: 'tp-inline',
+    planId: 'plan_inline_1',
+    title: 'Inline plan task',
+    status: 'awaiting_approval',
+    threadId: null,
+  });
+  const planApprovalInline: StewardInlineCard = {
+    id: 'plan:plan_inline_1',
+    kind: 'plan_approval',
+    planId: 'plan_inline_1',
+    title: 'Inline plan task',
+    ownerSteps: [],
+    tasks: [],
+    createdAt: '2026-12-06T10:00:00Z',
+  };
+  const planApprovalOrphan: StewardInlineCard = {
+    id: 'plan:plan_orphan_2',
+    kind: 'plan_approval',
+    planId: 'plan_orphan_2',
+    title: 'Orphan plan task without inline card',
+    ownerSteps: ['outward'],
+    tasks: [],
+    createdAt: '2026-12-06T10:01:00Z',
+  };
+  const childApproval: StewardInlineCard = {
+    id: 'approval:apr-child-1',
+    kind: 'thread_approval',
+    approvalId: 'apr-child-1',
+    threadId: 'th-child-1',
+    threadTitle: 'Child worker',
+    title: 'Run npm publish',
+    options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+  };
+
+  const makeState = (cards: StewardInlineCard[], classified: ClassifiedLoopTask[]): LoopMatterState => ({
+    scopeKey: 'main-dedupe:goal-1',
+    surface: null,
+    tasks: classified.map((c) => c.task),
+    supervisionStatus: null,
+    globalSupervisionEnabled: true,
+    approvalCards: cards,
+    approvalThreadIds: new Set(),
+    classifiedTasks: classified,
+    activeGrantsByTaskId: new Map(),
+    hasAnyLoopGrant: false,
+    standingIntent: null,
+    eligibleTaskCount: 0,
+    loopRecentEvents: [],
+    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
+    setSupervisionPanelOpen: () => undefined,
+    runSupervision: async () => null,
+    reloadNow: () => undefined,
+  });
+
+  const inlineClassified: ClassifiedLoopTask[] = [{
+    task: inlinePlanTask,
+    bucket: 'needs_you',
+    stateKey: 'waiting',
+    tone: 'waiting',
+    isWaiting: true,
+    isReviewing: false,
+    activeGrant: null,
+    supervisable: false,
+  }];
+
+  const focusedPlans: string[] = [];
+  let renderer!: ReactTestRenderer;
+  const renderDock = (cards: StewardInlineCard[], classified: ClassifiedLoopTask[], inlinePlanIds?: ReadonlySet<string>) =>
+    createElement(MainConversationDock, {
+      api: {} as Api,
+      token: 'tok',
+      thread,
+      goalId: 'goal-1',
+      agents,
+      threads: [thread],
+      goal: undefined,
+      attention: undefined,
+      refreshTick: 0,
+      sharedState: makeState(cards, classified),
+      inlineDecision: true,
+      ...(inlinePlanIds ? { inlinePlanIds } : {}),
+      onFocusInlinePlan: (pid) => focusedPlans.push(pid),
+      onOpenThread: () => undefined,
+      onChanged: () => undefined,
+    });
+
+  // 1. Only inline plan pending -> bottom floating card does NOT auto-open; summary pill stays & focuses inline card on click.
+  await act(async () => {
+    renderer = create(renderDock([planApprovalInline], inlineClassified, new Set(['plan_inline_1'])));
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+  const pill = renderer.root.findByProps({ 'data-testid': 'wb-pill-approvals' });
+  assert.ok(textOf(pill).includes('1'));
+  await act(async () => {
+    pill.props.onClick();
+  });
+  assert.deepEqual(focusedPlans, ['plan_inline_1']);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+
+  // 2. Inline plan + child thread_approval -> bottom floating card opens with ONLY child thread_approval (no duplicate inline plan row).
+  await act(async () => {
+    renderer.update(renderDock([planApprovalInline, childApproval], inlineClassified, new Set(['plan_inline_1'])));
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 1);
+  const rows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.props['data-card-id'], 'approval:apr-child-1');
+
+  // 3. Plan approval WITHOUT an inline card -> still shown in bottom floating card so nothing is stranded.
+  await act(async () => {
+    renderer.update(renderDock([planApprovalOrphan], [], new Set()));
+  });
+  const orphanRows = renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' });
+  assert.equal(orphanRows.length, 1);
+  assert.equal(orphanRows[0]!.props['data-card-id'], 'plan:plan_orphan_2');
   renderer.unmount();
 });
 

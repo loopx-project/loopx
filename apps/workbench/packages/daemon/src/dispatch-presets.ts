@@ -25,6 +25,8 @@ export interface DispatchPresetSettings {
   threadDefaults: Record<string, string>;
   /** Snapshot of resolved model/effort/permission for pinned built-in preset IDs (`builtin:<agent>`). */
   builtinSnapshots?: Record<string, { agent: string; model: string | null; effort: string | null; permissionMode: DispatchPresetPermissionMode }>;
+  /** Per-thread remembered direct-dispatch flags (enabled when user remembers a thread default). */
+  autoDispatchByThread?: Record<string, boolean>;
   autoDispatchWithPreset: boolean;
 }
 
@@ -40,6 +42,7 @@ export interface DispatchPresetPatch {
   deletePresetId?: string;
   globalDefaultPresetId?: string | null;
   threadDefault?: { threadId: string; presetId: string | null };
+  threadAutoDispatch?: { threadId: string; enabled: boolean };
   builtinSnapshot?: {
     id: string;
     agent: string;
@@ -57,6 +60,7 @@ export const EMPTY_DISPATCH_PRESET_SETTINGS: DispatchPresetSettings = {
   globalDefaultPresetId: null,
   threadDefaults: {},
   builtinSnapshots: {},
+  autoDispatchByThread: {},
   autoDispatchWithPreset: false,
 };
 
@@ -101,7 +105,15 @@ export function parseBuiltinPresetAgentId(presetId: string | null | undefined): 
 }
 
 export function readDispatchPresetSettings(raw: unknown): DispatchPresetSettings {
-  if (!isRecord(raw)) return { ...EMPTY_DISPATCH_PRESET_SETTINGS, customPresets: [], threadDefaults: {} };
+  if (!isRecord(raw)) {
+    return {
+      ...EMPTY_DISPATCH_PRESET_SETTINGS,
+      customPresets: [],
+      threadDefaults: {},
+      builtinSnapshots: {},
+      autoDispatchByThread: {},
+    };
+  }
   const seenIds = new Set<string>();
   const customPresets: DispatchPreset[] = [];
   if (Array.isArray(raw.customPresets)) {
@@ -155,11 +167,23 @@ export function readDispatchPresetSettings(raw: unknown): DispatchPresetSettings
     }
   }
 
+  const autoDispatchByThread: Record<string, boolean> = {};
+  if (isRecord(raw.autoDispatchByThread)) {
+    const entries = Object.entries(raw.autoDispatchByThread).slice(-MAX_THREAD_DEFAULTS);
+    for (const [threadId, enabled] of entries) {
+      const cleanThread = cleanStr(threadId, 128);
+      if (cleanThread && enabled === true) {
+        autoDispatchByThread[cleanThread] = true;
+      }
+    }
+  }
+
   return {
     customPresets,
     globalDefaultPresetId: cleanStr(raw.globalDefaultPresetId, 80),
     threadDefaults,
     builtinSnapshots,
+    autoDispatchByThread,
     autoDispatchWithPreset: raw.autoDispatchWithPreset === true,
   };
 }
@@ -173,6 +197,7 @@ export function applyDispatchPresetPatch(
   let globalDefaultPresetId = current.globalDefaultPresetId;
   const threadDefaults = { ...current.threadDefaults };
   const builtinSnapshots = { ...(current.builtinSnapshots ?? {}) };
+  const autoDispatchByThread = { ...(current.autoDispatchByThread ?? {}) };
   let autoDispatchWithPreset = current.autoDispatchWithPreset;
 
   if (patch.upsertPreset) {
@@ -209,7 +234,10 @@ export function applyDispatchPresetPatch(
     customPresets = customPresets.filter((p) => p.id !== targetId);
     if (globalDefaultPresetId === targetId) globalDefaultPresetId = null;
     for (const [tid, pid] of Object.entries(threadDefaults)) {
-      if (pid === targetId) delete threadDefaults[tid];
+      if (pid === targetId) {
+        delete threadDefaults[tid];
+        delete autoDispatchByThread[tid];
+      }
     }
   }
 
@@ -225,6 +253,18 @@ export function applyDispatchPresetPatch(
         threadDefaults[tid] = pid;
       } else {
         delete threadDefaults[tid];
+        delete autoDispatchByThread[tid];
+      }
+    }
+  }
+
+  if (patch.threadAutoDispatch) {
+    const tid = cleanStr(patch.threadAutoDispatch.threadId, 128);
+    if (tid) {
+      if (patch.threadAutoDispatch.enabled === true) {
+        autoDispatchByThread[tid] = true;
+      } else {
+        delete autoDispatchByThread[tid];
       }
     }
   }
@@ -246,11 +286,18 @@ export function applyDispatchPresetPatch(
     autoDispatchWithPreset = patch.autoDispatchWithPreset === true;
   }
 
-  // Keep threadDefaults bounded.
+  // Keep threadDefaults and autoDispatchByThread bounded.
   const keys = Object.keys(threadDefaults);
   if (keys.length > MAX_THREAD_DEFAULTS) {
     for (const staleKey of keys.slice(0, keys.length - MAX_THREAD_DEFAULTS)) {
       delete threadDefaults[staleKey];
+      delete autoDispatchByThread[staleKey];
+    }
+  }
+  const autoKeys = Object.keys(autoDispatchByThread);
+  if (autoKeys.length > MAX_THREAD_DEFAULTS) {
+    for (const staleKey of autoKeys.slice(0, autoKeys.length - MAX_THREAD_DEFAULTS)) {
+      delete autoDispatchByThread[staleKey];
     }
   }
 
@@ -259,6 +306,7 @@ export function applyDispatchPresetPatch(
     globalDefaultPresetId,
     threadDefaults,
     builtinSnapshots,
+    autoDispatchByThread,
     autoDispatchWithPreset,
   };
 }
@@ -321,11 +369,61 @@ function pickRecommendedEffort(
   return levels[0] ?? null;
 }
 
+/**
+ * Returns the dispatch permission modes supported by an agent based on its declared
+ * `capabilities.permissionModes` (aligned with `StewardDispatchService.permissionModeFor`):
+ * - Undeclared `permissionModes`: allows all four modes (backward-compatible partial descriptors).
+ * - Empty `permissionModes: []` (e.g. pi/zcode/dsh): only `auto_edit` (default execution without mode flag).
+ * - Non-empty `permissionModes`: declared modes, plus `read_only` whenever `read_only` or `ask` is supported.
+ */
+export function supportedDispatchPermissionModes(
+  agent: Pick<DispatchAgentDescriptor, 'capabilities'> | null | undefined,
+): DispatchPresetPermissionMode[] {
+  const declared = agent?.capabilities?.permissionModes;
+  if (declared === undefined) {
+    return ['auto_edit', 'ask', 'full_access', 'read_only'];
+  }
+  if (declared.length === 0) {
+    return ['auto_edit'];
+  }
+  const out: DispatchPresetPermissionMode[] = [];
+  if (declared.includes('auto_edit')) out.push('auto_edit');
+  if (declared.includes('ask')) out.push('ask');
+  if (declared.includes('full_access')) out.push('full_access');
+  if (declared.includes('read_only') || declared.includes('ask')) out.push('read_only');
+  if (out.length > 0) return out;
+  return [normalizePresetPermissionMode(agent?.capabilities?.defaultPermissionMode, 'auto_edit')];
+}
+
+/**
+ * Coerces a requested permission mode to the nearest compatible mode supported by `agent`
+ * so switching presets/agents in the Plan Card never sends an unsupported permission combination.
+ */
+export function normalizeDispatchPermissionForAgent(
+  requested: DispatchPresetPermissionMode,
+  agent: Pick<DispatchAgentDescriptor, 'capabilities'> | null | undefined,
+): DispatchPresetPermissionMode {
+  const supported = supportedDispatchPermissionModes(agent);
+  if (supported.includes(requested)) return requested;
+  const agentDefault = agent?.capabilities?.defaultPermissionMode
+    ? normalizePresetPermissionMode(agent.capabilities.defaultPermissionMode, supported[0] ?? 'auto_edit')
+    : null;
+  const preferred: Array<DispatchPresetPermissionMode | null> =
+    requested === 'read_only'
+      ? ['ask', 'auto_edit', agentDefault, 'full_access']
+      : requested === 'ask'
+        ? ['auto_edit', agentDefault, 'full_access', 'read_only']
+        : requested === 'full_access'
+          ? [agentDefault, 'auto_edit', 'ask', 'read_only']
+          : [agentDefault, 'full_access', 'ask', 'read_only'];
+  for (const candidate of preferred) {
+    if (candidate && supported.includes(candidate)) return candidate;
+  }
+  return supported[0] ?? 'auto_edit';
+}
+
 function pickRecommendedPermission(agent: DispatchAgentDescriptor): DispatchPresetPermissionMode {
-  const modes = agent.capabilities?.permissionModes ?? [];
-  if (modes.length === 0) return 'auto_edit';
-  if (modes.includes('auto_edit')) return 'auto_edit';
-  return normalizePresetPermissionMode(agent.capabilities?.defaultPermissionMode, 'ask');
+  return normalizeDispatchPermissionForAgent('auto_edit', agent);
 }
 
 /**
@@ -424,6 +522,29 @@ export function orderDispatchPresets(
   return ordered;
 }
 
+function resolvePersistedPresetById(
+  settings: DispatchPresetSettings,
+  presetId: string | null | undefined,
+): DispatchPreset | null {
+  if (!presetId) return null;
+  const custom = settings.customPresets.find((p) => p.id === presetId);
+  if (custom) return custom;
+  const builtinAgent = parseBuiltinPresetAgentId(presetId);
+  if (builtinAgent) {
+    const snap = settings.builtinSnapshots?.[presetId];
+    return {
+      id: presetId,
+      name: builtinAgent,
+      agent: snap?.agent ?? builtinAgent,
+      model: snap?.model ?? null,
+      effort: snap?.effort ?? null,
+      permissionMode: snap?.permissionMode ?? 'auto_edit',
+      builtin: true,
+    };
+  }
+  return null;
+}
+
 /**
  * Resolves the active persisted preset for daemon-side dispatch defaults:
  * `threadDefaults[parentThreadId]` -> `globalDefaultPresetId` -> null.
@@ -432,30 +553,42 @@ export function resolvePersistedDispatchPreset(
   settings: DispatchPresetSettings,
   parentThreadId?: string | null,
 ): DispatchPreset | null {
-  const candidateIds: string[] = [];
   if (parentThreadId && settings.threadDefaults[parentThreadId]) {
-    candidateIds.push(settings.threadDefaults[parentThreadId]!);
+    const threadPreset = resolvePersistedPresetById(settings, settings.threadDefaults[parentThreadId]);
+    if (threadPreset) return threadPreset;
   }
   if (settings.globalDefaultPresetId) {
-    candidateIds.push(settings.globalDefaultPresetId);
-  }
-
-  for (const presetId of candidateIds) {
-    const custom = settings.customPresets.find((p) => p.id === presetId);
-    if (custom) return custom;
-    const builtinAgent = parseBuiltinPresetAgentId(presetId);
-    if (builtinAgent) {
-      const snap = settings.builtinSnapshots?.[presetId];
-      return {
-        id: presetId,
-        name: builtinAgent,
-        agent: snap?.agent ?? builtinAgent,
-        model: snap?.model ?? null,
-        effort: snap?.effort ?? null,
-        permissionMode: snap?.permissionMode ?? 'auto_edit',
-        builtin: true,
-      };
-    }
+    const globalPreset = resolvePersistedPresetById(settings, settings.globalDefaultPresetId);
+    if (globalPreset) return globalPreset;
   }
   return null;
+}
+
+/**
+ * Determines whether the given thread (or global settings) already has a remembered
+ * auto-dispatch default preset so writable `main-dispatch` requests without explicit `--agent`
+ * can start directly without pausing on the inline Plan Card.
+ */
+export function hasRememberedAutoDispatchPreset(
+  settings: DispatchPresetSettings,
+  parentThreadId?: string | null,
+): {
+  autoDispatch: boolean;
+  scope: 'thread' | 'global' | null;
+  preset: DispatchPreset | null;
+} {
+  if (parentThreadId) {
+    const threadPreset = resolvePersistedPresetById(settings, settings.threadDefaults[parentThreadId]);
+    if (
+      threadPreset &&
+      (settings.autoDispatchByThread?.[parentThreadId] === true || settings.autoDispatchWithPreset === true)
+    ) {
+      return { autoDispatch: true, scope: 'thread', preset: threadPreset };
+    }
+  }
+  const globalPreset = resolvePersistedPresetById(settings, settings.globalDefaultPresetId);
+  if (globalPreset && settings.autoDispatchWithPreset === true) {
+    return { autoDispatch: true, scope: 'global', preset: globalPreset };
+  }
+  return { autoDispatch: false, scope: null, preset: null };
 }

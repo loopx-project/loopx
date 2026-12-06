@@ -18,10 +18,17 @@ import { isWithinWorkdirs } from './workdirs.js';
 import { findCheckout } from './worktrees.js';
 import { STEWARD_CLOSEOUT_INSTRUCTION } from './steward-supervision.js';
 import {
+  applyDispatchPresetPatch,
+  builtinPresetId,
   DISPATCH_PRESETS_SETTING_KEY,
+  hasRememberedAutoDispatchPreset,
+  normalizePresetPermissionMode,
+  parseBuiltinPresetAgentId,
   readDispatchPresetSettings,
   resolvePersistedDispatchPreset,
   type DispatchPreset,
+  type DispatchPresetPatch,
+  type DispatchPresetSettings,
 } from './dispatch-presets.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
@@ -161,6 +168,15 @@ export interface StewardPlanTaskOverride {
   permissionMode?: StewardTaskPermissionMode;
   readonly?: boolean;
   workspace?: StewardWorkspacePolicy;
+}
+
+export const STEWARD_PLAN_REMEMBER_SCOPES = ['none', 'thread', 'global'] as const;
+export type StewardPlanRememberScope = (typeof STEWARD_PLAN_REMEMBER_SCOPES)[number];
+
+export interface StewardApprovePlanOptions {
+  rememberScope?: StewardPlanRememberScope;
+  rememberPresetId?: string | null;
+  rememberPresetName?: string | null;
 }
 
 export interface StewardSessionHandoffInput {
@@ -1500,11 +1516,135 @@ export class StewardDispatchService {
     throw new HttpError(400, `ambiguous_workdir:${roots.join(',')}`);
   }
 
+  /** Read sanitized dispatch preset settings from hub_settings. */
+  private readDispatchPresets(): DispatchPresetSettings {
+    const raw = this.deps.store.hubSetting<unknown>(DISPATCH_PRESETS_SETTING_KEY, null);
+    return readDispatchPresetSettings(raw);
+  }
+
   /** Read the active thread-or-global dispatch preset when persisted in hub_settings. */
   private persistedDispatchPreset(parentThreadId?: string | null): DispatchPreset | null {
-    const raw = this.deps.store.hubSetting<unknown>(DISPATCH_PRESETS_SETTING_KEY, null);
-    const settings = readDispatchPresetSettings(raw);
-    return resolvePersistedDispatchPreset(settings, parentThreadId);
+    return resolvePersistedDispatchPreset(this.readDispatchPresets(), parentThreadId);
+  }
+
+  /** True when the given thread or global settings already have a remembered direct-dispatch preset. */
+  private hasRememberedAutoDispatch(parentThreadId?: string | null): boolean {
+    return hasRememberedAutoDispatchPreset(this.readDispatchPresets(), parentThreadId).autoDispatch;
+  }
+
+  /**
+   * Persists the approved task's effective preset (`agent/model/effort/permissionMode`) as thread or global
+   * default AND enables direct auto-dispatch for that scope so subsequent dispatches run immediately.
+   */
+  private persistRememberedPlanPreset(
+    primary: StewardTaskRecord,
+    rememberScope: 'thread' | 'global',
+    opts?: Pick<StewardApprovePlanOptions, 'rememberPresetId' | 'rememberPresetName'>,
+  ): DispatchPresetSettings | null {
+    const targetThreadId =
+      primary.returnRoute?.parentThreadId?.trim() ||
+      (primary.returnRoute?.channel === 'main_conversation' ? primary.returnRoute.originId?.trim() || null : null) ||
+      null;
+    if (rememberScope === 'thread' && !targetThreadId) {
+      return null;
+    }
+
+    let fallbackPerm: string | undefined;
+    try {
+      fallbackPerm = this.permissionModeFor(primary.agent, primary.readonly, primary.permissionMode);
+    } catch {
+      fallbackPerm = primary.permissionMode ?? undefined;
+    }
+    const permissionMode = normalizePresetPermissionMode(
+      primary.permissionMode ?? fallbackPerm,
+      primary.readonly ? 'read_only' : 'auto_edit',
+    );
+    const desired = {
+      agent: primary.agent,
+      model: primary.model ?? null,
+      effort: primary.effort ?? null,
+      permissionMode,
+    };
+    const sameConfig = (candidate: {
+      agent: string;
+      model: string | null;
+      effort: string | null;
+      permissionMode: string;
+    }): boolean =>
+      candidate.agent === desired.agent &&
+      (candidate.model ?? null) === desired.model &&
+      (candidate.effort ?? null) === desired.effort &&
+      candidate.permissionMode === desired.permissionMode;
+
+    let settings = this.readDispatchPresets();
+    const hasBuiltinConflict = (builtinId: string): boolean => {
+      const existingSnap = settings.builtinSnapshots?.[builtinId];
+      if (!existingSnap || sameConfig(existingSnap)) return false;
+      const usedByGlobal = rememberScope !== 'global' && settings.globalDefaultPresetId === builtinId;
+      const usedByOtherThread = Object.entries(settings.threadDefaults).some(
+        ([tid, pid]) => pid === builtinId && (rememberScope !== 'thread' || tid !== targetThreadId),
+      );
+      return usedByGlobal || usedByOtherThread;
+    };
+
+    let effectivePresetId: string | null = null;
+    let builtinSnapshot: DispatchPresetPatch['builtinSnapshot'];
+    const requestedId = opts?.rememberPresetId?.trim() || null;
+
+    if (requestedId) {
+      const matchedCustom = settings.customPresets.find((p) => p.id === requestedId);
+      if (matchedCustom && sameConfig(matchedCustom)) {
+        effectivePresetId = matchedCustom.id;
+      } else if (parseBuiltinPresetAgentId(requestedId) === desired.agent && !hasBuiltinConflict(requestedId)) {
+        effectivePresetId = requestedId;
+        builtinSnapshot = { id: requestedId, ...desired };
+      }
+    }
+
+    if (!effectivePresetId) {
+      const matchingCustom = settings.customPresets.find((p) => sameConfig(p));
+      if (matchingCustom) {
+        effectivePresetId = matchingCustom.id;
+      }
+    }
+
+    if (!effectivePresetId) {
+      const builtinId = builtinPresetId(desired.agent);
+      if (!hasBuiltinConflict(builtinId)) {
+        effectivePresetId = builtinId;
+        builtinSnapshot = { id: builtinId, ...desired };
+      } else {
+        const autoName =
+          opts?.rememberPresetName?.trim() ||
+          [desired.agent, desired.model, desired.effort].filter(Boolean).join(' · ') ||
+          desired.agent;
+        settings = applyDispatchPresetPatch(settings, {
+          upsertPreset: {
+            name: autoName,
+            ...desired,
+          },
+        });
+        effectivePresetId = settings.customPresets[settings.customPresets.length - 1]?.id ?? null;
+      }
+    }
+
+    if (!effectivePresetId) return null;
+
+    const patch: DispatchPresetPatch = {
+      ...(builtinSnapshot ? { builtinSnapshot } : {}),
+      ...(rememberScope === 'thread' && targetThreadId
+        ? {
+            threadDefault: { threadId: targetThreadId, presetId: effectivePresetId },
+            threadAutoDispatch: { threadId: targetThreadId, enabled: true },
+          }
+        : {
+            globalDefaultPresetId: effectivePresetId,
+            autoDispatchWithPreset: true,
+          }),
+    };
+    const next = applyDispatchPresetPatch(settings, patch);
+    this.deps.store.saveHubSetting(DISPATCH_PRESETS_SETTING_KEY, next);
+    return next;
   }
 
   /**
@@ -1955,13 +2095,18 @@ export class StewardDispatchService {
     };
   }
 
-  /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides) and start its work immediately. */
+  /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides and remember policy) and start its work immediately. */
   async approvePlan(
     planOrTaskId: string,
     overrides?: readonly StewardPlanTaskOverride[],
-  ): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    opts?: StewardApprovePlanOptions,
+  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
+    const rememberScope: StewardPlanRememberScope = opts?.rememberScope ?? 'none';
+    if (rememberScope !== 'none' && rememberScope !== 'thread' && rememberScope !== 'global') {
+      throw new HttpError(400, `invalid_remember_scope:${String(rememberScope)}`);
+    }
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' ORDER BY created_at ASC, rowid ASC`)
       .all(id, id) as unknown as StewardTaskRow[];
@@ -2048,6 +2193,7 @@ export class StewardDispatchService {
     }
 
     const started: StewardTaskRecord[] = [];
+    const notifyParents = new Set<string>();
     for (const task of prepared) {
       const res = await this.dispatchPersistedTask(task, {
         existingThreadId: task.threadId,
@@ -2055,8 +2201,29 @@ export class StewardDispatchService {
       });
       this.taskDispatchedHook?.(res.task);
       started.push(res.task);
+      const parentId = res.task.returnRoute?.parentThreadId?.trim();
+      if (parentId && parentId !== res.task.threadId) {
+        notifyParents.add(parentId);
+      }
     }
-    return { id, tasks: started };
+
+    let dispatchPresets: DispatchPresetSettings | undefined;
+    if (rememberScope === 'thread' || rememberScope === 'global') {
+      const primary = started.find((t) => !t.readonly) ?? started[0];
+      if (primary) {
+        const saved = this.persistRememberedPlanPreset(primary, rememberScope, opts);
+        if (saved) dispatchPresets = saved;
+      }
+    }
+
+    for (const parentId of notifyParents) {
+      this.deps.manager.notifyCoordination(parentId);
+    }
+    return {
+      id,
+      tasks: started,
+      ...(dispatchPresets ? { dispatchPresets } : {}),
+    };
   }
 
   /** Reject/cancel an `awaiting_approval` plan or task without starting any thread. */
@@ -2176,6 +2343,17 @@ export class StewardDispatchService {
           }
         }
 
+        const explicitAgent = Boolean(input.agent && input.agent.trim());
+        // First-time writable main-conversation dispatch without explicit --agent and without
+        // a remembered thread/global auto-dispatch preset pauses on an inline Plan Card.
+        const needsFirstTimePlanApproval =
+          returnRoute?.channel === 'main_conversation' &&
+          !explicitAgent &&
+          !readonly &&
+          input.requireApproval !== false &&
+          !this.hasRememberedAutoDispatch(parentThreadId);
+        const effectiveRequireApproval = input.requireApproval === true || needsFirstTimePlanApproval;
+
         const plan = await this.taskPlan({
           tasks: [
             {
@@ -2193,7 +2371,7 @@ export class StewardDispatchService {
               clientRequestId,
             },
           ],
-          requireApproval: input.requireApproval,
+          requireApproval: effectiveRequireApproval,
           returnRoute,
         });
         const task = plan.tasks[0]!;
