@@ -1105,8 +1105,16 @@ def test_real_hook_cli_handles_standalone_and_late_postcompact(tmp_path, monkeyp
     assert not registry.exists() and not runtime.exists()
 
 
-@pytest.mark.parametrize("byte_cap", [127, 65537])
-def test_real_hook_cli_retains_original_capture_when_prefetch_is_rejected(tmp_path, monkeypatch, byte_cap):
+@pytest.mark.parametrize(
+    "prefetch_overrides",
+    [
+        pytest.param({"max_output_bytes": 127}, id="byte-cap-too-small"),
+        pytest.param({"max_output_bytes": 65537}, id="byte-cap-too-large"),
+        pytest.param({"reclaimed_turns": "unknown"}, id="invalid-reclaimed-turns"),
+        pytest.param({"open_obligations": 12}, id="invalid-obligations"),
+    ],
+)
+def test_real_hook_cli_retains_original_capture_when_prefetch_is_rejected(tmp_path, monkeypatch, prefetch_overrides):
     event = setup(tmp_path, monkeypatch)
     original, first = project(tmp_path)
     deliver(tmp_path, event, read_pages(tmp_path, first))
@@ -1119,8 +1127,9 @@ def test_real_hook_cli_retains_original_capture_when_prefetch_is_rejected(tmp_pa
     event.update(source="compact", epoch_prefetch={
         "enabled": True,
         "initiator": "turn_driver",
-        "max_output_bytes": byte_cap,
+        "max_output_bytes": 256,
         "prefetch_command": ["cat", first["recovery"]["path"]],
+        **prefetch_overrides,
     })
     for _ in range(2):
         result = subprocess.run(command, input=json.dumps(event), capture_output=True, text=True, timeout=20,
