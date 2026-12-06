@@ -151,6 +151,21 @@ export interface SkillDir {
   scope: 'personal' | 'shared';
 }
 
+/** A read-only skill reported by a runtime's own inventory, never treated as a writable directory. */
+export interface ReadOnlySkillInfo {
+  name: string;
+  description: string;
+  /** Optional file or directory path reported by the runtime (read-only). */
+  path?: string;
+  source?: string;
+  scope?: 'builtin' | 'user' | 'project' | 'managed' | 'other';
+  plugin?: string;
+  enabled?: boolean;
+  userInvocable?: boolean;
+  disableModelInvocation?: boolean;
+  observedAt?: string;
+}
+
 /**
  * An MCP server as the agent's own config states it. `config` is the server object exactly as it
  * stands there, so it can be shown, copied and reinstalled without the hub understanding every
@@ -159,8 +174,10 @@ export interface SkillDir {
 export interface McpServerInfo {
   name: string;
   config: Record<string, unknown>;
-  /** The config file the entry was read from, shown on the page. */
+  /** The config file the entry was read from, shown on the page. Empty or provenance label for read-only inventories. */
   sourcePath: string;
+  /** True when reported by a runtime's read-only inventory without raw editable config files. */
+  readOnly?: boolean;
 }
 
 /** A slash command the agent understands, shown when the user types "/" in the composer. */
@@ -487,6 +504,11 @@ export interface AgentAdapter {
    * skill locations are not known leave this out; the page then shows no badge for them.
    */
   skillDirs?(): SkillDir[];
+  /**
+   * Read-only skills reported by the runtime itself (for example via OAR inventory), without
+   * exposing writable installation folders. Returns null when this runtime has no skill inventory.
+   */
+  listSkills?(cwd?: string): Promise<ReadOnlySkillInfo[] | null>;
 
   /**
    * The MCP servers this instance is configured with, read from the agent's own config without
@@ -495,6 +517,11 @@ export interface AgentAdapter {
    * be written back safely, one entry at a time.
    */
   mcpServers?(): McpServerInfo[];
+  /**
+   * Read-only MCP servers reported by the runtime itself (for example via OAR inventory), without
+   * writable config paths or install/remove handlers. Returns null when unsupported.
+   */
+  listMcpServers?(cwd?: string): Promise<McpServerInfo[] | null>;
   mcpInstall?(name: string, config: Record<string, unknown>): void;
   mcpRemove?(name: string): void;
 

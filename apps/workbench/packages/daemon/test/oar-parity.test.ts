@@ -1,0 +1,703 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test as nodeTest } from 'node:test';
+import { scriptedRuntime } from '@botiverse/oar/testing';
+import type { AvailableInstallation, Runtime, Session, SessionOptions, UtcInstant } from '@botiverse/oar/browser';
+import {
+  OarAdapter,
+  isSupportedOarNodeVersion,
+  mapOarAccountUsage,
+  mapOarCommands,
+  mapOarMcpServers,
+  mapOarSkills,
+  mapOarUpdateCheck,
+} from '../src/adapters/oar.js';
+import { OarSessionDriver, assertOarAbortConfirmed } from '../src/adapters/oar-events.js';
+import { observeNativeOarSession } from '../src/adapters/oar-status.js';
+import type { AgentAdapter, TurnHooks } from '../src/adapters/types.js';
+import { AttachmentStore } from '../src/attachments.js';
+import type { EmittedEvent } from '../src/events.js';
+import { createHttpServer } from '../src/http.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
+
+const test = isSupportedOarNodeVersion(process.versions.node) ? nodeTest : nodeTest.skip;
+const hooks = (events: EmittedEvent[] = []): TurnHooks => ({
+  emit: event => events.push(event),
+  requestApproval: async () => ({ cancelled: true }),
+});
+
+function executableInstall(command: string, version?: string): AvailableInstallation {
+  return { kind: 'available', via: 'executable', command, ...(version ? { version } : {}) };
+}
+
+nodeTest('pure OAR mappers handle commands, skills, MCP servers, account usage, and update checks', () => {
+  assert.deepEqual(
+    mapOarCommands([
+      { name: '/review', description: ' Review diff ', argumentHint: ' [base] ', source: 'prompt' },
+      { name: 'review', description: 'duplicate ignored' },
+      { name: 'deploy', description: 'Deploy skill', source: 'skill' },
+      { name: 'help', description: 'Built-in help', source: 'builtin' },
+      { name: 'custom', description: 'Custom command', source: 'unknown-origin' },
+      { name: '   ', description: 'blank ignored' },
+    ]),
+    [
+      { name: 'review', description: 'Review diff', hint: '[base]', kind: 'prompt' },
+      { name: 'deploy', description: 'Deploy skill', kind: 'skill' },
+      { name: 'help', description: 'Built-in help', kind: 'command' },
+      { name: 'custom', description: 'Custom command' },
+    ],
+  );
+
+  assert.deepEqual(
+    mapOarSkills([
+      { name: 'ship', description: ' Ship release ', path: '/tmp/skills/ship/SKILL.md', source: 'user', scope: 'user', userInvocable: true },
+      { name: 'bundled-helper', description: 'Builtin helper', scope: 'builtin', plugin: 'core', enabled: true },
+      { name: '   ' },
+    ], '2026-12-05T00:00:00.000Z'),
+    [
+      {
+        name: 'ship',
+        description: 'Ship release',
+        path: '/tmp/skills/ship/SKILL.md',
+        source: 'user',
+        scope: 'user',
+        userInvocable: true,
+        observedAt: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        name: 'bundled-helper',
+        description: 'Builtin helper',
+        scope: 'builtin',
+        plugin: 'core',
+        enabled: true,
+        observedAt: '2026-12-05T00:00:00.000Z',
+      },
+    ],
+  );
+
+  assert.deepEqual(
+    mapOarMcpServers([
+      { id: 'srv-1', name: 'github', status: 'connected', authStatus: 'authenticated', enabled: true, source: 'user', toolCount: 12 },
+      { id: 'linear', name: 'linear', source: 'project', error: 'auth expired' },
+      { id: '', name: '  ' },
+    ]),
+    [
+      {
+        name: 'github',
+        config: { id: 'srv-1', status: 'connected', authStatus: 'authenticated', enabled: true, source: 'user', toolCount: 12 },
+        sourcePath: 'user',
+        readOnly: true,
+      },
+      {
+        name: 'linear',
+        config: { source: 'project', error: 'auth expired' },
+        sourcePath: 'project',
+        readOnly: true,
+      },
+    ],
+  );
+
+  const checkedAt = '2026-12-05T12:00:00.000Z';
+  assert.deepEqual(
+    mapOarAccountUsage({
+      kind: 'available',
+      plan: 'Pro',
+      rateLimited: false,
+      windows: [
+        { label: '5-hour', usedRatio: 0.425, resetsAt: '2026-12-05T15:00:00.000Z' as UtcInstant, scope: { kind: 'account' } },
+        { label: 'Droid Core Weekly', usedRatio: 0.8, scope: { kind: 'models', name: 'Droid Core' } },
+        { label: 'Extra Usage monthly limit', usedRatio: 0.25, scope: { kind: 'account' } },
+      ],
+      credits: { available: true, balance: '$14.50' },
+    }, 'Factory Droid', checkedAt),
+    {
+      windows: [
+        { label: '5H', usedPercent: 42.5, resetsAt: '2026-12-05T15:00:00.000Z' },
+        { label: '7D', scope: 'Droid Core', usedPercent: 80 },
+        { label: 'Extra Usage monthly limit', usedPercent: 25 },
+      ],
+      balances: [{ scope: 'Extra usage', amount: '$14.50' }],
+      plan: { id: 'Pro', label: 'Pro' },
+      checkedAt,
+    },
+  );
+
+  assert.deepEqual(
+    mapOarAccountUsage({ kind: 'available', rateLimited: true, windows: [], credits: { available: true, unlimited: true } }, 'Grok Build', checkedAt),
+    { windows: [], note: 'Unlimited extra credits · Account is currently rate limited', checkedAt },
+  );
+
+  assert.deepEqual(
+    mapOarAccountUsage({ kind: 'unsupported', reason: 'version_unsupported', installedVersion: '1.0.0', requiredVersion: '1.2.0' }, 'Kimi Code', checkedAt),
+    { windows: [], note: 'Kimi Code 1.0.0 does not support plan usage (requires 1.2.0+).', checkedAt },
+  );
+
+  assert.deepEqual(
+    mapOarAccountUsage({ kind: 'unavailable', reason: 'access_token_expired' }, 'Kimi Code', checkedAt),
+    { windows: [], note: 'Kimi Code access token expired; sign in again to refresh usage.', checkedAt },
+  );
+
+  assert.throws(
+    () => mapOarAccountUsage({ kind: 'reauth_required', reason: 'not_authenticated' }, 'Grok Build', checkedAt),
+    (err: any) => err?.status === 409 && err?.details?.code === 'agent_login_required',
+  );
+
+  assert.deepEqual(
+    mapOarUpdateCheck({ kind: 'ok', installed: '1.0.0', latest: '1.2.0', updateAvailable: true, channel: 'stable', source: 'cli' }),
+    { status: 'available', installed: '1.0.0', latest: '1.2.0', channel: 'stable', source: 'cli' },
+  );
+  assert.deepEqual(
+    mapOarUpdateCheck({ kind: 'ok', installed: '1.2.0', latest: '1.2.0', updateAvailable: false, source: 'cli' }),
+    { status: 'current', installed: '1.2.0', latest: '1.2.0', source: 'cli' },
+  );
+  assert.deepEqual(
+    mapOarUpdateCheck({ kind: 'unavailable', reason: 'package_manager', source: 'brew' }),
+    { status: 'unavailable', reason: 'package_manager', source: 'brew' },
+  );
+});
+
+nodeTest('shared OAR session driver and abort confirmation enforce unified lifecycle invariants', async () => {
+  assert.doesNotThrow(() => assertOarAbortConfirmed({ kind: 'accepted' }));
+  assert.doesNotThrow(() => assertOarAbortConfirmed({ kind: 'rejected', code: 'no_active_turn', reason: 'idle' }));
+  assert.throws(() => assertOarAbortConfirmed({ kind: 'rejected', code: 'busy', reason: 'cannot cancel' }), /cannot cancel/);
+  assert.throws(() => assertOarAbortConfirmed(null), /could not confirm cancellation/);
+
+  const driver = new OarSessionDriver('root-1');
+  const closedCalls: string[] = [];
+  driver.onClosed(() => { throw new Error('listener bug must not break cleanup'); });
+  driver.onClosed(() => { closedCalls.push('second'); });
+
+  const gate = Promise.withResolvers<void>();
+  const firstTurn = driver.runTurn({ text: 'one', images: [] }, hooks(), async () => {
+    await gate.promise;
+    return { kind: 'ended', outcome: { kind: 'completed' } };
+  });
+  await assert.rejects(
+    driver.runTurn({ text: 'concurrent', images: [] }, hooks(), async () => ({ kind: 'ended', outcome: { kind: 'completed' } })),
+    /already has an active turn/,
+  );
+  gate.resolve();
+  assert.equal((await firstTurn).stopReason, 'end_turn');
+
+  let closeRuns = 0;
+  await Promise.all([
+    driver.closeOnce(async () => { closeRuns += 1; }),
+    driver.closeOnce(async () => { closeRuns += 1; }),
+  ]);
+  assert.equal(closeRuns, 1, 'concurrent closes must be deduplicated');
+  assert.equal(driver.isClosed, true);
+  assert.deepEqual(closedCalls, ['second']);
+  let lateCalled = 0;
+  driver.onClosed(() => { lateCalled += 1; });
+  assert.equal(lateCalled, 1, 'listener registered after close must fire immediately');
+  await assert.rejects(
+    driver.runTurn({ text: 'after close', images: [] }, hooks(), async () => ({ kind: 'ended', outcome: { kind: 'completed' } })),
+    /closed/,
+  );
+});
+
+test('OarAdapter.commands passes cwd and sanitized env, and degrades gracefully on unsupported/unavailable', async () => {
+  const seen: Array<{ cwd?: string; env?: SessionOptions['env'] }> = [];
+  const base = scriptedRuntime({ id: 'grok', turn() {} });
+  const okAdapter = new OarAdapter('grok', [], { CUSTOM_VAR: '1' }, async () => ({
+    ...base,
+    commands: async (_installation, opts) => {
+      seen.push({ cwd: opts?.cwd, env: opts?.env });
+      return {
+        kind: 'ok',
+        scope: { kind: 'workspace', cwd: opts?.cwd ?? '/tmp' },
+        observedAt: '2026-12-05T00:00:00.000Z',
+        view: 'discovered',
+        partial: false,
+        items: [{ name: '/plan', description: 'Draft a plan', argumentHint: '<goal>', source: 'command' }],
+      };
+    },
+  }));
+  assert.deepEqual(await okAdapter.commands('/workspace/proj'), [
+    { name: 'plan', description: 'Draft a plan', hint: '<goal>', kind: 'command' },
+  ]);
+  assert.equal(seen[0]?.cwd, '/workspace/proj');
+  assert.equal(seen[0]?.env?.CUSTOM_VAR, '1');
+  assert.equal(seen[0]?.env?.LOOCHAT_HUB_TOKEN, null);
+
+  for (const mode of ['unsupported', 'unavailable', 'throw'] as const) {
+    const fallbackAdapter = new OarAdapter('grok', [], {}, async () => ({
+      ...base,
+      commands: async () => {
+        if (mode === 'throw') throw new Error('boom');
+        if (mode === 'unsupported') return { kind: 'unsupported', code: 'transport_unavailable', reason: 'not supported' };
+        return { kind: 'unavailable', code: 'timeout', reason: 'timed out' };
+      },
+    }));
+    assert.deepEqual(await fallbackAdapter.commands('/tmp'), []);
+  }
+});
+
+test('real OAR runtime capability matrix matches quota, fork (v1 vs v2), and checkUpdate declarations', async () => {
+  const expectedQuota = new Set(['factory', 'grok', 'kimi']);
+  const expectedCheckUpdate = new Set(['devin', 'factory', 'grok', 'kimi']);
+  const ids = ['cursor', 'codebuddy', 'devin', 'factory', 'grok', 'kimi', 'opencode', 'qoder', 'qwen'] as const;
+
+  for (const id of ids) {
+    const mod = await import(`@botiverse/oar/runtimes/${id}`);
+    const runtime: Runtime = id === 'cursor'
+      ? mod.createCursorRuntime({ execution: 'subprocess', sdkModule: '/tmp/cursor-sdk-placeholder.mjs', envBase: 'clean' })
+      : mod[`${id}Runtime`];
+    assert.equal(typeof runtime.commands, 'function', `${id} exposes commands`);
+    assert.equal(typeof runtime.skills, 'function', `${id} exposes skills`);
+    assert.equal(typeof runtime.mcpServers, 'function', `${id} exposes mcpServers`);
+    assert.equal(typeof runtime.accountUsage === 'function', expectedQuota.has(id), `${id} accountUsage`);
+    assert.equal(typeof runtime.checkUpdate === 'function', expectedCheckUpdate.has(id), `${id} checkUpdate`);
+
+    const probeInstall: AvailableInstallation = id === 'cursor'
+      ? { kind: 'available', via: 'bundled' }
+      : executableInstall(`/usr/local/bin/${id}`, id === 'opencode' ? '2.2.0' : '1.0.0');
+    const adapter = new OarAdapter(id, [], {}, async () => {
+      const isolated = runtime.withPlacement('isolated');
+      const mocked: Runtime = { ...isolated, installation: async () => probeInstall, withPlacement: () => mocked };
+      return mocked;
+    });
+    assert.equal(await adapter.available(), true);
+    assert.equal(adapter.capabilities.quota, expectedQuota.has(id), `${id} capabilities.quota`);
+    assert.equal(adapter.capabilities.fork, id === 'opencode', `${id} capabilities.fork`);
+    assert.equal(adapter.capabilities.forkAt, false, `${id} must never falsely advertise forkAt without history`);
+    assert.equal(adapter.capabilities.forkInto, false, `${id} must not advertise forkInto`);
+  }
+
+  // OpenCode v1 must NOT advertise fork even though opencode v2 does.
+  const { opencodeRuntime } = await import('@botiverse/oar/runtimes/opencode');
+  const opencodeV1 = new OarAdapter('opencode', [], {}, async () => {
+    const isolated = opencodeRuntime.withPlacement('isolated');
+    const mocked: Runtime = { ...isolated, installation: async () => executableInstall('/usr/local/bin/opencode', '1.5.0'), withPlacement: () => mocked };
+    return mocked;
+  });
+  assert.equal(await opencodeV1.available(), true);
+  assert.equal(opencodeV1.capabilities.fork, false);
+  assert.equal(opencodeV1.capabilities.forkAt, false);
+});
+
+test('OAR read-only skills and MCP inventories integrate with Workbench HTTP routes without exposing write paths', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-inventory-'));
+  const writableSkillsDir = join(dir, 'writable-skills');
+  const oarOnlySkillFile = join(dir, 'oar-only', 'SKILL.md');
+  const workdir = join(dir, 'workspace');
+  mkdirSync(join(writableSkillsDir, 'shared-skill'), { recursive: true });
+  writeFileSync(join(writableSkillsDir, 'shared-skill', 'SKILL.md'), '---\nname: shared-skill\ndescription: Shared writable skill\n---\n# Shared\n');
+  mkdirSync(join(dir, 'oar-only'), { recursive: true });
+  writeFileSync(oarOnlySkillFile, '# OAR Skill\nRead-only instructions.\n');
+  mkdirSync(workdir, { recursive: true });
+
+  const base = scriptedRuntime({ id: 'grok', turn() {} });
+  const observedCwds: string[] = [];
+
+  const grokAdapter = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/grok', '1.0.90'),
+    skills: async (_installation, opts) => {
+      if (opts?.cwd) observedCwds.push(`skills:${opts.cwd}`);
+      return {
+        kind: 'ok',
+        scope: { kind: 'workspace', cwd: opts?.cwd ?? workdir },
+        observedAt: '2026-12-05T10:00:00.000Z',
+        view: 'discovered',
+        partial: false,
+        items: [
+          { name: 'shared-skill', description: 'Seen by grok too', path: join(writableSkillsDir, 'shared-skill', 'SKILL.md'), scope: 'user', source: 'user' },
+          { name: 'oar-file-skill', description: 'File-backed read-only skill', path: oarOnlySkillFile, scope: 'project', source: 'project' },
+          { name: 'oar-builtin', description: 'Bundled Grok helper', scope: 'builtin', source: 'bundled', plugin: 'grok-core' },
+        ],
+      };
+    },
+    mcpServers: async (_installation, opts) => {
+      if (opts?.cwd) observedCwds.push(`mcp:${opts.cwd}`);
+      return {
+        kind: 'ok',
+        scope: { kind: 'workspace', cwd: opts?.cwd ?? workdir },
+        observedAt: '2026-12-05T10:00:00.000Z',
+        view: 'discovered',
+        partial: false,
+        items: [
+          { id: 'github', name: 'github', status: 'connected', source: 'user', toolCount: 8 },
+        ],
+      };
+    },
+  }));
+
+  const unavailableOar = new OarAdapter('kimi', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/kimi', '1.0.0'),
+    skills: async () => ({ kind: 'unavailable', code: 'timeout', reason: 'kimi timed out' }),
+    mcpServers: async () => ({ kind: 'unavailable', code: 'query_failed', reason: 'kimi mcp unavailable' }),
+  }));
+
+  const unsupportedOar = new OarAdapter('qwen', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/qwen', '1.0.0'),
+    skills: async () => ({ kind: 'unsupported', code: 'transport_unavailable', reason: 'none' }),
+    mcpServers: async () => ({ kind: 'unsupported', code: 'transport_unavailable', reason: 'none' }),
+  }));
+
+  const writableAdapter: AgentAdapter = {
+    id: 'local-writable',
+    label: 'Writable Local',
+    capabilities: {
+      resume: false, approvals: false, permissionModes: [], effortLevels: [], images: false,
+      deleteSession: false, history: false, quota: false, fork: false, forkAt: false, forkInto: false, multiAccount: false,
+    },
+    available: async () => true,
+    models: async () => [],
+    commands: async () => [],
+    resumeCommand: () => '',
+    skillDirs: () => [{ path: writableSkillsDir, scope: 'personal' }],
+    mcpServers: () => [{ name: 'local-fs', config: { command: 'npx', args: ['-y', 'fs-mcp'] }, sourcePath: join(dir, 'mcp.json') }],
+    start: async () => { throw new Error('unused'); },
+  };
+
+  assert.equal('skillDirs' in grokAdapter, false, 'OAR adapter must never fabricate writable skillDirs');
+  assert.equal('mcpServers' in grokAdapter, false, 'OAR adapter must not implement sync writable mcpServers');
+  assert.equal('mcpInstall' in grokAdapter, false, 'OAR adapter must not expose mcpInstall');
+  assert.equal('mcpRemove' in grokAdapter, false, 'OAR adapter must not expose mcpRemove');
+
+  const store = new Store(dir);
+  const manager = new ThreadManager(
+    store,
+    new Map<string, AgentAdapter>([
+      ['local-writable', writableAdapter],
+      ['grok', grokAdapter],
+      ['kimi', unavailableOar],
+      ['qwen', unsupportedOar],
+    ]),
+    new Workdirs([workdir]),
+    new AttachmentStore(dir),
+  );
+  const server = createHttpServer({ manager, token: 'test-token', webDir: null, version: 'test' });
+  t.after(async () => {
+    server.close();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const req = (path: string, init: RequestInit = {}) =>
+    fetch(baseUrl + path, { ...init, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token', ...(init.headers ?? {}) } });
+
+  // Skills listing merges matching writable skill and adds read-only OAR skills without adding OAR to writable locations.
+  const skillsRes = await req('/api/skills');
+  assert.equal(skillsRes.status, 200);
+  const skillsBody = await skillsRes.json();
+  assert.deepEqual(skillsBody.locations, [{ path: writableSkillsDir, scope: 'personal', agents: ['local-writable'] }]);
+
+  const shared = skillsBody.skills.find((s: { name: string }) => s.name === 'shared-skill');
+  assert.deepEqual([...shared.agents].sort(), ['grok', 'local-writable']);
+  assert.equal(shared.locations.length, 1);
+  assert.equal(shared.locations[0].readOnly, undefined);
+
+  const fileSkill = skillsBody.skills.find((s: { name: string }) => s.name === 'oar-file-skill');
+  assert.equal(fileSkill.readOnly, true);
+  assert.deepEqual(fileSkill.agents, ['grok']);
+
+  const builtinSkill = skillsBody.skills.find((s: { name: string }) => s.name === 'oar-builtin');
+  assert.equal(builtinSkill.readOnly, true);
+  assert.equal(builtinSkill.path, 'bundled:grok-core');
+
+  // Detail works for both file-backed and virtual read-only skills.
+  const fileDetail = await (await req('/api/skills/detail?name=oar-file-skill')).json();
+  assert.match(fileDetail.skillMd, /Read-only instructions/);
+  const builtinDetail = await (await req('/api/skills/detail?name=oar-builtin')).json();
+  assert.equal(builtinDetail.skillMd, 'Bundled Grok helper');
+
+  // Read-only skills cannot be exported, deleted, or installed into OAR.
+  assert.equal((await req('/api/skills/export?name=oar-file-skill')).status, 404);
+  assert.equal((await req(`/api/skills?name=oar-file-skill&path=${encodeURIComponent(oarOnlySkillFile)}`, { method: 'DELETE' })).status, 404);
+  const installOutcomes = await (await req('/api/skills/install', {
+    method: 'POST',
+    body: JSON.stringify({ from: { name: 'shared-skill', path: writableSkillsDir }, targets: ['grok'] }),
+  })).json();
+  assert.equal(installOutcomes[0].status, 'no_dir');
+
+  // MCP listing returns writable:false for OAR, skips unsupported, reports unavailable error without hiding others.
+  const mcpRes = await req('/api/mcp');
+  assert.equal(mcpRes.status, 200);
+  const mcpBody = await mcpRes.json();
+  assert.deepEqual(mcpBody.agents.map((a: { agent: string }) => a.agent), ['local-writable', 'grok', 'kimi']);
+  const grokMcp = mcpBody.agents.find((a: { agent: string }) => a.agent === 'grok');
+  assert.equal(grokMcp.writable, false);
+  assert.deepEqual(grokMcp.servers, [
+    { name: 'github', config: { status: 'connected', source: 'user', toolCount: 8 }, sourcePath: 'user', readOnly: true },
+  ]);
+  const kimiMcp = mcpBody.agents.find((a: { agent: string }) => a.agent === 'kimi');
+  assert.equal(kimiMcp.writable, false);
+  assert.match(kimiMcp.error, /kimi mcp unavailable/);
+
+  // MCP writes against OAR are strictly rejected.
+  const mcpInstall = await (await req('/api/mcp/install', {
+    method: 'POST',
+    body: JSON.stringify({ targets: ['grok'], name: 'github', config: { command: 'npx', args: ['gh'] } }),
+  })).json();
+  assert.equal(mcpInstall[0].status, 'error');
+  assert.equal((await req('/api/mcp?agent=grok&name=github', { method: 'DELETE' })).status, 400);
+
+  // Default workdir was passed to read-only inventory readers, and disallowed ?cwd= is rejected.
+  assert.ok(observedCwds.includes(`skills:${workdir}`));
+  assert.ok(observedCwds.includes(`mcp:${workdir}`));
+  assert.equal((await req('/api/skills?cwd=/nonexistent-outside-root')).status, 400);
+  assert.equal((await req('/api/mcp?cwd=/nonexistent-outside-root')).status, 400);
+});
+
+test('OAR quota route works on cold start, refuses non-quota OAR runtimes, and maps AccountUsage', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-quota-'));
+  const base = scriptedRuntime({ id: 'factory', turn() {} });
+  const factory = new OarAdapter('factory', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/droid', '1.12.1'),
+    accountUsage: async () => ({
+      kind: 'available',
+      plan: 'Enterprise',
+      rateLimited: false,
+      windows: [{ label: '5-hour', usedRatio: 0.3, resetsAt: '2026-12-06T00:00:00.000Z' as UtcInstant, scope: { kind: 'account' } }],
+      credits: { available: true, balance: '$20.00' },
+    }),
+  }));
+  const qwen = new OarAdapter('qwen', [], {}, async () => ({
+    ...base,
+    id: 'qwen',
+    installation: async () => executableInstall('/usr/bin/qwen', '1.0.0'),
+  }));
+
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map<string, AgentAdapter>([['factory', factory], ['qwen', qwen]]), [dir], new AttachmentStore(dir));
+  const server = createHttpServer({ manager, token: 'test-token', webDir: null, version: 'test' });
+  t.after(async () => {
+    server.close();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // Cold start (before /api/agents): factory resolves capabilities.quota lazily and returns PlanQuota.
+  const ok = await fetch(`${baseUrl}/api/agents/factory/quota`, { headers: { Authorization: 'Bearer test-token' } });
+  assert.equal(ok.status, 200);
+  const body = await ok.json();
+  assert.equal(factory.capabilities.quota, true);
+  assert.deepEqual(body.windows, [{ label: '5H', usedPercent: 30, resetsAt: '2026-12-06T00:00:00.000Z' }]);
+  assert.deepEqual(body.balances, [{ scope: 'Extra usage', amount: '$20.00' }]);
+  assert.deepEqual(body.plan, { id: 'Enterprise', label: 'Enterprise' });
+
+  // Non-quota OAR runtime still returns 400.
+  const unsupported = await fetch(`${baseUrl}/api/agents/qwen/quota`, { headers: { Authorization: 'Bearer test-token' } });
+  assert.equal(unsupported.status, 400);
+  assert.equal(qwen.capabilities.quota, false);
+});
+
+test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly, and works with ThreadManager.forkThread', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-fork-'));
+  const base = scriptedRuntime({ id: 'opencode', turn(turn) { turn.say('reply:' + turn.input); } });
+  const forkCalls: SessionOptions[] = [];
+  let disposed = 0;
+
+  const runtime: Runtime = {
+    ...base,
+    refusedSessionOptions: {},
+    installation: async () => executableInstall('/usr/bin/opencode', '2.2.0'),
+    session: async (installation, options) => {
+      if (options.fork) {
+        forkCalls.push(options);
+        const native = await base.session(installation, { ...options, resume: undefined, fork: undefined });
+        const copiedId = options.fork.through ? `forked-at-${options.fork.through}` : 'forked-whole-1';
+        return {
+          ...native,
+          id: copiedId,
+          dispose: async () => { disposed += 1; await native.dispose(); },
+        } as Session;
+      }
+      return base.session(installation, options);
+    },
+  };
+
+  const adapter = new OarAdapter('opencode', [], {}, async () => runtime);
+  assert.equal(await adapter.available(), true);
+  assert.equal(adapter.capabilities.fork, true);
+  assert.equal(adapter.capabilities.forkAt, false);
+
+  // Direct forkSession with and without anchor ref disposes the temporary session every time.
+  const wholeId = await adapter.forkSession('src-1', dir);
+  assert.equal(wholeId, 'forked-whole-1');
+  assert.deepEqual(forkCalls[0]?.fork, {});
+  assert.equal(forkCalls[0]?.resume, 'src-1');
+  assert.equal(disposed, 1);
+
+  const anchoredId = await adapter.forkSession('src-1', dir, 'turn-anchor-42');
+  assert.equal(anchoredId, 'forked-at-turn-anchor-42');
+  assert.deepEqual(forkCalls[1]?.fork, { through: 'turn-anchor-42' });
+  assert.equal(disposed, 2);
+
+  // Directory change is refused since OAR does not support forkInto.
+  await assert.rejects(adapter.forkSession('src-1', dir, undefined, join(dir, 'other')), /another directory/);
+
+  // Runtime returning unchanged id rejects AND still disposes the temporary session.
+  let badDisposed = 0;
+  const badForkAdapter = new OarAdapter('opencode', [], {}, async () => ({
+    ...runtime,
+    session: async (installation, options) => {
+      const native = await base.session(installation, { ...options, resume: undefined, fork: undefined });
+      return { ...native, id: 'src-1', dispose: async () => { badDisposed += 1; await native.dispose(); } } as Session;
+    },
+  }));
+  await assert.rejects(badForkAdapter.forkSession('src-1', dir), /new session id/);
+  assert.equal(badDisposed, 1);
+
+  // End-to-end ThreadManager.forkThread works for whole-session fork.
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map<string, AgentAdapter>([['opencode', adapter]]), [dir], new AttachmentStore(dir));
+  t.after(async () => {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const thread = await manager.createThread({ agent: 'opencode', cwd: dir });
+  await manager.startTurn(thread.id, { text: 'hello' });
+  for (let i = 0; i < 100 && manager.threadView(thread.id).status === 'running'; i++) await new Promise(r => setTimeout(r, 10));
+  await manager.startTurn(thread.id, { text: 'second' });
+  for (let i = 0; i < 100 && manager.threadView(thread.id).status === 'running'; i++) await new Promise(r => setTimeout(r, 10));
+  const firstTurnId = store.listTurns(thread.id)[0]?.turnId;
+  assert.ok(firstTurnId);
+  await assert.rejects(manager.forkThread(thread.id, { turnId: firstTurnId }), /can only fork a whole conversation/);
+  const forked = await manager.forkThread(thread.id);
+  assert.equal(forked.agent, 'opencode');
+  assert.equal(forked.agentSessionId, 'forked-whole-1');
+});
+
+test('OAR diagnose reports version, protocol, and read-only checkUpdate without ever invoking upgrade', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-diag-'));
+  const base = scriptedRuntime({ id: 'grok', turn() {} });
+  let upgradeCalls = 0;
+
+  const updatable = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/grok', '1.0.89'),
+    listModels: async () => ({ kind: 'ok', models: [{ id: 'grok-3', displayName: 'Grok 3' }] }),
+    checkUpdate: async () => ({ kind: 'ok', installed: '1.0.89', latest: '1.0.95', updateAvailable: true, channel: 'stable', source: 'grok --check-update' }),
+    upgrade: async () => { upgradeCalls += 1; return { kind: 'upgraded', from: '1.0.89', to: '1.0.95', output: '' }; },
+  }));
+
+  const failingCheck = new OarAdapter('factory', [], {}, async () => ({
+    ...base,
+    id: 'factory',
+    installation: async () => executableInstall('/usr/bin/droid', '1.12.1'),
+    checkUpdate: async () => { throw new Error('offline'); },
+  }));
+
+  const bundled = new OarAdapter('cursor', [], {}, async () => ({
+    ...base,
+    id: 'cursor',
+    installation: async () => ({ kind: 'available', via: 'bundled' }),
+  }));
+
+  assert.deepEqual(await updatable.diagnose(), {
+    protocol: 'OAR',
+    version: '1.0.89',
+    update: { status: 'available', installed: '1.0.89', latest: '1.0.95', channel: 'stable', source: 'grok --check-update' },
+  });
+  assert.equal(upgradeCalls, 0, 'diagnose must never call mutating upgrade');
+
+  assert.deepEqual(await failingCheck.diagnose(), {
+    protocol: 'OAR',
+    version: '1.12.1',
+    update: { status: 'unavailable', reason: 'lookup_failed' },
+  });
+
+  assert.deepEqual(await bundled.diagnose(), {
+    protocol: 'OAR (SDK)',
+    version: null,
+  });
+
+  // End-to-end ThreadManager.agentDiagnostic surfaces version, protocol, and update.
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map<string, AgentAdapter>([['grok', updatable]]), [dir], new AttachmentStore(dir));
+  t.after(async () => {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const diag = await manager.agentDiagnostic('grok') as any;
+  assert.equal(diag.state, 'ready');
+  assert.equal(diag.protocol, 'OAR');
+  assert.equal(diag.version, '1.0.89');
+  assert.equal(diag.update?.status, 'available');
+  assert.equal(diag.update?.latest, '1.0.95');
+  assert.equal(upgradeCalls, 0);
+});
+
+test('standalone OarSession shares lifecycle guarantees: idempotent close, eviction on exit, status observation, and strict abort check', async () => {
+  let exitRuntime!: () => void;
+  let disposeCount = 0;
+  let rejectAbort = false;
+  const base = scriptedRuntime({
+    id: 'grok',
+    turn(turn) {
+      exitRuntime = () => turn.exit(1);
+      turn.say('hi');
+    },
+  });
+  const adapter = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    session: async (installation, options) => {
+      const native = await base.session(installation, options);
+      return {
+        ...native,
+        abort: async () => rejectAbort ? ({ kind: 'rejected', code: 'busy', reason: 'abort refused' } as any) : native.abort(),
+        dispose: async () => { disposeCount += 1; await native.dispose(); },
+      } as Session;
+    },
+  }));
+
+  const session = await adapter.start({ cwd: '/tmp', permissionMode: 'full_access' }) as Awaited<ReturnType<OarAdapter['start']>> & {
+    onClosed(cb: () => void): () => void;
+    isClosed: boolean;
+  };
+  let closedEvents = 0;
+  session.onClosed(() => { closedEvents += 1; });
+
+  assert.equal((await session.prompt({ text: 'hello', images: [] }, hooks())).stopReason, 'end_turn');
+  assert.equal(session.oarStatus?.()?.kind, 'idle');
+
+  rejectAbort = true;
+  await assert.rejects(session.cancel(), /abort refused/);
+  rejectAbort = false;
+
+  exitRuntime();
+  assert.equal(closedEvents, 1, 'runtime exit must notify onClosed for ThreadManager eviction');
+  assert.equal(session.oarStatus?.(), null);
+
+  await Promise.all([session.close(), session.close()]);
+  assert.equal(disposeCount, 1, 'idempotent close must dispose native session once');
+  assert.equal(session.isClosed, true);
+
+  // observeNativeOarSession returns null for released idle sessions and projects active fields cleanly.
+  assert.equal(
+    observeNativeOarSession({
+      status: () => ({ value: { kind: 'idle', released: true }, seq: 1 }),
+      contextUsage: () => ({ value: null, seq: 1 }),
+      model: () => ({ value: null, seq: 1 }),
+      effort: () => ({ value: null, seq: 1 }),
+    } as any),
+    null,
+  );
+  assert.deepEqual(
+    observeNativeOarSession({
+      status: () => ({ value: { kind: 'running', phase: { tool: 'bash' } }, seq: 2 }),
+      contextUsage: () => ({ value: { tokens: 500, contextWindow: 1000, percent: 50 }, seq: 2 }),
+      model: () => ({ value: 'grok-3', seq: 2 }),
+      effort: () => ({ value: 'high', seq: 2 }),
+    } as any),
+    { kind: 'running', phase: 'tool', context_percent: 50, model: 'grok-3', effort: 'high' },
+  );
+});

@@ -14,7 +14,20 @@ export function modelLoginFailure(error: unknown, label: string): unknown {
   return error;
 }
 
-export interface RuntimeDiagnostic { protocol: string; version: string | null }
+export interface RuntimeUpdateDiagnostic {
+  status: 'available' | 'current' | 'unavailable';
+  installed?: string;
+  latest?: string;
+  channel?: string;
+  source?: string;
+  reason?: string;
+}
+
+export interface RuntimeDiagnostic {
+  protocol: string;
+  version: string | null;
+  update?: RuntimeUpdateDiagnostic;
+}
 
 /** Only a version flag, never a prompt or a login/config mutation. */
 export function cliDiagnostic(command: string[], env: Record<string, string>, protocol: string): Promise<RuntimeDiagnostic> {

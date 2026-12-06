@@ -1,9 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { oarSessionObservation } from './oar-status.js';
-import type { Event } from '@botiverse/oar/browser';
 import { JsonRpcPeer } from './jsonrpc.js';
-import { oarImages, oarTurnResult, projectOarEvent } from './oar-events.js';
+import { assertOarAbortConfirmed, OarSessionDriver, type OarPromptResult } from './oar-events.js';
 import { type AgentSession, type OarSessionObservation, type TurnHooks, type TurnInput } from './types.js';
 
 interface BridgeCommand { python: string; entry: string; env: NodeJS.ProcessEnv }
@@ -124,10 +123,7 @@ function terminateBridge(
 
 /** This pipe carries one session's requests. Core alone owns the native session and its grant. */
 class CoreOarSession implements AgentSession {
-  private active?: { hooks: TurnHooks; toolText: Map<string, string> };
-  private closing?: Promise<void>;
-  private closed = false;
-  private readonly closeListeners = new Set<() => void>();
+  private readonly driver: OarSessionDriver;
   constructor(
     readonly agentSessionId: string,
     readonly images: boolean,
@@ -135,52 +131,36 @@ class CoreOarSession implements AgentSession {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly exited: () => boolean,
     private readonly timeouts: ResolvedTimeouts,
-  ) {}
+  ) {
+    this.driver = new OarSessionDriver(agentSessionId, () => this.peer.isClosed || childGone(this.child, this.exited));
+  }
 
   get isClosed(): boolean {
-    return this.closed || this.peer.isClosed || childGone(this.child, this.exited);
+    return this.driver.isClosed;
   }
 
   onClosed(listener: () => void): () => void {
-    if (this.isClosed) {
-      this.handleBridgeClosed();
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-      return () => {};
-    }
-    this.closeListeners.add(listener);
-    return () => { this.closeListeners.delete(listener); };
+    return this.driver.onClosed(listener);
   }
 
   handleBridgeClosed(): void {
-    if (this.closed) return;
-    this.closed = true;
-    const listeners = [...this.closeListeners];
-    this.closeListeners.clear();
-    for (const listener of listeners) {
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-    }
+    this.driver.markClosed();
   }
 
   event(value: unknown) {
-    if (!this.active || !value || typeof value !== 'object' || !('kind' in value)) return;
-    projectOarEvent(value as Event, this.active.hooks, this.agentSessionId, this.active.toolText);
+    this.driver.projectActiveEvent(value);
   }
 
-  async prompt(input: TurnInput, hooks: TurnHooks) {
-    if (this.isClosed || this.closing || this.active) {
-      throw new Error('OAR session is closed, closing, or already has an active turn.');
-    }
-    const images = oarImages(input);
-    this.active = { hooks, toolText: new Map() };
-    try {
+  prompt(input: TurnInput, hooks: TurnHooks) {
+    return this.driver.runTurn(input, hooks, async images => {
       const run = await this.peer.request('prompt', { input: input.text, images });
       if (run?.native_session_id !== this.agentSessionId) throw new Error('OAR prompt returned a different native session.');
-      return oarTurnResult(run);
-    } finally { this.active = undefined; }
+      return run as OarPromptResult;
+    });
   }
 
   async oarStatus(): Promise<OarSessionObservation | null> {
-    if (this.isClosed || this.closing) return null;
+    if (this.driver.isClosed || this.driver.isClosing) return null;
     const value = await withDeadline(this.peer.request('status', {}), this.timeouts.statusMs, 'status');
     if (value === null) return null;
     return oarSessionObservation(value);
@@ -188,24 +168,21 @@ class CoreOarSession implements AgentSession {
 
   async cancel(): Promise<void> {
     const result = await withDeadline(this.peer.request('abort', {}), this.timeouts.cancelMs, 'abort');
-    const outcome = result?.outcome;
-    if (outcome?.kind === 'rejected' && outcome.code === 'no_active_turn') return;
-    if (outcome?.kind !== 'accepted') throw new Error(outcome?.reason ?? 'OAR could not confirm cancellation.');
+    assertOarAbortConfirmed(result?.outcome);
   }
 
   close(): Promise<void> {
-    return this.closing ??= (async () => {
+    return this.driver.closeOnce(async () => {
       try {
-        if (!this.isClosed) {
+        if (!this.driver.isClosed) {
           await withDeadline(this.peer.request('close', {}), this.timeouts.closeMs, 'close');
         }
       } catch {
         // The bridge may have already exited or stalled; forced termination below cleans it up.
       } finally {
         await terminateBridge(this.peer, this.child, this.exited, this.timeouts.sigkillGraceMs);
-        this.handleBridgeClosed();
       }
-    })();
+    });
   }
 }
 

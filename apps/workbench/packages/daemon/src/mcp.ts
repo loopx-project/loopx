@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentAdapter, McpServerInfo } from './adapters/types.js';
 import { HttpError } from './errors.js';
@@ -97,22 +98,39 @@ export class McpRegistry {
 }
 
 export class McpManager {
-  constructor(private readonly adapters: Map<string, AgentAdapter>, readonly entries: McpRegistry) {}
+  constructor(
+    private readonly adapters: Map<string, AgentAdapter>,
+    readonly entries: McpRegistry,
+    private readonly defaultCwd?: () => string | undefined,
+  ) {}
 
-  /** Every instance whose adapter knows where its MCP config lives. */
-  listing(): McpListing {
-    const agents: McpAgentListing[] = [];
-    for (const [id, adapter] of this.adapters) {
-      if (!adapter.mcpServers) continue;
-      const writable = Boolean(adapter.mcpInstall && adapter.mcpRemove);
-      try {
-        agents.push({ agent: id, writable, servers: adapter.mcpServers() });
-      } catch (e) {
-        // One unreadable config must not hide the machine's other agents.
-        agents.push({ agent: id, writable, servers: [], error: e instanceof Error ? e.message : String(e) });
-      }
-    }
-    return { agents };
+  /** Every instance whose adapter exposes either a config-backed or read-only MCP inventory. */
+  async listing(cwd?: string): Promise<McpListing> {
+    const effectiveCwd = cwd ? resolve(cwd) : this.defaultCwd?.();
+    const results = await Promise.all(
+      [...this.adapters.entries()].map(async ([id, adapter]): Promise<McpAgentListing | null> => {
+        if (adapter.mcpServers) {
+          const writable = Boolean(adapter.mcpInstall && adapter.mcpRemove);
+          try {
+            return { agent: id, writable, servers: adapter.mcpServers() };
+          } catch (e) {
+            // One unreadable config must not hide the machine's other agents.
+            return { agent: id, writable, servers: [], error: e instanceof Error ? e.message : String(e) };
+          }
+        }
+        if (adapter.listMcpServers) {
+          try {
+            const servers = await adapter.listMcpServers(effectiveCwd);
+            if (servers === null) return null;
+            return { agent: id, writable: false, servers };
+          } catch (e) {
+            return { agent: id, writable: false, servers: [], error: e instanceof Error ? e.message : String(e) };
+          }
+        }
+        return null;
+      }),
+    );
+    return { agents: results.filter((item): item is McpAgentListing => item !== null) };
   }
 
   /** Write one server into the config of each listed instance. `exists` and `same` keep a

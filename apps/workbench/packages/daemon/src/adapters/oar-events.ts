@@ -8,12 +8,12 @@ export function oarImages(input: TurnInput) {
   });
 }
 
-type PromptResult =
+export type OarPromptResult =
   | { kind: 'rejected'; code: string; reason: string }
   | { kind: 'handled' }
   | { kind: 'ended' | 'interrupted'; outcome: TurnOutcome };
 
-export function oarTurnResult(run: PromptResult): TurnResult {
+export function oarTurnResult(run: OarPromptResult): TurnResult {
   if (run.kind === 'rejected') {
     if (['runtime_exited', 'disposed', 'session_released'].includes(run.code)) throw new Error(run.reason);
     return { stopReason: 'error', error: run.reason };
@@ -27,6 +27,113 @@ export function oarTurnResult(run: PromptResult): TurnResult {
   if (run.outcome.kind === 'aborted') return { stopReason: 'cancelled' };
   if (run.outcome.kind === 'completed') return { stopReason: 'end_turn' };
   throw new Error('OAR returned an unknown turn outcome.');
+}
+
+export function assertOarAbortConfirmed(outcome: unknown): void {
+  const value = outcome && typeof outcome === 'object' ? outcome as { kind?: unknown; code?: unknown; reason?: unknown } : null;
+  if (value?.kind === 'rejected' && value.code === 'no_active_turn') return;
+  if (value?.kind !== 'accepted') {
+    throw new Error(typeof value?.reason === 'string' && value.reason ? value.reason : 'OAR could not confirm cancellation.');
+  }
+}
+
+export function isOarEvent(value: unknown): value is Event {
+  return Boolean(value && typeof value === 'object' && 'kind' in value && typeof (value as { kind?: unknown }).kind === 'string');
+}
+
+export interface OarTurnProjector {
+  project(value: unknown): void;
+}
+
+export function createOarTurnProjector(hooks: TurnHooks, rootSessionId: string): OarTurnProjector {
+  const toolText = new Map<string, string>();
+  return {
+    project(value: unknown) {
+      if (!isOarEvent(value)) return;
+      projectOarEvent(value, hooks, rootSessionId, toolText);
+    },
+  };
+}
+
+/** Shared active-turn, event-projection, and close/eviction lifecycle for standalone and Core-bridged OAR sessions. */
+export class OarSessionDriver {
+  private activeTurn?: OarTurnProjector;
+  private closing?: Promise<void>;
+  private closed = false;
+  private readonly closeListeners = new Set<() => void>();
+
+  constructor(
+    private readonly rootSessionId: string,
+    private readonly isExternallyClosed: () => boolean = () => false,
+  ) {}
+
+  get isClosed(): boolean {
+    return this.closed || this.isExternallyClosed();
+  }
+
+  get isClosing(): boolean {
+    return this.closing !== undefined;
+  }
+
+  onClosed(listener: () => void): () => void {
+    if (this.isClosed) {
+      this.notifyClosed();
+      try { listener(); } catch { /* listener failure must not break cleanup */ }
+      return () => {};
+    }
+    this.closeListeners.add(listener);
+    return () => { this.closeListeners.delete(listener); };
+  }
+
+  notifyClosed(): void {
+    const listeners = [...this.closeListeners];
+    this.closeListeners.clear();
+    for (const listener of listeners) {
+      try { listener(); } catch { /* listener failure must not break cleanup */ }
+    }
+  }
+
+  markClosed(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.notifyClosed();
+  }
+
+  projectActiveEvent(value: unknown): void {
+    this.activeTurn?.project(value);
+  }
+
+  async runTurn(
+    input: TurnInput,
+    hooks: TurnHooks,
+    dispatch: (images: ReturnType<typeof oarImages>, projector: OarTurnProjector) => Promise<OarPromptResult>,
+    opts: { allowWhenExternallyClosed?: boolean } = {},
+  ): Promise<TurnResult> {
+    const unavailable = opts.allowWhenExternallyClosed
+      ? (this.closed || this.closing || this.activeTurn)
+      : (this.isClosed || this.closing || this.activeTurn);
+    if (unavailable) {
+      throw new Error('OAR session is closed, closing, or already has an active turn.');
+    }
+    const images = oarImages(input);
+    const projector = createOarTurnProjector(hooks, this.rootSessionId);
+    this.activeTurn = projector;
+    try {
+      return oarTurnResult(await dispatch(images, projector));
+    } finally {
+      this.activeTurn = undefined;
+    }
+  }
+
+  closeOnce(performClose: () => Promise<void>): Promise<void> {
+    return this.closing ??= (async () => {
+      try {
+        await performClose();
+      } finally {
+        this.markClosed();
+      }
+    })();
+  }
 }
 
 function toolInput(text: string | undefined): Record<string, unknown> | undefined {

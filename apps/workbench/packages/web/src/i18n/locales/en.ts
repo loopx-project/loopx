@@ -1978,6 +1978,8 @@ export const en: Messages = {
   'diag.copy': (agent: string) => `Copy ${agent} diagnostics`,
   'diag.version': 'CLI / bridge version',
   'diag.versionUnknown': 'Not reported by the native CLI',
+  'diag.updateAvailable': (latest: string) => `Update available: ${latest}`,
+  'diag.updateCurrent': 'Up to date',
   'diag.protocol': 'Protocol',
   'diag.protocolUnknown': 'Not known',
   'diag.models': 'Models',
@@ -2220,6 +2222,7 @@ export const en: Messages = {
   'skills.differsHint': 'The copies differ between places',
   'skills.differs': 'Differs',
   'skills.files': (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`,
+  'skills.readOnly': 'Read-only',
   'skills.installedHere': (n: number) => `Installed on this machine, available to ${n} ${n === 1 ? 'agent' : 'agents'}`,
   'skills.installedOn': (machine: string) => `Installed on ${machine}`,
   'skills.syncToMachine': (machine: string) => `Sync to ${machine}`,
@@ -2501,6 +2504,7 @@ export const en: Messages = {
 
   // MCP
   'mcp.unknownConfig': 'Unknown config',
+  'mcp.readOnlyConfig': 'Read-only discovery',
   'mcp.noConfig': 'No config registered.',
   'mcp.details': 'View details',
   'mcp.editNote': 'Edit note',

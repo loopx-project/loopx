@@ -470,8 +470,8 @@ export class ThreadManager {
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
     this.dirs.personalDirectory = () => this.personal.directory();
-    this.skills = new SkillsManager(this.adapters);
-    this.mcp = new McpManager(this.adapters, store.mcpEntries);
+    this.skills = new SkillsManager(this.adapters, () => this.dirs.roots()[0]);
+    this.mcp = new McpManager(this.adapters, store.mcpEntries, () => this.dirs.roots()[0]);
   }
 
   /** Watches parked threads for their quota to reset, then continues them. Owned here so the HTTP layer can reach it. */
@@ -582,9 +582,12 @@ export class ThreadManager {
    * Plan usage of an agent instance. The probe costs a CLI run (claude's takes seconds), so the
    * answer is reused for a minute and concurrent callers share one run.
    */
-  agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
+  async agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(404, `unknown agent: ${agent}`);
+    if (!adapter.capabilities.quota && adapter.fetchQuota) {
+      await adapter.available();
+    }
     if (!adapter.capabilities.quota || !adapter.fetchQuota) throw new HttpError(400, `${agent} has no plan usage to read`);
     const hit = this.quotaCache.get(agent);
     if (!refresh && hit && Date.now() - hit.at < QUOTA_TTL_MS) return hit.value;
@@ -843,6 +846,9 @@ export class ThreadManager {
     if (lightweight && opts.turnId) throw new HttpError(400, 'a lightweight fork starts a fresh session and does not accept turnId');
     if (!lightweight && across) throw new HttpError(400, 'full-history fork stays on the same agent; use lightweight fork to switch agent');
     if (!lightweight) {
+      if (!adapter.capabilities.fork && adapter.forkSession) {
+        await adapter.available();
+      }
       if (!adapter.capabilities.fork || !adapter.forkSession) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
       if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
     }

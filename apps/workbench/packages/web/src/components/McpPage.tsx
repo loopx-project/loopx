@@ -41,6 +41,7 @@ interface MachineColumn {
 interface McpPlace {
   machine: MachineColumn;
   agentId: string;
+  writable: boolean;
   server: McpServer;
 }
 
@@ -55,13 +56,23 @@ interface McpRow {
 
 const PLACE_KEY = '\u0000';
 
+function hasInstallableConfig(config: Record<string, unknown> | null | undefined): config is Record<string, unknown> {
+  if (!config) return false;
+  return (typeof config.command === 'string' && Boolean(config.command.trim()))
+    || (typeof config.url === 'string' && Boolean(config.url.trim()));
+}
+
 /** The one-line shape of a server: the command with its args, or the address. */
-function configSummary(config: Record<string, unknown>): string {
+function configSummary(config: Record<string, unknown>, readOnly = false): string {
   if (typeof config.command === 'string' && config.command) {
     const args = Array.isArray(config.args) ? config.args.filter((a) => typeof a === 'string').join(' ') : '';
     return args ? `${config.command} ${args}` : config.command;
   }
   if (typeof config.url === 'string' && config.url) return config.url;
+  if (readOnly) {
+    const parts = [config.source, config.status].filter((v): v is string => typeof v === 'string' && Boolean(v.trim()));
+    return parts.length ? `${t('mcp.readOnlyConfig')} · ${parts.join(' · ')}` : t('mcp.readOnlyConfig');
+  }
   return t('mcp.unknownConfig');
 }
 
@@ -205,16 +216,17 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
       for (const column of columns) {
         for (const agentListing of column.listing?.agents ?? []) {
           const server = agentListing.servers.find((s) => s.name === name);
-          if (server) places.push({ machine: column, agentId: agentListing.agent, server });
+          if (server) places.push({ machine: column, agentId: agentListing.agent, writable: agentListing.writable, server });
         }
       }
       const entry = entries.find((e) => e.name === name) ?? null;
       if (!places.length && !entry) continue;
       if (want) {
-        const haystack = [name, entry?.businessLine ?? '', entry?.description ?? '', ...places.map((p) => configSummary(p.server.config))].join(' ').toLowerCase();
+        const haystack = [name, entry?.businessLine ?? '', entry?.description ?? '', ...places.map((p) => configSummary(p.server.config, p.server.readOnly))].join(' ').toLowerCase();
         if (!haystack.includes(want)) continue;
       }
-      out.push({ name, entry, places, config: entry?.server ?? places[0]?.server.config ?? null });
+      const installable = places.find((p) => !p.server.readOnly && hasInstallableConfig(p.server.config))?.server.config ?? null;
+      out.push({ name, entry, places, config: entry?.server ?? installable });
     }
     return out;
   }, [columns, entries, search]);
@@ -242,50 +254,54 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
 
   const gridStyle = { '--cols': String(Math.max(columns.length, 1)), ...(columns.length <= 1 ? { gridTemplateColumns: 'minmax(0, 1fr) 34px' } : {}) } as CSSProperties;
   const single = columns.length <= 1;
-  /** Places whose config differs from the one this row would hand out: worth pointing at. */
+  /** Places whose writable config differs from the one this row would hand out: worth pointing at. */
   const differs = (row: McpRow): boolean =>
-    row.config !== null && row.places.some((p) => JSON.stringify(p.server.config) !== JSON.stringify(row.config));
+    row.config !== null && row.places.some((p) => !p.server.readOnly && hasInstallableConfig(p.server.config) && JSON.stringify(p.server.config) !== JSON.stringify(row.config));
 
   const openMenu = (row: McpRow) => (e: MouseEvent<HTMLButtonElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     setMenu({ row, x: rect.right - 220, y: rect.bottom + 4 });
   };
 
-  const menuItems = (row: McpRow): MenuEntry[] => [
-    { id: 'view', label: t('mcp.details'), icon: IconInfo, onSelect: () => setDetail(row) },
-    { id: 'note', label: row.entry ? t('mcp.editNote') : t('mcp.addNote'), icon: IconEdit, onSelect: () => setNote({ row }) },
-    { id: 'install', label: t('mcp.installTo'), icon: IconRestore, onSelect: () => setInstall({ row }) },
-    'separator',
-    ...row.places.map((place) => ({
-      id: `remove:${place.machine.id ?? ''}:${place.agentId}`,
-      label: t('mcp.removeFrom', `${place.machine.label} · ${place.machine.agents.find((a) => a.id === place.agentId)?.label ?? place.agentId}`),
-      icon: IconTrash,
-      danger: true,
-      onSelect: () => setRemoving({ row, place }),
-    })),
-    ...(row.entry
-      ? [
-          'separator' as MenuEntry,
-          {
-            id: 'unregister',
-            label: t('mcp.unregister'),
-            icon: IconTrash,
-            danger: true,
-            onSelect: () => setDeleting({ row }),
-          } as MenuEntry,
-        ]
-      : []),
-    'separator',
-    {
-      id: 'copy',
-      label: t('mcp.copyConfig'),
-      icon: IconCopy,
-      disabled: row.config === null,
-      onSelect: () => {
-        if (row.config) void copyText(JSON.stringify({ mcpServers: { [row.name]: row.config } }, null, 2));
+  const menuItems = (row: McpRow): MenuEntry[] => {
+    const removable = row.places
+      .filter((place) => place.writable)
+      .map((place) => ({
+        id: `remove:${place.machine.id ?? ''}:${place.agentId}`,
+        label: t('mcp.removeFrom', `${place.machine.label} · ${place.machine.agents.find((a) => a.id === place.agentId)?.label ?? place.agentId}`),
+        icon: IconTrash,
+        danger: true,
+        onSelect: () => setRemoving({ row, place }),
+      }));
+    return [
+      { id: 'view', label: t('mcp.details'), icon: IconInfo, onSelect: () => setDetail(row) },
+      { id: 'note', label: row.entry ? t('mcp.editNote') : t('mcp.addNote'), icon: IconEdit, onSelect: () => setNote({ row }) },
+      { id: 'install', label: t('mcp.installTo'), icon: IconRestore, disabled: row.config === null, onSelect: () => setInstall({ row }) },
+      ...(removable.length ? (['separator', ...removable] as MenuEntry[]) : []),
+      ...(row.entry
+        ? [
+            'separator' as MenuEntry,
+            {
+              id: 'unregister',
+              label: t('mcp.unregister'),
+              icon: IconTrash,
+              danger: true,
+              onSelect: () => setDeleting({ row }),
+            } as MenuEntry,
+          ]
+        : []),
+      'separator',
+      {
+        id: 'copy',
+        label: t('mcp.copyConfig'),
+        icon: IconCopy,
+        disabled: row.config === null,
+        onSelect: () => {
+          if (row.config) void copyText(JSON.stringify({ mcpServers: { [row.name]: row.config } }, null, 2));
+        },
       },
-    },
-  ];
+    ];
+  };
 
   return (
     <div className="skills-page mcp-page">
@@ -360,8 +376,8 @@ export function McpPage({ api, token, hostId, hosts, agents, onError }: Props) {
                       {row.entry?.server && <span className="mcp-badge" title={t('mcp.registeredHint')}>{t('mcp.registered')}</span>}
                       {differs(row) && <span className="skills-differs" title={t('mcp.differsHint')}>{t('mcp.differs')}</span>}
                     </span>
-                    {(row.entry?.description || configSummary(row.config ?? {})) && (
-                      <span className="skills-desc">{row.entry?.description || configSummary(row.config ?? {})}</span>
+                    {(row.entry?.description || configSummary(row.config ?? row.places[0]?.server.config ?? {}, !row.config && Boolean(row.places[0]?.server.readOnly))) && (
+                      <span className="skills-desc">{row.entry?.description || configSummary(row.config ?? row.places[0]?.server.config ?? {}, !row.config && Boolean(row.places[0]?.server.readOnly))}</span>
                     )}
                     <span className="skills-meta">
                       {row.places.length
@@ -476,7 +492,7 @@ function McpDetail({ row, onClose, onNote }: { row: McpRow; onClose: () => void;
           {row.entry?.businessLine ? <span className="mcp-line on static">{row.entry.businessLine}</span> : <span className="mcp-detail-muted">{t('mcp.noLine')}</span>}
           {row.entry?.description ? <span className="mcp-detail-desc">{row.entry.description}</span> : <button className="mcp-detail-note" onClick={onNote}>{t('mcp.describe')}</button>}
         </p>
-        <ConfigLines config={row.config} />
+        <ConfigLines config={row.config ?? row.places[0]?.server.config ?? null} />
         <div className="mcp-places">
           <div className="skill-sync-label">{t('mcp.where')}</div>
           {row.places.length === 0 && <p className="panel-empty">{t('mcp.notInstalledDot')}</p>}
@@ -635,6 +651,7 @@ function McpInstall({
     if (row.entry?.server) out.push({ key: 'entry', label: t('mcp.registeredConfig'), note: configSummary(row.entry.server), config: row.entry.server });
     const seen = new Set(out.map((s) => JSON.stringify(s.config)));
     for (const place of row.places) {
+      if (place.server.readOnly || !hasInstallableConfig(place.server.config)) continue;
       const key = JSON.stringify(place.server.config);
       if (seen.has(key)) continue;
       seen.add(key);

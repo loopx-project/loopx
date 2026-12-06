@@ -902,10 +902,18 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await manager.listModels(parts[2], url.searchParams.get('refresh') === '1'));
     }
 
+    const optionalInventoryCwd = (): string | undefined => {
+      const raw = url.searchParams.get('cwd');
+      if (!raw) return undefined;
+      const dir = resolve(raw);
+      if (!isWithinWorkdirs(dir, manager.dirs.all())) throw new HttpError(400, 'cwd is not in the allowed workdirs');
+      return dir;
+    };
+
     // Skills: what each agent instance has, where it came from, and how a copy moves between
     // agents and machines. The page drives cross-machine sync itself, through these same routes.
     if (parts[1] === 'skills' && !parts[2]) {
-      if (method === 'GET') return sendJson(res, 200, manager.skills.listing());
+      if (method === 'GET') return sendJson(res, 200, await manager.skills.listing(optionalInventoryCwd()));
       if (method === 'DELETE') {
         manager.skills.remove(url.searchParams.get('name') ?? '', url.searchParams.get('path'));
         res.writeHead(204).end();
@@ -914,7 +922,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     // GET /api/skills/detail?name=&path=: one skill and its SKILL.md, for the page to read
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'detail' && !parts[3]) {
-      return sendJson(res, 200, manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path')));
+      return sendJson(res, 200, await manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path'), optionalInventoryCwd()));
     }
     // GET /api/skills/export?name=&path=: a skill packed to carry to another machine
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'export' && !parts[3]) {
@@ -928,7 +936,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // MCP: what each agent instance's own config says, plus the one-entry writes the page asks
     // for. Cross-machine installs are driven by the page, machine by machine, like skill sync.
     // GET /api/mcp: this machine's scan
-    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, manager.mcp.listing());
+    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, await manager.mcp.listing(optionalInventoryCwd()));
     // DELETE /api/mcp?agent=&name=: take one server out of one instance's config
     if (method === 'DELETE' && parts[1] === 'mcp' && !parts[2]) {
       await manager.mcp.remove(url.searchParams.get('agent') ?? '', url.searchParams.get('name') ?? '');

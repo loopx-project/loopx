@@ -162,39 +162,46 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
   const gridStyle = { '--cols': String(Math.max(columns.length, 1)), ...(columns.length <= 1 ? { gridTemplateColumns: 'minmax(0, 1fr) 34px' } : {}) } as CSSProperties;
   const single = columns.length <= 1;
   /** Copies of this skill that are not the same everywhere: worth pointing at. */
-  const differs = (row: SkillRow): boolean => new Set(row.places.flatMap((p) => p.entry.locations.map((l) => l.digest))).size > 1;
+  const differs = (row: SkillRow): boolean =>
+    new Set(row.places.flatMap((p) => p.entry.locations.filter((l) => !l.readOnly && l.digest).map((l) => l.digest))).size > 1;
+  const hasWritableSource = (row: SkillRow): boolean =>
+    row.places.some((p) => p.entry.locations.some((l) => !l.readOnly && l.agents.length > 0));
 
   const openMenu = (row: SkillRow) => (e: MouseEvent<HTMLButtonElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     setMenu({ row, x: rect.right - 220, y: rect.bottom + 4 });
   };
 
-  const menuItems = (row: SkillRow): MenuEntry[] => [
-    { id: 'view', label: t('skills.view'), icon: IconInfo, onSelect: () => setPreview({ row, column: row.places[0].machine }) },
-    { id: 'sync', label: t('skills.syncTo'), icon: IconRestore, onSelect: () => setSync({ row }) },
-    'separator',
-    ...row.places.flatMap((p) =>
-      p.entry.locations.map((location) => ({
-        id: `remove:${p.machine.id ?? ''}:${location.path}`,
-        label:
-          p.entry.locations.length > 1
-            ? t('skills.deleteFrom', `${p.machine.label} · ${when(location.mtime)}`)
-            : t('skills.deleteFrom', p.machine.label),
-        icon: IconTrash,
-        danger: true,
-        onSelect: () => setRemoving({ row, column: p.machine, entry: p.entry, path: location.path }),
-      })),
-    ),
-    'separator',
-    {
-      id: 'copy',
-      label: t('skills.copyName'),
-      icon: IconCopy,
-      onSelect: () => {
-        void copyText(row.name);
+  const menuItems = (row: SkillRow): MenuEntry[] => {
+    const removable = row.places.flatMap((p) =>
+      p.entry.locations
+        .filter((location) => !location.readOnly)
+        .map((location) => ({
+          id: `remove:${p.machine.id ?? ''}:${location.path}`,
+          label:
+            p.entry.locations.length > 1
+              ? t('skills.deleteFrom', `${p.machine.label} · ${when(location.mtime)}`)
+              : t('skills.deleteFrom', p.machine.label),
+          icon: IconTrash,
+          danger: true,
+          onSelect: () => setRemoving({ row, column: p.machine, entry: p.entry, path: location.path }),
+        })),
+    );
+    return [
+      { id: 'view', label: t('skills.view'), icon: IconInfo, onSelect: () => setPreview({ row, column: row.places[0].machine }) },
+      ...(hasWritableSource(row) ? [{ id: 'sync', label: t('skills.syncTo'), icon: IconRestore, onSelect: () => setSync({ row }) }] : []),
+      ...(removable.length ? (['separator', ...removable] as MenuEntry[]) : []),
+      'separator',
+      {
+        id: 'copy',
+        label: t('skills.copyName'),
+        icon: IconCopy,
+        onSelect: () => {
+          void copyText(row.name);
+        },
       },
-    },
-  ];
+    ];
+  };
 
   return (
     <div className="skills-page">
@@ -250,7 +257,9 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
                 </span>
                 {row.description && <span className="skills-desc">{row.description}</span>}
                 <span className="skills-meta">
-                  {t('skills.files', row.places[0].entry.fileCount)} · {bytes(row.places[0].entry.sizeBytes)}
+                  {row.places[0].entry.readOnly && row.places[0].entry.fileCount === 0
+                    ? [t('skills.readOnly'), row.places[0].entry.source ?? row.places[0].entry.scope].filter(Boolean).join(' · ')
+                    : `${t('skills.files', row.places[0].entry.fileCount)} · ${bytes(row.places[0].entry.sizeBytes)}`}
                 </span>
               </span>
               {single && row.places[0] && (
@@ -267,7 +276,7 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
                     {place ? (
                       <span className="skill-marks" title={t('skills.installedOn', column.label)}>{marksFor(column, place.entry.agents)}</span>
                     ) : (
-                      <button type="button" className="skill-add" disabled={!column.listing} title={t('skills.syncToMachine', column.label)} onClick={() => setSync({ row })}>
+                      <button type="button" className="skill-add" disabled={!column.listing || !hasWritableSource(row)} title={t('skills.syncToMachine', column.label)} onClick={() => setSync({ row })}>
                         <IconPlus size={11} /> {t('skills.sync')}
                       </button>
                     )}
@@ -284,7 +293,7 @@ export function SkillsPage({ api, token, hostId, hosts, agents, onError }: Props
                   return (
                     <span key={column.id ?? 'local'} className="skills-mobile-machine">
                       <span className="skills-mobile-label">{column.label}</span>
-                      {place ? marksFor(column, place.entry.agents) : <button type="button" className="skill-add" disabled={!column.listing} onClick={() => setSync({ row })}><IconPlus size={11} /> {t('skills.sync')}</button>}
+                      {place ? marksFor(column, place.entry.agents) : <button type="button" className="skill-add" disabled={!column.listing || !hasWritableSource(row)} onClick={() => setSync({ row })}><IconPlus size={11} /> {t('skills.sync')}</button>}
                     </span>
                   );
                 })}
@@ -352,7 +361,9 @@ function SkillPreview({ row, column, clientFor, onClose, onError }: { row: Skill
         </div>
         {place && (
           <p className="skill-dialog-meta">
-            {column.label} · {place.entry.locations[0].path} · {t('skills.files', place.entry.fileCount)} · {bytes(place.entry.sizeBytes)} · {t('quota.updatedAt', when(place.entry.locations[0].mtime))}
+            {place.entry.locations[0].readOnly && place.entry.fileCount === 0
+              ? [column.label, place.entry.locations[0].path, t('skills.readOnly')].filter(Boolean).join(' · ')
+              : `${column.label} · ${place.entry.locations[0].path} · ${t('skills.files', place.entry.fileCount)} · ${bytes(place.entry.sizeBytes)} · ${t('quota.updatedAt', when(place.entry.locations[0].mtime))}`}
           </p>
         )}
         <div className="skill-dialog-body">
@@ -398,12 +409,12 @@ function SkillSync({
   onDone: () => void;
   onError: (e: unknown) => void;
 }) {
-  // One source per copy: the machine and the folder it sits in.
+  // One source per copy: the machine and the folder it sits in (read-only runtime skills cannot be exported).
   const sources = useMemo(
     () =>
       row.places.flatMap((p) =>
         p.entry.locations
-          .filter((l) => l.agents.length > 0)
+          .filter((l) => !l.readOnly && l.agents.length > 0)
           .map((l) => ({ machine: p.machine, entry: p.entry, place: l })),
       ),
     [row],
