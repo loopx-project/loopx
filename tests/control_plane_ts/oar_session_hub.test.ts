@@ -1848,6 +1848,63 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
     assert.equal(childEnv.val, null);
   }
 
+  // 4) Verify closeOnDisconnect on oar.prompt_stream closes only the disconnected session promptly.
+  keepAliveSock.write(`${JSON.stringify({
+    request_id: "open-disconnect-1",
+    token,
+    keep_alive: true,
+    method: "oar.open_session",
+    params: {
+      session_key: "disconnect-guard-sess",
+      runtime_id: "scripted",
+      cwd: dir,
+      permission_mode: "read_only",
+      scripted_turns: [{ delayMs: 5_000, text: "should-not-finish" }],
+    },
+  })}\n`);
+  const openedDisconnect = await waitForFrame((f) => f.request_id === "open-disconnect-1" && "ok" in f);
+  assert.equal(openedDisconnect.ok, true);
+
+  const orphanSock = createConnection({ host: info.host, port: info.port });
+  t.after(() => orphanSock.destroy());
+  await new Promise<void>((resolve, reject) => {
+    orphanSock.once("connect", resolve);
+    orphanSock.once("error", reject);
+  });
+  orphanSock.write(`${JSON.stringify({
+    request_id: "prompt-disconnect-1",
+    token,
+    keep_alive: false,
+    method: "oar.prompt_stream",
+    params: {
+      session_key: "disconnect-guard-sess",
+      input: "slow bounded turn",
+      closeOnDisconnect: true,
+    },
+  })}\n`);
+  await sleep(100);
+  orphanSock.destroy();
+
+  let remainingKeys: string[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    const reqId = `list-after-disconnect-${i}`;
+    keepAliveSock.write(`${JSON.stringify({
+      request_id: reqId,
+      token,
+      keep_alive: true,
+      method: "oar.list_sessions",
+      params: {},
+    })}\n`);
+    const listed = await waitForFrame((f) => f.request_id === reqId && "ok" in f);
+    assert.equal(listed.ok, true);
+    const sessions = ((listed.result as { sessions?: Array<{ session_key: string }> })?.sessions ?? []);
+    remainingKeys = sessions.map((s) => s.session_key);
+    if (!remainingKeys.includes("disconnect-guard-sess")) break;
+    await sleep(50);
+  }
+  assert.ok(!remainingKeys.includes("disconnect-guard-sess"), `expected disconnected session closed, got ${JSON.stringify(remainingKeys)}`);
+  assert.ok(remainingKeys.includes("stream-guard-sess"), "unrelated session must remain open");
+
   // Follow-up RPC on the same keep-alive socket parses cleanly.
   keepAliveSock.write(`${JSON.stringify({
     request_id: "shutdown-1",

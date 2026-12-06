@@ -1897,10 +1897,10 @@ def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_
 def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launch(
     tmp_path, monkeypatch, capsys, provider,
 ):
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
 
     from loopx.cli import main as cli_main
-    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace, executor
+    from loopx.control_plane.turn_driver import codex_input_trace, executor
     from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1927,19 +1927,22 @@ def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launc
     def request_with_raw_context(plan):
         return {**build_request(plan), "exploratory_context": raw_history}
 
-    original_transport = codex_cli.run_host_process
+    from loopx.hosts.oar_client import OarSessionClient
 
-    def remove_source_at_launch(*args, launch_guard, **kwargs):
+    original_guarded_turn = OarSessionClient.run_guarded_turn
+
+    def remove_source_at_launch(self, *args, launch_guard=None, **kwargs):
         @contextmanager
         def remove_before_delivery():
-            with launch_guard():
-                capture.unlink()
+            with (launch_guard() if launch_guard is not None else nullcontext()):
+                if capture.exists():
+                    capture.unlink()
                 yield
 
-        return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
+        return original_guarded_turn(self, *args, launch_guard=remove_before_delivery, **kwargs)
 
     monkeypatch.setattr(executor, "_build_staged_dispatch_request", request_with_raw_context)
-    monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
+    monkeypatch.setattr(OarSessionClient, "run_guarded_turn", remove_source_at_launch)
     prefetch = {
         "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
         "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
