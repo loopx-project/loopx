@@ -243,7 +243,9 @@ def project_saved_context_capture(
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
     try:
-        from ..control_plane.turn_driver.codex_context import codex_context_directory, prepare_codex_context
+        from ..control_plane.turn_driver.codex_context import (
+            NativePreparedSource, codex_context_directory, prepare_codex_context,
+        )
 
         if not activation["enabled"]:
             raise ValueError("context delivery is off")
@@ -299,6 +301,7 @@ def project_saved_context_capture(
                 and not include_vision_detail
                 and (args.initial_read or "sha256" in captured_decision) else None,
             hook_session=hook_session, saved_capture=True, publication_guard=publication_guard,
+            prepared_source=NativePreparedSource(prepared_claim, path) if prepared_claim is not None else None,
             include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)

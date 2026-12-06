@@ -913,7 +913,9 @@ def test_prepared_hook_refuses_a_replaced_ready_capture_without_reclaim(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
-    "same-execution", "wrong-directory-same-execution", "released-execution", "after-ready-same-execution",
+    "same-execution", "wrong-directory-same-execution", "duplicate-journal-same-execution",
+    "ssh-duplicate-journal-same-execution", "delta-duplicate-journal-same-execution",
+    "released-execution", "after-ready-same-execution",
     "after-ready-released-execution", "legacy-same-execution", "legacy-released-execution",
     "reencoded-released-execution", "legacy-marked-released-execution",
     "ssh-same-execution", "delta-only-same-execution",
@@ -1147,11 +1149,22 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                 projection = shlex.split(receipt["ready_context_command_template"].replace(
                     "<capture_sha256>", ready["capture_sha256"]))
                 assert projection[projection.index("--prepared-claim-operation-id") + 1] == original_id
-                if case == "wrong-directory-same-execution":
+                if case == "wrong-directory-same-execution" or "duplicate-journal" in case:
                     wrong = projection.copy()
-                    capture_parent = Path(wrong[wrong.index("--capture-file") + 1]).parent
-                    assert capture_parent != native
-                    wrong[wrong.index("--codex-context-dir") + 1] = str(capture_parent)
+                    other = Path(wrong[wrong.index("--capture-file") + 1]).parent
+                    duplicate = "duplicate-journal" in case
+                    if duplicate:
+                        other = tmp_path / "second-native"
+                        other.mkdir(mode=0o700)
+                        assert codex_context.codex_context_hook(str(other), event) == {}
+                        if case.startswith("delta-"):
+                            from shutil import copy2
+
+                            for name in ("session.json", "claim-source.json"):
+                                copy2(native / name, other / name)
+                        alternate_before = (other / "session.json").read_bytes()
+                    assert other != native
+                    wrong[wrong.index("--codex-context-dir") + 1] = str(other)
                     journal_before = (native / "session.json").read_bytes()
                     refused = subprocess.run(wrong, cwd=tmp_path, capture_output=True, text=True, timeout=30)
                     rejected = json.loads(refused.stdout)
@@ -1159,6 +1172,15 @@ def test_native_hook_replays_the_original_claim_after_guard_timeout(
                     assert "original native session" in rejected["reason"]
                     assert rejected["heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
                     assert (native / "session.json").read_bytes() == journal_before
+                    if duplicate:
+                        assert (other / "session.json").read_bytes() == alternate_before
+                    history_args = [word for word in shlex.split(rejected["recovery"]["command"])
+                                    if word != "--list"]
+                    history = subprocess.run([*history_args, "--select", "/heartbeat_receipt"],
+                        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+                    assert selected_context_values(json.loads(history.stdout)["content"])[
+                        "/heartbeat_receipt"]["settlement_identity"] == before["heartbeat_receipt"]["settlement_identity"]
+                    assert read("task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO)["lease"] == lease
                 release = ["task-lease", "release", "--goal-id", GOAL, "--todo-id", TODO, "--owner", AGENT,
                     "--expected-version", str(lease["version"]), "--idempotency-key", lease["idempotency_key"]]
                 replacement_args = ["task-lease", "acquire", "--goal-id", GOAL, "--todo-id", TODO,

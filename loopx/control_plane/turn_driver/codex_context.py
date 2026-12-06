@@ -31,7 +31,11 @@ from .native_context_profile import (
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
-from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
+from .codex_execution_preparation import (
+    compact_execution_preparation_request,
+    native_claim_operation_id,
+    native_preparation_workspace,
+)
 
 # Native adapter activation reuses scheduler-owned host declarations. These
 # settings are presentation opt-ins, never host authentication or authority.
@@ -1015,6 +1019,33 @@ class NativeContextPreparation:
     published_natively: bool = False
 
 
+@dataclass(frozen=True)
+class NativePreparedSource:
+    """The original claim and physical source of a ready recovery."""
+
+    claim_operation_id: str
+    capture_path: Path
+
+    def matches(self, root: Path, state: dict[str, Any], session: str, *,
+                todo_id: object, turn_id: object, capture_id: str) -> bool:
+        previous = state.get("host_execution_preparation")
+        if (not isinstance(previous, dict)
+                or previous.get("state") not in {"attempted", "ready"}
+                or previous.get("todo_id") != todo_id or previous.get("turn_instance_id") != turn_id
+                or not _original_native_claim_source(root, session, previous.get("claim_source_sha256"))
+                or native_claim_operation_id(previous) != self.claim_operation_id):
+            return False
+        ready = previous.get("ready_capture")
+        if isinstance(ready, dict):
+            ready_path = ready.get("path")
+            return (ready.get("sha256") == capture_id and isinstance(ready_path, str)
+                    and Path(ready_path).resolve() == self.capture_path
+                    and self.capture_path.is_relative_to(root))
+        # The lost-result recovery template stages the capture directly
+        # beneath the journal that reserved the original claim.
+        return self.capture_path.parent.parent == root
+
+
 def _preserve_preparation_readback(state: dict[str, Any], recovery: dict[str, Any], *, capture_sha256: str) -> None:
     """Keep only the existing claim/lease readback for this exact ready capture."""
     previous = state.get("host_execution_preparation")
@@ -1164,6 +1195,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           hook_session: str | None = None,
                           captured_file_session: str | None = None,
                           saved_capture: bool = False,
+                          prepared_source: NativePreparedSource | None = None,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
                           include_vision_detail: bool = False,
                           include_goal_acceptance_detail: bool = False,
@@ -1227,6 +1259,13 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     raise ValueError("context recovery requires the same native session and workspace")
                 if not isinstance(epoch, str) or not epoch:
                     raise ValueError("context recovery requires a native context epoch")
+                if prepared_source is not None:
+                    receipt = payload["heartbeat_receipt"]
+                    selected = payload["selected_todo"]
+                    if not prepared_source.matches(root, state, session,
+                            todo_id=selected["todo_id"], turn_id=receipt["turn_instance_id"],
+                            capture_id=capture_id):
+                        return NativeContextPreparation(payload)
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
