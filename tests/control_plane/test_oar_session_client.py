@@ -314,9 +314,15 @@ sys.stdin.readline()
 
 def test_oar_execution_engine_selection_flag() -> None:
     assert oar_execution_engine_selected({}) is True
-    assert oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "legacy"}) is False
     assert oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "oar"}) is True
     assert oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: " OAR "}) is True
+    with pytest.raises(OarHostError, match="has been removed") as legacy_exc:
+        oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "legacy"})
+    assert legacy_exc.value.code == "oar_legacy_engine_removed"
+    assert legacy_exc.value.failure_kind == "contract_rejected"
+    with pytest.raises(OarHostError, match="Unsupported") as invalid_exc:
+        oar_execution_engine_selected({OAR_EXECUTION_ENGINE_ENV: "invalid"})
+    assert invalid_exc.value.code == "oar_legacy_engine_removed"
 
 
 def test_collect_oar_runtime_readiness_reports_node_and_package() -> None:
@@ -324,7 +330,7 @@ def test_collect_oar_runtime_readiness_reports_node_and_package() -> None:
     assert snap["schema_version"] == "loopx_oar_readiness_v0"
     assert snap["minimum_node_version"] == "24.21.0"
     assert snap["oar_package_installed"] is True
-    assert snap["oar_version"] == "0.142.0"
+    assert snap["oar_version"] == "0.144.0"
     assert snap["ready"] is True
 
 

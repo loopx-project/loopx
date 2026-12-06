@@ -121,16 +121,15 @@ def test_trusted_dsh_binding_refuses_an_explicit_invalid_token_limit(token_args)
 @pytest.mark.parametrize(("limit", "ordinary", "operation"), [
     (0, False, False), (1, True, True), (32768, True, True), (32769, True, False),
 ])
-@pytest.mark.parametrize("engine", ["legacy", "oar"])
-def test_delegated_token_limit_matches_selected_transport(limit, ordinary, operation, engine):
+def test_delegated_token_limit_matches_selected_transport(limit, ordinary, operation):
     argv = ["--host=dsh", "--dsh-model=test-model", "--dsh-reasoning-effort=high",
             f"--dsh-max-tokens={limit}"]
-    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-key", "LOOPX_EXECUTION_ENGINE": engine}, "module_probe": _RUNTIME}
+    options = {"environ": {"DEEPSEEK_API_KEY": "fixture-key"}, "module_probe": _RUNTIME}
     plain = managed_executor_binding_from_host_args(argv, **options)
     native = managed_executor_binding_from_host_args(
         [*argv, "--dsh-operation-module=/fixture/native.js"], **options,
     )
-    assert plain["available"] is (None if ordinary and engine == "oar" else ordinary)
+    assert plain["available"] is (None if ordinary else False)
     assert plain["output_token_budget"]["valid"] is ordinary
     assert native["available"] is operation
     if not operation:

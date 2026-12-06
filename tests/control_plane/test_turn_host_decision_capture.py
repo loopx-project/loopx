@@ -123,8 +123,14 @@ def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider
             todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
     executable = fixture._write_fake_codex(tmp_path)
     script = executable.with_suffix(".py") if os.name == "nt" else executable
-    source = script.read_text(encoding="utf-8").replace("prompt = sys.stdin.read()", '''prompt = sys.stdin.read()
-active_sandbox = args[args.index("--sandbox") + 1]
+    source = script.read_text(encoding="utf-8").replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        '''active_sandbox = "danger-full-access"
+for entry in args:
+    if 'sandbox_mode="workspace-write"' in entry:
+        active_sandbox = "workspace-write"
+    elif 'sandbox_mode="read-only"' in entry:
+        active_sandbox = "read-only"
 request = json.loads(prompt.split("Turn request:\\n", 1)[1])
 contract = request["task_context"]
 assert request["schema_version"] == "loopx_turn_model_context_v0"
@@ -158,7 +164,8 @@ if "context_read" in request["detail_ref"]:
     assert "use recovery_command to locate the field" in prompt
 assert contract["interaction_contract"]["agent_channel"]["work_context"]
 pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
-''')
+turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)''',
+    )
     executable = write_python_host_fixture(script.with_suffix(""), source)
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
@@ -634,8 +641,8 @@ def test_typed_result_recovery_does_not_start_a_pending_goal_host(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("second_id", ["session-fixture-0001", "different-native-session"])
-def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, second_id):
+@pytest.mark.parametrize("returned_id", ["session-fixture-0001", ""])
+def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypatch, provider, returned_id):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
@@ -645,24 +652,26 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, monkeypa
         build_todo_runtime_shadow_projection(goal_id=fixture.GOAL_ID, handoff_mode="soft_claim",
             todos=summary["agent_todos"]["items"]), state_path=state, provider=provider)
     executable = fixture._write_fake_codex(tmp_path)
-    result_line = "output_path = pathlib.Path("
-    source = executable.read_text().replace(result_line,
-        f'print(json.dumps({{"type":"thread.started","thread_id":{second_id!r}}}), flush=True)\n' + result_line,
-        1)
+    source = executable.read_text().replace(
+        'thread_id = params.get("threadId") or "session-fixture-0001"',
+        f'thread_id = params.get("threadId") or {returned_id!r}',
+        1,
+    )
     executable.write_text(source)
     expected_marker = fixture._marker_value(1)
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=expected_marker, turn_instance_id="native-session-authority")
     code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
-    assert fixture._marker_matches(workspace, expected_marker)
     bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
-    if second_id == "session-fixture-0001":
+    if returned_id == "session-fixture-0001":
+        assert fixture._marker_matches(workspace, expected_marker)
         assert code == 0 and result["status"] == "committed", result
         assert len(bindings) == 1
-        assert json.loads(bindings[0].read_bytes())["session_id"] == second_id
+        assert json.loads(bindings[0].read_bytes())["session_id"] == returned_id
         assert fixture._quota_spend_count(runtime) == 1
     else:
+        assert not fixture._marker_matches(workspace, expected_marker)
         assert code == 1 and result["status"] == "failed", result
         assert result["reason"] == "codex_cli_session_identity_unconfirmed"
         assert not bindings
@@ -726,15 +735,19 @@ def test_real_host_reads_original_capture_after_source_change(
         state_path=state, provider=provider)
     executable = f._write_fake_codex(tmp_path)
     source = executable.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable)
-    source = source.replace("prompt = sys.stdin.read()", 'prompt = sys.stdin.read()\npathlib.Path("received.txt").write_text(prompt)')
+    source = source.replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("received.txt").write_text(prompt)\nturn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    )
     if first_attempt_fails:
         source = source.replace("marker = pathlib.Path(",
             'failed = pathlib.Path("failed-once")\n'
             'if not failed.exists():\n'
             '    failed.touch()\n'
-            '    print(json.dumps({"type":"thread.started","thread_id":"session-fixture-0001"}), flush=True)\n'
-            '    print("Selected model is at capacity. Please try a different model.", file=sys.stderr)\n'
-            '    raise SystemExit(9)\n'
+            '    _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "Selected model is at capacity.", "codexErrorInfo": "serverOverloaded"}}}})\n'
+            '    for _ in sys.stdin:\n'
+            '        pass\n'
+            '    raise SystemExit(0)\n'
             'marker = pathlib.Path(')
     executable.write_text(source)
     base = f._base_argv(registry=registry, runtime=runtime, workspace=workspace,
@@ -753,8 +766,11 @@ def test_real_host_reads_original_capture_after_source_change(
 
             capture_profile.setattr(decision_capture, "host_supports_capability", lambda *_args: False)
         code, result = f._run_cli([*base, "--execute"])
-    assert len(launch_plans) == 1
-    assert launch_plans[0]["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
+    assert len(launch_plans) == 2
+    assert all(
+        plan["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
+        for plan in launch_plans
+    )
     if first_attempt_fails:
         assert code == 1 and result["status"] == "failed", result
         assert f._quota_spend_count(runtime) == 0
@@ -1756,9 +1772,10 @@ def test_complete_codex_launch_shares_input_check_only_within_attempt(
     else:
         executable = _fixture_module()._write_fake_codex(tmp_path)
         executable.write_text(executable.read_text().replace(
-            "prompt = sys.stdin.read()", "prompt = sys.stdin.read()\n"
+            'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
             f"pathlib.Path({str(prompt_file)!r}).write_text(prompt)\n"
-            f"pathlib.Path({str(schema_file)!r}).write_text(pathlib.Path(args[args.index('--output-schema') + 1]).read_text())",
+            f"pathlib.Path({str(schema_file)!r}).write_text(json.dumps(turn_output_schema))\n"
+            'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
         ))
     observed = []
     original = turn_envelope.effect_runtime_projection_result

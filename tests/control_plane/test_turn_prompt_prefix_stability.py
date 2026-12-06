@@ -48,7 +48,7 @@ def _cleanup_effect_runtime_after_test():
 
 
 def _capturing_fake_codex(tmp_path: Path) -> Path:
-    """Create a disposable fake codex binary that records exact argv, stdin, and --output-schema bytes."""
+    """Create a disposable Codex app-server fixture capturing exact argv, prompt, and outputSchema bytes."""
     executable = tmp_path / "fake-codex-capture"
     source = """#!/usr/bin/env python3
 import base64
@@ -57,14 +57,113 @@ import os
 import pathlib
 import re
 import sys
+import threading
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
-schema_path = pathlib.Path(args[args.index("--output-schema") + 1])
-schema_bytes = schema_path.read_bytes()
-schema = json.loads(schema_bytes.decode("utf-8"))
-output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
 
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+
+def _sandbox_readback(cwd_val):
+    for entry in args:
+        if 'sandbox_mode="read-only"' in entry:
+            return {"type": "readOnly"}
+        if 'sandbox_mode="workspace-write"' in entry:
+            return {"type": "workspaceWrite", "writableRoots": [cwd_val]}
+        if "permissions.loopx_" in entry:
+            return {"type": "readOnly"}
+    return {"type": "dangerFullAccess"}
+
+
+thread_id = "session-prefix-0001"
+prompt = ""
+schema = {}
+turn_started = False
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        _send({"id": req_id, "result": {"userAgent": "codex-cli/0.169.1"}})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        cwd_val = params.get("cwd") or os.getcwd()
+        thread_id = params.get("threadId") or "session-prefix-0001"
+        _send({
+            "id": req_id,
+            "result": {
+                "thread": {"id": thread_id, "cwd": cwd_val, "turns": []},
+                "model": params.get("model") or "fixture-model",
+                "approvalPolicy": "never",
+                "sandbox": _sandbox_readback(cwd_val),
+            },
+        })
+    elif method == "thread/settings/update":
+        effort = params.get("reasoningEffort") or params.get("effort")
+        _send({"id": req_id, "result": {}})
+        _send({
+            "method": "thread/settings/updated",
+            "params": {"threadId": thread_id, "threadSettings": {"reasoningEffort": effort}},
+        })
+    elif method == "thread/name/set":
+        _send({"id": req_id, "result": {}})
+    elif method == "turn/start":
+        prompt = "".join(
+            part.get("text", "")
+            for part in (params.get("input") or [])
+            if isinstance(part, dict)
+        )
+        schema = params.get("outputSchema") or {}
+        _send({"id": req_id, "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        _send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({"id": req_id, "result": {}})
+
+if not turn_started:
+    raise SystemExit(0)
+
+interrupted = threading.Event()
+
+
+def _control_reader():
+    try:
+        for raw in sys.stdin:
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                ctrl = json.loads(text)
+            except Exception:
+                continue
+            if ctrl.get("method") == "turn/interrupt":
+                if ctrl.get("id") is not None:
+                    _send({"id": ctrl["id"], "result": {}})
+                interrupted.set()
+                return
+    finally:
+        interrupted.set()
+
+
+threading.Thread(target=_control_reader, daemon=True).start()
+
+schema_bytes = json.dumps(schema, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 capture_path = pathlib.Path(os.environ["FAKE_CODEX_CAPTURE_JSON"])
 capture_path.write_text(
     json.dumps(
@@ -80,8 +179,6 @@ capture_path.write_text(
 
 turn_key_match = re.search(r'"turn_key":"([^"]+)"', prompt)
 turn_key = turn_key_match.group(1) if turn_key_match else "sha256:" + "0" * 64
-print(json.dumps({"type": "thread.started", "thread_id": "session-prefix-0001"}), flush=True)
-print(json.dumps({"type": "turn.started"}), flush=True)
 
 result = {
     "schema_version": "loopx_turn_result_v0",
@@ -107,8 +204,22 @@ for field in schema.get("required", []):
     if field not in result:
         result[field] = extra.get(field, "")
 
-output_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-print(json.dumps({"type": "turn.completed"}), flush=True)
+_send({
+    "method": "item/completed",
+    "params": {
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result, ensure_ascii=False)},
+    },
+})
+_send({
+    "method": "turn/completed",
+    "params": {
+        "threadId": thread_id,
+        "turn": {"id": "turn-1", "status": "completed", "items": [], "error": None},
+    },
+})
+interrupted.wait(5)
 """
     return write_python_host_fixture(executable, source)
 

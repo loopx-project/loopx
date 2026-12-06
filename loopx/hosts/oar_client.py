@@ -1,6 +1,6 @@
 """Thin persistent Keep-Alive Python client for LoopX's TS OarSessionHost daemon.
 
-Deep fusion of LoopX x OAR (@botiverse/oar@0.142.0):
+Deep fusion of LoopX x OAR (@botiverse/oar@0.144.0):
 - Launches and reuses the standalone Node 24 ``session_host_server.ts`` daemon
   over loopback NDJSON/TCP with persistent Keep-Alive connections.
 - Supports both unary RPCs and live NDJSON streaming RPCs (``prompt_stream``)
@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from types import EllipsisType
+from types import EllipsisType, TracebackType
 import uuid
 from typing import IO, TYPE_CHECKING, Protocol, TypedDict
 import weakref
@@ -76,6 +76,7 @@ OAR_ENDED_SESSION_STATUS_CODES = frozenset({
     "exited",
 })
 OAR_EXECUTION_ENGINE_ENV = "LOOPX_EXECUTION_ENGINE"
+OAR_LEGACY_ENGINE_REMOVED_CODE = "oar_legacy_engine_removed"
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 STARTUP_WAIT_SECONDS = 15.0
 OAR_PROMPT_SOCKET_GRACE_SECONDS = 15.0
@@ -249,13 +250,40 @@ def read_public_oar_status(
     return public_oar_status_or_none(telemetry, session_key)
 
 
-def oar_execution_engine_selected(environ: dict[str, str] | None = None) -> bool:
-    """Return True unless explicitly opted out via ``LOOPX_EXECUTION_ENGINE=legacy``."""
+def legacy_execution_engine_env_error(
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a clear migration error if ``LOOPX_EXECUTION_ENGINE`` selects a retired/unsupported engine."""
     env = os.environ if environ is None else environ
-    raw = env.get(OAR_EXECUTION_ENGINE_ENV, "").strip().lower()
-    if not raw:
-        return True
-    return raw == "oar"
+    raw = env.get(OAR_EXECUTION_ENGINE_ENV, "").strip()
+    if not raw or raw.lower() == "oar":
+        return None
+    if raw.lower() == "legacy":
+        return (
+            f"{OAR_EXECUTION_ENGINE_ENV}=legacy has been removed; LoopX runs single-track on OAR. "
+            f"Unset {OAR_EXECUTION_ENGINE_ENV} or set it to 'oar'."
+        )
+    return (
+        f"Unsupported {OAR_EXECUTION_ENGINE_ENV}={raw!r}; LoopX runs single-track on OAR. "
+        f"Unset {OAR_EXECUTION_ENGINE_ENV} or set it to 'oar'."
+    )
+
+
+def ensure_oar_execution_engine(environ: Mapping[str, str] | None = None) -> None:
+    """Fail fast when a caller explicitly requests the retired legacy execution engine."""
+    message = legacy_execution_engine_env_error(environ)
+    if message is not None:
+        raise OarHostError(
+            OAR_LEGACY_ENGINE_REMOVED_CODE,
+            message,
+            failure_kind="contract_rejected",
+        )
+
+
+def oar_execution_engine_selected(environ: Mapping[str, str] | None = None) -> bool:
+    """Validate ``LOOPX_EXECUTION_ENGINE`` and return True (OAR is the sole execution engine)."""
+    ensure_oar_execution_engine(environ)
+    return True
 
 
 def _repo_root() -> Path:
@@ -1373,6 +1401,7 @@ class OarSessionClient:
         self, params: dict[str, object], *, timeout: float | None = 65.0,
         client_environment: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
+        ensure_oar_execution_engine()
         if not params.get("workbenchEnvironment") and not params.get("workbench_environment"):
             params = {**params, "clientEnvironment": _client_environment(client_environment)}
         return self.call("oar.open_session", params, timeout=timeout)
@@ -1694,23 +1723,45 @@ def run_guarded_oar_turn(
         @contextmanager
         def _guarded_dispatch() -> Iterator[None]:
             nonlocal dispatch_state
-            with launch_guard() if launch_guard is not None else nullcontext():
+            guard_cm = launch_guard() if launch_guard is not None else nullcontext()
+            try:
+                guard_cm.__enter__()
+            except BaseException:
+                with state_lock:
+                    dispatch_state = "aborted_before_send"
+                raise
+            exc_info: tuple[type[BaseException] | None, BaseException | None, TracebackType | None] = (
+                None,
+                None,
+                None,
+            )
+            try:
                 with state_lock:
                     if admission_error:
                         dispatch_state = "aborted_before_send"
                         raise admission_error[0]
                     dispatch_state = "sending"
-                try:
-                    check_running()
-                except BaseException as exc:  # noqa: BLE001
-                    with state_lock:
-                        if not admission_error:
-                            admission_error.append(exc)
-                        dispatch_state = "aborted_before_send"
-                    raise
+                # When an owning launch_guard is supplied, entering it already
+                # validates Goal admission while holding the non-reentrant
+                # registry lock; calling check_running() inside that fence
+                # self-deadlocks on the same file lock.
+                if launch_guard is None:
+                    try:
+                        check_running()
+                    except BaseException as exc:  # noqa: BLE001
+                        with state_lock:
+                            if not admission_error:
+                                admission_error.append(exc)
+                            dispatch_state = "aborted_before_send"
+                        raise
                 yield
                 with state_lock:
                     dispatch_state = "sent"
+            except BaseException:
+                exc_info = sys.exc_info()
+                raise
+            finally:
+                guard_cm.__exit__(*exc_info)
 
         effective_launch_guard = _guarded_dispatch
 
@@ -1772,6 +1823,7 @@ _DEFAULT_CLIENT: OarSessionClient | None = None
 
 def default_oar_client() -> OarSessionClient:
     """Return the process-wide persistent Keep-Alive OAR client."""
+    ensure_oar_execution_engine()
     global _DEFAULT_CLIENT
     with _DEFAULT_CLIENT_LOCK:
         if _DEFAULT_CLIENT is None:
@@ -1789,11 +1841,12 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
             oar_version = str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "") or None
         except (OSError, json.JSONDecodeError):
             oar_version = None
-    ready = probe.ready and oar_version is not None
-    return {
+    legacy_error = legacy_execution_engine_env_error()
+    ready = probe.ready and oar_version is not None and legacy_error is None
+    result: dict[str, object] = {
         "schema_version": "loopx_oar_readiness_v0",
         "ready": ready,
-        "engine_selected": oar_execution_engine_selected(),
+        "engine_selected": True,
         "node_status": probe.status,
         "detected_node_version": probe.version,
         "minimum_node_version": OAR_MIN_NODE_TEXT,
@@ -1803,3 +1856,6 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
             "windows_job_object" if os.name == "nt" else "posix_process_group"
         ),
     }
+    if legacy_error is not None:
+        result["legacy_engine_error"] = legacy_error
+    return result
