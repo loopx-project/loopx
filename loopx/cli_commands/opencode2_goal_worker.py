@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import hashlib
+import hmac
 import json
 import os
+import secrets
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
-from pathlib import Path
+from collections import deque
 from collections.abc import Callable, Iterable
+from contextlib import chdir, nullcontext
+from pathlib import Path
+from typing import Any, Self
 
 from ..control_plane.runtime.node_probe import (
     OAR_MIN_NODE_TEXT,
@@ -31,6 +36,256 @@ PrintPayload = Callable[
 
 _WORKER_LOG_TAIL_LINES = 120
 _INTERRUPT_TERMINATE_TIMEOUT_SECONDS = 5.0
+_MAX_QUOTA_BRIDGE_LINE_BYTES = 1 * 1024 * 1024
+_QUOTA_EVAL_LOCK = threading.Lock()
+
+QuotaEvaluator = Callable[..., dict[str, object]]
+
+
+def evaluate_goal_quota_in_process(
+    *,
+    goal_id: str,
+    directory: str | None = None,
+    agent_id: str | None = None,
+    registry_path: str | None = None,
+    available_capabilities: Iterable[str] = (),
+) -> dict[str, object]:
+    """Evaluate `quota should-run` in-process using LoopX's authoritative CLI owner.
+
+    Avoids spawning a cold Python `loopx` subprocess on every OAR Goal Worker cycle
+    while preserving 100% single-owner parity (turn-start hooks, Lark inbox, replan
+    obligations, validated closure completeness, rollout logs, and host-poll receipts).
+    """
+    from ..cli_commands.quota import handle_quota_command
+    from ..cli_rollout import append_cli_rollout_event
+    from ..cli_runtime import _build_selected_parser, resolve_cli_registry
+
+    quota_argv: list[str] = ["--format", "json"]
+    if registry_path:
+        quota_argv += ["--registry", registry_path]
+    quota_argv += [
+        "quota",
+        "should-run",
+        "--goal-id",
+        goal_id,
+        "--runtime-profile",
+        "generic_cli",
+        "--include-detail",
+        "scheduler",
+        "--record-host-poll",
+    ]
+    if agent_id:
+        quota_argv += ["--agent-id", agent_id]
+    for capability in available_capabilities:
+        if capability:
+            quota_argv += ["--available-capability", capability]
+
+    # Match the CLI subprocess cwd and propagate missing/inaccessible worktrees.
+    with _QUOTA_EVAL_LOCK, chdir(directory) if directory else nullcontext():
+        parsed_args = _build_selected_parser("quota").parse_args(quota_argv)
+        resolved_registry, _ = resolve_cli_registry(parsed_args, quota_argv)
+        captured: dict[str, object] = {}
+
+        def _capture_payload(
+            payload: dict[str, object], *_rest: object
+        ) -> None:
+            captured.clear()
+            captured.update(payload)
+
+        handle_quota_command(
+            parsed_args,
+            registry_path=resolved_registry,
+            runtime_root_arg=getattr(parsed_args, "runtime_root", None),
+            print_payload=_capture_payload,
+            append_cli_rollout_event=append_cli_rollout_event,
+        )
+        if not captured:
+            raise RuntimeError("in-process quota should-run produced no payload")
+        return captured
+
+
+class _GoalQuotaLoopbackServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        expected_goal_id: str,
+        token: str,
+        evaluator: QuotaEvaluator,
+    ) -> None:
+        self.expected_goal_id = expected_goal_id
+        self.token = token
+        self.evaluator = evaluator
+        super().__init__(("127.0.0.1", 0), _GoalQuotaLoopbackHandler)
+
+
+class _GoalQuotaLoopbackHandler(socketserver.StreamRequestHandler):
+    server: _GoalQuotaLoopbackServer
+
+    def handle(self) -> None:
+        while True:
+            raw_line = self.rfile.readline(_MAX_QUOTA_BRIDGE_LINE_BYTES + 1)
+            if not raw_line:
+                return
+            if len(raw_line) > _MAX_QUOTA_BRIDGE_LINE_BYTES:
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": None,
+                        "error": {
+                            "code": "request_too_large",
+                            "message": "quota bridge request exceeded byte limit",
+                        },
+                    }
+                )
+                return
+            try:
+                parsed: Any = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": None,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "quota bridge request must be valid JSON",
+                        },
+                    }
+                )
+                return
+            if not isinstance(parsed, dict):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": None,
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "quota bridge request must be a JSON object",
+                        },
+                    }
+                )
+                return
+            request_id = parsed.get("request_id")
+            token = parsed.get("token")
+            if not isinstance(token, str) or not hmac.compare_digest(
+                token, self.server.token
+            ):
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "unauthorized",
+                            "message": "invalid quota bridge token",
+                        },
+                    }
+                )
+                return
+            goal_id = parsed.get("goal_id")
+            if not isinstance(goal_id, str) or goal_id != self.server.expected_goal_id:
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "goal_scope_mismatch",
+                            "message": "quota bridge request goal_id does not match worker scope",
+                        },
+                    }
+                )
+                if parsed.get("keep_alive") is not True:
+                    return
+                continue
+            directory = parsed.get("directory")
+            agent_id = parsed.get("agent_id")
+            registry_path = parsed.get("registry_path")
+            raw_caps = parsed.get("available_capabilities")
+            capabilities = (
+                [cap for cap in raw_caps if isinstance(cap, str) and cap.strip()]
+                if isinstance(raw_caps, list)
+                else []
+            )
+            try:
+                decision = self.server.evaluator(
+                    goal_id=goal_id,
+                    directory=directory if isinstance(directory, str) and directory.strip() else None,
+                    agent_id=agent_id if isinstance(agent_id, str) and agent_id.strip() else None,
+                    registry_path=(
+                        registry_path
+                        if isinstance(registry_path, str) and registry_path.strip()
+                        else None
+                    ),
+                    available_capabilities=capabilities,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate evaluator error to wire reply
+                self._write_frame(
+                    {
+                        "ok": False,
+                        "request_id": request_id,
+                        "error": {
+                            "code": "quota_evaluation_failed",
+                            "message": str(exc)[:300] or type(exc).__name__,
+                        },
+                    }
+                )
+            else:
+                self._write_frame(
+                    {
+                        "ok": True,
+                        "request_id": request_id,
+                        "decision": decision,
+                    }
+                )
+            if parsed.get("keep_alive") is not True:
+                return
+
+    def _write_frame(self, frame: dict[str, object]) -> None:
+        encoded = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
+        self.wfile.write(encoded)
+        self.wfile.flush()
+
+
+class _GoalQuotaLoopbackBridge:
+    """Scoped, authenticated loopback NDJSON bridge serving in-process quota decisions."""
+
+    def __init__(
+        self,
+        *,
+        expected_goal_id: str,
+        evaluator: QuotaEvaluator | None = None,
+    ) -> None:
+        self.token = secrets.token_hex(24)
+        self._server = _GoalQuotaLoopbackServer(
+            expected_goal_id=expected_goal_id,
+            token=self.token,
+            evaluator=evaluate_goal_quota_in_process if evaluator is None else evaluator,
+        )
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            daemon=True,
+        )
+
+    def __enter__(self) -> Self:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def env_overlay(self) -> dict[str, str]:
+        return {
+            "LOOPX_OAR_QUOTA_BRIDGE_HOST": "127.0.0.1",
+            "LOOPX_OAR_QUOTA_BRIDGE_PORT": str(self.port),
+            "LOOPX_OAR_QUOTA_BRIDGE_TOKEN": self.token,
+        }
 
 
 def _private_worker_scope() -> str:
@@ -255,59 +510,73 @@ def handle_opencode2_goal_worker_command(
 
     from ..extensions.process_runtime import no_console_creationflags
 
-    try:
-        process = subprocess.Popen(
-            node_args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=no_console_creationflags(),
-        )
-    except FileNotFoundError:
-        payload = {
-            "ok": False,
-            "schema_version": "loopx_opencode2_worker_error_v0",
-            "error_kind": "node_unavailable",
-            "reason": "node is required to run the OpenCode 2 goal worker.",
-        }
-        print_payload(payload, args.format, _render_worker_markdown)
-        return 1
-
-    tail_lines: deque[str] = deque(maxlen=_WORKER_LOG_TAIL_LINES)
-
-    def _drain(stream: Iterable[str] | None) -> None:
-        if stream is None:
-            return
-        for line in stream:
-            print(line, end="", file=sys.stderr, flush=True)
-            tail_lines.append(line.rstrip("\r\n"))
-
-    stderr_thread = threading.Thread(
-        target=_drain, args=(process.stderr,), daemon=True
+    # Respect an explicit LOOPX_BIN override (used by custom launchers and tests);
+    # otherwise serve authoritative quota decisions in-process over loopback so
+    # goal_worker.ts never spawns a cold Python CLI subprocess per cycle.
+    use_quota_bridge = engine == "oar" and not os.environ.get("LOOPX_BIN", "").strip()
+    bridge_context = (
+        _GoalQuotaLoopbackBridge(expected_goal_id=args.goal_id)
+        if use_quota_bridge
+        else nullcontext(None)
     )
-    stderr_thread.start()
-    try:
-        stdout, _ = process.communicate()
-    except KeyboardInterrupt:
-        process.terminate()
-        try:
-            process.wait(timeout=_INTERRUPT_TERMINATE_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        stderr_thread.join(timeout=1)
-        interrupt_payload: dict[str, object] = {
-            "ok": False,
-            "schema_version": "loopx_opencode2_worker_result_v0",
-            "operation": "opencode2_goal_worker",
-            "exit_code": 130,
-            "reason": "interrupted by the operator",
+    with bridge_context as quota_bridge:
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "creationflags": no_console_creationflags(),
         }
-        print_payload(interrupt_payload, args.format, _render_worker_markdown)
-        return 130
-    stderr_thread.join(timeout=5)
+        if quota_bridge is not None:
+            child_env = os.environ.copy()
+            child_env.update(quota_bridge.env_overlay())
+            popen_kwargs["env"] = child_env
+        try:
+            process = subprocess.Popen(node_args, **popen_kwargs)  # type: ignore[call-overload]
+        except FileNotFoundError:
+            payload = {
+                "ok": False,
+                "schema_version": "loopx_opencode2_worker_error_v0",
+                "error_kind": "node_unavailable",
+                "reason": "node is required to run the OpenCode 2 goal worker.",
+            }
+            print_payload(payload, args.format, _render_worker_markdown)
+            return 1
+
+        tail_lines: deque[str] = deque(maxlen=_WORKER_LOG_TAIL_LINES)
+
+        def _drain(stream: Iterable[str] | None) -> None:
+            if stream is None:
+                return
+            for line in stream:
+                print(line, end="", file=sys.stderr, flush=True)
+                tail_lines.append(line.rstrip("\r\n"))
+
+        stderr_thread = threading.Thread(
+            target=_drain, args=(process.stderr,), daemon=True
+        )
+        stderr_thread.start()
+        try:
+            stdout, _ = process.communicate()
+        except KeyboardInterrupt:
+            process.terminate()
+            try:
+                process.wait(timeout=_INTERRUPT_TERMINATE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            stderr_thread.join(timeout=1)
+            interrupt_payload: dict[str, object] = {
+                "ok": False,
+                "schema_version": "loopx_opencode2_worker_result_v0",
+                "operation": "opencode2_goal_worker",
+                "exit_code": 130,
+                "reason": "interrupted by the operator",
+            }
+            print_payload(interrupt_payload, args.format, _render_worker_markdown)
+            return 130
+        stderr_thread.join(timeout=5)
     worker_log_tail = "\n".join(tail_lines)
     stdout_text = (stdout or "").strip()
     try:

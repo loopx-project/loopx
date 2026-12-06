@@ -380,7 +380,17 @@ export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app:
   return env;
 }
 
-async function builtEntry(app: string): Promise<string> {
+function coreOarLaunchEnvironment(sourceRoot: string, hostEnv: NodeJS.ProcessEnv) {
+  return {
+    LOOPX_WORKBENCH_OAR_CORE_ROOT: sourceRoot,
+    LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: join(sourceRoot, 'loopx/control_plane/oar/session_host_server.ts'),
+    LOOPX_WORKBENCH_OAR_CORE_ENV: JSON.stringify(hostEnv),
+  };
+}
+
+async function builtEntry(app: string, sourceRoot: string, hostEnv: NodeJS.ProcessEnv = {}): Promise<string> {
+  if (!isAbsolute(sourceRoot))
+    throw new Error('Managed Workbench requires the Core source location from the loopx workbench CLI.');
   const entry = join(app, 'packages/daemon/dist/index.js');
   const rebuild = `Workbench build is missing or predates shared Core OAR support. Run npm ci && npm run build in ${app}, then retry.`;
   if (!existsSync(entry) || !existsSync(join(app, 'packages/daemon/dist/workbench-lifecycle.js')) || !existsSync(join(app, 'packages/web/dist/index.html')))
@@ -389,9 +399,11 @@ async function builtEntry(app: string): Promise<string> {
     throw new Error(`Workbench dependencies are missing. Run npm ci && npm run build in ${app}.`);
   // This module was built by older releases too. An obsolete rebuild can
   // leave newer adapter files in dist even when the running daemon ignores them.
-  const lifecycle = await import(pathToFileURL(join(app, 'packages/daemon/dist/workbench-lifecycle.js')).href)
+  // The older Python bridge exports the same function but rejects the Node host configuration.
+  const owner = await import(pathToFileURL(join(app, 'packages/daemon/dist/workbench-lifecycle.js')).href)
+    .then(lifecycle => lifecycle.configuredOarSessionOwner(coreOarLaunchEnvironment(sourceRoot, hostEnv)))
     .catch(() => undefined);
-  if (typeof lifecycle?.configuredOarSessionOwner !== 'function') throw new Error(rebuild);
+  if (owner !== 'core') throw new Error(rebuild);
   return entry;
 }
 
@@ -409,7 +421,8 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
   const { app } = appDirectory(options, saved);
-  const entry = await builtEntry(app);
+  const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
+  const entry = await builtEntry(app, options.sourceRoot, oarHostEnv);
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
   if (!existsSync(envFile)) {
     if (!initialize || options.envFile) throw new Error('The selected Workbench environment file does not exist.');
@@ -421,15 +434,14 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOPX_WORKBENCH_PORT || config.LOOCHAT_PORT || 8796);
   if (!Number.isInteger(port) || port < 1 || port > 65534) throw new Error('Port must be between 1 and 65534 (preview uses the next port).');
   const env = launchEnvironment(config, state, app);
-  if (!options.pythonExecutable || !isAbsolute(options.pythonExecutable) || !isAbsolute(options.sourceRoot))
-    throw new Error('Managed Workbench requires the Core interpreter and source location from the loopx workbench CLI.');
-  const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
+  delete env.LOOPX_WORKBENCH_OAR_CORE_PYTHON;
+  delete env.LOOPX_WORKBENCH_OAR_CORE_ENTRY;
+  delete env.LOOCHAT_OAR_CORE_ROOT;
+  delete env.LOOCHAT_OAR_CORE_HOST_ENTRY;
   delete env.LOOCHAT_OAR_CORE_PYTHON;
   delete env.LOOCHAT_OAR_CORE_ENTRY;
   delete env.LOOCHAT_OAR_CORE_ENV;
-  env.LOOPX_WORKBENCH_OAR_CORE_PYTHON = options.pythonExecutable;
-  env.LOOPX_WORKBENCH_OAR_CORE_ENTRY = join(options.sourceRoot, 'loopx/hosts/workbench_oar.py');
-  env.LOOPX_WORKBENCH_OAR_CORE_ENV = JSON.stringify(oarHostEnv);
+  Object.assign(env, coreOarLaunchEnvironment(options.sourceRoot, oarHostEnv));
   const registry = options.registry || saved.registry;
   const defaultRegistry = options.defaultRegistry || saved.defaultRegistry;
   const workdirs = options.workdirs?.length ? options.workdirs : saved.workdirs;
@@ -617,7 +629,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
   const savedPath = join(state, 'launch.json');
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as SavedLaunch : {};
   const { app, appDirPinned } = appDirectory(options, saved);
-  const entry = await builtEntry(app);
+  const entry = await builtEntry(app, options.sourceRoot, oarHostEnvironment(options.oarHostEnv ?? process.env));
   // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const lock = join(state, 'lifecycle.lock');

@@ -283,12 +283,19 @@ def load_loopx_turn_plan_from_journal(
     turn_key: str,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
+    plan, _ = load_loopx_turn_resume_source(
+        runtime_root, goal_id=goal_id, turn_key=turn_key, agent_id=agent_id, prepare_execution=False,
+    )
+    return plan
+
+
+def load_loopx_turn_resume_source(
+    runtime_root: Path, *, goal_id: str, turn_key: str, agent_id: str | None, prepare_execution: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     with effect_runtime_request_scope():
         return _load_loopx_turn_plan_from_journal_in_scope(
-            runtime_root,
-            goal_id=goal_id,
-            turn_key=turn_key,
-            agent_id=agent_id,
+            runtime_root, goal_id=goal_id, turn_key=turn_key,
+            agent_id=agent_id, prepare_execution=prepare_execution,
         )
 
 
@@ -297,8 +304,9 @@ def _load_loopx_turn_plan_from_journal_in_scope(
     *,
     goal_id: str,
     turn_key: str,
-    agent_id: str | None = None,
-) -> dict[str, Any]:
+    agent_id: str | None,
+    prepare_execution: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     path = turn_journal_path(runtime_root, goal_id=goal_id, turn_key=turn_key)
     journal = load_turn_journal(path)
     if journal is None:
@@ -311,17 +319,24 @@ def _load_loopx_turn_plan_from_journal_in_scope(
     )
     if transaction.get("turn_key") != turn_key or journal.get("turn_key") != turn_key:
         raise ValueError("LoopX Turn resume journal has mismatched turn lineage")
-    from ..quota.turn_envelope import read_recorded_turn_plan_lineage
+    from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION, read_recorded_turn_plan_lineage
 
     try:
-        identity = read_recorded_turn_plan_lineage(plan)
+        identity = read_recorded_turn_plan_lineage(
+            plan, execution_goal_id=goal_id if prepare_execution else None, agent_id=agent_id,
+        )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from exc
     if identity.get("goal_id") != goal_id or journal.get("goal_id") != goal_id:
         raise ValueError("LoopX Turn resume journal belongs to another goal")
     if agent_id is not None and identity.get("agent_id") != agent_id:
         raise ValueError("LoopX Turn resume journal belongs to another agent")
-    return dict(plan)
+    context = identity.get("execution_context")
+    if prepare_execution and plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        if not isinstance(context, dict) or (context.get("sha256") is not None and not isinstance(context["sha256"], str)):
+            raise RuntimeError("Recorded Turn execution context is invalid")
+        return dict(plan), context
+    return dict(plan), None
 
 
 def find_loopx_turn_key_by_settlement_identity(

@@ -597,6 +597,7 @@ protocols, while live correction, remote exactly-once, takeover, observer
 quality and intervention retain their dedicated RFC owners.
 
 - **Cross-machine release invariant consolidation:** Executable release checks across File and SQLite backends (`tests/control_plane/test_verify_tree_release_invariants.py`) are consolidated alongside existing Lean 4 proofs (`regression/`) and bounded host-lease/turn-recovery models (`tests/models/`); see [the VerifyTree consolidation checkpoint ledger](ledger/verify-tree-v0/2026-12-05-v2-4-2-consolidation-checkpoint.md) for exact baselines and retained M2/M3 open items.
+- **Multi-agent replan liveness and execution readiness:** Presentation-budget-independent deferred-resume fairness, peer-lane isolation for unclaimed cross-peer blocked successors, the Vision ACK anti-spin vs. liveness rewrite contract, and executor plan-entitlement readiness are pinned in [the multi-agent replan liveness VerifyTree checkpoint](ledger/verify-tree-v0/2026-12-06-multi-agent-replan-liveness-verify-tree.md) and enforced on real File + SQLite backends in `tests/control_plane/test_verify_tree_release_invariants.py`.
 
 ## 12. Open decisions
 

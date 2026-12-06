@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ...hosts.oar_client import oar_execution_engine_selected
+from ...hosts.oar_client import ensure_oar_execution_engine
 from ...hosts.dsh_capabilities import DSH_HOST_CAPABILITIES
 from ...hosts.dsh_executor import (
     DEFAULT_DSH_OUTPUT_TOKEN_LIMIT as DEFAULT_DSH_OUTPUT_TOKEN_LIMIT,
@@ -427,6 +427,7 @@ def managed_executor_binding_from_options(
 ) -> dict[str, Any]:
     """Use the same host and option mapping for Turn CLI and delegation readback."""
 
+    ensure_oar_execution_engine(environ)
     profile_prefix = {MANAGED_HOST: "dsh", INDIVIDUAL_TURN_HOST: "codex"}.get(host)
     is_managed = host == MANAGED_HOST
     return managed_executor_binding(
@@ -441,7 +442,7 @@ def managed_executor_binding_from_options(
         codex_operation_tools=bool(option("codex_operation_tools")),
         dsh_operation_module=option("dsh_operation_module"),
         dsh_cordis=option("dsh_cordis"),
-        ordinary_dsh_uses_oar=oar_execution_engine_selected(dict(environ) if environ is not None else None),
+        ordinary_dsh_uses_oar=True,
         codex_sandbox=option("codex_sandbox") or "read-only",
     )
 

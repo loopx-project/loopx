@@ -66,8 +66,17 @@ def handle_workbench_command(args, *, print_payload, output_format, explicit_reg
         root = Path(__file__).resolve().parents[2]
         selected = getattr(args, "workbench_registry", None) or explicit_registry
         runtime_root = getattr(args, "runtime_root", None)
-        global_registry = (global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
-                           if args.workbench_action == "start" else None)
+        global_registry = None
+        if args.workbench_action == "start":
+            if runtime_root or str(selected) == "@host-global":
+                global_registry = global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
+            elif not selected:
+                try:
+                    global_registry = global_registry_path(None)
+                except ValueError:
+                    # Dual default registries exist; let workbench.ts reuse any configured
+                    # LOOCHAT_LOOPX_REGISTRY in STATE/.env instead of aborting on discovery.
+                    global_registry = None
         registry = global_registry if str(selected) == "@host-global" else selected
         request = {
             "action": args.workbench_action,

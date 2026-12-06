@@ -1125,7 +1125,8 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
     observed.write_text('{"type":"thread.started","thread_id":"session-fixture-0001"}\n')
     wake.observe(observed)
     binary.write_text(binary.read_text().replace('"validated_progress"', '"validated_completion"').replace(
-        'output_path = ', 'pathlib.Path("completed-todo.txt").write_text("complete")\noutput_path = ',
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+        'pathlib.Path("completed-todo.txt").write_text("complete")\nresult.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
     ))
     cli_route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     host_selection = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
@@ -5308,7 +5309,7 @@ def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
         return exit_code, json.loads(output.getvalue())
 
     failed_code, failed = invoke([])
-    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_capacity"
+    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_overloaded"
     journal = _turn_journal(runtime)
     witness = journal["host_recovery"]
     assert isinstance(witness, dict) and witness["native_session_sha256"]

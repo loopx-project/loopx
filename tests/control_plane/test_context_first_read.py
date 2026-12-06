@@ -22,7 +22,7 @@ from loopx.control_plane.turn_driver import codex_context
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from loopx.entrypoint import main as loopx_cli_main
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+from tests.control_plane.codex_checkpoint_fixture import selected_context_rows, selected_context_values
 from tests.managed_effect_runtime_fixture import (
     capture_disposable_effect_runtimes,
     stop_disposable_effect_runtimes,
@@ -1844,15 +1844,16 @@ def test_initial_read_uses_current_navigation_without_hiding_peer_constraints(tm
     assert capture_page_range(page, raw=Path(view["recovery"]["path"]).read_bytes(), digest=page["sha256"]) is None
 
 
-@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes"), [
-    (False, True, True, None),
-    (True, True, True, None),
-    (True, True, True, 64000),
-    (True, False, True, None),
-    (True, True, False, None),
+@pytest.mark.parametrize(("large", "ready", "known_source", "max_page_output_bytes", "historical"), [
+    (False, True, True, None, False),
+    (True, True, True, None, False),
+    (True, True, True, 64000, False),
+    (True, False, True, None, False),
+    (True, True, False, None, False),
+    (True, True, True, None, True),
 ])
 def test_native_ready_opening_bounds_suggested_outcomes(
-    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes,
+    tmp_path, monkeypatch, navigated_decision, large, ready, known_source, max_page_output_bytes, historical,
 ):
     from test_codex_context_lifecycle import deliver, setup
 
@@ -1884,6 +1885,13 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         "basis_current": False, "independently_verified": False,
         "note": "The dependency was still missing.", "evidence_refs": ["original-check"],
     }
+    if historical:
+        outcomes.extend({
+            "id": f"history-{index}", "objective": "An independent prior outcome.", "revision": 1,
+            "owner_agent_id": "other-agent", "todo_ids": [f"old-task-{index}"],
+            "sources": [{"ref": f"fixture:history-{index}", "summary": "Previous verification."}],
+            "requirements": [{"id": "past", "description": "A prior acceptance requirement."}],
+        } for index in range(5))
     short_opening = large and ready and known_source and max_page_output_bytes is None
     directory = tmp_path / "capture"
     directory.mkdir(mode=0o700)
@@ -1935,8 +1943,12 @@ def test_native_ready_opening_bounds_suggested_outcomes(
     if short_opening:
         instruction = opening["/context_details/instruction"]
         assert "This view retains complete requirements" not in instruction
+        assert "Active/suggested outcomes retain complete requirements" not in instruction
         assert "Before dependent work" in instruction
         assert "recovery.command" in instruction and "remove /id" in instruction
+        if historical:
+            assert "Historical non-selected requirements" in instruction
+            assert "unread_context_index.pointers" in instruction
         assert f"{outcomes_path}/0" in instruction and f"{outcomes_path}/1" in instruction
         selection_row = next(row for row in json.loads(opening_raw)["selections"]
             if row["pointer"] == "/context_details/instruction")
@@ -1960,8 +1972,15 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         # remain lossless. The shorter plan belongs to this native presentation.
         _, cold = read_selection(view["recovery"]["command"] + " --initial-read")
         assert cold[outcomes_path + "/0"]["requirements"] == outcomes[0]["requirements"]
-        assert "This view retains complete requirements" in cold["/context_details/instruction"]
+        if historical:
+            assert "Historical non-selected requirements" in cold["/context_details/instruction"]
+        else:
+            assert "This view retains complete requirements" in cold["/context_details/instruction"]
         source_command = opening["/context_details/command_template"]
+        if historical:
+            address = f"{outcomes_path}/{len(outcomes) - 1}/requirements"
+            _, history = read_selection(source_command.replace("<pointer>", address))
+            assert history[address] == outcomes[-1]["requirements"]
         for index, original in enumerate(outcomes[:2]):
             address = f"{outcomes_path}/{index}"
             _, evidence = read_selection(source_command.replace("<pointer>", address))
@@ -2146,6 +2165,64 @@ def test_pinned_value_pages_replay_the_resolved_paths(tmp_path, monkeypatch):
         {"pointer": "/array/0/number", "value": payload["array"][0]["number"]},
         {"pointer": "/a~1~0/0", "value": payload["a/~"]["0"]},
     ]
+
+
+def test_native_packed_selection_keeps_exact_order_values_and_original_recovery(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import (
+        read_context_read_reference, write_context_read_reference, write_decision_capture,
+        write_initial_context_read_reference,
+    )
+
+    parent = "long/~ repeated source"
+    encoded_parent = "long~1~0 repeated source"
+    nested = {f"case-{i}": f"当前事实 {i}。" * 20 for i in range(35)}
+    payload = {parent: nested, "distinct": [9007199254740993, {"space": "unchanged"}]}
+    capture = tmp_path / "decision.json"
+    digest = write_decision_capture(capture, payload)
+    selections = [
+        {"pointer": "/distinct/1/space", "path": ["distinct", 1, "space"]},
+        *[
+            {"pointer": f"/{encoded_parent}/{key}", "path": [parent, key]}
+            for key in reversed(nested)
+        ],
+        {"pointer": "/distinct/0", "path": ["distinct", 0]},
+    ]
+    legacy, flat = write_initial_context_read_reference(capture, digest, payload, selections)
+    packed, raw = write_initial_context_read_reference(
+        capture, digest, payload, selections, prefix_layout_minimum_bytes=2000,
+    )
+    assert len(raw) < len(flat)
+    document = json.loads(raw)
+    assert document["schema_version"] == "context_capture_selection_v2"
+    assert selected_context_rows(raw) == json.loads(flat)["selections"]
+
+    def page(reference: Path, offset: int = 0, **options):
+        return read_context_capture(Namespace(reference_file=str(reference), format="json",
+            offset=offset, page_bytes=2000, max_page_output_bytes=3500, **options))
+
+    for reference, expected in [(legacy, flat), (packed, raw)]:
+        result = page(reference)
+        parts = []
+        while True:
+            assert result["ok"]
+            parts.append(result["content"])
+            if result["eof"]:
+                break
+            result = page(reference, result["next_offset"])
+        assert "".join(parts).encode("utf-8") == expected
+
+    _, metadata = read_context_read_reference(str(packed))
+    layout = metadata["selection_paths"]
+    altered = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths={**layout, "schema_version": "unknown"})
+    assert "layout is unsupported" in page(altered)["reason"]
+    wrong_layout = write_context_read_reference(capture, digest, selection=metadata["selection"],
+        selection_paths=layout["paths"])
+    assert "digest changed" in page(wrong_layout)["reason"]
+    full = write_context_read_reference(capture, digest)
+    recovered = page(full, select=["/distinct/0"])
+    assert recovered["ok"] and recovered["eof"]
+    assert json.loads(recovered["content"])["selections"] == [{"pointer": "/distinct/0", "value": payload["distinct"][0]}]
 
 
 @pytest.mark.parametrize("damage", ["different_path", "wrong_key_type", "view_digest", "capture_digest"])
@@ -2376,6 +2453,67 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
     next_read = pages(navigation("continued")["first_read_command"])
     assert prefix in next_read[0]["previously_delivered_fields"]
     assert selected_context_values("".join(page["content"] for page in next_read))[prefix + "/revision"] == 2
+
+
+@pytest.mark.parametrize("work_opening", [True, False])
+def test_native_observed_opening_uses_same_pointer_layout_as_fallback(
+    tmp_path, monkeypatch, navigated_decision, work_opening,
+):
+    from test_codex_context_lifecycle import deliver, setup
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+
+    event = setup(tmp_path, monkeypatch)
+    source = navigated_decision
+    source.update(effective_action="normal_run", should_run=True, normal_delivery_allowed=True)
+    source["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    source["goal_boundary"]["stop_condition"] = "Preserve every cancellation condition. " * 220
+    work = source["interaction_contract"]["agent_channel"]["work_context"]
+    outcomes = work["sources"][0]["content"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    for outcome in outcomes[:2]:
+        outcome["requirements"][0]["description"] *= 200
+    prefix = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"
+    stable, changed = prefix + "/0", prefix + "/1"
+
+    def capture(name):
+        directory = tmp_path / name
+        directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
+            capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
+            capture_id=name, include_work_opening=work_opening, progressive_enabled=True,
+            max_page_output_bytes=8000)
+        return model_context_reference(native_context_capture_view(prepared.delivery, directory,
+            context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan,
+            include_work_opening=work_opening, max_page_output_bytes=8000))
+
+    def read(command):
+        pages = []
+        while command:
+            words = shlex.split(command)
+            page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
+                "--format", "json", *words[words.index("quota"):]]))
+            assert page["ok"], page
+            pages.append(page)
+            command = page.get("next_command")
+        return pages, selected_context_values("".join(page["content"] for page in pages))
+
+    cold, cold_facts = read(capture("cold")["first_read_command"])
+    assert cold_facts[stable] == outcomes[0] and cold_facts[changed] == outcomes[1]
+    deliver(tmp_path, event, cold)
+    outcomes[1]["requirements"][0]["description"] += " Read the newly required evidence."
+    view = capture("warm")
+    warm, facts = read(view["first_read_command"])
+    assert stable in warm[0]["previously_delivered_fields"] and stable not in facts
+    assert changed not in warm[0]["previously_delivered_fields"] and facts[changed] == outcomes[1]
+    assert facts["/goal_boundary"] == source["goal_boundary"]
+
+    _, metadata = read_context_read_reference(warm[0]["reference_file"])
+    addresses = metadata["selection_paths"]
+    assert (isinstance(addresses, dict) and addresses["schema_version"] == "context_capture_selection_v2") is work_opening
+    codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
+    restored, exact = read(view["first_read_command"])
+    assert "previously_delivered_fields" not in restored[0]
+    assert exact[stable] == outcomes[0] and exact[changed] == outcomes[1]
+    assert exact["/goal_boundary"] == source["goal_boundary"]
 
 
 @pytest.mark.parametrize("invalidate", ["compact", "resume", "partial", "task_switch", "off"])
@@ -2737,8 +2875,10 @@ def test_native_vision_authoring_reuse_after_same_turn_todo_selection(tmp_path, 
     _, explicit = read(replay, authoring)
     assert explicit == original
 @pytest.mark.parametrize("version", ["quota_settlement_plan_v1", "quota_settlement_plan_v2"])
-@pytest.mark.parametrize("transition", ["same", "changed", "wrong_binding", "unknown_version", "rebound"])
-def test_native_first_read_reuses_only_observed_writeback_precondition(
+@pytest.mark.parametrize("transition", [
+    "same", "changed", "audit_changed", "audit_closed", "wrong_binding", "unknown_version", "rebound",
+])
+def test_native_first_read_reuses_only_observed_settlement_guidance(
     tmp_path, monkeypatch, decision, version, transition,
 ):
     from test_codex_context_lifecycle import deliver, setup
@@ -2765,6 +2905,17 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     root = "/interaction_contract/cli_channel/settlement_plan"
     precondition = root + "/ordered_steps/0/precondition"
     command = root + "/ordered_steps/0/command_template"
+    audit = "/interaction_contract/cli_channel/vision_continuation_audit"
+    original_audit = {
+        "required": True,
+        "recommended_action": "Use existing Goal evidence before continuing or completing work.",
+        "required_before_closeout": ["Preserve the observed evidence and the accepted stop."],
+        "vision_gap_judge": {
+            "decision": "continue", "done": False,
+            "evidence_read_instruction": "Read the currently applicable outcome and confirm its owner. " * 22,
+        },
+    }
+    cli["vision_continuation_audit"] = deepcopy(original_audit)
 
     def capture(turn):
         identity = {"goal_id": "fixture", "agent_id": "agent", "todo_id": "todo_current",
@@ -2782,10 +2933,15 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     first = capture("first")
     page, facts = read_selection(first["first_read_command"])
     assert facts[precondition] == text and "previously_delivered_fields" not in page
+    assert facts[audit] == original_audit
     deliver(tmp_path, event, [page])
 
     if transition == "changed":
         step["precondition"] += " Await the updated external approval."
+    elif transition == "audit_changed":
+        cli["vision_continuation_audit"]["recommended_action"] = "Inspect the newly required evidence."
+    elif transition == "audit_closed":
+        cli["vision_continuation_audit"]["vision_gap_judge"].update(decision="done", done=True)
     elif transition == "unknown_version":
         plan["schema_version"] = "unknown"
     elif transition == "rebound":
@@ -2796,19 +2952,27 @@ def test_native_first_read_reuses_only_observed_writeback_precondition(
     assert facts[command] == "loopx refresh-state --turn-instance-id next"
     assert facts["/goal_boundary"] == decision["goal_boundary"]
     assert facts[root + "/identity/effect_id"] == plan["identity"]["effect_id"]
+    reused = set(page.get("previously_delivered_fields", []))
+    if transition in {"same", "audit_changed", "audit_closed"}:
+        assert precondition in reused and precondition not in facts
+    else:
+        assert precondition not in reused and facts[precondition] == step["precondition"]
+    if transition in {"same", "changed"}:
+        assert audit in reused and audit not in facts
+        assert facts[audit + "/required"] is True
+    else:
+        assert audit not in reused and facts[audit] == cli["vision_continuation_audit"]
     if transition != "same":
-        assert precondition not in page.get("previously_delivered_fields", [])
-        assert facts[precondition] == step["precondition"]
         return
 
-    assert set(page["previously_delivered_fields"]) == {goal_text, precondition}
-    assert goal_text not in facts and precondition not in facts
-    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition)
-    assert recovered[precondition] == text
+    assert reused == {goal_text, precondition, audit}
+    assert goal_text not in facts
+    _, recovered = read_selection(second["recovery"]["command"] + " --select " + precondition + " --select " + audit)
+    assert recovered[precondition] == text and recovered[audit] == original_audit
     codex_context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "PostCompact"})
     page, facts = read_selection(second["first_read_command"])
     assert "previously_delivered_fields" not in page and facts[precondition] == text
-    assert facts[goal_text] == narrative
+    assert facts[goal_text] == narrative and facts[audit] == original_audit
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("invalidation", ["compact", "journal_write"])
@@ -3167,8 +3331,8 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
             update(TODO_ID, prefix + suffix, turn)
             guard = capture(turn)
             pages, _, wire_bytes = read(guard["first_read_command"])
-            body = json.loads("".join(page["content"] for page in pages))
-            appended = next(row for row in body["selections"] if row["pointer"] == pointer)
+            rows = selected_context_rows("".join(page["content"] for page in pages))
+            appended = next(row for row in rows if row["pointer"] == pointer)
             assert appended == {"pointer": pointer, "value": suffix,
                                 "presentation": "append_to_observed_text",
                                 "prefix_bytes": len(prefix.encode("utf-8"))}

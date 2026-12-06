@@ -550,7 +550,7 @@ def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
-    output = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    output = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
     assert executable.read_text().count(output) == 1
     source = executable.read_text().replace(
         output, "pathlib.Path('validated-artifact').write_text('independent marker')\n" + output,

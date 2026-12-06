@@ -209,7 +209,7 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
 
 @pytest.mark.parametrize(
     "case_name",
-    ["missing_receipt", "non_quiescent", "command_error", "negative_savings", "prefix_mismatch"],
+    ["missing_receipt", "non_quiescent", "command_error", "missing_executable", "negative_savings", "prefix_mismatch"],
 )
 def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str,
@@ -249,6 +249,8 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
 
     def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
         obs_spawns.append(list(argv))
+        if case_name == "missing_executable":
+            argv = [str(tmp_path / "absent-observer"), *argv[1:]]
         return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
 
     monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
@@ -305,6 +307,10 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     assert "retained obligation" in res["hookSpecificOutput"]["additionalContext"]
     if case_name in {"missing_receipt", "non_quiescent", "prefix_mismatch"}:
         assert obs_spawns == [], f"pre-check must prevent obs_next_cmd execution for {case_name}"
+    if case_name == "missing_executable":
+        assert len(obs_spawns) == 1
+        assert fold_out["executed"] is False
+        assert fold_out["fallback_reason"] == "command_error"
     saved_state = codex_context._state(ctx_dir)
     assert "todo_fail_1" in saved_state["semantic_unit_anchors"]
     assert not saved_state.get("semantic_unit_folds")
@@ -1974,37 +1980,68 @@ def test_codex_cli_turn_run_once_same_session_resume_inline_vs_external(
 import json, os, pathlib, re, sys
 
 args = sys.argv[1:]
-prompt = sys.stdin.read()
-match = re.search(r'"turn_key":"([^"]+)"', prompt)
-assert match is not None
-turn_key = match.group(1)
-capture = pathlib.Path({str(capture_path)!r})
-with capture.open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps({{
-        "turn_key": turn_key,
-        "argv": args,
-        "stdin_bytes": len(prompt.encode("utf-8")),
-        "stdin": prompt,
-    }}) + "\\n")
-print(json.dumps({{"type": "thread.started", "thread_id": "session-inline-fold-0001"}}), flush=True)
-output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-result_kind = os.environ.get("FAKE_CODEX_RESULT_KIND", "validated_progress")
-is_complete = result_kind == "validated_completion"
-output_path.write_text(json.dumps({{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": result_kind,
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": "todo_fold_e2e",
-    "recommended_action": "continue next todo" if is_complete else "keep working",
-    "next_action": "continue next todo" if is_complete else "keep working",
-    "delivery_batch_scale": "implementation",
-    "delivery_outcome": "primary_goal_outcome" if is_complete else "outcome_progress",
-    "vision_unchanged_reason": "Goal acceptance remains unchanged.",
-    "summary": f"Codex fixture finished with {{result_kind}}.",
-    "work_evidence": ["artifact:codex-inline-fold"],
-    "validation_evidence": ["check:codex-inline-fold"],
-}}), encoding="utf-8")
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+
+thread_id = "session-inline-fold-0001"
+open_method = ""
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        open_method = method
+        thread_id = params.get("threadId") or "session-inline-fold-0001"
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        match = re.search(r'"turn_key":"([^"]+)"', prompt)
+        assert match is not None
+        turn_key = match.group(1)
+        capture = pathlib.Path({str(capture_path)!r})
+        recorded_argv = ["exec", "resume", thread_id] if open_method == "thread/resume" else ["exec"]
+        with capture.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({{
+                "turn_key": turn_key,
+                "argv": recorded_argv,
+                "stdin_bytes": len(prompt.encode("utf-8")),
+                "stdin": prompt,
+            }}) + "\\n")
+        result_kind = os.environ.get("FAKE_CODEX_RESULT_KIND", "validated_progress")
+        is_complete = result_kind == "validated_completion"
+        result = {{
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": result_kind,
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "todo_fold_e2e",
+            "recommended_action": "continue next todo" if is_complete else "keep working",
+            "next_action": "continue next todo" if is_complete else "keep working",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "primary_goal_outcome" if is_complete else "outcome_progress",
+            "vision_unchanged_reason": "Goal acceptance remains unchanged.",
+            "summary": f"Codex fixture finished with {{result_kind}}.",
+            "work_evidence": ["artifact:codex-inline-fold"],
+            "validation_evidence": ["check:codex-inline-fold"],
+        }}
+        _send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}}}}})
+        _send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
 ''',
     )
 

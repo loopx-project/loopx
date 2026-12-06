@@ -3358,6 +3358,7 @@ export const ja: Messages = {
   'loopx.monitors.dueNow': '期限到達',
   'loopx.monitors.unscheduled': '未スケジュール',
   'loopx.monitors.noChangeCount': '変化なし回数',
+  'loopx.monitors.runNow': '今すぐ実行',
   'loopx.monitors.summaryLine': (count: number, nextWhen: string) => `モニター ${count} 件 · 次回 ${nextWhen}`,
   'loopx.hostTurns.liveBadge': (n: number) => `${n} 件実行中`,
   'loopx.hostTurns.idleBadge': (n: number) => `${n} 件待機中`,

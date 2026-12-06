@@ -429,10 +429,11 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert telemetry["prefix_kv"]["warm"] == {"requests": 1, "uncached_prefix_kv_tokens": 200, "cached_prefix_kv_tokens": 600}
 
 
-@pytest.mark.parametrize("failure_mode", ["command_error", "timeout", "policy_violation", "passive_plugin", "reject_truncation"])
+@pytest.mark.parametrize("failure_mode", ["command_error", "launch_error", "pipe_error", "timeout", "policy_violation", "passive_plugin", "reject_truncation"])
 def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
+    cwd = tmp_path / "removed" if failure_mode == "launch_error" else tmp_path
     ctx_dir = tmp_path / "codex-ctx"
     ctx_dir.mkdir(mode=0o700)
     capture_file = tmp_path / "capture.json"
@@ -441,7 +442,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         ctx_dir,
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "context_epoch": "epoch-hook-1",
             "goal_id": "goal-a",
             "agent_id": "agent-a",
@@ -449,7 +450,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
             "recovery": {"path": str(capture_file), "sha256": capture_sha, "command": f"read {capture_file}"},
         },
     )
-    codex_context.codex_context_hook(str(ctx_dir), {"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "PreCompact"})
+    codex_context.codex_context_hook(str(ctx_dir), {"session_id": "s1", "cwd": str(cwd), "hook_event_name": "PreCompact"})
 
     fifo_path = tmp_path / "hang.fifo"
     large_file = tmp_path / "large.txt"
@@ -465,6 +466,16 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     }
     if failure_mode == "command_error":
         cfg["prefetch_command"] = ["cat", str(tmp_path / "does-not-exist.txt")]
+    elif failure_mode == "pipe_error":
+        from loopx.control_plane.turn_driver import epoch_prefetch_io as ep_mod
+
+        def unavailable_selector():
+            raise OSError("cannot observe child pipes")
+
+        monkeypatch.setattr(ep_mod, "selectors", SimpleNamespace(DefaultSelector=unavailable_selector))
+        cfg["prefetch_command"] = ["cat", str(large_file)]
+    elif failure_mode == "launch_error":
+        cfg["prefetch_command"] = ["cat", str(large_file)]
     elif failure_mode == "timeout":
         os.mkfifo(fifo_path)
         cfg["prefetch_command"] = ["cat", str(fifo_path)]
@@ -483,7 +494,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         str(ctx_dir),
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "hook_event_name": "SessionStart",
             "source": "compact",
             "epoch_prefetch": cfg,
@@ -491,6 +502,10 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
     )
     hook_out = res1["hookSpecificOutput"]
     ep = hook_out["epochPrefetch"]
+    if failure_mode == "launch_error":
+        assert ep["executed"] is False
+    elif failure_mode == "pipe_error":
+        assert ep["executed"] is True
     assert ep["operator"] == "KeepRaw"
     assert ep["status"] == "fallback_keep_raw"
     assert ep["round_trips_saved"] == 0
@@ -510,7 +525,7 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         str(ctx_dir),
         {
             "session_id": "s1",
-            "cwd": str(tmp_path),
+            "cwd": str(cwd),
             "hook_event_name": "SessionStart",
             "source": "compact",
             "epoch_prefetch": cfg,
