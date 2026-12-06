@@ -772,7 +772,12 @@ def test_shared_app_routes_messages_to_each_legacy_group(
         def reply_for_topic(args):
             if "+messages-reply" in args:
                 message_id = args[args.index("--message-id") + 1]
-                return read_group(source_chat[message_id])(args)
+                chat_id = source_chat[message_id]
+                result = read_group(chat_id)(args)
+                if "--dry-run" not in args:
+                    posted_id = json.loads(result["stdout"])["data"]["message_id"]
+                    replies["messages"][posted_id]["chat_id"] = chat_id
+                return result
             if args[3:6] == ["im", "chats", "get"]:
                 return read_group(second_message["chat_id"] if release.is_set() else first_message["chat_id"])(args)
             return reply(args)

@@ -2730,6 +2730,8 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert len(json.loads((ce_lane_dir / "raw_stdin_seen.json").read_text(encoding="utf-8"))) == 1
 
     # Confirm the exact same plan + capture + policy clears >= 3241 when gated for codex-cli!
+    # Use a fresh turn_instance_id (matching length) because reusing the already-settled
+    # generic-stdin-turn rightly routes to settled-Turn recovery instead of reopening delivery.
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     c_plan, plan_obj = _invoke_cli(
         route,
@@ -2741,7 +2743,7 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
             "--agent-id",
             "codex-fixture",
             "--turn-instance-id",
-            "generic-stdin-turn",
+            "generic-stdin-codx",
             "--host",
             "generic-cli",
             "--execution-mode",

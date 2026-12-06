@@ -406,8 +406,8 @@ def render_prompt(
         elif raw_fold.get("operator") == "KeepRaw":
             fold_instruction = (
                 f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
-                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
-                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),

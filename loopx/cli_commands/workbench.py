@@ -1,6 +1,7 @@
 """CLI transport for the optional Workbench's TypeScript lifecycle owner."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -8,6 +9,13 @@ import sys
 from pathlib import Path
 
 from ..control_plane.runtime.node_probe import node_typescript_flags, probe_oar_node
+from ..paths import global_registry_path
+
+
+def _workdir_path(value: str) -> str:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("--workdir requires a project directory")
+    return str(Path(value).expanduser().resolve())
 
 
 def register_workbench_command(subparsers, add_format) -> None:
@@ -19,6 +27,8 @@ def register_workbench_command(subparsers, add_format) -> None:
         if action == "start":
             child.add_argument("--autostart", action="store_true", help="Enable current-user login startup and failure recovery (macOS/Linux).")
             child.add_argument("--workbench-dir", help="Built apps/workbench directory (or LOOPX_WORKBENCH_DIR).")
+            child.add_argument("--workdir", action="append", type=_workdir_path, help="Allow this project directory. Repeat for multiple roots. Saved across restarts.")
+            child.add_argument("--registry", dest="workbench_registry", help="Use this local Goal registry across restarts.")
             child.add_argument("--env-file", help="Existing Workbench .env; defaults to STATE/.env.")
             child.add_argument("--port", type=int, help="HTTP port on first start (default: WORKBENCH_PORT or 8796).")
             child.add_argument("--with-core", action="store_true", help="Ensure a loopback LoopX Core is running (managed under this state dir if started here).")
@@ -48,15 +58,24 @@ def render_workbench(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def handle_workbench_command(args, *, print_payload, output_format) -> int:
+def handle_workbench_command(args, *, print_payload, output_format, explicit_registry=None) -> int:
     probe = probe_oar_node()
     if not probe.ready or not probe.executable:
         payload = {"ok": False, "error": probe.failure_message, "next_action": probe.recommended_action}
     else:
         root = Path(__file__).resolve().parents[2]
+        selected = getattr(args, "workbench_registry", None) or explicit_registry
+        runtime_root = getattr(args, "runtime_root", None)
+        global_registry = (global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
+                           if args.workbench_action == "start" else None)
+        registry = global_registry if str(selected) == "@host-global" else selected
         request = {
             "action": args.workbench_action,
             "stateDir": args.state_dir,
+            "defaultRegistry": str(global_registry) if global_registry else None,
+            "discoveryCwd": str(Path.cwd()) if args.workbench_action == "start" else None,
+            "registry": str(Path(registry).expanduser().resolve()) if registry else None,
+            "workdirs": getattr(args, "workdir", None) or [],
             "appDir": getattr(args, "workbench_dir", None),
             "envFile": getattr(args, "env_file", None),
             "port": getattr(args, "port", None),

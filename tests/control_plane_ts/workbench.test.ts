@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
@@ -428,4 +428,61 @@ test('workbench_autostart includes Linux x86_64 TypeScript V8 flags and verifies
   assert.equal(inspected.configured, true);
   await native.stop(true);
   assert.equal(native.registered(), false);
+});
+
+test('stopped launches follow the active release and retain saved external pins', async () => {
+  const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-upgrade-'));
+  const { LOOPX_WORKBENCH_DIR, LOOCHAT_HOME } = process.env;
+  delete process.env.LOOPX_WORKBENCH_DIR;
+  delete process.env.LOOCHAT_HOME;
+  const state = join(root, 'state');
+  const active = join(root, 'releases', 'new');
+  const old = join(root, 'releases', 'old');
+  const app = (release: string) => join(release, 'apps/workbench');
+  try {
+    mkdirSync(state);
+    for (const release of [active, old, join(root, 'development')]) {
+      const daemon = join(app(release), 'packages/daemon');
+      mkdirSync(join(daemon, 'dist'), { recursive: true });
+      mkdirSync(join(app(release), 'node_modules'));
+      mkdirSync(join(app(release), 'packages/web/dist'), { recursive: true });
+      writeFileSync(join(daemon, 'package.json'), '{"type":"module"}');
+      writeFileSync(join(daemon, 'dist/index.js'), '');
+      writeFileSync(join(daemon, 'dist/workbench-lifecycle.js'), 'export function configuredOarSessionOwner() {}');
+      writeFileSync(join(daemon, 'dist/config.js'), 'export const adoptLegacyEnv = () => {};');
+      writeFileSync(join(app(release), 'packages/web/dist/index.html'), '');
+    }
+    for (const release of [active, old]) writeFileSync(join(release, 'release.json'), '{}');
+    writeFileSync(join(state, '.env'), '');
+    for (const [saved, expected] of [
+      [{ appDir: app(old) }, app(active)],
+      [{ appDir: app(old), appDirPinned: false }, app(active)],
+      [{ appDir: app(old), appDirPinned: true }, app(old)],
+      [{ appDir: app(join(root, 'development')) }, app(join(root, 'development'))],
+    ] as const) {
+      writeFileSync(join(state, 'launch.json'), JSON.stringify(saved));
+      const launch = await prepareLaunch(state, { action: 'start', sourceRoot: active, pythonExecutable: '/core/bin/python' });
+      assert.equal(launch.app, realpathSync(expected));
+      assert.deepEqual(launch.coreScanRoots, []);
+    }
+    // Even when discovery supplies a real project, it is not a static Core grant.
+    const discovery = join(app(active), 'packages/daemon/dist/adapters/loopx');
+    mkdirSync(discovery, { recursive: true });
+    writeFileSync(join(discovery, 'core.js'), 'export const workbenchCandidates = async (_cli, checkout, candidates) => ({ checkout, registered: [], candidates });');
+    const selected = realpathSync(join(root, 'development'));
+    const options = { action: 'start' as const, sourceRoot: active, pythonExecutable: '/core/bin/python', appDir: app(active), discoveryCwd: selected };
+    const inferred = await prepareLaunch(state, options);
+    assert.ok(JSON.parse(inferred.env.LOOCHAT_WORKDIR_DISCOVERY!).candidates.includes(selected));
+    assert.equal(inferred.env.LOOCHAT_WORKDIRS, join(state, 'data', 'scratch'));
+    assert.deepEqual(inferred.coreScanRoots, []);
+    const explicit = await prepareLaunch(state, { ...options, workdirs: [selected] });
+    assert.deepEqual(explicit.coreScanRoots, [selected]);
+    assert.equal(explicit.env.LOOCHAT_WORKDIR_DISCOVERY, undefined);
+    writeFileSync(join(state, '.env'), 'LOOCHAT_WORKDIRS=' + selected);
+    assert.deepEqual((await prepareLaunch(state, options)).coreScanRoots, [selected]);
+  } finally {
+    if (LOOPX_WORKBENCH_DIR !== undefined) process.env.LOOPX_WORKBENCH_DIR = LOOPX_WORKBENCH_DIR;
+    if (LOOCHAT_HOME !== undefined) process.env.LOOCHAT_HOME = LOOCHAT_HOME;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

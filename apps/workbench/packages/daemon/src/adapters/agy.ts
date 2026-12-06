@@ -12,13 +12,26 @@ import { basename, dirname, join } from 'node:path';
 import { access, copyFile, cp, mkdir, readdir, rm } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { ANTIGRAVITY_ICON } from './icons.js';
-import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
+import { RpcError } from './jsonrpc.js';
+import { configDirectory, quoteArg } from './session-location.js';
+import {
+  AGY_SESSION_ID,
+  agyStoreDirs,
+  findAgyConversationDbStore,
+  findAgyTranscript,
+  getAgySession,
+  listAgySessions,
+  readAgyHistory,
+  stageAgySessionToCli,
+} from './agy-history.js';
 import { agyLiveUsage } from './session-usage.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
 import type {
   AgentSession,
+  AgentSessionSummary,
   EffortLevel,
+  HistoryTurn,
   ModelOption,
   PermissionMode,
   PlanQuota,
@@ -192,8 +205,6 @@ export async function copyDirectorySnapshot(from: string, to: string): Promise<v
   }
 }
 
-const AGY_SESSION_ID = /^[a-z0-9_-]{1,128}$/i;
-
 function replaceSameLengthBytes(buf: Buffer, pairs: Array<[Buffer, Buffer]>): Buffer {
   let out = buf;
   let copied = false;
@@ -215,19 +226,19 @@ function replaceSameLengthBytes(buf: Buffer, pairs: Array<[Buffer, Buffer]>): Bu
  * across tables (in-place byte replacement preserves protobuf wire framing for equal-length UUIDs),
  * and copies its brain directory and annotations. Cleans up partial files on failure.
  */
-export async function cloneAgySession(configDir: string, sourceId: string, targetId: string): Promise<void> {
+export async function cloneAgySession(configDir: string, sourceId: string, targetId: string, targetDir = configDir): Promise<void> {
   if (!AGY_SESSION_ID.test(sourceId) || !AGY_SESSION_ID.test(targetId)) throw new Error('invalid Antigravity conversation id');
   const sourceDb = join(configDir, 'conversations', `${sourceId}.db`);
   if (!(await access(sourceDb).then(() => true, () => false))) {
     throw new Error(`Antigravity conversation ${sourceId} was not found`);
   }
-  const targetDb = join(configDir, 'conversations', `${targetId}.db`);
+  const targetDb = join(targetDir, 'conversations', `${targetId}.db`);
   if (await access(targetDb).then(() => true, () => false)) {
     throw new Error(`Antigravity conversation ${targetId} already exists`);
   }
-  const targetBrain = join(configDir, 'brain', targetId);
-  const targetAnn = join(configDir, 'annotations', `${targetId}.pbtxt`);
-  for (const dir of ['conversations', 'brain', 'annotations']) await mkdir(join(configDir, dir), { recursive: true });
+  const targetBrain = join(targetDir, 'brain', targetId);
+  const targetAnn = join(targetDir, 'annotations', `${targetId}.pbtxt`);
+  for (const dir of ['conversations', 'brain', 'annotations']) await mkdir(join(targetDir, dir), { recursive: true });
   try {
     // Snapshot the source DB cleanly (including WAL state) without mutating the source conversation.
     const src = new DatabaseSync(sourceDb, { readOnly: true });
@@ -328,7 +339,7 @@ export class AgyAdapter extends AcpAdapter {
     effortLevels: AGY_EFFORTS,
     images: true,
     deleteSession: false,
-    history: false,
+    history: true,
     fork: true,
     forkAt: false,
     multiAccount: false,
@@ -359,10 +370,35 @@ export class AgyAdapter extends AcpAdapter {
 
   override async forkSession(agentSessionId: string, cwd: string, forkRef?: string): Promise<string> {
     if (forkRef) throw new Error('this agent can only copy a whole conversation');
-    const configDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const sourceDir = (await findAgyConversationDbStore(agyStoreDirs(this.env, cwd), agentSessionId)) ?? cliDir;
     const copyId = randomUUID();
-    await cloneAgySession(configDir, agentSessionId, copyId);
+    await cloneAgySession(sourceDir, agentSessionId, copyId, cliDir);
     return copyId;
+  }
+
+  override listSessions(): Promise<AgentSessionSummary[]> {
+    return listAgySessions(agyStoreDirs(this.env, process.cwd()));
+  }
+
+  getSession(agentSessionId: string): Promise<AgentSessionSummary | null> {
+    return getAgySession(agyStoreDirs(this.env, process.cwd()), agentSessionId);
+  }
+
+  override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
+    const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), agentSessionId, true);
+    if (found) return readAgyHistory(found.transcriptPath, found.brainDir);
+    if (await this.available()) {
+      try {
+        return await super.loadHistory(agentSessionId, cwd);
+      } catch (err) {
+        if (err instanceof RpcError && (err.code === -32601 || err.code === -32002)) {
+          throw new RpcError(`session not found: ${agentSessionId}`, -32602);
+        }
+        throw err;
+      }
+    }
+    throw new RpcError(`session not found: ${agentSessionId}`, -32602);
   }
 
   protected override liveUsage(id: string, cwd: string, emit: (sample: UsageSample) => void, onThinking?: (text: string) => void) {
@@ -524,12 +560,11 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
-    const configDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
     const safeId = agentSessionId && /^[a-z0-9_-]+$/i.test(agentSessionId) ? agentSessionId : null;
-    const sessionPath = safeId
-      ? await findSessionFile(join(configDir, 'brain', safeId, '.system_generated', 'logs'), safeId, 0, (name) => name === 'transcript.jsonl')
-      : null;
-    return { configDir, sessionPath };
+    if (!safeId) return { configDir: cliDir, sessionPath: null };
+    const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), safeId, false);
+    return { configDir: found?.storeDir ?? cliDir, sessionPath: found?.transcriptPath ?? null };
   }
 
   /**
@@ -569,11 +604,17 @@ export class AgyAdapter extends AcpAdapter {
   /** agy saves what it generates (images, among other things) in a folder of its own per conversation. */
   artifactDirs(agentSessionId: string): string[] {
     if (!/^[0-9a-f-]{8,64}$/i.test(agentSessionId)) return [];
-    const home = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd());
-    return [join(home, 'brain', agentSessionId)];
+    return agyStoreDirs(this.env, process.cwd()).map((home) => join(home, 'brain', agentSessionId));
   }
 
   override async start(opts: StartOptions): Promise<AgentSession> {
+    if (opts.resumeId && AGY_SESSION_ID.test(opts.resumeId)) {
+      const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], opts.cwd);
+      const sourceDir = await findAgyConversationDbStore(agyStoreDirs(this.env, opts.cwd), opts.resumeId);
+      if (sourceDir && sourceDir !== cliDir) {
+        await stageAgySessionToCli(sourceDir, cliDir, opts.resumeId, copyDirectorySnapshot);
+      }
+    }
     const session = await super.start({ ...opts, permissionMode: opts.permissionMode ?? this.capabilities.defaultPermissionMode });
     const prompt = session.prompt.bind(session);
     session.prompt = async (input, hooks) => {

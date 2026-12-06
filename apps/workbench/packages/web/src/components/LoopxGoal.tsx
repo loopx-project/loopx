@@ -8,6 +8,7 @@ import { IconCheck, IconHand, IconShield, LooMark } from './icons';
 import { Popover } from './Popover';
 import type { Api } from '../api';
 import type { LoopSuggestedSchedule } from '../loopx/discovery';
+import type { LaunchImage } from '../loopx/launch';
 import { cadenceLabel, type GoalPrefill } from '../loopx/starter-templates';
 import { createConfirmedGoal } from '../loopx/goal-creation';
 
@@ -61,12 +62,14 @@ interface ConfirmProps {
   prefill?: GoalPrefill;
   model: string | null;
   effort: string | null;
+  /** Pictures attached in the composer, for the Goal's first message. */
+  images?: LaunchImage[];
   onCreated: (threadId: string, scheduleError?: string) => void;
   onCancel: () => void;
 }
 
 /** All entrypoints review the same proposal; automation stays off until explicitly selected. */
-export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, onCreated, onCancel }: ConfirmProps) {
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, images, onCreated, onCancel }: ConfirmProps) {
   const [agent, setAgent] = useState(draftAgent);
   const [permission, setPermission] = useState(prefill?.initialPermission ?? draftPermission);
   const [cwd, setCwd] = useState(prefill?.initialCwd ?? draftCwd);
@@ -129,7 +132,8 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     let done;
     try {
       done = await createConfirmedGoal({ api, token, title: currentReview.preview.title,
-        apply: { proposalId: currentReview.preview.proposalId, agent, permission, model: agent === draftAgent ? model : null, effort: agent === draftAgent ? effort : null },
+        apply: { proposalId: currentReview.preview.proposalId, agent, permission, model: agent === draftAgent ? model : null, effort: agent === draftAgent ? effort : null,
+          ...(images?.length ? { images } : {}) },
         schedule: scheduled ? scheduleNow() : null });
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));

@@ -4,7 +4,7 @@ import { Api } from '../src/api';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
-import { createLoopOneClick, OneClickError } from '../src/loopx/one-click';
+import { createGoalFromComposer, createLoopOneClick, OneClickError } from '../src/loopx/one-click';
 import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, starterTemplates } from '../src/loopx/starter-templates';
 
 // Synthetic contract fixture, never a fallback for the production endpoints.
@@ -328,4 +328,65 @@ test('without a workspace nothing is created and the dialog is the way', async c
   context.mock.method(globalThis, 'fetch', async (input: unknown) => { calls.push(String(input)); throw new Error(`Unexpected URL: ${String(input)}`); });
   await assert.rejects(createLoopOneClick({ ...input, source: { row: { ...candidate, cwd: null }, cwd: null }, api: new Api('test-token'), token: 'test-token' }), new RegExp(t('loopx.goal.workspaceMissing')));
   assert.deepEqual(calls, []);
+});
+
+const composer = { agent: 'draft-agent', cwd: '/home/me/loop', permission: 'read_only' as const, objective: '把登录页的图标换成新的' };
+
+test('a Goal from the composer is reviewed and confirmed at once, with the agent, permission, directory, model and effort chosen there and no cadence; its pictures ride on the confirmation', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const pictures = [{ data: 'data:image/png;base64,AAAA', mimeType: 'image/png' }];
+  const created = await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer, model: 'model-x', effort: 'high', images: pictures });
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply'], 'no draft, no schedule, nothing else');
+  assert.deepEqual(h.calls[0].body, composer, 'the words as typed are what is reviewed');
+  assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high', images: pictures });
+  assert.equal(created.done.threadId, 'thread-test');
+  assert.equal(created.done.goalId, 'goal-test');
+  assert.equal(created.done.scheduleError, undefined);
+  assert.equal(created.attempt.schedule, null);
+  // Without pictures nothing about them is sent; without a model preference the agent's own model is used.
+  const plain = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', plain.fetch_);
+  await createGoalFromComposer({ api: plain.api, token: 'test-token', launch: composer });
+  assert.deepEqual(plain.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only' });
+});
+
+test('a send whose confirmation did not finish keeps its proposal: the next send of the same words confirms that one, so one Goal; edited words or another agent, permission or directory review anew', async context => {
+  const h = core(() => modelReply());
+  const applies: Array<Record<string, unknown>> = [];
+  const fetch_ = async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.endsWith('/launch/apply')) return h.fetch_(input as never, init);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    h.calls.push({ url, body });
+    applies.push(body);
+    // The daemon confirmed the first proposal ever; its reply was lost on the way back.
+    if (!lost) { lost = true; throw new TypeError('Failed to fetch'); }
+    return Response.json({ threadId: 'thread-test', goalId: 'goal-test', reused: true });
+  };
+  let lost = false;
+  context.mock.method(globalThis, 'fetch', fetch_);
+  const first = await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer }).catch((error: unknown) => error);
+  assert.ok(first instanceof OneClickError && first.message === 'Failed to fetch', 'the send fails');
+  assert.ok(first.attempt, 'the proposal is kept for the next send');
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply']);
+  const second = await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer, retry: first.attempt });
+  assert.equal(second.done.threadId, 'thread-test');
+  assert.equal(second.done.reused, true, 'the Goal of the first send, not a second one');
+  assert.deepEqual(h.calls.slice(2).map(call => call.url), ['/api/loopx/launch/apply'], 'no second review');
+  assert.deepEqual(applies.map(call => call.proposalId), [`proposal-${composer.objective.length}`, `proposal-${composer.objective.length}`], 'the same proposal is confirmed');
+  for (const changed of [{ ...composer, objective: 'other words' }, { ...composer, agent: 'other-agent' }, { ...composer, permission: 'workspace_auto' as const }, { ...composer, cwd: '/home/me/other' }]) {
+    applies.length = 0; h.calls.length = 0;
+    await createGoalFromComposer({ api: h.api, token: 'test-token', launch: changed, retry: first.attempt });
+    assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply'], JSON.stringify(changed));
+  }
+});
+
+test('a refused send ends the attempt: nothing is kept for the next send, and the refusal is what is said', async context => {
+  const h = core(() => modelReply(), { apply: 'denied' });
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const refused = await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer }).catch((error: unknown) => error);
+  assert.ok(refused instanceof OneClickError && refused.message === 'Apply denied');
+  assert.equal(refused.attempt, undefined, 'a refusal ends the attempt: the next send reviews anew');
+  assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply']);
 });
