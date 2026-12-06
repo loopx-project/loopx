@@ -196,6 +196,13 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     }
     skill_sources = {Path(filename) for files in skill_data_files.values() for filename in files}
     output = _stage_source(output, repository, "loopx-core", sorted(set(sources) | skill_sources))
+    # Core starts the same OAR host as the ordinary distribution. Keep staging
+    # cheap; the shared build-time helper prepares or verifies its locked bundle.
+    shutil.copyfile(repository / "packages/loopx-core/setup.py", output / "setup.py")
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(repository / name, output / name)
+    with (output / "MANIFEST.in").open("a", encoding="utf-8") as manifest:
+        manifest.write("include package.json package-lock.json\n")
     # The normal release and Core deliver the same declared host skill data.
     with (output / "pyproject.toml").open("a", encoding="utf-8") as project:
         project.write("\n[tool.setuptools.data-files]\n")

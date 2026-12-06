@@ -116,6 +116,64 @@ def api(url, path, token=None, body=None):
         return response.status, response.read()
 
 
+@pytest.mark.skipif(
+    not (APP / "packages/daemon/dist/adapters/oar.js").exists()
+    or not (ROOT / "node_modules/@botiverse/oar/package.json").exists(),
+    reason="Build Workbench and install the Core OAR dependency for the native service test",
+)
+def test_upgraded_workbench_service_creates_one_session_on_the_shared_core(workbench_tmp_path):
+    from loopx.hosts.oar_client import OarSessionClient
+
+    state = workbench_tmp_path
+    app = state / "app"
+    daemon = app / "packages/daemon"
+    dist = daemon / "dist"
+    dist.mkdir(parents=True)
+    shipped = APP / "packages/daemon/dist"
+    for name in ("adapters", "config.js", "workbench-lifecycle.js"):
+        (dist / name).symlink_to(shipped / name)
+    (app / "node_modules").symlink_to(APP / "node_modules")
+    (app / "packages/web/dist").mkdir(parents=True)
+    (app / "packages/web/dist/index.html").touch()
+    (daemon / "package.json").write_text('{"type":"module"}')
+    env_file = state / ".env"
+    env_file.write_text(f"LOOPX_OAR_HOST_DIR={state / 'wrong-account-host'}\n")
+    # Before the shared bridge, systemd and launchd registered only these three fields.
+    (state / "launch.json").write_text(json.dumps({"appDir": str(app), "envFile": str(env_file), "port": 8796}))
+
+    host_dir = state / "core-host"
+    fixture = APP / "packages/daemon/test/fixtures/fake-oar-grok.mjs"
+    inspect = (
+        "import json,sys; from pathlib import Path; from loopx.hosts.oar_client import OarSessionClient; "
+        "print(json.dumps(OarSessionClient(runtime_dir=Path(sys.argv[1])).list_sessions()))"
+    )
+    # Keep the session open while a separate Core client reads the owner's session table.
+    (dist / "index.js").write_text(
+        "import { OarAdapter } from './adapters/oar.js';\n"
+        "import { execFileSync } from 'node:child_process';\n"
+        f"const agent = new OarAdapter('grok', [{json.dumps(str(fixture))}]);\n"
+        "const session = await agent.start({cwd: process.cwd(), permissionMode: 'full_access'});\n"
+        "try {\n"
+        f"  const live = JSON.parse(execFileSync({json.dumps(sys.executable)}, "
+        f"{json.dumps(['-c', inspect, str(host_dir)])}, {{cwd: {json.dumps(str(ROOT))}}}));\n"
+        "  console.log(JSON.stringify([session.agentSessionId, live.sessions.map(s => s.native_session_id)]));\n"
+        "} finally { await session.close(); }\n"
+    )
+    try:
+        service = subprocess.run(
+            [shutil.which("node"), str(ROOT / "loopx/control_plane/runtime/workbench_service.ts"), str(state)],
+            env={**os.environ, "LOOPX_USAGE_PING": "0", "DO_NOT_TRACK": "1", "LOOPX_OAR_HOST_DIR": str(host_dir),
+                 "LOOPX_OAR_SESSIONS_DB": "", "LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR": ""},
+            cwd=state, capture_output=True, text=True, timeout=40,
+        )
+        log = (state / "daemon.log").read_text()
+        assert service.returncode == 0, service.stderr + log
+        assert json.loads(log.splitlines()[-1]) == ["public-fixture-session", ["public-fixture-session"]]
+        assert not (state / "wrong-account-host").exists()
+    finally:
+        OarSessionClient(runtime_dir=host_dir).shutdown()
+
+
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
 def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench_tmp_path):
     tmp_path = workbench_tmp_path
@@ -240,8 +298,8 @@ def test_local_agent_catalog_does_not_wait_for_project_discovery(workbench_tmp_p
     threading.Thread(target=core.serve_forever, daemon=True).start()
     token = "local-catalog-test"
     (state / ".env").write_text(
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx")}
     try:
@@ -275,8 +333,8 @@ def test_workbench_updates_discovered_projects_while_external_core_runs(workbenc
     core_url = f"http://127.0.0.1:{core_port}"
     token = "isolated-workbench-test"
     (state / ".env").write_text(
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL={core_url}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL={core_url}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
            "LOOPX_GOAL_WORKSPACES": f"{fixed},{changing}", "LOOPX_USAGE_PING": "0"}
@@ -348,16 +406,17 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
     token = "isolated-workbench-test"
     port = free_port()
     state_config = (
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     if selection != "discovered":
-        state_config += f"LOOCHAT_WORKDIRS={configured}\n"
+        state_config += f"LOOPX_WORKBENCH_WORKDIRS={configured}\n"
     (state / ".env").write_text(state_config)
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home), "WORKBENCH_STATE_DIR": str(state),
         "WORKBENCH_PRINT_LINK": "1", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
-        "LOOPX_GOAL_WORKSPACES": str(project), "LOOCHAT_WORKDIRS": str(home),
+        "LOOPX_GOAL_WORKSPACES": str(project),
+        "LOOPX_WORKBENCH_WORKDIRS": str(home), "LOOCHAT_WORKDIRS": str(home),
     }
     # A registry read can finish after the old three-second launcher delay.
     registry_probe = root / "slow-registry.py"
@@ -366,7 +425,7 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
         "Path(__file__).with_suffix('.called').touch()\ntime.sleep(4)\n"
         "print('{\"ok\":true,\"goals\":[]}')\n"
     )
-    env["LOOCHAT_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
+    env["LOOPX_WORKBENCH_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
     if selection == "launcher_env":
         env["WORKBENCH_WORKDIRS"] = str(override)
     script = ["bash", str(APP / "scripts/workbench.sh")]
@@ -404,8 +463,8 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
 def test_legacy_launcher_reports_bind_failure(workbench_tmp_path):
     state = workbench_tmp_path.resolve()
     (state / ".env").write_text(
-        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
-        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
     )
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
@@ -445,8 +504,8 @@ def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
     (daemon / "dist").mkdir()
     (daemon / "dist/index.js").write_text("throw new Error('started obsolete daemon');")
     config = (
-        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
-        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
     )
     env = {
         "HOME": str(root), "PATH": os.environ["PATH"],
@@ -489,11 +548,11 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
     token = "test-only-with-core-secret"
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     (state / ".env").write_text(
-        f"LOOCHAT_HOST=127.0.0.1\nLOOCHAT_TOKEN={token}\nCALLI_AGENTS_JSON={agents}\nLOOCHAT_AUTO_JOIN=off\n"
-        f"LOOCHAT_WORKDIRS={project}\n"
-        "LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n"
-        "LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n"
-        "LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n",
+        f"LOOPX_WORKBENCH_HOST=127.0.0.1\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\nLOOPX_WORKBENCH_AUTO_JOIN=off\n"
+        f"LOOPX_WORKBENCH_WORKDIRS={project}\n"
+        "LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n",
         encoding="utf-8",
     )
     env = {"HOME": str(home)}
@@ -510,7 +569,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         module = child_argv.index("-m")
         assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
-        # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
+        # Managed Core receives LOOPX_WORKBENCH_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
         from loopx.chat_actions import goal_workspace_ref
         proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
         proj_payload = json.loads(proj_raw.decode("utf-8"))
@@ -648,6 +707,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         code, recovered2 = cli(state, "start", "--port", str(wb_port), "--with-core", env=env)
         assert code == 0, recovered2
         assert recovered2["core"] == {"url": f"http://127.0.0.1:{managed_core_port2}", "reachable": True, "managed": True}
+        assert json.loads((state / "launch.json").read_text())["corePort"] == managed_core_port2
         code, stopped2 = cli(state, "stop", env=env)
         assert code == 0, stopped2
         assert not (state / "core.json").exists()
@@ -735,12 +795,12 @@ def test_native_autostart_recovery_and_disable(workbench_tmp_path):
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     token = 'native-test-only-secret'
     (state / '.env').write_text(
-        f'HOME={home}\nLOOCHAT_TOKEN={token}\nLOOCHAT_AGENTS_JSON={agents}\n'
-        f'LOOCHAT_WORKDIRS={tmp_path}\nLOOCHAT_HOST=127.0.0.1\n'
-        'LOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOCHAT_AUTO_JOIN=off\n'
-        'LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n'
-        'LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n'
-        'LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n', encoding='utf-8')
+        f'HOME={home}\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\n'
+        f'LOOPX_WORKBENCH_WORKDIRS={tmp_path}\nLOOPX_WORKBENCH_HOST=127.0.0.1\n'
+        'LOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n', encoding='utf-8')
     native_file = None
     try:
         # Idle detached start migrates to supervision and retains the conversation.

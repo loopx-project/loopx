@@ -243,7 +243,17 @@ export async function findTurnJournalByInstance(params: JsonObject): Promise<{ t
     agent_id: requireNonEmptyString(params.agent_id, "agent_id"),
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   };
-  const evidence = await queryTurnJournal(params.runtime_root, address, null);
+  const runtimeRoot = requireNonEmptyString(params.runtime_root, "runtime_root");
+  const evidence = await queryTurnJournal(runtimeRoot, address, null);
+  if (evidence && params.receipt_todo_id !== undefined) {
+    // Keep the same uniqueness rule as --resume-turn-instance-id, then
+    // confirm the one surviving journal against the receipt's full binding.
+    const identity = decodeIdentity(settlementIdentityPayload({
+      ...address, todo_id: requireNonEmptyString(params.receipt_todo_id, "receipt_todo_id"),
+    }));
+    const original = readDispatchJournalEvidence(runtimeRoot, evidence.turn_key, identity, params.receipt_goal_ref);
+    return { turn_key: original?.turn_key ?? null };
+  }
   return { turn_key: evidence?.turn_key ?? null };
 }
 

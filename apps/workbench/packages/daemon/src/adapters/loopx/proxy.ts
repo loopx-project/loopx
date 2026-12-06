@@ -6,11 +6,11 @@ import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
  * `/api/loopx/<core path>` is forwarded to the LoopX core service (the Python chat server), which
- * keeps owning goals, todos, acceptance, the steward and the status projection. loochat adds its own
+ * keeps owning goals, todos, acceptance, the steward and the status projection. Workbench adds its own
  * auth in front and nothing else: the page talks to one origin, and the core stays on loopback.
  *
  * Only the core's own namespaces are forwarded (`/status.json`, `/healthz`, `/api/...`, and the
- * unified status-surface routes); anything else under `/api/loopx/` belongs to loochat's own routes.
+ * unified status-surface routes); anything else under `/api/loopx/` belongs to Workbench's own routes.
  */
 export const CORE_URL_DEFAULT = 'http://127.0.0.1:8767';
 const PREFIX = '/api/loopx';
@@ -31,7 +31,7 @@ function isCoreStatusPath(path: string): boolean {
   return CORE_STATUS_ROUTES.has(path) || CORE_STATUS_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
-/** The core path a loochat path maps to, or null when it is not a core route. */
+/** The core path a workbench path maps to, or null when it is not a core route. */
 export function corePath(path: string): string | null {
   if (!path.startsWith(`${PREFIX}/`)) return null;
   const rest = path.slice(PREFIX.length);
@@ -55,7 +55,7 @@ function forwardable(headers: IncomingMessage['headers'], drop: Set<string>): Re
 }
 
 export function coreUrl(env: NodeJS.ProcessEnv = process.env): URL {
-  return new URL(env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
+  return new URL(env.LOOPX_WORKBENCH_LOOPX_CORE_URL || env.LOOCHAT_LOOPX_CORE_URL || CORE_URL_DEFAULT);
 }
 
 function proxiedWorkspaceRef(root: string): string {

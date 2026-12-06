@@ -9,7 +9,7 @@ const picture = { name: 'reference.png', mimeType: 'image/png', buffer: Buffer.f
 const sample = join(repoRoot, 'daemon/test/fixtures/sample-video.mp4');
 
 test('a Goal started with a picture and a file is created at once: the picture rides on its launch, the file follows as a message of its own, and nothing says it cannot be done', async () => {
-  const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{
+  const daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{
     id: 'codex', adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')],
   }] }) });
   let browser, goals = 0;
@@ -71,10 +71,10 @@ test('a Goal started with a picture and a file is created at once: the picture r
         const threads = await (await api(daemon, '/api/threads')).json();
         assert.equal(threads.length, goals + 1, 'one Goal, one conversation: the file is a message in it, not another Goal');
         goals = threads.length;
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
           await page.locator('.row.assistant').first().waitFor({ timeout: 15_000 });
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `goal-picture-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `goal-picture-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         }
         assert.deepEqual(errors, []);
       } finally { await context.close(); }

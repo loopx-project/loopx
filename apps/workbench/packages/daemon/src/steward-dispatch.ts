@@ -456,6 +456,7 @@ export class StewardDispatchService {
   /** In-flight idempotent sessionHandoff requests keyed by `<parentThreadId>::<clientRequestId>`. */
   private readonly inflightClientRequests = new Map<string, { fingerprint: string; promise: Promise<StewardSessionHandoffResult> }>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
+  private taskDispatchedHook: ((task: StewardTaskRecord) => void) | null = null;
   private readonly unsubscribe: () => void;
   private disposed = false;
 
@@ -469,6 +470,11 @@ export class StewardDispatchService {
 
   setProjectMemoryProvider(provider: ((projectRoot: string) => string | null) | null): void {
     this.projectMemoryProvider = provider;
+  }
+
+  /** Hook invoked immediately after a persisted task is dispatched (running or queued_workspace). */
+  setTaskDispatchedHook(hook: ((task: StewardTaskRecord) => void) | null): void {
+    this.taskDispatchedHook = hook;
   }
 
   markTaskCompleted(taskId: string): StewardTaskRecord | null {
@@ -1476,8 +1482,11 @@ export class StewardDispatchService {
     throw new HttpError(400, `ambiguous_workdir:${roots.join(',')}`);
   }
 
-  /** Pick requested adapter or first available configured adapter. */
-  async resolveAgent(requested?: string): Promise<string> {
+  /** Pick explicitly requested adapter or fall back to the machine's default available coding agent. */
+  async resolveAgent(
+    requested?: string,
+    opts: { readonly?: boolean; permissionMode?: StewardTaskPermissionMode | null } = {},
+  ): Promise<string> {
     const trimmed = (requested ?? '').trim();
     const agents = await this.deps.manager.listAgents();
     if (trimmed) {
@@ -1487,10 +1496,32 @@ export class StewardDispatchService {
       }
       return trimmed;
     }
-    const available = agents.find((a) => a.available) ?? agents[0];
-    if (available) return available.id;
-    const firstAdapter = this.deps.adapters ? [...this.deps.adapters.keys()][0] : undefined;
-    if (firstAdapter) return firstAdapter;
+    const visibleAvailable = agents.filter((a) => !a.hidden && a.available);
+    const availablePool = visibleAvailable.length > 0 ? visibleAvailable : agents.filter((a) => a.available);
+    if (availablePool.length > 0) {
+      const isPermCompatible = (id: string): boolean => {
+        try {
+          this.permissionModeFor(id, opts.readonly === true, opts.permissionMode);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const compatible = availablePool.filter((a) => isPermCompatible(a.id));
+      const candidates = compatible.length > 0 ? compatible : availablePool;
+      const CODING_ADAPTER_PRIORITY = ['claude', 'codex', 'agy', 'traex', 'zcode', 'pi', 'dsh'];
+      const rankOf = (agent: (typeof candidates)[number]): number => {
+        const kind = (agent.adapter ?? agent.id).toLowerCase();
+        const idx = CODING_ADAPTER_PRIORITY.indexOf(kind);
+        return idx >= 0 ? idx : CODING_ADAPTER_PRIORITY.length;
+      };
+      const chosen = [...candidates].sort((a, b) => rankOf(a) - rankOf(b))[0];
+      if (chosen) return chosen.id;
+    }
+    if (agents.length === 0) {
+      const firstAdapter = this.deps.adapters ? [...this.deps.adapters.keys()][0] : undefined;
+      if (firstAdapter) return firstAdapter;
+    }
     throw new HttpError(400, 'no_available_agent');
   }
 
@@ -1758,7 +1789,7 @@ export class StewardDispatchService {
       const clientRequestId = normalizeClientRequestId(item.clientRequestId);
       const workspacePolicy = normalizeWorkspacePolicy(item.workspace, readonly);
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
-      const agent = await this.resolveAgent(item.agent);
+      const agent = await this.resolveAgent(item.agent, { readonly, permissionMode });
       // Validate permission compatibility before persisting any task row.
       this.permissionModeFor(agent, readonly, permissionMode);
 
@@ -1824,6 +1855,7 @@ export class StewardDispatchService {
     const dispatched: StewardTaskRecord[] = [];
     for (const task of prepared) {
       const res = await this.dispatchPersistedTask(task);
+      this.taskDispatchedHook?.(res.task);
       dispatched.push(res.task);
     }
     const allQueued = dispatched.every((t) => t.status === 'queued_workspace');
@@ -1862,6 +1894,7 @@ export class StewardDispatchService {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,
       });
+      this.taskDispatchedHook?.(res.task);
       started.push(res.task);
     }
     return { id, tasks: started };
@@ -1920,7 +1953,7 @@ export class StewardDispatchService {
     const run = async (): Promise<StewardSessionHandoffResult> => {
       if (input.mode === 'spawn') {
         const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
-        const resolvedAgent = await this.resolveAgent(input.agent);
+        const resolvedAgent = await this.resolveAgent(input.agent, { readonly, permissionMode });
         // Validate adapter permission compatibility up front before creating any row or checking retries.
         this.permissionModeFor(resolvedAgent, readonly, permissionMode);
 
@@ -2159,6 +2192,7 @@ export class StewardDispatchService {
         promptOverride: message,
         queueIfThreadBusy: input.queue === true,
       });
+      this.taskDispatchedHook?.(dispatched.task);
       if (parentThreadId && parentThreadId !== thread.id) {
         this.deps.manager.notifyCoordination(parentThreadId);
       }

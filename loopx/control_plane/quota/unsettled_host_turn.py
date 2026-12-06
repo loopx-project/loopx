@@ -575,8 +575,8 @@ def _apply_recovery_projection(
     payload.pop("selected_todo", None)
     payload.pop("todo_id", None)
     payload.pop("action_portfolio", None)
-    # Ordinary preparation was built for potential current work. Its
-    # claim must never replace a prior or settled Turn's recovery.
+    # Ordinary preparation belongs to fresh work; neither prior nor settled
+    # Turn recovery may reuse its claim. Only the original bounded recovery is authorized.
     payload.pop("execution_preparation", None)
     payload.update(
         {

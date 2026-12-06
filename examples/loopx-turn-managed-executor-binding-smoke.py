@@ -271,7 +271,9 @@ def _expect_probe(binding: dict[str, Any], *, available: bool) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(
         prefix="loopx-turn-managed-executor-"
-    ) as directory, mock.patch.object(
+    ) as directory, mock.patch.dict(
+        os.environ, {"LOOPX_EXECUTION_ENGINE": "legacy"}
+    ), mock.patch.object(
         operator_provider, "select_default_runtime_root", return_value=Path(directory) / "machine"
     ):
         root = Path(directory)

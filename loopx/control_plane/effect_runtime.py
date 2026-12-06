@@ -270,7 +270,7 @@ def _scan_runtime_source_snapshot(root: Path) -> _RuntimeSourceSnapshot:
             except OSError:
                 continue
             if is_dir:
-                if name != "__pycache__":
+                if name not in {"__pycache__", "node_modules"}:
                     stack.append((entry.path, f"{relative_prefix}{name}/"))
                 continue
             relative = f"{relative_prefix}{name}"

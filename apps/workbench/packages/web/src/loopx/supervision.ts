@@ -208,6 +208,7 @@ export function selectTasksForStandingSupervision(
 const PROTOCOL_NOISE_PATTERNS: RegExp[] = [
   /<\/?closeout\b/i,
   /<\/?steward_report\b/i,
+  /<\/?loopx-context\b/i,
   /<\/?loochat-loopx\b/i,
   /\bmerged="yes\|no\|n\/a"/i,
   /\bdeployed="yes\|no\|n\/a"/i,
@@ -215,6 +216,44 @@ const PROTOCOL_NOISE_PATTERNS: RegExp[] = [
   /^\s*ked"\s+merged=/i,
   /^\s*dispatched:task_[a-z0-9_-]+:[0-9a-f-]{8,}/i,
 ];
+
+const PROGRESS_NEEDS_YOU_PREFIX_RE = /^\s*\[进度\]\s*需要你\s*(?:[:：\-—]\s*)?/;
+
+/**
+ * Strips inline Markdown syntax (`**bold**`, `__bold__`, `*italic*`, `` `code` ``,
+ * `[label](url)`, `~~strike~~`, leading headings/quotes) for plain-text UI labels and
+ * decision cards while keeping identifiers (`foo_bar`), paths, and arithmetic intact.
+ */
+export function stripInlineMarkdown(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    // Strip leading heading / blockquote markers per line.
+    .replace(/^[ \t]*(?:#{1,6}\s+|>\s*)+/gm, '')
+    // Markdown images and links -> visible label.
+    .replace(/!\[([^\]]*)\]\([^)\n]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]+\)/g, '$1')
+    // Multi-backtick and single-backtick inline code spans -> raw content.
+    .replace(/``([^`\n]+?)``/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1')
+    // Bold, strikethrough, and bounded italic/underline emphasis.
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/~~([^~\n]+?)~~/g, '$1')
+    .replace(/(^|[^\w])__([^_\n]+?)__(?=[^\w]|$)/g, '$1$2')
+    .replace(/(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)/g, '$1');
+  // Remove redundant leading `[进度] 需要你：` progress protocol prefix when actual text follows.
+  const withoutProgressPrefix = text.replace(PROGRESS_NEEDS_YOU_PREFIX_RE, '').trim();
+  if (withoutProgressPrefix) text = withoutProgressPrefix;
+  return text.replace(/[ \t]+/g, ' ').trim();
+}
+
+/**
+ * Cleans card titles/questions/summaries for plain-text rendering in decision cards and lists.
+ */
+export function cleanCardDisplayText(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const cleaned = stripInlineMarkdown(raw.replace(/\s+/g, ' ').trim());
+  return cleaned || raw.replace(/\s+/g, ' ').trim();
+}
 
 /**
  * Returns a clean human-readable task summary, or null when the raw text is empty
@@ -225,7 +264,8 @@ export function cleanReadableSummary(raw: string | null | undefined): string | n
   const compact = raw.replace(/\s+/g, ' ').trim();
   if (!compact) return null;
   if (PROTOCOL_NOISE_PATTERNS.some((re) => re.test(compact))) return null;
-  return compact;
+  const cleaned = stripInlineMarkdown(compact);
+  return cleaned || compact;
 }
 
 const ACTIONABLE_KINDS = new Set<StewardInlineCard['kind']>([
@@ -238,9 +278,31 @@ const ACTIONABLE_KINDS = new Set<StewardInlineCard['kind']>([
   'supervision_alert',
 ]);
 
-export function filterMainDockApprovalCards(surface: StewardSurfaceSnapshot | null): StewardInlineCard[] {
+const SELF_THREAD_IN_STREAM_KINDS = new Set<StewardInlineCard['kind']>([
+  'thread_approval',
+  'thread_input',
+  'free_text_question',
+]);
+
+export function filterMainDockApprovalCards(
+  surface: StewardSurfaceSnapshot | null,
+  currentThreadId?: string | null,
+): StewardInlineCard[] {
   if (!surface) return [];
-  return surface.inlineCards.filter((card) => ACTIONABLE_KINDS.has(card.kind));
+  return surface.inlineCards.filter((card) => {
+    if (!ACTIONABLE_KINDS.has(card.kind)) return false;
+    // Live approvals/inputs/free-text questions from the currently open main conversation are
+    // already visible in its own stream and native ActionSheet, never child-thread jump cards.
+    if (
+      currentThreadId &&
+      SELF_THREAD_IN_STREAM_KINDS.has(card.kind) &&
+      'threadId' in card &&
+      card.threadId === currentThreadId
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function indexActiveLoopGrants(
@@ -351,11 +413,19 @@ export async function executeLoopSupervision({
   const globalEnabled = statusRes ? statusRes.enabled === true : surfaceRes.supervisionEnabled === true;
   const activeGrants = grantsRes?.grants ?? statusRes?.activeGrants ?? [];
   const eligibleTasks = tasks.filter(isTaskSupervisable);
-  const approvalCards = filterMainDockApprovalCards(surfaceRes);
+  const approvalCards = filterMainDockApprovalCards(surfaceRes, parentThreadId);
   const pendingApprovalsCount = approvalCards.length;
   const executedAt = new Date().toISOString();
 
   if (mode === 'revoke') {
+    if (typeof api.stewardSetLoopSupervision === 'function') {
+      await api.stewardSetLoopSupervision({
+        goalId,
+        parentThreadId,
+        enabled: false,
+        reason: 'owner_revoked_in_loop',
+      });
+    }
     const allLoopGrants = indexActiveLoopGrants(tasks, activeGrants, surfaceRes, { supervisableOnly: false });
     const revokedTaskIds: string[] = [];
     const skippedTasks: Array<{ taskId: string; title: string; reason: string }> = [];
@@ -425,6 +495,13 @@ export async function executeLoopSupervision({
         reason: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  if (
+    typeof api.stewardSetLoopSupervision === 'function' &&
+    (eligibleTasks.length === 0 || eligibleGrantMap.size > 0)
+  ) {
+    await api.stewardSetLoopSupervision({ goalId, parentThreadId, enabled: true });
   }
 
   return {
@@ -570,9 +647,15 @@ export function useLoopMatterState(params: {
     ? (scopeKey in standingIntentByScope ? standingIntentByScope[scopeKey]! : readLoopStandingIntent(scopeKey))
     : null;
 
+  const globalSupervisionEnabled = supervisionStatus
+    ? supervisionStatus.enabled === true
+    : surface?.supervisionEnabled === true;
+  const loopSupervisionPaused = surface?.loopSupervisionPaused === true;
+
   // Bridge newly spawned tasks in THIS loop when a per-loop standing intent is armed while this loop is open/reopened.
   useEffect(() => {
     if (!active || !api || !scopeKey || !loadedForScope || !standingIntent) return;
+    if (!globalSupervisionEnabled || loopSupervisionPaused) return;
     if (typeof api.stewardGrantTaskSupervision !== 'function') return;
     if (reconcilingRef.current.has(scopeKey)) return;
     if (
@@ -628,9 +711,12 @@ export function useLoopMatterState(params: {
         reconcilingRef.current.delete(originScope);
       }
     })();
-  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, reloadNow]);
+  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, globalSupervisionEnabled, loopSupervisionPaused, reloadNow]);
 
-  const approvalCards = useMemo(() => filterMainDockApprovalCards(surface), [surface]);
+  const approvalCards = useMemo(
+    () => filterMainDockApprovalCards(surface, thread?.id ?? null),
+    [surface, thread?.id],
+  );
   const approvalThreadIds = useMemo(() => {
     const ids = new Set<string>();
     for (const card of approvalCards) {
@@ -687,10 +773,6 @@ export function useLoopMatterState(params: {
     const ownedTaskIds = new Set(tasks.map((task) => task.id));
     return events.filter((ev) => ev.taskId !== null && ownedTaskIds.has(ev.taskId)).slice(0, 3);
   }, [supervisionStatus, tasks]);
-
-  const globalSupervisionEnabled = supervisionStatus
-    ? supervisionStatus.enabled === true
-    : surface?.supervisionEnabled === true;
 
   const setSupervisionPanelOpen = useCallback((open: boolean) => {
     const key = scopeRef.current;
@@ -781,6 +863,13 @@ export function useLoopMatterState(params: {
               armedAt: outcome.executedAt,
               source,
             };
+            // Record tasks just processed in this supervise pass so the standing-intent bridge never double-grants
+            // them while reloadNow() is still fetching the refreshed grants snapshot.
+            const bucketKey = `${originScope}:${nextIntent.armedAt}`;
+            const attempted = attemptedAutoGrantsRef.current.get(bucketKey) ?? new Set<string>();
+            for (const id of outcome.grantedTaskIds) attempted.add(id);
+            for (const id of outcome.alreadyGrantedTaskIds) attempted.add(id);
+            attemptedAutoGrantsRef.current.set(bucketKey, attempted);
             writeLoopStandingIntent(originScope, nextIntent);
             setStandingIntentByScope((prev) => ({ ...prev, [originScope]: nextIntent }));
           }

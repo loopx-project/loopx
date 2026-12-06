@@ -1703,10 +1703,17 @@ html.list-open body {
 }
 
 .markdown a {
-  color: inherit;
+  color: var(--wb-link, #2563eb);
   text-decoration: underline;
-  text-decoration-color: var(--border-strong);
+  text-decoration-color: var(--wb-link-underline, rgba(37, 99, 235, 0.36));
+  text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+  transition: color 0.14s ease, text-decoration-color 0.14s ease;
+}
+
+.markdown a:hover {
+  color: var(--wb-link-hover, #1d4ed8);
+  text-decoration-color: var(--wb-link-underline-hover, rgba(29, 78, 216, 0.72));
 }
 
 /* A link to a file on the agent's host: a click opens the picture or copies the path, it goes nowhere.
@@ -1717,10 +1724,20 @@ html.list-open body {
   cursor: pointer;
 }
 
+.markdown a.file-link code {
+  color: inherit;
+  background: var(--wb-link-code-bg, rgba(37, 99, 235, 0.07));
+  transition: background 0.14s ease;
+}
+
+.markdown a.file-link:hover code {
+  background: var(--wb-link-code-bg-hover, rgba(37, 99, 235, 0.12));
+}
+
 .markdown a.file-link:focus-visible,
 .markdown a.thread-link:focus-visible,
 .bubble a.file-link:focus-visible {
-  outline: 2px solid var(--border-strong);
+  outline: 2px solid var(--wb-link, #2563eb);
   outline-offset: 2px;
   border-radius: 3px;
 }
@@ -1729,9 +1746,17 @@ html.list-open body {
 .bubble a.file-link {
   position: relative;
   cursor: pointer;
+  color: var(--wb-link, #2563eb);
   text-decoration: underline;
-  text-decoration-color: var(--border-strong);
+  text-decoration-color: var(--wb-link-underline, rgba(37, 99, 235, 0.36));
+  text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+  transition: color 0.14s ease, text-decoration-color 0.14s ease;
+}
+
+.bubble a.file-link:hover {
+  color: var(--wb-link-hover, #1d4ed8);
+  text-decoration-color: var(--wb-link-underline-hover, rgba(29, 78, 216, 0.72));
 }
 
 .file-link-note {
@@ -2609,8 +2634,8 @@ html.list-open body {
 }
 
 /* A noted passage in the conversation, while its note waits in the box. */
-::highlight(loochat-note),
-::highlight(loochat-note-pending) {
+::highlight(loopx-note),
+::highlight(loopx-note-pending) {
   background-color: color-mix(in srgb, var(--positive) 22%, transparent);
 }
 
@@ -7639,6 +7664,23 @@ div.file-card:hover { background: var(--surface); }
 
 .status-panel {
   width: min(560px, 100%);
+}
+
+.oar-session-status {
+  font-size: 13px;
+}
+
+.oar-session-status summary {
+  cursor: pointer;
+}
+
+.oar-session-status p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.status-panel .oar-session-status {
+  padding: 0 22px 12px;
 }
 
 .status-list {

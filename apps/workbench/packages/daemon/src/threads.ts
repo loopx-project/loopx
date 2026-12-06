@@ -33,6 +33,7 @@ import {
   type AgentAdapter,
   type AgentSession,
   type AgentSessionSummary,
+  type OarSessionObservation,
   type ApprovalDecision,
   type ApprovalRequest,
   type EffortLevel,
@@ -87,7 +88,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework) for explicitly granted tasks. Defaults to false. */
+  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to true. */
   supervisionEnabled: boolean;
 }
 
@@ -248,14 +249,15 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-const FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
+const FOLLOWUP_CONTEXT_PREFIX = '[LoopX interrupted-turn context]';
+const LEGACY_FOLLOWUP_CONTEXT_PREFIX = '[Loochat interrupted-turn context]';
 const FOLLOWUP_CONTEXT_LIMIT = 12_000;
 
 /** A turn's identity for matching hub turns against the agent's history. */
 function turnKey(text: string): string {
   const key = text.trim();
   // Follow-ups share a long context header; the complete prompt distinguishes their requests.
-  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
+  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) || key.startsWith(LEGACY_FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
 }
 
 function interruptedFollowupPrompt(previous: string, current: string): string {
@@ -325,6 +327,24 @@ interface PendingApproval {
 }
 
 type Listener = (event: StoredEvent) => void;
+
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000;
+
+async function withBoundedTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function isDirectory(path: string): boolean {
   try {
@@ -414,6 +434,7 @@ export class ThreadManager {
   /** Messages waiting for the running turn of their thread to finish. Kept in memory only. */
   private readonly queues = new Map<string, QueuedTurn[]>();
   private closing = false;
+  private sessionsClosed = false;
   /** Private replay evidence, never inferred from a channel, fromUser flag, or protocol text. */
   private readonly queuedReferenceInputs = new WeakMap<object, string[]>();
   /** Latest provider queue position per thread. Kept in memory; it is only meaningful while a turn runs. */
@@ -481,7 +502,7 @@ export class ThreadManager {
   /** The LoopX Goal adapter, when one is attached: a thread it binds is a Goal conversation, every other is ordinary. */
   loopx: LoopxHooks | null = null;
   /** What the last local-session scan knows of a native session: where it came from, and its Goal. */
-  /** Directories whose sessions are not offered for import (`LOOCHAT_HIDDEN_SESSION_DIRS`). */
+  /** Directories whose sessions are not offered for import (`LOOPX_WORKBENCH_HIDDEN_SESSION_DIRS`). */
   hiddenSessionDirs: string[] = [];
   sessionIndex: ((sessionId: string) => { origin?: 'app' | 'cli' | null; loopx?: import('./session-enrich.js').SessionLoopx } | undefined) | null = null;
 
@@ -1034,7 +1055,7 @@ export class ThreadManager {
 
   /**
    * Every thread ID in the same grouped fork family (and any collaboration on it),
-   * so related conversations can read each other on demand via `loochat history`.
+   * so related conversations can read each other on demand via `loopx-context history`.
    */
   forkFamilyIds(threadId: string): Set<string> {
     const out = new Set<string>();
@@ -1077,7 +1098,7 @@ export class ThreadManager {
       const label = !t.forkGroup ? `主会话「${t.title}」` : t.forkTag ? `[${t.forkTag}] ${t.title}` : t.title;
       return `- ${label}（id: ${t.id}，状态: ${t.status === 'running' ? '运行中' : '空闲'}）`;
     });
-    return `<loochat-forks>\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loochat history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loochat-forks>`;
+    return `<loopx-context kind="forks">\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`loopx-context history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</loopx-context>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -1501,7 +1522,7 @@ export class ThreadManager {
       autoArchiveDays: storedAutoArchiveDays(value?.autoArchiveDays),
       autoImportLocal: value?.autoImportLocal !== false,
       ledgerCapture: value?.ledgerCapture !== false,
-      supervisionEnabled: value?.supervisionEnabled === true,
+      supervisionEnabled: value?.supervisionEnabled !== false,
     };
   }
 
@@ -1621,6 +1642,19 @@ export class ThreadManager {
       await this.updateThread(thread.id, { snoozedUntil: null, unread: true });
     }
     return due;
+  }
+
+  async threadOarStatus(id: string): Promise<OarSessionObservation | null> {
+    const thread = this.getThread(id);
+    const session = this.sessions.get(id);
+    if (!session?.oarStatus || session.agentSessionId !== thread.agentSessionId) return null;
+    try {
+      const status = await session.oarStatus();
+      return this.sessions.get(id) === session && this.store.getThread(id)?.agentSessionId === session.agentSessionId
+        ? status : null;
+    } catch {
+      throw new HttpError(503, 'Runtime status is unavailable for this conversation.');
+    }
   }
 
   threadView(id: string): ThreadView {
@@ -3141,7 +3175,7 @@ export class ThreadManager {
     // A collaboration member spoken to by the person directly answers the person, not the lead.
     const fromUser = Boolean(input.fromUser && !delivery && this.coordination?.isMember(threadId));
     // A resent prompt (a retry, a handover) carries its blocks already: they are not attached twice.
-    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
+    const gate: InjectionGate = (kind, block) => !rawText.includes(`<loopx-context kind="${kind}">`) && !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
     const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
@@ -3575,7 +3609,7 @@ export class ThreadManager {
   }
 
   /** Closes live agent processes. Threads and events stay in the store. */
-  async shutdown(): Promise<void> {
+  async shutdown(opts?: { timeoutMs?: number }): Promise<void> {
     this.closing = true;
     await this.loopDiscovery.dispose();
     await this.personal.explore.dispose();
@@ -3586,13 +3620,39 @@ export class ThreadManager {
     this.coordination?.suspendAll();
     // The file mirror must finish its queued writes before callers remove the data directory.
     await this.personal.flushMirror().catch(() => undefined);
-    for (const threadId of [...this.running.keys()]) await this.cancelTurn(threadId, { keepQueue: true }).catch(() => undefined);
-    const deadline = Date.now() + 3000;
-    while (this.running.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-    await Promise.allSettled([...this.settlingHandovers]);
-    for (const [, s] of this.sessions) await s.close().catch(() => undefined);
+    const totalBudgetMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    const overallDeadline = Date.now() + totalBudgetMs;
+    const runningIds = [...this.running.keys()];
+    if (runningIds.length > 0) {
+      const cancelBudgetMs = Math.min(8_000, Math.floor(totalBudgetMs * 0.5));
+      await withBoundedTimeout(
+        Promise.allSettled(runningIds.map((threadId) => this.cancelTurn(threadId, { keepQueue: true }).catch(() => undefined))),
+        cancelBudgetMs,
+      );
+    }
+    const drainBudgetMs = Math.min(3_000, Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.3)));
+    const drainDeadline = Date.now() + drainBudgetMs;
+    while (this.running.size > 0 && Date.now() < drainDeadline) await new Promise((r) => setTimeout(r, 25));
+    if (this.settlingHandovers.size > 0) {
+      const handoverBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.25));
+      await withBoundedTimeout(Promise.allSettled([...this.settlingHandovers]), handoverBudgetMs);
+    }
+    if (this.sessionStarts.size > 0) {
+      const startBudgetMs = Math.max(0, overallDeadline - Date.now() - Math.floor(totalBudgetMs * 0.2));
+      await withBoundedTimeout(Promise.allSettled([...this.sessionStarts.values()]), startBudgetMs);
+    }
+    this.sessionsClosed = true;
+    const sessions = [...this.sessions.values()];
+    this.personalScopes.clear();
     this.sessions.clear();
     this.sessionAdapters.clear();
+    if (sessions.length > 0) {
+      const closeBudgetMs = Math.max(0, overallDeadline - Date.now());
+      await withBoundedTimeout(
+        Promise.allSettled(sessions.map((s) => s.close().catch(() => undefined))),
+        closeBudgetMs,
+      );
+    }
   }
 
   private async runTurn(thread: ThreadRecord, turnId: string, input: TurnInput): Promise<void> {
@@ -3611,7 +3671,7 @@ export class ThreadManager {
         waiters.add(resolve);
         this.nativeIdle.set(thread.id, waiters);
       });
-      if (this.running.get(thread.id)?.cancelRequested) {
+      if (this.running.get(thread.id)?.cancelRequested || this.closing) {
         // Cancelled while the agent was starting: never send the prompt.
         unread = false;
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: 'cancelled' });
@@ -3893,6 +3953,7 @@ export class ThreadManager {
       if (existing.setWorkMode) await existing.setWorkMode(thread.workMode ?? 'execute');
       return existing;
     }
+    if (this.sessionsClosed) throw new Error('Hub is shutting down');
     const goal = adapter.id === 'codex' ? this.loopx?.binding(thread.id) : undefined;
     const session = await adapter.start({
       borrowedTool: this.borrowing?.toolForThread(thread.id),
@@ -3922,6 +3983,10 @@ export class ThreadManager {
       model: thread.model ?? undefined,
       effort: (thread.effort ?? undefined) as EffortLevel | undefined,
     });
+    if (this.sessionsClosed) {
+      await session.close().catch(() => undefined);
+      throw new Error('Hub is shutting down');
+    }
     session.setSessionHooks?.({
       turnStarted: (nativeId, opts) => {
         // An upstream delegation is a real user task; captions alone never resume collaboration.
@@ -3969,6 +4034,16 @@ export class ThreadManager {
     this.personalScopes.set(thread.id, personalScope);
     this.sessions.set(thread.id, session);
     this.sessionAdapters.set(thread.id, adapter);
+    const onClosed = (session as { onClosed?: (listener: () => void) => unknown }).onClosed;
+    if (typeof onClosed === 'function' && onClosed.length >= 1) {
+      onClosed.call(session, () => {
+        if (this.sessions.get(thread.id) === session) {
+          this.personalScopes.delete(thread.id);
+          this.sessions.delete(thread.id);
+          this.sessionAdapters.delete(thread.id);
+        }
+      });
+    }
     if (session.agentSessionId && session.agentSessionId !== thread.agentSessionId) {
       this.store.updateThread(thread.id, { agentSessionId: session.agentSessionId });
     }

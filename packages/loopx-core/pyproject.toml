@@ -27,6 +27,7 @@ standard = {file = "requires-standard.txt"}
 
 [tool.setuptools.packages.find]
 include = ["loopx*"]
+exclude = ["loopx.control_plane.oar.node_modules*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.ts", "*.json", "*.mjs", "*.js", "*.toml", "README.md", "README.zh-CN.md", "docs/*.md", "docs/protocols/*.md"]

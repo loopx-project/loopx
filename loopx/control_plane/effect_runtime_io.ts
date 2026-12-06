@@ -465,6 +465,7 @@ export async function withFileMutationLock<T>(
 async function atomicWriteTextFile(
   path: string,
   content: string,
+  prepareTemporary?: (temporary: string) => void,
 ): Promise<void> {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -472,6 +473,7 @@ async function atomicWriteTextFile(
   const handle = await open(temporary, "wx", 0o600);
   try {
     try {
+      prepareTemporary?.(temporary);
       await handle.writeFile(content, "utf8");
       await handle.sync();
     } finally {
@@ -514,8 +516,9 @@ export async function publishNewDirectory(staging: string, destination: string):
 export async function atomicWriteJson(
   path: string,
   payload: JsonObject,
+  prepareTemporary?: (temporary: string) => void,
 ): Promise<void> {
-  await atomicWriteTextFile(path, `${JSON.stringify(payload, null, 2)}\n`);
+  await atomicWriteTextFile(path, `${JSON.stringify(payload, null, 2)}\n`, prepareTemporary);
 }
 
 const JSONL_APPEND_NOT_EXCLUSIVE = "jsonl_append_not_exclusive";

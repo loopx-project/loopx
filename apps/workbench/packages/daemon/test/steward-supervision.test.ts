@@ -753,16 +753,17 @@ test('configured independent reviewer can accept verified deliverables and write
   }
 });
 
-test('supervision admission: default off (unconfigured), explicit disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
+test('supervision admission: default on (unconfigured), explicit global off, constructor disabled, revoked/ungranted task, and enabled+granted task via HTTP tick', async () => {
   // 1. Unconfigured default (matches production index.ts assembly: supervision.enabled omitted):
-  //    MUST read back enabled=false and HTTP tick MUST NOT schedule or submit retries.
+  //    MUST read back enabled=true by default, still block ungranted standalone tasks,
+  //    and immediately stop when explicitly turned OFF via GeneralSettings.
   const hDefault = await createSupervisionHarness({ omitEnabledOption: true, autoReviewOnIdle: false });
   try {
     const base = `http://127.0.0.1:${hDefault.port}`;
     const gs = await fetch(`${base}/api/general-settings`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(gs.supervisionEnabled, false);
+    assert.equal(gs.supervisionEnabled, true);
     const st = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
-    assert.equal(st.enabled, false);
+    assert.equal(st.enabled, true);
 
     hDefault.adapter.enqueue(async () => {
       throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded');
@@ -775,20 +776,24 @@ test('supervision admission: default off (unconfigured), explicit disabled, revo
     await waitFor(() => hDefault.store.getThread(threadId)?.status === 'error');
     assert.equal(hDefault.store.listTurns(threadId).length, 1);
 
+    // Non-loop standalone task without explicit grant MUST NOT schedule or submit retries even when default-enabled.
     const tick1 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
       (r) => r.json() as Promise<Record<string, any>>,
     );
     assert.equal(tick1.retriesScheduled, 0);
     assert.equal(tick1.retriesTriggered, 0);
-    hDefault.advanceMs(120_000);
-    const tick2 = await fetch(`${base}/api/steward/supervision/tick`, { method: 'POST' }).then(
-      (r) => r.json() as Promise<Record<string, any>>,
-    );
-    assert.equal(tick2.retriesScheduled, 0);
-    assert.equal(tick2.retriesTriggered, 0);
     assert.equal(hDefault.store.listTurns(threadId).length, 1);
 
-    // Even with an explicit per-task grant, global switch still OFF blocks HTTP tick.
+    // Explicitly turning global supervision OFF blocks HTTP tick even when a per-task grant exists.
+    const disableRes = await fetch(`${base}/api/general-settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startupPage: 'new-thread', supervisionEnabled: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    const stOff = await fetch(`${base}/api/steward/supervision`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(stOff.enabled, false);
+
     const grantRes = await fetch(`${base}/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
