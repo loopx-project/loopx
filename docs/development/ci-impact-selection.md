@@ -197,11 +197,15 @@ critical path 和 runner-minutes，而不是根据分片数宣称必然加速。
 
 ## Override and evidence
 
-Add the **`ci:full`** PR label to force full qualification. Label addition/removal
-reruns the workflow. Manually dispatching Python Tests also runs full. The label
-can only add checks, never waive them. Main, scheduled and merge-queue runs retain
-full qualification. A PR is classified from its merge base through its complete
-head, including changes from earlier commits, not just its latest commit.
+Adding the **`ci:full`** PR label triggers full qualification. Removing it
+requalifies the PR with its usual impact plan. Other label updates use a
+separate concurrency group and skip qualification without reporting the required
+`merge-gate` check. Main, scheduled, manual and merge-queue runs retain full
+qualification. The PR impact plan covers the complete change from merge base
+to head.
+
+添加 `ci:full` 触发全量验收，移除后按常规影响范围重新验收。其他标签事件使用
+独立的并发组，跳过验收，也不会上报必需的 `merge-gate` 检查。
 
 The `ci-impact-plan` artifact and job summary report exact revisions, change kind,
 per-job execution flags, reason and coverage scope. `python_shards` reads the
