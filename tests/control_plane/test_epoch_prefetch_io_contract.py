@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -120,6 +122,42 @@ def test_bounded_prefetch_subprocess_caps() -> None:
     assert timed_out["exit_code"] is None
     assert timed_out["timed_out"] is True
     assert timed_out["error_observation"] == "prefetch_command timed out after 80ms"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipe and waitpid contract")
+def test_partial_read_failure_discards_output_and_reaps_child(tmp_path, monkeypatch):
+    pid_file = tmp_path / "child.pid"
+    child = (
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "os.write(1, b'abcdef')\n"
+        "time.sleep(10)"
+    )
+    read_prefix = bytearray()
+
+    def interrupted_read(fd, size):
+        if read_prefix:
+            raise OSError("pipe read interrupted")
+        chunk = os.read(fd, min(3, size))
+        read_prefix.extend(chunk)
+        return chunk
+
+    local_os = Mock(wraps=os)
+    local_os.name = os.name
+    local_os.read = interrupted_read
+    monkeypatch.setattr(epoch_prefetch_io, "os", local_os)
+    result = run_bounded_prefetch_subprocess(
+        [sys.executable, "-c", child, str(pid_file)], timeout_ms=5000, max_output_bytes=1024,
+    )
+    assert read_prefix == b"abc"
+    assert result["executed"] is True
+    assert result["raw_bytes_read"] == 3
+    assert result["prefetched_output"] == ""
+    assert result["exit_code"] is None
+    assert result["timed_out"] is False
+    assert result["error_observation"] == "prefetch_command could not collect output (OSError)"
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(pid_file.read_text()), os.WNOHANG)
 
 
 def test_file_and_sqlite_mirror_persistence_healing_and_conflict(
