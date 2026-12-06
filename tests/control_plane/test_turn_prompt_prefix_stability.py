@@ -603,3 +603,302 @@ def test_keep_raw_prompt_determinism_for_epoch_prefetch_and_semantic_unit_fold()
     assert generic_fold_a == generic_fold_b
     assert '"a_failure_id": "fail-001", "z_detail": "exit 1"' in generic_fold_a
     assert '"a_obligation_id": "obl-001", "z_owner": "worker-1"' in generic_fold_a
+
+
+def test_property_nested_schema_permutations_and_tuples_are_byte_identical() -> None:
+    """Property test: 120 random nested schema permutations yield byte-identical output schemas."""
+    import random
+
+    rng = random.Random(20261206)
+
+    def _random_nested_schema(depth: int) -> dict[str, object]:
+        if depth <= 0:
+            return {"type": "string", "maxLength": rng.randint(16, 4096)}
+        prop_names = [f"field_{i}" for i in range(rng.randint(2, 5))]
+        rng.shuffle(prop_names)
+        props = {name: _random_nested_schema(depth - 1) for name in prop_names}
+        required = list(prop_names)
+        rng.shuffle(required)
+        type_spec: object = ["null", "object"] if rng.random() < 0.5 else "object"
+        schema: dict[str, object] = {
+            "additionalProperties": False,
+            "properties": props,
+            "required": required,
+            "type": type_spec,
+        }
+        if rng.random() < 0.4:
+            schema["anyOf"] = (
+                {"maxLength": 64, "type": "string"},
+                {"type": "null"},
+            )
+        return schema
+
+    def _permute(value: object, key_name: str | None = None) -> object:
+        if isinstance(value, dict):
+            items = list(value.items())
+            rng.shuffle(items)
+            return {k: _permute(v, key_name=str(k)) for k, v in items}
+        if isinstance(value, (list, tuple)):
+            items = [_permute(v) for v in value]
+            if key_name in {"required", "type"} and all(isinstance(v, str) for v in items):
+                rng.shuffle(items)
+            return tuple(items) if isinstance(value, tuple) and rng.random() < 0.5 else items
+        return value
+
+    base = _v0_codex_request(turn_key="sha256:" + "8" * 64)
+    for trial in range(120):
+        cap_count = rng.randint(2, 5)
+        cap_names = [f"cap_{trial}_{i}" for i in range(cap_count)]
+        caps_a = {name: _random_nested_schema(rng.randint(0, 3)) for name in cap_names}
+        caps_b = _permute(caps_a)
+        assert isinstance(caps_b, dict)
+        schema_a = json.dumps(codex_cli_result_schema({**base, "capability_result_fields": caps_a}))
+        schema_b = json.dumps(codex_cli_result_schema({**base, "capability_result_fields": caps_b}))
+        assert schema_a == schema_b
+        role_a = json.dumps(_object_schema(codex_cli_result_schema({**base, "capability_result_fields": caps_a})["properties"]))
+        role_b = json.dumps(_object_schema(codex_cli_result_schema({**base, "capability_result_fields": caps_b})["properties"]))
+        assert role_a == role_b
+
+
+def test_property_all_four_keep_raw_renderers_are_key_order_invariant() -> None:
+    """Property test: all 4 KeepRaw renderers emit identical bytes under randomized dict key orders."""
+    import random
+
+    from loopx.control_plane.turn_driver.epoch_prefetch import _format_epoch_prefetch_hook_output
+    from loopx.control_plane.turn_driver.semantic_unit_hook import _format_semantic_unit_hook_output
+
+    rng = random.Random(20261207)
+    base = _v0_codex_request(turn_key="sha256:" + "9" * 64)
+
+    def _shuffle_dict(d: dict[str, object]) -> dict[str, object]:
+        items = list(d.items())
+        rng.shuffle(items)
+        return {k: (_shuffle_dict(v) if isinstance(v, dict) else v) for k, v in items}
+
+    for trial in range(40):
+        facts_src = [
+            {f"k_{i}": f"v_{trial}_{i}", "nested": {"z": i, "a": i + 1, "m": i + 2}}
+            for i in range(rng.randint(1, 4))
+        ]
+        obls_src = [
+            {"z_owner": f"w-{i}", "a_id": f"obl-{trial}-{i}", "meta": {"p": 1, "b": 2}}
+            for i in range(rng.randint(1, 3))
+        ]
+        facts_a = [_shuffle_dict(item) for item in facts_src]
+        facts_b = [_shuffle_dict(item) for item in facts_src]
+        obls_a = [_shuffle_dict(item) for item in obls_src]
+        obls_b = [_shuffle_dict(item) for item in obls_src]
+
+        # 1. codex_cli._render_prompt (epoch_prefetch + semantic_unit_fold)
+        ep_a = {
+            **base,
+            "epoch_prefetch": {
+                "operator": "KeepRaw",
+                "fallback_reason": "digest_mismatch",
+                "preserved_failure_facts": facts_a,
+                "preserved_open_obligations": obls_a,
+            },
+        }
+        ep_b = {
+            **base,
+            "epoch_prefetch": {
+                "operator": "KeepRaw",
+                "fallback_reason": "digest_mismatch",
+                "preserved_failure_facts": facts_b,
+                "preserved_open_obligations": obls_b,
+            },
+        }
+        assert prepare_codex_cli_input(ep_a)[0] == prepare_codex_cli_input(ep_b)[0]
+
+        # 2. host_candidate.render_prompt
+        sf_a = {
+            "operator": "KeepRaw",
+            "fallback_reason": "boundary_mismatch",
+            "preserved_failure_facts": facts_a,
+            "preserved_open_obligations": obls_a,
+        }
+        sf_b = {
+            "operator": "KeepRaw",
+            "fallback_reason": "boundary_mismatch",
+            "preserved_failure_facts": facts_b,
+            "preserved_open_obligations": obls_b,
+        }
+        assert render_generic_prompt({**base, "_model_input": {"schema_version": "loopx_turn_model_context_v0", "turn_key": base["turn_key"], "semantic_unit_fold": sf_a}}) == render_generic_prompt({**base, "_model_input": {"schema_version": "loopx_turn_model_context_v0", "turn_key": base["turn_key"], "semantic_unit_fold": sf_b}})
+
+        # 3. epoch_prefetch hook formatter
+        ep_hook_meta = {
+            "schema_version": "epoch_prefetch_v0",
+            "operator": "KeepRaw",
+            "status": "fallback",
+            "fallback_reason": "digest_mismatch",
+            "trust_level": "tool",
+            "context_epoch": "epoch-1",
+            "replayed": False,
+            "executed": False,
+            "round_trips_saved": 0,
+            "bytes_saved": 0,
+            "receipt_sha256": "sha256:" + "a" * 64,
+            "error_observation": "fallback",
+        }
+        ep_out_a = _format_epoch_prefetch_hook_output(
+            "PreToolUse",
+            {**ep_hook_meta, "preserved_failure_facts": facts_a, "preserved_open_obligations": obls_a},
+            continuation_text="continuation.md",
+            raw_guidance_text="",
+        )
+        ep_out_b = _format_epoch_prefetch_hook_output(
+            "PreToolUse",
+            {**ep_hook_meta, "preserved_failure_facts": facts_b, "preserved_open_obligations": obls_b},
+            continuation_text="continuation.md",
+            raw_guidance_text="",
+        )
+        assert ep_out_a["hookSpecificOutput"]["additionalContext"] == ep_out_b["hookSpecificOutput"]["additionalContext"]
+
+        # 4. semantic_unit_hook formatter
+        su_out_a = _format_semantic_unit_hook_output("PostToolUse", sf_a)
+        su_out_b = _format_semantic_unit_hook_output("PostToolUse", sf_b)
+        assert su_out_a["hookSpecificOutput"]["additionalContext"] == su_out_b["hookSpecificOutput"]["additionalContext"]
+
+
+def test_property_hook_registration_permutations_and_pythonhashseed_stability() -> None:
+    """Property test: hook registration order and PYTHONHASHSEED never alter prompt prefix or schema."""
+    import itertools
+    import os
+    import sys
+
+    from loopx.control_plane.capability_hooks import (
+        TurnContextHookRegistration,
+        dispatch_turn_context_hooks,
+        project_turn_context,
+    )
+
+    base = _v0_codex_request(turn_key="sha256:" + "7" * 64)
+    hook_specs = [
+        ("hook.zeta", "cap-z", "zeta_slot", {"zeta_field": {"z": 1, "a": 2}}, ["Zeta guidance."], {"zeta_out": {"maxLength": 120, "type": "string"}}),
+        ("hook.alpha", "cap-a", "alpha_slot", {"alpha_field": {"b": 1, "a": 2}}, ["Alpha guidance."], {"alpha_out": {"type": "string", "maxLength": 64}}),
+        ("hook.mid", "cap-m", "mid_slot", {"mid_field": "ok"}, ["Mid guidance."], {"mid_out": {"maxLength": 96, "type": "string"}}),
+    ]
+    baseline_prompt: str | None = None
+    baseline_schema: str | None = None
+    for perm in itertools.permutations(hook_specs):
+        payload: dict[str, object] = {
+            "turn_envelope": {
+                "goal_id": "fixture-goal",
+                "agent_id": "fixture-agent",
+                "boundary": {"write_scope": []},
+            }
+        }
+        regs = [
+            TurnContextHookRegistration(
+                hook_id,
+                cap_id,
+                (slot,),
+                lambda s=slot, cf=ctx, ins=inst, rf=res: {
+                    "readback": {s: {"ok": True}},
+                    "context_fields": cf,
+                    "instructions": ins,
+                    "result_fields": rf,
+                },
+            )
+            for hook_id, cap_id, slot, ctx, inst, res in perm
+        ]
+        dispatch_turn_context_hooks(payload, tuple(regs))
+        projected = project_turn_context(payload)
+        req = {**base, **projected}
+        prompt, schema = prepare_codex_cli_input(req)
+        schema_json = json.dumps(schema)
+        if baseline_prompt is None:
+            baseline_prompt = prompt
+            baseline_schema = schema_json
+        else:
+            assert prompt == baseline_prompt
+            assert schema_json == baseline_schema
+
+    # Verify cross-PYTHONHASHSEED determinism even when set inputs reach host_context_projection.
+    script = (
+        "import json, hashlib; "
+        "from loopx.control_plane.hook_runtime.turn_context import host_context_projection; "
+        "req = {'a_ctx': 1, 'b_ctx': 2, 'c_ctx': 3, "
+        "'capability_context_fields': {'c_ctx', 'a_ctx', 'b_ctx'}, "
+        "'capability_instructions': {'ins_z', 'ins_a'}, "
+        "'capability_result_fields': {'z_f': {'required': ['b', 'a'], 'type': ('null', 'object')}, 'a_f': {'type': 'string', 'maxLength': 10}}}; "
+        "proj = host_context_projection(req); "
+        "print(hashlib.sha256(json.dumps(proj).encode('utf-8')).hexdigest())"
+    )
+    digests = set()
+    for seed in ("1", "42", "99991"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True, env=env)
+        digests.add(proc.stdout.strip())
+    assert len(digests) == 1
+
+
+def test_finalize_request_renders_prompt_only_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_codex_cli_host with finalize_request must not build and discard initial_prompt before open_session."""
+    from loopx.control_plane.turn_driver import codex_cli as codex_cli_mod
+
+    render_calls = 0
+    original_render = codex_cli_mod._render_prompt
+
+    def _counting_render(request, *, checked):
+        nonlocal render_calls
+        render_calls += 1
+        return original_render(request, checked=checked)
+
+    monkeypatch.setattr(codex_cli_mod, "_render_prompt", _counting_render)
+    base = _v0_codex_request(turn_key="sha256:" + "6" * 64)
+    project = tmp_path / "proj"
+    project.mkdir()
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    fake_bin = tmp_path / "codex"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    class _FakeOarClient:
+        def open_session(self, params, *, timeout=None):
+            return {"session_key": "sk-1", "native_session_id": "thread-1"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None, **kwargs):
+            if callable(launch_guard):
+                with launch_guard():
+                    payload = params() if callable(params) else params
+            else:
+                payload = params() if callable(params) else params
+            assert isinstance(payload, dict) and isinstance(payload.get("input"), str)
+            return {
+                "kind": "completed",
+                "outcome": {"kind": "completed"},
+                "native_session_id": "thread-1",
+                "text": json.dumps({
+                    "turn_key": base["turn_key"],
+                    "result_kind": "wait",
+                    "completed_phases": ["host_execute", "typed_result"],
+                    "classification": "ready",
+                    "next_action": "stop",
+                    "recommended_action": "wait",
+                    "summary": "done",
+                    "path_delta_mode": "unchanged",
+                    "agent_vision_json": "",
+                    "vision_unchanged_reason": "unchanged",
+                    "progress_observation_json": "",
+                    "replan_successor_json": "",
+                    "work_evidence": None,
+                    "validation_evidence": None,
+                }),
+            }
+
+        def close_session(self, session_key, *, timeout=None):
+            return {"closed": True}
+
+    result = run_codex_cli_host(
+        base,
+        runtime_root=runtime,
+        project=project,
+        codex_bin=str(fake_bin),
+        oar_client=_FakeOarClient(),  # type: ignore[arg-type]
+        finalize_request=lambda req: dict(req),
+        timeout_seconds=10,
+    )
+    assert result["result_kind"] == "wait"
+    assert render_calls == 1

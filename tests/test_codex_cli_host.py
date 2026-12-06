@@ -8,7 +8,7 @@ import pytest
 
 from loopx.control_plane.turn_driver.codex_cli import (
     _OAR_CODEX_BINARY_CACHE,
-    CodexFailureObservation,
+    _codex_binary_cache_key,
     _codex_binary_supports_oar,
     _codex_error_info_category,
     _require_codex_oar_binary,
@@ -190,17 +190,43 @@ def test_codex_cli_host_rejects_retired_legacy_engine_toggle(
     assert raised.value.failure_kind == "contract_rejected"
 
 
-def test_codex_failure_observation_classifies_structured_and_incomplete_streams() -> None:
-    obs = CodexFailureObservation()
-    assert obs.observe_stdout('{"type":"turn.failed","error":{"code":"model_at_capacity"}}') is True
-    assert obs.failure_kind(complete=True) == "provider_capacity"
-    assert obs.failure_kind(complete=False) == "unknown"
+def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: Path) -> None:
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+    probes: list[dict[str, str] | None] = []
 
-    diag = CodexFailureObservation()
-    assert diag.observe_stdout("{truncated") is False
-    diag.observe_stderr("Server overloaded; please retry.")
-    assert diag.failure_kind(complete=True) == "provider_overloaded"
-    assert diag.failure_kind(complete=False) == "unknown"
+    class _FakeProbeClient:
+        def probe_runtime(
+            self,
+            runtime_id: str,
+            *,
+            executable_path: str | None = None,
+            client_environment: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> dict[str, object]:
+            probes.append(dict(client_environment) if client_environment else None)
+            return {"available": True}
+
+    _OAR_CODEX_BINARY_CACHE.clear()
+    try:
+        client = _FakeProbeClient()
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/a"}, oar_client=client)  # type: ignore[arg-type]
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/a"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 1
+        # Different client_environment must not reuse cached probe from /a.
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/b"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 2
+        # Preserving mtime while changing file content size must also miss cache.
+        old_stat = codex_bin.stat()
+        codex_bin.write_text("#!/bin/sh\necho version-two-longer\n", encoding="utf-8")
+        import os
+
+        os.utime(codex_bin, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/b"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 3
+    finally:
+        _OAR_CODEX_BINARY_CACHE.clear()
 
 
 @pytest.mark.parametrize(
@@ -323,7 +349,7 @@ def test_codex_probe_error_kind_retry_and_cache_non_poisoning_matrix(
     codex = tmp_path / "codex-matrix"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = (str(codex), codex.stat().st_mtime_ns)
+    cache_key = _codex_binary_cache_key(str(codex))
     _OAR_CODEX_BINARY_CACHE.pop(cache_key, None)
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
 
@@ -373,7 +399,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
     codex = tmp_path / "codex-recover"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = (str(codex), codex.stat().st_mtime_ns)
+    cache_key = _codex_binary_cache_key(str(codex))
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
     # Even if a caller pre-seeds False, _require_codex_oar_binary must still re-probe.
     monkeypatch.setitem(_OAR_CODEX_BINARY_CACHE, cache_key, False)
