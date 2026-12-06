@@ -118,7 +118,10 @@ def test_non_retryable_request_refreshes_cached_endpoint_after_idle_exit(
         with effect_runtime.effect_runtime_request_scope():
             first = effect_runtime.effect_runtime_result("runtime.ping", {})
             deadline = time.monotonic() + 5
-            while effect_runtime._pid_is_alive(first["pid"]) and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                effect_runtime._reap_exited_runtime_child(first)
+                if not effect_runtime._pid_is_alive(first["pid"]):
+                    break
                 time.sleep(0.02)
             assert not effect_runtime._pid_is_alive(first["pid"])
             second = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)

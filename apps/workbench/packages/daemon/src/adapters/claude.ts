@@ -69,8 +69,12 @@ async function gatewayModels(url: string, headers: Record<string, string>, env: 
   const signal = AbortSignal.timeout(10000);
   const models: ModelOption[] = [];
   const cursors = new Set<string>();
+  // Some local forwarding gateways pass compressed bytes through without decoding them, and
+  // answer a compressed request with a bad-gateway error. Asking for the plain body is what
+  // Claude Code does, so the catalog reads the same through every gateway.
+  const requestHeaders: Record<string, string> = { 'accept-encoding': 'identity', ...headers };
   for (;;) {
-    const response = await fetch(endpoint, { headers, signal });
+    const response = await fetch(endpoint, { headers: requestHeaders, signal });
     if (!response.ok) throw new Error(`Gateway model discovery failed (HTTP ${response.status})`);
     const page = await response.json() as { data?: GatewayCatalogModel[]; has_more?: boolean; last_id?: string };
     if (!Array.isArray(page.data)) throw new Error('Gateway model discovery returned an invalid catalog');

@@ -37,6 +37,7 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
 _MAX_DEFAULT_SHARDS = 12
+_MAX_DARWIN_DEFAULT_SHARDS = 8
 _PUBLIC_SAFETY_SURFACE_PREFIXES = (
     "loopx/public_safe_text.py",
     "loopx/chat.py",
@@ -50,11 +51,18 @@ _PUBLIC_SAFETY_TESTS = (
 )
 
 
-def default_pytest_parallelism(cpu_count: int | None = None) -> int:
-    """Choose single-wave shard concurrency sized to two-thirds of host CPUs (1..12)."""
+def default_pytest_parallelism(
+    cpu_count: int | None = None,
+    *,
+    platform_name: str | None = None,
+) -> int:
+    """Choose single-wave shard concurrency; cap macOS at 8 (half CPUs) to avoid P-core contention."""
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
     if cpus < 1:
         cpus = 1
+    platform = (platform_name or sys.platform).lower()
+    if platform == "darwin":
+        return min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
     return max(1, min(_MAX_DEFAULT_SHARDS, round(cpus * 2 / 3)))
 
 
@@ -424,6 +432,62 @@ def _require_clean_source(repo_root: Path) -> dict[str, Any]:
     return source
 
 
+def _ensure_chat_bundle(
+    *,
+    repo_root: Path,
+    python_bin: Path,
+    extra_bin_dirs: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Verify the source chat bundle, building and re-verifying if missing or stale."""
+    script_path = repo_root / "scripts" / "chat_bundle.py"
+    if not script_path.is_file():
+        raise RuntimeError(f"chat bundle script not found: {script_path}")
+    env = dict(os.environ)
+    prefix_bins = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
+    if env.get("PATH"):
+        prefix_bins.append(env["PATH"])
+    env["PATH"] = os.pathsep.join(prefix_bins)
+    verify_cmd = [str(python_bin), str(script_path), "verify", "--source"]
+    verify_first = subprocess.run(
+        verify_cmd,
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_first.returncode == 0:
+        return {"verified_initially": True, "built": False}
+    build_cmd = [str(python_bin), str(script_path), "build", "--install"]
+    build_res = subprocess.run(
+        build_cmd,
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if build_res.returncode != 0:
+        detail = (build_res.stderr or build_res.stdout).strip()
+        raise RuntimeError(
+            f"chat_bundle.py build --install failed (exit {build_res.returncode}): {detail}"
+        )
+    verify_second = subprocess.run(
+        verify_cmd,
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_second.returncode != 0:
+        detail = (verify_second.stderr or verify_second.stdout).strip()
+        raise RuntimeError(
+            f"chat_bundle.py verify --source failed after build (exit {verify_second.returncode}): {detail}"
+        )
+    return {"verified_initially": False, "built": True}
+
+
 def run_preflight(
     *,
     repo_root: Path,
@@ -648,6 +712,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--extra-bin-dir", type=Path, action="append", default=[])
     parser.add_argument("--pytest-arg", type=str, action="append", default=[])
     parser.add_argument("--no-keep-failed-namespaces", action="store_true")
+    parser.add_argument(
+        "--ensure-chat-bundle",
+        action="store_true",
+        help="Verify scripts/chat_bundle.py --source and build+re-verify if missing or stale.",
+    )
     return parser
 
 
@@ -667,6 +736,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
     source = _require_clean_source(repo_root)
+    if args.ensure_chat_bundle:
+        _ensure_chat_bundle(
+            repo_root=repo_root,
+            python_bin=python_bin,
+            extra_bin_dirs=extra_bins,
+        )
+        post_bundle_source = _require_clean_source(repo_root)
+        if post_bundle_source != source:
+            raise RuntimeError("candidate source changed while ensuring chat bundle")
     (output_dir / "source-identity.json").write_text(
         json.dumps(source, indent=2) + "\n", encoding="utf-8"
     )

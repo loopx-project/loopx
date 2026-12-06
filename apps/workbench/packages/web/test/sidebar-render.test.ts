@@ -4,7 +4,9 @@ import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { Thread } from '../src/api.js';
+import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
+import type { ExternalSession, Thread } from '../src/api.js';
+import type { AgentMarkInfo } from '../src/thread-cache.js';
 import { t } from '../src/i18n/index.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -26,16 +28,23 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
     }));
     assert.match(html, /Plain conversation/, 'a saved old filter does not hide ordinary conversations');
     assert.match(html, /Goal conversation/);
-    assert.doesNotMatch(html, /thread-groups activity/, 'a saved legacy activity flag does not trap users out of the unified sidebar');
+    // The list is by time by default: day labels, no folder headings, both conversations in it.
+    assert.match(html, /<nav class="thread-groups activity"/, 'the default list is by time, not by folder');
+    assert.doesNotMatch(html, /group-name/, 'the time list has no folder or section headings');
+    assert.match(html, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/, 'the order button sits beside search, pressed in while the list is by time');
+    // The switch is the bell it always was, in both orders; its red dot is for the Goal that waits on the person.
+    assert.match(html, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6a5\.5 5\.5 0 0111 0v5\.6/, 'the order button is the bell, as it always was');
+    assert.match(html, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell shows its dot while something waits on the person');
+    assert.doesNotMatch(html, /data-testid="sidebar-order-btn"[\s\S]{0,600}?M12 3\.5l1\.6 2\.3/, 'the order button is not a folder or a clock');
     assert.match(html, /data-testid="sidebar-segment"/);
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders Mobius icon only once in the top-left brand');
     assert.match(html, /brand-mobius[\s\S]*data-loop-cycle-state="idle"/);
     assert.match(html, /class="thread-row-dot is-waiting"/);
     assert.match(html, /class="thread-row-dot is-idle"/);
     assert.match(html, new RegExp(t('sidebar.search')));
-    assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?<line x1="4" y1="8\.5"/, 'sidebar footer renders fine sliders icon for settings');
-    assert.doesNotMatch(html, /M12 3\.5l1\.6 2\.3/, 'sidebar footer does not render the heavy multi-tooth gear icon');
-    assert.doesNotMatch(html, /thread-sub|activity-btn|bell-dot|sidebar-filter-wrap|handover-group/);
+    assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?M12 3\.5l1\.6 2\.3/, 'sidebar footer renders the gear icon for settings, as it always did');
+    assert.doesNotMatch(html, /<line x1="4" y1="8\.5"/, 'sidebar footer does not render the sliders icon');
+    assert.doesNotMatch(html, /thread-sub|sidebar-filter-wrap|handover-group/);
     assert.doesNotMatch(html, /sidebar-goals|sidebar-goal-tasks|loopx-btn|loopx-count/);
     assert.doesNotMatch(html, new RegExp(t('goals.allGoals')));
 
@@ -49,18 +58,243 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
 
     const parent = thread('Parent thread');
     const forkChild = thread('Fork branch', false, 'running');
-    const teamChild = thread('Team member');
+    const teamChild = thread('Team member', false, 'running');
     const branchHtml = renderToStaticMarkup(createElement(Sidebar, {
       threads: [parent],
-      forks: new Map([[parent.id, [{ thread: forkChild, kind: 'fork' as const }]]]),
+      forks: new Map([[parent.id, [{ thread: forkChild }]]]),
       members: new Map([[parent.id, [teamChild]]]),
       onForkSubchat() {},
       agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
+    assert.match(branchHtml, /handover-group team-group open/, 'active sub-conversations open the Calli branch drawer');
     assert.match(branchHtml, /Fork branch/, 'forked sub-conversations remain reachable in the sidebar');
     assert.match(branchHtml, /Team member/, 'collaboration team members remain reachable in the sidebar');
-    assert.match(branchHtml, /sidebar-sub-add/, 'onForkSubchat action remains reachable when fork sub-rows expand');
-    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows use status dots instead of repeating Mobius icons');
+    assert.match(branchHtml, /handover-member-badge/, 'sub-conversation rows render tri-badge tiles');
+    assert.match(branchHtml, /fork-add-row/, 'onForkSubchat action remains reachable when fork sub-rows expand');
+    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows keep Mobius brand icon unique');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('the workspace strip stays one row: All, a few real projects, one overflow button, and no decorative dots', () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
+  try {
+    // Sixteen folders the way a real machine collects them: real repos, per-task worktrees, hidden
+    // settings folders, temp folders and hash-named ones.
+    const dirs = [
+      '/home/me/code/task-todo_cd4ecbeb5c9430a1', '/home/me/code/loopx', '/home/me/code/personal-notes', '/home/me/code/server',
+      '/home/me/code/assistant', '/home/me/code/workdir', '/home/me/.claude', '/tmp', '/home/me/code/claude-probe',
+      '/home/me/code/task-todo_f3d850c78ada2d3f', '/home/me/code/loopx-review', '/home/me/.claude-magpie',
+      '/home/me/code/task-todo_b81fe2501fb114fe', '/home/me/code/6ee4a469cd4e91053847f5d3', '/home/me/code/agent-assets', '/home/me/code/web-app',
+    ];
+    const external = (cwd: string, sessionId: string, at: string): ExternalSession => ({ agent: 'claude', sessionId, cwd, title: 'External session', updatedAt: at });
+    const ext = dirs.map((cwd, i) => external(cwd, `s${i}`, `2026-01-${String(10 + i).padStart(2, '0')}T00:00:00Z`));
+    // A native conversation in web-app makes that folder a real project with something running.
+    const native = { id: 'native-1', title: 'Native loop', agent: 'codex', cwd: '/home/me/code/web-app', cwdReal: '/home/me/code/web-app', status: 'running' as const, queued: [], createdAt: '2026-01-20', updatedAt: '2026-01-20' } as Partial<Thread>;
+    const html = renderToStaticMarkup(createElement(Sidebar, {
+      threads: [native as Thread], external: ext, agents: [], sections: [], selectedId: null, personalDirectory: '/home/me/personal',
+      needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    }));
+    const strip = html.match(/<div class="sidebar-ws-strip"[^>]*data-testid="sidebar-ws-strip"[\s\S]*?<\/div><\/div>/)?.[0] ?? html.match(/data-testid="sidebar-ws-strip"[\s\S]*?<\/div>/)?.[0] ?? '';
+    assert.ok(strip, 'the strip renders');
+    assert.doesNotMatch(html, /sidebar-ws-heading/, 'no separate Workspaces title row');
+    assert.doesNotMatch(html, /dot-[0-3]/, 'no decorative pseudo-random dots');
+    assert.match(html, /data-testid="sidebar-ws-more"[^>]*aria-haspopup="menu"/, 'one overflow menu trigger');
+    assert.match(strip, /\+14</, 'the other fourteen folders wait behind the menu');
+    const chipLabels = [...strip.matchAll(/<span class="sidebar-ws-chip-label">([^<]+)<\/span>/g)].map((m) => m[1]);
+    assert.deepEqual(chipLabels, ['web-app', 'agent-assets'], 'the running native project first, then the newest external one; task-todo_* and hidden folders are not laid out');
+    assert.match(strip, /sidebar-ws-dot is-running/, 'the running folder shows one quiet status dot');
+    assert.equal((strip.match(/sidebar-ws-dot/g) ?? []).length, 1, 'idle chips show no dot at all');
+    assert.equal((strip.match(/aria-pressed="true"/g) ?? []).length, 1, 'only All is active');
+    for (const noise of ['task-todo', '.claude', 'tmp', 'probe', '6ee4a469']) assert.doesNotMatch(strip, new RegExp(noise), `${noise} stays out of the row`);
+  } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('the list is by time until the order button asks for folders; both show the same strip and one line per row', () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const byTime = { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; } };
+  const byFolder = { getItem(key: string) { return key.endsWith('.activity') ? '0' : null; } };
+  const thread = (id: string, cwd: string, at: string) => ({ id, title: id, agent: 'codex', cwd, cwdReal: cwd, status: 'idle', queued: [], createdAt: at, updatedAt: at } as Partial<Thread>) as Thread;
+  const threads = [thread('alpha', '/code/api-service', '2026-03-02T10:00:00'), thread('beta', '/code/web-app', '2026-03-01T10:00:00'), thread('gamma', '/code/api-service', '2026-02-20T10:00:00')];
+  const props = { threads, agents: [], sections: [], selectedId: null, needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {} };
+  const titles = (html: string) => [...html.matchAll(/<span class="thread-title">([^<]+)<\/span>/g)].map((m) => m[1]);
+  try {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: byTime });
+    const time = renderToStaticMarkup(createElement(Sidebar, props));
+    assert.deepEqual(titles(time), ['alpha', 'beta', 'gamma'], 'by time the newest conversation comes first, whatever folder it is in');
+    assert.doesNotMatch(time, /group-name/, 'no folder headings break the time list apart');
+    assert.match(time, /<span class="thread-dir">api-service<\/span>/, 'out of its folder a row still names the folder, faintly');
+    assert.doesNotMatch(time, /thread-preview/, 'every row stays one line');
+    assert.match(time, /data-testid="sidebar-order-btn"[^>]*aria-pressed="true"/);
+    assert.doesNotMatch(time, /<span class="bell-dot"/, 'nothing waiting on the person, so the bell keeps its dot hidden');
+    assert.match(time, /data-testid="sidebar-ws-strip"/, 'the workspace strip is there in the time view');
+
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: byFolder });
+    const folder = renderToStaticMarkup(createElement(Sidebar, props));
+    assert.match(folder, /data-testid="sidebar-order-btn"[^>]*aria-pressed="false"/);
+    assert.match(folder, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6/, 'switched to folders, the button is still the bell: the icon never changes');
+    assert.match(folder, /<span class="group-name" title="\/code\/api-service">/, 'the folder view groups the conversations under their folder');
+    assert.deepEqual(titles(folder), ['alpha', 'gamma', 'beta'], 'folders follow their newest conversation; inside a folder the newest comes first');
+    assert.match(folder, /data-testid="sidebar-ws-strip"/, 'the same workspace strip is there in the folder view');
+  } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, full branch management when expanded, and works on loop and merged views', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const agents: AgentMarkInfo[] = [
+    { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' },
+    { id: 'claude', label: 'Claude', icon: 'M12 2l10 20H2z' },
+  ];
+  const make = (id: string, over: Partial<Thread> = {}): Thread => ({
+    id, title: id, agent: 'codex', cwd: '/work/project', cwdReal: '/work/project',
+    status: 'idle', queued: [], createdAt: '2026-03-01T10:00:00Z', updatedAt: '2026-03-01T10:00:00Z',
+    ...over,
+  } as Thread);
+
+  try {
+    // 1) Collapsed idle topic with 5 branches shows stacked mini-icons (3 + "+2") and expands on click to show tri-badges, fork-tag-pill, and "+ 接力新分支".
+    const root = make('loop-root', { title: 'Main loop topic', loopxInfo: { goalId: 'g-1', goalTitle: 'Ship feature', missing: false, basis: 'workbench', source: 'binding' } });
+    const forks = [
+      make('f-1', { title: 'Handoff check', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', forkTag: 'Review', updatedAt: '2026-03-05T10:00:00Z' }),
+      make('f-2', { title: 'Native fork', agent: 'codex', forkGroup: 'loop-root', forkKind: 'fork', updatedAt: '2026-03-04T10:00:00Z' }),
+      make('f-3', { title: 'Side ask', agent: 'claude', forkGroup: 'loop-root', forkKind: 'ask', updatedAt: '2026-03-03T10:00:00Z' }),
+      make('f-4', { title: 'Older branch 1', agent: 'codex', forkGroup: 'loop-root', forkKind: 'handoff', updatedAt: '2026-03-02T10:00:00Z' }),
+      make('f-5', { title: 'Older branch 2', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', doneAt: '2026-03-01T12:00:00Z', updatedAt: '2026-03-01T12:00:00Z' }),
+    ];
+    const selected: string[] = [];
+    const forkedFor: string[] = [];
+    const menuFor: string[] = [];
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [root],
+        forks: new Map([[root.id, forks.map((thread) => ({ thread }))]]),
+        agents, sections: [], selectedId: null,
+        onForkSubchat(th) { forkedFor.push(th.id); },
+        onSelect(id) { selected.push(id); },
+        onThreadMenu(th) { menuFor.push(th.id); },
+        onNew() {}, onNewIn() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const toggleBtn = renderer.root.findByProps({ className: 'handover-toggle' });
+    assert.equal(toggleBtn.props['aria-expanded'], false, 'idle branches start collapsed');
+    assert.equal(renderer.root.findAllByProps({ className: 'stack-chip dim' }).length, 3, 'collapsed stack shows 3 mini agent icons');
+    assert.equal(renderer.root.findByProps({ className: 'stack-more' }).children.join(''), '+2', 'collapsed stack shows +2 overflow');
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-members' }).length, 0);
+
+    // Click toggle -> expands all 5 branches + "+ 接力新分支"
+    await act(async () => { toggleBtn.props.onClick(); });
+    assert.equal(renderer.root.findByProps({ className: 'handover-toggle' }).props['aria-expanded'], true);
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-member-badge' }).length, 4, '4 non-done/non-status badges');
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-member-badge has-status' }).length, 1, '1 done badge with check mark');
+    assert.equal(renderer.root.findByProps({ className: 'fork-tag-pill' }).children.join(''), 'Review');
+    const firstChildBtn = renderer.root.findByProps({ 'data-thread-id': 'f-1' });
+    await act(async () => { firstChildBtn.props.onClick(); });
+    assert.deepEqual(selected, ['f-1']);
+    await act(async () => { firstChildBtn.props.onContextMenu({ preventDefault() {}, clientX: 10, clientY: 20 }); });
+    assert.deepEqual(menuFor, ['f-1']);
+    const addBtn = renderer.root.findByProps({ className: 'fork-add-row' });
+    await act(async () => { addBtn.props.onClick(); });
+    assert.deepEqual(forkedFor, ['loop-root']);
+    await act(async () => { renderer.unmount(); });
+
+    // 2) Hot branch auto-opens in peek mode with fork-peek-more; clicking fork-peek-more reveals quiet branches & fork-add-row.
+    const hotFork = make('f-hot', { title: 'Hot running branch', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', status: 'running', updatedAt: '2026-03-06T10:00:00Z' });
+    const quietFork = make('f-quiet', { title: 'Quiet branch', agent: 'codex', forkGroup: 'loop-root', forkKind: 'fork', updatedAt: '2026-03-02T10:00:00Z' });
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [root],
+        forks: new Map([[root.id, [{ thread: hotFork }, { thread: quietFork }]]]),
+        agents, sections: [], selectedId: null,
+        onForkSubchat() {}, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-hot' }).length, 1, 'hot branch auto-peeks');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-quiet' }).length, 0, 'quiet branch folds behind peek-more');
+    const peekMore = renderer.root.findByProps({ className: 'fork-peek-more' });
+    await act(async () => { peekMore.props.onClick(); });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-quiet' }).length, 1, 'clicking peek-more reveals quiet branches');
+    assert.equal(renderer.root.findAllByProps({ className: 'fork-add-row' }).length, 1, 'add branch row appears once all branches are expanded');
+    await act(async () => { renderer.unmount(); });
+
+    // 3) Cross-machine merged view preserves sub-conversation drawer and routes clicks via onOpenElsewhere.
+    const remoteRoot = make('remote-root', { title: 'Remote main', updatedAt: '2026-03-06T11:00:00Z' });
+    const remoteFork = make('remote-fork', { title: 'Remote active branch', agent: 'claude', forkGroup: 'remote-root', forkKind: 'handoff', status: 'running', updatedAt: '2026-03-06T12:00:00Z' });
+    const openedElsewhere: Array<[string | null, string]> = [];
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [],
+        merged: [{ hostId: 'gpu', label: 'GPU', state: 'live', at: '2026-03-06T12:00:00Z', threads: [remoteRoot, remoteFork], agents }],
+        hostId: null,
+        agents, sections: [], selectedId: null,
+        onOpenElsewhere(h, id) { openedElsewhere.push([h, id]); },
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const remoteBranchBtn = renderer.root.findByProps({ 'data-thread-id': 'remote-fork' });
+    await act(async () => { remoteBranchBtn.props.onClick(); });
+    assert.deepEqual(openedElsewhere, [['gpu', 'remote-fork']]);
+    await act(async () => { renderer.unmount(); });
+
+    // 4) Loop rows never stuff internal team members or dispatched subtasks into the sidebar drawer:
+    //    a loop with only team/dispatched stays a clean single row; a loop with manual forks shows only the manual forks.
+    const loopWithTeamOnly = make('loop-team-only', {
+      title: 'Clean single-row loop',
+      loopxInfo: { goalId: 'g-2', goalTitle: 'Clean loop', missing: false, basis: 'workbench', source: 'binding' },
+    });
+    const loopTeamChild = make('loop-team-member', { title: 'Internal teammate', status: 'running' });
+    const loopDispatchedChild = make('loop-dispatched', { title: 'Dispatched subtask', status: 'running' });
+    const loopManualFork = make('loop-manual-fork', { title: 'Manual handoff branch', agent: 'claude', forkGroup: 'loop-team-only', forkKind: 'handoff', updatedAt: '2026-03-06T12:00:00Z' });
+    const ordinaryWithTeam = make('chat-with-team', { title: 'Ordinary chat with team' });
+    const chatTeamChild = make('chat-team-member', { title: 'Chat teammate', status: 'running' });
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [loopWithTeamOnly, ordinaryWithTeam],
+        members: new Map([
+          [loopWithTeamOnly.id, [loopTeamChild]],
+          [ordinaryWithTeam.id, [chatTeamChild]],
+        ]),
+        dispatchedChildren: new Map([[loopWithTeamOnly.id, [loopDispatchedChild]]]),
+        agents, sections: [], selectedId: null,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-member' }).length, 0, 'loop internal team members stay out of sidebar drawer');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-dispatched' }).length, 0, 'loop dispatched subtasks stay out of sidebar drawer');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'chat-team-member' }).length, 1, 'ordinary chat keeps team members in sidebar drawer');
+    await act(async () => { renderer.unmount(); });
+
+    // When a loop ALSO has a user-created manual fork, only the manual fork shows under the loop row (collapsed by default when idle).
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [loopWithTeamOnly],
+        members: new Map([[loopWithTeamOnly.id, [loopTeamChild]]]),
+        forks: new Map([[loopWithTeamOnly.id, [{ thread: loopManualFork }]]]),
+        agents, sections: [], selectedId: null,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const loopToggle = renderer.root.findByProps({ className: 'handover-toggle' });
+    assert.equal(loopToggle.props['aria-expanded'], false, 'idle manual fork on a loop starts collapsed');
+    await act(async () => { loopToggle.props.onClick(); });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-manual-fork' }).length, 1, 'manual fork expands on click');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'loop-team-member' }).length, 0, 'internal team member remains excluded from loop drawer');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
 });

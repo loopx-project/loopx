@@ -279,7 +279,8 @@ def _source_fingerprint() -> str:
         subdirectories[:] = [name for name in subdirectories if name != "node_modules"]
         # Node also caches the JSON contracts imported by the authority reducers.
         sources.extend(Path(directory) / name for name in filenames if name.endswith((".ts", ".json")))
-    sources.extend(path for path in (root / "package.json", root / "package-lock.json", oar_package_manifest_path())
+    sources.extend(path for path in (root / "package.json", root / "package-lock.json", oar_package_manifest_path(),
+                                     control_plane_dir / "runtime" / "private_permissions.py")
                    if path.is_file())
     for path in sorted(sources):
         rel = path.relative_to(root).as_posix()
@@ -842,6 +843,8 @@ class OarSessionClient:
                 "--fingerprint",
                 fingerprint,
             ]
+            if sys.platform == "win32":
+                cmd.extend(["--python", sys.executable])
             # Capture startup stderr in an unlinked TemporaryFile so the daemon
             # never deadlocks on a full pipe and never hits EPIPE after startup
             # when the client closes its handle.
@@ -1539,6 +1542,37 @@ def _call_abort_with_fence(
     return reply if isinstance(reply, dict) else {}
 
 
+def abort_streaming_oar_turn(
+    client: object, session_key: str, turn_id: str, stream_done: threading.Event,
+    *, retry_timeout: float = 5.0, rpc_timeout: float = 5.0,
+) -> None:
+    """Cancel only this dispatch; its control frame may arrive ahead of its prompt."""
+    deadline = time.monotonic() + max(0.1, retry_timeout)
+    reason = "no_active_turn"
+    while not stream_done.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            reply = _call_abort_with_fence(
+                client, session_key, expected_turn_id=turn_id, timeout=min(max(0.25, rpc_timeout), remaining),
+            )
+        except OarHostError as exc:
+            if exc.code == "oar_turn_mismatch" or exc.code in OAR_TERMINAL_SESSION_REJECTIONS:
+                return
+            raise
+        outcome = reply.get("outcome")
+        if isinstance(outcome, dict) and outcome.get("kind") == "accepted":
+            return
+        if not isinstance(outcome, dict) or outcome.get("code") != "no_active_turn":
+            reason = str(outcome.get("code") or outcome.get("kind")) if isinstance(outcome, dict) else "invalid response"
+            break
+        stream_done.wait(min(0.025, remaining))
+    if not stream_done.is_set():
+        raise OarHostError("oar_abort_unconfirmed", f"OAR did not confirm cancellation of turn '{turn_id}' ({reason})",
+                           failure_kind="transport_lost")
+
+
 def _resolve_guarded_turn_id(
     prompt_params: dict[str, object] | Callable[[], dict[str, object]],
     explicit_turn_id: str | None,
@@ -1612,84 +1646,15 @@ def run_guarded_oar_turn(
     is_real_client = isinstance(client, OarSessionClient)
 
     def _abort_active_turn() -> None:
-        retry_deadline = time.monotonic() + max(0.1, abort_retry_timeout)
-        while not stream_done.is_set():
-            remaining = max(0.05, retry_deadline - time.monotonic())
-            rpc_timeout = min(max(0.25, abort_rpc_timeout), max(0.25, remaining))
-            try:
-                reply = _call_abort_with_fence(
-                    client,
-                    session_key,
-                    expected_turn_id=allocated_turn_id,
-                    timeout=rpc_timeout,
-                )
-            except OarHostError as exc:
-                if exc.code == "oar_turn_mismatch" or exc.code in OAR_TERMINAL_SESSION_REJECTIONS:
-                    return
-                _LOGGER.warning(
-                    "OAR guarded turn abort failed for session=%s turn=%s: %s",
-                    session_key,
-                    allocated_turn_id,
-                    exc,
-                )
-                abort_error.append(exc)
-                cancel_event.set()
-                return
-            except (OSError, TimeoutError) as exc:
-                _LOGGER.warning(
-                    "OAR guarded turn abort transport error for session=%s turn=%s: %s",
-                    session_key,
-                    allocated_turn_id,
-                    exc,
-                )
-                abort_error.append(exc)
-                cancel_event.set()
-                return
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning(
-                    "OAR guarded turn abort raised unexpected error for session=%s turn=%s: %s",
-                    session_key,
-                    allocated_turn_id,
-                    exc,
-                )
-                abort_error.append(exc)
-                cancel_event.set()
-                return
-
-            outcome = reply.get("outcome")
-            if not isinstance(outcome, dict):
-                return
-            kind = outcome.get("kind")
-            code = outcome.get("code")
-            if kind == "accepted":
-                return
-            if code == "no_active_turn":
-                if stream_done.wait(0.025):
-                    return
-                if time.monotonic() >= retry_deadline:
-                    if stream_done.is_set():
-                        return
-                    err = OarHostError(
-                        "oar_abort_unconfirmed",
-                        f"OAR did not confirm cancellation of turn '{allocated_turn_id}' (no_active_turn)",
-                        failure_kind="transport_lost",
-                    )
-                    _LOGGER.warning("%s", err)
-                    abort_error.append(err)
-                    cancel_event.set()
-                    return
-                continue
-            if stream_done.is_set():
-                return
-            err = OarHostError(
-                "oar_abort_unconfirmed",
-                f"OAR rejected cancellation of turn '{allocated_turn_id}': {code or kind}",
-                failure_kind="transport_lost",
+        try:
+            abort_streaming_oar_turn(
+                client, session_key, allocated_turn_id, stream_done,
+                retry_timeout=abort_retry_timeout, rpc_timeout=abort_rpc_timeout,
             )
-            _LOGGER.warning("%s", err)
-            abort_error.append(err)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("OAR guarded turn abort failed for session=%s turn=%s: %s", session_key, allocated_turn_id, exc)
+            abort_error.append(exc)
             cancel_event.set()
-            return
 
     def _watch_running() -> None:
         interval = max(0.01, float(check_interval))
