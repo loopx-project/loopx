@@ -33,6 +33,7 @@ test('Claude gateway discovery reads account settings and capabilities without s
   assert.equal(models[1].label, 'Gateway Opus');
   assert.equal(gateway.state.requests.length, 2, 'all discovery pages are read');
   assert.ok(gateway.state.requests.every(r => r.authorization === 'Bearer gateway-test-token'));
+  assert.ok(gateway.state.requests.every(r => r.acceptEncoding === 'identity'), 'discovery asks every gateway for a plain body');
   assert.equal(await adapter.models(), models, 'reuse the discovered catalog until refreshed');
   gateway.state.models.push({ id: 'claude-gpt-6-sol', display_name: 'Gateway GPT 6' });
   assert.equal((await adapter.models(true)).length, 5, 'refresh discovers a new visible model');
@@ -83,6 +84,20 @@ test('Claude gateway failures stay visible and are retried instead of caching an
   gateway.state.status = 200;
   gateway.state.models = [{ id: 'claude-openrouter-4o' }];
   assert.equal((await adapter.models())[0].id, 'claude-openrouter-4o');
+});
+
+test('Claude gateway discovery asks for a plain body, so a forwarding gateway that cannot decode compression still answers the catalog', async t => {
+  const gateway = await modelGateway();
+  t.after(() => gateway.close());
+  gateway.state.failCompressed = true;
+  gateway.state.models = [{ id: 'claude-gpt-6-1-sol', display_name: 'Gateway GPT 6.1 Sol' }, { id: 'claude-gpt-5-6-sol', display_name: 'Gateway GPT 5.6 Sol' }];
+  const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], {
+    ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_AUTH_TOKEN: 'gateway-test-token', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1',
+  });
+  const models = await adapter.models();
+  assert.deepEqual(models.map(m => m.id), ['claude-gpt-6-1-sol', 'claude-gpt-5-6-sol']);
+  assert.equal(gateway.state.requests.length, 1, 'the first request already succeeds');
+  assert.equal(gateway.state.requests[0].acceptEncoding, 'identity');
 });
 
 test('local Ferry models carry upstream loads without inventing queue sizes, and refresh drops failed reads', async t => {

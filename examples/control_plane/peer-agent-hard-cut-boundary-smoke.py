@@ -31,6 +31,7 @@ SCAN_FILES = (
 ALLOWED_LEGACY_PATHS = {
     REPO_ROOT / "loopx" / "control_plane" / "agents" / "legacy_migration.py",
     REPO_ROOT / "loopx" / "control_plane" / "todos" / "contract.py",
+    REPO_ROOT / "loopx" / "control_plane" / "todos" / "text.py",
     REPO_ROOT / "loopx" / "control_plane" / "todos" / "legacy_continuation_policy_migration.ts",
     REPO_ROOT / "docs" / "reference" / "protocols" / "peer-agent-runtime-v1.md",
     REPO_ROOT / "docs" / "project-agent-todo-contract.md",

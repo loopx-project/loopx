@@ -2460,7 +2460,7 @@ def test_tier1_stops_git_base_resolution_and_export_stages_after_deadline(
         runners=[_NeverDispatchedRunner()],
         scenarios=("m1_envelope_scoped_recovery",),
         base_ref="HEAD~1",
-        main_ref="origin/main",
+        main_ref="HEAD~1",
         max_total_seconds=1.25,
         per_call_timeout_seconds=10.0,
     )

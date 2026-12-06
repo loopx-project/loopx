@@ -131,11 +131,10 @@ export function inlineNormalWorkOpening(context: JsonObject, envelopeConstraints
   // On ambiguous inputs keep the full reader and its original context.
   if (lane?.next_step != null && (lane.todo_id !== identity.todo_id || typeof lane.agent_id !== "string" ||
       !lane.agent_id || lane.agent_id !== identity.agent_id ||
-      typeof lane.next_step !== "string" || !lane.next_step ||
-      typeof lane.next_action_basis !== "string" || !lane.next_action_basis)) return undefined;
+      typeof lane.next_step !== "string" || !lane.next_step.trim())) return undefined;
   const workOpening = {effective_action: context.effective_action, reason: context.reason,
     selected_todo: context.selected_todo,
-    ...(lane?.next_step != null ? {next_step: lane.next_step, next_action_basis: lane.next_action_basis} : {}),
+    ...(lane?.next_step != null ? {next_step: lane.next_step} : {}),
     settlement_identity: identity,
     settlement_command: writeback.semantic_closeout_command_template};
   if (Buffer.byteLength(JSON.stringify(workOpening)) > MAX_INLINE_WORK_FACTS_BYTES) return undefined;
@@ -1451,14 +1450,14 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       replanReversal = scopedReplanYardstickReversal(context);
     }
   }
-  include("agent_lane_next_action", "next_step");
-  include("agent_lane_next_action", "next_action_basis");
-  include("interaction_contract", "user_channel");
-  for (const field of ["primary_action", "delivery_allowed", "must_attempt", "quiet_noop_allowed", "next_task_action"])
-    include("interaction_contract", "agent_channel", field);
   const cli = object(interaction.cli_channel), planPath = SETTLEMENT_PLAN_PATH;
   const plan = object(cli?.settlement_plan);
   const readyIdentity = readySettlementIdentity(context, interaction, plan);
+  include("agent_lane_next_action", "next_step");
+  if (!readyIdentity) include("agent_lane_next_action", "next_action_basis");
+  include("interaction_contract", "user_channel");
+  for (const field of ["primary_action", "delivery_allowed", "must_attempt", "quiet_noop_allowed", "next_task_action"])
+    include("interaction_contract", "agent_channel", field);
   const deferredReentry = hasBoundDatedTodoReentry(context, interaction, plan);
   const turnBindingRequired = cli?.turn_binding_required === true;
   const admissionFields = ["next_cli_actions", "spend_allowed_now", "spend_after_validation", "spend_policy"];
@@ -1488,7 +1487,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const work = ["interaction_contract", "agent_channel", "work_context"];
   const sources = object(channel?.work_context)?.sources;
   const unreadPointers = at(details, ["unread_context_index", "pointers"]);
-  const deferred = supportingSource && details && details.path === supportingSource.path
+  const deferred = details && supportingSource && details.path === supportingSource.path
     && details.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
     ? new Set(unreadPointers) : undefined;
   const sourceRows = Array.isArray(sources) ? sources.map((source, index) => {

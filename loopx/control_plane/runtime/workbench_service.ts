@@ -1,14 +1,14 @@
 /** Foreground native-service worker. The OS, not this process, owns restarting. */
 import { spawn } from 'node:child_process';
 import { closeSync, openSync, readFileSync, appendFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { prepareLaunch, socketAlive } from './workbench.ts';
 
 const state = process.argv[2];
 try {
   if (!state) throw new Error('Workbench service requires its state directory.');
   const saved = JSON.parse(readFileSync(join(state, 'launch.json'), 'utf8'));
-  const launch = await prepareLaunch(state, { action: 'start', sourceRoot: '', appDir: saved.appDir,
+  const launch = await prepareLaunch(state, { action: 'start', sourceRoot: resolve(import.meta.dirname, '../../..'), appDir: saved.appDir,
     envFile: saved.envFile, port: saved.port });
   if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOCHAT_DATA_DIR!, 'coordination/calli.sock')))
     throw new Error('Another daemon already uses this state; no process was stopped.');

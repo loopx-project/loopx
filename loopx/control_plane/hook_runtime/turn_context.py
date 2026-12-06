@@ -230,18 +230,25 @@ def host_context_projection(request: Mapping[str, object]) -> dict[str, object]:
             else []
         )
         projection["capability_instructions"] = instructions_list
-        projection["capability_result_fields"] = (
-            dict(raw_result_fields)
-            if isinstance(raw_result_fields, Mapping)
-            else {}
-        )
+        projection["capability_result_fields"] = capability_result_fields(request)
     return projection
+
+
+def _canonicalize_schema_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            str(key): _canonicalize_schema_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, list):
+        return [_canonicalize_schema_value(item) for item in value]
+    return value
 
 
 def capability_result_fields(
     request: Mapping[str, object] | None,
 ) -> dict[str, object]:
-    """Return declared capability result fields from a host request packet."""
+    """Return declared capability result fields in deterministic key order."""
 
     value = (
         request.get("capability_result_fields")
@@ -250,4 +257,7 @@ def capability_result_fields(
     )
     if not isinstance(value, Mapping):
         return {}
-    return {str(key): item for key, item in value.items()}
+    return {
+        str(key): _canonicalize_schema_value(item)
+        for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+    }

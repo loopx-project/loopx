@@ -132,7 +132,7 @@ def route_for_request(request: dict) -> dict:
 
 
 def return_route(path: Path) -> dict | None:
-    if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if not BARE_SHA256_PATTERN.fullmatch(path.stem):
         return None
     rows = _read(path.parents[1], _QUERIES["requestById"], (path.stem,))
     return route_for_request(_decode(rows[0][0])) if rows else None

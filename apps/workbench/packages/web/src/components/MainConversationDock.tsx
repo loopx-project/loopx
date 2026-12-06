@@ -17,11 +17,11 @@ import {
   useLoopMatterState,
   type ClassifiedLoopTask,
   type LoopMatterState,
+  type LoopSupervisionOutcome,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
-import { Popover } from './Popover';
 import { CoreActionProposalCard } from './StewardInlineCards';
-import { IconClose, IconPlus, IconSliders } from './icons';
+import { IconCheck, IconClose, IconPlus, IconShield } from './icons';
 
 export { filterMainDockApprovalCards };
 
@@ -40,8 +40,10 @@ export interface MainConversationDockProps {
   sharedState?: LoopMatterState;
   openTab?: MainDockTab | null;
   onOpenTabChange?: (tab: MainDockTab | null) => void;
-  /** When true, converges pending approvals into one pure-white 1px numbered inline decision card (1/2/3/Esc) and hides the 4 floating capsule pills. */
+  /** When true, renders the compact dual-pill supervision dock (multi-option list, quick detail card, in-progress supervision panel) above the composer. */
   inlineDecision?: boolean;
+  onOpenOverview?: () => void;
+  onOpenGeneralSettings?: () => void;
   onOpenThread: (threadId: string) => void;
   onOpenGoal?: (goalId: string) => void;
   onChanged: () => void;
@@ -60,6 +62,29 @@ interface ScopedApprovalState {
   busyIds: string[];
   notice: string | null;
   error: string | null;
+}
+
+interface ScopedSupervisionPartialFailure {
+  error: string | null;
+  retrying: boolean;
+  priorReceiptAt: string | null;
+  priorStandingArmedAt: string | null;
+}
+
+function getAllSkippedSupervisionError(outcome: LoopSupervisionOutcome | null): string | null {
+  if (
+    !outcome ||
+    outcome.mode !== 'supervise' ||
+    outcome.eligibleTaskCount <= 0 ||
+    outcome.activeGrantCount > 0 ||
+    outcome.skippedTasks.length === 0
+  ) {
+    return null;
+  }
+  const uniqueReasons = Array.from(
+    new Set(outcome.skippedTasks.map((item) => item.reason.trim()).filter(Boolean)),
+  );
+  return uniqueReasons.join('; ') || 'supervision_grant_failed';
 }
 
 const EMPTY_DISPATCH_STATE: ScopedDispatchState = {
@@ -124,6 +149,8 @@ export function MainConversationDock({
   openTab: controlledOpenTab,
   onOpenTabChange,
   inlineDecision = false,
+  onOpenOverview,
+  onOpenGeneralSettings,
   onOpenThread,
   onOpenGoal,
   onChanged,
@@ -404,15 +431,215 @@ export function MainConversationDock({
     [inProgressTasks, waitingTasks],
   );
 
-  // Scoped index for cycling through multiple pending inline decision cards.
-  const [decisionIdxByScope, setDecisionIdxByScope] = useState<Record<string, number>>({});
-  const rawDecisionIdx = decisionIdxByScope[scopeKey] ?? 0;
-  const activeDecisionIdx = approvalCards.length > 0 ? Math.min(rawDecisionIdx, approvalCards.length - 1) : 0;
-  const activeDecisionCard = approvalCards[activeDecisionIdx] ?? null;
+  // Scoped supervision dock state (multi-option list, detail drill-in, dismiss memory, and in-progress panel).
+  const [panelChoiceByScope, setPanelChoiceByScope] = useState<Record<string, 'approvals' | 'in_progress' | null | undefined>>({});
+  const [dismissedIdsByScope, setDismissedIdsByScope] = useState<Record<string, string[]>>({});
+  const [selectedCardIdByScope, setSelectedCardIdByScope] = useState<Record<string, string | null>>({});
+  const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
+  const [doneOpenByScope, setDoneOpenByScope] = useState<Record<string, boolean>>({});
+  const [supScopeOpenByScope, setSupScopeOpenByScope] = useState<Record<string, boolean>>({});
+  const [partialFailureByScope, setPartialFailureByScope] = useState<Record<string, ScopedSupervisionPartialFailure | null>>({});
+  const partialFailureByScopeRef = useRef(partialFailureByScope);
+  partialFailureByScopeRef.current = partialFailureByScope;
 
-  const setDecisionIdx = (next: number) => {
-    setDecisionIdxByScope((prev) => ({ ...prev, [scopeKey]: next }));
-  };
+  const currentPartialFailure = partialFailureByScope[scopeKey] ?? null;
+  const activePartialFailure = useMemo(() => {
+    if (!currentPartialFailure) return null;
+    const receipt = state.supervisionUi.receipt;
+    const hasNewSuperviseSuccess =
+      !state.supervisionUi.error &&
+      receipt?.mode === 'supervise' &&
+      receipt.executedAt !== currentPartialFailure.priorReceiptAt &&
+      getAllSkippedSupervisionError(receipt) === null;
+    const hasNewStandingIntent =
+      !state.supervisionUi.error &&
+      Boolean(state.standingIntent) &&
+      state.standingIntent?.armedAt !== currentPartialFailure.priorStandingArmedAt;
+    if (hasNewSuperviseSuccess || hasNewStandingIntent) return null;
+    return currentPartialFailure;
+  }, [currentPartialFailure, state.supervisionUi.error, state.supervisionUi.receipt, state.standingIntent]);
+
+  useEffect(() => {
+    if (currentPartialFailure && !activePartialFailure) {
+      setPartialFailureByScope((prev) => (prev[scopeKey] ? { ...prev, [scopeKey]: null } : prev));
+    }
+  }, [scopeKey, currentPartialFailure, activePartialFailure]);
+
+  const hasNewUndismissedApproval = useMemo(() => {
+    if (approvalCards.length === 0) return false;
+    const dismissed = new Set(dismissedIdsByScope[scopeKey] ?? []);
+    return approvalCards.some((c) => !dismissed.has(c.id));
+  }, [approvalCards, dismissedIdsByScope, scopeKey]);
+
+  const panelChoice = panelChoiceByScope[scopeKey];
+  const activeSupPanel: 'approvals' | 'in_progress' | null = useMemo(() => {
+    if (!inlineDecision) return null;
+    if (openTab === 'dispatch') return 'in_progress';
+    if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
+    if (panelChoice === 'in_progress') return 'in_progress';
+    if (panelChoice === 'approvals') return approvalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
+    if (hasNewUndismissedApproval) return 'approvals';
+    return null;
+  }, [inlineDecision, openTab, approvalCards.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
+
+  const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
+  const activeDecisionCard = useMemo(
+    () => (rawSelectedCardId ? approvalCards.find((c) => c.id === rawSelectedCardId) ?? null : null),
+    [rawSelectedCardId, approvalCards],
+  );
+
+  const closeSupPanel = useCallback(() => {
+    setDismissedIdsByScope((prev) => ({
+      ...prev,
+      [scopeKey]: approvalCards.map((c) => c.id),
+    }));
+    setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: null }));
+    setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
+    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
+  }, [scopeKey, approvalCards, openTab]);
+
+  const selectSupPanel = useCallback((next: 'approvals' | 'in_progress') => {
+    if (activeSupPanel === next) {
+      closeSupPanel();
+      return;
+    }
+    if (next === 'in_progress' && approvalCards.length > 0) {
+      setDismissedIdsByScope((prev) => ({
+        ...prev,
+        [scopeKey]: approvalCards.map((c) => c.id),
+      }));
+    }
+    setPanelChoiceByScope((prev) => ({ ...prev, [scopeKey]: next }));
+    setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
+    if (openTab === 'approvals' || openTab === 'dispatch') setOpenTab(null);
+  }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, openTab]);
+
+  const clearSelectedCard = useCallback(() => {
+    setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
+  }, [scopeKey]);
+
+  const dismissPartialFailure = useCallback(() => {
+    setPartialFailureByScope((prev) => ({ ...prev, [scopeKey]: null }));
+  }, [scopeKey]);
+
+  const retryPartialSupervision = useCallback(async () => {
+    const originScope = scopeKey;
+    const current = partialFailureByScopeRef.current[originScope];
+    if (!current || current.retrying || state.supervisionUi.busy) return;
+    const priorReceiptAt = state.supervisionUi.receipt?.executedAt ?? current.priorReceiptAt;
+    const priorStandingArmedAt = state.standingIntent?.armedAt ?? current.priorStandingArmedAt;
+    setPartialFailureByScope((prev) => {
+      const entry = prev[originScope];
+      if (!entry) return prev;
+      return { ...prev, [originScope]: { ...entry, retrying: true } };
+    });
+    let supOutcome: LoopSupervisionOutcome | null = null;
+    let supThrownError: string | null = null;
+    try {
+      supOutcome = await state.runSupervision('supervise', 'top_bar');
+    } catch (err) {
+      supThrownError = err instanceof Error ? err.message : String(err);
+    }
+    const failedGrantReason = getAllSkippedSupervisionError(supOutcome);
+    const supFailed = supThrownError !== null || supOutcome === null || failedGrantReason !== null;
+    if (supFailed) {
+      setPartialFailureByScope((prev) => {
+        const entry = prev[originScope];
+        if (!entry) return prev;
+        return {
+          ...prev,
+          [originScope]: {
+            error: supThrownError ?? failedGrantReason,
+            retrying: false,
+            priorReceiptAt,
+            priorStandingArmedAt,
+          },
+        };
+      });
+    } else {
+      setPartialFailureByScope((prev) => ({ ...prev, [originScope]: null }));
+      if (scopeRef.current === originScope) reloadNow();
+      else onChanged();
+    }
+  }, [scopeKey, state, reloadNow, onChanged]);
+
+  const runDetailApprovalAction = useCallback(
+    async (busyKey: string, action: () => Promise<unknown>) => {
+      const originScope = scopeKey;
+      await runScopedApprovalAction(busyKey, action);
+      setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+    },
+    [scopeKey],
+  );
+
+  const runAllowAndSuperviseAction = useCallback(
+    async (approvalId: string, optionId: string) => {
+      const originScope = scopeKey;
+      if ((approvalByScope[originScope]?.busyIds ?? []).includes(approvalId)) return;
+      const priorReceiptAt = state.supervisionUi.receipt?.executedAt ?? null;
+      const priorStandingArmedAt = state.standingIntent?.armedAt ?? null;
+
+      updateApprovalScope(originScope, (prev) => ({
+        ...prev,
+        error: null,
+        notice: null,
+        busyIds: prev.busyIds.includes(approvalId) ? prev.busyIds : [...prev.busyIds, approvalId],
+      }));
+
+      try {
+        try {
+          await api.decide(approvalId, { optionId });
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            updateApprovalScope(originScope, (prev) => ({
+              ...prev,
+              notice: t('mainConv.dock.alreadyHandled'),
+            }));
+            setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+            if (scopeRef.current === originScope) reloadNow();
+            else onChanged();
+          } else {
+            const message = err instanceof Error ? err.message : String(err);
+            updateApprovalScope(originScope, (prev) => ({ ...prev, error: message }));
+          }
+          return;
+        }
+
+        let supOutcome: LoopSupervisionOutcome | null = null;
+        let supThrownError: string | null = null;
+        try {
+          supOutcome = await state.runSupervision('supervise', 'top_bar');
+        } catch (err) {
+          supThrownError = err instanceof Error ? err.message : String(err);
+        }
+        const failedGrantReason = getAllSkippedSupervisionError(supOutcome);
+        const supFailed = supThrownError !== null || supOutcome === null || failedGrantReason !== null;
+        if (supFailed) {
+          setPartialFailureByScope((prev) => ({
+            ...prev,
+            [originScope]: {
+              error: supThrownError ?? failedGrantReason,
+              retrying: false,
+              priorReceiptAt,
+              priorStandingArmedAt,
+            },
+          }));
+          setPanelChoiceByScope((prev) => ({ ...prev, [originScope]: 'approvals' }));
+        } else {
+          setPartialFailureByScope((prev) => ({ ...prev, [originScope]: null }));
+        }
+        setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+        if (scopeRef.current === originScope) reloadNow();
+        else onChanged();
+      } finally {
+        updateApprovalScope(originScope, (prev) => ({
+          ...prev,
+          busyIds: prev.busyIds.filter((id) => id !== approvalId),
+        }));
+      }
+    },
+    [scopeKey, approvalByScope, api, state, reloadNow, onChanged],
+  );
 
   interface InlineDecisionOption {
     keyNum: number;
@@ -422,6 +649,95 @@ export function MainConversationDock({
     disabled?: boolean;
     onSelect: () => void;
   }
+
+  interface ApprovalRowMeta {
+    id: string;
+    kind: StewardInlineCard['kind'];
+    title: string;
+    subtitle: string;
+    badgeKind: 'check' | 'shield' | 'question' | 'alert';
+    statusTag: string;
+  }
+
+  const buildApprovalRowMeta = useCallback((card: StewardInlineCard): ApprovalRowMeta => {
+    if (card.kind === 'review_escalated') {
+      const cleaned = cleanReadableSummary(card.summary);
+      const sub = cleaned && cleaned.length <= 42
+        ? t('mainConv.sup.doneVerifyWith', cleaned)
+        : t('mainConv.sup.doneVerify');
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.title,
+        subtitle: sub,
+        badgeKind: 'check',
+        statusTag: t('mainConv.sup.tagReview'),
+      };
+    }
+    if (card.kind === 'thread_approval') {
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.title || t('mainConv.decision.proceedTitle'),
+        subtitle: t('mainConv.sup.needApprove', card.threadTitle),
+        badgeKind: 'shield',
+        statusTag: t('mainConv.sup.tagApprove'),
+      };
+    }
+    if (card.kind === 'plan_approval') {
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.title || t('mainConv.decision.proceedTitle'),
+        subtitle: t('mainConv.sup.needApprove', card.ownerSteps[0] ?? t('mainConv.dock.status.waiting')),
+        badgeKind: 'shield',
+        statusTag: t('mainConv.sup.tagApprove'),
+      };
+    }
+    if (card.kind === 'free_text_question') {
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.question,
+        subtitle: t('mainConv.sup.needAnswer', card.threadTitle),
+        badgeKind: 'question',
+        statusTag: t('mainConv.sup.tagAnswer'),
+      };
+    }
+    if (card.kind === 'thread_input') {
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.title,
+        subtitle: t('mainConv.sup.needAnswer', card.threadTitle),
+        badgeKind: 'question',
+        statusTag: t('mainConv.sup.tagAnswer'),
+      };
+    }
+    if (card.kind === 'supervision_alert') {
+      return {
+        id: card.id,
+        kind: card.kind,
+        title: card.summary,
+        subtitle: t('mainConv.sup.alertSub', card.threadTitle),
+        badgeKind: 'alert',
+        statusTag: t('mainConv.sup.tagCheck'),
+      };
+    }
+    return {
+      id: card.id,
+      kind: card.kind,
+      title:
+        card.kind === 'core_action_proposal'
+          ? card.summary
+          : card.kind === 'followup_due'
+            ? card.prompt
+            : card.title,
+      subtitle: t('mainConv.sup.proposalSub'),
+      badgeKind: 'shield',
+      statusTag: t('mainConv.sup.tagApprove'),
+    };
+  }, []);
 
   const inlineDecisionMeta = useMemo(() => {
     if (!inlineDecision || !activeDecisionCard) return null;
@@ -439,7 +755,7 @@ export function MainConversationDock({
           primary: true,
           disabled: busy,
           onSelect: () => {
-            void runScopedApprovalAction(card.approvalId, () =>
+            void runDetailApprovalAction(card.approvalId, () =>
               api.decide(card.approvalId, { optionId: allowOnce.optionId }),
             );
           },
@@ -451,10 +767,7 @@ export function MainConversationDock({
           label: t('mainConv.decision.allowAndSupervise'),
           disabled: busy,
           onSelect: () => {
-            void runScopedApprovalAction(card.approvalId, async () => {
-              await api.decide(card.approvalId, { optionId: allowAlways.optionId });
-              await state.runSupervision('supervise', 'top_bar');
-            });
+            void runAllowAndSuperviseAction(card.approvalId, allowAlways.optionId);
           },
         });
       }
@@ -465,7 +778,7 @@ export function MainConversationDock({
           isEsc: true,
           disabled: busy,
           onSelect: () => {
-            void runScopedApprovalAction(card.approvalId, () =>
+            void runDetailApprovalAction(card.approvalId, () =>
               api.decide(card.approvalId, { optionId: rejectOpt.optionId }),
             );
           },
@@ -494,14 +807,14 @@ export function MainConversationDock({
             label: t('mainConv.dock.approve'),
             primary: true,
             disabled: busy,
-            onSelect: () => void runScopedApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
+            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
           },
           {
             keyNum: 2,
             label: t('mainConv.decision.rejectEsc', t('common.cancel')),
             isEsc: true,
             disabled: busy,
-            onSelect: () => void runScopedApprovalAction(busyKey, () => api.stewardRejectPlan(card.planId)),
+            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardRejectPlan(card.planId)),
           },
         ],
         coreProposal: null,
@@ -522,7 +835,7 @@ export function MainConversationDock({
             primary: true,
             disabled: busy,
             onSelect: () =>
-              void runScopedApprovalAction(busyKey, () =>
+              void runDetailApprovalAction(busyKey, () =>
                 api.stewardReviewTask(card.taskId, { action: 'accept' }),
               ),
           },
@@ -532,7 +845,7 @@ export function MainConversationDock({
             isEsc: true,
             disabled: busy,
             onSelect: () =>
-              void runScopedApprovalAction(busyKey, () =>
+              void runDetailApprovalAction(busyKey, () =>
                 api.stewardReviewTask(card.taskId, { action: 'rework' }),
               ),
           },
@@ -578,7 +891,7 @@ export function MainConversationDock({
             isEsc: true,
             disabled: busy,
             onSelect: () =>
-              void runScopedApprovalAction(busyKey, () =>
+              void runDetailApprovalAction(busyKey, () =>
                 api.stewardDismissFreeTextQuestion(card.threadId),
               ),
           },
@@ -607,7 +920,7 @@ export function MainConversationDock({
             isEsc: true,
             disabled: busy,
             onSelect: () =>
-              void runScopedApprovalAction(busyKey, () =>
+              void runDetailApprovalAction(busyKey, () =>
                 api.stewardDismissAlert(card.threadId),
               ),
           },
@@ -626,15 +939,15 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, state, onOpenThread]);
+  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, onOpenThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
 
-  const showInlineDecisionCard = Boolean(inlineDecision && inlineDecisionMeta && (!openTab || openTab === 'approvals'));
+  const showDetailCard = Boolean(inlineDecision && activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
-  decisionOptsRef.current = showInlineDecisionCard && inlineDecisionMeta ? inlineDecisionMeta.options : [];
+  decisionOptsRef.current = showDetailCard && inlineDecisionMeta ? inlineDecisionMeta.options : [];
 
-  // Keyboard shortcuts 1 / 2 / 3 and Esc for the active inline decision card (safe outside text inputs/modals).
+  // Keyboard shortcuts 1 / 2 / 3 and Esc when inspecting a pending item in detail view (safe outside inputs/modals/popovers).
   useEffect(() => {
-    if (!showInlineDecisionCard || typeof window === 'undefined') return;
+    if (!showDetailCard || typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const active = document.activeElement as HTMLElement | null;
@@ -643,7 +956,7 @@ export function MainConversationDock({
       }
       if (
         document.querySelector(
-          '[role="dialog"], .menu-float, .pop-panel, .wb-right-drawer, .dock-panel, .files-panel, .terminal-panel, .git-panel, .trace-panel',
+          '[role="dialog"], .menu-float, .pop-panel, .dock-panel, .files-panel, .terminal-panel, .git-panel, .trace-panel, .trace-side',
         )
       ) {
         return;
@@ -655,6 +968,10 @@ export function MainConversationDock({
           e.preventDefault();
           e.stopPropagation();
           escOpt.onSelect();
+        } else {
+          e.preventDefault();
+          e.stopPropagation();
+          clearSelectedCard();
         }
         return;
       }
@@ -669,7 +986,94 @@ export function MainConversationDock({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showInlineDecisionCard]);
+  }, [showDetailCard, clearSelectedCard]);
+
+  // Derived loop supervision state for the "In progress" panel toggle.
+  const activeGrantCount = state.activeGrantsByTaskId.size;
+  const isArmedWaitingTasks = Boolean(state.standingIntent) && state.eligibleTaskCount === 0 && approvalCards.length === 0;
+  const isFullySupervised =
+    state.globalSupervisionEnabled &&
+    state.eligibleTaskCount > 0 &&
+    activeGrantCount === state.eligibleTaskCount &&
+    approvalCards.length === 0;
+  const showActiveSupervision = isFullySupervised || (isArmedWaitingTasks && state.globalSupervisionEnabled) || (state.globalSupervisionEnabled && activeGrantCount > 0);
+  const hasAnySupervisionSurface =
+    approvalCards.length > 0 ||
+    classifiedTasks.length > 0 ||
+    state.hasAnyLoopGrant ||
+    Boolean(state.standingIntent) ||
+    Boolean(state.supervisionUi.receipt) ||
+    Boolean(state.supervisionUi.error) ||
+    Boolean(activePartialFailure) ||
+    openTab === 'dispatch' ||
+    openTab === 'approvals';
+
+  const partialFailureError = activePartialFailure
+    ? (activePartialFailure.error ?? state.supervisionUi.error)
+    : null;
+  const partialFailureRetrying = Boolean(activePartialFailure?.retrying || state.supervisionUi.busy);
+
+  const renderPartialFailureAlert = () => {
+    if (!activePartialFailure) return null;
+    return (
+      <div
+        className="wb-sup-partial-alert"
+        role="alert"
+        data-testid="wb-sup-partial-failure"
+      >
+        <div className="wb-sup-partial-head">
+          <div className="wb-sup-partial-status">
+            <span className="wb-sup-partial-ok">
+              <IconCheck size={11} />
+              <span>{t('mainConv.sup.partialApproved')}</span>
+            </span>
+            <span className="wb-sup-partial-fail">
+              {t('mainConv.sup.partialSuperviseFailed')}
+            </span>
+          </div>
+          <div className="wb-sup-partial-actions">
+            <button
+              type="button"
+              className="wb-sup-pill-btn is-primary-soft wb-sup-partial-retry"
+              data-testid="wb-sup-retry-supervision"
+              disabled={partialFailureRetrying}
+              onClick={() => void retryPartialSupervision()}
+            >
+              <IconShield size={12} />
+              <span>
+                {partialFailureRetrying
+                  ? t('mainConv.supervise.running')
+                  : t('mainConv.sup.retrySuperviseOnly')}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="wb-sup-close"
+              data-testid="wb-sup-dismiss-partial-failure"
+              aria-label={t('mainConv.sup.partialDismiss')}
+              onClick={dismissPartialFailure}
+            >
+              <IconClose size={13} />
+            </button>
+          </div>
+        </div>
+        {partialFailureError && (
+          <p className="wb-sup-partial-error" data-testid="wb-sup-partial-error">
+            {partialFailureError}
+          </p>
+        )}
+      </div>
+    );
+  };
+
+  const showAllApprovals = Boolean(showAllByScope[scopeKey]);
+  const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
+  const supScopeOpen = Boolean(supScopeOpenByScope[scopeKey]);
+  const visibleApprovalCards = showAllApprovals || approvalCards.length <= 4 ? approvalCards : approvalCards.slice(0, 4);
+
+  if (inlineDecision && !hasAnySupervisionSurface) {
+    return null;
+  }
 
   return (
     <section
@@ -678,10 +1082,10 @@ export function MainConversationDock({
       data-thread-id={thread.id}
       aria-label={t('mainConv.dock.label')}
     >
-      {showInlineDecisionCard && inlineDecisionMeta && (
+      {inlineDecision && activeSupPanel === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure)) && (
         <article
-          className="wb-decision-card"
-          data-testid="wb-inline-decision-card"
+          className="wb-sup-card"
+          data-testid={showDetailCard ? 'wb-inline-decision-card' : 'wb-sup-approvals-card'}
           aria-label={t('mainConv.dock.approvals')}
         >
           {currentApproval.notice && (
@@ -690,83 +1094,433 @@ export function MainConversationDock({
           {currentApproval.error && (
             <p className="main-dock-error" role="alert">{currentApproval.error}</p>
           )}
-          {inlineDecisionMeta.coreProposal ? (
-            <CoreActionProposalCard
-              proposal={toCoreActionProposal(inlineDecisionMeta.coreProposal)}
-              token={token}
-              onChanged={reloadNow}
-              onOpenGoal={onOpenGoal}
-              onDismiss={(proposalId) =>
-                runScopedApprovalAction(`proposal:${proposalId}`, () =>
-                  api.stewardDismissCoreAction(proposalId),
-                )
-              }
-            />
-          ) : (
+
+          {showDetailCard && inlineDecisionMeta ? (
             <>
-              <div className="wb-decision-head">
-                <div className="wb-decision-heading">
+              <div className="wb-sup-head">
+                <button
+                  type="button"
+                  className="wb-sup-back"
+                  data-testid="wb-sup-back"
+                  onClick={clearSelectedCard}
+                >
+                  <span aria-hidden="true">‹</span>
+                  <span>{t('mainConv.sup.backCount', approvalCards.length)}</span>
+                </button>
+                <div className="wb-sup-head-actions">
+                  {inlineDecisionMeta.sourceThreadId && (
+                    <button
+                      type="button"
+                      className="wb-sup-pill-btn"
+                      data-testid="wb-decision-open-source"
+                      onClick={() => onOpenThread(inlineDecisionMeta.sourceThreadId!)}
+                    >
+                      {t('mainConv.dock.openChild')} ↗
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="wb-sup-pill-btn"
+                    data-testid="wb-sup-all-btn"
+                    onClick={clearSelectedCard}
+                  >
+                    {t('mainConv.sup.all')}
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-sup-close"
+                    data-testid="wb-sup-close"
+                    aria-label={t('mainConv.dock.close')}
+                    onClick={closeSupPanel}
+                  >
+                    <IconClose size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {renderPartialFailureAlert()}
+
+              {inlineDecisionMeta.coreProposal ? (
+                <div className="wb-sup-detail-body">
+                  <CoreActionProposalCard
+                    proposal={toCoreActionProposal(inlineDecisionMeta.coreProposal)}
+                    token={token}
+                    onChanged={reloadNow}
+                    onOpenGoal={onOpenGoal}
+                    onDismiss={(proposalId) =>
+                      runDetailApprovalAction(`proposal:${proposalId}`, () =>
+                        api.stewardDismissCoreAction(proposalId),
+                      )
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="wb-sup-detail-body">
                   <div className="wb-decision-title">{inlineDecisionMeta.title}</div>
-                  <div className="wb-decision-sub">
-                    {inlineDecisionMeta.sourceThreadId ? (
+                  {inlineDecisionMeta.preview && (
+                    <div className="wb-decision-preview">{inlineDecisionMeta.preview}</div>
+                  )}
+                  <div className="wb-decision-options">
+                    {inlineDecisionMeta.options.map((opt) => (
                       <button
+                        key={opt.keyNum}
                         type="button"
-                        className="wb-decision-source-btn"
-                        data-testid="wb-decision-open-source"
-                        onClick={() => onOpenThread(inlineDecisionMeta.sourceThreadId!)}
+                        className={`wb-decision-opt${opt.primary ? ' is-primary' : ''}`}
+                        data-testid={`wb-decision-opt-${opt.keyNum}`}
+                        disabled={opt.disabled}
+                        onClick={opt.onSelect}
                       >
-                        {inlineDecisionMeta.sourceLabel} ↗
+                        <span className="wb-decision-num" aria-hidden="true">{opt.keyNum}</span>
+                        <span>{opt.label}</span>
                       </button>
-                    ) : (
-                      <span>{inlineDecisionMeta.sourceLabel}</span>
-                    )}
+                    ))}
                   </div>
                 </div>
-                {approvalCards.length > 1 && (
-                  <div className="wb-decision-pager">
-                    <button
-                      type="button"
-                      className="wb-decision-pager-btn"
-                      aria-label={t('mainConv.decision.prev')}
-                      disabled={activeDecisionIdx === 0}
-                      onClick={() => setDecisionIdx(Math.max(0, activeDecisionIdx - 1))}
-                    >
-                      ‹
-                    </button>
-                    <span>{t('mainConv.decision.counter', activeDecisionIdx + 1, approvalCards.length)}</span>
-                    <button
-                      type="button"
-                      className="wb-decision-pager-btn"
-                      aria-label={t('mainConv.decision.next')}
-                      disabled={activeDecisionIdx >= approvalCards.length - 1}
-                      onClick={() => setDecisionIdx(Math.min(approvalCards.length - 1, activeDecisionIdx + 1))}
-                    >
-                      ›
-                    </button>
-                  </div>
-                )}
-              </div>
-              {inlineDecisionMeta.preview && (
-                <div className="wb-decision-preview">{inlineDecisionMeta.preview}</div>
               )}
-              <div className="wb-decision-options">
-                {inlineDecisionMeta.options.map((opt) => (
+            </>
+          ) : approvalCards.length > 0 ? (
+            <>
+              <div className="wb-sup-head">
+                <span className="wb-sup-head-title">{t('mainConv.dock.approvals')}</span>
+                <div className="wb-sup-head-actions">
                   <button
-                    key={opt.keyNum}
                     type="button"
-                    className={`wb-decision-opt${opt.primary ? ' is-primary' : ''}`}
-                    data-testid={`wb-decision-opt-${opt.keyNum}`}
-                    disabled={opt.disabled}
-                    onClick={opt.onSelect}
+                    className="wb-sup-pill-btn"
+                    data-testid="wb-sup-all-btn"
+                    onClick={() => {
+                      if (approvalCards.length > 4 && !showAllApprovals) {
+                        setShowAllByScope((prev) => ({ ...prev, [scopeKey]: true }));
+                      } else if (onOpenOverview) {
+                        onOpenOverview();
+                      } else {
+                        setShowAllByScope((prev) => ({ ...prev, [scopeKey]: !prev[scopeKey] }));
+                      }
+                    }}
                   >
-                    <span className="wb-decision-num" aria-hidden="true">{opt.keyNum}</span>
-                    <span>{opt.label}</span>
+                    {t('mainConv.sup.all')}
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    className="wb-sup-close"
+                    data-testid="wb-sup-close"
+                    aria-label={t('mainConv.dock.close')}
+                    onClick={closeSupPanel}
+                  >
+                    <IconClose size={14} />
+                  </button>
+                </div>
+              </div>
+              {renderPartialFailureAlert()}
+              <div className="wb-sup-list" role="list">
+                {visibleApprovalCards.map((card) => {
+                  const row = buildApprovalRowMeta(card);
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      role="listitem"
+                      className="wb-sup-row"
+                      data-testid="wb-sup-row"
+                      data-card-id={card.id}
+                      data-card-kind={card.kind}
+                      onClick={() => setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: card.id }))}
+                    >
+                      <span className={`wb-sup-dot is-${row.badgeKind}`} aria-hidden="true" />
+                      <span className="wb-sup-row-main">
+                        <span className="wb-sup-row-title">{row.title}</span>
+                        <span className="wb-sup-row-sub">
+                          <span className={`wb-sup-sub-badge is-${row.badgeKind}`} aria-hidden="true">
+                            {row.badgeKind === 'check' ? '✓' : row.badgeKind === 'question' ? '?' : '!'}
+                          </span>
+                          <span className="wb-sup-row-sub-text">{row.subtitle}</span>
+                        </span>
+                      </span>
+                      <span className="wb-sup-row-right">
+                        <span className="wb-sup-row-status">{row.statusTag}</span>
+                        <span className="wb-sup-row-chev" aria-hidden="true">›</span>
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </>
+          ) : (
+            renderPartialFailureAlert()
           )}
         </article>
+      )}
+
+      {inlineDecision && activeSupPanel === 'in_progress' && (
+        <article
+          className="wb-sup-card"
+          data-testid="wb-sup-progress-card"
+          aria-label={t('mainConv.dock.inProgress')}
+        >
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">{t('mainConv.dock.inProgress')}</span>
+            <div className="wb-sup-head-actions">
+              {showActiveSupervision ? (
+                <button
+                  type="button"
+                  className="wb-sup-pill-btn is-supervising"
+                  data-testid="wb-sup-toggle-btn"
+                  aria-expanded={supScopeOpen}
+                  disabled={state.supervisionUi.busy}
+                  onClick={() =>
+                    setSupScopeOpenByScope((prev) => ({ ...prev, [scopeKey]: !prev[scopeKey] }))
+                  }
+                >
+                  <IconCheck size={12} />
+                  <span>{t('mainConv.sup.activeShort')}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="wb-sup-pill-btn is-primary-soft"
+                  data-testid="wb-sup-toggle-btn"
+                  disabled={state.supervisionUi.busy}
+                  onClick={() => void state.runSupervision('supervise', 'top_bar')}
+                >
+                  <IconShield size={12} />
+                  <span>{state.supervisionUi.busy ? t('mainConv.supervise.running') : t('mainConv.supervise.cta')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`wb-sup-pill-btn${currentDispatch.formOpen ? ' is-active' : ''}`}
+                data-testid="wb-sup-dispatch-btn"
+                aria-expanded={currentDispatch.formOpen}
+                onClick={() =>
+                  updateDispatchScope(scopeKey, (prev) => ({
+                    ...prev,
+                    formOpen: !prev.formOpen,
+                    error: null,
+                  }))
+                }
+              >
+                <IconPlus size={11} />
+                <span>{t('mainConv.sup.dispatchShort')}</span>
+              </button>
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={closeSupPanel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+
+          {renderPartialFailureAlert()}
+
+          {(supScopeOpen || !state.globalSupervisionEnabled || (!activePartialFailure && state.supervisionUi.error) || state.supervisionUi.receipt) && (
+            <div className="wb-sup-scope-bar" data-testid="wb-sup-scope-bar">
+              {!state.globalSupervisionEnabled && (
+                <div className="wb-sup-scope-row">
+                  <span className="wb-sup-scope-text">{t('mainConv.supervise.statusGlobalOff')}</span>
+                  {onOpenGeneralSettings && (
+                    <button type="button" className="wb-sup-inline-link" onClick={onOpenGeneralSettings}>
+                      {t('mainConv.supervise.openSettings')}
+                    </button>
+                  )}
+                </div>
+              )}
+              {supScopeOpen && (
+                <div className="wb-sup-scope-row">
+                  <span className="wb-sup-scope-text">
+                    {t('mainConv.supervise.scopeSummary', activeGrantCount, state.eligibleTaskCount)}
+                  </span>
+                  {(state.hasAnyLoopGrant || state.standingIntent) && (
+                    <button
+                      type="button"
+                      className="wb-sup-inline-link is-danger"
+                      data-testid="wb-sup-revoke-btn"
+                      disabled={state.supervisionUi.busy}
+                      onClick={() => {
+                        void state.runSupervision('revoke', 'top_bar');
+                        setSupScopeOpenByScope((prev) => ({ ...prev, [scopeKey]: false }));
+                      }}
+                    >
+                      {state.hasAnyLoopGrant ? t('mainConv.supervise.revokeLoop') : t('mainConv.supervise.cancelIntent')}
+                    </button>
+                  )}
+                </div>
+              )}
+              {!activePartialFailure && state.supervisionUi.error && (
+                <p className="main-dock-error" role="alert">{state.supervisionUi.error}</p>
+              )}
+            </div>
+          )}
+
+          {currentDispatch.formOpen && (
+            <form
+              className="main-dock-dispatch-form wb-sup-dispatch-form"
+              data-testid="main-dock-dispatch-form"
+              onSubmit={(e) => void handleDispatch(e)}
+            >
+              <div className="main-dock-dispatch-controls">
+                <select
+                  className="main-dock-select"
+                  aria-label={t('mainConv.dock.dispatchAgent')}
+                  value={dispatchAgent}
+                  onChange={(e) =>
+                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
+                  }
+                  disabled={currentDispatch.busy}
+                >
+                  {fallbackAgents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>{agent.label}</option>
+                  ))}
+                </select>
+                <select
+                  className="main-dock-select"
+                  aria-label={t('mainConv.dock.dispatchPermission')}
+                  value={dispatchPerm}
+                  onChange={(e) =>
+                    updateDispatchScope(scopeKey, (prev) => ({
+                      ...prev,
+                      perm: e.target.value as StewardTaskPermissionMode,
+                    }))
+                  }
+                  disabled={currentDispatch.busy}
+                >
+                  <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
+                  <option value="ask">{t('mainConv.dock.permAsk')}</option>
+                  <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
+                  <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
+                </select>
+              </div>
+              <div className="main-dock-dispatch-input-row">
+                <input
+                  type="text"
+                  className="main-dock-input"
+                  aria-label={t('mainConv.dock.dispatch')}
+                  placeholder={t('mainConv.dock.dispatchPlaceholder')}
+                  value={currentDispatch.text}
+                  onChange={(e) =>
+                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
+                  }
+                  disabled={currentDispatch.busy}
+                />
+                <button
+                  type="submit"
+                  className="main-dock-submit"
+                  disabled={currentDispatch.busy || !currentDispatch.text.trim()}
+                >
+                  {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
+                </button>
+              </div>
+              {currentDispatch.error && (
+                <p className="main-dock-error" role="alert">{currentDispatch.error}</p>
+              )}
+            </form>
+          )}
+
+          <div className="wb-sup-list" role="list">
+            {inProgressTasks.length === 0 ? (
+              <p className="wb-sup-empty">{t('mainConv.dock.noInProgress')}</p>
+            ) : (
+              inProgressTasks.map((item) => {
+                const agentLbl = agents.find((a) => a.id === item.task.agent)?.label ?? item.task.agent;
+                return (
+                  <button
+                    key={item.task.id}
+                    type="button"
+                    role="listitem"
+                    className="wb-sup-row is-task"
+                    data-testid="wb-sup-task-row"
+                    data-task-id={item.task.id}
+                    disabled={!item.task.threadId}
+                    onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
+                  >
+                    <span className="wb-sup-task-dot" aria-hidden="true" />
+                    <span className="wb-sup-row-main">
+                      <span className="wb-sup-row-title">{item.task.title}</span>
+                      <span className="wb-sup-row-sub">
+                        <span className="wb-sup-row-sub-text">{agentLbl}</span>
+                        {item.activeGrant && (
+                          <span className="wb-sup-grant-chip">{t('mainConv.sup.grantedBadge')}</span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="wb-sup-row-right">
+                      <span className="wb-sup-row-status is-muted">{taskStatusLabel(item)}</span>
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {doneTasks.length > 0 && (
+            <div className="wb-sup-done-section">
+              <button
+                type="button"
+                className="wb-sup-done-toggle"
+                data-testid="wb-sup-done-toggle"
+                aria-expanded={doneExpanded}
+                onClick={() => setDoneOpenByScope((prev) => ({ ...prev, [scopeKey]: !prev[scopeKey] }))}
+              >
+                <span>{t('mainConv.sup.doneCount', doneTasks.length)}</span>
+                <span aria-hidden="true">{doneExpanded ? '⌄' : '›'}</span>
+              </button>
+              {doneExpanded && (
+                <div className="wb-sup-done-list">
+                  {doneTasks.map((item) => (
+                    <button
+                      key={item.task.id}
+                      type="button"
+                      className="wb-sup-done-row"
+                      disabled={!item.task.threadId}
+                      onClick={() => item.task.threadId && onOpenThread(item.task.threadId)}
+                    >
+                      <span className="wb-sup-done-dot" aria-hidden="true" />
+                      <span className="wb-sup-done-title">{item.task.title}</span>
+                      {item.task.threadId && <span className="wb-sup-row-chev" aria-hidden="true">›</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </article>
+      )}
+
+      {inlineDecision && (
+        <div className="wb-sup-pills" data-testid="wb-sup-pills" role="tablist" aria-label={t('mainConv.dock.label')}>
+          {approvalCards.length > 0 && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSupPanel === 'approvals'}
+              className={`wb-sup-pill is-needs${activeSupPanel === 'approvals' ? ' is-active' : ''}`}
+              data-testid="wb-pill-approvals"
+              onClick={() => selectSupPanel('approvals')}
+            >
+              {t('mainConv.sup.pillNeeds', approvalCards.length)}
+            </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSupPanel === 'in_progress'}
+            className={`wb-sup-pill is-progress${activeSupPanel === 'in_progress' ? ' is-active' : ''}`}
+            data-testid="wb-pill-in-progress"
+            onClick={() => selectSupPanel('in_progress')}
+          >
+            {showActiveSupervision && inProgressTasks.length > 0 && (
+              <span className="wb-sup-pill-dot" aria-hidden="true" />
+            )}
+            <span>
+              {inProgressTasks.length > 0
+                ? t('mainConv.sup.pillInProgress', inProgressTasks.length)
+                : t('mainConv.dock.inProgress')}
+            </span>
+          </button>
+        </div>
       )}
 
       {!inlineDecision && approvalCards.length > 0 && openTab !== 'approvals' && (
@@ -789,7 +1543,7 @@ export function MainConversationDock({
         </div>
       )}
 
-      {openTab && !(inlineDecision && openTab === 'approvals') && (
+      {!inlineDecision && openTab && (
         <div className="main-dock-tray" data-testid={`main-dock-tray-${openTab}`}>
           <div className="main-dock-tray-head">
             <span className="main-dock-tray-title">
@@ -1266,199 +2020,68 @@ export function MainConversationDock({
   );
 }
 
-export interface ComposerOptionRow {
-  key: string;
-  label: string;
-  control: ReactNode;
-}
-
-export interface ComposerOptionsPopoverProps {
-  label?: string;
-  openSignal?: number;
-  hasRows: boolean;
-  rows: (ctx: { close: () => void; openedBySignal: boolean }) => Array<ComposerOptionRow | false | null | undefined>;
-}
-
-function ComposerOptionsBody({
-  rows,
-  close,
-  openedBySignal,
-  onUnmount,
-}: {
-  rows: ComposerOptionsPopoverProps['rows'];
-  close: () => void;
-  openedBySignal: boolean;
-  onUnmount: () => void;
-}) {
-  useEffect(() => onUnmount, [onUnmount]);
-  const visibleRows = rows({ close, openedBySignal }).filter(
-    (row): row is ComposerOptionRow => Boolean(row),
-  );
-  if (visibleRows.length === 0) return null;
-  return (
-    <div className="wb-options-list" data-testid="composer-options-panel">
-      {visibleRows.map((row) => (
-        <div key={row.key} className="wb-option-row" data-option-key={row.key}>
-          <span className="wb-option-label">{row.label}</span>
-          <span className="wb-option-control">{row.control}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** Quiet 12px sliders button beneath the composer holding low-frequency controls inside one pure-white 1px popover. */
-export function ComposerOptionsPopover({
-  label,
-  openSignal,
-  hasRows,
-  rows,
-}: ComposerOptionsPopoverProps) {
-  const [internalSignal, setInternalSignal] = useState(0);
-  const [openedBySignal, setOpenedBySignal] = useState(false);
-  const lastSignalRef = useRef(openSignal ?? 0);
-
-  useEffect(() => {
-    const next = openSignal ?? 0;
-    if (next > lastSignalRef.current) {
-      lastSignalRef.current = next;
-      setOpenedBySignal(true);
-      setInternalSignal((n) => n + 1);
-    }
-  }, [openSignal]);
-
-  const resetSignal = useCallback(() => setOpenedBySignal(false), []);
-
-  if (!hasRows) return null;
-  const triggerText = label ?? t('mainConv.footer.options');
-
-  return (
-    <span className="wb-foot-options" data-testid="composer-options-trigger">
-      <Popover
-        label={triggerText}
-        align="start"
-        placement="above"
-        openSignal={internalSignal}
-        panelClassName="wb-options-panel"
-        triggerClassName="wb-foot-btn wb-foot-options-btn"
-        triggerLabel={triggerText}
-        triggerTitle={triggerText}
-        trigger={<IconSliders size={12} />}
-      >
-        {(close) => (
-          <ComposerOptionsBody
-            rows={rows}
-            close={close}
-            openedBySignal={openedBySignal}
-            onUnmount={resetSignal}
-          />
-        )}
-      </Popover>
-    </span>
-  );
-}
-
-export interface LoopComposerFooterProps {
+export interface LoopPatrolCardProps {
   state: LoopMatterState;
-  attention: LoopxAttention | undefined;
-  agentSlot?: ReactNode;
-  modelSlot?: ReactNode;
-  usageSlot?: ReactNode;
-  workspaceLabel?: string;
-  onOpenSupervision: () => void;
-  onOpenSubtasks: () => void;
-  onOpenTodos: () => void;
 }
 
-/** Quiet 11.5px single-line status strip beneath the composer; low-frequency controls fold into the sliders popover. */
-export function LoopComposerFooter({
-  state,
-  attention,
-  agentSlot,
-  modelSlot,
-  usageSlot,
-  workspaceLabel,
-  onOpenSupervision,
-  onOpenSubtasks,
-  onOpenTodos,
-}: LoopComposerFooterProps) {
-  const pendingCount = state.approvalCards.length;
+/** In-conversation collapsible supervision patrol summary card showing recent patrol events and grant scope. */
+export function LoopPatrolCard({ state }: LoopPatrolCardProps) {
+  const [expanded, setExpanded] = useState(false);
+  const events = state.loopRecentEvents;
+  const receipt = state.supervisionUi.receipt;
   const activeGrantCount = state.activeGrantsByTaskId.size;
-  const isSupervising =
-    state.globalSupervisionEnabled && (activeGrantCount > 0 || Boolean(state.standingIntent)) && pendingCount === 0;
-  const supLabel =
-    pendingCount > 0
-      ? t('mainConv.decision.supervisionPaused')
-      : isSupervising
-        ? t('mainConv.decision.supervisionOn')
-        : t('mainConv.decision.supervisionOff');
-  const openTodos = attention ? attention.userTodos.open + attention.agentTodos.open : 0;
-  const totalTodos = attention ? attention.userTodos.total + attention.agentTodos.total : 0;
-  const doneTodos = Math.max(0, totalTodos - openTodos);
-  const subtaskCount = state.classifiedTasks.length;
 
-  const todoControl = totalTodos > 0 ? (
-    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
-      <span>{t('mainConv.decision.footerTodosFraction', doneTodos, totalTodos)}</span>
-    </button>
-  ) : openTodos > 0 ? (
-    <button type="button" className="wb-foot-btn" onClick={onOpenTodos}>
-      <span>{t('mainConv.decision.footerTodos', openTodos)}</span>
-    </button>
-  ) : null;
+  const lines = useMemo(() => {
+    const out: string[] = [];
+    for (const ev of events) {
+      const text = cleanReadableSummary(ev.detail) || ev.detail.trim();
+      if (text) out.push(text);
+    }
+    if (out.length === 0 && receipt) {
+      out.push(
+        receipt.mode === 'revoke'
+          ? t('mainConv.supervise.receiptRevoked', receipt.revokedTaskIds.length)
+          : t(
+              'mainConv.supervise.receiptActiveScoped',
+              receipt.activeGrantCount,
+              receipt.eligibleTaskCount,
+              receipt.grantedTaskIds.length,
+              receipt.alreadyGrantedTaskIds.length,
+            ),
+      );
+    }
+    return out;
+  }, [events, receipt]);
 
-  const visibleItems = [
-    agentSlot ? <span key="agent" className="wb-foot-item wb-foot-agent">{agentSlot}</span> : null,
-    modelSlot ? <span key="model" className="wb-foot-item">{modelSlot}</span> : null,
-    workspaceLabel ? <span key="ws" className="wb-foot-item"><span className="wb-foot-ws">{workspaceLabel}</span></span> : null,
-    todoControl ? <span key="todos" className="wb-foot-item">{todoControl}</span> : null,
-  ].filter(Boolean);
+  if (lines.length === 0) return null;
+  const previewLines = expanded ? lines : lines.slice(0, 2);
 
   return (
-    <div className="wb-composer-foot" data-testid="wb-composer-foot">
-      <div className="wb-foot-items">{visibleItems}</div>
-      <ComposerOptionsPopover
-        hasRows
-        rows={({ close }) => [
-          {
-            key: 'supervision',
-            label: t('mainConv.footer.supervision'),
-            control: (
-              <button
-                type="button"
-                className="wb-option-action"
-                onClick={() => {
-                  close();
-                  onOpenSupervision();
-                }}
-              >
-                {supLabel}
-              </button>
-            ),
-          },
-          subtaskCount > 0 && {
-            key: 'subtasks',
-            label: t('mainConv.footer.subtasks'),
-            control: (
-              <button
-                type="button"
-                className="wb-option-action"
-                onClick={() => {
-                  close();
-                  onOpenSubtasks();
-                }}
-              >
-                {t('mainConv.decision.footerTasks', subtaskCount)}
-              </button>
-            ),
-          },
-          Boolean(usageSlot) && {
-            key: 'usage',
-            label: t('pickers.contextUsage'),
-            control: <span className="wb-foot-usage">{usageSlot}</span>,
-          },
-        ]}
-      />
+    <div className="wb-patrol-wrap">
+      <aside className="wb-patrol-card" data-testid="wb-patrol-card" aria-label={t('mainConv.patrol.tag')}>
+        <div className="wb-patrol-tag">{t('mainConv.patrol.tag')}</div>
+        <div className={`wb-patrol-body${expanded ? ' is-expanded' : ''}`}>
+          {previewLines.map((line, idx) => (
+            <p key={idx} className="wb-patrol-line">
+              {`${idx + 1}. ${line}`}
+            </p>
+          ))}
+          {expanded && (activeGrantCount > 0 || state.standingIntent) && (
+            <p className="wb-patrol-meta">
+              {t('mainConv.supervise.scopeSummary', activeGrantCount, state.eligibleTaskCount)}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          className="wb-patrol-toggle"
+          data-testid="wb-patrol-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? t('mainConv.patrol.collapse') : t('mainConv.patrol.expand')}
+        </button>
+      </aside>
     </div>
   );
 }

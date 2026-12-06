@@ -1368,6 +1368,31 @@ test("a prior committed monitor poll never blocks a later unbound Turn rebind", 
   }
 });
 
+test("a readiness upgrade retains the original work admission's Next Action basis", async () => {
+  const root = await fixture({});
+  try {
+    const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
+    const guard = JSON.parse((await readFile(log, "utf8")).trim());
+    const basis = `sha256:${"a".repeat(64)}`;
+    guard.details.admission_next_action_basis = basis;
+    const readiness = {...guard, event_id: "readiness-upgrade",
+      causality: {source_event_id: guard.event_id, caused_by: guard.event_id},
+      details: {...guard.details, settlement_receipt_revision: "lease_readiness",
+        admission_next_action_basis: `sha256:${"b".repeat(64)}`}};
+    await writeFile(log, [guard, readiness].map(event => JSON.stringify(event)).join("\n") + "\n");
+    const retry = {vision: null, unchanged_reason: null, merge_patch: false, workspace_requested: false,
+      mutation: {next_action: "Inspect the next artifact."}, delivery_outcome: "outcome_progress",
+      delivery_batch_scale: null, delivery_boundary: null, progress_observation: null};
+    const result = await readQuotaSettlement(request(root, {refresh_retry: retry}));
+    assert.equal(requireJsonObject(result.heartbeat_receipt, "receipt").event_id, readiness.event_id);
+    assert.equal(result.admission_next_action_basis, basis);
+    const ordinary = await readQuotaSettlement(request(root));
+    assert.equal(ordinary.admission_next_action_basis, undefined);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test("refresh recovery admission never survives a failed Turn identity", async () => {
   const root = await fixture({ guard: false, writeback: true });
   try {
