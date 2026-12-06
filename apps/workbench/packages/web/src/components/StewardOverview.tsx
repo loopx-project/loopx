@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
-import { fetchLarkBridgeSnapshot, isBridgeListenerLive, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
@@ -56,6 +56,7 @@ export function StewardOverview({
   onBrowseFiles,
   focusedGoal,
   ledger,
+  boundStewardGoalId,
   onPeekSession,
   onOpenLarkBridge,
 }: {
@@ -76,6 +77,7 @@ export function StewardOverview({
   onBrowseFiles?: (threadId: string) => void;
   focusedGoal?: GoalRequest;
   ledger?: StewardLedgerSnapshot | null;
+  boundStewardGoalId?: string | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
 }) {
@@ -168,10 +170,8 @@ export function StewardOverview({
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
   const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
-  const stewardConn = bridgeSnap?.connections.find(c => c.bindingId === bridgeSnap.appStewardBindingId)
-    ?? bridgeSnap?.connections.find(c => c.contextKind === 'steward')
-    ?? null;
-  const stewardMonitorGoal = resolveStewardMonitorGoal(goals, stewardConn?.managedSteward?.goalId);
+  const effectiveBoundStewardGoalId = boundStewardGoalId ?? resolveBoundStewardGoalId(bridgeSnap);
+  const stewardMonitorGoal = resolveStewardMonitorGoal(goals, effectiveBoundStewardGoalId);
 
   const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
     attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
@@ -640,24 +640,31 @@ function StewardMonitorGroup({
   onChanged: () => void;
   onExpandGoal: () => void;
 }) {
-  const [monitors, setMonitors] = useState<Task[] | null>(null);
+  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [rev, setRev] = useState(0);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rowError, setRowError] = useState<Record<string, string>>({});
   const [triggered, setTriggered] = useState<Record<string, boolean>>({});
   useEffect(() => {
+    setMonitorState((prev) => (prev && prev.goalId === goal.goalId ? prev : null));
+    setError(null);
+    setRowError({});
+    setTriggered({});
+  }, [token, goal.goalId]);
+  useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    void fetchGoalTasks(token, goal.goalId, controller.signal).then(
+    const targetGoalId = goal.goalId;
+    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
       (data) => {
         if (!active) return;
-        setMonitors(monitorTasks(data));
+        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
         setError(null);
       },
       (err) => {
         if (!active || controller.signal.aborted) return;
-        setMonitors((prev) => prev ?? []);
+        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
         setError(err instanceof Error ? err.message : String(err));
       },
     );
@@ -666,8 +673,11 @@ function StewardMonitorGroup({
       controller.abort();
     };
   }, [token, goal.goalId, rev]);
+  const monitors = monitorState && monitorState.goalId === goal.goalId ? monitorState.items : null;
+  const boundGoalId = monitorState && monitorState.goalId === goal.goalId ? monitorState.goalId : null;
 
   const runNow = async (task: Task) => {
+    if (!boundGoalId || boundGoalId !== goal.goalId) return;
     setBusyId(task.id);
     setRowError((prev) => {
       const next = { ...prev };
@@ -676,7 +686,7 @@ function StewardMonitorGroup({
     });
     try {
       const res = await executeTodoMutationOneClick(token, {
-        goalId: goal.goalId,
+        goalId: boundGoalId,
         todoId: task.id,
         role: task.role,
         taskClass: task.taskClass,

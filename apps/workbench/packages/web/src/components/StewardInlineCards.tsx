@@ -967,27 +967,32 @@ export function StewardStatusDock({
   const [dockTier, setDockTier] = useState<DockTierFilter>('all');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [trayError, setTrayError] = useState<Record<string, string>>({});
-  const [monitors, setMonitors] = useState<Task[] | null>(null);
+  const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
   const [monitorsError, setMonitorsError] = useState<string | null>(null);
   const [monitorsRev, setMonitorsRev] = useState(0);
   const [triggeredMonitors, setTriggeredMonitors] = useState<Record<string, boolean>>({});
   useEffect(() => {
+    setMonitorState((prev) => (prev && prev.goalId === stewardGoalId ? prev : null));
+    setMonitorsError(null);
+    setTriggeredMonitors({});
+    setTrayError({});
+  }, [token, stewardGoalId]);
+  useEffect(() => {
     if (!stewardGoalId) {
-      setMonitors(null);
-      setMonitorsError(null);
       return;
     }
     let active = true;
     const controller = new AbortController();
-    void fetchGoalTasks(token, stewardGoalId, controller.signal).then(
+    const targetGoalId = stewardGoalId;
+    void fetchGoalTasks(token, targetGoalId, controller.signal).then(
       (data) => {
         if (!active) return;
-        setMonitors(monitorTasks(data));
+        setMonitorState({ goalId: targetGoalId, items: monitorTasks(data) });
         setMonitorsError(null);
       },
       (err) => {
         if (!active || controller.signal.aborted) return;
-        setMonitors((prev) => prev ?? []);
+        setMonitorState((prev) => (prev && prev.goalId === targetGoalId ? prev : { goalId: targetGoalId, items: [] }));
         setMonitorsError(err instanceof Error ? err.message : String(err));
       },
     );
@@ -996,7 +1001,9 @@ export function StewardStatusDock({
       controller.abort();
     };
   }, [token, stewardGoalId, monitorsRev]);
-  const monitorCount = monitors !== null ? monitors.length : (stewardMonitorCount ?? 0);
+  const loadedMonitors = monitorState && monitorState.goalId === stewardGoalId ? monitorState.items : null;
+  const loadedMonitorGoalId = monitorState && monitorState.goalId === stewardGoalId ? monitorState.goalId : null;
+  const monitorCount = loadedMonitors !== null ? loadedMonitors.length : (stewardMonitorCount ?? 0);
   const showMonitorsPill = Boolean(stewardGoalId && (monitorCount > 0 || monitorsError || openTab === 'monitors'));
   const needsYouCount = waitingGoals.length + (surface?.counts.needsYou ?? 0);
   const inProgressItems = surface?.inProgress ?? [];
@@ -1246,19 +1253,20 @@ export function StewardStatusDock({
       {openTab === 'monitors' && stewardGoalId && (
         <section className="steward-tray" data-dock-tray="monitors">
           {monitorsError && <p className="steward-card-err" role="alert">{monitorsError}</p>}
-          {monitors === null ? (
+          {loadedMonitors === null || !loadedMonitorGoalId ? (
             <p className="steward-tray-sub" role="status">{t('common.loading')}</p>
-          ) : monitors.length === 0 ? (
+          ) : loadedMonitors.length === 0 ? (
             <p className="steward-tray-sub">{t('loopx.monitors.empty')}</p>
           ) : (
             <ul className="steward-tray-list">
-              {monitors.map((task) => {
-                const actionKey = `monitor:${task.id}`;
+              {loadedMonitors.map((task) => {
+                const actionKey = `monitor:${loadedMonitorGoalId}:${task.id}`;
                 const isBusy = busyKey === actionKey;
                 const err = trayError[actionKey];
                 const triggered = triggeredMonitors[task.id] === true;
+                const rowGoalId = loadedMonitorGoalId;
                 return (
-                  <li key={task.id} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
+                  <li key={`${rowGoalId}:${task.id}`} className="steward-tray-item steward-tray-with-action" data-steward-monitor={task.id}>
                     <div className="steward-tray-row is-static">
                       <span className="steward-tray-title" title={task.text}>{task.text}</span>
                       <span className="steward-tray-sub">
@@ -1272,12 +1280,13 @@ export function StewardStatusDock({
                       type="button"
                       className="steward-tray-stop"
                       data-monitor-run-now={task.id}
-                      disabled={isBusy}
+                      disabled={isBusy || rowGoalId !== stewardGoalId}
                       aria-busy={isBusy}
-                      onClick={() =>
+                      onClick={() => {
+                        if (rowGoalId !== stewardGoalId) return;
                         void runTrayAction(actionKey, async () => {
                           const res = await executeTodoMutationOneClick(token, {
-                            goalId: stewardGoalId,
+                            goalId: rowGoalId,
                             todoId: task.id,
                             role: task.role,
                             taskClass: task.taskClass,
@@ -1290,8 +1299,8 @@ export function StewardStatusDock({
                           }
                           setTriggeredMonitors((prev) => ({ ...prev, [task.id]: true }));
                           setMonitorsRev((v) => v + 1);
-                        })
-                      }
+                        });
+                      }}
                     >
                       {t('loopx.monitors.runNow')}
                     </button>

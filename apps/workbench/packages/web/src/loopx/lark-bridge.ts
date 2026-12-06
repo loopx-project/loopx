@@ -564,3 +564,18 @@ export async function selectAppSteward(
     body: JSON.stringify({ binding_id: bindingId, revision }),
   });
 }
+
+/**
+ * Resolve the active App Steward's bound monitoring Goal ID from a Lark bridge snapshot.
+ * Shared by both StewardStatusDock (via App.tsx) and StewardOverview so both surfaces always
+ * target the exact same bound Steward Goal when multiple active steward-agent-* Goals exist.
+ */
+export function resolveBoundStewardGoalId(snap: LarkBridgeSnapshot | null): string | null {
+  if (!snap) return null;
+  const stewardConn =
+    snap.connections.find((c) => c.bindingId === snap.appStewardBindingId) ??
+    snap.connections.find((c) => c.contextKind === 'steward') ??
+    null;
+  const goalId = stewardConn?.managedSteward?.goalId;
+  return typeof goalId === 'string' && goalId.trim() ? goalId.trim() : null;
+}

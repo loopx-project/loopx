@@ -115,6 +115,7 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
+import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
@@ -3121,6 +3122,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
   const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
   const [stewardLedger, setStewardLedger] = useState<StewardLedgerSnapshot | null>(null);
+  const [stewardBridgeSnap, setStewardBridgeSnap] = useState<LarkBridgeSnapshot | null>(null);
+  useEffect(() => {
+    if (!onSteward || api.demo || !token || loopxRead.failure) {
+      setStewardBridgeSnap(null);
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    void fetchLarkBridgeSnapshot(token, controller.signal).then(
+      (snap) => { if (active) setStewardBridgeSnap(snap); },
+      () => { if (active) setStewardBridgeSnap(null); },
+    );
+    return () => { active = false; controller.abort(); };
+  }, [onSteward, api.demo, token, loopxRead.failure, loopxStatus?.goals.length]);
+  const boundStewardGoalId = resolveBoundStewardGoalId(stewardBridgeSnap);
+  const stewardMonitorGoal = resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
   const reloadStewardLedger = useCallback(() => {
     if (api.demo || !token) {
       setStewardLedger(null);
@@ -3325,6 +3342,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={() => { loopxRead.reload(); reloadStewardLedger(); }}
       threads={threads} defaultAgent={goalCaps.length ? offeredAgent(agents, draftAgent, goalAgent) : ''} pickDirectory={pickGoalDir}
       ledger={stewardLedger}
+      boundStewardGoalId={boundStewardGoalId}
       onPeekSession={(target, title) => { if (!persistent) close(); peekStewardSession(target, title); }}
       onOpenLarkBridge={() => openSettings('loopx-lark-bridge')}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
@@ -3883,13 +3901,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     threadId: goalConversation(goal.goalId, threads)?.id ?? null,
                   };
                 })}
-              stewardGoalId={resolveStewardMonitorGoal(loopxStatus?.goals ?? [])?.goalId ?? null}
-              stewardMonitorCount={(() => {
-                const stewardGoal = resolveStewardMonitorGoal(loopxStatus?.goals ?? []);
-                return stewardGoal
-                  ? loopxStatus?.attention.find(item => item.goalId === stewardGoal.goalId)?.monitorSummary?.count
-                  : undefined;
-              })()}
+              stewardGoalId={stewardMonitorGoal?.goalId ?? null}
+              stewardMonitorCount={
+                stewardMonitorGoal
+                  ? loopxStatus?.attention.find(item => item.goalId === stewardMonitorGoal.goalId)?.monitorSummary?.count
+                  : undefined
+              }
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
               onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}

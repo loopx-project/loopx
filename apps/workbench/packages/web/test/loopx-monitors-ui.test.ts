@@ -841,3 +841,189 @@ test('StewardOverview renders expanded Steward monitors group directly at top wi
     globalThis.fetch = saved;
   }
 });
+
+test('resolveBoundStewardGoalId + resolveStewardMonitorGoal pick the bound second Steward Goal consistently across Dock and Overview', async () => {
+  const { resolveBoundStewardGoalId } = await import('../src/loopx/lark-bridge.js');
+  const { resolveStewardMonitorGoal } = await import('../src/loopx/status.js');
+
+  const goals = [
+    {
+      goalId: 'steward-agent-first',
+      parentId: null,
+      title: 'Steward 1',
+      objective: null,
+      status: 'active' as const,
+      activationState: 'active' as const,
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    },
+    {
+      goalId: 'steward-agent-second',
+      parentId: null,
+      title: 'Steward 2 (bound)',
+      objective: null,
+      status: 'active' as const,
+      activationState: 'active' as const,
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    },
+  ];
+  const snap = {
+    appStewardBindingId: 'bind-second',
+    connections: [
+      { bindingId: 'bind-first', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-first' } },
+      { bindingId: 'bind-second', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-second' } },
+    ],
+  } as unknown as Parameters<typeof resolveBoundStewardGoalId>[0];
+
+  const boundId = resolveBoundStewardGoalId(snap);
+  assert.equal(boundId, 'steward-agent-second');
+  assert.equal(resolveStewardMonitorGoal(goals, boundId)?.goalId, 'steward-agent-second');
+});
+
+test('StewardStatusDock invalidates stale monitor rows immediately on Goal switch and never pairs new Goal with old Todo', async () => {
+  const { StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let resolveGoalB: ((res: Response) => void) | null = null;
+  const previewPayloads: Array<Record<string, unknown>> = [];
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-a')) {
+        return Response.json({
+          goal_filter: 'steward-agent-a',
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'steward-agent-a',
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [{
+                  todo_id: 'todo_a1',
+                  text: 'Goal A monitor',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '30m',
+                }],
+                open_count: 1,
+                done_count: 0,
+                total_count: 1,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-b')) {
+        return await new Promise<Response>((resolve) => { resolveGoalB = resolve; });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        previewPayloads.push(body);
+        return Response.json({
+          proposal: { proposal_id: 'prop-switch-1', action_kind: 'monitor.update', summary: 'Run B', status: 'preview_ready' },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-switch-1/apply')) {
+        return Response.json({
+          proposal: { proposal_id: 'prop-switch-1', action_kind: 'monitor.update', summary: 'Run B', status: 'applied' },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(StewardStatusDock, {
+        waitingGoals: [],
+        surface: null,
+        token: 'tok',
+        stewardGoalId: 'steward-agent-a',
+        stewardMonitorCount: 1,
+        onChanged: () => {},
+      }));
+      await tick();
+      await tick();
+    });
+
+    // Open monitors tray on Goal A.
+    const pill = renderer!.root.find(node => node.props['data-dock-pill'] === 'monitors');
+    await act(async () => {
+      pill.props.onClick();
+      await tick();
+    });
+    assert.ok(renderer!.root.find(node => node.props['data-monitor-run-now'] === 'todo_a1'));
+
+    // Switch stewardGoalId to Goal B while Goal B fetch is still pending.
+    await act(async () => {
+      renderer!.update(React.createElement(StewardStatusDock, {
+        waitingGoals: [],
+        surface: null,
+        token: 'tok',
+        stewardGoalId: 'steward-agent-b',
+        stewardMonitorCount: 1,
+        onChanged: () => {},
+      }));
+      await tick();
+    });
+
+    // Stale Goal A row MUST disappear immediately while Goal B is loading; zero stale Run-now buttons may remain.
+    assert.equal(
+      renderer!.root.findAll(node => node.props['data-monitor-run-now'] === 'todo_a1').length,
+      0,
+      'stale Goal A monitor row must be cleared immediately on Goal switch',
+    );
+    assert.equal(previewPayloads.length, 0);
+
+    // Resolve Goal B readback and verify Run-now binds strictly to Goal B + todo_b1.
+    assert.ok(resolveGoalB, 'Goal B fetch must be in flight');
+    await act(async () => {
+      resolveGoalB!(Response.json({
+        goal_filter: 'steward-agent-b',
+        served_at: '2026-12-06T12:01:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'steward-agent-b',
+            status: 'active',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [{
+                todo_id: 'todo_b1',
+                text: 'Goal B monitor',
+                status: 'open',
+                done: false,
+                task_class: 'continuous_monitor',
+                claimed_by: 'steward',
+                cadence: '30m',
+              }],
+              open_count: 1,
+              done_count: 0,
+              total_count: 1,
+            },
+          }],
+        },
+      }));
+      await tick();
+      await tick();
+    });
+
+    const btnB = renderer!.root.find(node => node.props['data-monitor-run-now'] === 'todo_b1');
+    await act(async () => {
+      btnB.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(previewPayloads.length, 1);
+    const params = (previewPayloads[0]?.normalized_parameters ?? previewPayloads[0]?.parameters) as Record<string, unknown>;
+    assert.equal(params.goal_id, 'steward-agent-b');
+    assert.equal(params.todo_id, 'todo_b1');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
