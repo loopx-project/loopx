@@ -93,7 +93,7 @@ else
   run mkdir -p "$(dirname "$INSTALL_DIR")"
   run git clone --filter=blob:none --depth 1 --no-checkout "$REPO_URL" "$INSTALL_DIR"
 fi
-run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench
+run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench loopx/control_plane
 run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
 if [ "$DRY" != 1 ]; then
   git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:apps/workbench/package.json 2>/dev/null \
@@ -107,11 +107,11 @@ fi
 
 step "Installing dependencies and building"
 if [ "$DRY" = 1 ]; then
-  say "  $ (cd $APP_DIR && npm install && npm run build)"
+  say "  $ (cd $APP_DIR && npm install --no-save && npm run build)"
 else
   cd "$APP_DIR"
-  # npm install, not ci: on an update the running hub keeps its modules where they are.
-  if ! npm install --no-audit --no-fund; then
+  # Keep live modules in place on update and preserve the committed lockfile.
+  if ! npm install --no-save --no-audit --no-fund; then
     say ""
     say "npm install failed. The terminal needs a native module (node-pty); without a C++ toolchain it cannot build."
     say "  Debian/Ubuntu: sudo apt install -y build-essential python3"
@@ -126,10 +126,13 @@ step "Settings in $ENV_FILE"
 if [ -f "$ENV_FILE" ]; then
   say "Already there; kept as it is."
 else
+  # Keep a fresh standalone installation scoped to its own projects directory.
+  workdirs="${LOOPX_WORKBENCH_WORKDIRS:-${LOOCHAT_WORKDIRS:-$DATA_DIR/projects}}"
+  if [ -z "${LOOPX_WORKBENCH_WORKDIRS:-${LOOCHAT_WORKDIRS:-}}" ]; then run mkdir -p "$workdirs"; fi
   run node "$APP_DIR/scripts/setup.mjs" --quiet --env "$ENV_FILE" \
-    --set "LOOPX_WORKBENCH_DATA_DIR=$DATA_DIR" --set "LOOPX_WORKBENCH_WORKDIRS=$HOME" \
+    --set "LOOPX_WORKBENCH_DATA_DIR=$DATA_DIR" --set "LOOPX_WORKBENCH_WORKDIRS=$workdirs" \
     --set "LOOPX_WORKBENCH_LOOPX_CORE_URL=${LOOPX_WORKBENCH_LOOPX_CORE_URL:-${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8767}}"
-  [ "$DRY" = 1 ] || say "Created it: a random token, threads in $DATA_DIR, agents working in $HOME (LOOPX_WORKBENCH_WORKDIRS)."
+  [ "$DRY" = 1 ] || say "Created it: a random token, threads in $DATA_DIR, agent workspaces: $workdirs (LOOPX_WORKBENCH_WORKDIRS)."
 fi
 
 # Empty while there is no .env yet (a dry run).
@@ -185,6 +188,6 @@ if node --input-type=module -e '
 else
   say "LoopX Core is not reachable at $CORE_URL; Goal features remain unavailable until it is running."
 fi
-say "Core and its CLI are installed separately; this sparse checkout contains Workbench only."
+say "Core and its CLI are installed separately; the shared source in this checkout is used to build Workbench."
 say "Set LOOPX_WORKBENCH_LOOPX_CORE_URL and, for a source Core, LOOPX_WORKBENCH_LOOPX_CMD / LOOPX_WORKBENCH_LOOPX_CWD in $ENV_FILE."
 say "See $APP_DIR/docs/install-agent.md for Core setup and connection checks."

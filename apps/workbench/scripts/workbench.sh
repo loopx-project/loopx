@@ -113,7 +113,12 @@ case "${1:-start}" in
     esac;;
   start)
     if alive; then echo "already running pid $(cat "$PIDF")"; exit 0; fi
-    [ -d "$HERE/packages/daemon/dist" ] && [ -d "$HERE/packages/web/dist" ] || (cd "$HERE" && npm run build)
+    # Older builds only have index.js and cannot acknowledge this launcher's ready descriptor.
+    if [ ! -f "$HERE/packages/web/dist/index.html" ]; then
+      (cd "$HERE" && npm run build)
+    elif [ ! -f "$HERE/packages/daemon/dist/daemon-main.js" ]; then
+      (cd "$HERE" && npm run build -w @loopx/workbench-daemon)
+    fi
     cd "$HERE/packages/daemon"
     # Do not inherit an enclosing Workbench/LooChat/Calli session's credentials, web build or hub wiring:
     # the UI served must be this checkout's own packages/web/dist, and no socket may point at
@@ -133,16 +138,34 @@ case "${1:-start}" in
       CALLI_HANDOVER_SOCKET CALLI_HANDOVER_KEY CALLI_TODO_SOCKET CALLI_TODO_KEY \
       RAH_WEB_DIR RAH_TOKEN RAH_AGENTS_JSON RAH_HUB_URL RAH_HUB_TOKEN RAH_BIN_DIR \
       LIMI_SOCKET LIMI_KEY LIMI_TOOLS_KEY
-    # LoopX Goal conversations: the core (Python chat server) is reached over HTTP, status is read through the CLI.
-    LOOPX_WORKBENCH_LOOPX_CORE_URL="${LOOPX_WORKBENCH_LOOPX_CORE_URL:-${LOOCHAT_LOOPX_CORE_URL:-http://127.0.0.1:8767}}" \
-    LOOPX_WORKBENCH_LOOPX_CMD="${LOOPX_WORKBENCH_LOOPX_CMD:-${LOOCHAT_LOOPX_CMD:-python3 -m loopx.cli}}" LOOPX_WORKBENCH_LOOPX_CWD="${LOOPX_WORKBENCH_LOOPX_CWD:-${LOOCHAT_LOOPX_CWD:-$REPO_ROOT}}" \
+    # An enclosing agent session cannot choose roots for this independent Workbench.
+    unset LOOPX_WORKBENCH_WORKDIRS LOOCHAT_WORKDIRS CALLI_WORKDIRS RAH_WORKDIRS LIMI_WORKDIRS
+    if [ -n "${WORKBENCH_WORKDIRS:-}" ]; then export LOOPX_WORKBENCH_WORKDIRS="$WORKBENCH_WORKDIRS"; fi
+    # Only the child that bound the public HTTP listener can acknowledge this launch.
+    ready_file=$(mktemp "$STATE/.http-ready.XXXXXX")
+    trap 'rm -f "$ready_file"' EXIT
+    LOOPX_WORKBENCH_LOOPX_CMD="${LOOPX_WORKBENCH_LOOPX_CMD:-${LOOCHAT_LOOPX_CMD:-python3 -m loopx.cli}}" \
+    LOOPX_WORKBENCH_LOOPX_CWD="${LOOPX_WORKBENCH_LOOPX_CWD:-${LOOCHAT_LOOPX_CWD:-$REPO_ROOT}}" \
     LOOPX_WORKBENCH_LOOPX_REGISTRY="${LOOPX_WORKBENCH_LOOPX_REGISTRY:-${LOOCHAT_LOOPX_REGISTRY:-$HOME/.loopx/registry.global.json}}" \
     LOOPX_WORKBENCH_ENV_FILE="$ENVF" LOOPX_WORKBENCH_HOST="${WORKBENCH_HOST:-127.0.0.1}" LOOPX_WORKBENCH_PORT="$PORT" LOOPX_WORKBENCH_PREVIEW_PORT=$((PORT+1)) \
     LOOPX_WORKBENCH_DATA_DIR="$STATE/data" LOOPX_WORKBENCH_SOCKET="$STATE/daemon.sock" \
-    LOOPX_WORKBENCH_WORKDIRS="${WORKBENCH_WORKDIRS:-$REPO_ROOT,/tmp}" \
-      detach node dist/index.js > "$STATE/daemon.log" 2>&1 < /dev/null &
-    echo $! > "$PIDF"
-    sleep 3; alive || { tail -20 "$STATE/daemon.log"; exit 1; }
+      detach node dist/daemon-main.js --discover-workdirs "$REPO_ROOT" --ready-fd=3 3>"$ready_file" > "$STATE/daemon.log" 2>&1 < /dev/null &
+    daemon_pid=$!
+    echo "$daemon_pid" > "$PIDF"
+    # Registry discovery has its own 20-second timeout. Fail promptly if the child exits.
+    deadline=$((SECONDS + 60))
+    while [ ! -s "$ready_file" ]; do
+      if ! kill -0 "$daemon_pid" 2>/dev/null; then
+        echo "Workbench exited before HTTP was ready; see $STATE/daemon.log" >&2
+        exit 1
+      fi
+      if (( SECONDS >= deadline )); then
+        kill "$daemon_pid" 2>/dev/null || true
+        echo "Workbench timed out before HTTP was ready; see $STATE/daemon.log" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
     echo "started pid $(cat "$PIDF"), log $STATE/daemon.log"
     # A login link to hand to a phone: a fresh 7-day link token, printed once as a full address.
     # WORKBENCH_PRINT_LINK=0 skips it (links can also be made and revoked in 设置 › 访问).

@@ -1,12 +1,37 @@
-import { defineConfig } from 'vite';
+import { writeFileSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
 // In development the UI runs on Vite and forwards /api to the daemon.
 // Override the target with LOOPX_WORKBENCH_DAEMON_URL when the daemon is not on localhost:8787.
 const daemon = process.env.LOOPX_WORKBENCH_DAEMON_URL ?? process.env.LOOCHAT_DAEMON_URL ?? 'http://127.0.0.1:8787';
 
+// A release can reuse the UI only if the repository modules Vite bundled still match.
+function recordSharedBuildInputs(): Plugin {
+  const app = resolve(import.meta.dirname, '../..');
+  const repo = resolve(app, '../..');
+  return {
+    name: 'workbench-release-inputs',
+    apply: 'build',
+    writeBundle() {
+      const files = new Set<string>();
+      for (const id of this.getModuleIds()) {
+        const file = id.split('?', 1)[0];
+        if (!isAbsolute(file) || !relative(app, file).startsWith('..' + sep)) continue;
+        const path = relative(repo, file);
+        if (path.startsWith('..' + sep) || isAbsolute(path)) {
+          this.error('Workbench release input is outside the source repository.');
+        }
+        files.add(path.split(sep).join('/'));
+      }
+      writeFileSync(resolve(app, 'node_modules/.loopx-web-inputs.json'), JSON.stringify([...files].sort()));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), ...(process.env.LOOPX_WORKBENCH_RELEASE_BUILD === '1' ? [recordSharedBuildInputs()] : [])],
   server: {
     host: '127.0.0.1',
     port: 5173,

@@ -140,7 +140,7 @@ skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 LoopX 
 curl -fsSL https://raw.githubusercontent.com/loopx-project/loopx/main/apps/workbench/install.sh | bash
 ```
 
-脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，仅检出 `apps/workbench`（及其父目录文件），在 `~/.local/share/loopx-workbench/apps/workbench` 安装依赖并构建，生成 `~/.config/loopx-workbench/.env`（随机 token；线程数据放在 `~/.local/state/loopx-workbench`；agent 默认在家目录工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
+脚本从 `loopx-project/loopx` 浅克隆，按需下载文件内容，检出 `apps/workbench` 和构建所需的共享源码 `loopx/control_plane`（及其父目录文件），在 `~/.local/share/loopx-workbench/apps/workbench` 安装依赖并构建，生成 `~/.config/loopx-workbench/.env`（随机 token；线程数据放在 `~/.local/state/loopx-workbench`；新安装的 Agent 默认在数据目录下的 `projects/` 工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
 
 - 先看会做什么：`… | bash -s -- --dry-run`
 - 更新：再运行一次，获取所选 ref 的最新提交（默认 `main`）。设置、token 和线程数据都保留，等正在跑的线程结束后才重启。固定提交不会自动升级。
@@ -179,7 +179,7 @@ curl -fsSL "https://raw.githubusercontent.com/loopx-project/loopx/$ref/apps/work
 
 ### 统一启动命令
 
-安装支持此命令的 LoopX CLI，并安装、构建同版本 Workbench 后：
+从本仓库用 `scripts/install-local.sh` 安装默认 CLI 时，安装器会构建同版本 Workbench。升级时会校验上一版产物，输入和产物都匹配即可复用。安装完成后运行：
 
 ```bash
 loopx workbench start
@@ -191,7 +191,9 @@ loopx workbench stop
 `status` 只读检查实际服务及 Core 连通性，不创建配置、不签发登录链接。
 `stop` 保留配置和会话数据，存在运行中的 Agent 时拒绝停止；明确要中断时使用
 `loopx workbench stop --force`。Core 仍独立管理，以上命令不会启动、替换或停止 Core。
-Core 不可达会明确提示，普通 Agent 会话仍可使用；连通性不代表 Goal 功能已验收。
+已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。
+
+首次启动会生成登录 token，并使用当前 LoopX 运行时的全局注册表。已登记的 Goal 可以在 Goal 列表里查看。要让普通 Agent 自动使用相应目录，还需要匹配本机 Core 的项目写授权。若要自己指定目录，可在启动时使用 `--workdir ./project`。目录选择、注册表覆盖和停止后切换的用法见[安装指南](docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
 需要登录电脑后自动运行时，显式启用：
 

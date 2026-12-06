@@ -1,6 +1,7 @@
 """Public Workbench CLI: side-effect boundaries and the packaged application journey."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
@@ -45,7 +47,7 @@ def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
     from loopx.cli import build_parser
     from loopx.cli_runtime import _build_selected_parser
     for action, flags in (
-        ("start", ["--autostart", "--with-core", "--core-port", "8767"]),
+        ("start", ["--autostart", "--with-core", "--core-port", "8767", "--workdir", ".", "--workdir", "..", "--registry", "goals.json"]),
         ("status", []),
         ("stop", ["--disable-autostart", "--force"]),
     ):
@@ -54,7 +56,7 @@ def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
         selected = _build_selected_parser("workbench").parse_args(argv)
         assert (full.workbench_action, full.state_dir, full.subcommand_format) == (
             selected.workbench_action, selected.state_dir, selected.subcommand_format)
-        for name in ("autostart", "with_core", "core_port", "disable_autostart", "force"):
+        for name in ("autostart", "with_core", "core_port", "workdir", "workbench_registry", "disable_autostart", "force"):
             assert getattr(full, name, None) == getattr(selected, name, None)
 
 
@@ -209,6 +211,269 @@ def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench
         cli(state, "stop", "--force", env=env)
         core.shutdown()
         core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Requires the built Workbench")
+def test_local_agent_catalog_does_not_wait_for_project_discovery(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    state = root / "state"
+    state.mkdir()
+    home = root / "home"
+    home.mkdir()
+    project_reads = []
+    delay_projects = threading.Event()
+
+    class Core(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/chat/projects":
+                project_reads.append(self.path)
+                if delay_projects.is_set():
+                    time.sleep(1.8)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"projects":[]}')
+
+        def log_message(self, *_):
+            pass
+
+    core = ThreadingHTTPServer(("127.0.0.1", 0), Core)
+    threading.Thread(target=core.serve_forever, daemon=True).start()
+    token = "local-catalog-test"
+    (state / ".env").write_text(
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+    )
+    env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx")}
+    try:
+        code, wb = cli(state, "start", "--port", str(free_port()), env=env)
+        assert code == 0, wb
+        # The configuration request proves discovery is active on this instance.
+        assert api(wb["url"], "/api/config", token)[0] == 200
+        assert project_reads
+        before = len(project_reads)
+        delay_projects.set()
+        status, catalog = api(wb["url"], "/api/agents/supported", token)
+        assert status == 200 and json.loads(catalog)
+        assert len(project_reads) == before
+    finally:
+        try:
+            cli(state, "stop", "--force", env=env)
+        finally:
+            core.shutdown()
+            core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Requires the built Workbench")
+def test_workbench_updates_discovered_projects_while_external_core_runs(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    home, state, fixed, changing, manual = (root / name for name in ("home", "state", "fixed", "changing", "manual"))
+    for directory in (home, state, fixed, changing, manual):
+        directory.mkdir()
+    grants = root / "projects.json"
+    grants.write_text(json.dumps([str(changing)]))
+    core_port = free_port()
+    core_url = f"http://127.0.0.1:{core_port}"
+    token = "isolated-workbench-test"
+    (state / ".env").write_text(
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL={core_url}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+    )
+    env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
+           "LOOPX_GOAL_WORKSPACES": f"{fixed},{changing}", "LOOPX_USAGE_PING": "0"}
+    core = subprocess.Popen(
+        [sys.executable, "-m", "loopx.entrypoint", "chat", "--global-registry", "--no-open",
+         "--host", "127.0.0.1", "--port", str(core_port), "--scan-path", str(fixed),
+         "--scan-roots-file", str(grants), "--assets-dir", str(APP / "packages/web/dist")],
+        cwd=ROOT, env={**os.environ, **env},
+    )
+    try:
+        for _ in range(100):
+            assert core.poll() is None
+            try:
+                api(core_url, "/healthz")
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("Isolated external Core did not become healthy")
+        code, wb = cli(state, "start", "--port", str(free_port()), env=env)
+        assert code == 0, wb
+        assert wb["core"]["managed"] is False
+
+        def roots():
+            return set(json.loads(api(wb["url"], "/api/config", token)[1])["workdirs"])
+
+        assert {str(fixed), str(changing)} <= roots()
+        api(wb["url"], "/api/workdirs", token, {"path": str(manual)})
+        grants.write_text("[]")
+        remaining = roots()
+        assert str(changing) not in remaining
+        assert {str(fixed), str(manual)} <= remaining
+        for allowed in (fixed, manual):
+            assert api(wb["url"], "/api/directories?" + urlencode({"path": allowed}), token)[0] == 200
+        grants.write_text(json.dumps([str(changing)]))
+        assert {str(fixed), str(changing), str(manual)} <= roots()
+        assert cli(state, "status", env=env)[1]["instance_id"] == wb["instance_id"]
+        assert cli(state, "stop", env=env)[0] == 0
+        assert api(core_url, "/healthz")[0] == 200
+    finally:
+        try:
+            cli(state, "stop", "--force", env=env)
+        finally:
+            core.terminate()
+            core.wait(timeout=10)
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/index.js").exists(), reason="Requires the built Workbench")
+@pytest.mark.parametrize("selection", ["discovered", "state_file", "launcher_env"])
+def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
+    root = workbench_tmp_path.resolve()
+    home, state, project, configured, override = (root / name for name in ("home", "state", "project", "config", "override"))
+    for directory in (home, state, project, configured, override):
+        directory.mkdir()
+    ref = "workspace-" + hashlib.sha256(str(project).encode()).hexdigest()[:12]
+    projects = [{"goal_workspace_ref": ref, "grant": "workspace_write"}]
+
+    class Core(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/api/chat/projects":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"projects": projects}).encode())
+
+    core = ThreadingHTTPServer(("127.0.0.1", 0), Core)
+    threading.Thread(target=core.serve_forever, daemon=True).start()
+    token = "isolated-workbench-test"
+    port = free_port()
+    state_config = (
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+    )
+    if selection != "discovered":
+        state_config += f"LOOPX_WORKBENCH_WORKDIRS={configured}\n"
+    (state / ".env").write_text(state_config)
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "WORKBENCH_STATE_DIR": str(state),
+        "WORKBENCH_PRINT_LINK": "1", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
+        "LOOPX_GOAL_WORKSPACES": str(project),
+        "LOOPX_WORKBENCH_WORKDIRS": str(home), "LOOCHAT_WORKDIRS": str(home),
+    }
+    # A registry read can finish after the old three-second launcher delay.
+    registry_probe = root / "slow-registry.py"
+    registry_probe.write_text(
+        "from pathlib import Path\nimport time\n"
+        "Path(__file__).with_suffix('.called').touch()\ntime.sleep(4)\n"
+        "print('{\"ok\":true,\"goals\":[]}')\n"
+    )
+    env["LOOPX_WORKBENCH_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
+    if selection == "launcher_env":
+        env["WORKBENCH_WORKDIRS"] = str(override)
+    script = ["bash", str(APP / "scripts/workbench.sh")]
+
+    def roots():
+        _, body = api(f"http://127.0.0.1:{port}", "/api/config", token)
+        return {Path(path).resolve() for path in json.loads(body)["workdirs"]}
+
+    try:
+        started = subprocess.run([*script, "start"], env=env, check=True, capture_output=True, text=True, timeout=60)
+        link_tokens = [line.split("#token=", 1)[1] for line in started.stdout.splitlines() if "#token=" in line]
+        assert len(link_tokens) == 1
+        assert api(f"http://127.0.0.1:{port}", "/api/config", link_tokens[0])[0] == 200
+        assert registry_probe.with_suffix(".called").exists() == (selection == "discovered")
+        before = roots()
+        assert Path("/tmp").resolve() not in before
+        assert home not in before
+        expected = {"discovered": project, "state_file": configured, "launcher_env": override}[selection]
+        assert before & {project, configured, override} == {expected}
+        projects.clear()
+        after = roots()
+        if selection == "discovered":
+            assert project not in after
+        else:
+            assert expected in after
+    finally:
+        try:
+            subprocess.run([*script, "stop"], env=env, check=True, capture_output=True, timeout=10)
+        finally:
+            core.shutdown()
+            core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/index.js").exists(), reason="Requires the built Workbench")
+def test_legacy_launcher_reports_bind_failure(workbench_tmp_path):
+    state = workbench_tmp_path.resolve()
+    (state / ".env").write_text(
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
+    )
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        env = {
+            "HOME": str(state), "PATH": os.environ["PATH"], "WORKBENCH_STATE_DIR": str(state),
+            "WORKBENCH_WORKDIRS": str(state), "WORKBENCH_PORT": str(occupied.getsockname()[1]),
+        }
+        result = subprocess.run(["bash", str(APP / "scripts/workbench.sh"), "start"],
+                                env=env, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0
+        assert "before HTTP was ready" in result.stderr
+        assert "started pid" not in result.stdout
+        occupied.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            occupied.accept()
+
+
+@pytest.mark.skipif(not (APP / "node_modules/.bin/tsc").exists(), reason="Requires Workbench build dependencies")
+def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
+    root = workbench_tmp_path.resolve()
+    app = root / "checkout/apps/workbench"
+    daemon = app / "packages/daemon"
+    (app / "scripts").mkdir(parents=True)
+    shutil.copy(APP / "scripts/workbench.sh", app / "scripts")
+    shutil.copy(APP / "package.json", app)
+    shutil.copytree(APP / "packages/daemon/src", daemon / "src")
+    for name in ("package.json", "tsconfig.json"):
+        shutil.copy(APP / "packages/daemon" / name, daemon)
+    (app / "node_modules").symlink_to(APP / "node_modules", target_is_directory=True)
+    daemon_deps = APP / "packages/daemon/node_modules"
+    if daemon_deps.exists():
+        (daemon / "node_modules").symlink_to(daemon_deps, target_is_directory=True)
+    web = app / "packages/web/dist"
+    web.mkdir(parents=True)
+    (web / "index.html").write_text("retained web build")
+    (daemon / "dist").mkdir()
+    (daemon / "dist/index.js").write_text("throw new Error('started obsolete daemon');")
+    config = (
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
+    )
+    env = {
+        "HOME": str(root), "PATH": os.environ["PATH"],
+        "WORKBENCH_EXTENSIONS": "", "WORKBENCH_WORKDIRS": str(app),
+    }
+    # Separate instances need separate PID files. Both use the same retained build.
+    entry = daemon / "dist/daemon-main.js"
+    built_at = None
+    for attempt in range(2):
+        instance = root / f"state-{attempt}"
+        instance.mkdir()
+        (instance / ".env").write_text(config)
+        env["WORKBENCH_STATE_DIR"] = str(instance)
+        env["WORKBENCH_PORT"] = str(free_port())
+        try:
+            started = subprocess.run(["npm", "start"], cwd=app, env=env, capture_output=True, text=True, timeout=60)
+            assert started.returncode == 0, started.stderr
+            link = next(line.split("#token=", 1)[1] for line in started.stdout.splitlines() if "#token=" in line)
+            assert api(f"http://127.0.0.1:{env['WORKBENCH_PORT']}", "/api/config", link)[0] == 200
+            if built_at is not None:
+                assert entry.stat().st_mtime_ns == built_at
+            built_at = entry.stat().st_mtime_ns
+        finally:
+            subprocess.run(["bash", str(app / "scripts/workbench.sh"), "stop"], cwd=app,
+                           env=env, check=True, capture_output=True, timeout=10)
+    assert (web / "index.html").read_text() == "retained web build"
 
 
 @pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")

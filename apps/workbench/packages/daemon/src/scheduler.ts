@@ -99,9 +99,10 @@ export class Scheduler {
   /** Starts ticking. First closes out what a restart or downtime left behind. */
   start(): void {
     this.stopped = false;
-    this.recover();
+    const now = new Date();
+    const catchUp = this.recover(now);
     this.unsubscribe = this.manager.subscribe((ev) => this.onTurnEvent(ev));
-    void this.tick();
+    void this.tickWithCurrentRoots(now, catchUp);
     this.timer = setInterval(() => void this.tick(), TICK_MS);
   }
 
@@ -154,14 +155,13 @@ export class Scheduler {
     if (this.outcomes.size > REMEMBERED_TURNS) this.outcomes.delete(this.outcomes.keys().next().value as string);
   }
 
-  private recover(): void {
+  private recover(now: Date): string[] {
     this.manager.personal.review.recover();
     this.manager.personal.proactive.recover();
-    const now = new Date();
     for (const run of this.store.runningScheduleRuns()) {
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
     }
-    const toCatchUp: ScheduleRecord[] = [];
+    const toCatchUp: string[] = [];
     for (const s of this.store.listSchedules()) {
       if (this.expired(s, now) || !s.enabled || !s.lastFiredAt) continue;
       let fields: CronFields;
@@ -183,19 +183,35 @@ export class Scheduler {
           message: missed < 0 ? '停机期间错过了多次运行' : `停机期间错过了 ${missed} 次运行`,
         });
         if (s.catchUp) {
-          toCatchUp.push(s);
+          toCatchUp.push(s.id);
         }
       }
       // Whether or not anything was missed, downtime has been accounted for up to now.
       this.store.updateSchedule(s.id, { lastFiredAt: now.toISOString() });
     }
-    for (const s of toCatchUp) {
-      void this.fire(s, now);
-    }
+    return toCatchUp;
   }
 
   /** One pass of the clock. Awaiting fires is fine: a fire only starts a turn, it never waits for one. */
   async tick(now = new Date()): Promise<void> {
+    return this.tickWithCurrentRoots(now);
+  }
+
+  private tickWithCurrentRoots(now: Date, catchUp?: string[]): Promise<void> {
+    const run = async () => {
+      if (!catchUp) return this.runTick(now);
+      if (this.stopped) return;
+      // A grant lookup may yield; a schedule can be removed or disabled before admission.
+      const starts = catchUp.flatMap(id => {
+        const schedule = this.store.getSchedule(id);
+        return schedule ? [this.fire(schedule, now)] : [];
+      });
+      await Promise.all([...starts, this.runTick(now)]);
+    };
+    return this.manager.dirs ? this.manager.dirs.withCurrentRoots(run) : run();
+  }
+
+  private async runTick(now: Date): Promise<void> {
     for (const s of this.store.listSchedules()) {
       if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;

@@ -959,9 +959,9 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   const source = {path: "complete.json", sha256: "pinned-source"};
   const details = {...source, instruction: "Read the pinned source before dependent work.",
     unread_context_index: {source, pointers: [agendaPath + "/items"], coverage_confirmed: false, read_before_dependent_work: true}};
-  function opening(agenda: Record<string, unknown>, contextDetails = details) {
+  function opening(agenda: Record<string, unknown>, contextDetails: typeof details | null = details) {
     const channel = payload.interaction_contract.agent_channel;
-    return initialContextReadPointers({...payload, context_details: contextDetails, interaction_contract: {
+    return initialContextReadPointers({...payload, context_details: contextDetails ?? undefined, interaction_contract: {
       ...payload.interaction_contract, agent_channel: {...channel, work_context: {sources: [
         {...managerSource, content: {...managerSource.content, unfinished_delegations: agenda}}, exploreSource,
       ]}},
@@ -971,6 +971,7 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
   const cue = first.indexOf(agendaPath + "/return_attention");
   assert.ok(cue >= 0 && cue < first.indexOf(agendaPath + "/incoming_count"));
   assert.ok(first.includes("/interaction_contract/agent_channel/required_reads") && !first.includes(agendaPath));
+  assert.ok(opening(compact, null).includes(agendaPath));
   for (const changed of [
     {...compact, supporting_material_pointer: agendaPath + "/other"},
     {...compact, incoming_count: -1}, {...compact, future_gate: true},
