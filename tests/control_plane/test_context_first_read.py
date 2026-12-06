@@ -1934,10 +1934,10 @@ def test_native_ready_opening_bounds_suggested_outcomes(
             assert opening[outcome] == detail[outcome]
     if short_opening:
         instruction = opening["/context_details/instruction"]
-        assert "This view retains complete requirements" not in instruction
+        assert "retain complete requirements" not in instruction
         assert "Before dependent work" in instruction
         assert "recovery.command" in instruction and "remove /id" in instruction
-        assert f"{outcomes_path}/0" in instruction and f"{outcomes_path}/1" in instruction
+        assert outcomes_path not in instruction
         selection_row = next(row for row in json.loads(opening_raw)["selections"]
             if row["pointer"] == "/context_details/instruction")
         assert "presentation" in selection_row
@@ -1954,23 +1954,54 @@ def test_native_ready_opening_bounds_suggested_outcomes(
             *detail_words[detail_words.index("quota"):]]))
         assert detail_page["ok"] and detail_page["eof"]
         deliver(tmp_path, event, [detail_page])
-        assert f"{outcomes_path}/0" in codex_context._state(tmp_path).get("consumed_pointers", {})
+        parent = f"{outcomes_path}/0"
+        other = f"{outcomes_path}/1"
+        assert parent in codex_context._state(tmp_path).get("consumed_pointers", {})
+
+        def later_capture(name):
+            directory = tmp_path / name
+            directory.mkdir(mode=0o700)
+            prepared = codex_context.prepare_codex_context(source, directory=str(tmp_path),
+                capture_directory=directory, goal_id="fixture", agent_id="author", surface="quota_packet",
+                capture_id=name, progressive_enabled=True)
+            return model_context_reference(native_context_capture_view(prepared.delivery, directory,
+                context_directory=str(tmp_path), initial_read_plan=prepared.initial_read_plan))
+
+        warm = later_capture("previously-observed-outcome")
+        first, _ = read_selection(warm["first_read_command"])
+        assert parent in first["previously_delivered_fields"]
+        assert other not in first["previously_delivered_fields"]
+
+        # A new review can change acceptance even when the outcome revision is stable.
+        outcomes[0]["requirements"][0]["agent_review"] = {
+            "id": outcomes[0]["requirements"][0]["id"], "conclusion": "uncertain",
+            "basis_current": True, "independently_verified": False,
+        }
+        changed = later_capture("current-outcome-review")
+        changed_page, _ = read_selection(changed["first_read_command"])
+        assert parent not in changed_page.get("previously_delivered_fields", [])
+        _, fresh = read_selection(changed["recovery"]["command"] + " --select " + parent)
+        assert fresh[parent]["requirements"][0]["agent_review"]["conclusion"] == "uncertain"
+        del outcomes[0]["requirements"][0]["agent_review"]
 
         # An explicit ordinary initial read and the immutable supporting source
         # remain lossless. The shorter plan belongs to this native presentation.
         _, cold = read_selection(view["recovery"]["command"] + " --initial-read")
         assert cold[outcomes_path + "/0"]["requirements"] == outcomes[0]["requirements"]
-        assert "This view retains complete requirements" in cold["/context_details/instruction"]
+        assert "Read complete applicable requirements" in cold["/context_details/instruction"]
+        assert "shown only by id" not in cold["/context_details/instruction"]
         source_command = opening["/context_details/command_template"]
         for index, original in enumerate(outcomes[:2]):
             address = f"{outcomes_path}/{index}"
             _, evidence = read_selection(source_command.replace("<pointer>", address))
             assert evidence[address] == original
     elif "/context_details/instruction" in opening:
-        assert "This view retains complete requirements" in opening["/context_details/instruction"]
+        assert "Read complete applicable requirements" in opening["/context_details/instruction"]
+        assert "shown only by id" not in opening["/context_details/instruction"]
 
 
-def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents(tmp_path, monkeypatch, provider):
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _write_fixture
 
@@ -1978,7 +2009,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text(encoding="utf-8").replace("status: active-read-only", "status: active"), encoding="utf-8")
     registry.write_text(registry.read_text(encoding="utf-8").replace('"active-read-only"', '"active"'), encoding="utf-8")
-    _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
     code, claim = _run_cli_inprocess(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
         "--todo-id", TODO_ID, "--agent-id", AGENT_ID, "--claimed-by", AGENT_ID, cwd=project)
     assert code == 0 and claim["ok"], claim
@@ -2028,8 +2059,11 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     assert first not in opening and second not in opening
     assert opening[f"{first}/id"] == "first" and opening[f"{second}/id"] == "second"
     instruction = opening["/context_details/instruction"]
-    assert "This view retains complete requirements" not in instruction
-    assert "Before dependent work" in instruction and first in instruction and second in instruction
+    assert "retain complete requirements" not in instruction
+    assert "Before dependent work" in instruction and "remove /id" in instruction
+    assert first not in instruction and second not in instruction
+    source_reason = opening[f"{outcomes_path.split('/content/', 1)[0]}/reason"]
+    assert "retain complete requirements" not in source_reason
     recovered = read_all(packet["recovery"]["command"] + " --select " + first)
     assert len(recovered[first]["requirements"]) == 25
     evidence = read_all(opening["/context_details/command_template"].replace("<pointer>", f"{first}/sources"))
