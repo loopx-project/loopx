@@ -496,6 +496,12 @@ not native session capture or a benchmark/model outcome. A matching outer
 source hash alone previously admitted an unsupported version or invalid inner
 binding through `replan-view`; the reader now uses the existing complete-contract
 validator, while unversioned historical reads retain their decoder.
+A digest-verified staged writeback points to the complete Vision authoring
+inside the settlement plan when the captured contract already shares that
+owner. The reference resolves inside the same response. The executable steps
+and the original capture continue to carry the same bindings and content.
+Explicit detail and reads without a verified capture digest keep inline
+authoring in the writeback contract.
 Successor authoring is now bound to the already-decided Turn before complete
 capture, using the same formatting owner as historical staged reads. The complete
 contract includes original Turn/Goal binding and the obligation to finish the
