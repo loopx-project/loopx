@@ -127,12 +127,13 @@ import { MainConversationDock, type MainDockTab } from './components/MainConvers
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
 import { DispatchPresetDialog, type DispatchPresetSelection } from './components/DispatchPresetDialog';
-import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+import type { TimelinePlanCardSubmit } from './components/TimelineLoopCards';
+import { EMPTY_DISPATCH_PRESET_SETTINGS, resolvePersistedDispatchPreset, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import type { EntityLinkItem } from './markdown-links';
 import { fetchGoalTasks, type Task as LoopxTodoTask } from './loopx/tasks';
 import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
-import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
+import { parseLoopSupervisionIntent, recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
 import { defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
@@ -2076,10 +2077,23 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** Only the person turns the standing panel off; the switch above remembers it. */
   const closeOverview = useCallback(() => { if (overviewDock) setActiveOverviewOpen(false); }, [overviewDock, setActiveOverviewOpen]);
   // A page the agent wrote, rendered in a sandboxed iframe.
+  const openHtmlPreview = useCallback(
+    (threadId: string, path: string) => {
+      setFiles(null);
+      setAgentsOpen(false);
+      setTraceOpen(false);
+      setPreview({ threadId, path });
+    },
+    [],
+  );
   const openFileLink = useCallback(
-    async (raw: string) => {
+    async (raw: string, opts?: { source?: boolean }) => {
       if (!api || !selectedId) throw new Error('no thread');
       const ref = fileRef(raw);
+      if (!opts?.source && !ref.line && /\.html?$/i.test(ref.path)) {
+        openHtmlPreview(selectedId, ref.path);
+        return;
+      }
       // Asked first, so a file the thread cannot show falls back to copying its path.
       let file;
       try {
@@ -2089,6 +2103,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         if (error instanceof ApiError && error.status === 404) {
           try {
             const listing = await api.threadTree(selectedId, ref.path);
+            setPreview(null);
             setFilesThreadId(selectedId);
             setAgentsOpen(false);
             setTraceOpen(false);
@@ -2100,12 +2115,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         }
         throw error;
       }
+      setPreview(null);
       setFilesThreadId(selectedId);
       setAgentsOpen(false);
       setTraceOpen(false);
       setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
     },
-    [api, selectedId],
+    [api, selectedId, openHtmlPreview],
   );
 
   useEffect(() => {
@@ -2141,10 +2157,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return () => window.clearTimeout(timer);
   }, [createdLoop]);
 
-  // Looking at a thread marks it read, on every device.
+  // Looking at a thread marks it read on every device and records seenAt for any linked dispatched task.
   const selectedUnread = Boolean(selected?.unread);
   useEffect(() => {
-    if (!api || !selectedId || !selectedUnread || pageHidden) return;
+    if (!selectedId || pageHidden) return;
+    const matchedTask = loopMatterRef.current.tasks.find((item) => item.threadId === selectedId);
+    recordLoopTaskSeen({
+      taskId: matchedTask?.id ?? null,
+      threadId: selectedId,
+      settledAt: matchedTask?.settledAt ?? matchedTask?.updatedAt ?? null,
+    });
+    if (!api || !selectedUnread) return;
     api
       .updateThread(selectedId, { unread: false })
       .then((updated) => setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t))))
@@ -2184,6 +2207,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const openThreadById = (id: string) => {
     const targetId = id.trim();
     if (!targetId) return;
+    const matchedTask = loopMatterRef.current.tasks.find((item) => item.threadId === targetId);
+    recordLoopTaskSeen({
+      taskId: matchedTask?.id ?? null,
+      threadId: targetId,
+      settledAt: matchedTask?.settledAt ?? matchedTask?.updatedAt ?? null,
+    });
     navigate(() => {
       const seq = ++openThreadSeqRef.current;
       const known = threads.find((t) => t.id === targetId);
@@ -3205,8 +3234,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
   const [dispatchDialogOpen, setDispatchDialogOpen] = useState(false);
+  const [dispatchDialogMode, setDispatchDialogMode] = useState<'dispatch' | 'presets'>('presets');
   const [dispatchBusy, setDispatchBusy] = useState(false);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [draftPlan, setDraftPlan] = useState<{ threadId: string; id: string; initialTitle: string; createdAt: string } | null>(null);
   const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
 
   useEffect(() => {
@@ -3272,6 +3303,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
   const handleDispatchWithPreset = useCallback(async (selection: DispatchPresetSelection) => {
     if (!api || !selected || !selectedMainGoalId) return;
+    if (dispatchDialogMode === 'presets') {
+      setDispatchDialogOpen(false);
+      return;
+    }
     const binding = goalOf(selected);
     const title = selection.objective.split('\n')[0]!.slice(0, 60);
     const clientRequestId = `preset_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -3304,7 +3339,100 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     } finally {
       setDispatchBusy(false);
     }
-  }, [api, selected, selectedMainGoalId, refreshThreads]);
+  }, [api, dispatchDialogMode, selected, selectedMainGoalId, refreshThreads]);
+
+  const handlePlanCardConfirm = useCallback(async (payload: TimelinePlanCardSubmit) => {
+    if (!api || !selected || !selectedMainGoalId) return;
+    if (payload.remember !== 'once' && payload.primaryPreset) {
+      const preset = payload.primaryPreset;
+      const isCustom = dispatchPresets.customPresets.some((p) => p.id === preset.id);
+      const isBuiltin = Boolean(preset.builtin || preset.id.startsWith('builtin:'));
+      let effectiveId = preset.id;
+      let nextSettings = dispatchPresets;
+      if (!isCustom && !isBuiltin) {
+        nextSettings = await api.patchDispatchPresets({
+          upsertPreset: {
+            id: preset.id,
+            name: preset.name,
+            agent: preset.agent,
+            model: preset.model,
+            effort: preset.effort,
+            permissionMode: preset.permissionMode,
+          },
+        });
+        effectiveId = preset.id;
+      }
+      nextSettings = await api.patchDispatchPresets({
+        ...(payload.remember === 'thread'
+          ? { threadDefault: { threadId: selected.id, presetId: effectiveId } }
+          : { globalDefaultPresetId: effectiveId }),
+        ...(isBuiltin
+          ? {
+              builtinSnapshot: {
+                id: effectiveId,
+                agent: preset.agent,
+                model: preset.model,
+                effort: preset.effort,
+                permissionMode: preset.permissionMode,
+              },
+            }
+          : {}),
+      });
+      setDispatchPresets(nextSettings);
+    }
+
+    if (payload.mode === 'approval' && payload.planId) {
+      await api.stewardApprovePlan(payload.planId, payload.overrides);
+    } else {
+      const binding = goalOf(selected);
+      const cwd = binding?.workspace ?? selected.cwd;
+      await api.stewardTaskPlan({
+        tasks: payload.tasks.map((row) => ({
+          title: row.title,
+          objective: row.objective || row.title,
+          ...(row.permissionMode === 'read_only' ? {} : { doneWhen: [row.objective || row.title] }),
+          cwd,
+          agent: row.agent,
+          model: row.model,
+          effort: row.effort,
+          readonly: row.permissionMode === 'read_only',
+          permissionMode: row.permissionMode,
+          workspace:
+            row.workspace === 'readonly' || row.permissionMode === 'read_only'
+              ? 'none'
+              : row.workspace === 'shared'
+                ? 'existing_queue'
+                : 'new',
+        })),
+        returnRoute: {
+          channel: 'main_conversation',
+          goalId: selectedMainGoalId,
+          parentThreadId: selected.id,
+          originId: selected.id,
+        },
+      });
+      setDraftPlan(null);
+    }
+    loopMatterRef.current.reloadNow();
+    void refreshThreads();
+  }, [api, dispatchPresets, refreshThreads, selected, selectedMainGoalId]);
+
+  const handlePlanCardCancel = useCallback(async (planId: string | null) => {
+    if (planId && api) {
+      await api.stewardRejectPlan(planId);
+      loopMatterRef.current.reloadNow();
+      void refreshThreads();
+      return;
+    }
+    setDraftPlan(null);
+  }, [api, refreshThreads]);
+
+  const activeDispatchPresetHint = useMemo(() => {
+    if (!selected || !selectedMainGoalId) return null;
+    const preset = resolvePersistedDispatchPreset(dispatchPresets, selected.id);
+    if (!preset) return null;
+    return preset.name;
+  }, [dispatchPresets, selected, selectedMainGoalId]);
   const selectedMainGoalIdRef = useRef(selectedMainGoalId);
   selectedMainGoalIdRef.current = selectedMainGoalId;
   const selectedAttention = useMemo(
@@ -4008,7 +4136,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               loadImage={loadImage}
               loadFile={loadFile}
               onOpenFile={openFileLink}
-              onPreview={selected ? (path) => setPreview({ threadId: selected.id, path }) : undefined}
+              onPreview={selected ? (path) => openHtmlPreview(selected.id, path) : undefined}
               // A delivery names its sender; the team roster says which thread is theirs, and the
               // body's footer can offer to go there — the person's own navigation, nothing sideways.
               memberThreadId={coordination ? (name) => coordination.members.find(m => m.name === name)?.id ?? null : undefined}
@@ -4030,8 +4158,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                       tasks: loopMatter.classifiedTasks,
                       patrolEvents: loopMatter.loopTimelineEvents ?? loopMatter.loopRecentEvents,
                       agents,
+                      threadId: selected.id,
+                      modelsByAgent,
+                      dispatchPresets,
+                      draftPlan: draftPlan && draftPlan.threadId === selected.id ? draftPlan : null,
                       onOpenChildThread: openThreadById,
                       onOpenApprovals: () => setMainDockTab('approvals'),
+                      onConfirmPlan: handlePlanCardConfirm,
+                      onCancelPlan: handlePlanCardCancel,
                     }
                   : null
               }
@@ -4129,7 +4263,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
             inlineDecision
-            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
+            onOpenDispatchDialog={() => { setDispatchError(null); setDispatchDialogMode('presets'); setDispatchDialogOpen(true); }}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
             onOpenThread={openThreadById}
@@ -4213,20 +4347,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           left={draftTeam || controller.turn ? undefined : left}
           right={draftTeam || controller.turn ? undefined : right}
           composerActions={controller.turn ? undefined : <>
-            {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo && (
-              <button
-                type="button"
-                className="tool-btn composer-dispatch-btn"
-                data-testid="composer-dispatch-btn"
-                disabled={modeBusy || dispatchBusy}
-                onClick={() => { setDispatchError(null); setDispatchDialogOpen(true); }}
-                title={t('dispatchPreset.title')}
-                aria-label={t('mainConv.dock.dispatch')}
-              >
-                <IconPlus size={14} />
-                <span>{t('mainConv.dock.dispatch')}</span>
-              </button>
-            )}
             {(canVoice || canVoiceDraft) && !voice.state.active && (
             <button
               type="button"
@@ -4240,6 +4360,28 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             </button>
           )}
           </>}
+          onManualDispatch={
+            selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
+              ? (draftText) => {
+                  setDraftPlan({
+                    threadId: selected.id,
+                    id: `plan_draft_${Date.now().toString(36)}`,
+                    initialTitle: draftText,
+                    createdAt: new Date().toISOString(),
+                  });
+                }
+              : undefined
+          }
+          onOpenDispatchPresets={
+            selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && !demo
+              ? () => {
+                  setDispatchError(null);
+                  setDispatchDialogMode('presets');
+                  setDispatchDialogOpen(true);
+                }
+              : undefined
+          }
+          dispatchPresetHint={activeDispatchPresetHint}
           commands={controller.turn ? [] : commandsByKey[commandsKey] ?? []}
           goal={controller.turn ? undefined : activeCaps?.goal}
           goalState={controller.turn ? undefined : goalView}
@@ -4441,6 +4583,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           modelsByAgent={modelsByAgent}
           settings={dispatchPresets}
           onSettingsChange={setDispatchPresets}
+          requireObjective={dispatchDialogMode === 'dispatch'}
           busy={dispatchBusy}
           error={dispatchError}
           onConfirm={handleDispatchWithPreset}
@@ -4469,6 +4612,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       {picture && api && !compact && picture.threadId === selected?.id && <PictureDock key={`${hostId ?? ''}:${picture.threadId}:${picture.path}`} path={picture.path} name={picture.name} load={loadFile}
         onClose={() => { setPicture(null); setOverviewDetail(null); }} onBack={activeOverviewDetail ? () => setPicture(null) : undefined} />}
       {preview && api && <PreviewPanel key={`${hostId ?? ''}:${preview.threadId}:${preview.path}`} api={api} threadId={preview.threadId} path={preview.path}
+        onViewSource={() => { const p = preview.path; setPreview(null); void openFileLink(p, { source: true }).catch(handleError); }}
         onClose={() => { setPreview(null); if (!compact) setOverviewDetail(null); }} onBack={!compact && activeOverviewDetail ? () => setPreview(null) : undefined} docked={!compact} />}
       {api && diffFile && diffFile.threadId === selected?.id && (
         <ChangeDiffDialog
@@ -4482,7 +4626,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onJumpTurn={(turnId) => { setDiffFile(null); setJump({ threadId: diffFile.threadId, turnId }); }}
         />
       )}
-      {files && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onClose={() => setFiles(null)} />}
+      {files && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onOpenPreview={(path) => openHtmlPreview(filesThread.id, path)} onClose={() => setFiles(null)} />}
       {gitOpen && selected && api && <GitPanel key={`${hostId ?? ''}:${selected.id}`} api={api} threadId={selected.id} phone={compact} running={selected.status === 'running'} onClose={() => setGitOpen(false)} />}
       {traceOpen && selected && (
         <ThreadTracePanel

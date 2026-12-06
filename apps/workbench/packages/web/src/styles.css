@@ -3922,6 +3922,33 @@ a.pop-item {
   background: #fff;
 }
 
+.preview-source {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+
+.preview-source-code {
+  margin: 0;
+  padding: 14px 16px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre;
+  tab-size: 2;
+}
+
+.preview-mode-seg {
+  margin-right: 4px;
+}
+
+.files-html-preview {
+  height: 100%;
+  min-height: 320px;
+}
+
 .preview-loading {
   flex: 1;
   display: grid;
@@ -6439,6 +6466,7 @@ div.file-card:hover { background: var(--surface); }
 
 /* Where the picture rests: everything above the bar. Zoomed in, it spills over and is cut at the screen's edge. */
 .lightbox-stage {
+  position: relative;
   flex: 1;
   display: grid;
   place-items: center;
@@ -6447,6 +6475,140 @@ div.file-card:hover { background: var(--surface); }
   min-height: 0;
   /* The picture must not push the stage wider or taller than the room it has. */
   contain: size;
+}
+
+.lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: min(640px, calc(100vw - 112px));
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f3f2ee;
+  font-size: 12.5px;
+  line-height: 1.3;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.lightbox-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.lightbox-counter {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 50%;
+  background: rgba(24, 23, 21, 0.68);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s, opacity 0.14s;
+}
+
+.lightbox-nav:hover:not(:disabled) {
+  background: rgba(24, 23, 21, 0.9);
+}
+
+.lightbox-nav:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.lightbox-nav.is-prev {
+  left: 8px;
+}
+
+.lightbox-nav.is-prev svg {
+  transform: rotate(180deg);
+}
+
+.lightbox-nav.is-next {
+  right: 8px;
+}
+
+.lightbox-filmstrip {
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  gap: 6px;
+  max-width: min(720px, 100%);
+  padding: 2px 4px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+  cursor: default;
+}
+
+.lightbox-filmstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.lightbox-film-item {
+  flex: none;
+  width: 56px;
+  height: 38px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity 0.14s, border-color 0.14s;
+}
+
+.lightbox-film-item:hover {
+  opacity: 0.88;
+}
+
+.lightbox-film-item.is-active {
+  opacity: 1;
+  border-color: #ffffff;
+}
+
+.lightbox-film-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+
+@media (max-width: 640px) {
+  .lightbox-nav {
+    width: 34px;
+    height: 34px;
+  }
+  .lightbox-nav.is-prev {
+    left: 2px;
+  }
+  .lightbox-nav.is-next {
+    right: 2px;
+  }
 }
 
 /* Its size comes from the script, which knows the picture's shape and the room there is. */
@@ -7580,8 +7742,34 @@ div.file-card:hover { background: var(--surface); }
 .file-images {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 12px;
+  gap: 10px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.file-images.is-strip {
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 2px 2px 4px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.file-images.is-strip::-webkit-scrollbar {
+  height: 4px;
+}
+
+.file-images.is-strip::-webkit-scrollbar-thumb {
+  background: var(--border-strong, var(--border));
+  border-radius: 4px;
+}
+
+.file-images.is-fold {
+  margin-top: 6px;
+  margin-bottom: 4px;
 }
 
 .file-images:empty {
@@ -7597,7 +7785,7 @@ div.file-card:hover { background: var(--surface); }
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-width: min(420px, 100%);
+  max-width: min(360px, 100%);
   margin: 0;
 }
 
@@ -7605,7 +7793,7 @@ div.file-card:hover { background: var(--surface); }
   display: block;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 12px;
   background: var(--surface);
   overflow: hidden;
   cursor: zoom-in;
@@ -7614,8 +7802,80 @@ div.file-card:hover { background: var(--surface); }
 .file-image img {
   display: block;
   max-width: 100%;
-  max-height: 320px;
+  max-height: 260px;
   object-fit: contain;
+}
+
+@media (max-width: 640px) {
+  .file-image {
+    max-width: 100%;
+  }
+  .file-image img {
+    max-height: 210px;
+  }
+}
+
+.file-image-tile {
+  flex: none;
+  margin: 0;
+  scroll-snap-align: start;
+}
+
+.file-image-tile-btn {
+  position: relative;
+  display: block;
+  width: 122px;
+  height: 82px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color 0.14s, transform 0.14s;
+}
+
+.file-image-tile-btn:hover {
+  border-color: var(--wb-link, var(--accent));
+  transform: translateY(-1px);
+}
+
+.file-image-tile-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.file-image-tile-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(18, 17, 16, 0.72);
+  color: #ffffff;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.file-image-tile-cap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 10px 6px 3px;
+  background: linear-gradient(transparent, rgba(15, 15, 14, 0.78));
+  color: #ffffff;
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  pointer-events: none;
 }
 
 /* Reserve placeholder height before images resolve; final delta is anchored by reading position. */

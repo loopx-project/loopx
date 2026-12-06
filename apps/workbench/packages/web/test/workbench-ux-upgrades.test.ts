@@ -1,0 +1,695 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { HTML_FILE, PREVIEWABLE_FILE } from '../src/paths.js';
+import { PreviewPanel } from '../src/components/PreviewPanel.js';
+import { ImageStrip } from '../src/components/ImageStrip.js';
+import { Lightbox, type LightboxImage } from '../src/components/Lightbox.js';
+import { ComposerMenu } from '../src/components/ComposerMenu.js';
+import {
+  TimelinePatrolCard,
+  TimelinePlanCard,
+  type TimelinePlanCardSubmit,
+} from '../src/components/TimelineLoopCards.js';
+import {
+  classifyLoopTask,
+  readTaskSeenMap,
+  recordLoopTaskSeen,
+  type ClassifiedLoopTask,
+} from '../src/loopx/supervision.js';
+import {
+  formatPatrolEventDisplay,
+  interleaveTimelineOverlays,
+} from '../src/loopx/timeline-stream.js';
+import { buildTimeline, groupByTurn, type StoredEvent, type WorkEntry } from '../src/timeline.js';
+import { extractWorkImagePaths } from '../src/work-images.js';
+import type {
+  AgentInfo,
+  Api,
+  DispatchPresetSettings,
+  ModelOption,
+  StewardSupervisionEventRecord,
+  StewardTaskRecord,
+} from '../src/api.js';
+
+function textOf(children: unknown): string {
+  if (children == null || typeof children === 'boolean') return '';
+  if (typeof children === 'string' || typeof children === 'number') return String(children);
+  if (Array.isArray(children)) return children.map(textOf).join('');
+  if (typeof children === 'object' && 'children' in children) return textOf((children as { children?: unknown }).children);
+  return '';
+}
+
+function makeMemoryStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length() { return data.size; },
+    clear() { data.clear(); },
+    getItem(key: string) { return data.has(key) ? data.get(key)! : null; },
+    key(index: number) { return [...data.keys()][index] ?? null; },
+    removeItem(key: string) { data.delete(key); },
+    setItem(key: string, value: string) { data.set(key, String(value)); },
+  };
+}
+
+function withStorage<T>(storage: Storage, fn: () => T): T {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+  try {
+    return fn();
+  } finally {
+    if (prev) Object.defineProperty(globalThis, 'localStorage', prev);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+}
+
+function makeTask(overrides: Partial<StewardTaskRecord> & { id: string; title: string }): StewardTaskRecord {
+  return {
+    id: overrides.id,
+    planId: overrides.planId ?? null,
+    title: overrides.title,
+    objective: overrides.objective ?? overrides.title,
+    doneWhen: overrides.doneWhen ?? [],
+    readonly: overrides.readonly ?? false,
+    ownerStep: overrides.ownerStep ?? null,
+    agent: overrides.agent ?? 'codex',
+    model: overrides.model ?? 'gpt-5',
+    effort: overrides.effort ?? 'medium',
+    permissionMode: overrides.permissionMode ?? 'auto_edit',
+    sourceCwd: '/work/demo',
+    resolvedCwd: '/work/demo',
+    lockDir: null,
+    workspacePolicy: overrides.workspacePolicy ?? 'new',
+    workspaceResolved: overrides.workspaceResolved ?? {
+      path: '/work/demo',
+      worktree: null,
+      queued: overrides.status === 'queued_workspace',
+      queuedBehindTaskId: null,
+      queuePosition: overrides.status === 'queued_workspace' ? 1 : null,
+    },
+    threadId: overrides.threadId !== undefined ? overrides.threadId : `th-${overrides.id}`,
+    status: overrides.status ?? 'running',
+    lastTurnId: null,
+    returnRoute: { channel: 'main_conversation', goalId: 'goal-1', parentThreadId: 'main-1' },
+    resultSummary: overrides.resultSummary ?? null,
+    queueSeq: null,
+    errorMessage: overrides.errorMessage ?? null,
+    createdAt: overrides.createdAt ?? '2026-12-06T10:00:00Z',
+    updatedAt: overrides.updatedAt ?? '2026-12-06T10:05:00Z',
+    startedAt: overrides.startedAt ?? '2026-12-06T10:00:00Z',
+    settledAt: overrides.settledAt !== undefined ? overrides.settledAt : null,
+    promotedGoalId: null,
+    promotedAt: null,
+    supervisionFenced: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. HTML sandbox preview classification & PreviewPanel Preview | Source toggle
+// ---------------------------------------------------------------------------
+
+test('HTML_FILE and PREVIEWABLE_FILE match previewable web pages and exclude markdown/code', () => {
+  assert.equal(HTML_FILE.test('.local/playground/loopx-workbench-playground.html'), true);
+  assert.equal(HTML_FILE.test('docs/REPORT.HTM'), true);
+  assert.equal(HTML_FILE.test('assets/diagram.svg'), false);
+  assert.equal(PREVIEWABLE_FILE.test('assets/diagram.svg'), true);
+  assert.equal(PREVIEWABLE_FILE.test('.local/playground/demo.html'), true);
+  assert.equal(PREVIEWABLE_FILE.test('README.md'), false);
+  assert.equal(PREVIEWABLE_FILE.test('src/App.tsx'), false);
+});
+
+test('PreviewPanel docked renders Preview | Source toggle for HTML and switches via callback or inline fallback', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: makeMemoryStorage() });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 1440,
+      location: { origin: 'http://127.0.0.1:4100' },
+      setTimeout,
+      clearTimeout,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      documentElement: { clientWidth: 1440 },
+      querySelector() { return null; },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  try {
+    let sourceClicks = 0;
+    let threadTextCalls = 0;
+    const fakeApi = {
+      previewLink: async (_tid: string, p: string) => ({ url: `http://127.0.0.1:49999/api/threads/t1/files/${p}` }),
+      previewNotes: async () => [],
+      threadText: async () => {
+        threadTextCalls += 1;
+        return { path: 'demo.html', root: '/work/demo', text: '<!doctype html><h1>Hello</h1>', truncated: false, size: 29, hash: 'h1', editable: false };
+      },
+    } as unknown as Api;
+
+    // 1. With onViewSource callback wired (App.tsx path switching to FilesPanel).
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: '.local/playground/loopx-workbench-playground.html',
+          docked: true,
+          onClose: () => undefined,
+          onViewSource: () => { sourceClicks += 1; },
+        }),
+      );
+      await Promise.resolve();
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'preview-mode-toggle' }).length, 1);
+    assert.equal(renderer.root.findAllByType('iframe').length, 1);
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'preview-mode-source' }).props.onClick();
+    });
+    assert.equal(sourceClicks, 1);
+    await act(async () => { renderer.unmount(); });
+
+    // 2. Without onViewSource callback -> renders inline source view and switches back to preview.
+    await act(async () => {
+      renderer = create(
+        createElement(PreviewPanel, {
+          api: fakeApi,
+          threadId: 't1',
+          path: 'demo.html',
+          docked: true,
+          onClose: () => undefined,
+        }),
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'preview-mode-source' }).props.onClick();
+      await Promise.resolve();
+    });
+    assert.equal(threadTextCalls, 1);
+    const sourceView = renderer.root.findByProps({ 'data-testid': 'preview-source-view' });
+    assert.match(textOf(sourceView), /<h1>Hello<\/h1>/);
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'preview-mode-render' }).props.onClick();
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'preview-source-view' }).length, 0);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. ImageStrip single vs compact strip & Lightbox multi-image gallery
+// ---------------------------------------------------------------------------
+
+test('ImageStrip switches between restrained single image and compact horizontal strip for 2+ images and opens gallery at clicked index', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+  let seq = 0;
+  URL.createObjectURL = () => `blob:test-img-${++seq}`;
+  URL.revokeObjectURL = () => undefined;
+
+  try {
+    const load = async (_path: string) => new Blob(['img'], { type: 'image/png' });
+    const opened: Array<{ count: number; index: number; names: Array<string | undefined> }> = [];
+
+    // Single image -> not strip mode.
+    let single!: ReactTestRenderer;
+    await act(async () => {
+      single = create(
+        createElement(ImageStrip, {
+          paths: ['captures/one.png'],
+          roots: ['/work/demo'],
+          load,
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const singleContainer = single.root.findByProps({ 'data-testid': 'file-images' });
+    assert.equal(singleContainer.props['data-image-count'], 1);
+    assert.ok(!String(singleContainer.props.className).includes('is-strip'));
+    single.unmount();
+
+    // Multi image (3 images) -> compact horizontal strip (`is-strip`) and clicking 2nd thumbnail opens gallery at index 1.
+    let multi!: ReactTestRenderer;
+    await act(async () => {
+      multi = create(
+        createElement(ImageStrip, {
+          paths: ['captures/a.png', 'captures/b.png', 'captures/c.png'],
+          roots: ['/work/demo'],
+          load,
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const multiContainer = multi.root.findByProps({ 'data-testid': 'file-images' });
+    assert.equal(multiContainer.props['data-image-count'], 3);
+    assert.ok(String(multiContainer.props.className).includes('is-strip'));
+    const thumbs = multi.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
+    assert.equal(thumbs.length, 3);
+    await act(async () => {
+      thumbs[1]!.props.onClick();
+    });
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0]!.count, 3);
+    assert.equal(opened[0]!.index, 1);
+    assert.deepEqual(opened[0]!.names, ['captures/a.png', 'captures/b.png', 'captures/c.png']);
+    multi.unmount();
+  } finally {
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+  }
+});
+
+test('Lightbox supports multi-image gallery navigation (buttons, ArrowLeft/ArrowRight, swipe, counter) and preserves single-image compatibility', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const docListeners = new Map<string, Set<EventListener>>();
+  const fakeDoc = {
+    body: { style: { overflow: '' } },
+    activeElement: null,
+    addEventListener(type: string, fn: EventListener) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: EventListener) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchKey(key: string) {
+      const ev = { key, preventDefault() {}, stopPropagation() {} } as unknown as KeyboardEvent;
+      for (const fn of [...(docListeners.get('keydown') ?? [])]) fn(ev);
+    },
+  };
+  const fakeWin = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevEl = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWin });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc });
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: class FakeElement {} });
+
+  try {
+    const images: LightboxImage[] = [
+      { url: 'blob:img-1', name: 'captures/desktop-light.png' },
+      { url: 'blob:img-2', name: 'captures/desktop-dark.png' },
+      { url: 'blob:img-3', name: 'captures/mobile-light.png' },
+    ];
+    let closed = 0;
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(Lightbox, {
+          images,
+          initialIndex: 1,
+          portal: false,
+          onClose: () => { closed += 1; },
+        }),
+      );
+    });
+
+    const counter = () => textOf(renderer.root.findByProps({ 'data-testid': 'lightbox-counter' }));
+    const title = () => textOf(renderer.root.findByProps({ 'data-testid': 'lightbox-filename' }));
+    assert.equal(counter(), '2 / 3');
+    assert.equal(title(), 'desktop-dark.png');
+
+    // Click next -> 3 / 3
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'lightbox-next' }).props.onClick({ stopPropagation() {} });
+    });
+    assert.equal(counter(), '3 / 3');
+    assert.equal(title(), 'mobile-light.png');
+
+    // Keyboard ArrowLeft -> 2 / 3
+    await act(async () => {
+      fakeDoc.dispatchKey('ArrowLeft');
+    });
+    assert.equal(counter(), '2 / 3');
+
+    // Keyboard ArrowLeft again -> 1 / 3
+    await act(async () => {
+      fakeDoc.dispatchKey('ArrowLeft');
+    });
+    assert.equal(counter(), '1 / 3');
+    assert.equal(title(), 'desktop-light.png');
+
+    // Horizontal touch swipe left (dx < -48) -> advances to 2 / 3
+    const rootDiv = renderer.root.findByProps({ role: 'dialog' });
+    await act(async () => {
+      rootDiv.props.onPointerDown({
+        pointerId: 1,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 280,
+        clientY: 200,
+        target: {},
+        currentTarget: { setPointerCapture() {}, releasePointerCapture() {} },
+      });
+      rootDiv.props.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 160, clientY: 205 });
+      rootDiv.props.onPointerUp({
+        pointerId: 1,
+        pointerType: 'touch',
+        clientX: 160,
+        clientY: 205,
+        currentTarget: { releasePointerCapture() {} },
+      });
+    });
+    assert.equal(counter(), '2 / 3');
+
+    // Escape closes.
+    await act(async () => {
+      fakeDoc.dispatchKey('Escape');
+    });
+    assert.equal(closed, 1);
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    // Backward-compatible single-image call renders no gallery arrows or counter.
+    let single!: ReactTestRenderer;
+    await act(async () => {
+      single = create(createElement(Lightbox, { url: 'blob:solo', name: 'solo.png', portal: false, onClose: () => undefined }));
+    });
+    assert.equal(single.root.findAllByProps({ 'data-testid': 'lightbox-counter' }).length, 0);
+    assert.equal(single.root.findAllByProps({ 'data-testid': 'lightbox-next' }).length, 0);
+    await act(async () => {
+      single.unmount();
+    });
+  } finally {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevEl) Object.defineProperty(globalThis, 'Element', prevEl);
+    else Reflect.deleteProperty(globalThis, 'Element');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Task status bucketing & persistent seenAt auto-fade (Option 1)
+// ---------------------------------------------------------------------------
+
+test('classifyLoopTask restricts in_progress strictly to running/queued_workspace and fades seen idle tasks into done persistently', () => {
+  const storage = makeMemoryStorage();
+  withStorage(storage, () => {
+    const runningTask = makeTask({ id: 't-run', title: 'Running worker', status: 'running' });
+    const queuedTask = makeTask({ id: 't-q', title: 'Queued worker', status: 'queued_workspace' });
+    const idleTask = makeTask({
+      id: 't-idle',
+      title: 'Finished worker',
+      status: 'idle',
+      threadId: 'th-idle',
+      settledAt: '2026-12-06T10:10:00Z',
+      updatedAt: '2026-12-06T10:10:00Z',
+    });
+
+    const baseCtx = {
+      approvalThreadIds: new Set<string>(),
+      threadById: new Map(),
+      activeGrantsByTaskId: new Map(),
+      reviewingTaskIds: new Set<string>(),
+      acceptedTaskIds: new Set<string>(),
+      seenAtByKey: readTaskSeenMap(),
+    };
+
+    // 1. Only running and queued_workspace belong in in_progress.
+    assert.equal(classifyLoopTask(runningTask, baseCtx).bucket, 'in_progress');
+    assert.equal(classifyLoopTask(queuedTask, baseCtx).bucket, 'in_progress');
+
+    // 2. Settled unblocked idle task goes to unseen_done (NOT in_progress).
+    const beforeSeen = classifyLoopTask(idleTask, baseCtx);
+    assert.equal(beforeSeen.bucket, 'unseen_done');
+    assert.equal(beforeSeen.stateKey, 'unseen_done');
+
+    // Reviewing task also sits in unseen_done until seen/accepted, keeping stateKey='reviewing'.
+    const reviewingResult = classifyLoopTask(idleTask, {
+      ...baseCtx,
+      reviewingTaskIds: new Set(['t-idle']),
+    });
+    assert.equal(reviewingResult.stateKey, 'reviewing');
+    assert.equal(reviewingResult.bucket, 'unseen_done');
+
+    // 3. Clicking/opening child thread records seenAt in localStorage -> immediately fades into done!
+    recordLoopTaskSeen({
+      taskId: idleTask.id,
+      threadId: idleTask.threadId,
+      seenAt: '2026-12-06T10:10:05Z',
+      settledAt: idleTask.settledAt,
+    });
+    // Simulate full page reload by re-reading directly from localStorage.
+    const reloadedSeen = readTaskSeenMap();
+    const afterSeen = classifyLoopTask(idleTask, { ...baseCtx, seenAtByKey: reloadedSeen });
+    assert.equal(afterSeen.bucket, 'done');
+    assert.equal(afterSeen.stateKey, 'completed');
+
+    // 4. If the task runs again and settles later than seenAt, it re-enters unseen_done.
+    const futureSettled = new Date(Date.now() + 60_000).toISOString();
+    const rerunIdle = makeTask({
+      ...idleTask,
+      settledAt: futureSettled,
+      updatedAt: futureSettled,
+    });
+    assert.equal(classifyLoopTask(rerunIdle, { ...baseCtx, seenAtByKey: reloadedSeen }).bucket, 'unseen_done');
+
+    // 5. Supervision acceptance fades into done immediately even without opening child thread.
+    const accepted = classifyLoopTask(rerunIdle, {
+      ...baseCtx,
+      acceptedTaskIds: new Set(['t-idle']),
+    });
+    assert.equal(accepted.bucket, 'done');
+    assert.equal(accepted.stateKey, 'completed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Composer universal '+' Popover menu
+// ---------------------------------------------------------------------------
+
+test('ComposerMenu houses Upload, Manual dispatch, and Default dispatch presets and invokes each handler', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const called: string[] = [];
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(ComposerMenu, {
+        commands: [],
+        running: false,
+        attachTitle: 'Upload',
+        onAttach: () => called.push('attach'),
+        onManualDispatch: () => called.push('manual_dispatch'),
+        onOpenDispatchPresets: () => called.push('presets'),
+        dispatchPresetHint: 'Codex · gpt-5',
+        onBrowse: () => undefined,
+        onGoal: () => undefined,
+        close: () => called.push('close'),
+      }),
+    );
+  });
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'composer-menu-attach' }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': 'composer-menu-manual-dispatch' }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': 'composer-menu-dispatch-presets' }).props.onClick();
+  });
+
+  assert.deepEqual(called, ['close', 'attach', 'close', 'manual_dispatch', 'close', 'presets']);
+  renderer.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// 5. Inline TimelinePlanCard & plan grouping in timeline overlays
+// ---------------------------------------------------------------------------
+
+test('interleaveTimelineOverlays groups awaiting_approval tasks into chronological plan cards and TimelinePlanCard submits preset overrides + remember policy', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const events: StoredEvent[] = [
+    { threadId: 'main-1', seq: 1, turnId: 't1', type: 'turn.started', ts: '2026-12-06T10:00:00Z', data: { text: 'Split work' } },
+    { threadId: 'main-1', seq: 2, turnId: 't1', type: 'message.delta', ts: '2026-12-06T10:00:05Z', data: { text: 'Proposed plan ready.' } },
+    { threadId: 'main-1', seq: 3, turnId: 't1', type: 'turn.done', ts: '2026-12-06T10:00:06Z', data: {} },
+  ];
+  const groups = groupByTurn(buildTimeline(events).items);
+  const pendingA = makeTask({ id: 'tp-1', planId: 'plan_abc', title: 'Fix HTML preview', status: 'awaiting_approval', createdAt: '2026-12-06T10:00:04Z' });
+  const pendingB = makeTask({ id: 'tp-2', planId: 'plan_abc', title: 'Add gallery lightbox', status: 'awaiting_approval', createdAt: '2026-12-06T10:00:04Z' });
+  const classified: ClassifiedLoopTask[] = [pendingA, pendingB].map((task) => ({
+    task,
+    bucket: 'needs_you',
+    stateKey: 'waiting',
+    tone: 'waiting',
+    isWaiting: true,
+    isReviewing: false,
+    activeGrant: null,
+    supervisable: false,
+  }));
+
+  const overlays = interleaveTimelineOverlays(groups, classified, []);
+  const afterT1 = overlays.afterGroup.get(0) ?? [];
+  assert.equal(afterT1.length, 1);
+  assert.equal(afterT1[0]!.kind, 'plan');
+  if (afterT1[0]!.kind === 'plan') {
+    assert.equal(afterT1[0]!.planId, 'plan_abc');
+    assert.equal(afterT1[0]!.tasks.length, 2);
+  }
+
+  // Render TimelinePlanCard, switch task 0 preset to Claude custom preset, switch remember to 'thread', confirm.
+  const agents: AgentInfo[] = [
+    { id: 'codex', label: 'Codex', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
+    { id: 'claude', label: 'Claude', icon: '', available: true, capabilities: { effortLevels: ['medium', 'high'] } } as AgentInfo,
+  ];
+  const modelsByAgent: Record<string, ModelOption[]> = {
+    codex: [{ id: 'gpt-5', label: 'GPT-5' }],
+    claude: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' }],
+  };
+  const settings: DispatchPresetSettings = {
+    customPresets: [
+      { id: 'custom-claude', name: 'Claude 深度', agent: 'claude', model: 'claude-sonnet-4-5', effort: 'high', permissionMode: 'auto_edit' },
+    ],
+    globalDefaultPresetId: null,
+    threadDefaults: {},
+    autoDispatchWithPreset: false,
+  };
+  let submitted: TimelinePlanCardSubmit | null = null;
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(TimelinePlanCard, {
+        mode: 'approval',
+        planId: 'plan_abc',
+        initialTasks: classified,
+        agents,
+        modelsByAgent,
+        settings,
+        threadId: 'main-1',
+        onConfirm: async (payload) => { submitted = payload; },
+        onCancel: async () => undefined,
+      }),
+    );
+  });
+
+  // Open preset chooser for task 0 and pick custom-claude
+  const presetChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-preset-chip' });
+  assert.equal(presetChips.length, 2);
+  await act(async () => { presetChips[0]!.props.onClick(); });
+  const claudeOpt = renderer.root.findByProps({ 'data-preset-id': 'custom-claude' });
+  await act(async () => { claudeOpt.props.onClick(); });
+
+  // Switch task 1 workspace to readonly via env chip
+  const envChips = renderer.root.findAllByProps({ 'data-testid': 'plan-card-env-chip' });
+  await act(async () => { envChips[1]!.props.onClick(); });
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-card-ws-readonly' }).props.onClick();
+  });
+
+  // Select remember policy = 'thread' and click start
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'plan-card-remember-thread' }).props.onClick();
+  });
+  await act(async () => {
+    await renderer.root.findByProps({ 'data-testid': 'plan-card-start' }).props.onClick();
+  });
+
+  assert.ok(submitted);
+  const res = submitted as TimelinePlanCardSubmit;
+  assert.equal(res.mode, 'approval');
+  assert.equal(res.planId, 'plan_abc');
+  assert.equal(res.remember, 'thread');
+  assert.equal(res.overrides[0]!.agent, 'claude');
+  assert.equal(res.overrides[0]!.model, 'claude-sonnet-4-5');
+  assert.equal(res.overrides[0]!.effort, 'high');
+  assert.equal(res.overrides[1]!.workspace, 'none');
+  assert.equal(res.overrides[1]!.readonly, true);
+  renderer.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// 6. Patrol timeline Chinese readability & Fold.images extraction
+// ---------------------------------------------------------------------------
+
+test('formatPatrolEventDisplay strips raw agent_reported markers from first line and keeps technical details behind expand toggle', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const rawEvent: StewardSupervisionEventRecord = {
+    id: 77,
+    kind: 'review_pending_verification',
+    taskId: 'task_x',
+    threadId: 'th-task_x',
+    turnId: 'turn-1',
+    detail: 'agent_reported: 仅完成自述汇报，缺少独立验收 (supervision_not_authorized)',
+    createdAt: '2026-12-06T10:12:00Z',
+  };
+  const formatted = formatPatrolEventDisplay(rawEvent, '重构图库灯箱');
+  assert.equal(formatted.headline, '待核验结果');
+  assert.doesNotMatch(formatted.summary, /agent_reported/i);
+  assert.match(formatted.summary, /重构图库灯箱/);
+  assert.ok(formatted.technicalDetail && /agent_reported/.test(formatted.technicalDetail));
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(TimelinePatrolCard, { event: rawEvent, taskTitle: '重构图库灯箱' }));
+  });
+  const collapsedText = textOf(renderer.root);
+  assert.doesNotMatch(collapsedText, /agent_reported/i);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-patrol-tech-detail' }).length, 0);
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-patrol-toggle' }).props.onClick();
+  });
+  const tech = renderer.root.findByProps({ 'data-testid': 'wb-patrol-tech-detail' });
+  assert.match(textOf(tech), /agent_reported/);
+  renderer.unmount();
+});
+
+test('extractWorkImagePaths extracts deduplicated local images from tool steps and notes while excluding remote URLs and attachments', () => {
+  const entries: WorkEntry[] = [
+    {
+      kind: 'step',
+      step: {
+        id: 's1',
+        title: 'Read captures/hero.png',
+        kind: 'read',
+        status: 'completed',
+        input: { path: '/work/demo/captures/hero.png' },
+        output: 'Generated /work/demo/captures/mobile.webp and skipped https://cdn.example.com/a.png //cdn.example.com/b.png /tmp/attachments/11111111-2222-3333-4444-555555555555/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png',
+        diffs: [{ path: '/work/demo/assets/diagram.svg', oldText: null, newText: '<svg/>', added: 5, removed: 0 }],
+        startedAt: '2026-12-06T10:00:00Z',
+      },
+    },
+    {
+      kind: 'note',
+      key: 'n1',
+      text: 'Preview saved at captures/final-check.jpg and duplicate captures/hero.png',
+    },
+  ];
+  const paths = extractWorkImagePaths(entries, {
+    roots: ['/work/demo'],
+    precomputed: ['captures/hero.png'],
+  });
+  assert.deepEqual(paths, [
+    'captures/hero.png',
+    '/work/demo/assets/diagram.svg',
+    '/work/demo/captures/mobile.webp',
+    'captures/final-check.jpg',
+  ]);
+});

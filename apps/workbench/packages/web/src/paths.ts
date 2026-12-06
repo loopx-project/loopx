@@ -72,6 +72,12 @@ export function nameAttachments(text: string): string {
 /** File names the hub can show as pictures. Whether a file really is one is for the daemon to say. */
 export const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 
+/** HTML pages rendered in the isolated-origin sandbox preview by default. */
+export const HTML_FILE = /\.html?$/i;
+
+/** Files that offer an explicit Preview | Source toggle in the preview and file panels. */
+export const PREVIEWABLE_FILE = /\.(?:html?|svg)$/i;
+
 /** File names the browser can play itself. Shown with a player rather than as binary. */
 export const VIDEO_FILE = /\.(?:mp4|m4v|mov|webm)$/i;
 

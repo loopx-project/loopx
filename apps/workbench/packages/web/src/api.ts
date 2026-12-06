@@ -494,6 +494,43 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
+export interface StewardPlanTaskOverride {
+  taskId: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode;
+  readonly?: boolean;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+}
+
+export interface StewardTaskPlanItemInput {
+  title: string;
+  objective: string;
+  doneWhen?: string[];
+  cwd?: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  readonly?: boolean;
+  permissionMode?: StewardTaskPermissionMode;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+  clientRequestId?: string;
+}
+
+export interface StewardTaskPlanInput {
+  tasks: StewardTaskPlanItemInput[];
+  requireApproval?: boolean;
+  returnRoute?: StewardReturnRoute | null;
+}
+
+export interface StewardTaskPlanResult {
+  planId: string;
+  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
+  requiresApproval: boolean;
+  tasks: StewardTaskRecord[];
+}
+
 export interface StewardSessionHandoffInput {
   mode: 'spawn' | 'continue';
   title?: string;
@@ -1919,8 +1956,15 @@ export class Api {
   stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
     return this.request('POST', '/api/steward/handoff', input);
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
+    return this.request('POST', '/api/steward/tasks/plan', input);
+  }
+  stewardApprovePlan(planId: string, overrides?: readonly StewardPlanTaskOverride[]): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request(
+      'POST',
+      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
+      overrides?.length ? { overrides } : {},
+    );
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});

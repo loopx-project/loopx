@@ -151,7 +151,9 @@ export function DispatchPresetDialog({
     () => orderedPresets[0]?.preset.id ?? null,
   );
   const [objective, setObjective] = useState(initialObjective);
-  const [scope, setScope] = useState<DispatchPresetSaveScope>('once');
+  const [scope, setScope] = useState<DispatchPresetSaveScope>(() =>
+    requireObjective ? 'once' : threadDefaultPresetId ? 'thread' : 'global',
+  );
   const [autoDispatch, setAutoDispatch] = useState(settings.autoDispatchWithPreset);
   const [customOpen, setCustomOpen] = useState(false);
 
@@ -711,7 +713,7 @@ export function DispatchPresetDialog({
         <footer className="dispatch-preset-foot">
           <div className="dispatch-preset-scope-row">
             <div className="dispatch-preset-scope-group" role="radiogroup" aria-label={t('dispatchPreset.scopeLabel')}>
-              {(['once', 'thread', 'global'] as const).map((item) => (
+              {(requireObjective ? (['once', 'thread', 'global'] as const) : (['thread', 'global'] as const)).map((item) => (
                 <button
                   key={item}
                   type="button"
