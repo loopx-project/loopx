@@ -490,6 +490,8 @@ def lock_holder_machine_id() -> str | None:
                 ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=2,
             )
