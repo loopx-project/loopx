@@ -6,6 +6,7 @@ on:
       - ".github/workflows/package-smoke.yml"
       - "packages/**"
       - "apps/presentation/dashboard/**"
+      - "deprecated/dashboard/**"
       - "scripts/chat_bundle.py"
       - "tests/test_core_distribution.py"
       - "tests/test_core_workspace_distribution.py"
@@ -29,6 +30,7 @@ on:
       - ".github/workflows/package-smoke.yml"
       - "packages/**"
       - "apps/presentation/dashboard/**"
+      - "deprecated/dashboard/**"
       - "scripts/chat_bundle.py"
       - "loopx/**"
       - "tests/test_core_distribution.py"
@@ -111,11 +113,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/presentation/dashboard/package-lock.json
+          cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
       - uses: astral-sh/setup-uv@v7
       - name: Prepare source validation environment
         run: uv sync --extra test

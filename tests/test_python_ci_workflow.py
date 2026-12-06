@@ -283,8 +283,9 @@ def test_presentation_exemption_retains_real_frontend_checks_and_force_full() ->
 def test_windows_lane_rebuilds_the_frontend_without_a_usable_python3() -> None:
     job = WORKFLOW.split("  windows-powershell:\n", 1)[1].split("  presentation:\n", 1)[0]
     assert "timeout-minutes: 30" in job
-    assert "cache-dependency-path: apps/presentation/dashboard/package-lock.json" in job
-    assert "working-directory: apps/presentation/dashboard" in job
+    assert "id: legacy-dashboard" in job
+    assert "cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json" in job
+    assert "working-directory: ${{ steps.legacy-dashboard.outputs.dir }}" in job
     assert "npm ci --ignore-scripts" in job
     assert "npm run build:chat" in job
     assert "shell: pwsh" in job

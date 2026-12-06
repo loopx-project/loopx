@@ -1,0 +1,86 @@
+"""Verify GitHub Actions workflows resolve the legacy dashboard across deprecation migration."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_NAMES = (
+    "desktop-release-artifacts.yml",
+    "frontstage-pages.yml",
+    "full-public-smokes.yml",
+    "package-smoke.yml",
+    "python-tests.yml",
+    "release-artifacts.yml",
+)
+
+
+def _step_references_legacy_output(step: dict) -> bool:
+    return "steps.legacy-dashboard.outputs.dir" in yaml.safe_dump(step)
+
+
+def test_workflows_parse_and_order_legacy_dashboard_resolver_before_consumers():
+    for name in WORKFLOW_NAMES:
+        raw = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        parsed = yaml.safe_load(raw)
+        assert isinstance(parsed, dict), name
+        jobs = parsed.get("jobs") or {}
+        assert jobs, name
+
+        for job_name, job in jobs.items():
+            steps = job.get("steps") or []
+            resolver_indices = [
+                idx for idx, step in enumerate(steps) if step.get("id") == "legacy-dashboard"
+            ]
+            consumer_indices = [
+                idx for idx, step in enumerate(steps) if _step_references_legacy_output(step)
+            ]
+            if consumer_indices:
+                assert len(resolver_indices) == 1, f"{name}:{job_name} needs one legacy-dashboard resolver"
+                assert resolver_indices[0] < consumer_indices[0], (
+                    f"{name}:{job_name} resolver must precede consumers"
+                )
+            for step in steps:
+                assert step.get("working-directory") != "apps/presentation/dashboard", (
+                    f"{name}:{job_name}:{step.get('name')} still hardcodes working-directory"
+                )
+
+
+def test_legacy_dashboard_resolver_shell_block_handles_both_layouts(tmp_path: Path):
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "python-tests.yml").read_text(encoding="utf-8")
+    )
+    resolver_step = next(
+        step
+        for step in workflow["jobs"]["chat-bundle"]["steps"]
+        if step.get("id") == "legacy-dashboard"
+    )
+    script = resolver_step["run"]
+
+    legacy_repo = tmp_path / "legacy"
+    (legacy_repo / "apps/presentation/dashboard").mkdir(parents=True)
+    (legacy_repo / "apps/presentation/dashboard/package.json").write_text("{}\n", encoding="utf-8")
+    out_legacy = tmp_path / "out_legacy.txt"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=legacy_repo,
+        env={**os.environ, "GITHUB_OUTPUT": str(out_legacy)},
+        check=True,
+    )
+    assert out_legacy.read_text(encoding="utf-8").strip() == "dir=apps/presentation/dashboard"
+
+    deprecated_repo = tmp_path / "deprecated"
+    (deprecated_repo / "deprecated/dashboard").mkdir(parents=True)
+    (deprecated_repo / "deprecated/dashboard/package.json").write_text("{}\n", encoding="utf-8")
+    out_deprecated = tmp_path / "out_deprecated.txt"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=deprecated_repo,
+        env={**os.environ, "GITHUB_OUTPUT": str(out_deprecated)},
+        check=True,
+    )
+    assert out_deprecated.read_text(encoding="utf-8").strip() == "dir=deprecated/dashboard"
