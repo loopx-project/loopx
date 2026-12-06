@@ -17,6 +17,7 @@ import {
   useLoopMatterState,
   type ClassifiedLoopTask,
   type LoopMatterState,
+  type LoopSupervisionOutcome,
 } from '../loopx/supervision';
 import { GoalTasks } from './GoalTasks';
 import { CoreActionProposalCard } from './StewardInlineCards';
@@ -61,6 +62,31 @@ interface ScopedApprovalState {
   busyIds: string[];
   notice: string | null;
   error: string | null;
+}
+
+interface ScopedSupervisionPartialFailure {
+  error: string | null;
+  retrying: boolean;
+  priorReceiptAt: string | null;
+  priorStandingArmedAt: string | null;
+}
+
+function getAllSkippedSupervisionError(outcome: LoopSupervisionOutcome | null): string | null {
+  if (
+    !outcome ||
+    outcome.mode !== 'supervise' ||
+    outcome.eligibleTaskCount <= 0 ||
+    outcome.activeGrantCount > 0 ||
+    outcome.skippedTasks.length === 0
+  ) {
+    return null;
+  }
+  return (
+    outcome.skippedTasks
+      .map((item) => item.reason.trim())
+      .filter(Boolean)
+      .join('; ') || 'supervision_grant_failed'
+  );
 }
 
 const EMPTY_DISPATCH_STATE: ScopedDispatchState = {
@@ -414,6 +440,32 @@ export function MainConversationDock({
   const [showAllByScope, setShowAllByScope] = useState<Record<string, boolean>>({});
   const [doneOpenByScope, setDoneOpenByScope] = useState<Record<string, boolean>>({});
   const [supScopeOpenByScope, setSupScopeOpenByScope] = useState<Record<string, boolean>>({});
+  const [partialFailureByScope, setPartialFailureByScope] = useState<Record<string, ScopedSupervisionPartialFailure | null>>({});
+  const partialFailureByScopeRef = useRef(partialFailureByScope);
+  partialFailureByScopeRef.current = partialFailureByScope;
+
+  const currentPartialFailure = partialFailureByScope[scopeKey] ?? null;
+  const activePartialFailure = useMemo(() => {
+    if (!currentPartialFailure) return null;
+    const receipt = state.supervisionUi.receipt;
+    const hasNewSuperviseSuccess =
+      !state.supervisionUi.error &&
+      receipt?.mode === 'supervise' &&
+      receipt.executedAt !== currentPartialFailure.priorReceiptAt &&
+      getAllSkippedSupervisionError(receipt) === null;
+    const hasNewStandingIntent =
+      !state.supervisionUi.error &&
+      Boolean(state.standingIntent) &&
+      state.standingIntent?.armedAt !== currentPartialFailure.priorStandingArmedAt;
+    if (hasNewSuperviseSuccess || hasNewStandingIntent) return null;
+    return currentPartialFailure;
+  }, [currentPartialFailure, state.supervisionUi.error, state.supervisionUi.receipt, state.standingIntent]);
+
+  useEffect(() => {
+    if (currentPartialFailure && !activePartialFailure) {
+      setPartialFailureByScope((prev) => (prev[scopeKey] ? { ...prev, [scopeKey]: null } : prev));
+    }
+  }, [scopeKey, currentPartialFailure, activePartialFailure]);
 
   const hasNewUndismissedApproval = useMemo(() => {
     if (approvalCards.length === 0) return false;
@@ -425,12 +477,12 @@ export function MainConversationDock({
   const activeSupPanel: 'approvals' | 'in_progress' | null = useMemo(() => {
     if (!inlineDecision) return null;
     if (openTab === 'dispatch') return 'in_progress';
-    if (openTab === 'approvals' && approvalCards.length > 0) return 'approvals';
+    if (openTab === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure))) return 'approvals';
     if (panelChoice === 'in_progress') return 'in_progress';
-    if (panelChoice === 'approvals') return approvalCards.length > 0 ? 'approvals' : null;
+    if (panelChoice === 'approvals') return approvalCards.length > 0 || Boolean(activePartialFailure) ? 'approvals' : null;
     if (hasNewUndismissedApproval) return 'approvals';
     return null;
-  }, [inlineDecision, openTab, approvalCards.length, panelChoice, hasNewUndismissedApproval]);
+  }, [inlineDecision, openTab, approvalCards.length, activePartialFailure, panelChoice, hasNewUndismissedApproval]);
 
   const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
   const activeDecisionCard = useMemo(
@@ -468,12 +520,127 @@ export function MainConversationDock({
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
   }, [scopeKey]);
 
+  const dismissPartialFailure = useCallback(() => {
+    setPartialFailureByScope((prev) => ({ ...prev, [scopeKey]: null }));
+  }, [scopeKey]);
+
+  const retryPartialSupervision = useCallback(async () => {
+    const originScope = scopeKey;
+    const current = partialFailureByScopeRef.current[originScope];
+    if (!current || current.retrying || state.supervisionUi.busy) return;
+    const priorReceiptAt = state.supervisionUi.receipt?.executedAt ?? current.priorReceiptAt;
+    const priorStandingArmedAt = state.standingIntent?.armedAt ?? current.priorStandingArmedAt;
+    setPartialFailureByScope((prev) => {
+      const entry = prev[originScope];
+      if (!entry) return prev;
+      return { ...prev, [originScope]: { ...entry, retrying: true } };
+    });
+    let supOutcome: LoopSupervisionOutcome | null = null;
+    let supThrownError: string | null = null;
+    try {
+      supOutcome = await state.runSupervision('supervise', 'top_bar');
+    } catch (err) {
+      supThrownError = err instanceof Error ? err.message : String(err);
+    }
+    const failedGrantReason = getAllSkippedSupervisionError(supOutcome);
+    const supFailed = supThrownError !== null || supOutcome === null || failedGrantReason !== null;
+    if (supFailed) {
+      setPartialFailureByScope((prev) => {
+        const entry = prev[originScope];
+        if (!entry) return prev;
+        return {
+          ...prev,
+          [originScope]: {
+            error: supThrownError ?? failedGrantReason,
+            retrying: false,
+            priorReceiptAt,
+            priorStandingArmedAt,
+          },
+        };
+      });
+    } else {
+      setPartialFailureByScope((prev) => ({ ...prev, [originScope]: null }));
+      if (scopeRef.current === originScope) reloadNow();
+      else onChanged();
+    }
+  }, [scopeKey, state, reloadNow, onChanged]);
+
   const runDetailApprovalAction = useCallback(
     async (busyKey: string, action: () => Promise<unknown>) => {
+      const originScope = scopeKey;
       await runScopedApprovalAction(busyKey, action);
-      setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
+      setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
     },
     [scopeKey],
+  );
+
+  const runAllowAndSuperviseAction = useCallback(
+    async (approvalId: string, optionId: string) => {
+      const originScope = scopeKey;
+      if ((approvalByScope[originScope]?.busyIds ?? []).includes(approvalId)) return;
+      const priorReceiptAt = state.supervisionUi.receipt?.executedAt ?? null;
+      const priorStandingArmedAt = state.standingIntent?.armedAt ?? null;
+
+      updateApprovalScope(originScope, (prev) => ({
+        ...prev,
+        error: null,
+        notice: null,
+        busyIds: prev.busyIds.includes(approvalId) ? prev.busyIds : [...prev.busyIds, approvalId],
+      }));
+
+      try {
+        try {
+          await api.decide(approvalId, { optionId });
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 404) {
+            updateApprovalScope(originScope, (prev) => ({
+              ...prev,
+              notice: t('mainConv.dock.alreadyHandled'),
+            }));
+            setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+            if (scopeRef.current === originScope) reloadNow();
+            else onChanged();
+          } else {
+            const message = err instanceof Error ? err.message : String(err);
+            updateApprovalScope(originScope, (prev) => ({ ...prev, error: message }));
+          }
+          return;
+        }
+
+        let supOutcome: LoopSupervisionOutcome | null = null;
+        let supThrownError: string | null = null;
+        try {
+          supOutcome = await state.runSupervision('supervise', 'top_bar');
+        } catch (err) {
+          supThrownError = err instanceof Error ? err.message : String(err);
+        }
+        const failedGrantReason = getAllSkippedSupervisionError(supOutcome);
+        const supFailed = supThrownError !== null || supOutcome === null || failedGrantReason !== null;
+        if (supFailed) {
+          setPartialFailureByScope((prev) => ({
+            ...prev,
+            [originScope]: {
+              error: supThrownError ?? failedGrantReason,
+              retrying: false,
+              priorReceiptAt,
+              priorStandingArmedAt,
+            },
+          }));
+          setPanelChoiceByScope((prev) => ({ ...prev, [originScope]: 'approvals' }));
+        } else {
+          setPartialFailureByScope((prev) => ({ ...prev, [originScope]: null }));
+        }
+        setSelectedCardIdByScope((prev) => ({ ...prev, [originScope]: null }));
+        if (scopeRef.current === originScope) reloadNow();
+        else onChanged();
+      } finally {
+        updateApprovalScope(originScope, (prev) => ({
+          ...prev,
+          busyIds: prev.busyIds.filter((id) => id !== approvalId),
+        }));
+      }
+    },
+    [scopeKey, approvalByScope, api, state, reloadNow, onChanged],
   );
 
   interface InlineDecisionOption {
@@ -602,10 +769,7 @@ export function MainConversationDock({
           label: t('mainConv.decision.allowAndSupervise'),
           disabled: busy,
           onSelect: () => {
-            void runDetailApprovalAction(card.approvalId, async () => {
-              await api.decide(card.approvalId, { optionId: allowAlways.optionId });
-              await state.runSupervision('supervise', 'top_bar');
-            });
+            void runAllowAndSuperviseAction(card.approvalId, allowAlways.optionId);
           },
         });
       }
@@ -777,7 +941,7 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, state, onOpenThread, runDetailApprovalAction]);
+  }, [inlineDecision, activeDecisionCard, approvalBusySet, api, onOpenThread, runDetailApprovalAction, runAllowAndSuperviseAction]);
 
   const showDetailCard = Boolean(inlineDecision && activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
@@ -841,8 +1005,68 @@ export function MainConversationDock({
     state.hasAnyLoopGrant ||
     Boolean(state.standingIntent) ||
     Boolean(state.supervisionUi.receipt) ||
+    Boolean(state.supervisionUi.error) ||
+    Boolean(activePartialFailure) ||
     openTab === 'dispatch' ||
     openTab === 'approvals';
+
+  const partialFailureError = activePartialFailure
+    ? (activePartialFailure.error ?? state.supervisionUi.error)
+    : null;
+  const partialFailureRetrying = Boolean(activePartialFailure?.retrying || state.supervisionUi.busy);
+
+  const renderPartialFailureAlert = () => {
+    if (!activePartialFailure) return null;
+    return (
+      <div
+        className="wb-sup-partial-alert"
+        role="alert"
+        data-testid="wb-sup-partial-failure"
+      >
+        <div className="wb-sup-partial-head">
+          <div className="wb-sup-partial-status">
+            <span className="wb-sup-partial-ok">
+              <IconCheck size={11} />
+              <span>{t('mainConv.sup.partialApproved')}</span>
+            </span>
+            <span className="wb-sup-partial-fail">
+              {t('mainConv.sup.partialSuperviseFailed')}
+            </span>
+          </div>
+          <div className="wb-sup-partial-actions">
+            <button
+              type="button"
+              className="wb-sup-pill-btn is-primary-soft wb-sup-partial-retry"
+              data-testid="wb-sup-retry-supervision"
+              disabled={partialFailureRetrying}
+              onClick={() => void retryPartialSupervision()}
+            >
+              <IconShield size={12} />
+              <span>
+                {partialFailureRetrying
+                  ? t('mainConv.supervise.running')
+                  : t('mainConv.sup.retrySuperviseOnly')}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="wb-sup-close"
+              data-testid="wb-sup-dismiss-partial-failure"
+              aria-label={t('mainConv.sup.partialDismiss')}
+              onClick={dismissPartialFailure}
+            >
+              <IconClose size={13} />
+            </button>
+          </div>
+        </div>
+        {partialFailureError && (
+          <p className="wb-sup-partial-error" data-testid="wb-sup-partial-error">
+            {partialFailureError}
+          </p>
+        )}
+      </div>
+    );
+  };
 
   const showAllApprovals = Boolean(showAllByScope[scopeKey]);
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
@@ -860,7 +1084,7 @@ export function MainConversationDock({
       data-thread-id={thread.id}
       aria-label={t('mainConv.dock.label')}
     >
-      {inlineDecision && activeSupPanel === 'approvals' && approvalCards.length > 0 && (
+      {inlineDecision && activeSupPanel === 'approvals' && (approvalCards.length > 0 || Boolean(activePartialFailure)) && (
         <article
           className="wb-sup-card"
           data-testid={showDetailCard ? 'wb-inline-decision-card' : 'wb-sup-approvals-card'}
@@ -916,6 +1140,8 @@ export function MainConversationDock({
                 </div>
               </div>
 
+              {renderPartialFailureAlert()}
+
               {inlineDecisionMeta.coreProposal ? (
                 <div className="wb-sup-detail-body">
                   <CoreActionProposalCard
@@ -954,7 +1180,7 @@ export function MainConversationDock({
                 </div>
               )}
             </>
-          ) : (
+          ) : approvalCards.length > 0 ? (
             <>
               <div className="wb-sup-head">
                 <span className="wb-sup-head-title">{t('mainConv.dock.approvals')}</span>
@@ -986,6 +1212,7 @@ export function MainConversationDock({
                   </button>
                 </div>
               </div>
+              {renderPartialFailureAlert()}
               <div className="wb-sup-list" role="list">
                 {visibleApprovalCards.map((card) => {
                   const row = buildApprovalRowMeta(card);
@@ -1019,6 +1246,8 @@ export function MainConversationDock({
                 })}
               </div>
             </>
+          ) : (
+            renderPartialFailureAlert()
           )}
         </article>
       )}
@@ -1086,7 +1315,9 @@ export function MainConversationDock({
             </div>
           </div>
 
-          {(supScopeOpen || !state.globalSupervisionEnabled || state.supervisionUi.error || state.supervisionUi.receipt) && (
+          {renderPartialFailureAlert()}
+
+          {(supScopeOpen || !state.globalSupervisionEnabled || (!activePartialFailure && state.supervisionUi.error) || state.supervisionUi.receipt) && (
             <div className="wb-sup-scope-bar" data-testid="wb-sup-scope-bar">
               {!state.globalSupervisionEnabled && (
                 <div className="wb-sup-scope-row">
@@ -1119,7 +1350,7 @@ export function MainConversationDock({
                   )}
                 </div>
               )}
-              {state.supervisionUi.error && (
+              {!activePartialFailure && state.supervisionUi.error && (
                 <p className="main-dock-error" role="alert">{state.supervisionUi.error}</p>
               )}
             </div>

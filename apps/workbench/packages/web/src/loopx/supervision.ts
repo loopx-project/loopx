@@ -754,6 +754,29 @@ export function useLoopMatterState(params: {
             return outcome;
           }
 
+          if (
+            mode === 'supervise' &&
+            outcome.eligibleTaskCount > 0 &&
+            outcome.activeGrantCount === 0 &&
+            outcome.skippedTasks.length > 0
+          ) {
+            const message =
+              outcome.skippedTasks
+                .map((item) => item.reason.trim())
+                .filter(Boolean)
+                .join('; ') || 'supervision_grant_failed';
+            setSupervisionByScope((prev) => ({
+              ...prev,
+              [originScope]: {
+                ...(prev[originScope] ?? EMPTY_SCOPED_SUPERVISION_STATE),
+                busy: false,
+                panelOpen: true,
+                error: message,
+              },
+            }));
+            return null;
+          }
+
           if (mode === 'supervise') {
             const nextIntent: LoopStandingSupervisionIntent = {
               armedAt: outcome.executedAt,

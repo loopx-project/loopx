@@ -1943,6 +1943,69 @@
   padding-top: 2px;
 }
 
+.wb-sup-partial-alert {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, var(--border));
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wb-sup-partial-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.wb-sup-partial-status {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-sup-partial-ok {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.11);
+  color: #15803d;
+  font-size: 11.5px;
+  font-weight: 550;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.wb-sup-partial-fail {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--danger);
+  line-height: 1.35;
+}
+
+.wb-sup-partial-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+}
+
+.wb-sup-partial-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .wb-sup-scope-bar {
   padding: 7px 10px;
   border-radius: 10px;
@@ -2208,7 +2271,8 @@
     color: #6cb2ff;
   }
   :root:not([data-theme='light']) .wb-sup-pill-btn.is-supervising,
-  :root:not([data-theme='light']) .wb-sup-grant-chip {
+  :root:not([data-theme='light']) .wb-sup-grant-chip,
+  :root:not([data-theme='light']) .wb-sup-partial-ok {
     background: rgba(52, 211, 153, 0.16);
     color: #5eead4;
   }
@@ -2249,7 +2313,9 @@
 :root[data-theme='dark'] .wb-sup-pill-btn.is-supervising,
 [data-theme='dark'] .wb-sup-pill-btn.is-supervising,
 :root[data-theme='dark'] .wb-sup-grant-chip,
-[data-theme='dark'] .wb-sup-grant-chip {
+[data-theme='dark'] .wb-sup-grant-chip,
+:root[data-theme='dark'] .wb-sup-partial-ok,
+[data-theme='dark'] .wb-sup-partial-ok {
   background: rgba(52, 211, 153, 0.16);
   color: #5eead4;
 }
