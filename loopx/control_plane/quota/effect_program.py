@@ -239,6 +239,7 @@ def build_turn_scoped_cli_settlement_plan(
     autonomous_replan: bool = False,
     handoff_mode: str | None = None,
     composed_settlement: bool = False,
+    execution_preparation: Mapping[str, Any] | None = None,
     auxiliary_monitor_poll_committed: bool = False,
     todo_task_class: str | None = None,
 ) -> SettlementPlan:
@@ -326,6 +327,7 @@ def build_turn_scoped_cli_settlement_plan(
     payload = _render_cli_settlement_plan({
         "identity": identity.as_dict(), "delivery_boundary": delivery_boundary,
         "composed_settlement": composed_settlement,
+        **({"execution_preparation": dict(execution_preparation)} if execution_preparation is not None else {}),
         "autonomous_replan": autonomous_replan,
         "handoff_mode": handoff_mode,
         "completion_proof_supplied": completion_proof_supplied,
