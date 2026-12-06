@@ -3522,7 +3522,7 @@ export const en: Messages = {
   'general.ledgerCaptureOn': 'On',
   'general.ledgerCaptureOff': 'Off',
   'general.supervisionEnabled': 'Steward automatic supervision',
-  'general.supervisionEnabledHint': 'Off by default. When enabled, Steward may retry transient errors, review idle tasks, and request bounded rework only for tasks with an active supervision grant.',
+  'general.supervisionEnabledHint': 'Enabled by default; you can turn it off here anytime. Newly dispatched loop subtasks automatically receive safe supervision grants (transient retries, idle review, bounded rework), while approvals, outward actions, and irreversible steps still wait for you.',
   'general.supervisionEnabledOn': 'On',
   'general.supervisionEnabledOff': 'Off',
   'loopx.stewardMentionButton': 'Sessions',

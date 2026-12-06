@@ -3520,7 +3520,7 @@ export const zh = {
   'general.ledgerCaptureOn': '开启',
   'general.ledgerCaptureOff': '关闭',
   'general.supervisionEnabled': '管家自动督办',
-  'general.supervisionEnabledHint': '默认关闭。开启后，管家仅对已授予任务授权（grant）的任务执行瞬态续跑、自动验收与有界返工。',
+  'general.supervisionEnabledHint': '默认开启，可随时在设置中关闭。开启后，loop 新派子任务默认纳入自动督办（瞬态报错续跑、空闲自动验收与有界返工）；越权审批、对外发送与不可逆操作仍交由你处理。',
   'general.supervisionEnabledOn': '开启',
   'general.supervisionEnabledOff': '关闭',
   'loopx.stewardMentionButton': '会话',

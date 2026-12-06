@@ -1070,9 +1070,141 @@ export function MainConversationDock({
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
   const supScopeOpen = Boolean(supScopeOpenByScope[scopeKey]);
   const visibleApprovalCards = showAllApprovals || approvalCards.length <= 4 ? approvalCards : approvalCards.slice(0, 4);
+  const emptyDispatchOpen = inlineDecision && !hasAnySupervisionSurface && currentDispatch.formOpen;
+
+  useEffect(() => {
+    if (!emptyDispatchOpen || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        updateDispatchScope(scopeKey, (prev) => ({ ...prev, formOpen: false, error: null }));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [emptyDispatchOpen, scopeKey]);
+
+  const renderDispatchForm = (extraClassName?: string) => (
+    <form
+      className={`main-dock-dispatch-form${extraClassName ? ` ${extraClassName}` : ''}`}
+      data-testid="main-dock-dispatch-form"
+      onSubmit={(e) => void handleDispatch(e)}
+    >
+      <div className="main-dock-dispatch-controls">
+        <select
+          className="main-dock-select"
+          aria-label={t('mainConv.dock.dispatchAgent')}
+          value={dispatchAgent}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
+          }
+          disabled={currentDispatch.busy}
+        >
+          {fallbackAgents.map((agent) => (
+            <option key={agent.id} value={agent.id}>{agent.label}</option>
+          ))}
+        </select>
+        <select
+          className="main-dock-select"
+          aria-label={t('mainConv.dock.dispatchPermission')}
+          value={dispatchPerm}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({
+              ...prev,
+              perm: e.target.value as StewardTaskPermissionMode,
+            }))
+          }
+          disabled={currentDispatch.busy}
+        >
+          <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
+          <option value="ask">{t('mainConv.dock.permAsk')}</option>
+          <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
+          <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
+        </select>
+      </div>
+      <div className="main-dock-dispatch-input-row">
+        <input
+          type="text"
+          className="main-dock-input"
+          aria-label={t('mainConv.dock.dispatch')}
+          placeholder={t('mainConv.dock.dispatchPlaceholder')}
+          value={currentDispatch.text}
+          onChange={(e) =>
+            updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
+          }
+          disabled={currentDispatch.busy}
+        />
+        <button
+          type="submit"
+          className="main-dock-submit"
+          disabled={currentDispatch.busy || !currentDispatch.text.trim()}
+        >
+          {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
+        </button>
+      </div>
+      {currentDispatch.error && (
+        <p className="main-dock-error" role="alert" data-testid="main-dock-dispatch-error">
+          {currentDispatch.error}
+        </p>
+      )}
+    </form>
+  );
 
   if (inlineDecision && !hasAnySupervisionSurface) {
-    return null;
+    return (
+      <section
+        className="main-dock is-inline is-empty-dispatch"
+        data-goal-id={goalId}
+        data-thread-id={thread.id}
+        aria-label={t('mainConv.dock.label')}
+      >
+        {currentDispatch.formOpen && (
+          <article
+            className="wb-sup-card is-dispatch-only"
+            data-testid="wb-empty-dispatch-card"
+            aria-label={t('mainConv.dock.dispatch')}
+          >
+            <div className="wb-sup-head">
+              <span className="wb-sup-head-title">{t('mainConv.dock.dispatch')}</span>
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="wb-sup-close"
+                aria-label={t('mainConv.dock.close')}
+                onClick={() =>
+                  updateDispatchScope(scopeKey, (prev) => ({
+                    ...prev,
+                    formOpen: false,
+                    error: null,
+                  }))
+                }
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+            {renderDispatchForm('wb-sup-dispatch-form')}
+          </article>
+        )}
+        <div className="wb-sup-pills is-empty-dispatch" data-testid="wb-sup-empty-actions">
+          <button
+            type="button"
+            className={`wb-empty-dispatch-btn${currentDispatch.formOpen ? ' is-open' : ''}`}
+            data-testid="wb-empty-dispatch-btn"
+            aria-expanded={currentDispatch.formOpen}
+            onClick={() =>
+              updateDispatchScope(scopeKey, (prev) => ({
+                ...prev,
+                formOpen: !prev.formOpen,
+                error: null,
+              }))
+            }
+          >
+            <IconPlus size={11} />
+            <span>{t('mainConv.sup.dispatchShort')}</span>
+          </button>
+        </div>
+      </section>
+    );
   }
 
   return (
@@ -1354,69 +1486,7 @@ export function MainConversationDock({
             </div>
           )}
 
-          {currentDispatch.formOpen && (
-            <form
-              className="main-dock-dispatch-form wb-sup-dispatch-form"
-              data-testid="main-dock-dispatch-form"
-              onSubmit={(e) => void handleDispatch(e)}
-            >
-              <div className="main-dock-dispatch-controls">
-                <select
-                  className="main-dock-select"
-                  aria-label={t('mainConv.dock.dispatchAgent')}
-                  value={dispatchAgent}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
-                  }
-                  disabled={currentDispatch.busy}
-                >
-                  {fallbackAgents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>{agent.label}</option>
-                  ))}
-                </select>
-                <select
-                  className="main-dock-select"
-                  aria-label={t('mainConv.dock.dispatchPermission')}
-                  value={dispatchPerm}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({
-                      ...prev,
-                      perm: e.target.value as StewardTaskPermissionMode,
-                    }))
-                  }
-                  disabled={currentDispatch.busy}
-                >
-                  <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
-                  <option value="ask">{t('mainConv.dock.permAsk')}</option>
-                  <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
-                  <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
-                </select>
-              </div>
-              <div className="main-dock-dispatch-input-row">
-                <input
-                  type="text"
-                  className="main-dock-input"
-                  aria-label={t('mainConv.dock.dispatch')}
-                  placeholder={t('mainConv.dock.dispatchPlaceholder')}
-                  value={currentDispatch.text}
-                  onChange={(e) =>
-                    updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
-                  }
-                  disabled={currentDispatch.busy}
-                />
-                <button
-                  type="submit"
-                  className="main-dock-submit"
-                  disabled={currentDispatch.busy || !currentDispatch.text.trim()}
-                >
-                  {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
-                </button>
-              </div>
-              {currentDispatch.error && (
-                <p className="main-dock-error" role="alert">{currentDispatch.error}</p>
-              )}
-            </form>
-          )}
+          {currentDispatch.formOpen && renderDispatchForm('wb-sup-dispatch-form')}
 
           <div className="wb-sup-list" role="list">
             {inProgressTasks.length === 0 ? (
@@ -1834,71 +1904,7 @@ export function MainConversationDock({
 
             {openTab === 'dispatch' && (
               <div className="main-dock-dispatch">
-                {currentDispatch.formOpen && (
-                  <form
-                    className="main-dock-dispatch-form"
-                    data-testid="main-dock-dispatch-form"
-                    onSubmit={(e) => void handleDispatch(e)}
-                  >
-                    <div className="main-dock-dispatch-controls">
-                      <select
-                        className="main-dock-select"
-                        aria-label={t('mainConv.dock.dispatchAgent')}
-                        value={dispatchAgent}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({ ...prev, agent: e.target.value }))
-                        }
-                        disabled={currentDispatch.busy}
-                      >
-                        {fallbackAgents.map((agent) => (
-                          <option key={agent.id} value={agent.id}>{agent.label}</option>
-                        ))}
-                      </select>
-                      <select
-                        className="main-dock-select"
-                        aria-label={t('mainConv.dock.dispatchPermission')}
-                        value={dispatchPerm}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({
-                            ...prev,
-                            perm: e.target.value as StewardTaskPermissionMode,
-                          }))
-                        }
-                        disabled={currentDispatch.busy}
-                      >
-                        <option value="auto_edit">{t('mainConv.dock.permAutoEdit')}</option>
-                        <option value="ask">{t('mainConv.dock.permAsk')}</option>
-                        <option value="full_access">{t('mainConv.dock.permFullAccess')}</option>
-                        <option value="read_only">{t('mainConv.dock.permReadOnly')}</option>
-                      </select>
-                    </div>
-                    <div className="main-dock-dispatch-input-row">
-                      <input
-                        type="text"
-                        className="main-dock-input"
-                        aria-label={t('mainConv.dock.dispatch')}
-                        placeholder={t('mainConv.dock.dispatchPlaceholder')}
-                        value={currentDispatch.text}
-                        onChange={(e) =>
-                          updateDispatchScope(scopeKey, (prev) => ({ ...prev, text: e.target.value }))
-                        }
-                        disabled={currentDispatch.busy}
-                      />
-                      <button
-                        type="submit"
-                        className="main-dock-submit"
-                        disabled={currentDispatch.busy || !currentDispatch.text.trim()}
-                      >
-                        {currentDispatch.busy ? t('mainConv.dock.dispatching') : t('mainConv.dock.dispatchSubmit')}
-                      </button>
-                    </div>
-                    {currentDispatch.error && (
-                      <p className="main-dock-error" role="alert" data-testid="main-dock-dispatch-error">
-                        {currentDispatch.error}
-                      </p>
-                    )}
-                  </form>
-                )}
+                {currentDispatch.formOpen && renderDispatchForm()}
 
                 {activeTasksInDispatchTab.length === 0 ? (
                   <p className="main-dock-empty">{t('mainConv.dock.noInProgress')}</p>

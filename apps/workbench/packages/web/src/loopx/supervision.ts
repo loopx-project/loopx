@@ -356,6 +356,14 @@ export async function executeLoopSupervision({
   const executedAt = new Date().toISOString();
 
   if (mode === 'revoke') {
+    if (typeof api.stewardSetLoopSupervision === 'function') {
+      await api.stewardSetLoopSupervision({
+        goalId,
+        parentThreadId,
+        enabled: false,
+        reason: 'owner_revoked_in_loop',
+      });
+    }
     const allLoopGrants = indexActiveLoopGrants(tasks, activeGrants, surfaceRes, { supervisableOnly: false });
     const revokedTaskIds: string[] = [];
     const skippedTasks: Array<{ taskId: string; title: string; reason: string }> = [];
@@ -425,6 +433,13 @@ export async function executeLoopSupervision({
         reason: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  if (
+    typeof api.stewardSetLoopSupervision === 'function' &&
+    (eligibleTasks.length === 0 || eligibleGrantMap.size > 0)
+  ) {
+    await api.stewardSetLoopSupervision({ goalId, parentThreadId, enabled: true });
   }
 
   return {
@@ -570,9 +585,15 @@ export function useLoopMatterState(params: {
     ? (scopeKey in standingIntentByScope ? standingIntentByScope[scopeKey]! : readLoopStandingIntent(scopeKey))
     : null;
 
+  const globalSupervisionEnabled = supervisionStatus
+    ? supervisionStatus.enabled === true
+    : surface?.supervisionEnabled === true;
+  const loopSupervisionPaused = surface?.loopSupervisionPaused === true;
+
   // Bridge newly spawned tasks in THIS loop when a per-loop standing intent is armed while this loop is open/reopened.
   useEffect(() => {
     if (!active || !api || !scopeKey || !loadedForScope || !standingIntent) return;
+    if (!globalSupervisionEnabled || loopSupervisionPaused) return;
     if (typeof api.stewardGrantTaskSupervision !== 'function') return;
     if (reconcilingRef.current.has(scopeKey)) return;
     if (
@@ -628,7 +649,7 @@ export function useLoopMatterState(params: {
         reconcilingRef.current.delete(originScope);
       }
     })();
-  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, reloadNow]);
+  }, [active, api, scopeKey, loadedForScope, standingIntent, tasks, grants, globalSupervisionEnabled, loopSupervisionPaused, reloadNow]);
 
   const approvalCards = useMemo(() => filterMainDockApprovalCards(surface), [surface]);
   const approvalThreadIds = useMemo(() => {
@@ -687,10 +708,6 @@ export function useLoopMatterState(params: {
     const ownedTaskIds = new Set(tasks.map((task) => task.id));
     return events.filter((ev) => ev.taskId !== null && ownedTaskIds.has(ev.taskId)).slice(0, 3);
   }, [supervisionStatus, tasks]);
-
-  const globalSupervisionEnabled = supervisionStatus
-    ? supervisionStatus.enabled === true
-    : surface?.supervisionEnabled === true;
 
   const setSupervisionPanelOpen = useCallback((open: boolean) => {
     const key = scopeRef.current;
@@ -781,6 +798,13 @@ export function useLoopMatterState(params: {
               armedAt: outcome.executedAt,
               source,
             };
+            // Record tasks just processed in this supervise pass so the standing-intent bridge never double-grants
+            // them while reloadNow() is still fetching the refreshed grants snapshot.
+            const bucketKey = `${originScope}:${nextIntent.armedAt}`;
+            const attempted = attemptedAutoGrantsRef.current.get(bucketKey) ?? new Set<string>();
+            for (const id of outcome.grantedTaskIds) attempted.add(id);
+            for (const id of outcome.alreadyGrantedTaskIds) attempted.add(id);
+            attemptedAutoGrantsRef.current.set(bucketKey, attempted);
             writeLoopStandingIntent(originScope, nextIntent);
             setStandingIntentByScope((prev) => ({ ...prev, [originScope]: nextIntent }));
           }

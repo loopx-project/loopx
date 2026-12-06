@@ -3518,7 +3518,7 @@ export const ja: Messages = {
   'general.ledgerCaptureOn': 'オン',
   'general.ledgerCaptureOff': 'オフ',
   'general.supervisionEnabled': '執事の自動監督',
-  'general.supervisionEnabledHint': '既定ではオフです。オンにすると、個別に権限が付与されたタスクのみ一時エラー再試行・自動レビュー・制限付き差し戻しを行います。',
+  'general.supervisionEnabledHint': '既定でオンです（設定からいつでもオフにできます）。オンの場合、loop から新規派遣されたサブタスクは安全な自動監督（一時エラー再試行・アイドル時の自動レビュー・制限付き差し戻し）の対象となり、承認・外部送信・不可逆操作は引き続きあなたに確認します。',
   'general.supervisionEnabledOn': 'オン',
   'general.supervisionEnabledOff': 'オフ',
   'loopx.stewardMentionButton': 'セッション',

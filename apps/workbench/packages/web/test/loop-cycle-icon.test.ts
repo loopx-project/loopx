@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { createElement, Fragment } from 'react';
@@ -10,6 +11,7 @@ import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
 import { LoopPatrolCard, MainConversationDock } from '../src/components/MainConversationDock';
 import {
   EMPTY_SCOPED_SUPERVISION_STATE,
+  executeLoopSupervision,
   useLoopMatterState,
   type LoopMatterState,
   type LoopSupervisionOutcome,
@@ -455,14 +457,54 @@ test('MainConversationDock inlineDecision supports multi-option list, dismiss me
 
   renderer.unmount();
 
-  // Brand-new / completely idle loop hides the entire supervision dock cleanly.
+  // Brand-new / completely idle loop shows only the quiet borderless "+ Dispatch" entry (no heavy card or dual pills)
+  // and opens the scoped dispatch form on click.
   const idleState: LoopMatterState = {
     ...makeState([]),
     classifiedTasks: [],
     eligibleTaskCount: 0,
   };
   const idleHtml = renderToStaticMarkup(createElement(MainConversationDock, renderProps(idleState)));
-  assert.equal(idleHtml, '');
+  assert.match(idleHtml, /data-testid="wb-empty-dispatch-btn"/);
+  assert.doesNotMatch(idleHtml, /data-testid="wb-sup-approvals-card"/);
+  assert.doesNotMatch(idleHtml, /data-testid="wb-sup-progress-card"/);
+  assert.doesNotMatch(idleHtml, /data-testid="wb-pill-approvals"/);
+  assert.doesNotMatch(idleHtml, /data-testid="wb-pill-in-progress"/);
+  assert.doesNotMatch(idleHtml, /data-testid="wb-empty-dispatch-card"/);
+
+  const handoffCalls: unknown[] = [];
+  const idleApi = {
+    ...fakeApi,
+    stewardHandoff: async (input: unknown) => {
+      handoffCalls.push(input);
+      return { mode: 'spawn', task: { id: 'task-new' }, threadId: 'child-new', turnId: 'turn-new', queuedId: null, imported: false };
+    },
+  } as unknown as Api;
+  let emptyRenderer!: ReturnType<typeof create>;
+  await act(async () => {
+    emptyRenderer = create(createElement(MainConversationDock, { ...renderProps(idleState), api: idleApi }));
+    await tick();
+  });
+  assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'wb-empty-dispatch-card' }).length, 0);
+  await act(async () => {
+    emptyRenderer.root.findByProps({ 'data-testid': 'wb-empty-dispatch-btn' }).props.onClick();
+    await tick();
+  });
+  assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'wb-empty-dispatch-card' }).length, 1);
+  const inputEl = emptyRenderer.root.findByProps({ className: 'main-dock-input' });
+  await act(async () => {
+    inputEl.props.onChange({ target: { value: 'Run full test suite' } });
+    await tick();
+  });
+  const formEl = emptyRenderer.root.findByProps({ 'data-testid': 'main-dock-dispatch-form' });
+  await act(async () => {
+    formEl.props.onSubmit({ preventDefault: () => undefined });
+    await tick();
+  });
+  assert.equal(handoffCalls.length, 1);
+  assert.equal((handoffCalls[0] as { objective: string }).objective, 'Run full test suite');
+  assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'wb-empty-dispatch-card' }).length, 0);
+  emptyRenderer.unmount();
 });
 
 test('LoopPatrolCard renders collapsible patrol summary in conversation stream', async () => {
@@ -851,12 +893,15 @@ test('MainConversationDock surfaces approval-succeeded / supervision-failed part
   assert.match(alertText, /supervision failed/);
   assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-retry-supervision' }));
 
-  // Switching to idle Loop B must NOT show Loop A's partial failure card or any dock chrome.
+  // Switching to idle Loop B must NOT show Loop A's partial failure card or dual pills (only Loop B's quiet "+ Dispatch" button).
   await act(async () => {
     renderer.update(createElement(Harness, { activeLoop: 'b' }));
     await tick();
   });
-  assert.equal(renderer.toJSON(), null);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-partial-failure' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-progress-card' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-empty-dispatch-btn' }).length, 1);
 
   // Switching back to Loop A still displays the unresolved partial failure and retry entry without changing panels.
   await act(async () => {
@@ -1080,13 +1125,15 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
   const errorEl = renderer.root.findByProps({ 'data-testid': 'wb-sup-partial-error' });
   assert.equal(textOfNode(errorEl.children), '503 grant service unavailable');
 
-  // Switch to idle Loop B -> renders nothing.
+  // Switch to idle Loop B -> shows only Loop B's quiet "+ Dispatch" trigger (zero partial failure or cards from Loop A).
   await act(async () => {
     renderer.update(createElement(RealHookHarness, { active: 'b' }));
     await tick();
     await tick();
   });
-  assert.equal(renderer.toJSON(), null);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-partial-failure' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-approvals-card' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-empty-dispatch-btn' }).length, 1);
 
   // Switch back to Loop A -> partial failure alert still visible and retryable.
   await act(async () => {
@@ -1287,4 +1334,58 @@ test('MainConversationDock supports dismissing partial failure, auto-clearing af
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-partial-failure' }).length, 0);
 
   renderer.unmount();
+});
+
+test('executeLoopSupervision persists loop pause on revoke and resumes on supervise via stewardSetLoopSupervision', async () => {
+  const loopPolicyCalls: Array<{ goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string }> = [];
+  const api = {
+    stewardSupervisionStatus: async () => ({
+      enabled: true,
+      intervalMs: 30_000,
+      maxTransientRetries: 4,
+      maxReviewReworkRounds: 2,
+      noProgressThreshold: 5,
+      activeGrants: [],
+      activeAlerts: [],
+      pendingQuestions: [],
+      escalatedReviews: [],
+      scheduledRetries: [],
+      recentEvents: [],
+    }),
+    stewardSurface: async () => ({
+      generatedAt: '2026-12-06T00:00:00Z',
+      supervisionEnabled: true,
+      counts: { needsYou: 0, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+      inlineCards: [],
+      inProgress: [],
+      stewardReviewing: [],
+      concerns: [],
+      followups: [],
+    }),
+    stewardTasks: async () => ({ tasks: [] }),
+    stewardSupervisionGrants: async () => ({ grants: [] }),
+    stewardSetLoopSupervision: async (body: { goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string }) => {
+      loopPolicyCalls.push(body);
+      return { scopeKey: `goal:${body.goalId}`, enabled: body.enabled, pausedReason: body.enabled ? null : (body.reason ?? 'paused'), updatedAt: '2026-12-06T00:00:00Z' };
+    },
+  } as unknown as Api;
+
+  await executeLoopSupervision({ api, goalId: 'goal-1', parentThreadId: 'th-1', mode: 'revoke', source: 'top_bar' });
+  await executeLoopSupervision({ api, goalId: 'goal-1', parentThreadId: 'th-1', mode: 'supervise', source: 'top_bar' });
+  assert.deepEqual(loopPolicyCalls, [
+    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: false, reason: 'owner_revoked_in_loop' },
+    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: true },
+  ]);
+});
+
+test('file links and markdown links use light and dark brand-blue highlight tokens', () => {
+  const styles = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const surface = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.markdown a\s*\{[^}]*color:\s*var\(--wb-link/);
+  assert.match(styles, /\.markdown a:hover\s*\{[^}]*color:\s*var\(--wb-link-hover/);
+  assert.match(styles, /\.markdown a\.file-link code\s*\{[^}]*color:\s*inherit/);
+  assert.match(styles, /\.bubble a\.file-link\s*\{[^}]*color:\s*var\(--wb-link/);
+  assert.match(styles, /\.bubble a\.file-link:hover\s*\{[^}]*color:\s*var\(--wb-link-hover/);
+  assert.match(surface, /--wb-link:\s*#2563eb;/);
+  assert.match(surface, /--wb-link:\s*#6ea8fe;/);
 });

@@ -531,6 +531,7 @@ export interface StewardSessionHandoffResult {
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -1971,6 +1972,14 @@ export class Api {
   }
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
+  }
+  stewardSetLoopSupervision(body: {
+    goalId?: string;
+    parentThreadId?: string;
+    enabled: boolean;
+    reason?: string;
+  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    return this.request('POST', '/api/steward/supervision/loop', body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

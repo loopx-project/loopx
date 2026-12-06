@@ -224,6 +224,12 @@
   --wb-accent: #3b63b8;
   --wb-accent-soft: rgba(59, 99, 184, 0.08);
   --wb-accent-border: rgba(59, 99, 184, 0.28);
+  --wb-link: #2563eb;
+  --wb-link-hover: #1d4ed8;
+  --wb-link-underline: rgba(37, 99, 235, 0.36);
+  --wb-link-underline-hover: rgba(29, 78, 216, 0.72);
+  --wb-link-code-bg: rgba(37, 99, 235, 0.07);
+  --wb-link-code-bg-hover: rgba(37, 99, 235, 0.13);
   --wb-amber: #b97336;
   --wb-amber-dot: #c98648;
   --wb-border-card: #e5e4ec;
@@ -241,6 +247,12 @@
     --wb-accent: #7ea6f8;
     --wb-accent-soft: rgba(126, 166, 248, 0.12);
     --wb-accent-border: rgba(126, 166, 248, 0.30);
+    --wb-link: #6ea8fe;
+    --wb-link-hover: #93c5fd;
+    --wb-link-underline: rgba(110, 168, 254, 0.42);
+    --wb-link-underline-hover: rgba(147, 197, 253, 0.80);
+    --wb-link-code-bg: rgba(110, 168, 254, 0.12);
+    --wb-link-code-bg-hover: rgba(110, 168, 254, 0.20);
     --wb-amber: #e5a45c;
     --wb-amber-dot: #e5a45c;
     --wb-border-card: #302f38;
@@ -252,6 +264,12 @@
   --wb-accent: #7ea6f8;
   --wb-accent-soft: rgba(126, 166, 248, 0.12);
   --wb-accent-border: rgba(126, 166, 248, 0.30);
+  --wb-link: #6ea8fe;
+  --wb-link-hover: #93c5fd;
+  --wb-link-underline: rgba(110, 168, 254, 0.42);
+  --wb-link-underline-hover: rgba(147, 197, 253, 0.80);
+  --wb-link-code-bg: rgba(110, 168, 254, 0.12);
+  --wb-link-code-bg-hover: rgba(110, 168, 254, 0.20);
   --wb-amber: #e5a45c;
   --wb-amber-dot: #e5a45c;
   --wb-border-card: #302f38;
@@ -2293,6 +2311,51 @@
   align-items: center;
   gap: 8px;
   padding: 0 2px 8px;
+}
+
+/* Quiet borderless one-click dispatch entry for an empty loop */
+.wb-sup-pills.is-empty-dispatch {
+  padding: 0 2px 6px;
+}
+
+.wb-empty-dispatch-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.wb-empty-dispatch-btn:hover,
+.wb-empty-dispatch-btn.is-open {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.wb-empty-dispatch-btn:focus-visible {
+  outline: 2px solid var(--wb-link);
+  outline-offset: 2px;
+}
+
+.wb-sup-card.is-dispatch-only {
+  padding: 10px 12px 11px;
+  margin-bottom: 6px;
+  box-shadow: none;
+}
+
+.wb-sup-card.is-dispatch-only .main-dock-select {
+  max-width: 100%;
+  min-width: 0;
 }
 
 .wb-sup-pill {
