@@ -153,6 +153,16 @@ export interface StewardTaskPlanResult {
   tasks: StewardTaskRecord[];
 }
 
+export interface StewardPlanTaskOverride {
+  taskId: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode;
+  readonly?: boolean;
+  workspace?: StewardWorkspacePolicy;
+}
+
 export interface StewardSessionHandoffInput {
   mode: 'spawn' | 'continue';
   title?: string;
@@ -277,6 +287,8 @@ function normalizeWorkspacePolicy(value: unknown, readonly: boolean): StewardWor
   if (value === undefined || value === null || value === '') {
     return readonly ? 'none' : 'new';
   }
+  if (value === 'shared') return readonly ? 'none' : 'existing_queue';
+  if (value === 'readonly') return 'none';
   if (value === 'new' || value === 'existing' || value === 'existing_queue' || value === 'none') {
     return value;
   }
@@ -1943,8 +1955,11 @@ export class StewardDispatchService {
     };
   }
 
-  /** Approve an `awaiting_approval` plan or single task and start its work immediately. */
-  async approvePlan(planOrTaskId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+  /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides) and start its work immediately. */
+  async approvePlan(
+    planOrTaskId: string,
+    overrides?: readonly StewardPlanTaskOverride[],
+  ): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
     const rows = this.deps.store.db
@@ -1962,8 +1977,78 @@ export class StewardDispatchService {
       });
     }
 
-    const started: StewardTaskRecord[] = [];
+    const overrideById = new Map<string, StewardPlanTaskOverride>();
+    if (Array.isArray(overrides)) {
+      for (const item of overrides) {
+        if (item && typeof item.taskId === 'string' && item.taskId.trim()) {
+          overrideById.set(item.taskId.trim(), item);
+        }
+      }
+    }
+
+    const prepared: StewardTaskRecord[] = [];
+    const now = new Date().toISOString();
     for (const task of tasks) {
+      const ov = overrideById.get(task.id);
+      if (!ov) {
+        prepared.push(task);
+        continue;
+      }
+      const readonly =
+        ov.readonly !== undefined
+          ? ov.readonly === true || ov.permissionMode === 'read_only'
+          : ov.permissionMode !== undefined
+            ? ov.permissionMode === 'read_only'
+            : task.readonly;
+      const requestedPermissionMode =
+        ov.permissionMode !== undefined
+          ? normalizeTaskPermissionMode(ov.permissionMode, readonly)
+          : readonly
+            ? 'read_only'
+            : task.permissionMode;
+      const resolved = await this.resolveDispatchSelection({
+        agent: ov.agent ?? task.agent,
+        model: ov.model !== undefined ? ov.model : task.model,
+        effort: ov.effort !== undefined ? ov.effort : task.effort,
+        permissionMode: requestedPermissionMode,
+        readonly,
+        parentThreadId: task.returnRoute?.parentThreadId ?? null,
+      });
+      this.permissionModeFor(resolved.agent, readonly, resolved.permissionMode);
+      const workspacePolicy = ov.workspace
+        ? normalizeWorkspacePolicy(ov.workspace, readonly)
+        : normalizeWorkspacePolicy(task.workspacePolicy, readonly);
+      const updated: StewardTaskRecord = {
+        ...task,
+        readonly,
+        agent: resolved.agent,
+        model: resolved.model,
+        effort: resolved.effort,
+        permissionMode: resolved.permissionMode,
+        workspacePolicy,
+        updatedAt: now,
+      };
+      this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks
+           SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?, updated_at = ?
+           WHERE id = ? AND status = 'awaiting_approval'`,
+        )
+        .run(
+          updated.readonly ? 1 : 0,
+          updated.agent,
+          updated.model,
+          updated.effort,
+          updated.permissionMode ?? null,
+          updated.workspacePolicy,
+          now,
+          updated.id,
+        );
+      prepared.push(updated);
+    }
+
+    const started: StewardTaskRecord[] = [];
+    for (const task of prepared) {
       const res = await this.dispatchPersistedTask(task, {
         existingThreadId: task.threadId,
         promptOverride: task.threadId ? task.objective : undefined,

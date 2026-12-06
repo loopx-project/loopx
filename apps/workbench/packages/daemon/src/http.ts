@@ -1166,7 +1166,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
       if (stewardPlanMatch[2] === 'approve') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId));
+        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+        const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId, overrides));
       }
       const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
       return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));

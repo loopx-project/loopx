@@ -36,22 +36,9 @@ interface ActiveTurnControl {
 class ControllableAdapter implements AgentAdapter {
   readonly id = 'codex';
   readonly label = 'Codex';
-  readonly capabilities = {
-    resume: true,
-    approvals: true,
-    permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
-    effortLevels: [] as const,
-    images: false,
-    deleteSession: false,
-    history: true,
-    quota: false,
-    fork: false,
-    forkAt: false,
-    multiAccount: false,
-    forkInto: false,
-  };
+  readonly capabilities: AgentAdapter['capabilities'];
 
-  readonly starts: Array<{ cwd: string; permissionMode: string; resumeSessionId?: string }> = [];
+  readonly starts: Array<{ cwd: string; permissionMode: string; model?: string; effort?: string; resumeSessionId?: string }> = [];
   readonly prompts: Array<{ cwd: string; text: string }> = [];
   readonly activeByCwd = new Map<string, number>();
   maxConcurrentByCwd = new Map<string, number>();
@@ -62,13 +49,30 @@ class ControllableAdapter implements AgentAdapter {
     private readonly externalHistories: Record<string, HistoryTurn[]> = {},
     private readonly autoFinish = false,
     private readonly deferCancel = false,
-  ) {}
+    private readonly modelList: ModelOption[] = [],
+    effortLevels: readonly ('low' | 'medium' | 'high')[] = [],
+  ) {
+    this.capabilities = {
+      resume: true,
+      approvals: true,
+      permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
+      effortLevels,
+      images: false,
+      deleteSession: false,
+      history: true,
+      quota: false,
+      fork: false,
+      forkAt: false,
+      multiAccount: false,
+      forkInto: false,
+    };
+  }
 
   async available(): Promise<boolean> {
     return true;
   }
   async models(): Promise<ModelOption[]> {
-    return [];
+    return this.modelList;
   }
   async commands(): Promise<SlashCommand[]> {
     return [];
@@ -87,7 +91,13 @@ class ControllableAdapter implements AgentAdapter {
   }
 
   async start(opts: StartSessionOptions): Promise<AgentSession> {
-    this.starts.push({ cwd: opts.cwd, permissionMode: opts.permissionMode, resumeSessionId: opts.resumeSessionId });
+    this.starts.push({
+      cwd: opts.cwd,
+      permissionMode: opts.permissionMode,
+      model: opts.model,
+      effort: opts.effort,
+      resumeSessionId: opts.resumeSessionId,
+    });
     const agentSessionId = opts.resumeSessionId ?? `sess-${this.starts.length}`;
     let closed = false;
     let currentCancel: (() => void) | null = null;
@@ -207,7 +217,12 @@ function callUnixSocket(
   });
 }
 
-async function createDispatchHarness(opts: { autoFinish?: boolean; deferCancel?: boolean } = {}) {
+async function createDispatchHarness(opts: {
+  autoFinish?: boolean;
+  deferCancel?: boolean;
+  models?: ModelOption[];
+  effortLevels?: readonly ('low' | 'medium' | 'high')[];
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-dispatch-'));
   const gitRepo = join(dir, 'repo-git');
   const plainDir = join(dir, 'plain-folder');
@@ -228,7 +243,14 @@ async function createDispatchHarness(opts: { autoFinish?: boolean; deferCancel?:
     'ext-outside': [{ text: 'secret', images: [], events: [] }],
   };
 
-  const adapter = new ControllableAdapter(extSessions, extHistories, opts.autoFinish === true, opts.deferCancel === true);
+  const adapter = new ControllableAdapter(
+    extSessions,
+    extHistories,
+    opts.autoFinish === true,
+    opts.deferCancel === true,
+    opts.models ?? [],
+    opts.effortLevels ?? [],
+  );
   const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const store = new Store(join(dir, 'data'));
   const attachments = new AttachmentStore(join(dir, 'data'));
@@ -1051,6 +1073,69 @@ test('queued thread message via agentSend runs cleanly when expectedLastTurnId s
       .then((r) => r.json() as Promise<Record<string, any>>);
     assert.equal((threadView.queued as unknown[]).length, 0);
     assert.equal(h.store.listTurns(targetThread.id).length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('POST /api/steward/plans/:planId/approve applies per-task overrides for model, effort, permissionMode and workspace before launch', async () => {
+  const h = await createDispatchHarness({
+    autoFinish: true,
+    models: [
+      { id: 'gpt-5', label: 'GPT-5', effortLevels: ['low', 'medium', 'high'] },
+      { id: 'gpt-5.4-pro', label: 'GPT-5.4 Pro', effortLevels: ['low', 'medium', 'high'] },
+    ],
+    effortLevels: ['low', 'medium', 'high'],
+  });
+  try {
+    // Trigger awaiting_approval via owner_step red line (outward action).
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Publish release summary',
+          objective: 'Draft and prepare outward release note',
+          repo: 'repo-git',
+          doneWhen: ['Summary drafted'],
+          agent: 'codex',
+          model: 'gpt-5',
+          effort: 'medium',
+          permissionMode: 'auto_edit',
+          ownerStep: 'outward',
+        },
+      ],
+    });
+    assert.equal(plan.status, 'awaiting_approval');
+    const taskId = plan.tasks[0]!.id;
+
+    const approveRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(plan.planId)}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overrides: [
+          {
+            taskId,
+            agent: 'codex',
+            model: 'gpt-5.4-pro',
+            effort: 'high',
+            permissionMode: 'read_only',
+            readonly: true,
+            workspace: 'readonly',
+          },
+        ],
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+    const body = (await approveRes.json()) as { id: string; tasks: Array<Record<string, any>> };
+    assert.equal(body.tasks.length, 1);
+    assert.equal(body.tasks[0]!.model, 'gpt-5.4-pro');
+    assert.equal(body.tasks[0]!.effort, 'high');
+    assert.equal(body.tasks[0]!.permissionMode, 'read_only');
+    assert.equal(body.tasks[0]!.readonly, true);
+    assert.equal(body.tasks[0]!.workspacePolicy, 'none');
+    assert.equal(body.tasks[0]!.resolvedCwd, h.gitRepo);
+    assert.equal(h.adapter.starts[0]?.model, 'gpt-5.4-pro');
+    assert.equal(h.adapter.starts[0]?.effort, 'high');
+    assert.ok(h.adapter.prompts.some((p) => p.text.includes('[Read-only task]')));
   } finally {
     await h.cleanup();
   }

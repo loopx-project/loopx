@@ -161,6 +161,7 @@ export interface StewardSupervisionTickResult {
   reviewsRun: number;
   reworksSent: number;
   escalations: number;
+  patrolSummariesSent?: number;
 }
 
 export const STEWARD_SUPERVISION_ACTIONS = [
@@ -244,6 +245,8 @@ export interface StewardSupervisionOptions {
   dispatch: StewardDispatchService;
   dataDir: string;
   intervalMs?: number;
+  /** Minimum interval between periodic main-conversation patrol summaries per loop (defaults to 5 minutes). */
+  periodicSummaryIntervalMs?: number;
   /**
    * Optional static override for automatic supervision:
    * - `undefined` (production default): reads `generalSettings().supervisionEnabled` (defaults to `true`).
@@ -857,6 +860,7 @@ export class StewardSupervisionService {
   readonly memory: StewardProjectMemoryStore;
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly intervalMs: number;
+  private readonly periodicSummaryIntervalMs: number;
   private readonly explicitEnabled: boolean | undefined;
   private readonly startTimer: boolean;
   private readonly autoReviewOnIdle: boolean;
@@ -868,6 +872,10 @@ export class StewardSupervisionService {
   constructor(private readonly opts: StewardSupervisionOptions) {
     this.memory = new StewardProjectMemoryStore(opts.dataDir);
     this.intervalMs = Math.max(1_000, Math.trunc(opts.intervalMs ?? DEFAULT_SUPERVISION_INTERVAL_MS));
+    this.periodicSummaryIntervalMs = Math.max(
+      1_000,
+      Math.trunc(opts.periodicSummaryIntervalMs ?? 5 * 60_000),
+    );
     this.explicitEnabled = opts.enabled;
     this.startTimer = opts.startTimer !== false;
     this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
@@ -992,6 +1000,12 @@ export class StewardSupervisionService {
         auto_grant INTEGER NOT NULL DEFAULT 1,
         paused_reason TEXT,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_loop_patrol_digest (
+        parent_thread_id TEXT PRIMARY KEY,
+        last_fingerprint TEXT NOT NULL,
+        last_reported_at TEXT NOT NULL
       );
     `);
   }
@@ -1502,6 +1516,7 @@ export class StewardSupervisionService {
       reviewsRun: 0,
       reworksSent: 0,
       escalations: 0,
+      patrolSummariesSent: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
     this.ticking = true;
@@ -1773,10 +1788,140 @@ export class StewardSupervisionService {
         }
       }
 
+      // 3. Periodic patrol digest back to idle main conversations when newly settled or blocked tasks exist.
+      result.patrolSummariesSent = this.emitPeriodicLoopPatrolSummaries(nowMs, checkedAt, threadMap);
+
       return result;
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * Emits at most one concise Chinese periodic patrol summary per idle main conversation when there
+   * are newly settled tasks awaiting review or blocked/escalated tasks. Deduplicates identical state
+   * fingerprints across ticks and restarts, respects `periodicSummaryIntervalMs`, and stays completely
+   * silent when nothing needs attention.
+   */
+  private emitPeriodicLoopPatrolSummaries(
+    nowMs: number,
+    checkedAt: string,
+    threadMap: ReadonlyMap<string, ThreadView>,
+  ): number {
+    const allTasks = this.opts.dispatch.listTasks({ limit: 200 });
+    const byParent = new Map<string, { goalId: string | null; tasks: StewardTaskRecord[] }>();
+    for (const task of allTasks) {
+      if (task.supervisionFenced || task.promotedGoalId !== null) continue;
+      if (task.returnRoute?.channel !== 'main_conversation') continue;
+      const parentThreadId = task.returnRoute.parentThreadId?.trim() || task.returnRoute.originId?.trim() || null;
+      if (!parentThreadId) continue;
+      const group = byParent.get(parentThreadId);
+      if (group) {
+        group.tasks.push(task);
+        if (!group.goalId && task.returnRoute.goalId) group.goalId = task.returnRoute.goalId;
+      } else {
+        byParent.set(parentThreadId, { goalId: task.returnRoute.goalId ?? null, tasks: [task] });
+      }
+    }
+
+    let sent = 0;
+    for (const [parentThreadId, group] of byParent.entries()) {
+      const parentThread = threadMap.get(parentThreadId);
+      if (!parentThread || parentThread.doneAt || parentThread.archivedAt) continue;
+      // Only report back while the main conversation is idle and not blocked on an interaction.
+      if (
+        parentThread.status === 'running' ||
+        parentThread.waiting ||
+        this.hasNativePendingInteraction(parentThread.id)
+      ) {
+        continue;
+      }
+      if (this.isLoopAutoSupervisionPaused({ goalId: group.goalId, parentThreadId })) continue;
+
+      const blocked: Array<{ task: StewardTaskRecord; sig: string }> = [];
+      const pendingReview: Array<{ task: StewardTaskRecord; sig: string }> = [];
+
+      for (const task of group.tasks) {
+        if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'user_intervened') {
+          continue;
+        }
+        const taskSup = this.getTaskSup(task.id);
+        const childThread = task.threadId ? threadMap.get(task.threadId) : undefined;
+        const threadState = task.threadId ? this.getState(task.threadId) : null;
+        const hasActiveAlert = Boolean(
+          threadState?.alert_kind && threadState.alert_dismissed_turn_id !== threadState.alert_turn_id,
+        );
+        const hasActiveQuestion = Boolean(
+          threadState?.question_turn_id && threadState.question_dismissed_turn_id !== threadState.question_turn_id,
+        );
+        const isBlocked =
+          task.status === 'failed' ||
+          taskSup?.review_status === 'escalated' ||
+          hasActiveAlert ||
+          hasActiveQuestion ||
+          Boolean(childThread?.waiting);
+
+        if (isBlocked) {
+          blocked.push({
+            task,
+            sig: `blocked:${task.id}:${task.status}:${task.lastTurnId ?? ''}:${taskSup?.review_status ?? ''}:${threadState?.alert_kind ?? ''}:${threadState?.question_turn_id ?? ''}:${childThread?.waiting ? 'w' : ''}`,
+          });
+          continue;
+        }
+
+        if (task.status === 'idle' && taskSup?.review_status !== 'accepted') {
+          pendingReview.push({
+            task,
+            sig: `review:${task.id}:${task.lastTurnId ?? ''}:${task.settledAt ?? task.updatedAt}:${taskSup?.review_status ?? ''}`,
+          });
+        }
+      }
+
+      // Quiet when there is nothing settled-for-review or blocked.
+      if (blocked.length === 0 && pendingReview.length === 0) continue;
+
+      const fingerprint = [...blocked.map((x) => x.sig), ...pendingReview.map((x) => x.sig)]
+        .sort()
+        .join('|');
+
+      const existing = this.opts.store.db
+        .prepare(`SELECT last_fingerprint, last_reported_at FROM steward_loop_patrol_digest WHERE parent_thread_id = ?`)
+        .get(parentThreadId) as { last_fingerprint: string; last_reported_at: string } | undefined;
+
+      if (existing) {
+        if (existing.last_fingerprint === fingerprint) continue;
+        const elapsed = nowMs - Date.parse(existing.last_reported_at);
+        if (Number.isFinite(elapsed) && elapsed < this.periodicSummaryIntervalMs) continue;
+      }
+
+      const formatTitles = (list: Array<{ task: StewardTaskRecord }>) => {
+        const shown = list.slice(0, 3).map((x) => clip(x.task.title, 28));
+        return list.length > 3 ? `${shown.join('、')} 等 ${list.length} 项` : shown.join('、');
+      };
+
+      const parts: string[] = [];
+      if (pendingReview.length > 0) {
+        parts.push(`${pendingReview.length} 项已完成待验收（${formatTitles(pendingReview)}）`);
+      }
+      if (blocked.length > 0) {
+        parts.push(`${blocked.length} 项遇到阻塞需处理（${formatTitles(blocked)}）`);
+      }
+      const summary = `定时巡检汇总：${parts.join('；')}。`;
+
+      this.opts.store.db
+        .prepare(
+          `INSERT INTO steward_loop_patrol_digest (parent_thread_id, last_fingerprint, last_reported_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(parent_thread_id) DO UPDATE SET
+             last_fingerprint = excluded.last_fingerprint,
+             last_reported_at = excluded.last_reported_at`,
+        )
+        .run(parentThreadId, fingerprint, checkedAt);
+
+      this.logEvent('periodic_patrol_summary', summary, { threadId: parentThreadId });
+      sent += 1;
+    }
+    return sent;
   }
 
   /**
