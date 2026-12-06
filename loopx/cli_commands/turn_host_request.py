@@ -199,6 +199,11 @@ def bind_codex_role_preview(
         **({"operator_input_root": runtime_root} if operator_input else {}), **options}
 
 
+def require_codex_role_preview_context_strategy(strategy: Mapping[str, object]) -> None:
+    if strategy.get("mode") != "off":
+        raise ValueError("Codex role preview cannot adopt an automatic context strategy")
+
+
 def build_codex_role_host_runner(
     options: dict[str, Any], admission: FirstPartyHostGoalAdmission, *, runtime_root: Path,
 ) -> JournaledRoleHostRunner:
