@@ -50,6 +50,9 @@ test("heartbeat follow-up CLI applies minimum Node prerelease precedence", () =>
     ["v+24.21.0", false],
     ["V24.21.0", false],
     ["v\u0662\u0664.\u0662\u0661.\u0660", false],
+    ["\ufeffv24.21.0", false],
+    ["\x85v24.21.0", false],
+    ["\u00a0v24.21.0", false],
   ];
   for (const [version, expected] of cases) {
     assert.equal(isSupportedNodeVersion(version), expected, `isSupportedNodeVersion(${JSON.stringify(version)})`);

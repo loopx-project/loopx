@@ -776,6 +776,9 @@ fn node_version_parser_enforces_24_21_0_semver_prerelease_and_build_rules() {
         "v24.22.0-.rc",
         "v24.22.0-rc.",
         "v24.21.0\nextra",
+        "\u{feff}v24.21.0",
+        "\u{0085}v24.21.0",
+        "\u{00a0}v24.21.0",
     ] {
         assert_eq!(
             parse_node_version(malformed),

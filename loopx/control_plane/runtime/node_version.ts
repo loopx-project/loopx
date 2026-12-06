@@ -11,7 +11,7 @@ const LINUX_X86_TYPESCRIPT_V8_FLAGS = [
 ] as const;
 
 export function isSupportedNodeVersion(version: string): boolean {
-  const match = NODE_VERSION_PATTERN.exec(version.trim());
+  const match = NODE_VERSION_PATTERN.exec(version.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ""));
   if (!match) return false;
 
   const actual = [Number(match[1]), Number(match[2]), Number(match[3])];

@@ -44,7 +44,7 @@ _VERSION_RE = re.compile(
 
 
 def _parse_node_version(version_text: str) -> tuple[tuple[int, int, int], str | None] | None:
-    match = _VERSION_RE.fullmatch(version_text.strip())
+    match = _VERSION_RE.fullmatch(version_text.strip(" \t\r\n"))
     if match is None:
         return None
     version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))

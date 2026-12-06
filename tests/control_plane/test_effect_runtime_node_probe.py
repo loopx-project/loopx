@@ -591,6 +591,11 @@ def test_node_version_boundary_and_malformed_parity_between_python_and_typescrip
         "v\u0662\u0664.\u0662\u0661.\u0660",
         "v\uff12\uff14.\uff12\uff11.\uff10",
         "v24.21.0\x00",
+        "\ufeffv24.21.0",
+        "v24.21.0\ufeff",
+        "\x85v24.21.0",
+        "v24.21.0\x85",
+        "\u00a0v24.21.0",
     ]
     all_cases: list[tuple[str, bool, bool]] = [
         (raw, expected, True) for raw, expected in valid_cases

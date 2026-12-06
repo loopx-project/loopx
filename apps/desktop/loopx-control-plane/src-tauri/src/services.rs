@@ -1224,7 +1224,7 @@ const NVM_ALIAS_DEPTH_LIMIT: usize = 8;
 // accepted forms; anything else is a non-version alias name to follow.
 #[cfg(unix)]
 fn nvm_version(name: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = name.trim();
+    let trimmed = name.trim_matches([' ', '\t', '\r', '\n']);
     let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let mut fields = trimmed.split('.');
     let major = parse_ascii_u64(fields.next()?)?;
@@ -1378,7 +1378,7 @@ fn is_valid_semver_identifiers(raw: &str) -> bool {
 }
 
 fn parse_node_version_parts(raw: &str) -> Option<((u64, u64, u64), Option<&str>)> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
     let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let without_build = match without_v.split_once('+') {
         Some((before_build, build)) => {
