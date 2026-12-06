@@ -361,6 +361,7 @@ export interface StewardSurfaceSourceHealth {
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
   counts: {
     needsYou: number;
     coreActions: number;
@@ -1258,6 +1259,15 @@ export class StewardInboxService {
     return {
       generatedAt: nowIso,
       supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
+      ...(scope.scoped
+        ? {
+            loopSupervisionPaused:
+              this.deps.supervision?.isLoopAutoSupervisionPaused({
+                goalId: scope.goalId,
+                parentThreadId: scope.parentThreadId,
+              }) ?? false,
+          }
+        : {}),
       counts: {
         needsYou: inlineCards.length,
         coreActions: coreCards.length,

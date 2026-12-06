@@ -360,7 +360,7 @@ export class AgyAdapter extends AcpAdapter {
     env: Record<string, string> = {},
   ) {
     super([...cliCommand, 'acp'], env.HOME && env.XDG_CONFIG_HOME ? withHostGitEnv(env) : env);
-    const configuredIdle = Number(env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
+    const configuredIdle = Number(env.LOOPX_WORKBENCH_ACP_BACKGROUND_IDLE_MS ?? env.LOOCHAT_ACP_BACKGROUND_IDLE_MS ?? env.CALLI_ACP_BACKGROUND_IDLE_MS);
     this.backgroundIdleMs = Number.isFinite(configuredIdle) && configuredIdle > 0 ? configuredIdle : 1500;
   }
 
@@ -370,7 +370,7 @@ export class AgyAdapter extends AcpAdapter {
 
   override async forkSession(agentSessionId: string, cwd: string, forkRef?: string): Promise<string> {
     if (forkRef) throw new Error('this agent can only copy a whole conversation');
-    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
     const sourceDir = (await findAgyConversationDbStore(agyStoreDirs(this.env, cwd), agentSessionId)) ?? cliDir;
     const copyId = randomUUID();
     await cloneAgySession(sourceDir, agentSessionId, copyId, cliDir);
@@ -408,7 +408,7 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   createAccount(directory: string): Promise<Record<string, string>> {
-    return copyAgyAccount(configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd()),
+    return copyAgyAccount(configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd()),
       this.env.HOME ?? process.env.HOME ?? homedir(), directory, this.env);
   }
 
@@ -560,7 +560,7 @@ export class AgyAdapter extends AcpAdapter {
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
-    const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
+    const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
     const safeId = agentSessionId && /^[a-z0-9_-]+$/i.test(agentSessionId) ? agentSessionId : null;
     if (!safeId) return { configDir: cliDir, sessionPath: null };
     const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), safeId, false);
@@ -576,7 +576,7 @@ export class AgyAdapter extends AcpAdapter {
     const brain = dirname(dirname(dirname(sourcePath)));
     const id = basename(brain);
     const from = dirname(dirname(brain));
-    const to = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd());
+    const to = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd());
     const db = join('conversations', `${id}.db`);
     if (await access(join(to, db)).then(() => true, () => false)) throw new Error(`this account already has conversation ${id}`);
     for (const dir of ['conversations', 'brain', 'annotations']) await mkdir(join(to, dir), { recursive: true });
@@ -596,7 +596,7 @@ export class AgyAdapter extends AcpAdapter {
     // agy's own skills live under its CLI home; it also reads the shared `~/.agents/skills`.
     // Synced skills go to its own dir, so what lands there is only agy's business.
     return [
-      { path: join(configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], process.cwd()), 'skills'), scope: 'personal' },
+      { path: join(configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], process.cwd()), 'skills'), scope: 'personal' },
       { path: join(this.env.HOME ?? process.env.HOME ?? homedir(), '.agents', 'skills'), scope: 'shared' },
     ];
   }
@@ -609,7 +609,7 @@ export class AgyAdapter extends AcpAdapter {
 
   override async start(opts: StartOptions): Promise<AgentSession> {
     if (opts.resumeId && AGY_SESSION_ID.test(opts.resumeId)) {
-      const cliDir = configDirectory(this.env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], opts.cwd);
+      const cliDir = configDirectory(this.env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], opts.cwd);
       const sourceDir = await findAgyConversationDbStore(agyStoreDirs(this.env, opts.cwd), opts.resumeId);
       if (sourceDir && sourceDir !== cliDir) {
         await stageAgySessionToCli(sourceDir, cliDir, opts.resumeId, copyDirectorySnapshot);

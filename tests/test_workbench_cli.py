@@ -298,8 +298,8 @@ def test_local_agent_catalog_does_not_wait_for_project_discovery(workbench_tmp_p
     threading.Thread(target=core.serve_forever, daemon=True).start()
     token = "local-catalog-test"
     (state / ".env").write_text(
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx")}
     try:
@@ -333,8 +333,8 @@ def test_workbench_updates_discovered_projects_while_external_core_runs(workbenc
     core_url = f"http://127.0.0.1:{core_port}"
     token = "isolated-workbench-test"
     (state / ".env").write_text(
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL={core_url}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL={core_url}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     env = {"HOME": str(home), "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
            "LOOPX_GOAL_WORKSPACES": f"{fixed},{changing}", "LOOPX_USAGE_PING": "0"}
@@ -406,16 +406,17 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
     token = "isolated-workbench-test"
     port = free_port()
     state_config = (
-        f"LOOCHAT_TOKEN={token}\nLOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
-        'LOOCHAT_AUTO_JOIN=off\nLOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
+        f"LOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:{core.server_port}\n"
+        'LOOPX_WORKBENCH_AUTO_JOIN=off\nLOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
     )
     if selection != "discovered":
-        state_config += f"LOOCHAT_WORKDIRS={configured}\n"
+        state_config += f"LOOPX_WORKBENCH_WORKDIRS={configured}\n"
     (state / ".env").write_text(state_config)
     env = {
         "PATH": os.environ["PATH"], "HOME": str(home), "WORKBENCH_STATE_DIR": str(state),
         "WORKBENCH_PRINT_LINK": "1", "WORKBENCH_EXTENSIONS": "", "WORKBENCH_PORT": str(port),
-        "LOOPX_GOAL_WORKSPACES": str(project), "LOOCHAT_WORKDIRS": str(home),
+        "LOOPX_GOAL_WORKSPACES": str(project),
+        "LOOPX_WORKBENCH_WORKDIRS": str(home), "LOOCHAT_WORKDIRS": str(home),
     }
     # A registry read can finish after the old three-second launcher delay.
     registry_probe = root / "slow-registry.py"
@@ -424,7 +425,7 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
         "Path(__file__).with_suffix('.called').touch()\ntime.sleep(4)\n"
         "print('{\"ok\":true,\"goals\":[]}')\n"
     )
-    env["LOOCHAT_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
+    env["LOOPX_WORKBENCH_LOOPX_CMD"] = f"{sys.executable} {registry_probe}"
     if selection == "launcher_env":
         env["WORKBENCH_WORKDIRS"] = str(override)
     script = ["bash", str(APP / "scripts/workbench.sh")]
@@ -462,8 +463,8 @@ def test_legacy_launcher_workspace_selection(workbench_tmp_path, selection):
 def test_legacy_launcher_reports_bind_failure(workbench_tmp_path):
     state = workbench_tmp_path.resolve()
     (state / ".env").write_text(
-        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
-        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
     )
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
@@ -503,8 +504,8 @@ def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
     (daemon / "dist").mkdir()
     (daemon / "dist/index.js").write_text("throw new Error('started obsolete daemon');")
     config = (
-        'LOOCHAT_TOKEN=isolated-workbench-test\nLOOCHAT_AGENTS_JSON={"agents":[]}\n'
-        'LOOCHAT_LOCAL_SCAN=off\nLOOCHAT_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_TOKEN=isolated-workbench-test\nLOOPX_WORKBENCH_AGENTS_JSON={"agents":[]}\n'
+        'LOOPX_WORKBENCH_LOCAL_SCAN=off\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
     )
     env = {
         "HOME": str(root), "PATH": os.environ["PATH"],
@@ -547,11 +548,11 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
     token = "test-only-with-core-secret"
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     (state / ".env").write_text(
-        f"LOOCHAT_HOST=127.0.0.1\nLOOCHAT_TOKEN={token}\nCALLI_AGENTS_JSON={agents}\nLOOCHAT_AUTO_JOIN=off\n"
-        f"LOOCHAT_WORKDIRS={project}\n"
-        "LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n"
-        "LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n"
-        "LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n",
+        f"LOOPX_WORKBENCH_HOST=127.0.0.1\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\nLOOPX_WORKBENCH_AUTO_JOIN=off\n"
+        f"LOOPX_WORKBENCH_WORKDIRS={project}\n"
+        "LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n"
+        "LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n",
         encoding="utf-8",
     )
     env = {"HOME": str(home)}
@@ -568,7 +569,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         module = child_argv.index("-m")
         assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
-        # Managed Core receives LOOCHAT_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
+        # Managed Core receives LOOPX_WORKBENCH_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
         from loopx.chat_actions import goal_workspace_ref
         proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
         proj_payload = json.loads(proj_raw.decode("utf-8"))
@@ -794,12 +795,12 @@ def test_native_autostart_recovery_and_disable(workbench_tmp_path):
     agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
     token = 'native-test-only-secret'
     (state / '.env').write_text(
-        f'HOME={home}\nLOOCHAT_TOKEN={token}\nLOOCHAT_AGENTS_JSON={agents}\n'
-        f'LOOCHAT_WORKDIRS={tmp_path}\nLOOCHAT_HOST=127.0.0.1\n'
-        'LOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOCHAT_AUTO_JOIN=off\n'
-        'LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n'
-        'LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n'
-        'LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n', encoding='utf-8')
+        f'HOME={home}\nLOOPX_WORKBENCH_TOKEN={token}\nLOOPX_WORKBENCH_AGENTS_JSON={agents}\n'
+        f'LOOPX_WORKBENCH_WORKDIRS={tmp_path}\nLOOPX_WORKBENCH_HOST=127.0.0.1\n'
+        'LOOPX_WORKBENCH_LOOPX_CORE_URL=http://127.0.0.1:1\nLOOPX_WORKBENCH_AUTO_JOIN=off\n'
+        'LOOPX_WORKBENCH_CLAUDE_COMMAND=false\nLOOPX_WORKBENCH_CODEX_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_PI_BIN=/nonexistent\nLOOPX_WORKBENCH_AGY_BIN=/nonexistent\n'
+        'LOOPX_WORKBENCH_TRAEX_BIN=/nonexistent\nLOOPX_WORKBENCH_DSH_BIN=/nonexistent\n', encoding='utf-8')
     native_file = None
     try:
         # Idle detached start migrates to supervision and retains the conversation.

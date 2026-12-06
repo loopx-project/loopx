@@ -45,7 +45,7 @@ test('home, the steward and the todos bookmark expose and reconcile a source wit
         assert.ok(button && (!header || button.y >= header.y + header.height - 1), 'the floating header leaves the review entry fully visible');
         const listReads = () => requests.filter(r => r.url.pathname === '/api/personal/signals' && !r.url.searchParams.has('view'));
         assert.equal(listReads().length, 0);
-        const shots = process.env.LOOCHAT_SIGNAL_REVIEW_SHOTS;
+        const shots = process.env.LOOPX_WORKBENCH_SIGNAL_REVIEW_SHOTS;
         if (shots) {
           await mkdir(shots, {recursive:true});
           await page.getByText('正在读取对话…', {exact:true}).waitFor({state:'hidden'});

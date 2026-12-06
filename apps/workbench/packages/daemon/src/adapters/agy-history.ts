@@ -17,13 +17,13 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export type CopySnapshotFn = (from: string, to: string) => Promise<void>;
 
 /**
- * Resolves Antigravity store directories for an instance. Explicit `LOOCHAT_AGY_HOME` isolates the
+ * Resolves Antigravity store directories for an instance. Explicit `LOOPX_WORKBENCH_AGY_HOME` isolates the
  * instance to that single directory; the default host profile scans `~/.gemini/antigravity-cli`
  * first and `~/.gemini/antigravity` (Antigravity App) second, matching `agy` `/resume` -> `Other`.
  */
 export function agyStoreDirs(env: Record<string, string>, cwd: string): string[] {
-  const cliDir = configDirectory(env, 'LOOCHAT_AGY_HOME', ['.gemini', 'antigravity-cli'], cwd);
-  if (env.LOOCHAT_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME) return [cliDir];
+  const cliDir = configDirectory(env, ['LOOPX_WORKBENCH_AGY_HOME', 'LOOCHAT_AGY_HOME'], ['.gemini', 'antigravity-cli'], cwd);
+  if (env.LOOPX_WORKBENCH_AGY_HOME ?? env.LOOCHAT_AGY_HOME ?? process.env.LOOPX_WORKBENCH_AGY_HOME ?? process.env.LOOCHAT_AGY_HOME) return [cliDir];
   const home = resolve(env.HOME ?? process.env.HOME ?? homedir());
   const appDir = join(home, '.gemini', 'antigravity');
   return appDir === cliDir ? [cliDir] : [cliDir, appDir];

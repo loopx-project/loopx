@@ -328,7 +328,7 @@ export interface StartOptions {
   onSpeed?: (speed: string) => void;
   /** The native goal changed, or was cleared with null. */
   onGoal?: (goal: GoalSnapshot | null) => void;
-  /** Ephemeral loochat connection context. Never persisted in agent configuration. */
+  /** Ephemeral loopx-context connection context. Never persisted in agent configuration. */
   coordinationEnv?: Record<string, string>;
   cwd: string;
   /** Agent-side session id to resume, if the thread already has one. */
@@ -379,7 +379,7 @@ export interface AgentAdapter {
     memory?: boolean;
     workModes?: readonly WorkMode[];
     speed?: boolean;
-    /** Accepts runtime-only loochat CLI connection context. */
+    /** Accepts runtime-only loopx-context CLI connection context. */
     coordination?: boolean;
     /** Changing model preserves the native conversation, including through a resumed process. */
     modelSwitch?: boolean;
@@ -582,26 +582,40 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
   // to a new session. Undefined also masks inherited keys in adapters that merge env again.
   const env: NodeJS.ProcessEnv = {
     ...process.env, ...base,
+    LOOPX_WORKBENCH_TEAM_SOCKET: undefined, LOOPX_WORKBENCH_TEAM_KEY: undefined, LOOPX_WORKBENCH_BIN_DIR: undefined,
+    LOOPX_WORKBENCH_HANDOVER_SOCKET: undefined, LOOPX_WORKBENCH_HANDOVER_KEY: undefined,
+    LOOPX_WORKBENCH_TODO_SOCKET: undefined, LOOPX_WORKBENCH_TODO_KEY: undefined,
+    LOOPX_WORKBENCH_TOOLS_SOCKET: undefined, LOOPX_WORKBENCH_TOOLS_KEY: undefined, LOOPX_WORKBENCH_TOKEN: undefined,
+    LOOPX_WORKBENCH_STEWARD_CREDENTIAL: undefined, LOOPX_WORKBENCH_STEWARD_SOCKET: undefined,
+    LOOPX_WORKBENCH_MAIN_SOCKET: undefined, LOOPX_WORKBENCH_MAIN_TOKEN: undefined,
     LOOCHAT_TEAM_SOCKET: undefined, LOOCHAT_TEAM_KEY: undefined, LOOCHAT_BIN_DIR: undefined,
     LOOCHAT_HANDOVER_SOCKET: undefined, LOOCHAT_HANDOVER_KEY: undefined,
     LOOCHAT_TODO_SOCKET: undefined, LOOCHAT_TODO_KEY: undefined,
     LOOCHAT_TOOLS_SOCKET: undefined, LOOCHAT_TOOLS_KEY: undefined, LOOCHAT_TOKEN: undefined,
+    LOOCHAT_STEWARD_SOCKET: undefined, LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     CALLI_TEAM_SOCKET: undefined, CALLI_TEAM_KEY: undefined, CALLI_BIN_DIR: undefined,
     CALLI_HANDOVER_SOCKET: undefined, CALLI_HANDOVER_KEY: undefined,
     CALLI_TODO_SOCKET: undefined, CALLI_TODO_KEY: undefined,
     CALLI_TOOLS_SOCKET: undefined, CALLI_TOOLS_KEY: undefined, CALLI_TOKEN: undefined,
     LIMI_SOCKET: undefined, LIMI_KEY: undefined, RAH_TOKEN: undefined,
-    LOOPX_WORKBENCH_STEWARD_CREDENTIAL: undefined, LOOCHAT_STEWARD_SOCKET: undefined,
-    LOOCHAT_MAIN_SOCKET: undefined, LOOCHAT_MAIN_TOKEN: undefined,
     ...context,
-    LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    LOOPX_WORKBENCH_HUB_TOKEN: undefined, LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    LOOPX_WORKBENCH_OAR_CORE_ROOT: undefined, LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: undefined, LOOPX_WORKBENCH_OAR_CORE_ENV: undefined,
+    LOOPX_WORKBENCH_OAR_CORE_PYTHON: undefined, LOOPX_WORKBENCH_OAR_CORE_ENTRY: undefined,
     LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
     LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined,
   };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('LOOCHAT_OAR_CORE_') || key.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')) env[key] = undefined;
+    if (
+      key.startsWith('LOOPX_WORKBENCH_OAR_CORE_') ||
+      key.startsWith('LOOCHAT_OAR_CORE_') ||
+      key.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
+    ) {
+      env[key] = undefined;
+    }
   }
-  if (context?.LOOCHAT_BIN_DIR) env.PATH = `${context.LOOCHAT_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
+  const binDir = context?.LOOPX_WORKBENCH_BIN_DIR ?? context?.LOOCHAT_BIN_DIR;
+  if (binDir) env.PATH = `${binDir}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
   return env;
 }
 
@@ -614,13 +628,13 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
 export function sessionStoreKey(instance: { adapter: string; env?: Record<string, string> }): string {
   switch (instance.adapter) {
     case 'agy':
-      return `agy:${instance.env?.LOOCHAT_AGY_HOME ?? instance.env?.HOME ?? ''}`;
+      return `agy:${instance.env?.LOOPX_WORKBENCH_AGY_HOME ?? instance.env?.LOOCHAT_AGY_HOME ?? instance.env?.HOME ?? ''}`;
     case 'claude':
       return `claude:${instance.env?.CLAUDE_CONFIG_DIR ?? ''}`;
     case 'codex':
       return `codex:${instance.env?.CODEX_HOME ?? ''}`;
     case 'traex':
-      return `traex:${instance.env?.LOOCHAT_TRAEX_HOME ?? instance.env?.CODEX_HOME ?? ''}`;
+      return `traex:${instance.env?.LOOPX_WORKBENCH_TRAEX_HOME ?? instance.env?.LOOCHAT_TRAEX_HOME ?? instance.env?.CODEX_HOME ?? ''}`;
     default:
       return instance.adapter;
   }

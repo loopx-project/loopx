@@ -126,7 +126,7 @@ test('discovery: valid empty responses differ from failed body reads and malform
         assert.deepEqual(['lark-calendar', 'lark-messages'].map(source => status.steps.find(step => step.source === source)?.state), sample.states);
         assert.ok(status.steps.filter(step => step.state === 'failed').every(step => step.reason === 'source_unavailable'));
         assert.equal(status.candidates.length, 1, 'local evidence survives independent source failures');
-        assert.equal(status.candidates[0].source, 'loochat-threads');
+        assert.equal(status.candidates[0].source, 'loopx-threads');
       } finally { await discovery.dispose(); }
     }
   } finally { await f.close(); }
@@ -137,7 +137,7 @@ test('discovery: synthetic CLI uses the real read-only subprocess and JSON trans
   const executable = join(f.data, 'synthetic-cli'); const calls = join(f.data, 'calls.jsonl');
   writeFileSync(executable, `#!${process.execPath}\nconst fs = require('node:fs');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.SYNTHETIC_CALLS, JSON.stringify({ args, privateEnv: Object.keys(process.env).filter(key => key.startsWith('LOOCHAT_')) }) + '\\n');
+fs.appendFileSync(process.env.SYNTHETIC_CALLS, JSON.stringify({ args, privateEnv: Object.keys(process.env).filter(key => key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) }) + '\\n');
 if (args[0] === '--help') process.stdout.write('synthetic help');
 else if (args[0] === 'auth') process.stdout.write(${JSON.stringify(JSON.stringify({ identities: { user: { openId: 'synthetic-user', available: true, verified: true } } }))});
 else if (args[0] === 'calendar') process.stdout.write(${JSON.stringify(json([{ summary: 'Synthetic weekly', recurring_event_id: 'weekly', start_time: { datetime: NOW.toISOString() } }]))});
@@ -145,7 +145,7 @@ else if (args[0] === 'im') process.stdout.write(${JSON.stringify(json({ messages
 else process.exitCode = 2;\n`);
   chmodSync(executable, 0o700);
   const discovery = new LoopDiscovery(f.store, f.manager, { now: () => NOW, executable,
-    env: { ...process.env, SYNTHETIC_CALLS: calls, LOOCHAT_SYNTHETIC_SECRET: 'must-not-reach-child' }, git: async () => '',
+    env: { ...process.env, SYNTHETIC_CALLS: calls, LOOPX_WORKBENCH_SYNTHETIC_SECRET: 'must-not-reach-child', LOOCHAT_SYNTHETIC_SECRET: 'must-not-reach-child' }, git: async () => '',
   });
   try {
     discovery.start(f.cwd); const status = await ready(discovery, f.cwd);

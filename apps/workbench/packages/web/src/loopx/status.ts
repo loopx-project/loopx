@@ -1,5 +1,5 @@
 /**
- * The LoopX core status, read through the loochat proxy (`/api/loopx/*` → the Python service).
+ * The LoopX core status, read through the workbench proxy (`/api/loopx/*` → the Python service).
  * Batch A keeps a deliberately narrow model: the goal tree, the attention queue and todo counts.
  * The full dashboard projection is much larger; grow this only when a shipped page needs more.
  */

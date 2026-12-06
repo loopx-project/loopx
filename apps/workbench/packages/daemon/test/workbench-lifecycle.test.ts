@@ -4,21 +4,33 @@ import { mkdtempSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request } from 'node:http';
-import { serveLifecycle } from '../src/workbench-lifecycle.js';
-import { configuredOarSessionOwner } from '../src/adapters/oar-core.js';
+import { configuredOarSessionOwner, serveLifecycle } from '../src/workbench-lifecycle.js';
 
 test('lifecycle reports the owner used by the OAR adapter and rejects incomplete or legacy Core configuration', () => {
   assert.equal(configuredOarSessionOwner({}), 'standalone');
   const host = {
-    LOOCHAT_OAR_CORE_ROOT: '/core',
-    LOOCHAT_OAR_CORE_HOST_ENTRY: '/core/loopx/control_plane/oar/session_host_server.ts',
+    LOOPX_WORKBENCH_OAR_CORE_ROOT: '/core',
+    LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: '/core/loopx/control_plane/oar/session_host_server.ts',
   };
   assert.throws(() => configuredOarSessionOwner(host), /launch environment/);
+  assert.throws(
+    () => configuredOarSessionOwner({ LOOPX_WORKBENCH_OAR_CORE_PYTHON: '/core/python', LOOPX_WORKBENCH_OAR_CORE_ENTRY: '/core/bridge.py', LOOPX_WORKBENCH_OAR_CORE_ENV: '{}' }),
+    /Core root and session host entry/,
+  );
   assert.throws(
     () => configuredOarSessionOwner({ LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py', LOOCHAT_OAR_CORE_ENV: '{}' }),
     /Core root and session host entry/,
   );
-  assert.equal(configuredOarSessionOwner({ ...host, LOOCHAT_OAR_CORE_ENV: '{}' }), 'core');
+  assert.equal(configuredOarSessionOwner({ ...host, LOOPX_WORKBENCH_OAR_CORE_ENV: '{}' }), 'core');
+  // Legacy LOOCHAT_OAR_CORE_* Node-host env vars remain accepted for compatibility.
+  assert.equal(
+    configuredOarSessionOwner({
+      LOOCHAT_OAR_CORE_ROOT: '/core',
+      LOOCHAT_OAR_CORE_HOST_ENTRY: '/core/loopx/control_plane/oar/session_host_server.ts',
+      LOOCHAT_OAR_CORE_ENV: '{}',
+    }),
+    'core',
+  );
 });
 
 test('private lifecycle fences replacement, refuses busy stop and issues links only on demand', async () => {

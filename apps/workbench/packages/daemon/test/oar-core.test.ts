@@ -84,7 +84,7 @@ test('managed Workbench connects directly to session_host_server.ts without Pyth
   skip,
   timeout: 45_000,
 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-shared-oar-'));
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-shared-oar-'));
   const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
   const coreEnv = {
     HOME: process.env.HOME ?? '',
@@ -96,11 +96,12 @@ test('managed Workbench connects directly to session_host_server.ts without Pyth
   const openLog = join(dir, 'opens');
   const env = {
     LOOPX_FIXTURE_OPEN_LOG: openLog,
-    LOOCHAT_OAR_CORE_ROOT: root,
-    LOOCHAT_OAR_CORE_HOST_ENTRY: hostEntry,
-    LOOCHAT_OAR_CORE_ENV: JSON.stringify(coreEnv),
+    LOOPX_WORKBENCH_OAR_CORE_ROOT: root,
+    LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: hostEntry,
+    LOOPX_WORKBENCH_OAR_CORE_ENV: JSON.stringify(coreEnv),
     LOOPX_FIXTURE_ACCOUNT: 'workbench',
-    LOOCHAT_HUB_TOKEN: 'hub-test-value',
+    LOOPX_WORKBENCH_HUB_TOKEN: 'hub-test-value',
+    LOOCHAT_HUB_TOKEN: 'legacy-hub-test-value',
     LOOPX_FIXTURE_WORKBENCH_ONLY: 'yes',
     LOOPX_OAR_HOST_DIR: dir,
     LOOPX_OAR_SESSIONS_DB: coreEnv.LOOPX_OAR_SESSIONS_DB,
@@ -327,7 +328,7 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
   timeout: 15_000,
 }, async t => {
   await t.test('rejects foreign session keys and releases a handle with the wrong resume or fork identity', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'loochat-core-invariants-'));
+    const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-core-invariants-'));
     const calls: string[] = [];
     const mock = await createMockOarHost(dir, (req, reply) => {
       calls.push(req.method);
@@ -372,7 +373,7 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
   });
 
   await t.test('projects safe status fields, rejects sibling readings, and returns null for ended/missing sessions', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'loochat-core-status-'));
+    const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-core-status-'));
     const telemetryQueue: Array<Record<string, unknown>> = [
       {
         ok: true,
