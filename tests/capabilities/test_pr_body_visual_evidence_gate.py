@@ -581,6 +581,56 @@ def test_merge_readiness_handles_nested_links_and_type7_html_blocks() -> None:
         '<img src="https://example.com/a.png">\n<img src="https://example.com/b.png">\n'
     ) == ["https://example.com/a.png", "https://example.com/b.png"]
 
+    # Empty-destination reference definitions (`[r]: <>`) are valid CommonMark §4.7 link targets:
+    # inner full/collapsed/shortcut reference links (and empty inline links) invalidate outer links,
+    # while empty-src images (`![Alt][r]` / `![Alt](<>)`) still produce zero valid screenshots.
+    empty_ref_valid_bodies = [
+        '[outer [inner][r]](https://example.com "![Window](https://example.com/window.png)")\n\n[r]: <>\n',
+        '[outer [r][]](https://example.com "![Window](https://example.com/window.png)")\n\n[r]: <>\n',
+        '[outer [r]](https://example.com "![Window](https://example.com/window.png)")\n\n[r]: <>\n',
+        '[outer [inner]()](https://example.com "![Window](https://example.com/window.png)")\n',
+        '[outer [inner][r]](https://example.com "![Window](https://example.com/window.png)")\n\n[r]: https://example.com/in\n',
+    ]
+    for body in empty_ref_valid_bodies:
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True, f"Expected ready=True for body={body!r}"
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 1
+
+    for empty_img_body in ("![Alt][r]\n\n[r]: <>\n", "![Alt](<>)\n"):
+        packet = build_pr_merge_readiness_packet(
+            pull_request=_base_pr(
+                files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 5, "deletions": 1}],
+                body=empty_img_body,
+            ),
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is False
+        assert "missing_ui_visual_evidence_in_pr_body" in packet["blocking_reasons"]
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 0
+
+    # Link inside an image's alt text also invalidates an enclosing outer link, preserving both images.
+    assert extract_pr_body_image_refs(
+        '[outer ![alt [inner](https://example.com/in)](https://example.com/img1.png)]'
+        '(https://example.com/out "![img2](https://example.com/img2.png)")\n'
+    ) == ["https://example.com/img1.png", "https://example.com/img2.png"]
+
 
 def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
     bodies = [

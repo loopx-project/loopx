@@ -543,8 +543,6 @@ def _try_parse_reference_definition(
     if parsed_dest is None:
         return None
     dest, dest_end = parsed_dest
-    if not dest:
-        return None
     line_end = block.find("\n", dest_end)
     if line_end < 0:
         line_end = len(block)
@@ -913,6 +911,8 @@ def _contains_markdown_link(text: str, definitions: Mapping[str, str]) -> bool:
                 if after < n and text[after] == "(":
                     parsed_tail = _parse_inline_link_tail(text, after)
                     if parsed_tail is not None:
+                        if _contains_markdown_link(alt_text, definitions):
+                            return True
                         i = parsed_tail[1]
                         continue
                 if after < n and text[after] == "[":
@@ -921,11 +921,15 @@ def _contains_markdown_link(text: str, definitions: Mapping[str, str]) -> bool:
                         ref_label, ref_end = parsed_ref
                         lookup = _normalize_link_label(alt_text if not ref_label else ref_label)
                         if lookup and lookup in definitions:
+                            if _contains_markdown_link(alt_text, definitions):
+                                return True
                             i = ref_end
                             continue
                 elif after >= n or text[after] != "[":
                     lookup = _normalize_link_label(alt_text)
                     if lookup and lookup in definitions:
+                        if _contains_markdown_link(alt_text, definitions):
+                            return True
                         i = after
                         continue
             i += 2
@@ -999,13 +1003,17 @@ def _extract_inline_block_images(text: str, definitions: Mapping[str, str]) -> l
                     ref_label, ref_end = parsed_ref
                     lookup = _normalize_link_label(alt_text if not ref_label else ref_label)
                     if lookup and lookup in definitions:
-                        found.append(definitions[lookup])
+                        ref_dest = definitions[lookup]
+                        if ref_dest:
+                            found.append(ref_dest)
                         i = ref_end
                         continue
             elif after >= n or text[after] != "[":
                 lookup = _normalize_link_label(alt_text)
                 if lookup and lookup in definitions:
-                    found.append(definitions[lookup])
+                    ref_dest = definitions[lookup]
+                    if ref_dest:
+                        found.append(ref_dest)
                     i = after
                     continue
             i += 2
