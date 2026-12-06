@@ -21,6 +21,22 @@ ROOT = Path(__file__).resolve().parents[2]
      ["--note", "--next-agent-todo", "--task-lease-expected-version", "--task-lease-idempotency-key"]),
     (["todo", "update"], ["--note", "--update-operation-id", "--validation-command", "--resume-when"],
      ["--next-agent-todo", "--decision-outcome", "--result-file", "--task-lease-expected-version"]),
+    (["todo", "add"],
+     ["--role", "--text", "--operation-id", "--agent-id", "--replan-obligation-id",
+      "--turn-instance-id", "--validation-command", "--resume-when",
+      "--capability-gap-status", "--evidence", "--cadence"],
+     ["--clear-claim", "--self-merged", "--next-agent-todo", "--result-file", "--execute"]),
+    (["todo", "complete"],
+     ["--todo-id", "--note", "--evidence", "--result-file", "--completion-identity-key",
+      "--no-follow-up", "--next-agent-todo", "--successor-todo-id", "--capability-gap-status"],
+     ["--resume-when", "--cadence", "--excluded-agent", "--operation-id", "--text"]),
+    (["todo", "supersede"],
+     ["--todo-id", "--reason", "--claim-operation-id", "--next-agent-todo",
+      "--next-user-todo", "--successor-todo-id"],
+     ["--no-follow-up", "--decision-outcome", "--claimed-by", "--result-file", "--cadence"]),
+    (["todo", "archive-completed"],
+     ["--role", "--project", "--state-file", "--max-active-done", "--execute"],
+     ["--todo-id", "--next-agent-todo", "--decision-outcome", "--evidence", "--cadence"]),
     (["todo", "receipt"], ["--operation-id"], ["--todo-id", "--claimed-by"]),
     (["todo", "result-read"], ["--todo-id"], ["--text", "--claimed-by"]),
     (["todo", "plan"], ["--agent-id", "--text"], ["--claimed-by", "--todo-id"]),
@@ -77,4 +93,33 @@ def test_help_does_not_mutate_reused_parser_or_change_claim_input(capsys):
     assert vars(parser.parse_args(command)) == before
     with pytest.raises(SystemExit):
         parser.parse_args(["todo", "--help"])
+    assert "--next-agent-todo" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("action,limit", [
+    ("add", 15_000),
+    ("complete", 10_000),
+    ("supersede", 7_000),
+    ("archive-completed", 2_000),
+])
+def test_todo_lifecycle_help_is_bounded_without_changing_parser(capsys, monkeypatch, action, limit):
+    monkeypatch.setenv("COLUMNS", "80")
+    parser = build_parser()
+    # Action-scoped help is a projection of the common parser, not a new
+    # validation or state-mutation path.
+    argv = ["todo", action, "--goal-id", "fixture"]
+    before = vars(parser.parse_args(argv))
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", action, "--help"])
+    assert exited.value.code == 0
+    output = capsys.readouterr().out
+    usage = output.split("\n\n", 1)[0]
+    assert f"todo {action}" in usage
+    assert "--goal-id" in usage and "[options]" in usage
+    assert len(output.encode("utf-8")) <= limit
+    assert vars(parser.parse_args(argv)) == before
+
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["todo", "--help"])
+    assert exited.value.code == 0
     assert "--next-agent-todo" in capsys.readouterr().out
