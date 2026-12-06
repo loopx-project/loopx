@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import json
+import os
 from pathlib import Path
+from typing import Any
+import pytest
 
 from loopx.capabilities.benchmark_toolkit import (
     admit_benchmark_case,
+    build_benchmark_adaptive_concurrency_decision,
+    build_benchmark_adaptive_concurrency_policy,
     build_benchmark_concurrency_config,
     configure_benchmark_concurrency_envelope,
     default_benchmark_concurrency_envelope_path,
@@ -13,7 +18,10 @@ from loopx.capabilities.benchmark_toolkit import (
     parse_darwin_swapusage,
     parse_darwin_vm_stat_reclaimable_bytes,
     probe_benchmark_resource_headroom,
+    read_benchmark_concurrency_envelope,
 )
+from loopx.capabilities.benchmark_toolkit import resource_headroom as resource_headroom_module
+from loopx.entrypoint import main as loopx_main
 from tests.source_cli import run_source_cli
 
 _HEALTHY_DARWIN_VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
@@ -250,3 +258,224 @@ def test_cli_resource_headroom_probe_roundtrip(tmp_path: Path) -> None:
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert normalize_benchmark_resource_headroom_receipt(written) == written
     assert all(item["state"] == "sufficient" for item in written["checks"])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX RLIMIT_NOFILE probe")
+def test_finite_soft_limit_unreadable_open_fds_reports_unresolved_and_holds_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import resource
+
+    now = datetime(2026, 12, 6, 5, 0, tzinfo=UTC)
+
+    def healthy_darwin_runner(argv: list[str]) -> str | None:
+        if argv == ["vm_stat"]:
+            return _HEALTHY_DARWIN_VM_STAT
+        if argv == ["sysctl", "vm.swapusage"]:
+            return "vm.swapusage: total = 9216.00M  used = 2048.00M  free = 7168.00M\n"
+        if argv == ["sysctl", "-n", "hw.memsize"]:
+            return "68719476736\n"
+        if argv == ["memory_pressure"]:
+            return "System-wide memory free percentage: 75%\n"
+        if argv == ["sysctl", "-n", "kern.maxprocperuid"]:
+            return "2666\n"
+        if argv[:2] == ["ps", "-u"]:
+            return "101\n102\n"
+        return None
+
+    real_getrlimit = resource.getrlimit
+
+    def fake_finite_getrlimit(kind: int) -> tuple[int, int]:
+        return (300, 300) if kind == resource.RLIMIT_NOFILE else real_getrlimit(kind)
+
+    def probe_once() -> dict[str, Any]:
+        return probe_benchmark_resource_headroom(
+            persistent_path=tmp_path,
+            temporary_path=tmp_path,
+            provider_capacity_state="sufficient",
+            min_persistent_free_bytes=1,
+            min_temporary_free_bytes=1,
+            min_file_descriptors=256,
+            observed_at=now,
+            platform_name="darwin",
+            run_command=healthy_darwin_runner,
+        )
+
+    monkeypatch.setattr(resource, "getrlimit", fake_finite_getrlimit)
+
+    monkeypatch.setattr(resource_headroom_module, "_count_open_fds", lambda: 40)
+    sufficient_receipt = probe_once()
+    assert all(item["state"] == "sufficient" for item in sufficient_receipt["checks"])
+
+    monkeypatch.setattr(resource_headroom_module, "_count_open_fds", lambda: 80)
+    assert _check_map(probe_once())["file_descriptors"] == "insufficient"
+
+    monkeypatch.undo()
+    monkeypatch.setattr(resource, "getrlimit", fake_finite_getrlimit)
+
+    def unreadable_scandir(_path: object) -> object:
+        raise PermissionError("descriptor directory unreadable")
+
+    monkeypatch.setattr(os, "scandir", unreadable_scandir)
+    assert resource_headroom_module._count_open_fds() is None
+
+    unresolved_receipt = probe_once()
+    assert _check_map(unresolved_receipt) == {
+        "file_descriptors": "unresolved",
+        "memory": "sufficient",
+        "persistent_storage": "sufficient",
+        "process_capacity": "sufficient",
+        "provider_capacity": "sufficient",
+        "temporary_storage": "sufficient",
+    }
+
+    envelope_path = default_benchmark_concurrency_envelope_path(
+        project=tmp_path, goal_id="fd-unresolved-goal"
+    )
+    configure_benchmark_concurrency_envelope(
+        envelope_path,
+        build_benchmark_concurrency_config(
+            max_active_cases=2,
+            target_active_cases=1,
+            require_resource_headroom_receipt=True,
+        ),
+        execute=True,
+    )
+    denied = admit_benchmark_case(
+        envelope_path,
+        run_id="run-fd-unresolved",
+        case_id="case-fd-unresolved",
+        arm_role="baseline",
+        resource_headroom_receipt=unresolved_receipt,
+        admitted_at=(now + timedelta(seconds=5)).isoformat(),
+        execute=True,
+    )
+    assert denied["admitted"] is False
+    assert denied["reason_codes"] == ["file_descriptors_unresolved"]
+
+    envelope = read_benchmark_concurrency_envelope(envelope_path)
+    assert envelope is not None
+    decision = build_benchmark_adaptive_concurrency_decision(
+        envelope,
+        policy=build_benchmark_adaptive_concurrency_policy(),
+        feedback={
+            "schema_version": "benchmark_concurrency_feedback_v0",
+            "observed_envelope_updated_at": envelope["updated_at"],
+            "window_started_at": now.isoformat().replace("+00:00", "Z"),
+            "observed_at": (now + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+            "expires_at": (now + timedelta(seconds=120)).isoformat().replace("+00:00", "Z"),
+            "saturated_healthy_window_streak": 3,
+            "launch_attempts": 1,
+            "launch_failures": 0,
+            "provider_capacity_rejections": 0,
+            "runner_invalid_transitions": 0,
+        },
+        resource_headroom_receipt=unresolved_receipt,
+        decided_at=(now + timedelta(seconds=15)).isoformat().replace("+00:00", "Z"),
+    )
+    assert decision["action"] == "hold"
+    assert decision["reason_codes"] == ["file_descriptors_unresolved"]
+
+    rlim_inf = getattr(resource, "RLIM_INFINITY", -1)
+    unlimited_value = rlim_inf if rlim_inf > 0 else -1
+    monkeypatch.setattr(
+        resource,
+        "getrlimit",
+        lambda kind: (unlimited_value, unlimited_value)
+        if kind == resource.RLIMIT_NOFILE
+        else real_getrlimit(kind),
+    )
+    assert _check_map(probe_once())["file_descriptors"] == "sufficient"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX RLIMIT_NOFILE CLI probe")
+def test_cli_resource_headroom_probe_finite_fd_limit_strict_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import resource
+
+    real_getrlimit = resource.getrlimit
+    monkeypatch.setattr(
+        resource,
+        "getrlimit",
+        lambda kind: (300, 300) if kind == resource.RLIMIT_NOFILE else real_getrlimit(kind),
+    )
+
+    def run_probe(out_path: Path, open_fds: int | None) -> tuple[int, dict[str, Any]]:
+        monkeypatch.setattr(resource_headroom_module, "_count_open_fds", lambda: open_fds)
+        capsys.readouterr()
+        rc = loopx_main(
+            [
+                "benchmark", "resource-headroom-probe",
+                "--persistent-path", str(tmp_path),
+                "--temporary-path", str(tmp_path),
+                "--provider-capacity-state", "sufficient",
+                "--min-available-memory-bytes", "0",
+                "--max-swap-used-ratio", "1.0",
+                "--min-macos-memory-free-percent", "0",
+                "--min-persistent-free-bytes", "1",
+                "--min-temporary-free-bytes", "1",
+                "--min-file-descriptors", "256",
+                "--min-process-headroom", "0",
+                "--require-sufficient",
+                "--output", str(out_path),
+                "--format", "json",
+            ]
+        )
+        stdout_payload = json.loads(capsys.readouterr().out)
+        file_payload = json.loads(out_path.read_text(encoding="utf-8"))
+        assert stdout_payload == file_payload
+        return rc, file_payload
+
+    ok_rc, ok_file = run_probe(tmp_path / "fd-sufficient.json", 40)
+    assert ok_rc == 0
+    assert _check_map(ok_file)["file_descriptors"] == "sufficient"
+
+    low_rc, low_file = run_probe(tmp_path / "fd-insufficient.json", 80)
+    assert low_rc == 2
+    assert _check_map(low_file)["file_descriptors"] == "insufficient"
+
+    unresolved_out = tmp_path / "fd-unresolved.json"
+    unresolved_rc, unresolved_file = run_probe(unresolved_out, None)
+    assert unresolved_rc == 2
+    assert _check_map(unresolved_file)["file_descriptors"] == "unresolved"
+    assert all(
+        state == "sufficient"
+        for kind, state in _check_map(unresolved_file).items()
+        if kind != "file_descriptors"
+    )
+
+    capsys.readouterr()
+    assert (
+        loopx_main(
+            [
+                "benchmark", "concurrency-configure",
+                "--goal-id", "cli-fd-goal",
+                "--project", str(tmp_path),
+                "--max-active-cases", "2",
+                "--require-resource-headroom-receipt",
+                "--execute", "--format", "json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    admit_rc = loopx_main(
+        [
+            "benchmark", "concurrency-admit",
+            "--goal-id", "cli-fd-goal",
+            "--project", str(tmp_path),
+            "--run-id", "run-cli-fd-unresolved",
+            "--case-id", "case-cli-fd-unresolved",
+            "--arm-role", "baseline",
+            "--resource-headroom-json", str(unresolved_out),
+            "--execute", "--format", "json",
+        ]
+    )
+    admit_payload = json.loads(capsys.readouterr().out)
+    assert admit_rc == 2
+    assert admit_payload["admitted"] is False
+    assert admit_payload["reason_codes"] == ["file_descriptors_unresolved"]

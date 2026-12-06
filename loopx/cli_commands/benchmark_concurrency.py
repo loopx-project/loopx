@@ -294,9 +294,14 @@ def handle_benchmark_concurrency_command(
             output_format(args),
             render_benchmark_resource_headroom_markdown,
         )
-        all_sufficient = all(
-            isinstance(item, dict) and item.get("state") == "sufficient"
-            for item in probe_payload.get("checks", [])
+        checks = probe_payload.get("checks")
+        all_sufficient = (
+            isinstance(checks, list)
+            and bool(checks)
+            and all(
+                isinstance(item, dict) and item.get("state") == "sufficient"
+                for item in checks
+            )
         )
         return 0 if (all_sufficient or not args.require_sufficient) else 2
     try:

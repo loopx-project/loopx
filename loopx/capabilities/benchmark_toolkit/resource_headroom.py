@@ -227,11 +227,13 @@ def _probe_storage_state(
 
 def _count_open_fds() -> int | None:
     for fd_dir in (Path("/proc/self/fd"), Path("/dev/fd")):
-        if fd_dir.is_dir():
-            try:
-                return sum(1 for _ in os.scandir(fd_dir))
-            except OSError:
+        try:
+            if not fd_dir.is_dir():
                 continue
+            with os.scandir(fd_dir) as entries:
+                return sum(1 for _ in entries)
+        except OSError:
+            continue
     return None
 
 
@@ -252,7 +254,9 @@ def _probe_file_descriptor_state(*, min_file_descriptors: int) -> str:
             return "sufficient"
     except Exception:  # noqa: BLE001
         pass
-    open_count = _count_open_fds() or 0
+    open_count = _count_open_fds()
+    if open_count is None or open_count < 0:
+        return "unresolved"
     remaining = soft_limit - open_count
     return "sufficient" if remaining >= min_file_descriptors else "insufficient"
 
