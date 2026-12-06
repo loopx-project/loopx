@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -21,12 +22,14 @@ from .context_delivery_retention_scan import (
     _CONTINUITY_FILENAMES,
     _DECISION_OWNERSHIP_KEYS,
     _MAX_CAPTURE_JSON_BYTES,
+    _REF_SCAN_OVERLAP_MIN_BYTES,
     _AdmissionIdentity,
     _CandidateDirectory,
     _JsonObjectReader,
     _MeasuredEntry,
     _candidate_has_unsettled_admission,
     _candidate_is_directly_protected,
+    _collect_active_continuity_references,
     _dir_witness,
     _expand_user_safe,
     _extract_admission_identity,
@@ -36,6 +39,7 @@ from .context_delivery_retention_scan import (
     _read_regular_json_object,
     _reader_reference_is_valid,
     _resolved_variants,
+    _scan_file_for_needle_matches,
 )
 
 SESSION_EPHEMERAL_PREFIXES: tuple[str, ...] = (
@@ -106,11 +110,18 @@ def maybe_prune_for_capture_location(
         pass
 
 
+def _empty_candidate_dir(
+    *, mtime: float, mtime_ns: int, name: str, path: Path, prefix: str,
+) -> _CandidateDirectory:
+    return _CandidateDirectory(
+        mtime=mtime, mtime_ns=mtime_ns, name=name, path=path, prefix=prefix,
+        data_digests=frozenset(), reader_digests=frozenset(), admissions=(),
+        referenced_names=frozenset(), referenced_digests=frozenset(), byte_size=0,
+    )
+
+
 def _matching_session_child_prefix(name: str) -> str | None:
-    for prefix in SESSION_EPHEMERAL_PREFIXES:
-        if name.startswith(prefix):
-            return prefix
-    return None
+    return next((p for p in SESSION_EPHEMERAL_PREFIXES if name.startswith(p)), None)
 
 
 def _is_verified_native_session_dir(session_dir: Path, *, uid: int | None) -> bool:
@@ -256,22 +267,9 @@ def _inspect_decision_leaf_dir(
 
     # Empty aborted staging directory (`prepared-xxx/ready` or `readiness-xxx` with 0 files).
     if not entries_out:
-        return (
-            _CandidateDirectory(
-                mtime=mtime,
-                mtime_ns=mtime_ns,
-                name=name,
-                path=container_path,
-                prefix=prefix,
-                data_digests=frozenset(),
-                reader_digests=frozenset(),
-                admissions=(),
-                referenced_names=frozenset(),
-                referenced_digests=frozenset(),
-                byte_size=0,
-            ),
-            0,
-        )
+        return _empty_candidate_dir(
+            mtime=mtime, mtime_ns=mtime_ns, name=name, path=container_path, prefix=prefix,
+        ), 0
 
     if total_bytes > max_inspect_bytes:
         return None, total_bytes
@@ -333,36 +331,18 @@ def _inspect_decision_leaf_dir(
         ):
             return None, total_bytes
 
-    return (
-        _CandidateDirectory(
-            mtime=mtime,
-            mtime_ns=mtime_ns,
-            name=name,
-            path=container_path,
-            prefix=prefix,
-            data_digests=frozenset(data_digests),
-            reader_digests=frozenset(reader_digests),
-            admissions=tuple(admissions),
-            referenced_names=frozenset(ref_names),
-            referenced_digests=frozenset(ref_digests),
-            byte_size=total_bytes,
-        ),
-        total_bytes,
-    )
+    return _CandidateDirectory(
+        mtime=mtime, mtime_ns=mtime_ns, name=name, path=container_path, prefix=prefix,
+        data_digests=frozenset(data_digests), reader_digests=frozenset(reader_digests),
+        admissions=tuple(admissions), referenced_names=frozenset(ref_names),
+        referenced_digests=frozenset(ref_digests), byte_size=total_bytes,
+    ), total_bytes
 
 
 def _inspect_session_child_dir(
-    child_path: Path,
-    *,
-    name: str,
-    prefix: str,
-    mtime: float,
-    mtime_ns: int,
-    uid: int | None,
-    abs_session: Path,
-    resolved_session: Path,
-    max_inspect_bytes: int,
-    read_json: _JsonObjectReader,
+    child_path: Path, *, name: str, prefix: str, mtime: float, mtime_ns: int,
+    uid: int | None, abs_session: Path, resolved_session: Path,
+    max_inspect_bytes: int, read_json: _JsonObjectReader,
 ) -> tuple[_CandidateDirectory | None, int]:
     if prefix == "context-":
         measured = _measure_candidate_dir(child_path, uid=uid)
@@ -372,31 +352,17 @@ def _inspect_session_child_dir(
         if dir_bytes > max_inspect_bytes:
             return None, dir_bytes
         owned = _inspect_owned_capture_dir(
-            child_path,
-            name=name,
-            prefix=prefix,
-            mtime=mtime,
-            mtime_ns=mtime_ns,
-            uid=uid,
-            abs_root=abs_session,
-            resolved_root=resolved_session,
-            measured=(entries, dir_bytes),
-            read_json=read_json,
+            child_path, name=name, prefix=prefix, mtime=mtime, mtime_ns=mtime_ns,
+            uid=uid, abs_root=abs_session, resolved_root=resolved_session,
+            measured=(entries, dir_bytes), read_json=read_json,
         )
         return owned, dir_bytes
 
     if prefix == "readiness-":
         return _inspect_decision_leaf_dir(
-            child_path,
-            container_path=child_path,
-            name=name,
-            prefix=prefix,
-            mtime=mtime,
-            mtime_ns=mtime_ns,
-            uid=uid,
-            abs_session=abs_session,
-            resolved_session=resolved_session,
-            max_inspect_bytes=max_inspect_bytes,
+            child_path, container_path=child_path, name=name, prefix=prefix,
+            mtime=mtime, mtime_ns=mtime_ns, uid=uid, abs_session=abs_session,
+            resolved_session=resolved_session, max_inspect_bytes=max_inspect_bytes,
             read_json=read_json,
         )
 
@@ -412,22 +378,9 @@ def _inspect_session_child_dir(
         except OSError:
             return None, 0
         if not sub_entries:
-            return (
-                _CandidateDirectory(
-                    mtime=mtime,
-                    mtime_ns=mtime_ns,
-                    name=name,
-                    path=child_path,
-                    prefix=prefix,
-                    data_digests=frozenset(),
-                    reader_digests=frozenset(),
-                    admissions=(),
-                    referenced_names=frozenset(),
-                    referenced_digests=frozenset(),
-                    byte_size=0,
-                ),
-                0,
-            )
+            return _empty_candidate_dir(
+                mtime=mtime, mtime_ns=mtime_ns, name=name, path=child_path, prefix=prefix,
+            ), 0
         only = sub_entries[0]
         try:
             if only.name != "ready" or only.is_symlink():
@@ -435,23 +388,12 @@ def _inspect_session_child_dir(
             r_stat = only.stat(follow_symlinks=False)
         except OSError:
             return None, 0
-        if (
-            stat.S_ISLNK(r_stat.st_mode)
-            or not stat.S_ISDIR(r_stat.st_mode)
-            or (uid is not None and r_stat.st_uid != uid)
-        ):
+        if stat.S_ISLNK(r_stat.st_mode) or not stat.S_ISDIR(r_stat.st_mode) or (uid is not None and r_stat.st_uid != uid):
             return None, 0
         return _inspect_decision_leaf_dir(
-            Path(only.path),
-            container_path=child_path,
-            name=name,
-            prefix=prefix,
-            mtime=mtime,
-            mtime_ns=mtime_ns,
-            uid=uid,
-            abs_session=abs_session,
-            resolved_session=resolved_session,
-            max_inspect_bytes=max_inspect_bytes,
+            Path(only.path), container_path=child_path, name=name, prefix=prefix,
+            mtime=mtime, mtime_ns=mtime_ns, uid=uid, abs_session=abs_session,
+            resolved_session=resolved_session, max_inspect_bytes=max_inspect_bytes,
             read_json=read_json,
         )
 
@@ -499,6 +441,124 @@ def _session_child_witness(
     return _dir_witness(mtime_ns, measured_entries, total_bytes, max_file_mtime_ns)
 
 
+@dataclass(frozen=True, slots=True)
+class _PrecollectedContinuity:
+    active_refs: frozenset[str]
+    active_digests: frozenset[str]
+    per_session_refs: Mapping[Path, tuple[frozenset[str], frozenset[str]]]
+
+
+def collect_sweep_continuity_state(
+    non_ephemeral_dirs: list[Path],
+    *,
+    uid: int | None,
+    abs_root: Path,
+    resolved_root: Path,
+    max_scan_bytes: int,
+    read_json: _JsonObjectReader = _read_regular_json_object,
+) -> tuple[_PrecollectedContinuity, int] | None:
+    """Read active continuity JSONs once under byte budget for both top-level and session sweeps."""
+    per_session_mut: dict[Path, tuple[set[str], set[str]]] = {}
+
+    def _on_dir_json(subdir: Path, parsed: dict[str, object]) -> None:
+        if BARE_SHA256_PATTERN.fullmatch(subdir.name) is None:
+            return
+        abs_sess, res_sess = _resolved_variants(subdir)
+        c_names, c_digests = _extract_session_child_names_from_json(
+            parsed, abs_session=abs_sess, resolved_session=res_sess
+        )
+        prev = per_session_mut.get(subdir)
+        if prev is None:
+            per_session_mut[subdir] = (c_names, c_digests)
+        else:
+            prev[0].update(c_names)
+            prev[1].update(c_digests)
+
+    cont = _collect_active_continuity_references(
+        non_ephemeral_dirs, uid=uid, abs_root=abs_root, resolved_root=resolved_root,
+        max_scan_bytes=max_scan_bytes, read_json=read_json, on_dir_json=_on_dir_json,
+    )
+    if cont is None:
+        return None
+    active_refs, active_digests, bytes_used = cont
+    frozen = {k: (frozenset(v[0]), frozenset(v[1])) for k, v in per_session_mut.items()}
+    return _PrecollectedContinuity(frozenset(active_refs), frozenset(active_digests), frozen), bytes_used
+
+
+def _scan_surviving_sibling_tree_for_needles(
+    surviving_paths: list[Path],
+    *,
+    candidate_names: set[str],
+    already_protected: set[str],
+    uid: int | None,
+    budget_remaining: int,
+) -> tuple[bool, set[str], int]:
+    """Stream regular files under surviving session siblings within refscan byte budget."""
+    pending_names = sorted(candidate_names - already_protected)
+    if not pending_names or not surviving_paths:
+        return True, set(), 0
+    if budget_remaining < 0:
+        return False, set(), 0
+
+    matched_bytes: set[bytes] = set()
+    bytes_used = 0
+    pending_bytes = tuple(name.encode("utf-8") for name in pending_names)
+
+    for spath in surviving_paths:
+        active_needles = tuple(n for n in pending_bytes if n not in matched_bytes)
+        if not active_needles:
+            break
+        dir_stack: list[tuple[Path, int]] = [(spath, 0)]
+        while dir_stack:
+            curr_dir, depth = dir_stack.pop()
+            if depth > 8:
+                return False, set(), bytes_used
+            try:
+                with os.scandir(curr_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return False, set(), bytes_used
+            subdirs: list[tuple[Path, int]] = []
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return False, set(), bytes_used
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if uid is not None and est.st_uid != uid:
+                    return False, set(), bytes_used
+                if stat.S_ISDIR(est.st_mode):
+                    subdirs.append((Path(entry.path), depth + 1))
+                    continue
+                if not stat.S_ISREG(est.st_mode):
+                    return False, set(), bytes_used
+                if est.st_size <= 0:
+                    continue
+                if est.st_size > _MAX_CAPTURE_JSON_BYTES:
+                    return False, set(), bytes_used
+                active_needles = tuple(n for n in active_needles if n not in matched_bytes)
+                if not active_needles:
+                    subdirs.clear()
+                    dir_stack.clear()
+                    break
+                overlap = max(_REF_SCAN_OVERLAP_MIN_BYTES, max(len(n) for n in active_needles) - 1)
+                status, used = _scan_file_for_needle_matches(
+                    Path(entry.path), needles=active_needles, overlap=overlap, uid=uid,
+                    expected_size=est.st_size, budget_remaining=budget_remaining - bytes_used,
+                    matched_out=matched_bytes,
+                )
+                bytes_used += used
+                if status in ("budget_exceeded", "unreadable", "not_capture") or bytes_used > budget_remaining:
+                    return False, set(), bytes_used
+            for sub in reversed(subdirs):
+                dir_stack.append(sub)
+
+    return True, {b.decode("utf-8") for b in matched_bytes}, bytes_used
+
+
 def _prune_single_session_dir(
     session_dir: Path,
     *,
@@ -509,39 +569,19 @@ def _prune_single_session_dir(
     keep_recent_per_prefix: int,
     max_delete_remaining: int,
     max_inspect_bytes_remaining: int,
+    max_ref_scan_bytes_remaining: int,
     settlement_cache: dict[tuple[str, str, str, str], bool],
     protected_cache: dict[str, _ProtectedWitnessEntry],
     read_json: _JsonObjectReader,
-) -> tuple[int, int, int, int]:
+    precollected_continuity: tuple[frozenset[str], frozenset[str]] | None = None,
+) -> tuple[int, int, int, int, int]:
     """Prune expired, unreferenced ``context-*`` / ``prepared-*`` / ``readiness-*`` in one session."""
-    if max_delete_remaining <= 0 or max_inspect_bytes_remaining <= 0:
-        return 0, 0, 0, 0
-    abs_session, resolved_session = _resolved_variants(session_dir)
-    protected_names: set[str] = set()
-    active_digests: set[str] = set()
-    for fn in _CONTINUITY_FILENAMES:
-        cpath = session_dir / fn
-        try:
-            cst = os.lstat(cpath)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return 0, 0, 0, 0
-        if (
-            stat.S_ISLNK(cst.st_mode)
-            or not stat.S_ISREG(cst.st_mode)
-            or (uid is not None and cst.st_uid != uid)
-        ):
-            return 0, 0, 0, 0
-        loaded = read_json(cpath, uid=uid)
-        if loaded is None:
-            return 0, 0, 0, 0
-        parsed, _ = loaded
-        f_names, f_digests = _extract_session_child_names_from_json(
-            parsed, abs_session=abs_session, resolved_session=resolved_session
-        )
-        protected_names.update(f_names)
-        active_digests.update(f_digests)
+    if (
+        max_delete_remaining <= 0
+        or max_inspect_bytes_remaining <= 0
+        or max_ref_scan_bytes_remaining < 0
+    ):
+        return 0, 0, 0, 0, 0
 
     by_prefix: dict[str, list[tuple[float, int, str, Path]]] = {
         p: [] for p in SESSION_EPHEMERAL_PREFIXES
@@ -564,16 +604,68 @@ def _prune_single_session_dir(
                     continue
                 by_prefix[pfx].append((est.st_mtime, est.st_mtime_ns, entry.name, Path(entry.path)))
     except OSError:
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
 
+    total_ephemeral = sum(len(rows) for rows in by_prefix.values())
     keep_floor = min(keep_recent_per_prefix, DEFAULT_KEEP_RECENT_PER_SESSION_PREFIX)
     cutoff = current_now - min_age_seconds
+    sess_prefix = f"{session_dir.name}/"
+    has_any_aged_excess = any(
+        len(rows) > keep_floor and any(r[0] <= cutoff for r in rows)
+        for rows in by_prefix.values()
+    )
+    if not has_any_aged_excess:
+        for k in [k for k in protected_cache if k.startswith(sess_prefix)]:
+            protected_cache.pop(k, None)
+        return total_ephemeral, 0, 0, 0, 0
+
+    abs_session, resolved_session = _resolved_variants(session_dir)
+    ref_scan_used = 0
+    if precollected_continuity is not None:
+        protected_names: set[str] = set(precollected_continuity[0])
+        active_digests: set[str] = set(precollected_continuity[1])
+    else:
+        protected_names = set()
+        active_digests = set()
+        for fn in _CONTINUITY_FILENAMES:
+            cpath = session_dir / fn
+            try:
+                cst = os.lstat(cpath)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return 0, 0, 0, 0, ref_scan_used
+            if (
+                stat.S_ISLNK(cst.st_mode)
+                or not stat.S_ISREG(cst.st_mode)
+                or (uid is not None and cst.st_uid != uid)
+                or cst.st_size <= 0
+                or cst.st_size > _MAX_CAPTURE_JSON_BYTES
+            ):
+                return 0, 0, 0, 0, ref_scan_used
+            if ref_scan_used + cst.st_size > max_ref_scan_bytes_remaining:
+                return total_ephemeral, 0, 0, 0, ref_scan_used
+            loaded = read_json(
+                cpath,
+                uid=uid,
+                max_bytes=min(
+                    _MAX_CAPTURE_JSON_BYTES, max_ref_scan_bytes_remaining - ref_scan_used
+                ),
+            )
+            if loaded is None:
+                return 0, 0, 0, 0, ref_scan_used
+            parsed, raw = loaded
+            ref_scan_used += len(raw)
+            f_names, f_digests = _extract_session_child_names_from_json(
+                parsed, abs_session=abs_session, resolved_session=resolved_session
+            )
+            protected_names.update(f_names)
+            active_digests.update(f_digests)
+
     aged: list[tuple[float, int, str, Path, str]] = []
     surviving_paths: list[Path] = []
-    total_ephemeral = 0
     for pfx in SESSION_EPHEMERAL_PREFIXES:
         rows = by_prefix[pfx]
-        total_ephemeral += len(rows)
         unprot = [r for r in rows if r[2] not in protected_names]
         surviving_paths.extend(r[3] for r in rows if r[2] in protected_names)
         unprot.sort(key=lambda r: (r[0], r[2]))
@@ -588,14 +680,13 @@ def _prune_single_session_dir(
                 surviving_paths.append(r[3])
         surviving_paths.extend(r[3] for r in unprot[excess:])
 
-    sess_prefix = f"{session_dir.name}/"
     aged_names = {r[2] for r in aged}
     for k in [k for k in protected_cache if k.startswith(sess_prefix)]:
         if k[len(sess_prefix) :] not in aged_names:
             protected_cache.pop(k, None)
 
     if not aged:
-        return total_ephemeral, 0, 0, 0
+        return total_ephemeral, 0, 0, 0, ref_scan_used
     aged.sort(key=lambda r: (r[0], r[2]))
 
     inspected_bytes = 0
@@ -653,47 +744,41 @@ def _prune_single_session_dir(
         candidates.append(owned)
 
     if not candidates:
-        return total_ephemeral, 0, 0, inspected_bytes
+        return total_ephemeral, 0, 0, inspected_bytes, ref_scan_used
 
-    # Protect any candidate referenced anywhere in surviving intra-session siblings.
-    target_names = {c.name for c in candidates}
-    pfx_groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
-    for spfx_str in SESSION_EPHEMERAL_PREFIXES:
-        sub = frozenset(n.encode("utf-8") for n in target_names if n.startswith(spfx_str))
-        if sub:
-            pfx_groups.append((spfx_str.encode("utf-8"), tuple(sorted({len(x) for x in sub})), sub))
-    for spath in surviving_paths:
-        if not pfx_groups:
-            break
-        try:
-            for root_dir, _, files in os.walk(spath, followlinks=False):
-                for fname in files:
-                    fpath = Path(root_dir) / fname
-                    if fpath.is_symlink():
-                        continue
-                    raw = fpath.read_bytes()
-                    for pfx_b, lens, sub in pfx_groups:
-                        pos = raw.find(pfx_b)
-                        while pos != -1:
-                            for length in lens:
-                                hit = raw[pos : pos + length]
-                                if hit in sub:
-                                    protected_names.add(hit.decode("utf-8"))
-                            pos = raw.find(pfx_b, pos + len(pfx_b))
-        except OSError:
-            return total_ephemeral, 0, 0, inspected_bytes
+    # Stream surviving intra-session siblings in bounded chunks charged to shared refscan budget;
+    # fail closed (preserving candidates) if budget is exhausted or any sibling is unreadable.
+    scan_ok, sibling_refs, sibling_scan_bytes = _scan_surviving_sibling_tree_for_needles(
+        surviving_paths,
+        candidate_names={c.name for c in candidates},
+        already_protected=protected_names,
+        uid=uid,
+        budget_remaining=max_ref_scan_bytes_remaining - ref_scan_used,
+    )
+    ref_scan_used += sibling_scan_bytes
+    if not scan_ok:
+        return total_ephemeral, 0, 0, inspected_bytes, ref_scan_used
+    protected_names.update(sibling_refs)
 
+    protected_digests = set(active_digests)
+    for cand in candidates:
+        if cand.name in protected_names:
+            protected_digests.update(cand.referenced_digests)
     while True:
-        newly_ref = {
-            ref
-            for cand in candidates
-            if cand.name in protected_names
-            for ref in cand.referenced_names
-            if ref not in protected_names
-        }
+        newly_ref: set[str] = set()
+        for cand in candidates:
+            if cand.name in protected_names:
+                for ref in cand.referenced_names:
+                    if ref not in protected_names:
+                        newly_ref.add(ref)
+            elif (cand.data_digests | cand.reader_digests) & protected_digests:
+                newly_ref.add(cand.name)
         if not newly_ref:
             break
         protected_names.update(newly_ref)
+        for cand in candidates:
+            if cand.name in newly_ref:
+                protected_digests.update(cand.referenced_digests)
 
     deleted = 0
     failed = 0
@@ -712,7 +797,7 @@ def _prune_single_session_dir(
             continue
         except OSError:
             failed += 1
-    return total_ephemeral, deleted, failed, inspected_bytes
+    return total_ephemeral, deleted, failed, inspected_bytes, ref_scan_used
 
 
 def prune_session_and_auxiliary_captures(
@@ -726,15 +811,22 @@ def prune_session_and_auxiliary_captures(
     keep_recent_per_prefix: int,
     max_delete_remaining: int,
     max_inspect_bytes_remaining: int,
-    active_digests: set[str],
+    max_ref_scan_bytes_remaining: int,
+    caller_protected_names: frozenset[str] = frozenset(),
+    precollected_continuity: _PrecollectedContinuity | None = None,
     settlement_cache: dict[tuple[str, str, str, str], bool],
     read_json: _JsonObjectReader = _read_regular_json_object,
 ) -> tuple[int, int, int]:
-    """Prune nested session ephemeral dirs and ``manager-context-*`` captures within remaining budget."""
-    if max_delete_remaining <= 0 or max_inspect_bytes_remaining <= 0:
+    """Prune nested session ephemeral dirs and ``manager-context-*`` captures within remaining budgets."""
+    if (
+        max_delete_remaining <= 0
+        or max_inspect_bytes_remaining <= 0
+        or max_ref_scan_bytes_remaining <= 0
+    ):
         return 0, 0, 0
     del_rem = max_delete_remaining
     bytes_rem = max_inspect_bytes_remaining
+    ref_scan_rem = max_ref_scan_bytes_remaining
     total_scanned = 0
     total_deleted = 0
     total_failed = 0
@@ -742,6 +834,7 @@ def prune_session_and_auxiliary_captures(
 
     abs_root, resolved_root = _resolved_variants(root)
     manager_dirs: list[tuple[float, int, str, Path]] = []
+    session_dirs: list[Path] = []
 
     for directory in non_ephemeral_dirs:
         dname = directory.name
@@ -750,77 +843,106 @@ def prune_session_and_auxiliary_captures(
                 dst = os.lstat(directory)
             except OSError:
                 continue
-            if not stat.S_ISLNK(dst.st_mode) and stat.S_ISDIR(dst.st_mode):
+            if (
+                not stat.S_ISLNK(dst.st_mode)
+                and stat.S_ISDIR(dst.st_mode)
+                and (uid is None or dst.st_uid == uid)
+            ):
                 manager_dirs.append((dst.st_mtime, dst.st_mtime_ns, dname, directory))
             continue
+        if _is_verified_native_session_dir(directory, uid=uid):
+            session_dirs.append(directory)
 
-        if del_rem <= 0 or bytes_rem <= 0:
-            continue
-        if not _is_verified_native_session_dir(directory, uid=uid):
-            continue
-        scanned, deleted, failed, used_bytes = _prune_single_session_dir(
+    cutoff = current_now - min_age_seconds
+    unprot_manager = [r for r in manager_dirs if r[2] not in caller_protected_names]
+    unprot_manager.sort(key=lambda r: (r[0], r[2]))
+    manager_excess = len(unprot_manager) - keep_recent_per_prefix
+    has_aged_manager = manager_excess > 0 and any(
+        r[0] <= cutoff for r in unprot_manager[:manager_excess]
+    )
+
+    continuity_state = precollected_continuity
+    if continuity_state is None and has_aged_manager:
+        collected_cont = collect_sweep_continuity_state(
+            non_ephemeral_dirs,
+            uid=uid,
+            abs_root=abs_root,
+            resolved_root=resolved_root,
+            max_scan_bytes=ref_scan_rem,
+            read_json=read_json,
+        )
+        if collected_cont is None:
+            return 0, 0, 0
+        continuity_state, cont_bytes = collected_cont
+        ref_scan_rem -= cont_bytes
+
+    for directory in session_dirs:
+        if del_rem <= 0 or bytes_rem <= 0 or ref_scan_rem <= 0:
+            break
+        sess_pre = (
+            continuity_state.per_session_refs.get(
+                directory, (frozenset(), frozenset())
+            )
+            if continuity_state is not None
+            else None
+        )
+        scanned, deleted, failed, used_bytes, used_ref_bytes = _prune_single_session_dir(
             directory, runtime_root=runtime_root, uid=uid, current_now=current_now,
             min_age_seconds=min_age_seconds, keep_recent_per_prefix=keep_recent_per_prefix,
             max_delete_remaining=del_rem, max_inspect_bytes_remaining=bytes_rem,
+            max_ref_scan_bytes_remaining=ref_scan_rem,
             settlement_cache=settlement_cache, protected_cache=protected_cache,
-            read_json=read_json,
+            read_json=read_json, precollected_continuity=sess_pre,
         )
         total_scanned += scanned
         total_deleted += deleted
         total_failed += failed
         del_rem -= deleted
         bytes_rem -= used_bytes
+        ref_scan_rem -= used_ref_bytes
 
     save_protected_witness_cache(root, uid=uid, entries=protected_cache)
 
-    if manager_dirs and del_rem > 0 and bytes_rem > 0:
-        manager_dirs.sort(key=lambda r: (r[0], r[2]))
+    if manager_dirs:
         total_scanned += len(manager_dirs)
-        excess = len(manager_dirs) - keep_recent_per_prefix
-        cutoff = current_now - min_age_seconds
-        if excess > 0:
-            for mtime, mtime_ns, mname, mpath in manager_dirs[:excess]:
-                if del_rem <= 0 or bytes_rem <= 0:
-                    break
-                if mtime > cutoff:
-                    continue
-                measured = _measure_candidate_dir(mpath, uid=uid)
-                if measured is None:
-                    continue
-                entries, mbytes, _ = measured
-                if mbytes > bytes_rem:
-                    continue
-                bytes_rem -= mbytes
-                owned = _inspect_owned_capture_dir(
-                    mpath,
-                    name=mname,
-                    prefix="context-",
-                    mtime=mtime,
-                    mtime_ns=mtime_ns,
-                    uid=uid,
-                    abs_root=abs_root,
-                    resolved_root=resolved_root,
-                    measured=(entries, mbytes),
-                    read_json=read_json,
+    if has_aged_manager and del_rem > 0 and bytes_rem > 0 and continuity_state is not None:
+        active_digests = set(continuity_state.active_digests)
+        active_refs = continuity_state.active_refs
+        for mtime, mtime_ns, mname, mpath in unprot_manager[:manager_excess]:
+            if del_rem <= 0 or bytes_rem <= 0:
+                break
+            if mtime > cutoff or mname in active_refs:
+                continue
+            measured = _measure_candidate_dir(mpath, uid=uid)
+            if measured is None:
+                continue
+            entries, mbytes, _ = measured
+            if mbytes > bytes_rem:
+                continue
+            bytes_rem -= mbytes
+            owned = _inspect_owned_capture_dir(
+                mpath, name=mname, prefix="context-", mtime=mtime, mtime_ns=mtime_ns,
+                uid=uid, abs_root=abs_root, resolved_root=resolved_root,
+                measured=(entries, mbytes), read_json=read_json,
+            )
+            if owned is None:
+                continue
+            if (
+                bool(owned.data_digests & active_digests)
+                or bool(owned.reader_digests & active_digests)
+                or _candidate_has_unsettled_admission(
+                    owned, runtime_root=runtime_root, settlement_cache=settlement_cache
                 )
-                if owned is None:
-                    continue
-                if (
-                    bool(owned.data_digests & active_digests)
-                    or bool(owned.reader_digests & active_digests)
-                    or _candidate_has_unsettled_admission(
-                        owned, runtime_root=runtime_root, settlement_cache=settlement_cache
-                    )
-                ):
-                    continue
-                try:
-                    shutil.rmtree(mpath)
-                    total_deleted += 1
-                    del_rem -= 1
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    total_failed += 1
+            ):
+                continue
+            try:
+                shutil.rmtree(mpath)
+                total_deleted += 1
+                del_rem -= 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                total_failed += 1
 
     return total_scanned, total_deleted, total_failed
 
@@ -837,42 +959,32 @@ def run_auxiliary_prune_after_top_sweep(
     deleted_so_far: int,
     effective_max_delete: int,
     effective_max_inspect_bytes: int,
-    effective_max_ref_scan_bytes: int,
+    ref_scan_bytes_remaining: int,
+    caller_protected_names: frozenset[str] = frozenset(),
+    precollected_continuity: _PrecollectedContinuity | None = None,
+    read_json: _JsonObjectReader = _read_regular_json_object,
 ) -> tuple[int, int, int]:
     if (
         not non_ephemeral_dirs
         or deleted_so_far >= effective_max_delete
         or effective_max_inspect_bytes <= 0
-        or effective_max_ref_scan_bytes <= 0
+        or ref_scan_bytes_remaining <= 0
     ):
         return 0, 0, 0
     from .context_delivery_retention_checkpoint import _load_refscan_checkpoint
-    from .context_delivery_retention_scan import _collect_active_continuity_references
 
-    _, ckpt_fail_closed = _load_refscan_checkpoint(root, uid=uid)
-    if ckpt_fail_closed:
-        return 0, 0, 0
-    abs_root, resolved_root = _resolved_variants(root)
-    cont = _collect_active_continuity_references(
-        non_ephemeral_dirs,
-        uid=uid,
-        abs_root=abs_root,
-        resolved_root=resolved_root,
-        max_scan_bytes=effective_max_ref_scan_bytes,
-    )
-    if cont is None:
-        return 0, 0, 0
-    _, aux_digests, _ = cont
+    if precollected_continuity is None:
+        ckpt, ckpt_fail_closed = _load_refscan_checkpoint(root, uid=uid, read_json=read_json)
+        if ckpt_fail_closed or ckpt is not None:
+            return 0, 0, 0
     return prune_session_and_auxiliary_captures(
-        non_ephemeral_dirs,
-        root=root,
-        runtime_root=runtime_root,
-        uid=uid,
-        current_now=current_now,
-        min_age_seconds=min_age_seconds,
+        non_ephemeral_dirs, root=root, runtime_root=runtime_root, uid=uid,
+        current_now=current_now, min_age_seconds=min_age_seconds,
         keep_recent_per_prefix=keep_recent_per_prefix,
         max_delete_remaining=effective_max_delete - deleted_so_far,
         max_inspect_bytes_remaining=max(1024 * 1024, effective_max_inspect_bytes // 2),
-        active_digests=aux_digests,
-        settlement_cache={},
+        max_ref_scan_bytes_remaining=ref_scan_bytes_remaining,
+        caller_protected_names=caller_protected_names,
+        precollected_continuity=precollected_continuity,
+        settlement_cache={}, read_json=read_json,
     )

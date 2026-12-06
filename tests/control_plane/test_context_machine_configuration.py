@@ -109,7 +109,7 @@ def test_rejected_context_snapshot_uses_private_generic_transport_without_native
         other = capture_context_recovery({**value, "current": {"goal": "Changed scope"}}, runtime_root=runtime)
         assert other["path"] != result["path"] and other["sha256"] != result["sha256"]
         assert read_context_capture_file(result["path"], result["sha256"], private=True)[2] == value
-        assert sorted(p.name for p in root.iterdir()) == sorted([path.parent.name, Path(other["path"]).parent.name])
+        assert sorted(p.name for p in root.iterdir() if p.name != ".retention-sweep") == sorted([path.parent.name, Path(other["path"]).parent.name])
 
 def configure(registry, runtime, root, mode, *, delta=None, via_subprocess=False):
     config = root / "context-setting.json"

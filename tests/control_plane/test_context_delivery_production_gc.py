@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Any
 
 import pytest
 
@@ -575,3 +576,217 @@ def test_session_level_hol_starvation_cured_via_witness_cache(tmp_path: Path) ->
     for rdir in expired_rdy:
         assert not rdir.exists()
     assert kept_rdy.is_dir()
+
+
+def test_session_sibling_refscan_respects_budget_and_streams_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Automatic sweeps charge sibling scans to the shared refscan budget without Path.read_bytes()."""
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(mode=0o700)
+    root = runtime_root / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = 70_000_000.0
+    very_old = now - 300_000.0
+
+    session_name = sha256(b"session-budget-1").hexdigest()
+    sdir = root / session_name
+    sdir.mkdir(mode=0o700)
+    _write_json(sdir / "session.json", {"session_id": "sess-budget"}, mtime=now)
+
+    exp_unref = _make_small_settled_capture(sdir, "context-exp-unref", mtime=very_old)
+    exp_boundary = _make_small_settled_capture(sdir, "context-exp-bndry", mtime=very_old + 1)
+
+    # Retained >2 MiB (~2,097,166B) payload whose reference to `context-exp-bndry` straddles byte 65,536.
+    kept_huge = sdir / "context-kept-huge"
+    kept_huge.mkdir(mode=0o700)
+    huge_target = kept_huge / "projection.json"
+    prefix_json = '{"ok":true,"lead":"'
+    lead_fill = "a" * (65_536 - len(prefix_json) - 7)  # needle straddles the 65,536-byte chunk split!
+    needle_token = exp_boundary.name
+    tail_fill = "z" * (2_097_166 - len(prefix_json) - len(lead_fill) - len(needle_token) - 2)
+    huge_raw = (prefix_json + lead_fill + needle_token + tail_fill + '"}').encode("utf-8")
+    assert len(huge_raw) >= 2_097_166
+    # Confirm the needle actually crosses offset 65,536!
+    needle_pos = huge_raw.find(needle_token.encode("utf-8"))
+    assert needle_pos < 65_536 < needle_pos + len(needle_token)
+    huge_target.write_bytes(huge_raw)
+    os.utime(huge_target, (now - 5.0, now - 5.0))
+    _write_json(
+        kept_huge / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(huge_target),
+            "sha256": sha256(huge_raw).hexdigest(),
+        },
+        mtime=now - 5.0,
+    )
+    os.utime(kept_huge, (now - 5.0, now - 5.0))
+
+    # Block any Path.read_bytes() inside `root` and track actual fd read chunk sizes & totals.
+    real_read_bytes = Path.read_bytes
+
+    def forbid_root_read_bytes(self: Path) -> bytes:
+        if str(self).startswith(str(root)):
+            raise AssertionError(f"Unbounded Path.read_bytes() called on {self}")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", forbid_root_read_bytes)
+
+    read_chunks: list[tuple[str, int]] = []
+    real_fdopen = os.fdopen
+
+    class _TrackingStream:
+        def __init__(self, inner: Any, label: str) -> None:
+            self._inner = inner
+            self._label = label
+
+        def read(self, size: int = -1) -> bytes:
+            data: bytes = self._inner.read(size)
+            if data:
+                read_chunks.append((self._label, len(data)))
+            return data
+
+        def fileno(self) -> int:
+            return int(self._inner.fileno())
+
+        def __enter__(self) -> _TrackingStream:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> object:
+            return self._inner.__exit__(*exc)
+
+    real_os_open = os.open
+    fd_labels: dict[int, str] = {}
+
+    def tracking_open(
+        path: str | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_os_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is None:
+            p_str = os.fspath(path)
+            if p_str.startswith(str(root)):
+                fd_labels[fd] = p_str
+        return fd
+
+    def tracking_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        label = fd_labels.pop(fd, None)
+        if label is not None and mode == "rb":
+            return _TrackingStream(stream, label)
+        return stream
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "fdopen", tracking_fdopen)
+
+    # 1. Under a 65,536-byte refscan budget, automatic prune reads 0 bytes of the 2 MiB payload
+    # and preserves BOTH expired candidates (fail-closed).
+    res_tight = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=65_536,
+        min_sweep_interval_seconds=0.0,
+        now=now,
+    )
+    assert res_tight.swept is True
+    assert res_tight.deleted == 0
+    assert exp_unref.is_dir()
+    assert exp_boundary.is_dir()
+    assert not any(str(huge_target) == lbl for lbl, _ in read_chunks)
+    assert sum(sz for _, sz in read_chunks) <= 65_536
+
+    # 2. Automatic production entrypoint (`capture_context_recovery`) with env budget=65,536
+    # also obeys the 64 KiB refscan ceiling and preserves expired session candidates.
+    read_chunks.clear()
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_MAX_REF_SCAN_BYTES", "65536")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_KEEP_RECENT", "1")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_SWEEP_INTERVAL_SECONDS", "0")
+    out = capture_context_recovery({"ok": True, "probe": "auto"}, runtime_root=runtime_root)
+    assert Path(str(out["path"])).is_file()
+    assert exp_unref.is_dir()
+    assert exp_boundary.is_dir()
+    assert not any(str(huge_target) == lbl for lbl, _ in read_chunks)
+    assert sum(sz for _, sz in read_chunks) <= 65_536
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY_MAX_REF_SCAN_BYTES")
+
+    # 3. Cumulative budget across top-level + session sweeps: top-level refscan spending ~50 KiB
+    # of a 65,536-byte budget leaves <16 KiB for session siblings, failing closed on a 24 KiB sibling!
+    top_exp = _make_small_settled_capture(root, "context-top-exp", mtime=very_old)
+    top_kept = _make_small_settled_capture(root, "context-top-kept", mtime=now - 2.0)
+    top_kept_proj = top_kept / "projection.json"
+    top_kept_dig = _write_json(
+        top_kept_proj,
+        {"ok": True, "goals": [], "pad": "t" * 50_000},
+        mtime=now - 2.0,
+    )
+    _write_json(
+        top_kept / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(top_kept_proj),
+            "sha256": top_kept_dig,
+        },
+        mtime=now - 2.0,
+    )
+    os.utime(top_kept, (now - 2.0, now - 2.0))
+
+    sdir2 = root / sha256(b"session-budget-2").hexdigest()
+    sdir2.mkdir(mode=0o700)
+    _write_json(sdir2 / "session.json", {"session_id": "sess-budget-2"}, mtime=now)
+    exp_s2 = _make_small_settled_capture(sdir2, "context-s2-exp", mtime=very_old)
+    kept_s2 = _make_small_settled_capture(sdir2, "context-s2-kept", mtime=now - 2.0)
+    s2_target = kept_s2 / "projection.json"
+    s2_dig = _write_json(s2_target, {"ok": True, "pad": "m" * 24_000}, mtime=now - 2.0)
+    _write_json(
+        kept_s2 / "projection.reader.json",
+        {
+            "schema_version": "context_capture_read_reference_v1",
+            "path": str(s2_target),
+            "sha256": s2_dig,
+        },
+        mtime=now - 2.0,
+    )
+    os.utime(kept_s2, (now - 2.0, now - 2.0))
+
+    read_chunks.clear()
+    res_shared = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=65_536,
+        min_sweep_interval_seconds=0.0,
+        now=time.time() + 10.0,
+    )
+    assert res_shared.swept is True
+    assert not top_exp.exists()  # Top-level used ~50 KiB <= 64 KiB and deleted top_exp
+    assert exp_s2.is_dir()  # Session 2 had <16 KiB remaining (< 24 KiB sibling), so preserved!
+
+    # 4. With sufficient refscan budget (4 MiB), streaming scans the >2 MiB payload in <=64 KiB chunks,
+    # protects the chunk-boundary-referenced sibling `exp_boundary`, and deletes `exp_unref` + `exp_s2`!
+    read_chunks.clear()
+    res_ample = maybe_prune_context_delivery_root(
+        root,
+        runtime_root=runtime_root,
+        min_age_seconds=86400.0,
+        keep_recent_per_prefix=1,
+        max_ref_scan_bytes_per_sweep=4 * 1024 * 1024,
+        min_sweep_interval_seconds=0.0,
+        now=time.time() + 20.0,
+    )
+    assert res_ample.swept is True
+    assert not exp_unref.exists()
+    assert not exp_s2.exists()
+    assert exp_boundary.is_dir()
+    assert kept_huge.is_dir()
+    huge_chunks = [sz for lbl, sz in read_chunks if lbl == str(huge_target)]
+    assert len(huge_chunks) >= 32
+    assert max(huge_chunks) <= 65_536
+    assert sum(huge_chunks) == len(huge_raw)
