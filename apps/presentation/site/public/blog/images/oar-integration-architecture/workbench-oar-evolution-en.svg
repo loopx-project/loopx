@@ -83,16 +83,16 @@
   </defs>
   <rect x="0" y="0" width="1440" height="690" class="bg" />
   <text x="24" y="34" class="title">Workbench OAR Integration: 3-Stage Evolution &amp; 9+7 Convergence</text>
-  <text x="24" y="57" class="subtitle">From #9854's 4-process 3-hop bridge to #10241's single multiplexed Node socket and #10242's 9-runtime parity</text>
+  <text x="24" y="57" class="subtitle">#9854 shipped the Python bridge. #10241 proposes a direct Node connection and #10242 builds on it.</text>
   <rect x="1130" y="17" width="286" height="28" rx="6" class="pill-muted" />
-  <text x="1273.0" y="35.5" text-anchor="middle" class="pill-muted-t">1 Multiplexed TCP · Core / Standalone</text>
+  <text x="1273.0" y="35.5" text-anchor="middle" class="pill-muted-t">Proposed · Direct Node client</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
-  <text x="24" y="95" class="sec-hdr">1. Connection Topology: Retired 3-Hop Bridge  →  Target Direct Dual-Mode Architecture</text>
+  <text x="24" y="95" class="sec-hdr">1. Managed Workbench on main and the proposed direct connection</text>
   <rect x="24" y="106" width="460" height="286" rx="10" class="panel" />
   <rect x="24" y="106" width="4" height="40" rx="2" fill="#DC2626" />
-  <text x="40" y="132" class="p-title">Stage 1: #9854 3-Hop Bridge (Retired)</text>
+  <text x="40" y="132" class="p-title">Stage 1 · #9854 Python bridge</text>
   <rect x="366" y="115" width="104" height="24" rx="5" class="tag-r" />
-  <text x="418.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">Cut in #10241</text>
+  <text x="418.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">On main</text>
   <line x1="24" y1="148" x2="484" y2="148" class="rule-soft" />
   <rect x="44" y="160" width="420" height="38" rx="8" class="box-n" />
   <text x="58" y="184" class="bt">Workbench Daemon (Node)</text>
@@ -105,12 +105,12 @@
   <rect x="44" y="280" width="420" height="38" rx="8" class="box-n" />
   <text x="58" y="304" class="bt">Session Host (Node) → Hop 3 → Agent</text>
   <rect x="44" y="332" width="420" height="44" rx="8" class="box-r" />
-  <text x="58" y="359" class="bt-r">Pain: 4 procs · 3 hops · orphan leaks · 35s close</text>
+  <text x="58" y="359" class="bt-r">One bridge process per managed OAR thread</text>
   <rect x="508" y="106" width="908" height="286" rx="10" class="panel" />
   <rect x="508" y="106" width="4" height="40" rx="2" fill="#4F46E5" />
   <text x="524" y="132" class="p-title">Stage 2/3: #10241 Direct Node Skeleton + #10242 Parity</text>
   <rect x="1324" y="115" width="78" height="24" rx="5" class="tag-i" />
-  <text x="1363.0" y="131" text-anchor="middle" class="tag-t-s" fill="#4338CA">Target</text>
+  <text x="1363.0" y="131" text-anchor="middle" class="tag-t-s" fill="#4338CA">Proposed</text>
   <line x1="508" y1="148" x2="1416" y2="148" class="rule-soft" />
   <rect x="528" y="168" width="240" height="124" rx="8" class="box-p" />
   <circle cx="550" cy="191" r="10" fill="#7C3AED" /><text x="550" y="195" text-anchor="middle" class="step-n">1</text>
@@ -135,10 +135,10 @@
   <text x="1074" y="298" class="bs">No Core env · local @botiverse/oar directly</text>
   <rect x="528" y="336" width="868" height="40" rx="8" class="box-n" />
   <text x="542" y="361" class="bt">0 Python procs · byte-identical SHA-256 fingerprint · onLateResult cleanup · parallel shutdown</text>
-  <text x="24" y="418" class="sec-hdr">2. Web UI Observation, 9+7 Agent Convergence &amp; Required PR Merge Order</text>
+  <text x="24" y="418" class="sec-hdr">2. Workbench capabilities, adapters and PR targets</text>
   <rect x="24" y="428" width="456" height="200" rx="10" class="panel" />
   <rect x="24" y="428" width="4" height="40" rx="2" fill="#7C3AED" />
-  <text x="40" y="454" class="p-title">Event Projection &amp; Web UI (#10242)</text>
+  <text x="40" y="454" class="p-title">Session status and proposed inventories</text>
   <rect x="360" y="437" width="106" height="24" rx="5" class="tag-p" />
   <text x="413.0" y="453" text-anchor="middle" class="tag-t-s" fill="#6D28D9">Daemon → Web</text>
   <line x1="24" y1="470" x2="480" y2="470" class="rule-soft" />
@@ -152,29 +152,29 @@
   <rect x="500" y="428" width="4" height="40" rx="2" fill="#0F766E" />
   <text x="516" y="454" class="p-title">9 + 7 Agent Convergence</text>
   <rect x="834" y="437" width="108" height="24" rx="5" class="tag-t" />
-  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">~65–70% Wired</text>
+  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">9 OAR / 7 native</text>
   <line x1="500" y1="470" x2="956" y2="470" class="rule-soft" />
   <rect x="516" y="482" width="424" height="62" rx="8" class="box-b" />
   <text x="530" y="509" class="bt-b">9 OAR: cursor · kimi · grok · opencode ...</text>
-  <text x="530" y="530" class="bs">Wired commands/skills/mcp · 3 quota · 1 fork</text>
+  <text x="530" y="530" class="bs">#10242 proposes commands, skills, MCP and quota</text>
   <rect x="516" y="554" width="424" height="60" rx="8" class="box-a" />
   <text x="530" y="581" class="bt-a">7 Native: dsh → claude → agy → pi → codex</text>
   <text x="530" y="602" class="bs">Migrate after approval/history · keep zcode/traex</text>
   <rect x="976" y="428" width="440" height="200" rx="10" class="panel" />
   <rect x="976" y="428" width="4" height="40" rx="2" fill="#4F46E5" />
-  <text x="992" y="454" class="p-title">Merge Order (Resolves 5-File Overlap)</text>
+  <text x="992" y="454" class="p-title">LoopX PR targets</text>
   <rect x="1308" y="437" width="94" height="24" rx="5" class="tag-i" />
-  <text x="1355.0" y="453" text-anchor="middle" class="tag-t-s" fill="#4338CA">Strict Order</text>
+  <text x="1355.0" y="453" text-anchor="middle" class="tag-t-s" fill="#4338CA">Dec 6, 2026</text>
   <line x1="976" y1="470" x2="1416" y2="470" class="rule-soft" />
   <rect x="992" y="482" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="501" r="10" fill="#4F46E5" /><text x="1012" y="505" text-anchor="middle" class="step-n">1</text>
-  <text x="1030" y="505.5" class="bt">#9854 gate → #10241 direct Node skeleton</text>
+  <circle cx="1012" cy="501" r="4" fill="#4F46E5" />
+  <text x="1030" y="505.5" class="bt">On main · #9854 shared host and bridge</text>
   <rect x="992" y="528" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="547" r="10" fill="#2563EB" /><text x="1012" y="551" text-anchor="middle" class="step-n">2</text>
-  <text x="1030" y="551.5" class="bt">#10244 Node 24 floor + Desktop sidecar</text>
+  <circle cx="1012" cy="547" r="4" fill="#2563EB" />
+  <text x="1030" y="551.5" class="bt">Target main · #10241, #10244, #10251</text>
   <rect x="992" y="574" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="593" r="10" fill="#0F766E" /><text x="1012" y="597" text-anchor="middle" class="step-n">3</text>
-  <text x="1030" y="597.5" class="bt">#10242 rebase parity → #10251 cut legacy</text>
+  <circle cx="1012" cy="593" r="4" fill="#0F766E" />
+  <text x="1030" y="597.5" class="bt">Target #10241 · #10242 Workbench capabilities</text>
   <rect x="24" y="642" width="1392" height="32" rx="7" class="foot-bar" />
-  <text x="720" y="662.5" text-anchor="middle" class="foot-t">Roadmap: Land direct skeleton (#10241) → rebase parity (#10242) → add SSE &amp; live controls → slim 7 native adapters</text>
+  <text x="720" y="662.5" text-anchor="middle" class="foot-t">#10242 extends the #10241 client. Future Workbench work includes SSE, live controls and native adapter migration.</text>
 </svg>
