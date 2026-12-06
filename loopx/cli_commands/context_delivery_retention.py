@@ -1,6 +1,7 @@
 """Bounded opportunistic retention pruning for ephemeral context-delivery directories."""
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -12,7 +13,6 @@ import stat
 import sys
 import threading
 import time
-from typing import Iterator
 
 from .context_delivery_retention_scan import (
     CONTEXT_DELIVERY_EPHEMERAL_PREFIXES as CONTEXT_DELIVERY_EPHEMERAL_PREFIXES,
@@ -866,6 +866,51 @@ def _run_prune_sweep(
         return ContextDeliveryPruneResult(
             swept=True, skipped_reason=None, scanned=scanned, deleted=deleted, failed=failed
         )
+
+
+def protected_context_delivery_names(
+    root: Path,
+    *sources: object,
+) -> frozenset[str]:
+    """Derive top-level capture entry names under ``root`` from verified inputs."""
+    abs_root, resolved_root = _resolved_variants(root)
+    names: set[str] = set()
+    for source in sources:
+        if source is None:
+            continue
+        if isinstance(source, (Path, str)):
+            text = str(source).strip()
+            if not text:
+                continue
+            found = _extract_dir_name_from_path_token(
+                text, abs_root=abs_root, resolved_root=resolved_root
+            )
+            if found is not None:
+                names.add(found)
+                continue
+            try:
+                candidate = Path(text).expanduser()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            variants = [candidate]
+            try:
+                variants.append(candidate.resolve(strict=False))
+            except (OSError, RuntimeError, ValueError):
+                pass
+            for target in variants:
+                for base_root in (resolved_root, abs_root):
+                    try:
+                        rel = target.relative_to(base_root)
+                    except ValueError:
+                        continue
+                    if rel.parts:
+                        names.add(rel.parts[0])
+        elif isinstance(source, Mapping):
+            extracted, _ = _extract_capture_names_and_digests(
+                source, abs_root=abs_root, resolved_root=resolved_root
+            )
+            names.update(extracted)
+    return frozenset(names)
 
 
 def maybe_prune_context_delivery_root(

@@ -62,14 +62,10 @@ def test_darwin_swap_saturation_and_pressure_fail_closed(tmp_path: Path) -> None
         return None
 
     saturated = probe_benchmark_resource_headroom(
-        persistent_path=persistent,
-        temporary_path=temporary,
+        persistent_path=persistent, temporary_path=temporary,
         provider_capacity_state="sufficient",
-        min_persistent_free_bytes=1024,
-        min_temporary_free_bytes=1024,
-        observed_at=now,
-        platform_name="darwin",
-        run_command=saturated_swap_runner,
+        min_persistent_free_bytes=1024, min_temporary_free_bytes=1024,
+        observed_at=now, platform_name="darwin", run_command=saturated_swap_runner,
     )
     assert normalize_benchmark_resource_headroom_receipt(saturated) == saturated
     states = _check_map(saturated)
@@ -80,25 +76,16 @@ def test_darwin_swap_saturation_and_pressure_fail_closed(tmp_path: Path) -> None
     assert states["provider_capacity"] == "sufficient"
 
     # Concurrency envelope with --require-resource-headroom-receipt rejects saturated host memory.
-    envelope_path = default_benchmark_concurrency_envelope_path(
-        project=tmp_path, goal_id="fixture-goal"
-    )
+    envelope_path = default_benchmark_concurrency_envelope_path(project=tmp_path, goal_id="fixture-goal")
     configure_benchmark_concurrency_envelope(
         envelope_path,
-        build_benchmark_concurrency_config(
-            max_active_cases=2,
-            require_resource_headroom_receipt=True,
-        ),
+        build_benchmark_concurrency_config(max_active_cases=2, require_resource_headroom_receipt=True),
         execute=True,
     )
     denied = admit_benchmark_case(
-        envelope_path,
-        run_id="run-swap-saturated",
-        case_id="ffmpeg_swscale_reimplementation",
-        arm_role="baseline",
-        resource_headroom_receipt=saturated,
-        admitted_at=(now + timedelta(seconds=5)).isoformat(),
-        execute=True,
+        envelope_path, run_id="run-swap-saturated", case_id="ffmpeg_swscale_reimplementation",
+        arm_role="baseline", resource_headroom_receipt=saturated,
+        admitted_at=(now + timedelta(seconds=5)).isoformat(), execute=True,
     )
     assert denied["admitted"] is False
     assert "memory_insufficient" in denied["reason_codes"]
@@ -136,25 +123,17 @@ def test_darwin_healthy_and_low_memory_pressure_transitions(tmp_path: Path) -> N
         return None
 
     healthy = probe_benchmark_resource_headroom(
-        persistent_path=tmp_path,
-        temporary_path=tmp_path,
-        min_persistent_free_bytes=1024,
-        min_temporary_free_bytes=1024,
-        observed_at=now,
-        platform_name="darwin",
-        run_command=runner,
+        persistent_path=tmp_path, temporary_path=tmp_path,
+        min_persistent_free_bytes=1024, min_temporary_free_bytes=1024,
+        observed_at=now, platform_name="darwin", run_command=runner,
     )
     assert _check_map(healthy)["memory"] == "sufficient"
 
     pressure_pct["value"] = 12
     pressured = probe_benchmark_resource_headroom(
-        persistent_path=tmp_path,
-        temporary_path=tmp_path,
-        min_persistent_free_bytes=1024,
-        min_temporary_free_bytes=1024,
-        observed_at=now,
-        platform_name="darwin",
-        run_command=runner,
+        persistent_path=tmp_path, temporary_path=tmp_path,
+        min_persistent_free_bytes=1024, min_temporary_free_bytes=1024,
+        observed_at=now, platform_name="darwin", run_command=runner,
     )
     assert _check_map(pressured)["memory"] == "insufficient"
 
@@ -172,43 +151,26 @@ def test_linux_meminfo_and_omitted_storage_paths_fail_closed(tmp_path: Path) -> 
 
     # Omitted persistent/temporary paths must report unresolved rather than probing /tmp.
     omitted = probe_benchmark_resource_headroom(
-        observed_at=now,
-        platform_name="linux",
-        linux_meminfo_path=meminfo,
+        observed_at=now, platform_name="linux", linux_meminfo_path=meminfo,
     )
     states = _check_map(omitted)
     assert states["memory"] == "sufficient"
     assert states["persistent_storage"] == "unresolved"
     assert states["temporary_storage"] == "unresolved"
-    serialized = json.dumps(omitted)
-    assert str(tmp_path) not in serialized
+    assert str(tmp_path) not in json.dumps(omitted)
 
-    meminfo.write_text(
-        "MemTotal:       32768000 kB\n"
-        "MemAvailable:    1048576 kB\n",
-        encoding="utf-8",
-    )
+    meminfo.write_text("MemTotal:       32768000 kB\nMemAvailable:    1048576 kB\n", encoding="utf-8")
     low_mem = probe_benchmark_resource_headroom(
-        persistent_path=tmp_path,
-        temporary_path=tmp_path,
-        min_persistent_free_bytes=1024,
-        min_temporary_free_bytes=1024,
-        observed_at=now,
-        platform_name="linux",
-        linux_meminfo_path=meminfo,
+        persistent_path=tmp_path, temporary_path=tmp_path,
+        min_persistent_free_bytes=1024, min_temporary_free_bytes=1024,
+        observed_at=now, platform_name="linux", linux_meminfo_path=meminfo,
     )
     assert _check_map(low_mem)["memory"] == "insufficient"
 
 
 def test_cli_resource_headroom_probe_roundtrip(tmp_path: Path) -> None:
     unresolved_proc = run_source_cli(
-        [
-            "benchmark",
-            "resource-headroom-probe",
-            "--require-sufficient",
-            "--format",
-            "json",
-        ],
+        ["benchmark", "resource-headroom-probe", "--require-sufficient", "--format", "json"],
         check=False,
     )
     assert unresolved_proc.returncode == 2
@@ -225,33 +187,20 @@ def test_cli_resource_headroom_probe_roundtrip(tmp_path: Path) -> None:
     out_file = tmp_path / "headroom.json"
     ok_proc = run_source_cli(
         [
-            "benchmark",
-            "resource-headroom-probe",
-            "--persistent-path",
-            str(tmp_path),
-            "--temporary-path",
-            str(tmp_path),
-            "--provider-capacity-state",
-            "sufficient",
-            "--min-available-memory-bytes",
-            "0",
-            "--max-swap-used-ratio",
-            "1.0",
-            "--min-macos-memory-free-percent",
-            "0",
-            "--min-persistent-free-bytes",
-            "1",
-            "--min-temporary-free-bytes",
-            "1",
-            "--min-file-descriptors",
-            "1",
-            "--min-process-headroom",
-            "0",
+            "benchmark", "resource-headroom-probe",
+            "--persistent-path", str(tmp_path / "future-artifacts" / "run-1"),
+            "--temporary-path", str(tmp_path),
+            "--provider-capacity-state", "sufficient",
+            "--min-available-memory-bytes", "0",
+            "--max-swap-used-ratio", "1.0",
+            "--min-macos-memory-free-percent", "0",
+            "--min-persistent-free-bytes", "1",
+            "--min-temporary-free-bytes", "1",
+            "--min-file-descriptors", "1",
+            "--min-process-headroom", "0",
             "--require-sufficient",
-            "--output",
-            str(out_file),
-            "--format",
-            "json",
+            "--output", str(out_file),
+            "--format", "json",
         ]
     )
     assert ok_proc.returncode == 0, ok_proc.stderr
@@ -291,15 +240,9 @@ def test_finite_soft_limit_unreadable_open_fds_reports_unresolved_and_holds_admi
 
     def probe_once() -> dict[str, Any]:
         return probe_benchmark_resource_headroom(
-            persistent_path=tmp_path,
-            temporary_path=tmp_path,
-            provider_capacity_state="sufficient",
-            min_persistent_free_bytes=1,
-            min_temporary_free_bytes=1,
-            min_file_descriptors=256,
-            observed_at=now,
-            platform_name="darwin",
-            run_command=healthy_darwin_runner,
+            persistent_path=tmp_path, temporary_path=tmp_path, provider_capacity_state="sufficient",
+            min_persistent_free_bytes=1, min_temporary_free_bytes=1, min_file_descriptors=256,
+            observed_at=now, platform_name="darwin", run_command=healthy_darwin_runner,
         )
 
     monkeypatch.setattr(resource, "getrlimit", fake_finite_getrlimit)
@@ -330,26 +273,18 @@ def test_finite_soft_limit_unreadable_open_fds_reports_unresolved_and_holds_admi
         "temporary_storage": "sufficient",
     }
 
-    envelope_path = default_benchmark_concurrency_envelope_path(
-        project=tmp_path, goal_id="fd-unresolved-goal"
-    )
+    envelope_path = default_benchmark_concurrency_envelope_path(project=tmp_path, goal_id="fd-unresolved-goal")
     configure_benchmark_concurrency_envelope(
         envelope_path,
         build_benchmark_concurrency_config(
-            max_active_cases=2,
-            target_active_cases=1,
-            require_resource_headroom_receipt=True,
+            max_active_cases=2, target_active_cases=1, require_resource_headroom_receipt=True,
         ),
         execute=True,
     )
     denied = admit_benchmark_case(
-        envelope_path,
-        run_id="run-fd-unresolved",
-        case_id="case-fd-unresolved",
-        arm_role="baseline",
-        resource_headroom_receipt=unresolved_receipt,
-        admitted_at=(now + timedelta(seconds=5)).isoformat(),
-        execute=True,
+        envelope_path, run_id="run-fd-unresolved", case_id="case-fd-unresolved",
+        arm_role="baseline", resource_headroom_receipt=unresolved_receipt,
+        admitted_at=(now + timedelta(seconds=5)).isoformat(), execute=True,
     )
     assert denied["admitted"] is False
     assert denied["reason_codes"] == ["file_descriptors_unresolved"]
@@ -410,19 +345,12 @@ def test_cli_resource_headroom_probe_finite_fd_limit_strict_modes(
         rc = loopx_main(
             [
                 "benchmark", "resource-headroom-probe",
-                "--persistent-path", str(tmp_path),
-                "--temporary-path", str(tmp_path),
-                "--provider-capacity-state", "sufficient",
-                "--min-available-memory-bytes", "0",
-                "--max-swap-used-ratio", "1.0",
-                "--min-macos-memory-free-percent", "0",
-                "--min-persistent-free-bytes", "1",
-                "--min-temporary-free-bytes", "1",
-                "--min-file-descriptors", "256",
-                "--min-process-headroom", "0",
-                "--require-sufficient",
-                "--output", str(out_path),
-                "--format", "json",
+                "--persistent-path", str(tmp_path), "--temporary-path", str(tmp_path),
+                "--provider-capacity-state", "sufficient", "--min-available-memory-bytes", "0",
+                "--max-swap-used-ratio", "1.0", "--min-macos-memory-free-percent", "0",
+                "--min-persistent-free-bytes", "1", "--min-temporary-free-bytes", "1",
+                "--min-file-descriptors", "256", "--min-process-headroom", "0",
+                "--require-sufficient", "--output", str(out_path), "--format", "json",
             ]
         )
         stdout_payload = json.loads(capsys.readouterr().out)
@@ -479,3 +407,89 @@ def test_cli_resource_headroom_probe_finite_fd_limit_strict_modes(
     assert admit_rc == 2
     assert admit_payload["admitted"] is False
     assert admit_payload["reason_codes"] == ["file_descriptors_unresolved"]
+
+
+def test_cli_storage_probe_rejects_non_directory_and_unusable_anchors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    regular_file = tmp_path / "plain-file"
+    regular_file.write_text("not a directory\n", encoding="utf-8")
+    broken_link = tmp_path / "broken-mount"
+    broken_link.symlink_to(tmp_path / "missing-target")
+    file_link = tmp_path / "file-link"
+    file_link.symlink_to(regular_file)
+
+    unusable_candidates = [
+        regular_file,
+        regular_file / "artifacts",
+        regular_file / ".." / "escaped",
+        broken_link,
+        broken_link / "artifacts",
+        file_link / "artifacts",
+    ]
+    ro_dir = tmp_path / "readonly-dir"
+    ro_dir.mkdir(mode=0o500)
+    if not os.access(ro_dir, os.W_OK):
+        unusable_candidates.extend([ro_dir, ro_dir / "artifacts"])
+    try:
+        for idx, bad_path in enumerate(unusable_candidates):
+            out_path = tmp_path / f"bad-storage-{idx}.json"
+            capsys.readouterr()
+            rc = loopx_main(
+                [
+                    "benchmark", "resource-headroom-probe",
+                    "--persistent-path", str(bad_path),
+                    "--temporary-path", str(tmp_path),
+                    "--provider-capacity-state", "sufficient",
+                    "--min-available-memory-bytes", "0",
+                    "--max-swap-used-ratio", "1.0",
+                    "--min-macos-memory-free-percent", "0",
+                    "--min-persistent-free-bytes", "1",
+                    "--min-temporary-free-bytes", "1",
+                    "--min-file-descriptors", "1",
+                    "--min-process-headroom", "0",
+                    "--require-sufficient",
+                    "--output", str(out_path),
+                    "--format", "json",
+                ]
+            )
+            stdout_payload = json.loads(capsys.readouterr().out)
+            disk_payload = json.loads(out_path.read_text(encoding="utf-8"))
+            assert rc == 2, bad_path
+            assert stdout_payload == disk_payload
+            assert _check_map(disk_payload)["persistent_storage"] == "unresolved"
+    finally:
+        ro_dir.chmod(0o700)
+
+    capsys.readouterr()
+    assert (
+        loopx_main(
+            [
+                "benchmark", "concurrency-configure",
+                "--goal-id", "bad-storage-goal",
+                "--project", str(tmp_path),
+                "--max-active-cases", "2",
+                "--require-resource-headroom-receipt",
+                "--execute", "--format", "json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    admit_rc = loopx_main(
+        [
+            "benchmark", "concurrency-admit",
+            "--goal-id", "bad-storage-goal",
+            "--project", str(tmp_path),
+            "--run-id", "run-bad-storage",
+            "--case-id", "case-bad-storage",
+            "--arm-role", "baseline",
+            "--resource-headroom-json", str(tmp_path / "bad-storage-1.json"),
+            "--execute", "--format", "json",
+        ]
+    )
+    admit_payload = json.loads(capsys.readouterr().out)
+    assert admit_rc == 2
+    assert admit_payload["admitted"] is False
+    assert admit_payload["reason_codes"] == ["persistent_storage_unresolved"]

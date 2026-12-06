@@ -72,9 +72,16 @@ def capture_context_recovery(value: dict[str, Any], *, runtime_root: Path,
         else:
             protect_private_path(root, directory=True)
         try:
-            from .context_delivery_retention import maybe_prune_context_delivery_root
+            from .context_delivery_retention import (
+                maybe_prune_context_delivery_root,
+                protected_context_delivery_names,
+            )
 
-            maybe_prune_context_delivery_root(root, runtime_root=runtime_root)
+            maybe_prune_context_delivery_root(
+                root,
+                runtime_root=runtime_root,
+                protected_names=protected_context_delivery_names(root, value),
+            )
         except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             pass
         directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
