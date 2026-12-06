@@ -114,7 +114,7 @@ import { StewardPage } from './components/StewardPage';
 import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
-import { needsYouGoalIds, sortGoalTree } from './loopx/status';
+import { needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
 import { ActivityPage } from './components/ActivityPage';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
@@ -3883,6 +3883,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                     threadId: goalConversation(goal.goalId, threads)?.id ?? null,
                   };
                 })}
+              stewardGoalId={resolveStewardMonitorGoal(loopxStatus?.goals ?? [])?.goalId ?? null}
+              stewardMonitorCount={(() => {
+                const stewardGoal = resolveStewardMonitorGoal(loopxStatus?.goals ?? []);
+                return stewardGoal
+                  ? loopxStatus?.attention.find(item => item.goalId === stewardGoal.goalId)?.monitorSummary?.count
+                  : undefined;
+              })()}
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
               onOpenGoalsOverview={() => { if (overviewDock) setStewardOverviewOpen(true); else setOverviewSignal(signal => signal + 1); }}

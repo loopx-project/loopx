@@ -71,6 +71,8 @@ export function StewardConversation({
   ledgerCapture = true,
   onPeekSession,
   waitingGoals = [],
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -83,6 +85,8 @@ export function StewardConversation({
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -563,6 +567,9 @@ export function StewardConversation({
           surface={surface}
           ledger={ledger}
           api={api}
+          token={token}
+          stewardGoalId={stewardGoalId}
+          stewardMonitorCount={stewardMonitorCount}
           onChanged={() => refreshSurface()}
           onOpenGoal={onOpenGoal}
           onOpenThread={onOpenThread}
