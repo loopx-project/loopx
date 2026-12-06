@@ -43,6 +43,15 @@ from .context_delivery_retention_checkpoint import (
     _remove_refscan_checkpoint,
     _verify_checkpoint_targets_and_referrers,
 )
+from .context_delivery_session_retention import (
+    RETENTION_PROTECTED_CACHE_NAME as RETENTION_PROTECTED_CACHE_NAME,
+    _ProtectedWitnessEntry,
+    cached_entry_still_unsettled,
+    effective_sweep_interval,
+    load_protected_witness_cache,
+    run_auxiliary_prune_after_top_sweep,
+    save_protected_witness_cache,
+)
 
 if sys.platform != "win32":
     import fcntl
@@ -186,7 +195,11 @@ def _check_sweep_marker(
         return "unowned_marker"
     if min_sweep_interval_seconds > 0.0:
         elapsed = current_now - marker_stat.st_mtime
-        if 0.0 <= elapsed < min_sweep_interval_seconds:
+        interval = effective_sweep_interval(
+            marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
+            elapsed=elapsed, min_sweep_interval_seconds=min_sweep_interval_seconds, uid=uid,
+        )
+        if 0.0 <= elapsed < interval:
             return "throttled"
     return None
 
@@ -281,7 +294,11 @@ def _acquire_sweep_lock(
                 return
             if min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
-                if 0.0 <= elapsed < min_sweep_interval_seconds:
+                interval = effective_sweep_interval(
+                    marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,
+                    elapsed=elapsed, min_sweep_interval_seconds=min_sweep_interval_seconds, uid=uid,
+                )
+                if 0.0 <= elapsed < interval:
                     yield "throttled"
                     return
         _set_marker_timestamp(fd, marker_path, current_now)
@@ -315,6 +332,7 @@ def _select_fresh_cohort(
     max_inspect_bytes_per_sweep: int,
     inspected_by_name: dict[str, _CandidateDirectory],
     settlement_cache: dict[tuple[str, str, str, str], bool],
+    protected_cache: dict[str, _ProtectedWitnessEntry],
     read_json: _JsonObjectReader,
 ) -> tuple[list[_CandidateDirectory], list[_ShallowDirectory], int]:
     preliminary_reclaimable: list[_CandidateDirectory] = []
@@ -322,6 +340,7 @@ def _select_fresh_cohort(
     invalid_aged = 0
     inspected_aged_dirs = 0
     inspected_bytes = 0
+    skipped_for_budget = 0
 
     for index, shallow in enumerate(aged_shallow):
         if (
@@ -334,12 +353,26 @@ def _select_fresh_cohort(
         measured = _measure_candidate_dir(shallow.path, uid=uid)
         if measured is None:
             invalid_aged += 1
+            protected_cache.pop(shallow.name, None)
             continue
-        entries, dir_bytes, _ = measured
+        entries, dir_bytes, max_file_mtime_ns = measured
+        witness = _dir_witness(shallow.mtime_ns, entries, dir_bytes, max_file_mtime_ns)
+        cached = protected_cache.get(shallow.name)
+        if cached is not None and cached.witness == witness:
+            if cached_entry_still_unsettled(
+                cached, runtime_root=runtime_root, settlement_cache=settlement_cache
+            ):
+                protected.add(shallow.name)
+                continue
+            protected_cache.pop(shallow.name, None)
         if dir_bytes > max_inspect_bytes_per_sweep:
             uninspected_aged.append(shallow)
             continue
         if inspected_bytes + dir_bytes > max_inspect_bytes_per_sweep:
+            if skipped_for_budget < 64:
+                uninspected_aged.append(shallow)
+                skipped_for_budget += 1
+                continue
             uninspected_aged.extend(aged_shallow[index:])
             break
         inspected_aged_dirs += 1
@@ -352,6 +385,7 @@ def _select_fresh_cohort(
         )
         if owned is None:
             invalid_aged += 1
+            protected_cache.pop(shallow.name, None)
             continue
         inspected_by_name[owned.name] = owned
         if _candidate_is_directly_protected(
@@ -359,7 +393,16 @@ def _select_fresh_cohort(
             runtime_root=runtime_root, settlement_cache=settlement_cache,
         ):
             protected.add(owned.name)
+            if owned.admissions and cached_entry_still_unsettled(
+                _ProtectedWitnessEntry(witness=witness, admissions=owned.admissions),
+                runtime_root=runtime_root,
+                settlement_cache=settlement_cache,
+            ):
+                protected_cache[owned.name] = _ProtectedWitnessEntry(
+                    witness=witness, admissions=owned.admissions
+                )
             continue
+        protected_cache.pop(owned.name, None)
         preliminary_reclaimable.append(owned)
     return preliminary_reclaimable, uninspected_aged, invalid_aged
 
@@ -729,6 +772,14 @@ def _select_prune_targets(
             return [], resumed.invalid_aged
 
     if resumed is None:
+        aged_name_set = {item.name for item in aged_shallow}
+        protected_cache = {
+            k: v
+            for k, v in load_protected_witness_cache(
+                root, uid=uid, read_json=active_reader
+            ).items()
+            if k in aged_name_set
+        }
         preliminary_reclaimable, uninspected_aged, invalid_aged = _select_fresh_cohort(
             aged_shallow, protected=protected, active_digests=active_digests,
             runtime_root=runtime_root, abs_root=abs_root, resolved_root=resolved_root,
@@ -736,8 +787,11 @@ def _select_prune_targets(
             max_inspect_per_sweep=max_inspect_per_sweep,
             max_inspect_bytes_per_sweep=max_inspect_bytes_per_sweep,
             inspected_by_name=inspected_by_name,
-            settlement_cache=settlement_cache, read_json=active_reader,
+            settlement_cache=settlement_cache,
+            protected_cache=protected_cache,
+            read_json=active_reader,
         )
+        save_protected_witness_cache(root, uid=uid, entries=protected_cache)
         if not preliminary_reclaimable:
             return [], invalid_aged
         unscanned_dirs: dict[str, _ShallowDirectory] = {
@@ -862,6 +916,18 @@ def _run_prune_sweep(
                 continue
             except OSError:
                 failed += 1
+
+        aux_scanned, aux_deleted, aux_failed = run_auxiliary_prune_after_top_sweep(
+            non_ephemeral_dirs, root=root, runtime_root=runtime_root, uid=uid,
+            current_now=current_now, min_age_seconds=effective_min_age,
+            keep_recent_per_prefix=effective_keep_recent, deleted_so_far=deleted,
+            effective_max_delete=effective_max_delete,
+            effective_max_inspect_bytes=effective_max_inspect_bytes,
+            effective_max_ref_scan_bytes=effective_max_ref_scan_bytes,
+        )
+        scanned += aux_scanned
+        deleted += aux_deleted
+        failed += aux_failed
 
         return ContextDeliveryPruneResult(
             swept=True, skipped_reason=None, scanned=scanned, deleted=deleted, failed=failed
