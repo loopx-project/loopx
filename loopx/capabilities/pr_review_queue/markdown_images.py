@@ -37,6 +37,8 @@ _HTML_TYPE1_END_PATTERNS = {
     "style": re.compile(r"</style>", re.IGNORECASE),
     "textarea": re.compile(r"</textarea>", re.IGNORECASE),
 }
+_HTML_TYPE2_START_PATTERN = re.compile(r"^ {0,3}<!--")
+_HTML_TYPE2_END_PATTERN = re.compile(r"-->")
 _HTML_TYPE3_START_PATTERN = re.compile(r"^ {0,3}<\?")
 _HTML_TYPE3_END_PATTERN = re.compile(r"\?>")
 _HTML_TYPE4_START_PATTERN = re.compile(r"^ {0,3}<![A-Za-z]")
@@ -55,6 +57,8 @@ def _match_html_block_start(plain: str) -> tuple[bool, re.Pattern[str] | None, b
     if m1 is not None:
         tag = m1.group(1).lower()
         return True, _HTML_TYPE1_END_PATTERNS[tag], tag != "pre"
+    if _HTML_TYPE2_START_PATTERN.match(plain):
+        return True, _HTML_TYPE2_END_PATTERN, False
     if _HTML_TYPE3_START_PATTERN.match(plain):
         return True, _HTML_TYPE3_END_PATTERN, True
     if _HTML_TYPE4_START_PATTERN.match(plain):
@@ -122,43 +126,57 @@ def _strip_html_comments_line(line: str, comment_open: bool) -> tuple[str, bool]
 
 
 def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bool, bool, bool]]:
-    """Strip HTML comments and container-aware fenced code blocks, preserving block boundaries.
+    """Strip HTML comments, container-aware fenced code blocks, and CommonMark §4.6 HTML blocks.
+
+    All leaf blocks (fences and HTML Types 1–6) are tracked in one container-aware pass so
+    literal fence markers or comments inside HTML blocks never hijack block state.
 
     Returns tuples of ``(blockquote_depth, content_line, starts_list_item, list_interrupts_para, in_list_item, raw_html_only)``.
     """
     entries: list[tuple[int, str, bool, bool, bool, bool]] = []
     fence: tuple[str, int, int, int | None] | None = None
-    type1_html: tuple[re.Pattern[str], int, int | None, bool] | None = None
+    # (end_pattern_or_none, html_bq_depth, html_list_indent, suppress_img)
+    html_block: tuple[re.Pattern[str] | None, int, int | None, bool] | None = None
     comment_open = False
     active_list_indent: int | None = None
     active_list_bq: int = 0
+    can_start_indented_code = True
     for raw_line in body.splitlines():
         bq_depth, after_bq = _split_blockquote(raw_line)
-        if type1_html is not None:
-            end_pat, html_bq, html_list_indent, suppress_img = type1_html
-            if bq_depth < html_bq:
-                # Dropping out of enclosing blockquote closes Type 1 HTML block per CommonMark §5.1.
-                type1_html = None
-                active_list_indent = None
+        if html_block is not None:
+            end_pat, html_bq, html_list_indent, suppress_img = html_block
+            if bq_depth != html_bq:
+                # CommonMark §5.1: HTML blocks never lazily continue across blockquote depth changes.
+                html_block = None
+                if bq_depth < html_bq:
+                    active_list_indent = None
+                can_start_indented_code = True
                 entries.append((bq_depth, "", False, False, False, False))
             else:
                 candidate = after_bq
-                if bq_depth == html_bq and html_list_indent is not None:
+                if html_list_indent is not None:
                     stripped, ok = _strip_list_indent(candidate, html_list_indent)
                     if ok:
                         candidate = stripped
                     elif candidate.strip():
-                        type1_html = None
+                        html_block = None
                         active_list_indent = None
+                        can_start_indented_code = True
                         entries.append((bq_depth, "", False, False, False, False))
-                if type1_html is not None:
-                    # CommonMark §4.6 Type 1 spans blank lines and ignores inner Markdown fences until end tag.
-                    closed_here = bool(end_pat.search(candidate))
+                if html_block is not None:
+                    if end_pat is None and not candidate.strip():
+                        # Type 6 HTML blocks end on a blank line; Types 1–5 span blank lines.
+                        html_block = None
+                        can_start_indented_code = True
+                        entries.append((bq_depth, "", False, False, active_list_indent is not None, False))
+                        continue
+                    closed_here = end_pat is not None and bool(end_pat.search(candidate))
                     emitted = ""
                     if not suppress_img:
                         emitted, comment_open = _strip_html_comments_line(candidate, comment_open)
                     if closed_here:
-                        type1_html = None
+                        html_block = None
+                        can_start_indented_code = True
                     entries.append((bq_depth, emitted, False, False, active_list_indent is not None, True))
                     continue
         if fence is not None:
@@ -167,6 +185,7 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
                 # Dropping out of the enclosing blockquote closes the fenced block per CommonMark §5.1.
                 fence = None
                 active_list_indent = None
+                can_start_indented_code = True
                 entries.append((bq_depth, "", False, False, False, False))
             else:
                 candidate = after_bq
@@ -178,17 +197,19 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
                         # Non-indented content exited the enclosing list item -> closes fence.
                         fence = None
                         active_list_indent = None
+                        can_start_indented_code = True
                         entries.append((bq_depth, "", False, False, False, False))
                 if fence is not None:
                     if bq_depth == fence_bq:
                         closing = FENCE_CLOSE.match(candidate)
                         if closing and closing[1][0] == fence_char and len(closing[1]) >= fence_len:
                             fence = None
+                            can_start_indented_code = True
                             entries.append((bq_depth, "", False, False, active_list_indent is not None, False))
                             continue
                     continue
-        visible_inner, comment_open = _strip_html_comments_line(after_bq, comment_open)
-        if not visible_inner.strip():
+        if not after_bq.strip():
+            can_start_indented_code = True
             entries.append(
                 (bq_depth, "", False, False, active_list_indent is not None and bq_depth == active_list_bq, False)
             )
@@ -197,41 +218,55 @@ def _visible_lines_with_block_breaks(body: str) -> list[tuple[int, str, bool, bo
             active_list_indent = None
         starts_list_item = False
         list_interrupts_para = False
-        content_line = visible_inner
+        candidate_line = after_bq
         if active_list_indent is not None:
-            stripped, ok = _strip_list_indent(visible_inner, active_list_indent)
+            stripped, ok = _strip_list_indent(after_bq, active_list_indent)
             if ok:
-                content_line = stripped
+                candidate_line = stripped
             else:
                 active_list_indent = None
-        list_match = _LIST_ITEM_MARKER_PATTERN.match(content_line)
-        if list_match is not None:
-            marker_width = len(list_match.group(1).expandtabs(4))
-            after_marker = content_line[list_match.end() :]
-            ordered_num = list_match.group(3)
-            # CommonMark §5.2: only non-empty list items (and ordered lists starting at 1) interrupt a paragraph.
-            list_interrupts_para = bool(after_marker.strip()) and (ordered_num is None or int(ordered_num) == 1)
-            active_list_indent = (active_list_indent or 0) + marker_width
-            active_list_bq = bq_depth
-            starts_list_item = True
-            content_line = after_marker
-        opening = FENCE_OPEN.match(content_line)
-        if opening and (opening[1][0] == "~" or "`" not in opening[2]):
-            fence = (opening[1][0], len(opening[1]), bq_depth, active_list_indent)
+        if not comment_open and can_start_indented_code and active_list_indent is None and (
+            candidate_line.startswith("    ") or candidate_line.startswith("\t")
+        ):
+            # Indented code block: ignore inner comments, fences, and Markdown syntax per CommonMark §4.4.
+            entries.append((bq_depth, "", False, False, False, False))
+            continue
+        if not comment_open:
+            list_match = _LIST_ITEM_MARKER_PATTERN.match(candidate_line)
+            if list_match is not None:
+                marker_width = len(list_match.group(1).expandtabs(4))
+                after_marker = candidate_line[list_match.end() :]
+                ordered_num = list_match.group(3)
+                # CommonMark §5.2: only non-empty list items (and ordered lists starting at 1) interrupt a paragraph.
+                list_interrupts_para = bool(after_marker.strip()) and (ordered_num is None or int(ordered_num) == 1)
+                active_list_indent = (active_list_indent or 0) + marker_width
+                active_list_bq = bq_depth
+                starts_list_item = True
+                candidate_line = after_marker
+            opening = FENCE_OPEN.match(candidate_line)
+            if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+                fence = (opening[1][0], len(opening[1]), bq_depth, active_list_indent)
+                can_start_indented_code = True
+                entries.append((bq_depth, "", False, False, active_list_indent is not None, False))
+                continue
+            matched_html, end_pat, suppress_img = _match_html_block_start(candidate_line)
+            if matched_html:
+                closed_here = end_pat is not None and bool(end_pat.search(candidate_line))
+                emitted = ""
+                if not suppress_img:
+                    emitted, comment_open = _strip_html_comments_line(candidate_line, comment_open)
+                if not closed_here:
+                    html_block = (end_pat, bq_depth, active_list_indent, suppress_img)
+                can_start_indented_code = True
+                entries.append((bq_depth, emitted, False, False, active_list_indent is not None, True))
+                continue
+        visible_line, comment_open = _strip_html_comments_line(candidate_line, comment_open)
+        if not visible_line.strip():
+            can_start_indented_code = True
             entries.append((bq_depth, "", False, False, active_list_indent is not None, False))
             continue
-        m_type1 = _HTML_TYPE1_START_PATTERN.match(content_line)
-        if m_type1 is not None:
-            tag = m_type1.group(1).lower()
-            end_pat = _HTML_TYPE1_END_PATTERNS[tag]
-            suppress_img = tag != "pre"
-            if not end_pat.search(content_line):
-                type1_html = (end_pat, bq_depth, active_list_indent, suppress_img)
-            entries.append(
-                (bq_depth, "" if suppress_img else content_line, False, False, active_list_indent is not None, True)
-            )
-            continue
-        entries.append((bq_depth, content_line, starts_list_item, list_interrupts_para, active_list_indent is not None, False))
+        can_start_indented_code = bool(_NON_PARAGRAPH_LINE_PATTERN.match(visible_line))
+        entries.append((bq_depth, visible_line, starts_list_item, list_interrupts_para, active_list_indent is not None, False))
     return entries
 
 
@@ -462,14 +497,12 @@ def _extract_reference_definitions(
     plain_lines = [entry[1] for entry in visible_entries]
     bq_depths = [entry[0] for entry in visible_entries]
     in_paragraph = False
-    html_block: tuple[re.Pattern[str] | None, int, bool, bool] | None = None
     prev_bq_depth = 0
     i = 0
     while i < len(visible_entries):
         bq_depth, plain, starts_list_item, list_interrupts_para, in_list_item, raw_html_only = visible_entries[i]
         if raw_html_only:
             in_paragraph = False
-            html_block = None
             prev_bq_depth = bq_depth
             md_lines.append("")
             html_lines.append(plain)
@@ -477,9 +510,6 @@ def _extract_reference_definitions(
             continue
         if not plain.strip():
             in_paragraph = False
-            # CommonMark §4.6: only Type 6 HTML blocks terminate on a blank line; Types 1/3/4/5 span blank lines.
-            if html_block is not None and html_block[0] is None:
-                html_block = None
             prev_bq_depth = bq_depth
             md_lines.append("")
             html_lines.append("")
@@ -487,20 +517,6 @@ def _extract_reference_definitions(
             continue
         if bq_depth > prev_bq_depth:
             in_paragraph = False
-            html_block = None
-        if html_block is not None:
-            end_pat, html_bq, html_in_list, suppress_img = html_block
-            # CommonMark §5.1/§5.2: HTML blocks never lazily continue across container boundaries.
-            if bq_depth != html_bq or (html_in_list and not in_list_item) or starts_list_item:
-                html_block = None
-            else:
-                md_lines.append("")
-                html_lines.append("" if suppress_img else plain)
-                if end_pat is not None and end_pat.search(plain):
-                    html_block = None
-                prev_bq_depth = bq_depth
-                i += 1
-                continue
         if starts_list_item and (not in_paragraph or list_interrupts_para):
             in_paragraph = False
         is_indented_code = plain.startswith("    ") or plain.startswith("\t")
@@ -521,18 +537,6 @@ def _extract_reference_definitions(
                     html_lines.append("")
                 i += consumed
                 continue
-        matched_html, end_pat, suppress_img = _match_html_block_start(plain)
-        if matched_html:
-            md_lines.append("")
-            html_lines.append("" if suppress_img else plain)
-            in_paragraph = False
-            if end_pat is not None and end_pat.search(plain):
-                html_block = None
-            else:
-                html_block = (end_pat, bq_depth, in_list_item, suppress_img)
-            prev_bq_depth = bq_depth
-            i += 1
-            continue
         md_lines.append(plain)
         html_lines.append("")
         in_paragraph = not bool(_NON_PARAGRAPH_LINE_PATTERN.match(plain))

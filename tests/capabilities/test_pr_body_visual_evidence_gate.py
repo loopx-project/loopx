@@ -316,6 +316,24 @@ def test_merge_readiness_passes_ui_pr_when_blockquote_interrupts_paragraph() -> 
     assert extract_pr_body_image_refs('<pre>\n<img src="https://example.com/in-pre.png">\n</pre>\n') == [
         "https://example.com/in-pre.png"
     ]
+    # Literal fence markers inside CommonMark §4.6 HTML blocks (Types 2/3/4/5/6) must NOT open Markdown fences.
+    for html_block_md in (
+        "<?xml\n```\n?>\n",
+        "<![CDATA[\n```\n]]>\n",
+        "<!--\n```\n-->\n",
+        "<!DOCTYPE\n```\n>\n",
+        "<div>\n```\n</div>\n\n",
+    ):
+        body = (
+            html_block_md
+            + "[before]: https://example.com/html-before.png\n"
+            + "[after]: https://example.com/html-after.png\n\n"
+            + "![Before][before]\n![After][after]\n"
+        )
+        assert extract_pr_body_image_refs(body) == [
+            "https://example.com/html-before.png",
+            "https://example.com/html-after.png",
+        ]
     # Markdown image syntax inside a raw Type 6 HTML block is NOT rendered, while raw <img> IS rendered.
     assert extract_pr_body_image_refs("<div>\n![NotRendered](https://example.com/no.png)\n</div>\n") == []
     assert extract_pr_body_image_refs('<div>\n<img src="https://example.com/yes.png">\n</div>\n') == [
