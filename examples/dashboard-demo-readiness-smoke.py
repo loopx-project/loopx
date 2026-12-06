@@ -10,6 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+_EXAMPLES_DIR = str(Path(__file__).resolve().parent)
+if _EXAMPLES_DIR not in sys.path:
+    sys.path.insert(0, _EXAMPLES_DIR)
 from legacy_dashboard_paths import legacy_dashboard_dir, legacy_dashboard_relpath
 
 
