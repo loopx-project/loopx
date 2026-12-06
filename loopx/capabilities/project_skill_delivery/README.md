@@ -50,9 +50,17 @@ branch switches and is isolated from separate clones. Unmodified managed
 local copies can be adopted. Git-tracked skills, unmanaged copies, edited
 copies and unrelated symlinks block the operation before publication.
 Concurrent shared operations use the existing file lock. Installation checks
-managed copies again before adopting them and keeps the previous copies until
-the new links are verified. If rollback encounters a newer version, it
-preserves it and reports the location of any copy it could not restore.
+managed copies again while adopting them. A displaced skill directory remains
+in the sibling `.loopx-skill-recovery/<skill-id>` directory outside the host's
+skill discovery root, so an editor with an open file can still save to it
+after the command finishes. Command results and repository-wide status
+report retained paths. If rollback encounters a newer version, it preserves
+it and reports the location of any copy it could not restore.
+
+Each worktree or shared skill location retains one previous directory.
+LoopX leaves it there until you review it. Close editors using the old
+copy, recover any edits you want to keep, and move the retained directory
+elsewhere before replacing or removing another copy at the same location.
 
 New worktrees can be reconciled explicitly, without copying connection or
 Goal state:
@@ -63,7 +71,7 @@ loopx project-skill sync --project . --execute
 ```
 
 Uninstall with `--all-worktrees --execute` removes verified shared links and
-the corresponding shared copy. Preview the operation to see the affected
+moves the corresponding shared copy into recovery. Preview the operation to see the affected
 worktrees. Edits to the shared copy block the operation.
 Per-worktree install/uninstall refuses a shared link and requests the explicit
 repository-wide operation. Goal capability activation remains independent.

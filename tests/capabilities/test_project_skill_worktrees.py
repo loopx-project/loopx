@@ -83,7 +83,7 @@ def test_existing_install_is_worktree_local(repository):
     assert not _target(peer).exists()
 
 
-def test_share_preview_adoption_upgrade_and_uninstall(repository):
+def test_share_preview_adoption_upgrade_and_uninstall(repository, tmp_path):
     project, peer, source = repository
     install_project_skill(project, "example", source_root=source, execute=True)
     before_registry = (project / ".loopx" / "registry.json").read_bytes()
@@ -104,7 +104,7 @@ def test_share_preview_adoption_upgrade_and_uninstall(repository):
     assert not _manage(peer, source, execute=True)["changed"]
 
     (source / "SKILL.md").write_text("Version two\n")
-    _manage(peer, source, execute=True)
+    upgraded = _manage(peer, source, execute=True)
     assert (_target(project) / "SKILL.md").read_text() == "Version two\n"
     assert (_target(peer) / "SKILL.md").read_text() == "Version two\n"
     assert (project / ".loopx" / "registry.json").read_bytes() == before_registry
@@ -112,9 +112,24 @@ def test_share_preview_adoption_upgrade_and_uninstall(repository):
 
     _git(peer, "switch", "-c", "another-branch")
     assert (_target(peer) / "SKILL.md").read_text() == "Version two\n"
+    shared = _target(project).resolve()
+    old_shared = next(
+        Path(copy["path"]) for copy in upgraded["recovery_copies"]
+        if copy["target"] == str(shared)
+    )
+    old_content = (old_shared / "SKILL.md").read_bytes()
+    with pytest.raises(ValueError, match="move the retained skill copy"):
+        _manage(peer, source, "uninstall", execute=True)
+    assert _target(project).is_symlink() and _target(peer).is_symlink()
+    assert (old_shared / "SKILL.md").read_bytes() == old_content
+
+    archive = tmp_path / "archived previous shared copy"
+    old_shared.rename(archive)
     removed = _manage(peer, source, "uninstall", execute=True)
     assert removed["status"] == "missing"
     assert not _target(project).is_symlink() and not _target(peer).is_symlink()
+    assert (archive / "SKILL.md").read_bytes() == old_content
+    assert (old_shared / "SKILL.md").read_text() == "Version two\n"
 
 
 def test_sync_attaches_new_worktree_without_copying_goal_state(repository, tmp_path):
@@ -365,6 +380,51 @@ def test_edit_to_detached_copy_is_detected_before_cleanup(repository, monkeypatc
     assert not _target(peer).is_symlink()
 
 
+def test_cli_retains_save_while_second_worktree_is_in_final_validation(
+    repository, monkeypatch, capsys
+):
+    project, peer, _ = repository
+    peer_registry = peer / ".loopx" / "registry.json"
+    peer_registry.parent.mkdir()
+    peer_registry.write_text("{}\n")
+    args = ["--skill", "loopx-change-quality", "--format", "json"]
+    for root in (project, peer):
+        assert main(["project-skill", "install", *args, "--project", str(root), "--execute"]) == 0
+    capsys.readouterr()
+    skill = Path(".agents/skills/loopx-change-quality")
+    original_save = "saved after the first worktree passed final validation\n"
+    validate_previous = worktrees._SkillChange.validate_previous
+    validations = []
+
+    with (project / skill / "SKILL.md").open("r+") as editor:
+        def save_during_second_validation(change):
+            validations.append(change.target)
+            if change.target == peer / skill and validations.count(peer / skill) == 2:
+                assert validations.count(project / skill) == 2
+                editor.seek(0)
+                editor.write(original_save)
+                editor.truncate()
+                editor.flush()
+            validate_previous(change)
+
+        monkeypatch.setattr(worktrees._SkillChange, "validate_previous", save_during_second_validation)
+        common = [*args, "--project", str(project), "--all-worktrees"]
+        assert main(["project-skill", "install", *common, "--execute"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == "current"
+
+    assert (project / skill).is_symlink() and (peer / skill).is_symlink()
+    retained = {copy["target"]: Path(copy["path"]) for copy in result["recovery_copies"]}
+    assert set(retained) == {str(project / skill), str(peer / skill)}
+    assert not retained[str(project / skill)].is_relative_to((project / skill).parent)
+    assert (retained[str(project / skill)] / "SKILL.md").read_text() == original_save
+    assert (retained[str(peer / skill)] / "SKILL.md").read_bytes() == (
+        peer / skill / "SKILL.md"
+    ).read_bytes()
+    assert main(["project-skill", "status", *common]) == 0
+    assert json.loads(capsys.readouterr().out)["recovery_copies"] == result["recovery_copies"]
+
+
 def test_failed_upgrade_preserves_edited_publication_and_previous_shared_copy(
     repository, monkeypatch
 ):
@@ -382,9 +442,12 @@ def test_failed_upgrade_preserves_edited_publication_and_previous_shared_copy(
     with pytest.raises(ValueError, match="preserved skill recovery data"):
         _manage(project, source, execute=True)
     assert (_target(project) / "SKILL.md").read_text() == "user edit to the new release\n"
-    saved = list(shared.parent.glob(".loopx-skill-change-*/previous/SKILL.md"))
-    assert len(saved) == 1
-    assert saved[0].read_bytes() == original
+    status = _manage(project, source, "status")
+    previous = next(
+        Path(copy["path"]) for copy in status["recovery_copies"]
+        if copy["target"] == str(shared)
+    )
+    assert (previous / "SKILL.md").read_bytes() == original
 
 
 def test_multiple_host_surfaces_share_separate_verified_copies(repository):

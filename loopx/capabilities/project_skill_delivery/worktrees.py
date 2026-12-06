@@ -36,6 +36,7 @@ from .core import (
 
 
 _CHANGE_DIR_PREFIX = ".loopx-skill-change-"
+_RECOVERY_DIR = ".loopx-skill-recovery"
 
 
 def _store(common_dir: Path) -> Path:
@@ -150,25 +151,47 @@ def _move_into_empty_path(source: Path, target: Path) -> None:
     source.rename(target)
 
 
+def _recovery_path(target: Path) -> Path:
+    return target.parent.parent / _RECOVERY_DIR / target.name
+
+
+def _recovery_copies(items: list[dict[str, Any]]) -> list[dict[str, str]]:
+    copies = []
+    for item in items:
+        target = Path(item["target"])
+        previous = _recovery_path(target)
+        if _path_identity(previous) is not None:
+            copies.append({"target": str(target), "path": str(previous)})
+    return copies
+
+
 @dataclass
 class _SkillChange:
     target: Path
     directory: Path
+    previous: Path | None = None
     previous_check: Callable[[Path], None] | None = None
     installed_identity: tuple[int, int] | None = None
     installed_check: Callable[[Path], None] | None = None
 
-    @property
-    def previous(self) -> Path:
-        return self.directory / "previous"
-
-    def detach(self, check: Callable[[Path], None]) -> None:
-        self.target.rename(self.previous)
+    def detach(self, check: Callable[[Path], None], *, retain: bool = False) -> None:
+        previous = self.directory / "previous"
+        if retain:
+            # An editor holding an open file can write here even after readback.
+            # Keep the original inode outside the host's skill discovery root.
+            previous = _recovery_path(self.target)
+            if previous.parent.is_symlink():
+                raise ValueError(f"skill recovery directory cannot be a symlink: {previous.parent}")
+            previous.parent.mkdir(exist_ok=True)
+            if _path_identity(previous) is not None:
+                raise ValueError(f"move the retained skill copy before replacing this skill: {previous}")
+        _move_into_empty_path(self.target, previous)
+        self.previous = previous
         self.previous_check = check
         self.validate_previous()
 
     def validate_previous(self) -> None:
-        if self.previous_check is not None:
+        if self.previous is not None and self.previous_check is not None:
             self.previous_check(self.previous)
 
     def publish(self, staged: Path, check: Callable[[Path], None] | None = None) -> None:
@@ -197,7 +220,7 @@ class _SkillChange:
                     self.installed_check(installed)
             except (OSError, ValueError):
                 _move_into_empty_path(installed, self.target)
-        if self.previous_check is not None:
+        if self.previous is not None:
             _move_into_empty_path(self.previous, self.target)
 
 
@@ -211,7 +234,7 @@ def _begin_change(target: Path, changes: list[_SkillChange]) -> _SkillChange:
 
 @contextmanager
 def _rollback_on_error() -> Iterator[list[_SkillChange]]:
-    """Retain detached directories until their replacements read back."""
+    """Restore failed changes while retaining original skill copies on success."""
     changes: list[_SkillChange] = []
     try:
         yield changes
@@ -224,7 +247,8 @@ def _rollback_on_error() -> Iterator[list[_SkillChange]]:
                 change.rollback()
                 shutil.rmtree(change.directory)
             except OSError as rollback_error:
-                recovery.append(f"{change.directory}: {rollback_error}")
+                preserved = change.previous or change.directory
+                recovery.append(f"{preserved}: {rollback_error}")
         if recovery:
             raise ValueError(
                 f"{exc}; preserved skill recovery data at " + "; ".join(recovery)
@@ -249,7 +273,10 @@ def _link(item: dict[str, Any], changes: list[_SkillChange]) -> None:
     link = change.directory / "link"
     link.symlink_to(shared, target_is_directory=True)
     if observed == "local_copy":
-        change.detach(partial(_check_managed_copy, skill_id=target.name, surface=surface))
+        change.detach(
+            partial(_check_managed_copy, skill_id=target.name, surface=surface),
+            retain=True,
+        )
     change.publish(link)
 
 
@@ -290,7 +317,7 @@ def _change_shared_copies(
             )
         check = partial(_check_managed_copy, skill_id=skill_id, surface=surface)
         if previous_status != "missing":
-            change.detach(partial(check, digest=item["installed_digest"]))
+            change.detach(partial(check, digest=item["installed_digest"]), retain=True)
         if install:
             change.publish(staged, partial(check, digest=status["source_digest"]))
 
@@ -388,6 +415,7 @@ def _manage(
         "operation": operation,
         "mode": "execute" if execute else "preview",
         "worktrees": projections,
+        "recovery_copies": _recovery_copies(status["surfaces"] + projections),
         "changed": changed,
     }
     if operation == "status" or not execute or not changed:
@@ -455,4 +483,5 @@ def _sync(
         "mode": "execute" if execute else "preview",
         "changed": bool(changed),
         "worktrees": projections,
+        "recovery_copies": _recovery_copies(projections),
     }

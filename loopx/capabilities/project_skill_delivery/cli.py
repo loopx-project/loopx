@@ -41,6 +41,10 @@ def _render(payload: dict[str, object]) -> str:
             if item.get("error"):
                 line += f" ({item['error']})"
             lines.append(line)
+    recovery_copies = payload.get("recovery_copies")
+    for item in recovery_copies if isinstance(recovery_copies, list) else []:
+        if isinstance(item, dict):
+            lines.append(f"- retained copy of `{item['target']}` at `{item['path']}`")
     if payload.get("error"):
         lines.append(f"- error: `{payload.get('error')}`")
     return "\n".join([*lines, ""])
