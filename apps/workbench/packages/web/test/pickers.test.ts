@@ -409,3 +409,83 @@ test('a legacy combined model-effort id resolves to its model family and effort'
   assert.equal(modelName(models, 'gemini-4-argon-high'), 'Gemini 4 Argon');
   assert.deepEqual(effortsForModel(models, 'gemini-4-argon-high', []), ['low', 'medium', 'high']);
 });
+
+test('UsageMeter expands to show window percentage, 3-column request breakdown, compact action, and details toggle', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevResizeObserver = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
+  const { createElement } = await import('react');
+  const { default: TestRenderer, act } = await import('react-test-renderer');
+  const { UsageMeter } = await import('../src/components/Pickers.js');
+  const listeners = new Map<string, Set<(e: unknown) => void>>();
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        listeners.set(type, new Set([...(listeners.get(type) ?? []), fn]));
+      },
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      body: { nodeType: 1, children: [], createNodeMock: () => null },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: class { observe() {} disconnect() {} },
+  });
+  Object.defineProperty(globalThis, 'matchMedia', {
+    configurable: true,
+    value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  });
+  try {
+    setLocale('zh');
+    let compacted = 0;
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(UsageMeter, {
+        usage: { used: 124500, size: 272000, cost: { amount: 39.98, currency: 'USD' } },
+        sample: { scope: 'request', model: 'gpt-5.4', input: 124500, cacheRead: 85900, cacheWrite: 0, output: 177 },
+        api: null,
+        threadId: 'thread-usage',
+        onCompact: async () => { compacted += 1; },
+      }));
+    });
+    const trigger = renderer.root.findByProps({ className: 'usage' });
+    assert.match(trigger.props['aria-label'], /46%/);
+    await act(async () => { trigger.props.onClick(); });
+    const percentEl = renderer.root.findByProps({ className: 'context-percent' });
+    assert.equal(percentEl.children.join(''), '46%');
+    const usedEl = renderer.root.findByProps({ className: 'usage-used' });
+    assert.match(usedEl.children.join(''), /124\.5K \/ 272K · \$39\.98|125K \/ 272K · \$39\.98/);
+    const reqLabel = renderer.root.findByProps({ className: 'usage-request-label' });
+    assert.match(reqLabel.children.join(''), /gpt-5\.4/);
+    const cells = renderer.root.findAllByProps({ className: 'usage-cell' });
+    assert.equal(cells.length, 3, 'cacheRead, uncached input, and output render as 3 tiles');
+    const detailsBtn = renderer.root.findAllByProps({ className: 'usage-act' }).find((n) => n.props['aria-expanded'] === false);
+    assert.ok(detailsBtn, 'details toggle mounts in the footer');
+    await act(async () => { detailsBtn.props.onClick(); });
+    assert.ok(renderer.root.findAllByProps({ className: 'usage-more' }).length === 1, 'clicking details expands session totals container');
+    const compactBtn = renderer.root.findByProps({ className: 'usage-act context-compact' });
+    await act(async () => { await compactBtn.props.onClick(); });
+    assert.equal(compacted, 1, 'clicking compact triggers onCompact');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    setLocale('zh');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (prevResizeObserver) Object.defineProperty(globalThis, 'ResizeObserver', prevResizeObserver); else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    if (prevMatchMedia) Object.defineProperty(globalThis, 'matchMedia', prevMatchMedia); else Reflect.deleteProperty(globalThis, 'matchMedia');
+  }
+});

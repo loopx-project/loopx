@@ -840,58 +840,34 @@
   --radius-xl: 18px;
 }
 
-/* Serene indented sub-rows for forked branches & collaboration team members (only when present) */
-.sidebar-thread-branch {
-  display: flex;
-  flex-direction: column;
+/* Collapsible Calli sub-conversation & handoff-branch group: flat hairline card aligned with .thread-row */
+.handover-group {
+  margin: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 10px;
 }
 
-.sidebar-sub-wrap {
-  padding: 0 8px 3px 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+.handover-group > .thread-row {
+  margin: 0;
 }
 
-.sidebar-sub-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  align-self: flex-start;
-  padding: 1px 6px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--faint);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
+.handover-group.open {
+  margin: 4px 8px;
+  padding: 3px;
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
 }
 
-.sidebar-sub-toggle:hover {
-  background: var(--hover);
-  color: var(--muted);
-}
-
-.sidebar-subrows {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-left: 4px;
-  border-left: 1px solid var(--border);
-  margin-left: 6px;
-}
-
-.sidebar-subrow {
+.handover-toggle {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   width: 100%;
-  min-height: 27px;
-  padding: 3px 8px;
-  border: none;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
   border-radius: 7px;
-  background: transparent;
+  background: none;
   color: var(--muted);
   font: inherit;
   font-size: 12px;
@@ -899,47 +875,101 @@
   cursor: pointer;
 }
 
-.sidebar-subrow:hover {
+.handover-toggle:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.sidebar-subrow.active {
+.stack-line {
+  isolation: isolate;
+}
+
+.handover-group.open .stack-chip {
+  background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
+}
+
+.handover-members {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0 1px;
+}
+
+.handover-member {
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.handover-member.active {
   background: var(--active);
   color: var(--text);
   font-weight: 500;
 }
 
-.sidebar-subrow.is-done .sidebar-subrow-title {
-  color: var(--faint);
-}
-
-.sidebar-subrow-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidebar-sub-add {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  align-self: flex-start;
-  padding: 2px 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--faint);
-  font: inherit;
+.handover-member-time {
   font-size: 11px;
-  cursor: pointer;
 }
 
-.sidebar-sub-add:hover {
-  background: var(--hover);
-  color: var(--text);
+.handover-members .fork-add-row,
+.handover-members .fork-peek-more {
+  border-radius: 7px;
+  padding: 0 10px;
+}
+
+.compact .handover-toggle {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.compact .handover-member {
+  min-height: 38px;
+  padding: 4px 10px;
+}
+
+.compact .handover-member-name {
+  font-size: 13.5px;
+}
+
+.compact .handover-members .fork-add-row {
+  min-height: 34px;
+  font-size: 13px;
+}
+
+/* Clean flat context window usage popover (light & dark, desktop & mobile) */
+.composer-bar .usage {
+  width: 34px;
+  height: 34px;
+}
+
+.pop-panel.anchored-pop.context-usage-panel {
+  padding: 2px;
+  border-color: var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  background-image: none;
+  box-shadow: var(--shadow-pop);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.context-usage-panel .usage-cell,
+.context-usage-panel .usage-cmd {
+  background: color-mix(in srgb, var(--text) 3.8%, var(--surface));
+}
+
+:root[data-theme='dark'] .context-usage-panel .usage-cell,
+:root[data-theme='dark'] .context-usage-panel .usage-cmd {
+  background: var(--surface-2);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .context-usage-panel .usage-cell,
+  :root:not([data-theme='light']) .context-usage-panel .usage-cmd {
+    background: var(--surface-2);
+  }
 }
 
 .sidebar-scroll {

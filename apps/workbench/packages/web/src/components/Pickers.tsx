@@ -734,7 +734,7 @@ export function UsageMeter({ usage, sample, api, threadId, onCompact, onContext,
         )}
       </div>
     )}
-    {(onCompact || onContext) && (
+    {(onCompact || onContext || api) && (
       <div className="usage-foot">
         {onCompact && <button type="button" className="usage-act context-compact" disabled={compacting || compactDisabled || compactQueued}
           onClick={async () => {

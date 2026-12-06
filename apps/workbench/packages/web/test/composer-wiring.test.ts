@@ -20,7 +20,7 @@ test('the composer shows its controls inside the box for a new conversation and 
   assert.doesNotMatch(composerBlock, /header=\{draftMain \? null : header\}/, 'a new loop gets the same strip as a plain new conversation');
   assert.match(composerBlock, /\n\s+left=\{draftTeam \|\| controller\.turn \? undefined : left\}/, 'the in-box bottom-left controls stay');
   assert.match(composerBlock, /\n\s+right=\{draftTeam \|\| controller\.turn \? undefined : right\}/, 'the usage meter and the model picker stay at the box\'s bottom right');
-  assert.match(app, /const right = <ModelPicker \{\.\.\.modelPickerProps\} \/>;/, 'the model picker changes the model in place');
+  assert.match(app, /const right = \(\s*<>\s*\{usageSlot\}\s*<ModelPicker \{\.\.\.modelPickerProps\} \/>\s*<\/>\s*\);/, 'the usage meter sits right beside the model picker in the composer');
 });
 
 test('the new-thread agent picker offers only what this host can start, and a new loop only what can carry a goal', () => {

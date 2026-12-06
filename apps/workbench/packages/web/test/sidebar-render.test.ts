@@ -4,7 +4,9 @@ import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import type { ExternalSession, Thread } from '../src/api.js';
+import type { AgentMarkInfo } from '../src/thread-cache.js';
 import { t } from '../src/i18n/index.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -56,19 +58,21 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
 
     const parent = thread('Parent thread');
     const forkChild = thread('Fork branch', false, 'running');
-    const teamChild = thread('Team member');
+    const teamChild = thread('Team member', false, 'running');
     const branchHtml = renderToStaticMarkup(createElement(Sidebar, {
       threads: [parent],
-      forks: new Map([[parent.id, [{ thread: forkChild, kind: 'fork' as const }]]]),
+      forks: new Map([[parent.id, [{ thread: forkChild }]]]),
       members: new Map([[parent.id, [teamChild]]]),
       onForkSubchat() {},
       agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set<string>(), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
+    assert.match(branchHtml, /handover-group team-group open/, 'active sub-conversations open the Calli branch drawer');
     assert.match(branchHtml, /Fork branch/, 'forked sub-conversations remain reachable in the sidebar');
     assert.match(branchHtml, /Team member/, 'collaboration team members remain reachable in the sidebar');
-    assert.match(branchHtml, /sidebar-sub-add/, 'onForkSubchat action remains reachable when fork sub-rows expand');
-    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows use status dots instead of repeating Mobius icons');
+    assert.match(branchHtml, /handover-member-badge/, 'sub-conversation rows render tri-badge tiles');
+    assert.match(branchHtml, /fork-add-row/, 'onForkSubchat action remains reachable when fork sub-rows expand');
+    assert.equal((branchHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'sub-rows keep Mobius brand icon unique');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
@@ -134,4 +138,117 @@ test('the list is by time until the order button asks for folders; both show the
     assert.deepEqual(titles(folder), ['alpha', 'gamma', 'beta'], 'folders follow their newest conversation; inside a folder the newest comes first');
     assert.match(folder, /data-testid="sidebar-ws-strip"/, 'the same workspace strip is there in the folder view');
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
+test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, full branch management when expanded, and works on loop and merged views', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  });
+  const agents: AgentMarkInfo[] = [
+    { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' },
+    { id: 'claude', label: 'Claude', icon: 'M12 2l10 20H2z' },
+  ];
+  const make = (id: string, over: Partial<Thread> = {}): Thread => ({
+    id, title: id, agent: 'codex', cwd: '/work/project', cwdReal: '/work/project',
+    status: 'idle', queued: [], createdAt: '2026-03-01T10:00:00Z', updatedAt: '2026-03-01T10:00:00Z',
+    ...over,
+  } as Thread);
+
+  try {
+    // 1) Collapsed idle topic with 5 branches shows stacked mini-icons (3 + "+2") and expands on click to show tri-badges, fork-tag-pill, and "+ 接力新分支".
+    const root = make('loop-root', { title: 'Main loop topic', loopxInfo: { goalId: 'g-1', goalTitle: 'Ship feature', missing: false, basis: 'workbench', source: 'binding' } });
+    const forks = [
+      make('f-1', { title: 'Handoff check', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', forkTag: 'Review', updatedAt: '2026-03-05T10:00:00Z' }),
+      make('f-2', { title: 'Native fork', agent: 'codex', forkGroup: 'loop-root', forkKind: 'fork', updatedAt: '2026-03-04T10:00:00Z' }),
+      make('f-3', { title: 'Side ask', agent: 'claude', forkGroup: 'loop-root', forkKind: 'ask', updatedAt: '2026-03-03T10:00:00Z' }),
+      make('f-4', { title: 'Older branch 1', agent: 'codex', forkGroup: 'loop-root', forkKind: 'handoff', updatedAt: '2026-03-02T10:00:00Z' }),
+      make('f-5', { title: 'Older branch 2', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', doneAt: '2026-03-01T12:00:00Z', updatedAt: '2026-03-01T12:00:00Z' }),
+    ];
+    const selected: string[] = [];
+    const forkedFor: string[] = [];
+    const menuFor: string[] = [];
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [root],
+        forks: new Map([[root.id, forks.map((thread) => ({ thread }))]]),
+        agents, sections: [], selectedId: null,
+        onForkSubchat(th) { forkedFor.push(th.id); },
+        onSelect(id) { selected.push(id); },
+        onThreadMenu(th) { menuFor.push(th.id); },
+        onNew() {}, onNewIn() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const toggleBtn = renderer.root.findByProps({ className: 'handover-toggle' });
+    assert.equal(toggleBtn.props['aria-expanded'], false, 'idle branches start collapsed');
+    assert.equal(renderer.root.findAllByProps({ className: 'stack-chip dim' }).length, 3, 'collapsed stack shows 3 mini agent icons');
+    assert.equal(renderer.root.findByProps({ className: 'stack-more' }).children.join(''), '+2', 'collapsed stack shows +2 overflow');
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-members' }).length, 0);
+
+    // Click toggle -> expands all 5 branches + "+ 接力新分支"
+    await act(async () => { toggleBtn.props.onClick(); });
+    assert.equal(renderer.root.findByProps({ className: 'handover-toggle' }).props['aria-expanded'], true);
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-member-badge' }).length, 4, '4 non-done/non-status badges');
+    assert.equal(renderer.root.findAllByProps({ className: 'handover-member-badge has-status' }).length, 1, '1 done badge with check mark');
+    assert.equal(renderer.root.findByProps({ className: 'fork-tag-pill' }).children.join(''), 'Review');
+    const firstChildBtn = renderer.root.findByProps({ 'data-thread-id': 'f-1' });
+    await act(async () => { firstChildBtn.props.onClick(); });
+    assert.deepEqual(selected, ['f-1']);
+    await act(async () => { firstChildBtn.props.onContextMenu({ preventDefault() {}, clientX: 10, clientY: 20 }); });
+    assert.deepEqual(menuFor, ['f-1']);
+    const addBtn = renderer.root.findByProps({ className: 'fork-add-row' });
+    await act(async () => { addBtn.props.onClick(); });
+    assert.deepEqual(forkedFor, ['loop-root']);
+    await act(async () => { renderer.unmount(); });
+
+    // 2) Hot branch auto-opens in peek mode with fork-peek-more; clicking fork-peek-more reveals quiet branches & fork-add-row.
+    const hotFork = make('f-hot', { title: 'Hot running branch', agent: 'claude', forkGroup: 'loop-root', forkKind: 'handoff', status: 'running', updatedAt: '2026-03-06T10:00:00Z' });
+    const quietFork = make('f-quiet', { title: 'Quiet branch', agent: 'codex', forkGroup: 'loop-root', forkKind: 'fork', updatedAt: '2026-03-02T10:00:00Z' });
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [root],
+        forks: new Map([[root.id, [{ thread: hotFork }, { thread: quietFork }]]]),
+        agents, sections: [], selectedId: null,
+        onForkSubchat() {}, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-hot' }).length, 1, 'hot branch auto-peeks');
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-quiet' }).length, 0, 'quiet branch folds behind peek-more');
+    const peekMore = renderer.root.findByProps({ className: 'fork-peek-more' });
+    await act(async () => { peekMore.props.onClick(); });
+    assert.equal(renderer.root.findAllByProps({ 'data-thread-id': 'f-quiet' }).length, 1, 'clicking peek-more reveals quiet branches');
+    assert.equal(renderer.root.findAllByProps({ className: 'fork-add-row' }).length, 1, 'add branch row appears once all branches are expanded');
+    await act(async () => { renderer.unmount(); });
+
+    // 3) Cross-machine merged view preserves sub-conversation drawer and routes clicks via onOpenElsewhere.
+    const remoteRoot = make('remote-root', { title: 'Remote main', updatedAt: '2026-03-06T11:00:00Z' });
+    const remoteFork = make('remote-fork', { title: 'Remote active branch', agent: 'claude', forkGroup: 'remote-root', forkKind: 'handoff', status: 'running', updatedAt: '2026-03-06T12:00:00Z' });
+    const openedElsewhere: Array<[string | null, string]> = [];
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads: [],
+        merged: [{ hostId: 'gpu', label: 'GPU', state: 'live', at: '2026-03-06T12:00:00Z', threads: [remoteRoot, remoteFork], agents }],
+        hostId: null,
+        agents, sections: [], selectedId: null,
+        onOpenElsewhere(h, id) { openedElsewhere.push([h, id]); },
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const remoteBranchBtn = renderer.root.findByProps({ 'data-thread-id': 'remote-fork' });
+    await act(async () => { remoteBranchBtn.props.onClick(); });
+    assert.deepEqual(openedElsewhere, [['gpu', 'remote-fork']]);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
 });

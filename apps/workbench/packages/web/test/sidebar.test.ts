@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, snoozeTimeLabel, taggedAgents, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -479,4 +479,68 @@ test('workspace chips that share a folder name say the shortest tail that tells 
   assert.equal(folded[0]!.key, '/data00/me/code/loopx');
   assert.equal(folded[0]!.label, 'loopx', 'a lone folder keeps its bare name');
   assert.equal(folded[0]!.count, 2);
+});
+
+test('nested fork branches bubble urgency, activity time, done-parent rescue, peek slicing, and merged host folding', () => {
+  const now = new Date('2026-03-10T15:00:00Z');
+  const root = thread('root-1', { title: 'Root topic', updatedAt: '2026-03-01T10:00:00Z', doneAt: '2026-03-02T10:00:00Z' });
+  const quietFork = thread('fork-quiet', { title: 'Old branch', forkGroup: 'root-1', forkKind: 'handoff', updatedAt: '2026-03-03T10:00:00Z' });
+  const waitingFork = thread('fork-wait', { title: 'Needs decision branch', forkGroup: 'root-1', forkKind: 'handoff', waiting: true, updatedAt: '2026-03-10T14:00:00Z' });
+  const runningFork = thread('fork-run', { title: 'Running branch', forkGroup: 'root-1', forkKind: 'fork', status: 'running', updatedAt: '2026-03-10T13:00:00Z' });
+  const doneFork = thread('fork-done', { title: 'Finished branch', forkGroup: 'root-1', forkKind: 'ask', doneAt: '2026-03-05T10:00:00Z', updatedAt: '2026-03-05T10:00:00Z' });
+  const all = [root, quietFork, waitingFork, runningFork, doneFork];
+  const forks = forkGroupsByRoot(all);
+
+  // Activity bubbles the done parent out of done into priority when an active branch waits on the user.
+  const activity = buildActivity([root], '', now, null, { forks });
+  assert.equal(activity.done.length, 0);
+  assert.deepEqual(activity.groups[0]?.key, 'priority');
+  assert.deepEqual(ids(activity.groups[0]!.threads), ['root-1']);
+  assert.equal(sidebarAttentionCount([root], null, { forks }), 1);
+
+  // Search matches child branch titles too.
+  const found = buildActivity([root], 'decision', now, null, { forks });
+  assert.equal(found.count, 1);
+
+  // Status partition bubbles a parent with a waiting or running fork.
+  const partitioned = partitionSidebarStatusGroups([root], { selectedId: null, forks });
+  assert.deepEqual(ids(partitioned.need), ['root-1']);
+
+  // Peek slicing keeps hot branches (waiting / running / selected) and counts quiet branches.
+  const forkItems = forks.get('root-1')!;
+  const peeked = sliceParallelBranches(forkItems, [], null, true);
+  assert.deepEqual(peeked.forks.map((f) => f.thread.id), ['fork-wait', 'fork-run']);
+  assert.equal(peeked.hiddenCount, 2);
+  assert.equal(isHotFork(waitingFork, null), true);
+  assert.equal(isHotFork(quietFork, null), false);
+  assert.equal(isHotFork(quietFork, 'fork-quiet'), true);
+  assert.ok(compareBranches(waitingFork, runningFork, null) < 0);
+
+  // Full slice orders urgent first, undone before done, newest first.
+  const full = sliceParallelBranches(forkItems, [], null, false);
+  assert.deepEqual(full.forks.map((f) => f.thread.id), ['fork-wait', 'fork-run', 'fork-quiet', 'fork-done']);
+  assert.equal(full.hiddenCount, 0);
+
+  // Merged list folds grouped forks and collaboration team members across machines.
+  const remoteLead = thread('remote-lead', { title: 'Remote topic', updatedAt: '2026-03-09T10:00:00Z' });
+  const remoteMember = thread('remote-member', {
+    title: 'Remote teammate',
+    waiting: true,
+    updatedAt: '2026-03-10T14:30:00Z',
+    coordination: { rootId: 'remote-lead', children: 0, paused: false, doing: 'Running check', retired: false },
+  });
+  const remoteFork = thread('remote-fork', { title: 'Remote handoff', forkGroup: 'remote-lead', forkKind: 'handoff', updatedAt: '2026-03-10T12:00:00Z' });
+  const merged = buildMerged(
+    [
+      { hostId: null, label: 'local', state: 'live', at: '2026-03-10T15:00:00Z', threads: all },
+      { hostId: 'gpu', label: 'GPU', state: 'live', at: '2026-03-10T15:00:00Z', threads: [remoteLead, remoteMember, remoteFork] },
+    ],
+    '',
+    now,
+    null,
+  );
+  assert.equal(merged.count, 2, 'only root topics appear as top-level rows across hosts');
+  assert.deepEqual(teamMembersByRoot([remoteLead, remoteMember]).get('remote-lead')?.map((m) => m.id), ['remote-member']);
+  assert.deepEqual(merged.groups[0]?.key, 'priority');
+  assert.deepEqual(merged.groups[0]?.items.map((item) => item.thread.id), ['remote-lead', 'root-1']);
 });

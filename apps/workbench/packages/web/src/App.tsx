@@ -3168,7 +3168,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onEffort: (v: string | null) => selected ? updateSelected({ effort: v }) : modelPreferences.change(draftAgent, { model: draftModel, effort: v }),
   };
 
-  const right = <ModelPicker {...modelPickerProps} />;
+  const right = (
+    <>
+      {usageSlot}
+      <ModelPicker {...modelPickerProps} />
+    </>
+  );
 
   const settingsGroups: SettingsGroup[] = [
     { label: t('settings.preferences'), entries: [
