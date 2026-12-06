@@ -145,6 +145,40 @@ Keep that attempt blocked; do not delete arbitrary matching resources or edit
 the receipt to make replay look successful. A completed candidate remains
 subject to the outer Turn's independent validator on replay.
 
+### Read a finished result without contacting Ark
+
+`loopx-ark-turn <same-options> --read-result-turn-key "$TURN_KEY"` reads
+the original Host request as a UTF-8 JSON object on stdin, up to 256,000
+bytes. Duplicate keys and non-finite numbers are refused. Supply the exact request
+from the dispatch record, using the same profile and private receipt store.
+The Python entry point is `loopx_ark_turn.receipt_lookup.lookup_result(config,
+turn_key, request)`. This is a private result read for a trusted caller.
+`--inspect-turn-key` continues to return a summary without the candidate.
+
+A successful lookup exits 0 and returns `{"ok":true,"candidate":{...}}`.
+The receipt must be finished, with acknowledged tool results and confirmed
+absence of both attempt-owned resources. A receipt with recorded tool calls
+requires an execution profile that configured tools. The lookup checks the
+exact binding and bounded candidate envelope against the adapter's normal
+result builder. Turn Core owns semantic result validation, task validation,
+writeback and settlement. It takes no writer lock, creates no files, and does
+not read an Ark credential, call the provider, or start an MCP server.
+
+A refused lookup exits 1 and returns `{"ok":false,"reason":"..."}`:
+
+| Reason | Meaning |
+| --- | --- |
+| `host_receipt_invalid_request` | The original Host request is missing, malformed, or outside the request limits. |
+| `host_receipt_missing` | No receipt exists for the requested Turn. |
+| `host_receipt_binding_mismatch` | The Turn key, request digest, or execution profile does not match. |
+| `host_receipt_not_finished` | The receipt did not reach a successful finished stage. |
+| `host_receipt_tool_effect_unknown` | A local tool effect or provider acknowledgement is still uncertain. |
+| `host_receipt_cleanup_unconfirmed` | Attempt-owned resource absence has not been confirmed. |
+| `host_receipt_invalid` | The receipt cannot be read as a bounded regular-file snapshot or its state or candidate is invalid. |
+
+Keep this output private. Use the existing inspection summary for operator
+diagnostics and continue to validate the candidate before any Turn settlement.
+
 To disable, remove the explicit host-command selection and stop any running
 adapter before restoring the previous profile. Retain private receipts until
 owned cloud resources are confirmed absent. Uninstall with
