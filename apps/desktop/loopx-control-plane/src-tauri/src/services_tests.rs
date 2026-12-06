@@ -895,6 +895,284 @@ fn discovers_and_promotes_fnm_volta_mise_and_asdf_node24_over_older_system_node(
 }
 
 #[test]
+fn bundled_node_sidecar_candidates_follow_unix_and_windows_bundle_layouts() {
+    assert_eq!(bundled_node_filename(false), "loopx-node");
+    assert_eq!(bundled_node_filename(true), "loopx-node.exe");
+
+    let macos_app_exe = Path::new("/Applications/LoopX.app/Contents/MacOS/loopx-control-plane");
+    assert_eq!(
+        bundled_node_candidates_for_app(macos_app_exe, false),
+        vec![Path::new("/Applications/LoopX.app/Contents/MacOS").join("loopx-node")]
+    );
+
+    let linux_app_exe = Path::new("/usr/bin/loopx-control-plane");
+    assert_eq!(
+        bundled_node_candidates_for_app(linux_app_exe, false),
+        vec![Path::new("/usr/bin").join("loopx-node")]
+    );
+
+    let windows_app_exe = Path::new("LoopX").join("loopx-control-plane.exe");
+    assert_eq!(
+        bundled_node_candidates_for_app(&windows_app_exe, true),
+        vec![Path::new("LoopX").join("loopx-node.exe")]
+    );
+}
+
+#[cfg(unix)]
+fn bundled_node_fixture(bundle_dir: &Path, body: &str, mode: u32) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(bundle_dir).expect("bundle dir");
+    let app_exe = bundle_dir.join("loopx-control-plane");
+    fs::write(&app_exe, "#!/bin/sh\nexit 0\n").expect("app exe fixture");
+    fs::set_permissions(&app_exe, fs::Permissions::from_mode(0o755)).expect("app exe mode");
+    let sidecar = bundle_dir.join("loopx-node");
+    fs::write(&sidecar, body).expect("bundled node fixture");
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(mode)).expect("bundled node mode");
+    (app_exe, sidecar)
+}
+
+#[test]
+#[cfg(unix)]
+fn bundled_node_sidecar_takes_precedence_over_host_path_and_nvm_and_is_idempotent() {
+    let root = tempfile::tempdir().expect("bundled precedence fixture");
+    let home = root.path().join("home");
+    let local_bin = home.join(".local/bin");
+    let host_v22 = root.path().join("host-v22/bin");
+    let host_v24 = root.path().join("host-v24/bin");
+    let nvm_root = nvm_fixture(&home.join(".nvm"), "v24.22.1");
+    node_fixture(&local_bin, "22.22.3");
+    node_fixture(&host_v22, "22.22.3");
+    node_fixture(&host_v24, "24.22.0");
+    node_fixture(&nvm_root.join("versions/node/v24.22.1/bin"), "24.22.1");
+
+    let bundle_dir = root.path().join("LoopX.app/Contents/MacOS");
+    let (app_exe, sidecar) = bundled_node_fixture(
+        &bundle_dir,
+        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
+        0o755,
+    );
+    let shim_root = root.path().join("shim-cache");
+    let inherited = env::join_paths([&host_v22, &host_v24]).expect("inherited PATH");
+
+    let search = runtime_search_path_for_bundled_app(
+        &app_exe,
+        &shim_root,
+        Some(home.clone().into_os_string()),
+        Some(inherited),
+        Some(&nvm_root),
+        Some(host_v24.as_os_str()),
+    );
+    let paths: Vec<_> = env::split_paths(&search).collect();
+    assert!(
+        paths[0].starts_with(&shim_root),
+        "bundled Node sidecar shim dir must lead PATH: {paths:?}"
+    );
+    assert!(
+        paths.contains(&local_bin),
+        "user ~/.local/bin must remain reachable for non-Node tools"
+    );
+    assert!(
+        paths.contains(&host_v24),
+        "inherited PATH entries must remain reachable for non-Node tools"
+    );
+    assert!(
+        !paths.iter().any(|entry| entry.starts_with(&nvm_root)),
+        "packaged Desktop with a verified bundled Node sidecar must skip host nvm discovery"
+    );
+
+    let resolved = resolve_executable_path("node", Some(search.as_os_str()))
+        .expect("bundled search path must resolve node");
+    assert_eq!(resolved, paths[0].join("node"));
+    assert_eq!(
+        fs::canonicalize(&resolved).expect("canonical resolved node"),
+        fs::canonicalize(&sidecar).expect("canonical bundled sidecar"),
+        "resolved `node` must target the bundled `loopx-node` sidecar"
+    );
+    assert_eq!(
+        node_environment_in_path(Some(search.as_os_str())),
+        (true, Some("24.23.0".to_string())),
+        "diagnostics must observe the bundled Node 24 sidecar version"
+    );
+
+    let again = runtime_search_path_for_bundled_app(
+        &app_exe,
+        &shim_root,
+        Some(home.into_os_string()),
+        Some(search.clone()),
+        Some(&nvm_root),
+        Some(host_v24.as_os_str()),
+    );
+    assert_eq!(again, search, "bundled Node search path must be idempotent");
+}
+
+#[test]
+#[cfg(unix)]
+fn missing_or_invalid_bundled_node_sidecar_falls_back_to_host_discovery() {
+    let root = tempfile::tempdir().expect("fallback fixture");
+    let home = root.path().join("home");
+    let host_v22 = root.path().join("host-v22/bin");
+    let nvm_root = home.join(".nvm");
+    let nvm_v24 = nvm_root.join("versions/node/v24.21.0/bin");
+    node_fixture(&host_v22, "22.22.3");
+    node_fixture(&nvm_v24, "24.21.0");
+    let shim_root = root.path().join("shim-cache");
+
+    // 1. Missing sidecar (unpackaged dev/test binary layout).
+    let dev_dir = root.path().join("target/debug");
+    fs::create_dir_all(&dev_dir).expect("dev dir");
+    let dev_exe = dev_dir.join("loopx-control-plane");
+    fs::write(&dev_exe, "#!/bin/sh\nexit 0\n").expect("dev exe");
+    assert_eq!(resolve_verified_bundled_node(&dev_exe), None);
+
+    let dev_search = runtime_search_path_for_bundled_app(
+        &dev_exe,
+        &shim_root,
+        Some(home.clone().into_os_string()),
+        Some(host_v22.clone().into_os_string()),
+        Some(&nvm_root),
+        None,
+    );
+    let dev_paths: Vec<_> = env::split_paths(&dev_search).collect();
+    assert!(
+        !dev_paths[0].starts_with(&shim_root),
+        "missing bundled sidecar must not prepend a bundled shim directory"
+    );
+    assert!(
+        dev_paths.contains(&nvm_v24),
+        "missing bundled sidecar must fall back to host nvm discovery"
+    );
+    let dev_resolved = resolve_executable_path("node", Some(dev_search.as_os_str()))
+        .expect("dev fallback must resolve a qualifying host Node");
+    assert_ne!(
+        dev_resolved,
+        host_v22.join("node"),
+        "dev fallback must never leave older 22.22.3 ahead of qualifying Node 24"
+    );
+    let (dev_ver, dev_pre) =
+        probe_node_executable_version(&dev_resolved).expect("dev fallback node version");
+    assert!(
+        is_supported_node_version(dev_ver, dev_pre),
+        "dev fallback Node {dev_ver:?} must satisfy MINIMUM_SUPPORTED_NODE"
+    );
+
+    // 2. Corrupt, non-executable, unparseable, or below-floor sidecars all fail
+    // verification and cleanly fall back to host Node 24 discovery.
+    let invalid_cases = [
+        ("non_executable", "#!/bin/sh\nprintf 'v24.23.0\\n'\n", 0o644),
+        ("nonzero_exit", "#!/bin/sh\nexit 1\n", 0o755),
+        ("corrupt_output", "#!/bin/sh\nprintf 'not-a-version\\n'\n", 0o755),
+        ("below_floor_22", "#!/bin/sh\nprintf 'v22.22.3\\n'\n", 0o755),
+        ("below_floor_24_20", "#!/bin/sh\nprintf 'v24.20.9\\n'\n", 0o755),
+        ("prerelease_at_floor", "#!/bin/sh\nprintf 'v24.21.0-rc.1\\n'\n", 0o755),
+    ];
+    for (label, body, mode) in invalid_cases {
+        let bundle_dir = root.path().join(format!("invalid-{label}"));
+        let (app_exe, _sidecar) = bundled_node_fixture(&bundle_dir, body, mode);
+        assert_eq!(
+            resolve_verified_bundled_node(&app_exe),
+            None,
+            "{label}: invalid bundled sidecar must be rejected"
+        );
+        let fallback_search = runtime_search_path_for_bundled_app(
+            &app_exe,
+            &shim_root,
+            Some(home.clone().into_os_string()),
+            Some(host_v22.clone().into_os_string()),
+            Some(&nvm_root),
+            None,
+        );
+        let fallback_paths: Vec<_> = env::split_paths(&fallback_search).collect();
+        assert!(
+            !fallback_paths[0].starts_with(&shim_root),
+            "{label}: rejected bundled sidecar must not prepend a bundled shim directory"
+        );
+        assert!(
+            fallback_paths.contains(&nvm_v24),
+            "{label}: rejected bundled sidecar must fall back to host nvm discovery"
+        );
+        let resolved = resolve_executable_path("node", Some(fallback_search.as_os_str()))
+            .unwrap_or_else(|| panic!("{label}: fallback must resolve a qualifying host Node"));
+        assert_ne!(
+            resolved,
+            host_v22.join("node"),
+            "{label}: rejected bundled sidecar must never leave older 22.22.3 winning"
+        );
+        let (ver, pre) = probe_node_executable_version(&resolved)
+            .unwrap_or_else(|| panic!("{label}: fallback node must report a parseable version"));
+        assert!(
+            is_supported_node_version(ver, pre),
+            "{label}: fallback Node {ver:?} must satisfy MINIMUM_SUPPORTED_NODE"
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_app_executable_resolves_bundled_node_beside_canonical_binary() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().expect("symlink app fixture");
+    let real_dir = root.path().join("real-bundle/Contents/MacOS");
+    let (real_exe, sidecar) = bundled_node_fixture(
+        &real_dir,
+        "#!/bin/sh\nprintf 'v24.23.0\\n'\n",
+        0o755,
+    );
+    let link_dir = root.path().join("launcher-bin");
+    fs::create_dir_all(&link_dir).expect("launcher dir");
+    let link_exe = link_dir.join("loopx-control-plane");
+    symlink(&real_exe, &link_exe).expect("symlink app exe");
+
+    assert_eq!(
+        resolve_verified_bundled_node(&link_exe),
+        Some(fs::canonicalize(&sidecar).expect("canonical sidecar")),
+        "symlinked launcher must find bundled loopx-node alongside the canonical binary"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_bundled_node_shim_dir_materializes_node_exe_idempotently() {
+    let root = tempfile::tempdir().expect("windows shim fixture");
+    let bundle_dir = root.path().join("LoopX");
+    fs::create_dir_all(&bundle_dir).expect("bundle dir");
+    let sidecar = bundle_dir.join("loopx-node.exe");
+    fs::write(&sidecar, b"synthetic-windows-node-exe").expect("write sidecar");
+    let shim_root = root.path().join("shim-cache");
+
+    let first = prepare_bundled_node_bin_dir(&sidecar, &shim_root)
+        .expect("windows shim dir must be created");
+    let node_exe = first.join("node.exe");
+    assert!(node_exe.is_file(), "windows shim must expose node.exe");
+    assert_eq!(
+        fs::read(&node_exe).expect("read node.exe"),
+        b"synthetic-windows-node-exe"
+    );
+
+    let second = prepare_bundled_node_bin_dir(&sidecar, &shim_root)
+        .expect("windows shim dir must be idempotent");
+    assert_eq!(first, second);
+
+    let host_bin = root.path().join("host-node");
+    fs::create_dir_all(&host_bin).expect("host bin");
+    fs::write(host_bin.join("node.exe"), b"older-host-node").expect("host node");
+    let search = runtime_search_path_with_bundled(
+        Some(root.path().join("home").into_os_string()),
+        Some(host_bin.into_os_string()),
+        Some(first.clone()),
+    );
+    let paths: Vec<_> = env::split_paths(&search).collect();
+    assert_eq!(paths[0], first, "bundled Windows Node shim must lead PATH");
+    let resolved = resolve_executable_path("node", Some(search.as_os_str()))
+        .expect("Windows PATH must resolve bundled node.exe ahead of host Node");
+    assert_eq!(resolved.parent(), Some(first.as_path()));
+    assert_eq!(
+        fs::canonicalize(&resolved).expect("canonical resolved windows node"),
+        fs::canonicalize(&node_exe).expect("canonical bundled windows node"),
+        "Windows PATH must resolve bundled node.exe ahead of host Node"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn nvm_root_follows_configured_directory_and_conventional_home() {
     match env::var_os("NVM_DIR").filter(|value| !value.is_empty()) {

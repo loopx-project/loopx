@@ -38,6 +38,7 @@ jobs:
         with:
           node-version: "24"
       - run: python3 scripts/desktop_runtime_bundle.py
+      - run: python3 scripts/desktop_node_sidecar.py
       - run: python3 -m unittest discover -s tests/desktop -p 'test_*.py'
       - run: cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
         working-directory: apps/desktop/loopx-control-plane/src-tauri
@@ -59,6 +60,7 @@ jobs:
         with:
           node-version: "24"
       - run: python scripts/desktop_runtime_bundle.py
+      - run: python scripts/desktop_node_sidecar.py
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
