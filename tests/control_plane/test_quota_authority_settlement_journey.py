@@ -23,7 +23,7 @@ from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.entrypoint import main as cli_main
 from loopx.presentation.renderers.quota_event_markdown import render_quota_slot_preview_markdown
-from loopx.rollout_event_log import rollout_event_log_path
+from loopx.rollout_event_log import iter_rollout_events, rollout_event_log_path
 from loopx.state_refresh import render_state_refresh_markdown
 from loopx.todos import complete_goal_todo, list_goal_todos
 
@@ -706,6 +706,68 @@ def hard_lease_todo_cli(tmp_path, provider):
         return cli._run_cli(registry, runtime, *args, *scope, cwd=project)
 
     return project, runtime, registry, run
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_heartbeat_rechecks_lease_retired_before_receipt_append(hard_lease_todo_cli, monkeypatch):
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from loopx.cli_commands import quota_should_run
+
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    code, inspected = run("task-lease", "inspect")
+    assert code == 0 and inspected["active"], inspected
+    lease = inspected["lease"]
+    original_append = quota_should_run._append_quota_heartbeat_receipt
+    retired = False
+
+    def delivery_admissions():
+        return [
+            row["details"] for row in iter_rollout_events(rollout_event_log_path(runtime, cli.GOAL_ID))
+            if row["event_kind"] == "quota_should_run" and row["run_id"] == cli.TURN_ID
+            and row["details"].get("closeout_required") is True
+        ]
+
+    def retire_before_append(payload, args, **kwargs):
+        nonlocal retired
+        if not retired and payload.get("normal_delivery_allowed") is True:
+            assert payload["execution_preparation"]["state"] == "ready"
+            retired = True
+            release = subprocess.run([
+                sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+                "--runtime-root", str(runtime), "--format", "json", "task-lease", "release",
+                "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--owner", cli.AGENT_ID,
+                "--idempotency-key", lease["idempotency_key"], "--expected-version", str(lease["version"]),
+            ], cwd=project, capture_output=True, text=True, check=True, timeout=30)
+            assert json.loads(release.stdout)["released"]
+        return original_append(payload, args, **kwargs)
+
+    monkeypatch.setattr(quota_should_run, "_append_quota_heartbeat_receipt", retire_before_append)
+    monkeypatch.chdir(project)
+    stdout = StringIO()
+    with redirect_stdout(stdout), redirect_stderr(StringIO()):
+        code = cli_main([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "quota",
+            "should-run", "--codex-app", "--context-delivery", "off", "--goal-id", cli.GOAL_ID,
+            "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
+        ])
+    decision = json.loads(stdout.getvalue())
+    assert retired and code == 0, decision
+    assert decision["normal_delivery_allowed"] is False
+    assert decision["execution_preparation"]["state"] == "claim_required"
+    assert not delivery_admissions()
+    assert cli._spend_run_count(runtime) == 0
+
+    code, replacement = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and replacement["execution_managed"], replacement
+    code, ready = _guard(project, runtime, registry)
+    assert code == 0 and ready["normal_delivery_allowed"], ready
+    assert ready["execution_preparation"]["lease_epoch"] > lease["lease_epoch"]
+    assert [row["prepared_lease_epoch"] for row in delivery_admissions()] == [
+        ready["execution_preparation"]["lease_epoch"],
+    ]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
