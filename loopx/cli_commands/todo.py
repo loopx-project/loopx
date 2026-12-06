@@ -322,13 +322,15 @@ def handle_todo_command(
             }
         elif args.todo_command == "add":
             validate_todo_add_options(args)
-            replan_obligation_id = _validated_replan_successor_obligation(
+            replan_obligation_id, successor_revision = _validated_replan_successor_obligation(
                 args,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
+                goal_ref=goal_ref,
             )
             add_todo = partial(
                 add_goal_todo,
+                expected_provider_revision=successor_revision,
                 operation_id=args.operation_id,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
