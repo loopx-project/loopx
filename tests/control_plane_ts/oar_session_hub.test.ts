@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createNetServer } from "node:net";
@@ -1744,7 +1745,16 @@ test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTE
 });
 
 test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
-  const dir = await tempDir(t, "oar-host-server-");
+  const dir = await mkdtemp(path.join(tmpdir(), "oar-host-server-"));
+  let child: ChildProcess | undefined;
+  t.after(async () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
@@ -1757,7 +1767,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       privateHelper, dir]);
     pythonArgs.push("--python", python);
   }
-  const child = spawn(
+  child = spawn(
     process.execPath,
     [...nodeTypescriptFlags(), "--experimental-sqlite", "--experimental-strip-types", serverPath, "--info", infoPath, "--fingerprint", "fp-test", ...pythonArgs],
     {
@@ -1770,9 +1780,6 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  t.after(() => {
-    if (child.exitCode === null) child.kill("SIGTERM");
-  });
 
   // Wait for locator publication.
   let info: { host: string; port: number; token: string } | null = null;
@@ -1974,4 +1981,8 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   })}\n`);
   const shutdownFrame = await waitForFrame((f) => f.request_id === "shutdown-1" && "ok" in f);
   assert.equal(shutdownFrame.ok, true);
+  // The host retires its locator after acknowledging shutdown. Keep its directory alive until exit.
+  if (child.exitCode === null && child.signalCode === null) {
+    await once(child, "exit", { signal: AbortSignal.timeout(10_000) });
+  }
 });
