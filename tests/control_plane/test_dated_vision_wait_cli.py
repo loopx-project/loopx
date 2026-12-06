@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 from math import ceil
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -86,6 +87,90 @@ def cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
         capture_output=True, text=True, check=False, timeout=90,
     )
     return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_delegation_only_review_settles_original_revision_after_link(tmp_path, isolated_effect, provider):
+    from loopx.control_plane.collaboration.peers import request
+
+    registry, runtime, state = fixture(tmp_path, with_vision=False)
+    sender = "agent-peer"
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["coordination"]["registered_agents"].append(sender)
+    registry.write_text(json.dumps(configuration))
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    def call(*args, expected_code=0):
+        code, payload = cli(registry, runtime, *args)
+        assert code == expected_code, payload
+        return payload
+
+    scope = ("--goal-id", GOAL, "--agent-id", AGENT)
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
+    original_wait = call(*guard, "before-incoming-request")
+    assert not original_wait["heartbeat_receipt"].get("settlement_identity")
+    returned = request(runtime, registry, GOAL, sender, AGENT, "verify-published-artifact", {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Independently verify a published artifact.",
+        "context": "A previously unavailable source now supplies the artifact.",
+        "constraints": [], "inputs": [], "acceptance": ["Verify the artifact."],
+        "return_requirement": "Return the verification result to the requester.",
+    })
+    assert returned["ok"]
+    subject = (*scope, "--request-id", returned["request_id"])
+    turn = "incoming-delegation-review"
+    admitted = call(*guard, turn)
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert identity["binding_kind"] == "autonomous_replan"
+    trigger = admitted["autonomous_replan_obligation"]["triggers"]
+    assert [row["kind"] for row in trigger] == ["unlinked_incoming_delegation"]
+    exact_revision = returned["request_id"] + ":1"
+    assert trigger[0]["frontier_revision"] == exact_revision
+    call("manager-inbox", "read", *subject)
+    call("manager-inbox", "acknowledge", *subject, "--decision", "adopt", "--reason", "Verify this source.")
+    todo = call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+                "--text", "Verify the published artifact", "--task-class", "advancement_task",
+                "--action-kind", "validate", "--target-key", "published-artifact")
+    call("manager-inbox", "link", *subject, "--related-todo-id", todo["todo_id"])
+
+    actions = admitted["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    def projected(operation):
+        argv = shlex.split(next(action for action in actions if operation in action))
+        return argv[argv.index("--format") + 2:]
+
+    replacements = {
+        "<advanced|blocked|exploration_exhausted|no_followup>": "advanced",
+        "<surface-id>": "published-artifact",
+        "<hypothesis-id>": "artifact-ready",
+        "<probe-kind>": "inspection",
+        "<evidence-id>": "evidence:published-artifact",
+    }
+    writeback = [replacements.get(arg, arg) for arg in projected("refresh-state")]
+    writeback += ["--no-global-sync", "--suppress-external-sinks"]
+    different_turn = ["not-admitted" if arg == turn else arg for arg in writeback]
+    denied = call(*different_turn, expected_code=1)
+    assert denied.get("appended") is not True
+    result = call(*writeback)
+    assert result["settlement_identity"] == identity
+    assert result["settlement_progress"]["state"] == "spend_required"
+    delta = result["autonomous_replan_ack"]["semantic_delta"]
+    assert delta["obligation_id"] == identity["replan_obligation_id"]
+    assert delta["trigger_checkpoints"] == [
+        {"kind": "unlinked_incoming_delegation", "frontier_revision": exact_revision},
+    ]
+    blocked = call(*guard, "successor-work")
+    assert blocked["effective_action"] == "unsettled_host_turn_recovery"
+    assert blocked.get("selected_todo") is None and not blocked["normal_delivery_allowed"]
+    spend = projected("spend-slot")
+    applied = call(*spend)
+    replayed = call(*spend)
+    assert applied["settlement_identity"] == identity == replayed["settlement_identity"]
+    assert applied["appended"] is True and replayed["appended"] is False and replayed["idempotent_replay"]
+    successor = call(*guard, "successor-work")
+    assert successor["effective_action"] == "normal_run"
+    assert successor["selected_todo"]["todo_id"] == todo["todo_id"]
+    deferred = call("todo", "list", "--goal-id", GOAL, "--todo-id", TODO)
+    assert deferred["todo"]["status"] == "deferred" and deferred["todo"]["resume_when"] == FUTURE
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
