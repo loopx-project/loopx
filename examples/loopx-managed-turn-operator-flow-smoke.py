@@ -23,6 +23,8 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -66,9 +68,7 @@ def main() -> None:
 
         # 1. Without a credential the managed delivery refuses, and names the
         #    fact it refuses on instead of launching on something else.
-        unconfigured = operator_provider_environ(
-            root, environ={"LOOPX_EXECUTION_ENGINE": "legacy"}
-        )
+        unconfigured = operator_provider_environ(root, environ={})
         refusal = managed_executor_binding(
             "dsh", environ=unconfigured, module_probe=_runtime_installed
         )
@@ -84,24 +84,35 @@ def main() -> None:
             api_key="sk-managed-flow-smoke",
             base_url="https://endpoint.smoke.invalid/v1",
         )
-        environ = operator_provider_environ(
-            root, environ={"LOOPX_EXECUTION_ENGINE": "legacy"}
-        )
+        dsh_bin = root / "dsh"
+        dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dsh_bin.chmod(0o700)
+        environ = operator_provider_environ(root, environ={"OAR_DSH_BIN": str(dsh_bin)})
         planned = managed_executor_binding(
             "dsh", environ=environ, module_probe=_runtime_installed
         )
-        if planned.get("available") is not True:
-            fail(f"a stored credential must make the managed host launchable: {planned}")
+        if planned.get("available") not in (True, None) or planned.get("unavailable_reason") is not None:
+            fail(f"a stored credential must not block the managed host: {planned}")
         if planned.get("execution_profile") != "deepseek-flash@high":
             fail(f"the planned profile must be projected: {planned}")
 
-        channel = manager_channel_binding(
-            environ=environ,
-            machine_defaults=MANAGED_DEFAULTS,
-            credential_source="machine_store",
-            session=None,
-            module_probe=_runtime_installed,
-        )
+        with mock.patch(
+            "loopx.chat.dsh.default_oar_client",
+            lambda: SimpleNamespace(
+                probe_runtime=lambda runtime_id, executable_path=None: {
+                    "runtime_id": runtime_id,
+                    "available": True,
+                    "executable_path": executable_path,
+                }
+            ),
+        ):
+            channel = manager_channel_binding(
+                environ=environ,
+                machine_defaults=MANAGED_DEFAULTS,
+                credential_source="machine_store",
+                session=None,
+                module_probe=_runtime_installed,
+            )
         if channel.get("executor_endpoint") != "dsh":
             fail(f"the channel must resolve the machine's executor: {channel}")
         if channel.get("executor_kind") != "managed":
@@ -137,10 +148,21 @@ def main() -> None:
         entered = threading.Event()
         release = threading.Event()
 
-        def blocking_runner(**_kwargs: object) -> dict[str, object]:
+        def blocking_prompt_stream(prepare: object, **_kwargs: object) -> dict[str, object]:
+            if callable(prepare):
+                prepare()
             entered.set()
             release.wait(20)
-            return {"final_response": "ok", "finish_reason": None, "events": []}
+            return {"kind": "completed", "outcome": {"kind": "completed"}, "text": "ok"}
+
+        fake_oar_client = SimpleNamespace(
+            open_session=lambda _params, **_kw: {
+                "session_key": "sk-managed-flow",
+                "native_session_id": "ns-managed-flow",
+            },
+            prompt_stream=blocking_prompt_stream,
+            close_session=lambda *_a, **_kw: None,
+        )
 
         adapter = DshChatAdapter(
             objective="managed flow smoke",
@@ -149,7 +171,9 @@ def main() -> None:
             model="deepseek-v4-flash",
             reasoning_effort="high",
             timeout_sec=30.0,
-            runner=blocking_runner,
+            runtime_bin=str(dsh_bin),
+            credential={"DEEPSEEK_API_KEY": "sk-managed-flow-smoke"},
+            oar_client=fake_oar_client,  # type: ignore[arg-type]
         )
         first = threading.Thread(
             target=lambda: adapter.start_turn("first", lambda *a, **k: None),

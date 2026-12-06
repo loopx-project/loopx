@@ -1,18 +1,16 @@
 import { useEffect, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
-  applyTodoMutation,
   classifyTodoScopeError,
   defaultTodoActorAgent,
+  executeTodoMutationOneClick,
   fetchGoalTodoDetail,
   isUserGateTask,
   nextMorningResumeWhen,
-  previewTodoMutation,
   TodoApiError,
   type GateDecisionOutcome,
   type TaskRole,
   type TodoActionGate,
-  type TodoActionProposal,
   type TodoDetail,
   type TodoMutationKind,
 } from '../loopx/tasks';
@@ -42,7 +40,6 @@ interface PendingActionState {
   agentId: string;
   note: string;
   resumeWhen: string;
-  proposal: TodoActionProposal | null;
   busy: boolean;
   error: string | null;
   gate: TodoActionGate | null;
@@ -111,86 +108,51 @@ export function GoalTodoInspector({
     };
   }, [token, goalId, todoId, role, reloadNonce]);
 
-  const startAction = (kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
-    if (!detail) return;
-    setPending({
-      kind,
-      decision,
-      agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
-      note: '',
-      resumeWhen: kind === 'defer' && !detail.resumeWhen && detail.role === 'user' ? nextMorningResumeWhen() : (detail.resumeWhen ?? ''),
-      proposal: null,
-      busy: false,
-      error: null,
-      gate: null,
-    });
-  };
-
   const noRegisteredAgents = hasExplicitRegisteredAgents && availableAgents.length === 0;
 
-  const runPreview = async () => {
-    if (!detail || !pending) return;
-    if ((pending.kind === 'claim' || pending.kind === 'run_now') && noRegisteredAgents && !pending.agentId.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+  const submitAction = async (target: PendingActionState) => {
+    if (!detail) return;
+    if ((target.kind === 'claim' || target.kind === 'run_now') && noRegisteredAgents && !target.agentId.trim()) {
+      setPending({ ...target, busy: false, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null });
       return;
     }
-    if ((pending.kind === 'claim' || pending.kind === 'run_now') && !pending.agentId.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
+    if ((target.kind === 'claim' || target.kind === 'run_now') && !target.agentId.trim()) {
+      setPending({ ...target, busy: false, error: t('loopx.tasks.validation.ownerRequired'), gate: null });
       return;
     }
-    if (detail.role === 'user' && pending.kind !== 'archive' && !pending.agentId.trim()) {
-      setPending(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+    if (detail.role === 'user' && target.kind !== 'archive' && !target.agentId.trim()) {
+      setPending({ ...target, busy: false, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null });
       return;
     }
-    if (pending.kind === 'block' && !pending.note.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.reasonRequired'), gate: null } : prev));
+    if (target.kind === 'block' && !target.note.trim()) {
+      setPending({ ...target, busy: false, error: t('loopx.tasks.validation.reasonRequired'), gate: null });
       return;
     }
-    if (pending.kind === 'defer' && !pending.resumeWhen.trim()) {
-      setPending(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null } : prev));
+    if (target.kind === 'defer' && !target.resumeWhen.trim()) {
+      setPending({ ...target, busy: false, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null });
       return;
     }
-    setPending(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    setPending({ ...target, busy: true, error: null, gate: null });
     const errorCtx = { availableAgents, boundAgent: detail.boundAgent, owner: detail.owner };
     try {
-      const proposal = await previewTodoMutation(token, {
+      const applied = await executeTodoMutationOneClick(token, {
         goalId,
         todoId: detail.todoId,
         role: detail.role,
         taskClass: detail.taskClass,
-        kind: pending.kind,
-        decision: pending.decision,
-        summary: actionSummary(pending.kind, detail, pending.decision),
-        agentId: pending.agentId.trim() || undefined,
-        note: pending.note.trim() || undefined,
-        resumeWhen: pending.resumeWhen.trim() || undefined,
+        kind: target.kind,
+        decision: target.decision,
+        summary: actionSummary(target.kind, detail, target.decision),
+        agentId: target.agentId.trim() || undefined,
+        note: target.note.trim() || undefined,
+        resumeWhen: target.resumeWhen.trim() || undefined,
       });
-      const failed = Boolean(proposal.error) || proposal.status === 'failed';
-      setPending(prev => (prev ? {
-        ...prev,
-        proposal: failed ? null : proposal,
-        busy: false,
-        error: localizeTodoMutationError(proposal.error, errorCtx),
-        gate: null,
-      } : prev));
-    } catch (cause) {
-      const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const raw = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
-      setPending(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
-    }
-  };
-
-  const runApply = async () => {
-    if (!pending?.proposal) return;
-    setPending(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
-    try {
-      const applied = await applyTodoMutation(token, pending.proposal.proposalId);
       if (applied.stale) {
-        setPending(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
+        setPending({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
-      if (applied.error) {
-        setPending(prev => (prev ? { ...prev, busy: false, error: applied.error, gate: null } : prev));
+      if (applied.error || applied.status === 'failed') {
+        setPending({ ...target, busy: false, error: localizeTodoMutationError(applied.error, errorCtx) ?? applied.status, gate: null });
         return;
       }
       setPending(null);
@@ -198,13 +160,33 @@ export function GoalTodoInspector({
       onMutated();
     } catch (cause) {
       if (cause instanceof TodoApiError && cause.code === 'action_stale') {
-        setPending(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
+        setPending({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
-      setPending(prev => (prev ? { ...prev, proposal: gate ? null : prev.proposal, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof TodoApiError || cause instanceof Error ? cause.message : String(cause);
+      setPending({ ...target, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate });
     }
+  };
+
+  const startAction = (kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
+    if (!detail) return;
+    const next: PendingActionState = {
+      kind,
+      decision,
+      agentId: defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents),
+      note: '',
+      resumeWhen: kind === 'defer' && !detail.resumeWhen && detail.role === 'user' ? nextMorningResumeWhen() : (detail.resumeWhen ?? ''),
+      busy: false,
+      error: null,
+      gate: null,
+    };
+    const isDirectOneClick = kind === 'archive' || (kind === 'run_now' && Boolean(detail.owner));
+    if (isDirectOneClick) {
+      void submitAction(next);
+      return;
+    }
+    setPending(next);
   };
 
   const stateLabel = detail
@@ -425,7 +407,7 @@ export function GoalTodoInspector({
                         value={pending.agentId}
                         list={`goal-agents-${goalId}`}
                         placeholder={t('loopx.tasks.field.ownerPlaceholder')}
-                        onChange={e => setPending(prev => (prev ? { ...prev, agentId: e.target.value, proposal: null, error: null, gate: null } : prev))}
+                        onChange={e => setPending(prev => (prev ? { ...prev, agentId: e.target.value, error: null, gate: null } : prev))}
                       />
                       <datalist id={`goal-agents-${goalId}`}>
                         {availableAgents.map(agent => <option key={agent} value={agent} />)}
@@ -441,7 +423,7 @@ export function GoalTodoInspector({
                         value={pending.resumeWhen}
                         list={`goal-deps-${goalId}`}
                         placeholder={t('loopx.tasks.field.resumeWhenPlaceholder')}
-                        onChange={e => setPending(prev => (prev ? { ...prev, resumeWhen: e.target.value, proposal: null, error: null, gate: null } : prev))}
+                        onChange={e => setPending(prev => (prev ? { ...prev, resumeWhen: e.target.value, error: null, gate: null } : prev))}
                       />
                       <datalist id={`goal-deps-${goalId}`}>
                         {knownTaskIds.filter(id => id !== detail.todoId).map(id => <option key={id} value={`todo_done:${id}`} />)}
@@ -456,7 +438,7 @@ export function GoalTodoInspector({
                         type="text"
                         value={pending.note}
                         placeholder={pending.kind === 'block' ? t('loopx.tasks.field.blockReasonPlaceholder') : t('loopx.tasks.field.notePlaceholder')}
-                        onChange={e => setPending(prev => (prev ? { ...prev, note: e.target.value, proposal: null, error: null, gate: null } : prev))}
+                        onChange={e => setPending(prev => (prev ? { ...prev, note: e.target.value, error: null, gate: null } : prev))}
                       />
                     </label>
                   ) : null}
@@ -468,33 +450,14 @@ export function GoalTodoInspector({
                     </div>
                   ) : pending.error ? <p role="alert" className="goal-failure">{pending.error}</p> : null}
 
-                  {pending.proposal ? (
-                    <div className="goal-task-preview-box">
-                      <p><strong>{t('loopx.tasks.preview.ready')}</strong> {pending.proposal.summary}</p>
-                      {pending.proposal.evidence.length > 0 ? (
-                        <ul className="goal-todo-inspector-list">
-                          {pending.proposal.evidence.map((line, i) => <li key={i}>{line}</li>)}
-                        </ul>
-                      ) : null}
-                      <div className="goal-task-action-row">
-                        <button type="button" className="goal-task-btn is-primary" disabled={pending.busy} onClick={() => void runApply()}>
-                          {pending.busy ? t('common.loading') : t('loopx.tasks.preview.confirm')}
-                        </button>
-                        <button type="button" className="goal-task-btn" disabled={pending.busy} onClick={() => setPending(null)}>
-                          {t('common.cancel')}
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="goal-task-action-row">
-                      <button type="button" className="goal-task-btn is-primary" disabled={pending.busy} onClick={() => void runPreview()}>
-                        {pending.busy ? t('common.loading') : t('loopx.tasks.preview.run')}
-                      </button>
-                      <button type="button" className="goal-task-btn" disabled={pending.busy} onClick={() => setPending(null)}>
-                        {t('common.cancel')}
-                      </button>
-                    </div>
-                  )}
+                  <div className="goal-task-action-row">
+                    <button type="button" className="goal-task-btn is-primary" disabled={pending.busy} onClick={() => void submitAction(pending)}>
+                      {pending.busy ? t('common.loading') : (pending.kind === 'run_now' ? t('loopx.monitors.runNow') : t('loopx.tasks.preview.confirm'))}
+                    </button>
+                    <button type="button" className="goal-task-btn" disabled={pending.busy} onClick={() => setPending(null)}>
+                      {t('common.cancel')}
+                    </button>
+                  </div>
                 </div>
               ) : null}
             </section>

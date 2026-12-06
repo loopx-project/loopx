@@ -151,6 +151,27 @@ export interface SkillDir {
   scope: 'personal' | 'shared';
 }
 
+/** Runtime discovery may return useful entries while reporting an incomplete scan. */
+export interface ReadOnlyInventory<T> {
+  items: T[];
+  partial: boolean;
+}
+
+/** A read-only skill reported by a runtime's own inventory, never treated as a writable directory. */
+export interface ReadOnlySkillInfo {
+  name: string;
+  description: string;
+  /** Optional file or directory path reported by the runtime (read-only). */
+  path?: string;
+  source?: string;
+  scope?: 'builtin' | 'user' | 'project' | 'managed' | 'other';
+  plugin?: string;
+  enabled?: boolean;
+  userInvocable?: boolean;
+  disableModelInvocation?: boolean;
+  observedAt?: string;
+}
+
 /**
  * An MCP server as the agent's own config states it. `config` is the server object exactly as it
  * stands there, so it can be shown, copied and reinstalled without the hub understanding every
@@ -159,8 +180,10 @@ export interface SkillDir {
 export interface McpServerInfo {
   name: string;
   config: Record<string, unknown>;
-  /** The config file the entry was read from, shown on the page. */
+  /** The config file the entry was read from, shown on the page. Empty or provenance label for read-only inventories. */
   sourcePath: string;
+  /** True when reported by a runtime's read-only inventory without raw editable config files. */
+  readOnly?: boolean;
 }
 
 /** A slash command the agent understands, shown when the user types "/" in the composer. */
@@ -334,9 +357,15 @@ export interface StreamBridgeCapability {
   temporaryMegabytes: number;
 }
 
+export type CliInstallGuide =
+  | { name: string; install: string; verify: string; docs: string }
+  | { name: string; configuredExecutable: string };
+
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
+  /** A detected CLI version that cannot run can still be diagnosed for updates. */
+  readonly unsupportedVersion?: { readonly reason: string };
   /** Optional task capabilities exposed through LoopX's on-demand CLI. */
   readonly borrowedTools?: readonly import('./borrowed-tools.js').BorrowedTool[];
   readonly id: string;
@@ -360,6 +389,8 @@ export interface AgentAdapter {
     modelSwitch?: boolean;
     /** False when the native CLI has no model catalog; keep its defaults without a picker. */
     modelCatalog?: boolean;
+    /** Installation guidance for the machine that owns the adapter. Commands are presentation only. */
+    cliInstall?: CliInstallGuide;
     /** User-controlled experimental streaming bridge, not a native protocol capability. */
     streamBridge?: StreamBridgeCapability;
     resume: boolean;
@@ -415,12 +446,12 @@ export interface AgentAdapter {
    */
   streamBridgeEnvironment?(enabled: boolean): Promise<{ environment: Record<string, string>; incompatible?: string }>;
   memoryReader?(): MemoryReader;
-  /** Whether the agent can be started on this host. */
-  available(): Promise<boolean>;
+  /** Whether the agent can be started on this host. Refresh bypasses a cached installation result. */
+  available(refresh?: boolean): Promise<boolean>;
   /** Read-only protocol probe; account authorization is checked again when voice starts. */
   realtimeSupport?(): Promise<{ supported: boolean; reason?: string; login?: 'ready' | 'required' }>;
-  /** Models the user can pick from. May start a short-lived process to ask the agent. */
-  models(refresh?: boolean): Promise<ModelOption[]>;
+  /** Models the user can pick from. A diagnostic can reuse its already checked installation. */
+  models(refresh?: boolean, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]>;
   /** A background catalog or capability probe changed the last published list. */
   onModelsChanged?: (models: ModelOption[]) => void;
   /** Plan usage observed in-band as the agent answers (Claude Code's rate_limit_event): free and
@@ -487,6 +518,11 @@ export interface AgentAdapter {
    * skill locations are not known leave this out; the page then shows no badge for them.
    */
   skillDirs?(): SkillDir[];
+  /**
+   * Read-only skills reported by the runtime itself (for example via OAR inventory), without
+   * exposing writable installation folders. Returns null when this runtime has no skill inventory.
+   */
+  listSkills?(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null>;
 
   /**
    * The MCP servers this instance is configured with, read from the agent's own config without
@@ -495,6 +531,11 @@ export interface AgentAdapter {
    * be written back safely, one entry at a time.
    */
   mcpServers?(): McpServerInfo[];
+  /**
+   * Read-only MCP servers reported by the runtime itself (for example via OAR inventory), without
+   * writable config paths or install/remove handlers. Returns null when unsupported.
+   */
+  listMcpServers?(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null>;
   mcpInstall?(name: string, config: Record<string, unknown>): void;
   mcpRemove?(name: string): void;
 

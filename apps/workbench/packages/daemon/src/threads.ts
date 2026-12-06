@@ -478,8 +478,8 @@ export class ThreadManager {
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
     this.dirs.personalDirectory = () => this.personal.directory();
-    this.skills = new SkillsManager(this.adapters);
-    this.mcp = new McpManager(this.adapters, store.mcpEntries);
+    this.skills = new SkillsManager(this.adapters, () => this.dirs.roots()[0]);
+    this.mcp = new McpManager(this.adapters, store.mcpEntries, () => this.dirs.roots()[0]);
   }
 
   /** Watches parked threads for their quota to reset, then continues them. Owned here so the HTTP layer can reach it. */
@@ -590,9 +590,12 @@ export class ThreadManager {
    * Plan usage of an agent instance. The probe costs a CLI run (claude's takes seconds), so the
    * answer is reused for a minute and concurrent callers share one run.
    */
-  agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
+  async agentQuota(agent: string, refresh = false, force = false): Promise<PlanQuota> {
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(404, `unknown agent: ${agent}`);
+    if (!adapter.capabilities.quota && adapter.fetchQuota) {
+      await adapter.available(refresh);
+    }
     if (!adapter.capabilities.quota || !adapter.fetchQuota) throw new HttpError(400, `${agent} has no plan usage to read`);
     const hit = this.quotaCache.get(agent);
     if (!refresh && hit && Date.now() - hit.at < QUOTA_TTL_MS) return hit.value;
@@ -851,6 +854,9 @@ export class ThreadManager {
     if (lightweight && opts.turnId) throw new HttpError(400, 'a lightweight fork starts a fresh session and does not accept turnId');
     if (!lightweight && across) throw new HttpError(400, 'full-history fork stays on the same agent; use lightweight fork to switch agent');
     if (!lightweight) {
+      if (!adapter.capabilities.fork && adapter.forkSession) {
+        await adapter.available();
+      }
       if (!adapter.capabilities.fork || !adapter.forkSession) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
       if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
     }
@@ -1358,20 +1364,34 @@ export class ThreadManager {
     if (hit && (hit.pending || (!refresh && Date.now() - hit.at < 60000))) return hit.value;
     const entry = { at: Date.now(), pending: true, value: Promise.resolve<unknown>(null) };
     entry.value = (async () => {
-      const base = { agent, label: adapter.label, capabilities: adapter.capabilities };
+      const snapshotBase = () => ({ agent, label: adapter.label, capabilities: { ...adapter.capabilities } });
       try {
-        if (!await adapter.available()) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        const available = await adapter.available(refresh);
+        const base = snapshotBase();
+        const unsupportedVersion = available ? undefined : adapter.unsupportedVersion;
+        const unavailableReason = available ? undefined : adapter.unavailableReason;
+        if (!available && unsupportedVersion === undefined && !unavailableReason) {
+          return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        }
+        if (!available && unsupportedVersion === undefined && unavailableReason) {
+          const state = /timeout|timed out|超时/i.test(unavailableReason) ? 'timeout' : 'unsupported';
+          return { ...base, checkedAt: new Date().toISOString(), state, message: unavailableReason, version: null, protocol: null, models: [] };
+        }
         const runtime = await adapter.diagnose?.().catch(() => null);
+        if (unsupportedVersion !== undefined) return {
+          ...base, version: null, protocol: null, ...runtime, checkedAt: new Date().toISOString(),
+          state: 'unsupported', message: unsupportedVersion.reason, models: [],
+        };
         if (adapter.capabilities.modelCatalog === false) return {
           ...base, ...runtime, checkedAt: new Date().toISOString(), state: 'cli_only', models: [],
           message: 'CLI 可启动；原生接口不提供模型目录，沿用 CLI 默认设置。登录有效性以实际请求结果为准。',
         };
         try {
-          const models = await this.adapterModels(adapter, refresh);
+          const models = await this.adapterModels(adapter, refresh, { reuseInstallation: true });
           return { ...base, ...runtime, checkedAt: new Date().toISOString(), state: models.length ? 'ready' : 'empty',
             message: models.length ? '模型读取成功。登录有效性以实际请求结果为准。' : 'CLI 可启动，但未返回可选模型。请检查原生 CLI 的登录、模型配置和套餐。', models };
         } catch (error) { return { ...base, ...runtime, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
-      } catch (error) { return { ...base, checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
+      } catch (error) { return { ...snapshotBase(), checkedAt: new Date().toISOString(), ...diagnosticFailure(error), models: [] }; }
     })().finally(() => { entry.pending = false; });
     this.diagnosticCache.set(agent, entry);
     return entry.value;
@@ -1401,7 +1421,7 @@ export class ThreadManager {
     if (split) this.rememberModelPreference(agent, { model: split.option.id, effort: (saved?.effort as EffortLevel | null) ?? split.effort });
   }
 
-  private adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
+  private adapterModels(adapter: AgentAdapter, refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
     const agent = [...this.adapters].find(([, current]) => current === adapter)?.[0];
     adapter.onModelsChanged = models => {
       // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
@@ -1412,7 +1432,7 @@ export class ThreadManager {
         ts: new Date().toISOString(), data: { agent: id, models } };
       for (const listener of this.listeners) listener(event);
     };
-    return adapter.models(refresh).then(models => {
+    return adapter.models(refresh, options).then(models => {
       if (agent && this.adapters.get(agent) === adapter) this.migrateCombinedModels(agent, models);
       return models;
     }).catch(error => { throw modelLoginFailure(error, adapter.label); });

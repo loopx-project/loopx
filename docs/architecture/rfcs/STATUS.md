@@ -79,7 +79,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: Joint Target, Yardstick and Stride Decisions (v0)](target-yardstick-stride-decisions-v0.md) | Accepted | none | — |
 | [RFC: TypeScript Control-Plane Migration Direction v0](typescript-control-plane-migration-v0.md) | Accepted | none | [27 entries](ledger/typescript-control-plane-migration-v0/) |
 | [RFC: Verifier Hook Co-Design (v0)](verifier-hook-co-design-v0.md) | Accepted | none | — |
-| [RFC: Verify Tree: Layered Verification for Semantic State Machines and System Evolution (v0)](verify-tree-v0.md) | Accepted | none | [1 entry](ledger/verify-tree-v0/) |
+| [RFC: Verify Tree: Layered Verification for Semantic State Machines and System Evolution (v0)](verify-tree-v0.md) | Accepted | none | [3 entries](ledger/verify-tree-v0/) |
 
 ## Superseded (2)
 
