@@ -85,7 +85,10 @@ def private_return(steward, request, return_root, monkeypatch):  # noqa: F811
         else:
             replies.append(list(args))
             ref = f"om_out_worker_{len(replies)}"
-            provider.messages[ref] = {"message_id": ref, "msg_type": "post", "body": {"content": content}}
+            provider.messages[ref] = {"message_id": ref, "msg_type": "post", "chat_id": event["chat_id"],
+                                      "body": {"content": content}}
+            if "+messages-reply" in args:
+                provider.messages[ref].update(parent_id=event["message_id"], root_id=event.get("root_id") or event["message_id"])
             data = {"data": {"message_id": ref}}
         return {"returncode": 0, "stdout": json.dumps(data)}
 
@@ -735,7 +738,9 @@ def test_web_result_identical_updates_keep_distinct_mirrors_and_final_scope(web_
     ("native", "shared", "lost_once"), ("legacy", "separate", "lost_twice"),
     ("native", "separate", "late_readback"), ("native", "shared", "revoked"),
     ("native", "shared", "expired"), ("native", "shared", "rate_limit"),
-    ("native", "shared", "output_withheld"),
+    ("native", "shared", "output_withheld"), ("native", "shared", "just_inside_window"),
+    ("native", "shared", "at_retry_cutoff"), ("native", "shared", "wall_clock_rewind"),
+    ("native", "shared", "monotonic_cutoff"),
 ], indirect=["private_return", "return_root"])
 def test_worker_return_lost_response_does_not_republish_after_restart(private_return, fault, monkeypatch):
     sender, session, turn, route, _, provider, transport, replies = private_return
@@ -747,6 +752,14 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     original_runner = transport.runner
     clock = [1_800_000_000.0]
     monkeypatch.setattr("loopx.extensions.lark.inbox_reply.time", lambda: clock[0], raising=False)
+    elapsed = [0.0]
+    monkeypatch.setattr("loopx.extensions.lark.inbox_reply.monotonic", lambda: elapsed[0])
+    clock_changes = {
+        "expired": (3600, 3600), "just_inside_window": (3569.5, 3569.5),
+        "at_retry_cutoff": (3570, 3570), "wall_clock_rewind": (-1, 1), "monotonic_cutoff": (1, 3570),
+    }
+    recovers_ack = {"lost_once", "late_readback", "just_inside_window"}
+    suppresses_replay = {"revoked", "expired", "output_withheld", "at_retry_cutoff", "wall_clock_rewind", "monotonic_cutoff"}
     wire_calls = []
     accepted = {}
 
@@ -763,9 +776,11 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
             return {"returncode": 1, "stderr": json.dumps({"error": {"type": "policy", "subtype": "content_safety"}})}
         if fault == "revoked":
             _write(_root(sender.root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}})
-        if fault == "expired":
-            clock[0] += 3600
-        if fault in {"lost_twice", "revoked", "expired"} or fault in {"lost_once", "late_readback"} and len(wire_calls) == 1:
+        if len(wire_calls) == 1 and fault in clock_changes:
+            wall_delta, elapsed_delta = clock_changes[fault]
+            clock[0] += wall_delta
+            elapsed[0] += elapsed_delta
+        if fault == "lost_twice" or fault in suppresses_replay or (fault in recovers_ack and len(wire_calls) == 1):
             raise TimeoutError("connection closed after provider acceptance")
         return accepted[key]
 
@@ -777,13 +792,13 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     state = reply_status(sender.root, route)[0]
     if fault == "rate_limit":
         assert state["status"] == "retry_pending" and len(replies) == 0 and len(wire_calls) == 1
-    elif fault in {"lost_once", "late_readback"}:
-        assert state["status"] == ("delivered" if fault == "lost_once" else "verification_required")
+    elif fault in recovers_ack:
+        assert state["status"] == ("verification_required" if fault == "late_readback" else "delivered")
         assert len(wire_calls) == 2
         assert wire_calls[0] == wire_calls[1]
     else:
         assert (state["status"], state["error"]) == ("explicit_unverified", "provider_locator_unavailable")
-        assert len(wire_calls) == (1 if fault in {"revoked", "expired", "output_withheld"} else 2)
+        assert len(wire_calls) == (1 if fault in suppresses_replay else 2)
     if fault != "rate_limit":
         assert len(replies) == 1
     accepted.clear()  # The provider no longer remembers the original UUID.
@@ -792,8 +807,8 @@ def test_worker_return_lost_response_does_not_republish_after_restart(private_re
     drain(sender.root, controller.registry_path, recovered, LarkManagerReturnTransport(sender.server, sender.root),
           now=datetime.now(timezone.utc) + timedelta(hours=2))
     after = reply_status(sender.root, route)[0]
-    assert after["status"] == ("delivered" if fault in {"lost_once", "late_readback", "rate_limit"} else "explicit_unverified")
-    assert len(replies) == 1 and len(wire_calls) == (1 if fault in {"revoked", "expired", "output_withheld"} else 2)
+    assert after["status"] == ("delivered" if fault in recovers_ack or fault == "rate_limit" else "explicit_unverified")
+    assert len(replies) == 1 and len(wire_calls) == (1 if fault in suppresses_replay else 2)
     returned = [r for r in recovered.messages(session["session_id"]) if r.get("origin") == "manager_followup"]
     assert len(returned) == 1 and returned[0]["turn_id"] == turn["turn_id"]
     assert capture.read_bytes() == starts

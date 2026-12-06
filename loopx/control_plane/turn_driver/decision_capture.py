@@ -476,7 +476,9 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
-def read_context_capture_file(value: str, digest: str, *, private: bool = False) -> tuple[Path, bytes, dict[str, Any]]:
+def read_context_capture_file(
+    value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+) -> tuple[Path, bytes, dict[str, Any]]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
@@ -492,7 +494,7 @@ def read_context_capture_file(value: str, digest: str, *, private: bool = False)
     descriptor = open_regular_capture(path)
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if metadata.st_size > MAX_REQUEST_BYTES:
+        if not allow_oversized and metadata.st_size > MAX_REQUEST_BYTES:
             raise ValueError("capture must be a regular JSON file within the existing transport size limit")
         if private and (metadata.st_uid != uid or metadata.st_mode & 0o077):
             raise ValueError("native context requires a private capture owned by this user")
@@ -552,9 +554,11 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 captured_decision: dict[str, str] | None = None,
                                 replan_reader_argv: list[str] | None = None,
                                 max_page_output_bytes: int | None = None,
+                                include_initial_read_plan: bool = False,
+                                initial_read: bool = False,
                                 include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
-                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Publish the complete current source before optional stateless presentation.
 
     The typed owner applies the shrink guard. This neither creates a native
@@ -572,14 +576,17 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_vision_detail=include_vision_detail,
+    }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,
+        include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
+    navigation = transaction.get("navigation_plan")
     if not transaction["projected"]:
-        return payload, source
+        return payload, source, navigation
     required = transaction["context"]
-    return required, capture_context_projection(required, directory=directory, filename="required-context.json",
+    reference = capture_context_projection(required, directory=directory, filename="required-context.json",
         max_page_output_bytes=max_page_output_bytes)
+    return required, reference, navigation
 
 
 def project_captured_context(

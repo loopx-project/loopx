@@ -270,7 +270,7 @@ export function planConversationBinding(params: JsonObject): JsonObject {
     ensure(previous && previous.context_kind === "steward" && previous.audience !== "group"
       && isStewardEndpoint(previous.executor_endpoint_id) && isStewardEndpoint(endpoint)
       && defaults.status === "ready" && defaults.source === "machine_configuration"
-      && ["preferred", "pinned"].includes(String(defaults.selection_policy))
+      && ["preferred", "pinned", "flexible"].includes(String(defaults.selection_policy))
       && typeof defaults.configuration_revision === "string" && ENVELOPED_SHA256_PATTERN.test(defaults.configuration_revision)
       && allocation.schema_version === "manager_executor_allocation_v0" && allocation.configuration_revision === defaults.configuration_revision
       && allocation.selection_policy === defaults.selection_policy && allocation.available === true

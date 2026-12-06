@@ -1,6 +1,6 @@
 {
   "schema_version": "loopx_release_evaluation_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
   "generation_status": "superseded",
   "evaluation_mode": "retrospective_git_audit",
   "semver": {
@@ -32,17 +32,17 @@
     ]
   },
   "a_scale": {
-    "score": 37.5,
-    "delta_from_prior": 10.1,
+    "score": 36.6,
+    "delta_from_prior": 9.3,
     "domain_scores": {
-      "D1": 42.0,
-      "D2": 33.0,
+      "D1": 41.0,
+      "D2": 32.0,
       "D3": 32.0,
       "D4": 34.0,
-      "D5": 44.0,
-      "D6": 42.0,
+      "D5": 42.5,
+      "D6": 40.5,
       "D7": 31.0,
-      "D8": 48.0
+      "D8": 45.5
     }
   },
   "b_scale": {
@@ -51,10 +51,36 @@
     "score": null,
     "delta_from_prior": null,
     "domain_scores": null,
-    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 31-line 2.x b-Scale started at v2.3.0."
   },
   "battleline_breakdown_scope": "domain_aggregate",
   "battlelines": [],
+  "archived_assessments": {
+    "rubric_v0": {
+      "a_scale": {
+        "score": 37.5,
+        "delta_from_prior": 10.1,
+        "domain_scores": {
+          "D1": 42.0,
+          "D2": 33.0,
+          "D3": 32.0,
+          "D4": 34.0,
+          "D5": 44.0,
+          "D6": 42.0,
+          "D7": 31.0,
+          "D8": 48.0
+        }
+      },
+      "b_scale": {
+        "generation_major": 2,
+        "battleline_count": null,
+        "score": null,
+        "delta_from_prior": null,
+        "domain_scores": null,
+        "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+      }
+    }
+  },
   "summary": "Generational cutover: TypeScript control-plane spine stabilization, manager executor/evidence root hardening, strict qualification baseline, and 1.x Markdown bridge retirement (#6396/#8431 trajectory).",
   "summary_zh": "跨代切换：TypeScript 控制面主脊落地、管家执行根与证据域加固、严格发版验证基线及 1.x 旧桥退役起点。"
 }

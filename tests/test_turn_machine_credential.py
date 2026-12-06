@@ -30,7 +30,7 @@ def machine(tmp_path, monkeypatch):
     for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "LOOPX_TURN_HOST"):
         monkeypatch.delenv(name, raising=False)
     # SDK availability is independent of credential ownership; no model is called.
-    monkeypatch.setattr(host_binding.importlib.util, "find_spec", lambda _: True)
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
     provider.write_operator_provider(runtime_root=root, api_key=KEY)
     return root
 

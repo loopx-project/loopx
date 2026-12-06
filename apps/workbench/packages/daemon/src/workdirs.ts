@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
 
 /** The path with symlinks resolved, or just normalised when it does not exist. */
-function real(path: string): string {
+export function realPath(path: string): string {
   try {
     return realpathSync(path);
   } catch {
@@ -16,17 +16,17 @@ function real(path: string): string {
  * Symlinks are resolved first, so a link inside an allowed directory cannot lead out of it.
  */
 export function isWithinWorkdirs(dir: string, workdirs: string[]): boolean {
-  const target = real(dir);
+  const target = realPath(dir);
   return workdirs.some((w) => {
-    const root = real(w);
+    const root = realPath(w);
     return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
   });
 }
 
 /** Too wide to hand to an agent as a whole: the filesystem root, and a home directory itself. */
 export function tooWide(dir: string): boolean {
-  const target = real(dir);
-  return target === sep || target === real(homedir());
+  const target = realPath(dir);
+  return target === sep || target === realPath(homedir());
 }
 
 /**

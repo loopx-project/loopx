@@ -137,7 +137,8 @@ def register_refresh_state_command(
         help=(
             "Current agent's Next Action basis from status --agent-id or the quota "
             "agent_lane_next_action. Rejects a stale task or same-agent step. "
-            "Without it, the command uses a fresh invocation read."
+            "Managed Turns normally use their recorded admission basis automatically. "
+            "Without a Turn or an explicit basis, the command uses a fresh invocation read."
         ),
     )
     refresh_state_parser.add_argument(

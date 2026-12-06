@@ -100,6 +100,20 @@ function receiptReviewKind(obligation: JsonObject): string | null {
   // retain their source-specific recovery instead of collapsing to one label.
   return kinds.length === 1 ? kinds[0] : null;
 }
+function hasCompleteReceiptTriggers(obligation: JsonObject): boolean {
+  const kinds = triggerKinds(obligation);
+  const omitted = obligation.omitted_trigger_kind_counts;
+  if (omitted === undefined) return obligation.trigger_count === kinds.length;
+  if (!omitted || typeof omitted !== "object" || Array.isArray(omitted)) return false;
+  let count = kinds.length;
+  for (const [kind, repeats] of Object.entries(omitted)) {
+    if (!SCALAR_REVIEW_KINDS.has(kind) || !kinds.includes(kind) ||
+        typeof repeats !== "number" || !Number.isSafeInteger(repeats) || repeats <= 0) return false;
+    count += repeats;
+  }
+  return Number.isSafeInteger(count) && count === obligation.trigger_count;
+}
+
 function isExternalReview(obligation: JsonObject): boolean {
   return triggerKinds(obligation).some(kind => EXTERNAL_REVIEW_TRIGGERS.has(kind));
 }
@@ -628,7 +642,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     // source-specific evidence and discharge rules through their own owners.
     return {review_source: obligation.schema_version === "autonomous_replan_obligation_v0" &&
       obligation.required === true && kind !== null &&
-      obligation.trigger_count === triggers.length &&
+      hasCompleteReceiptTriggers(obligation) &&
       typeof request.agent_id === "string" && request.agent_id.trim() &&
       obligation.agent_id === request.agent_id &&
       obligation.resolution_mode == null && obligation.capability_guard == null &&
