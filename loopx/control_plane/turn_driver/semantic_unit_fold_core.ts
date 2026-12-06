@@ -71,6 +71,230 @@ export interface SemanticUnitTokenBudgetResult {
   readonly min_net_savings_tokens: number;
 }
 
+export const MODEL_PREFIX_STATE_REUSE_MODES = [
+  "token_prefix_kv",
+  "semantic_anchor_checkpoint",
+  "append_only_evolving_state",
+  "explicit_breakpoint_required",
+] as const;
+
+export type ModelPrefixStateReuseMode = (typeof MODEL_PREFIX_STATE_REUSE_MODES)[number];
+
+const SHARED_MODEL_PREFIX_REUSE_MODE_SET: ReadonlySet<string> = new Set<string>(
+  MODEL_PREFIX_STATE_REUSE_MODES,
+);
+
+export interface SharedModelPrefixStateCapabilitiesInput {
+  readonly modelId?: string | null | undefined;
+  readonly servingEngine?: string | null | undefined;
+  readonly prefixStateReuseMode?: string | null | undefined;
+  readonly thinkingMode?: boolean | null | undefined;
+  readonly semanticAnchorCheckpoints?: boolean | null | undefined;
+  readonly anchorCacheBreakpointPlaced?: boolean | null | undefined;
+  readonly intraTurnReasoningKvChain?: boolean | null | undefined;
+}
+
+export interface ResolvedModelPrefixStateProfile {
+  readonly model_id: string | null;
+  readonly serving_engine: string | null;
+  readonly prefix_state_reuse_mode: ModelPrefixStateReuseMode;
+  readonly intra_turn_reasoning_kv_chain: boolean;
+  readonly semantic_anchor_checkpoints: boolean;
+  readonly anchor_cache_breakpoint_placed: boolean;
+  readonly source: "explicit_capability" | "model_family_default" | "baseline_default";
+}
+
+function cleanOptionalString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function isHybridEvolvingStateModelId(normalizedModelId: string): boolean {
+  return (
+    normalizedModelId.startsWith("deepseek-v4")
+    || normalizedModelId.includes("/deepseek-v4")
+    || normalizedModelId.startsWith("qwen3.6")
+    || normalizedModelId.includes("/qwen3.6")
+    || normalizedModelId.startsWith("kimi-k3")
+    || normalizedModelId.includes("/kimi-k3")
+  );
+}
+
+export function isDeepSeekReasoningModelId(
+  normalizedModelId: string,
+  thinkingMode: boolean,
+): boolean {
+  if (
+    normalizedModelId.startsWith("deepseek-reasoner")
+    || normalizedModelId.includes("/deepseek-reasoner")
+  ) {
+    return true;
+  }
+  return (
+    thinkingMode
+    && (
+      normalizedModelId.startsWith("deepseek-v3")
+      || normalizedModelId.includes("/deepseek-v3")
+      || normalizedModelId.startsWith("deepseek-chat")
+      || normalizedModelId.includes("/deepseek-chat")
+    )
+  );
+}
+
+export function isValidModelPrefixStateReuseMode(
+  value: string,
+): value is ModelPrefixStateReuseMode {
+  return SHARED_MODEL_PREFIX_REUSE_MODE_SET.has(value);
+}
+
+export function resolveSharedModelPrefixStateCapabilities(
+  input: SharedModelPrefixStateCapabilitiesInput,
+): ResolvedModelPrefixStateProfile {
+  const modelId = cleanOptionalString(input.modelId);
+  const normalizedModelId = modelId ? modelId.toLowerCase() : "";
+  const servingEngine = cleanOptionalString(input.servingEngine);
+  const normalizedEngine = servingEngine ? servingEngine.toLowerCase() : "";
+  const rawExplicitMode = cleanOptionalString(input.prefixStateReuseMode);
+  const explicitMode =
+    rawExplicitMode !== null && isValidModelPrefixStateReuseMode(rawExplicitMode)
+      ? rawExplicitMode
+      : null;
+  const thinkingMode = input.thinkingMode === true;
+  const semanticAnchorCheckpoints =
+    input.semanticAnchorCheckpoints === true
+    || normalizedEngine === "freetoken"
+    || explicitMode === "semantic_anchor_checkpoint";
+  const anchorBreakpointPlaced = input.anchorCacheBreakpointPlaced === true;
+  const explicitReasoningChain =
+    typeof input.intraTurnReasoningKvChain === "boolean"
+      ? input.intraTurnReasoningKvChain
+      : null;
+
+  if (explicitMode !== null) {
+    return {
+      model_id: modelId,
+      serving_engine: servingEngine,
+      prefix_state_reuse_mode: explicitMode,
+      intra_turn_reasoning_kv_chain:
+        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
+      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+      source: "explicit_capability",
+    };
+  }
+
+  if (normalizedModelId) {
+    if (isHybridEvolvingStateModelId(normalizedModelId)) {
+      return {
+        model_id: modelId,
+        serving_engine: servingEngine,
+        prefix_state_reuse_mode: semanticAnchorCheckpoints
+          ? "semantic_anchor_checkpoint"
+          : "append_only_evolving_state",
+        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+        semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+        source: "model_family_default",
+      };
+    }
+    if (normalizedModelId.startsWith("claude-") || normalizedModelId.includes("/claude-")) {
+      return {
+        model_id: modelId,
+        serving_engine: servingEngine,
+        prefix_state_reuse_mode: "explicit_breakpoint_required",
+        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+        semantic_anchor_checkpoints: false,
+        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+        source: "model_family_default",
+      };
+    }
+    return {
+      model_id: modelId,
+      serving_engine: servingEngine,
+      prefix_state_reuse_mode: "token_prefix_kv",
+      intra_turn_reasoning_kv_chain:
+        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
+      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+      source: "model_family_default",
+    };
+  }
+
+  return {
+    model_id: null,
+    serving_engine: servingEngine,
+    prefix_state_reuse_mode: "token_prefix_kv",
+    intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
+    semantic_anchor_checkpoints: semanticAnchorCheckpoints,
+    anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
+    source: "baseline_default",
+  };
+}
+
+export function evaluateSpanFoldPrefixCacheRetention(
+  profile: ResolvedModelPrefixStateProfile,
+  boundaryKind: string,
+): {readonly coldPrefixRebuilt: boolean; readonly invalidationReason: string | null} {
+  if (profile.prefix_state_reuse_mode === "append_only_evolving_state") {
+    return {
+      coldPrefixRebuilt: true,
+      invalidationReason: "evolving_state_without_semantic_anchor",
+    };
+  }
+  if (profile.prefix_state_reuse_mode === "explicit_breakpoint_required") {
+    if (!profile.anchor_cache_breakpoint_placed) {
+      return {
+        coldPrefixRebuilt: true,
+        invalidationReason: "missing_explicit_anchor_cache_breakpoint",
+      };
+    }
+    return {coldPrefixRebuilt: false, invalidationReason: null};
+  }
+  if (profile.prefix_state_reuse_mode === "semantic_anchor_checkpoint") {
+    if (boundaryKind === "active_hypothesis") {
+      return {
+        coldPrefixRebuilt: true,
+        invalidationReason: "non_quiescent_boundary_misses_semantic_anchor",
+      };
+    }
+    return {coldPrefixRebuilt: false, invalidationReason: null};
+  }
+  if (profile.intra_turn_reasoning_kv_chain && boundaryKind === "active_hypothesis") {
+    return {
+      coldPrefixRebuilt: true,
+      invalidationReason: "active_hypothesis_breaks_reasoning_kv_chain",
+    };
+  }
+  return {coldPrefixRebuilt: false, invalidationReason: null};
+}
+
+export function resolveSpanFoldColdAmortizationTokens(params: {
+  readonly coldPrefixRebuilt: boolean;
+  readonly parentPrefixTokens: number;
+  readonly replacementTokens: number;
+  readonly configuredColdPrefillAmortizationTokens?: number | null | undefined;
+  readonly defaultForWarmPrefix?: "zero" | "replacement_amortized" | undefined;
+}): number {
+  if (
+    params.configuredColdPrefillAmortizationTokens !== undefined
+    && params.configuredColdPrefillAmortizationTokens !== null
+  ) {
+    return params.configuredColdPrefillAmortizationTokens;
+  }
+  const warmDefault =
+    params.defaultForWarmPrefix === "replacement_amortized"
+      ? Math.ceil(Math.max(0, params.replacementTokens) / DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR)
+      : 0;
+  if (!params.coldPrefixRebuilt) {
+    return warmDefault;
+  }
+  const parentAmortized = Math.ceil(
+    Math.max(0, params.parentPrefixTokens) / DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR,
+  );
+  return Math.max(parentAmortized, warmDefault);
+}
+
 export interface HostHistoryErasureSafetyInput {
   readonly hostId?: string | null | undefined;
   readonly supportedCapabilities?: readonly string[] | null | undefined;

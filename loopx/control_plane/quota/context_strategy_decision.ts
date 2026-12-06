@@ -11,11 +11,25 @@ import {
 import {
   CONTEXT_POLICY_OPERATORS,
   type ContextPolicyOperator,
-  DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR,
   DEFAULT_MIN_NET_SAVINGS_TOKENS,
   DEFAULT_TOKENIZER_ENCODING,
   validatePrefetchCommandSafety,
 } from "./stage_then_swap.ts";
+import {
+  MODEL_PREFIX_STATE_REUSE_MODES,
+  type ModelPrefixStateReuseMode,
+  type ResolvedModelPrefixStateProfile,
+  evaluateSpanFoldPrefixCacheRetention,
+  isValidModelPrefixStateReuseMode,
+  resolveSharedModelPrefixStateCapabilities,
+  resolveSpanFoldColdAmortizationTokens,
+} from "../turn_driver/semantic_unit_fold_core.ts";
+
+export {
+  MODEL_PREFIX_STATE_REUSE_MODES,
+  type ModelPrefixStateReuseMode,
+  type ResolvedModelPrefixStateProfile,
+};
 
 export const CONTEXT_STRATEGY_PROPOSAL_SCHEMA_VERSION = "turn_context_strategy_proposal_v0";
 export const CONTEXT_STRATEGY_DECISION_SCHEMA_VERSION = "loopx_context_strategy_decision_v0";
@@ -30,17 +44,7 @@ export const CONTEXT_STRATEGY_BOUNDARY_KINDS = [
 
 export type ContextStrategyBoundaryKind = (typeof CONTEXT_STRATEGY_BOUNDARY_KINDS)[number];
 
-export const MODEL_PREFIX_STATE_REUSE_MODES = [
-  "token_prefix_kv",
-  "semantic_anchor_checkpoint",
-  "append_only_evolving_state",
-  "explicit_breakpoint_required",
-] as const;
-
-export type ModelPrefixStateReuseMode = (typeof MODEL_PREFIX_STATE_REUSE_MODES)[number];
-
 const BOUNDARY_KIND_SET = new Set<string>(CONTEXT_STRATEGY_BOUNDARY_KINDS);
-const MODEL_PREFIX_REUSE_MODE_SET = new Set<string>(MODEL_PREFIX_STATE_REUSE_MODES);
 const OPERATOR_SET = new Set<string>(CONTEXT_POLICY_OPERATORS);
 const MAX_FAILURE_FACTS = 32;
 const MAX_OPEN_OBLIGATIONS = 64;
@@ -280,43 +284,6 @@ export function parseContextStrategyProposal(input: JsonObject): JsonObject {
   };
 }
 
-function isHybridEvolvingStateModelId(normalizedModelId: string): boolean {
-  return (
-    normalizedModelId.startsWith("deepseek-v4") ||
-    normalizedModelId.includes("/deepseek-v4") ||
-    normalizedModelId.startsWith("qwen3.6") ||
-    normalizedModelId.includes("/qwen3.6") ||
-    normalizedModelId.startsWith("kimi-k3") ||
-    normalizedModelId.includes("/kimi-k3")
-  );
-}
-
-function isDeepSeekReasoningModelId(normalizedModelId: string, thinkingMode: boolean): boolean {
-  if (
-    normalizedModelId.startsWith("deepseek-reasoner") ||
-    normalizedModelId.includes("/deepseek-reasoner")
-  ) {
-    return true;
-  }
-  return (
-    thinkingMode &&
-    (normalizedModelId.startsWith("deepseek-v3") ||
-      normalizedModelId.includes("/deepseek-v3") ||
-      normalizedModelId.startsWith("deepseek-chat") ||
-      normalizedModelId.includes("/deepseek-chat"))
-  );
-}
-
-export interface ResolvedModelPrefixStateProfile {
-  readonly model_id: string | null;
-  readonly serving_engine: string | null;
-  readonly prefix_state_reuse_mode: ModelPrefixStateReuseMode;
-  readonly intra_turn_reasoning_kv_chain: boolean;
-  readonly semantic_anchor_checkpoints: boolean;
-  readonly anchor_cache_breakpoint_placed: boolean;
-  readonly source: "explicit_capability" | "model_family_default" | "baseline_default";
-}
-
 export function resolveModelPrefixStateCapabilities(
   input: JsonObject,
 ): ResolvedModelPrefixStateProfile {
@@ -329,127 +296,35 @@ export function resolveModelPrefixStateCapabilities(
   const modelId =
     optionalNonEmptyString(rawCaps.model_id, "model_capabilities.model_id") ??
     optionalNonEmptyString(input.model_id, "model_id");
-  const normalizedModelId = modelId ? modelId.toLowerCase() : "";
   const servingEngine =
     optionalNonEmptyString(rawCaps.serving_engine, "model_capabilities.serving_engine") ??
     optionalNonEmptyString(input.serving_engine, "serving_engine");
-  const normalizedEngine = servingEngine ? servingEngine.toLowerCase() : "";
   const explicitMode = optionalNonEmptyString(
     rawCaps.prefix_state_reuse_mode,
     "model_capabilities.prefix_state_reuse_mode",
   );
-  if (explicitMode !== null && !MODEL_PREFIX_REUSE_MODE_SET.has(explicitMode)) {
+  if (explicitMode !== null && !isValidModelPrefixStateReuseMode(explicitMode)) {
     throw new EffectRuntimeRequestError(
       `model_capabilities.prefix_state_reuse_mode must be one of ${MODEL_PREFIX_STATE_REUSE_MODES.join(", ")}`,
     );
   }
   const thinkingMode = rawCaps.thinking_mode === true || input.thinking_mode === true;
-  const semanticAnchorCheckpoints =
-    rawCaps.semantic_anchor_checkpoints === true ||
-    normalizedEngine === "freetoken" ||
-    explicitMode === "semantic_anchor_checkpoint";
+  const semanticAnchorCheckpoints = rawCaps.semantic_anchor_checkpoints === true;
   const anchorBreakpointPlaced = rawCaps.anchor_cache_breakpoint_placed === true;
   const explicitReasoningChain =
     typeof rawCaps.intra_turn_reasoning_kv_chain === "boolean"
       ? rawCaps.intra_turn_reasoning_kv_chain
       : null;
 
-  if (explicitMode !== null) {
-    return {
-      model_id: modelId,
-      serving_engine: servingEngine,
-      prefix_state_reuse_mode: explicitMode as ModelPrefixStateReuseMode,
-      intra_turn_reasoning_kv_chain:
-        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
-      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
-      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
-      source: "explicit_capability",
-    };
-  }
-
-  if (normalizedModelId) {
-    if (isHybridEvolvingStateModelId(normalizedModelId)) {
-      return {
-        model_id: modelId,
-        serving_engine: servingEngine,
-        prefix_state_reuse_mode: semanticAnchorCheckpoints
-          ? "semantic_anchor_checkpoint"
-          : "append_only_evolving_state",
-        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
-        semantic_anchor_checkpoints: semanticAnchorCheckpoints,
-        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
-        source: "model_family_default",
-      };
-    }
-    if (normalizedModelId.startsWith("claude-") || normalizedModelId.includes("/claude-")) {
-      return {
-        model_id: modelId,
-        serving_engine: servingEngine,
-        prefix_state_reuse_mode: "explicit_breakpoint_required",
-        intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
-        semantic_anchor_checkpoints: false,
-        anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
-        source: "model_family_default",
-      };
-    }
-    return {
-      model_id: modelId,
-      serving_engine: servingEngine,
-      prefix_state_reuse_mode: "token_prefix_kv",
-      intra_turn_reasoning_kv_chain:
-        explicitReasoningChain ?? isDeepSeekReasoningModelId(normalizedModelId, thinkingMode),
-      semantic_anchor_checkpoints: semanticAnchorCheckpoints,
-      anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
-      source: "model_family_default",
-    };
-  }
-
-  return {
-    model_id: null,
-    serving_engine: servingEngine,
-    prefix_state_reuse_mode: "token_prefix_kv",
-    intra_turn_reasoning_kv_chain: explicitReasoningChain ?? false,
-    semantic_anchor_checkpoints: semanticAnchorCheckpoints,
-    anchor_cache_breakpoint_placed: anchorBreakpointPlaced,
-    source: "baseline_default",
-  };
-}
-
-function evaluateSpanFoldPrefixCacheRetention(
-  profile: ResolvedModelPrefixStateProfile,
-  boundaryKind: string,
-): {readonly coldPrefixRebuilt: boolean; readonly invalidationReason: string | null} {
-  if (profile.prefix_state_reuse_mode === "append_only_evolving_state") {
-    return {
-      coldPrefixRebuilt: true,
-      invalidationReason: "evolving_state_without_semantic_anchor",
-    };
-  }
-  if (profile.prefix_state_reuse_mode === "explicit_breakpoint_required") {
-    if (!profile.anchor_cache_breakpoint_placed) {
-      return {
-        coldPrefixRebuilt: true,
-        invalidationReason: "missing_explicit_anchor_cache_breakpoint",
-      };
-    }
-    return {coldPrefixRebuilt: false, invalidationReason: null};
-  }
-  if (profile.prefix_state_reuse_mode === "semantic_anchor_checkpoint") {
-    if (boundaryKind === "active_hypothesis") {
-      return {
-        coldPrefixRebuilt: true,
-        invalidationReason: "non_quiescent_boundary_misses_semantic_anchor",
-      };
-    }
-    return {coldPrefixRebuilt: false, invalidationReason: null};
-  }
-  if (profile.intra_turn_reasoning_kv_chain && boundaryKind === "active_hypothesis") {
-    return {
-      coldPrefixRebuilt: true,
-      invalidationReason: "active_hypothesis_breaks_reasoning_kv_chain",
-    };
-  }
-  return {coldPrefixRebuilt: false, invalidationReason: null};
+  return resolveSharedModelPrefixStateCapabilities({
+    modelId,
+    servingEngine,
+    prefixStateReuseMode: explicitMode,
+    thinkingMode,
+    semanticAnchorCheckpoints,
+    anchorCacheBreakpointPlaced: anchorBreakpointPlaced,
+    intraTurnReasoningKvChain: explicitReasoningChain,
+  });
 }
 
 export function resolveHostContextStrategyExecution(input: JsonObject): JsonObject {
@@ -692,9 +567,13 @@ export function adjudicateContextStrategyAdoption(input: JsonObject): JsonObject
     measuredReplacementTokens ?? Math.ceil(Buffer.byteLength(serializedHandoff, "utf8") / 4);
 
   const coldRebuild = hostExecution.cold_prefix_rebuilt === true;
-  const coldAmortTokens = coldRebuild
-    ? (configuredColdAmort ?? Math.ceil(parentPrefixTokens / DEFAULT_COLD_PREFILL_AMORTIZATION_DIVISOR))
-    : 0;
+  const coldAmortTokens = resolveSpanFoldColdAmortizationTokens({
+    coldPrefixRebuilt: coldRebuild,
+    parentPrefixTokens,
+    replacementTokens: estimatedReplacementTokens,
+    configuredColdPrefillAmortizationTokens: configuredColdAmort,
+    defaultForWarmPrefix: "zero",
+  });
 
   const rejectToKeepRaw = (fallbackReason: string): JsonObject => ({
     schema_version: CONTEXT_STRATEGY_DECISION_SCHEMA_VERSION,
