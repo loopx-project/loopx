@@ -946,6 +946,13 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
     updatedAt: '2026-12-06T00:00:00Z',
   } as unknown as StewardTaskRecord;
 
+  const taskA2: StewardTaskRecord = {
+    ...taskA,
+    id: 'task-real-2',
+    threadId: 'child-real-2',
+    title: 'Sample logs',
+  };
+
   const grants: StewardSupervisionGrant[] = [];
 
   const fakeApi = {
@@ -978,7 +985,7 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
       stewardReviewing: [],
     } as unknown as StewardSurfaceSnapshot),
     stewardTasks: async (q: { goalId: string }) => ({
-      tasks: q.goalId === 'goal-real-a' ? [taskA] : [],
+      tasks: q.goalId === 'goal-real-a' ? [taskA, taskA2] : [],
     }),
     stewardSupervisionStatus: async (): Promise<StewardSupervisionStatus> => ({
       enabled: true,
@@ -1063,13 +1070,15 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
   });
 
   assert.deepEqual(decideCalls, ['only-apr-a']);
-  assert.equal(grantCalls, 1);
+  assert.equal(grantCalls, 2);
 
-  // Even though approvalCards is now empty, the standalone partial-failure alert stays visible in place!
+  // Even though approvalCards is now empty, the standalone partial-failure alert stays visible in place
+  // and deduplicates identical failure reasons across multiple tasks.
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' }).length, 0);
   const alert = renderer.root.findByProps({ 'data-testid': 'wb-sup-partial-failure' });
   assert.equal(alert.props.role, 'alert');
-  assert.match(textOfNode(renderer.toJSON()), /503 grant service unavailable/);
+  const errorEl = renderer.root.findByProps({ 'data-testid': 'wb-sup-partial-error' });
+  assert.equal(textOfNode(errorEl.children), '503 grant service unavailable');
 
   // Switch to idle Loop B -> renders nothing.
   await act(async () => {
@@ -1096,7 +1105,7 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
     await tick();
   });
   assert.deepEqual(decideCalls, ['only-apr-a']);
-  assert.equal(grantCalls, 2);
+  assert.equal(grantCalls, 4);
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-partial-failure' }).length, 0);
 
   renderer.unmount();

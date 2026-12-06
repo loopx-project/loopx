@@ -81,12 +81,10 @@ function getAllSkippedSupervisionError(outcome: LoopSupervisionOutcome | null): 
   ) {
     return null;
   }
-  return (
-    outcome.skippedTasks
-      .map((item) => item.reason.trim())
-      .filter(Boolean)
-      .join('; ') || 'supervision_grant_failed'
+  const uniqueReasons = Array.from(
+    new Set(outcome.skippedTasks.map((item) => item.reason.trim()).filter(Boolean)),
   );
+  return uniqueReasons.join('; ') || 'supervision_grant_failed';
 }
 
 const EMPTY_DISPATCH_STATE: ScopedDispatchState = {

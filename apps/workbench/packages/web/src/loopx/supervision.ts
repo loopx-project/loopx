@@ -760,11 +760,10 @@ export function useLoopMatterState(params: {
             outcome.activeGrantCount === 0 &&
             outcome.skippedTasks.length > 0
           ) {
-            const message =
-              outcome.skippedTasks
-                .map((item) => item.reason.trim())
-                .filter(Boolean)
-                .join('; ') || 'supervision_grant_failed';
+            const uniqueReasons = Array.from(
+              new Set(outcome.skippedTasks.map((item) => item.reason.trim()).filter(Boolean)),
+            );
+            const message = uniqueReasons.join('; ') || 'supervision_grant_failed';
             setSupervisionByScope((prev) => ({
               ...prev,
               [originScope]: {
