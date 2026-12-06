@@ -612,10 +612,18 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined,
   };
   for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
     if (
-      key.startsWith('LOOPX_WORKBENCH_OAR_CORE_') ||
-      key.startsWith('LOOCHAT_OAR_CORE_') ||
-      key.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
+      upper === 'LOOPX_OAR_HOST_TOKEN' ||
+      upper === 'LOOPX_WORKBENCH_HUB_TOKEN' ||
+      upper === 'LOOPX_WORKBENCH_TOKEN' ||
+      upper === 'LOOCHAT_HUB_TOKEN' ||
+      upper === 'CALLI_HUB_TOKEN' ||
+      upper === 'LOOCHAT_TOKEN' ||
+      upper === 'CALLI_TOKEN' ||
+      upper.startsWith('LOOPX_WORKBENCH_OAR_CORE_') ||
+      upper.startsWith('LOOCHAT_OAR_CORE_') ||
+      upper.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
     ) {
       env[key] = undefined;
     }

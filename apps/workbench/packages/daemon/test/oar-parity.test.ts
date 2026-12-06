@@ -16,7 +16,9 @@ import {
   mapOarSkills,
   mapOarUpdateCheck,
 } from '../src/adapters/oar.js';
-import { OarSessionDriver, assertOarAbortConfirmed } from '../src/adapters/oar-events.js';
+import { OarSessionDriver, assertOarAbortConfirmed, createOarTurnProjector } from '../src/adapters/oar-events.js';
+import { McpManager } from '../src/mcp.js';
+import { SkillsManager } from '../src/skills.js';
 import { observeNativeOarSession } from '../src/adapters/oar-status.js';
 import type { AgentAdapter, TurnHooks } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -1343,4 +1345,127 @@ test('accountUsage outcome matrix and forkSession edge-case matrix enforce all e
     /subscribe failed/,
   );
   assert.equal(ctorLeakDisposed, 1, 'LocalOarBackend must dispose native session if OarSession construction throws');
+});
+
+nodeTest('OAR projector preserves streamed tool output across empty progress snapshots, tolerates malformed events, and avoids partial JSON crashes', () => {
+  const events: EmittedEvent[] = [];
+  const projector = createOarTurnProjector(hooks(events), 'root-proj');
+
+  // Chunked tool_call_input_delta + empty progress snapshot must not wipe prior progress output.
+  projector.project({ kind: 'tool_call_started', sessionId: 'root-proj', callId: 'tc-1', tool: 'bash', input: '' });
+  projector.project({ kind: 'tool_call_input_delta', sessionId: 'root-proj', callId: 'tc-1', delta: '{"cmd":' });
+  projector.project({ kind: 'tool_call_input_delta', sessionId: 'root-proj', callId: 'tc-1', delta: '"echo ok"}' });
+  projector.project({ kind: 'tool_call_progress', sessionId: 'root-proj', callId: 'tc-1', outputDelta: 'line1\n' });
+  projector.project({ kind: 'tool_call_progress', sessionId: 'root-proj', callId: 'tc-1', output: '', outputDelta: 'line2\n' });
+  projector.project({ kind: 'tool_call_ended', sessionId: 'root-proj', callId: 'tc-1', result: 'ok', content: [{ type: 'text', text: '' }] });
+
+  const updates = events.filter(e => e.type === 'tool.update');
+  assert.deepEqual(updates.find(u => u.data.input)?.data.input, { cmd: 'echo ok' });
+  const progressUpdates = updates.filter(u => typeof u.data.output === 'string');
+  assert.equal(progressUpdates.at(-1)?.data.output, 'line1\nline2\n', 'empty output snapshot must preserve prior delta output');
+  const ended = events.find(e => e.type === 'tool.end');
+  assert.equal(ended?.data.output, '');
+
+  // Malformed wire events (wrong field types, missing ids) must be silently ignored instead of throwing.
+  assert.doesNotThrow(() => {
+    projector.project({ kind: 'text_delta', sessionId: 'root-proj', text: null });
+    projector.project({ kind: 'tool_call_started', sessionId: 'root-proj', callId: 'bad', input: { not: 'a string' } });
+    projector.project({ kind: 'tool_call_input', sessionId: 'root-proj', callId: 'bad', input: 42 });
+    projector.project({ kind: 'tool_call_input_delta', sessionId: 'root-proj', delta: null });
+    projector.project({ kind: 'tool_call_ended', sessionId: 'root-proj', result: 'ok' });
+    projector.project(null);
+    projector.project('invalid');
+  });
+});
+
+test('SkillsManager blocks symlink-parent read-only escapes, coalesces concurrent listings, and OarAdapter caches models + cold-start checkImages', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-parity-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Symlink-parent escape in readReadOnlyDoc must fall back to description instead of reading outside files.
+  const secretDir = join(dir, 'outside');
+  mkdirSync(secretDir, { recursive: true });
+  writeFileSync(join(secretDir, 'SKILL.md'), 'TOP_SECRET_EXTERNAL_CONTENT');
+  writeFileSync(join(secretDir, 'notes.txt'), 'NOT_MARKDOWN_SECRET');
+  const linkDir = join(dir, 'linked-skill');
+  symlinkSync(secretDir, linkDir);
+
+  let skillProbeCalls = 0;
+  let mcpProbeCalls = 0;
+  let modelProbeCalls = 0;
+  const gate = Promise.withResolvers<void>();
+  const base = scriptedRuntime({ id: 'grok', turn() {} });
+  const adapter = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/grok', '1.0.0'),
+    listModels: async () => {
+      modelProbeCalls += 1;
+      return { kind: 'ok', models: [{ id: 'grok-1', displayName: 'Grok 1', default: true }] };
+    },
+    skills: async () => {
+      skillProbeCalls += 1;
+      await gate.promise;
+      return {
+        kind: 'ok',
+        scope: { kind: 'workspace', cwd: dir },
+        observedAt: '2026-12-06T00:00:00.000Z',
+        view: 'discovered',
+        partial: false,
+        items: [
+          { name: 'sym-dir', description: 'Fallback safe desc', path: join(linkDir, 'SKILL.md') },
+          { name: 'non-md', description: 'Non-markdown fallback', path: join(secretDir, 'notes.txt') },
+        ],
+      };
+    },
+    mcpServers: async () => {
+      mcpProbeCalls += 1;
+      return {
+        kind: 'ok',
+        scope: { kind: 'workspace', cwd: dir },
+        observedAt: '2026-12-06T00:00:00.000Z',
+        view: 'discovered',
+        partial: false,
+        items: [{ id: 'srv-1', name: 'demo', status: 'connected' }],
+      };
+    },
+  }));
+
+  const adapters = new Map<string, AgentAdapter>([['grok', adapter]]);
+  const skillsMgr = new SkillsManager(adapters);
+  // Concurrent listing calls must coalesce into ONE in-flight probe.
+  const [listA, listB] = [skillsMgr.listing(dir), skillsMgr.listing(dir)];
+  gate.resolve();
+  await Promise.all([listA, listB]);
+  assert.equal(skillProbeCalls, 1, 'concurrent SkillsManager.listing calls must share one in-flight probe');
+
+  const symDetail = await skillsMgr.detail('sym-dir', join(linkDir, 'SKILL.md'), dir);
+  assert.equal(symDetail.skillMd, 'Fallback safe desc', 'symlink-parent read-only path must not leak outside file');
+  const nonMdDetail = await skillsMgr.detail('non-md', join(secretDir, 'notes.txt'), dir);
+  assert.equal(nonMdDetail.skillMd, 'Non-markdown fallback', 'non-.md read-only path must not be read off disk');
+
+  // 2. McpManager caches concurrent listings.
+  const store = new Store(join(dir, 'wb.sqlite'));
+  t.after(() => store.close());
+  const mcpMgr = new McpManager(adapters, store.mcpEntries);
+  await Promise.all([mcpMgr.listing(dir), mcpMgr.listing(dir)]);
+  assert.equal(mcpProbeCalls, 1, 'concurrent McpManager.listing calls must share one in-flight probe');
+
+  // 3. OarAdapter.models() caches repeated calls (30s TTL) & cold-start checkImages() lazily probes capabilities.
+  const [m1, m2] = await Promise.all([adapter.models(), adapter.models()]);
+  assert.equal(m1.length, 1);
+  assert.equal(m2.length, 1);
+  assert.equal(modelProbeCalls, 1, 'OarAdapter.models() must coalesce and cache probe results');
+
+  // Cold-start adapter (available() never called yet) with images capability must not fail checkImages with 400.
+  const coldAdapter = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    installation: async () => executableInstall('/usr/bin/grok', '1.0.0'),
+  }));
+  const workdirs = new Workdirs(dir);
+  const attachments = new AttachmentStore(join(dir, 'att'));
+  const threads = new ThreadManager(store, new Map<string, AgentAdapter>([['grok', coldAdapter]]), workdirs, attachments);
+  assert.equal(coldAdapter.capabilities.images, false, 'cold adapter starts unprobed before available()');
+  // Calling checkImages on a cold-start OAR adapter must lazily probe available() instead of rejecting with HTTP 400.
+  await threads.checkImages('grok', null, [{ name: 'pic.png', mimeType: 'image/png', data: 'iVBORw0KGgo=' }]);
+  assert.equal(coldAdapter.capabilities.images, true, 'checkImages must lazily probe available() on cold start');
 });

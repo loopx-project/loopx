@@ -344,6 +344,7 @@ export class OarAdapter implements AgentAdapter {
   };
   private runtime?: Promise<Runtime>;
   private probe?: { at: number; pending: boolean; value: Promise<AvailableInstallation | null> };
+  private modelsCache?: { at: number; pending: boolean; value: Promise<ModelOption[]> };
   private lastSnapshot: InstallationSnapshot | null = null;
   private readonly probeTimeouts: Required<OarProbeTimeouts>;
 
@@ -460,25 +461,45 @@ export class OarAdapter implements AgentAdapter {
   }
 
   async models(refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
-    const installed = await (options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh));
-    if (!installed) return [];
-    const runtime = await this.engine();
-    const result = runtime.listModels
-      ? await withProbeTimeout(
-          runtime.listModels(installed, { env: this.environment(), timeoutMs: this.probeTimeouts.modelsMs }),
-          this.probeTimeouts.modelsMs,
-          `${this.label} model catalog timed out.`,
-        )
-      : undefined;
-    if (result?.kind === 'unauthenticated') throw agentLoginRequired(this.label);
-    if (result?.kind === 'unsupported') {
-      throw Object.assign(new Error(result.reason), { details: { code: 'agent_unsupported' } });
+    const now = Date.now();
+    if (!refresh && this.modelsCache && (this.modelsCache.pending || now - this.modelsCache.at < 30_000)) {
+      return this.modelsCache.value;
     }
-    return result?.models.filter(model => !model.disabled).map(model => ({
-      id: model.id, label: model.displayName ?? model.id,
-      efforts: (model.effortLevels ?? []).filter((value): value is typeof EFFORT_LEVELS[number] => EFFORT_LEVELS.some(level => level === value)),
-      ...(model.default ? { isDefault: true } : {}),
-    })) ?? [];
+    const entry = { at: now, pending: true, value: null as unknown as Promise<ModelOption[]> };
+    const value = (async (): Promise<ModelOption[]> => {
+      const installed = await (options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh));
+      if (!installed) return [];
+      const runtime = await this.engine();
+      const result = runtime.listModels
+        ? await withProbeTimeout(
+            runtime.listModels(installed, { env: this.environment(), timeoutMs: this.probeTimeouts.modelsMs }),
+            this.probeTimeouts.modelsMs,
+            `${this.label} model catalog timed out.`,
+          )
+        : undefined;
+      if (result?.kind === 'unauthenticated') throw agentLoginRequired(this.label);
+      if (result?.kind === 'unsupported') {
+        throw Object.assign(new Error(result.reason), { details: { code: 'agent_unsupported' } });
+      }
+      return result?.models.filter(model => !model.disabled).map(model => ({
+        id: model.id, label: model.displayName ?? model.id,
+        efforts: (model.effortLevels ?? []).filter((value): value is typeof EFFORT_LEVELS[number] => EFFORT_LEVELS.some(level => level === value)),
+        ...(model.default ? { isDefault: true } : {}),
+      })) ?? [];
+    })().then(
+      (models) => {
+        entry.pending = false;
+        entry.at = Date.now();
+        return models;
+      },
+      (err) => {
+        if (this.modelsCache === entry) this.modelsCache = undefined;
+        throw err;
+      },
+    );
+    entry.value = value;
+    this.modelsCache = entry;
+    return value;
   }
 
   async commands(cwd?: string): Promise<SlashCommand[]> {
@@ -503,42 +524,37 @@ export class OarAdapter implements AgentAdapter {
     }
   }
 
-  async listSkills(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null> {
+  private async probeInventory<TRaw extends { kind: string; items?: unknown[]; observedAt?: string; partial?: boolean; reason?: string }, TItem>(
+    method: 'skills' | 'mcpServers',
+    label: string,
+    map: (items: never[], observedAt?: string) => TItem[],
+    cwd?: string,
+  ): Promise<ReadOnlyInventory<TItem> | null> {
     const installed = await this.installation();
     if (!installed) return null;
     const runtime = await this.engine();
-    if (typeof runtime.skills !== 'function') return null;
+    const fn = runtime[method] as unknown as ((inst: AvailableInstallation, opts: Record<string, unknown>) => Promise<TRaw>) | undefined;
+    if (typeof fn !== 'function') return null;
     const result = await withProbeTimeout(
-      runtime.skills(installed, {
+      fn.call(runtime, installed, {
         ...(cwd ? { cwd } : {}),
         env: this.environment(),
         timeoutMs: this.probeTimeouts.inventoryMs,
       }),
       this.probeTimeouts.inventoryMs,
-      `${this.label} skills probe timed out.`,
+      `${this.label} ${label} probe timed out.`,
     );
     if (result.kind === 'unsupported') return null;
     if (result.kind === 'unavailable') throw new Error(result.reason);
-    return { items: mapOarSkills(result.items, result.observedAt), partial: result.partial };
+    return { items: map((result.items ?? []) as never[], result.observedAt), partial: Boolean(result.partial) };
   }
 
-  async listMcpServers(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null> {
-    const installed = await this.installation();
-    if (!installed) return null;
-    const runtime = await this.engine();
-    if (typeof runtime.mcpServers !== 'function') return null;
-    const result = await withProbeTimeout(
-      runtime.mcpServers(installed, {
-        ...(cwd ? { cwd } : {}),
-        env: this.environment(),
-        timeoutMs: this.probeTimeouts.inventoryMs,
-      }),
-      this.probeTimeouts.inventoryMs,
-      `${this.label} MCP probe timed out.`,
-    );
-    if (result.kind === 'unsupported') return null;
-    if (result.kind === 'unavailable') throw new Error(result.reason);
-    return { items: mapOarMcpServers(result.items), partial: result.partial };
+  listSkills(cwd?: string): Promise<ReadOnlyInventory<ReadOnlySkillInfo> | null> {
+    return this.probeInventory('skills', 'skills', mapOarSkills, cwd);
+  }
+
+  listMcpServers(cwd?: string): Promise<ReadOnlyInventory<McpServerInfo> | null> {
+    return this.probeInventory('mcpServers', 'MCP', (items) => mapOarMcpServers(items), cwd);
   }
 
   async fetchQuota(): Promise<PlanQuota> {
@@ -663,7 +679,8 @@ export class OarAdapter implements AgentAdapter {
       }, { env: this.environment() });
       if (controller.signal.aborted) return;
       if (result.kind === 'logged_in') { await onSuccess(result.account?.email); if (!controller.signal.aborted) state = { status: 'success' }; }
-      else state = { status: result.kind === 'cancelled' ? 'cancelled' : 'error', error: 'failed' };
+      else if (result.kind === 'cancelled') state = { status: 'cancelled' };
+      else state = { status: 'error', error: 'failed' };
     })().catch(() => { if (!controller.signal.aborted && state.error !== 'unavailable') state = { status: 'error', error: 'failed' }; });
     return {
       state: () => state,
