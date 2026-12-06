@@ -73,7 +73,9 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
     };
     let mut origins = Vec::new();
     for _ in 0..2 {
-        let endpoints = ServiceEndpoints::allocate(true).unwrap();
+        let endpoints =
+            ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard)
+                .unwrap();
         let mut services = ServiceSet::start(&runtime, &endpoints, |_| {}).unwrap();
         for kind in SERVICE_KINDS {
             assert_eq!(
@@ -114,7 +116,8 @@ fn real_private_runtime_serves_and_rejects_stale_identity() {
         executable: runtime.executable.clone(),
         identity: Some(mismatched),
     };
-    let endpoints = ServiceEndpoints::allocate(true).unwrap();
+    let endpoints =
+        ServiceEndpoints::allocate_for_surface(true, WorkspaceSurface::LegacyDashboard).unwrap();
     let error = ServiceSet::start(&invalid, &endpoints, |_| {})
         .err()
         .expect("a stale artifact must fail readiness");

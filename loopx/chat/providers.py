@@ -17,7 +17,7 @@ from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_respon
 from ..chat_agent import CodexChatAgentError, _host_tool_gate
 from ..hosts.oar_client import (
     OAR_TERMINAL_SESSION_REJECTIONS,
-    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event, oar_execution_engine_selected,
+    OarHostError, OarSessionClient, default_oar_client, is_oar_root_event,
 )
 
 
@@ -169,7 +169,6 @@ class ClaudeCodeAdapter:
     context_summary: str = ""
     model: str | None = None
     resumed: bool = False
-    current_process: subprocess.Popen[str] | None = field(default=None, repr=False)
     oar_client: OarSessionClient | None = None
     oar_runtime_id: str = "claude"
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
@@ -266,88 +265,7 @@ class ClaudeCodeAdapter:
                 self.session_id = native_id
             return client, self._oar_session_key
 
-    def _start_turn_legacy(self, message: str, event_sink: EventSink) -> dict[str, Any]:
-        command = [
-            self.claude_bin,
-            "--print",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-mode",
-            "plan",
-            "--tools",
-            "Read,Glob,Grep" if self.tool_scope == "read_only" else "",
-            "--disable-slash-commands",
-        ]
-        if self.resumed:
-            command.extend(["--resume", self.session_id])
-        else:
-            command.extend(["--session-id", self.session_id])
-        if self.model:
-            command.extend(["--model", self.model])
-        command.append(_turn_prompt(message, context_summary=self.context_summary))
-        event_sink("turn.started", {"upstream_turn_id": self.session_id})
-        event_sink("agent.phase", {"label": "正在连接 Claude Code"})
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=str(self.work_dir),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
-                bufsize=1,
-            )
-        except OSError as exc:
-            raise _provider_error("Claude Code", "Check the local Claude Code installation.") from exc
-        with self.lock:
-            self.current_process = process
-        parts: list[str] = []
-        result_text = ""
-        display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
-        visible_delta_count = 0
-        try:
-            assert process.stdout is not None
-            for raw_line in process.stdout:
-                try:
-                    payload = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                session_id = payload.get("session_id")
-                if isinstance(session_id, str) and session_id:
-                    self.session_id = session_id
-                if payload.get("type") == "stream_event":
-                    event = payload.get("event")
-                    if not isinstance(event, dict):
-                        continue
-                    if event.get("type") == "content_block_start":
-                        block = event.get("content_block")
-                        if isinstance(block, dict) and block.get("type") == "tool_use":
-                            event_sink("agent.phase", {"label": "Claude Code 正在检查上下文"})
-                    if event.get("type") == "content_block_delta":
-                        delta = event.get("delta")
-                        if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                            chunk = str(delta.get("text") or "")
-                            parts.append(chunk)
-                            visible = display_filter.feed(chunk)
-                            if visible:
-                                visible_delta_count += 1
-                                event_sink("answer.delta", {"text": visible})
-                elif payload.get("type") == "result":
-                    result_text = str(payload.get("result") or "")
-            return_code = process.wait()
-            if return_code != 0:
-                raise _provider_error("Claude Code", "Sign in to Claude Code and retry this session.")
-        finally:
-            with self.lock:
-                self.current_process = None
-        return self._finalize_turn(parts, result_text, display_filter, visible_delta_count, event_sink)
-
     def start_turn(self, message: str, event_sink: EventSink) -> dict[str, Any]:
-        if self.oar_client is None and not oar_execution_engine_selected():
-            return self._start_turn_legacy(message, event_sink)
         with self._turns.start() as turn:
             return self._start_turn_oar(message, event_sink, turn)
 
@@ -485,19 +403,12 @@ class ClaudeCodeAdapter:
         return response
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
-        with self.lock:
-            process = self.current_process
-        if process is not None and process.poll() is None:
-            process.terminate()
         self._turns.interrupt(turn_id)
 
     def close_session(self) -> None:
         with self.lock:
-            process = self.current_process
             session_key = self._oar_session_key
             self._oar_session_key = None
-        if process is not None and process.poll() is None:
-            process.terminate()
         if session_key is not None:
             try:
                 (self.oar_client or default_oar_client()).close_session(session_key, existing_host_only=True)

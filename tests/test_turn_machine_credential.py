@@ -51,11 +51,10 @@ def turn(project, runtime, registry, *options, action="plan"):
     return code, payload
 
 
-@pytest.mark.parametrize("engine", ["oar", "legacy"])
-def test_two_goal_runtimes_use_machine_credential_for_plan_and_dispatch(tmp_path, machine, monkeypatch, engine):
+def test_two_goal_runtimes_use_machine_credential_for_plan_and_dispatch(tmp_path, machine, monkeypatch):
     received = []
     expected = []
-    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", engine)
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
 
     answer = json.dumps({
         "result_kind": "iteration_failed", "classification": "fixture_stopped",
@@ -63,38 +62,31 @@ def test_two_goal_runtimes_use_machine_credential_for_plan_and_dispatch(tmp_path
         "next_action": "No further model work requested.",
     })
 
-    if engine == "legacy":
-        def sdk_runner(**kwargs):
-            received.append(kwargs["env"])
-            return answer
+    class FixtureOarClient:
+        def open_session(self, params):
+            env = dict(params.get("env") or {})
+            received.append({
+                k: env[k]
+                for k in (
+                    "DEEPSEEK_API_KEY",
+                    "LOOPX_TURN_KEY",
+                    "LOOPX_TURN_GOAL_ID",
+                    "LOOPX_TURN_AGENT_ID",
+                    "LOOPX_TURN_TODO_ID",
+                    "LOOPX_TURN_WORKSPACE",
+                )
+                if k in env
+            })
+            return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
 
-        monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", sdk_runner)
-    else:
-        class FixtureOarClient:
-            def open_session(self, params):
-                env = dict(params.get("env") or {})
-                received.append({
-                    k: env[k]
-                    for k in (
-                        "DEEPSEEK_API_KEY",
-                        "LOOPX_TURN_KEY",
-                        "LOOPX_TURN_GOAL_ID",
-                        "LOOPX_TURN_AGENT_ID",
-                        "LOOPX_TURN_TODO_ID",
-                        "LOOPX_TURN_WORKSPACE",
-                    )
-                    if k in env
-                })
-                return {"session_key": "fixture-session", "native_session_id": "fixture-native"}
+        def prompt_stream(self, _payload, *, timeout=None):
+            del timeout
+            return {"kind": "ended", "outcome": {"kind": "completed"}, "text": answer}
 
-            def prompt_stream(self, _payload, *, timeout=None):
-                del timeout
-                return {"kind": "ended", "outcome": {"kind": "completed"}, "text": answer}
+        def close_session(self, _session_key):
+            return {"closed": True}
 
-            def close_session(self, _session_key):
-                return {"closed": True}
-
-        monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
+    monkeypatch.setattr(turn_host_adapter, "default_oar_client", FixtureOarClient)
 
     for name in ("first", "second"):
         project, runtime, registry = _write_live_fixture(tmp_path / name)
@@ -105,10 +97,7 @@ def test_two_goal_runtimes_use_machine_credential_for_plan_and_dispatch(tmp_path
         assert plan["managed_executor"]["executor"] == "dsh"
         assert plan["managed_executor"]["operator_credential_bound"] is True
         assert plan["managed_executor"]["unavailable_reason"] is None
-        if engine == "legacy":
-            assert plan["managed_executor"]["available"] is True
-        else:
-            assert plan["managed_executor"]["available"] is None
+        assert plan["managed_executor"]["available"] is None
         code, result = turn(project, runtime, registry, "--project", str(project),
                             "--turn-instance-id", name, "--no-global-sync", "--execute",
                             action="run-once")

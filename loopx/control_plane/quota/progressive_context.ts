@@ -17,7 +17,7 @@ import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
-import {COMPLETE_TURN_DECISION_VERSION} from "./turn_envelope_codec.ts";
+import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
 import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
@@ -183,9 +183,9 @@ function hasBoundDatedTodoReentry(context: JsonObject, interaction: JsonObject, 
     && isDeepStrictEqual(identity, receipt.settlement_identity);
 }
 
-function reusableWritebackPrecondition(context: JsonObject): ReusableReadField | undefined {
+function reusableSettlementReadFields(context: JsonObject): ReusableReadField[] {
   const interaction = jsonObject(context.interaction_contract);
-  if (interaction?.schema_version !== "loopx_interaction_contract_v0") return undefined;
+  if (interaction?.schema_version !== "loopx_interaction_contract_v0") return [];
   const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH)), steps = orderedSettlementSteps(plan);
   const identity = readySettlementIdentity(context, interaction, plan);
   const identityAgent = jsonObject(context.agent_identity)?.agent_id;
@@ -194,25 +194,66 @@ function reusableWritebackPrecondition(context: JsonObject): ReusableReadField |
       || (identityAgent !== undefined && identityAgent !== agent)
       || typeof context.goal_id !== "string" || context.goal_id !== identity.goal_id
       || typeof context.registry !== "string" || !context.registry
-      || typeof context.runtime_root !== "string" || !context.runtime_root) return undefined;
+      || typeof context.runtime_root !== "string" || !context.runtime_root) return [];
   const writebacks = steps.map((value, index) => ({step: jsonObject(value), index}))
     .filter(({step}) => step?.kind === "durable_writeback");
-  if (writebacks.length !== 1) return undefined;
+  if (writebacks.length !== 1) return [];
   const {step, index} = writebacks[0]!;
-  if (step?.owner !== "agent" || typeof step.precondition !== "string") return undefined;
-  return {path: [...SETTLEMENT_PLAN_PATH, "ordered_steps", index, "precondition"],
-    freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES,
+  if (step?.owner !== "agent" || typeof step.precondition !== "string") return [];
+  const sourceIdentity = JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
+    plan.schema_version, identity.goal_id, agent, identity.todo_id, step.kind, step.owner]);
+  const fields: ReusableReadField[] = [{
+    path: [...SETTLEMENT_PLAN_PATH, "ordered_steps", index, "precondition"],
+    freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES, sourceIdentity,
+  }];
+  const path = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const audit = jsonObject(at(context, path));
+  const judge = jsonObject(audit?.vision_gap_judge);
+  if (audit?.required === true && judge?.decision === "continue" && judge.done === false) {
+    // Keep the current audit requirement visible. Reuse the guidance only
+    // when the entire view still matches the observed, scoped source.
+    fields.push({path, freshKeys: ["required"], minimumBytes: MIN_REUSABLE_BODY_BYTES, sourceIdentity});
+  }
+  return fields;
+}
+
+/** Keep the current audit decision and reason in the opening. Repeat the
+ * original guidance when the audit, source or admission no longer matches. */
+function reusableVisionGapJudge(context: JsonObject): ReusableReadField | undefined {
+  const interaction = jsonObject(context.interaction_contract);
+  const plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
+  const identity = interaction && readySettlementIdentity(context, interaction, plan);
+  const auditPath: Path = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const audit = jsonObject(at(context, auditPath)), judge = jsonObject(audit?.vision_gap_judge);
+  const freshKeys = ["done", "decision", "reason"];
+  const instructions = ["agent_judge_instruction", "evidence_read_instruction", "registry_read_instruction", "otherwise"];
+  const criteria = ["done_only_when", "continue_when"];
+  if (!identity || context.schema_version !== COMPLETE_TURN_DECISION_VERSION ||
+      interaction?.mode !== "bounded_delivery" || plan?.schema_version !== "quota_settlement_plan_v2" ||
+      jsonObject(interaction.user_channel)?.action_required !== false ||
+      context.autonomous_replan_obligation != null || context.replan_action_packet != null ||
+      context.goal_id !== identity.goal_id || jsonObject(context.agent_identity)?.agent_id !== identity.agent_id ||
+      typeof context.registry !== "string" || !context.registry ||
+      typeof context.runtime_root !== "string" || !context.runtime_root ||
+      audit?.required !== true || !judge || typeof judge.done !== "boolean" ||
+      typeof judge.decision !== "string" || typeof judge.reason !== "string" ||
+      !known(audit, ["required", "required_before_closeout", "recommended_action", "vision_gap_judge"]) ||
+      !known(judge, [...freshKeys, ...instructions, ...criteria]) ||
+      !instructions.every(key => typeof judge[key] === "string") ||
+      !criteria.every(key => Array.isArray(judge[key]) && judge[key].every(value => typeof value === "string"))) return undefined;
+  return {path: [...auditPath, "vision_gap_judge"], freshKeys, minimumBytes: MIN_REUSABLE_BODY_BYTES,
     sourceIdentity: JSON.stringify([context.registry, context.runtime_root, context.goal_ref ?? null,
-      plan.schema_version, identity.goal_id, agent, identity.todo_id, step.kind, step.owner])};
+      identity.goal_id, identity.agent_id, identity.todo_id])};
 }
 
 /** One registry for bodies eligible for observed reuse, regardless of whether
  * the reader delivered the body itself or packaged it in a complete parent. */
-function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactBody): ReusableReadField[] {
+function reusableFirstReadFields(context: JsonObject, exactBody?: ReusableExactBody,
+    includeVisionDetail = false): ReusableReadField[] {
   const exactFields = exactBody && at(context, exactBody.path) !== undefined
     ? [{...exactBody, freshKeys: [], minimumBytes: MIN_REUSABLE_BODY_BYTES}] : [];
-  const writeback = reusableWritebackPrecondition(context);
-  const fields = [...exactFields, ...(writeback ? [writeback] : [])];
+  const visionJudge = includeVisionDetail ? undefined : reusableVisionGapJudge(context);
+  const fields = [...exactFields, ...reusableSettlementReadFields(context), ...(visionJudge ? [visionJudge] : [])];
   const workPath: Path = ["interaction_contract", "agent_channel", "work_context"];
   const work = jsonObject(at(context, workPath));
   const base = [...workPath, "sources"];
@@ -372,16 +413,28 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
   const appPath = ["scheduler_hint", "app_automation"];
   const app = jsonObject(at(context, appPath)), ack = jsonObject(app?.ack_hint), args = jsonObject(ack?.args);
   const binding = jsonObject(ack?.route_binding), identity = jsonObject(plan.identity)!;
-  if (app?.host_action !== "ack_observed_rrule_without_update"
-      || app.host_action_contract !== "quota_scheduler_ack_from_matching_host_observation"
-      || ack?.schema_version !== "app_automation_scheduler_ack_hint_v0" || ack.after !== "matching_host_rrule_observed"
-      || binding?.registry_bound !== true || binding.runtime_root_bound !== true || binding.turn_instance_bound !== true
-      || ack.execute !== true || ack.no_spend !== true || args?.host_match_observed !== true
-      || args.goal_id !== identity.goal_id || args.agent_id !== identity.agent_id
-      || args.turn_instance_id !== identity.turn_instance_id) return undefined;
-  const attachments = [...vision.path.slice(0, -1), "optional_attachments"];
-  return [pointer(vision.path), ...(at(context, attachments) !== undefined ? [pointer(attachments)] : []),
-    pointer([...appPath, "host_action"]), pointer([...appPath, "ack_hint"])];
+  const backoff = jsonObject(app?.stateful_backoff);
+  const settledSchedule = app?.host_surface === "codex_app" && app.host_action === "none"
+    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
+    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
+    && backoff.apply_needed === false && backoff.ack_needed === false
+    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
+  const boundAck = app?.host_action === "ack_observed_rrule_without_update"
+    && app.host_action_contract === "quota_scheduler_ack_from_matching_host_observation"
+    && ack?.schema_version === "app_automation_scheduler_ack_hint_v0" && ack.after === "matching_host_rrule_observed"
+    && binding?.registry_bound === true && binding.runtime_root_bound === true && binding.turn_instance_bound === true
+    && ack.execute === true && ack.no_spend === true && args?.host_match_observed === true
+    && args.goal_id === identity.goal_id && args.agent_id === identity.agent_id
+    && args.turn_instance_id === identity.turn_instance_id;
+  if (!settledSchedule && !boundAck) return undefined;
+  const attachmentsPath = [...vision.path.slice(0, -1), "optional_attachments"];
+  const attachments = at(context, attachmentsPath);
+  // The exact built-in optional attachment has its own supporting route.
+  // Unknown or required attachments keep their existing disclosure.
+  const includeAttachments = attachments !== undefined
+    && !isDeepStrictEqual(attachments, [exploreResultWritebackAffordance()]);
+  return [pointer(vision.path), ...(includeAttachments ? [pointer(attachmentsPath)] : []),
+    pointer([...appPath, "host_action"]), ...(boundAck ? [pointer([...appPath, "ack_hint"])] : [])];
 }
 
 function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject[],
@@ -487,10 +540,11 @@ export function contextReadSectionDigests(request: JsonObject, paths: Path[], ex
 /** Only registered, previously delivered bodies may use a reference. Current
  * decisions, stops, selection, settlement and unknown source shapes stay inline. */
 function observedFirstRead(request: JsonObject, pointers: string[], exactBody?: ReusableExactBody): JsonObject | undefined {
-  const context = requireJsonObject(request.context, "current first read");
+  const context = contextWithCliVisionAudit(requireJsonObject(request.context, "current first read"));
   const seen = requireJsonObject(request.consumed_pointers, "observed sections");
   if (typeof jsonObject(context.selected_todo)?.todo_id !== "string") return undefined;
-  const fields = new Map(reusableFirstReadFields(context, exactBody).map(field => [pointer(field.path), field]));
+  const fields = new Map(reusableFirstReadFields(context, exactBody, request.include_vision_detail === true)
+    .map(field => [pointer(field.path), field]));
   const parents = new Set([...fields.values()].flatMap(({path}) => path.map((_, i) => pointer(path.slice(0, i)))));
   const identity = contextSourceIdentity(request, request.source_number_tokens);
   const reused: JsonObject = {};
@@ -810,7 +864,7 @@ export function progressiveContextPlan(request: JsonObject,
   const progressiveOutcomeGuidance = deferredHistoricalRequirements
     ? PROGRESSIVE_OUTCOME_READ_GUIDANCE.replace(
         PROGRESSIVE_COMPLETE_REQUIREMENTS_CLAUSE,
-        "Read the complete acceptance basis, work links and current review/check states. Active/suggested outcomes retain complete requirements here; historical non-selected outcome requirements remain in context_details (read via supporting_material_pointer before dependent work). ",
+        "Read the complete acceptance basis, applicable requirements, work links and current review/check states. Use the opening's recovery hints for omitted applicable requirements. Historical non-selected outcome requirements remain in context_details; read them via supporting_material_pointer before dependent work. ",
       )
     : PROGRESSIVE_OUTCOME_READ_GUIDANCE;
   // Replace only the exact source-owned obligation. Other merged obligations,
@@ -946,7 +1000,7 @@ function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSour
         edit => Array.isArray(edit.path) && edit.path.at(-1) === "requirements",
       );
       const requirementsClause = hasDeferredOutcomeRequirements
-        ? "Active/suggested outcomes retain complete requirements and current review/check states here; historical non-selected outcome requirements are supporting material in this same capture (append /requirements alongside supporting_material_pointer or use unread_context_index.pointers). "
+        ? "Historical non-selected requirements remain in this capture. Append /requirements to supporting_material_pointer or use unread_context_index.pointers. "
         : COMPLETE_REQUIREMENTS_CLAUSE;
       required.context_details = {path: details.path, sha256: details.sha256,
         ...(typeof details.command_template === "string" ? {command_template: details.command_template} : {}),
@@ -1047,7 +1101,8 @@ function nativeContextContinuity(codec: JsonObject): JsonObject {
  * back through Python. Capture publication and native locking remain Host IO. */
 export function prepareProgressiveContextDelivery(request: JsonObject, legacyFields: readonly string[],
     decisionFields: readonly string[], plan = contextProjectionPlan(request),
-    exactBody?: ReusableExactBody, inlineOpening?: JsonObject): JsonObject {
+    exactBody?: ReusableExactBody, inlineOpening?: JsonObject,
+    resolveObservedView?: (context: JsonObject) => JsonObject): JsonObject {
   if (request.include_initial_read_plan !== undefined)
     requireBoolean(request.include_initial_read_plan, "include_initial_read_plan");
   const options = jsonObject(request.native_projection);
@@ -1082,7 +1137,9 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
   // Full native delivery can use that copy; delta still carries its own edits.
   if (request.source_edits === true && delivery.mode === "full") delete delivery.context;
   const observed = observe && pointers.length
-    ? withLinkedObservedRemainder(observedFirstRead(codec, pointers, exactBody), initial, openingSplit?.details) : undefined;
+    ? withLinkedObservedRemainder(observedFirstRead({...codec,
+      context: resolveObservedView?.(required.context) ?? required.context,
+    }, pointers, exactBody), initial, openingSplit?.details) : undefined;
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   const detail = initial?.initial && request.include_vision_detail !== true && options?.progressive_enabled !== false
     ? pendingInboxSettlementSelectors(requireJsonObject(request.context, "current projection")) : undefined;
@@ -1208,11 +1265,9 @@ function deferredOutcomesInstruction(context: JsonObject, deferredOutcomes: read
   const instruction = typeof details?.instruction === "string" ? details.instruction : undefined;
   if (!instruction) return undefined;
   const notice =
-    "This opening omits full requirement bodies for large suggested outcomes, delivering only their id, objective and revision. "
-    + "Before dependent work, read each applicable complete outcome. Select its parent from recovery.command for requirements and current checks, "
-    + "or select the same parent once with context_details.command_template for the requirements, current checks and their original supporting material together. "
-    + `Outcome parents (--select <pointer>): ${deferredOutcomes.join(", ")}. `
-    + "Supporting material below still comes from the original capture in context_details. ";
+    "This opening shows id, objective and revision for the outcomes below. Before dependent work, read each applicable complete outcome. "
+    + "Select its parent with recovery.command for requirements and current checks, or context_details.command_template to include original supporting material. "
+    + `Outcome parents (--select <pointer>): ${deferredOutcomes.join(", ")}. `;
   return instruction.includes(COMPLETE_REQUIREMENTS_CLAUSE)
     ? instruction.replace(COMPLETE_REQUIREMENTS_CLAUSE, notice)
     : notice + instruction;
@@ -1595,8 +1650,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   sourceRows.sort((left, right) => Number(hasText(right.source)) - Number(hasText(left.source)));
   sourceRows.forEach(({source: _source, index, agenda}) => {
     const source = [...work, "sources", index];
+    // A verified pending Inbox agenda uses the exact route in required_reads.
     for (const field of ["source", "kind", "reason", "ordering", "command"])
-      include(...source, field);
+      if (field !== "command" || !agenda) include(...source, field);
     // Current Goal/Todo text and source obligations stay whole. Expansive
     // evidence pages, example recipes and historical bodies remain on demand.
     include(...source, "content", "text");

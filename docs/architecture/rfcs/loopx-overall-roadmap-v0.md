@@ -369,9 +369,14 @@ migration follows whole working journeys, not leaf-RPC counts or a rewrite gate.
 
 Under [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) (`P0-1`,
 recorded in [Session and Quota Fabric v0](session-and-quota-fabric-v0.md)), local
-interaction converges on `apps/workbench` (absorbing `apps/presentation/dashboard`
-governance and research views across six `F1`–`F6` slices before `C2`/`C4` HTTP and
-desktop slimming) while `loopx-core` retains single-writer authority. The
+interaction converges on `apps/workbench` immediately: `LoopX.app` switches its
+default workspace surface to `apps/workbench` (retaining an explicit
+`LOOPX_DESKTOP_SURFACE=legacy` escape hatch) and `scripts/install-local.sh`
+auto-installs/updates `LoopX.app` on macOS, while remaining `apps/presentation/dashboard`
+governance and research views are absorbed incrementally across `F1`–`F6` (moving
+legacy `dashboard` under `deprecated/` at the cutover milestone and deleting
+files progressively as capabilities are analyzed and absorbed before `C2` HTTP
+retirement) and `loopx-core` retains single-writer authority. The
 [digital-worker Workbench, frontend convergence, and Feishu collaboration roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
 tracks six human–agent interaction scenarios (dual-lane chat + governed Turn, mid-run
 `Stop`/`Steer`/`Queue`, multi-role 3-tier group binding, busy concurrent `0-Token Fork -> Merge`,

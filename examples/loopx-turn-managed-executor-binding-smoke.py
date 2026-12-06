@@ -241,7 +241,10 @@ def _managed_binding(payload: dict[str, Any]) -> dict[str, Any]:
     assert binding["schema_version"] == "managed_executor_binding_v0", binding
     assert binding["executor"] == payload["host"]["kind"], binding
     assert binding["executor_kind"] == EXECUTOR_KIND_MANAGED, binding
-    assert (binding["unavailable_reason"] is None) is binding["available"], binding
+    if binding["available"] is None:
+        assert binding["unavailable_reason"] is None, binding
+    else:
+        assert (binding["unavailable_reason"] is None) is binding["available"], binding
     return binding
 
 
@@ -271,9 +274,7 @@ def _expect_probe(binding: dict[str, Any], *, available: bool) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(
         prefix="loopx-turn-managed-executor-"
-    ) as directory, mock.patch.dict(
-        os.environ, {"LOOPX_EXECUTION_ENGINE": "legacy"}
-    ), mock.patch.object(
+    ) as directory, mock.patch.object(
         operator_provider, "select_default_runtime_root", return_value=Path(directory) / "machine"
     ):
         root = Path(directory)
@@ -296,6 +297,8 @@ def main() -> int:
         assert uncredentialed_default["available"] is None, uncredentialed_default
 
         # 2. The credential resolves and authenticates the managed default.
+        #    Under single-track OAR, ordinary Turn planning defers runtime probing
+        #    to OAR session open (available=None, runtime_probe=None).
         with (
             _operator_credential(CREDENTIAL_VALUE),
             _harness_runtime(available=True),
@@ -306,17 +309,30 @@ def main() -> int:
         bound = _managed_binding(payload)
         assert bound["credential_env"] == CREDENTIAL_ENV, bound
         assert bound["operator_credential_bound"] is True, bound
-        assert bound["available"] is True, bound
-        _expect_probe(bound, available=True)
+        assert bound["available"] is None, bound
+        assert bound["runtime_probe"] is None, bound
 
-        # 3. With the runtime genuinely missing the same plan reports the other
-        #    typed reason rather than promising a launch, and the unchanged
-        #    verdict travels with the scope it was answered at.
+        # 3. With explicit --dsh-operation-module (native Python SDK) via
+        #    run-once dry-run, a missing runtime reports DSH_RUNTIME_UNAVAILABLE
+        #    and the interpreter probe.
         with (
             _operator_credential(CREDENTIAL_VALUE),
             _harness_runtime(available=False),
         ):
-            exit_code, payload = _run_cli(_plan_command(registry, runtime, project))
+            dry_cmd = [
+                arg
+                for arg in _run_once_command(
+                    registry,
+                    runtime,
+                    project,
+                    workspace,
+                    instance="managed-executor-plan-native-missing",
+                )
+                if arg != "--execute"
+            ]
+            exit_code, payload = _run_cli(
+                [*dry_cmd, "--dsh-operation-module", "/fixture/native.js"]
+            )
         assert exit_code == 0, payload
         missing = _managed_binding(payload)
         assert missing["available"] is False, missing
@@ -366,26 +382,27 @@ def main() -> int:
         ], refusal
         assert refusal["remediation_host"] == "codex-cli", refusal
         assert refusal["remediation_env_vars"] == [CREDENTIAL_ENV], refusal
-        # The operator reads the refusal, so the refusal is where the scope has
-        # to be visible: this environment answered "the credential is missing",
-        # not "the runtime is missing".
-        _expect_probe(refusal["managed_executor"], available=True)
+        assert refusal["managed_executor"]["runtime_probe"] is None, refusal
         _expect_no_effects(refusal)
         _expect_no_journal(refusal, runtime)
 
-        # 6. The same refusal covers a provably unlaunchable runtime.
+        # 6. The same refusal covers an unlaunchable native-module runtime.
         with (
             _operator_credential(CREDENTIAL_VALUE),
             _harness_runtime(available=False),
         ):
             exit_code, refusal = _run_cli(
-                _run_once_command(
-                    registry,
-                    runtime,
-                    project,
-                    workspace,
-                    instance="managed-executor-runtime-missing",
-                )
+                [
+                    *_run_once_command(
+                        registry,
+                        runtime,
+                        project,
+                        workspace,
+                        instance="managed-executor-runtime-missing",
+                    ),
+                    "--dsh-operation-module",
+                    "/fixture/native.js",
+                ]
             )
         assert exit_code == 1, refusal
         assert refusal["ok"] is False, refusal

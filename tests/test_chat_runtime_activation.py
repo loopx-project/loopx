@@ -160,6 +160,8 @@ def test_unproven_worker_exit_never_releases_accepted_work(tmp_path, fault):
         field, value = {"foreign": ("host", "another-host"), "pid": ("pid", "unknown"),
                         "identity": ("lock_id", "another-turn"), "operation": ("operation", "another-operation")}[fault]
         record[field] = value
+        if fault == "foreign":
+            record["machine_id"] = "another-machine-id"
         lock_holder_path(path).write_text(json.dumps(record))
     elif fault == "queued":
         store.update_turn(sid, tid, status="queued")

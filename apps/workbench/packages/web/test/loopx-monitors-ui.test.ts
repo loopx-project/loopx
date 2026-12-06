@@ -207,6 +207,163 @@ test('GoalTasks renders Periodic monitors lane only when continuous_monitor item
   }
 });
 
+test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs preview/apply, and surfaces carrier busy gates', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const requests: { url: string; body: Record<string, unknown> | null }[] = [];
+  let rejectApplyBusy = false;
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+      requests.push({ url, body });
+      if (url.includes('/api/loopx/status.json')) {
+        return Response.json({
+          goal_filter: 'g',
+          served_at: '2026-12-06T05:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'g',
+              status: 'ok',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  { todo_id: 'w1', text: 'Ship PR', status: 'open', done: false, task_class: 'advancement_task', claimed_by: 'codex' },
+                  {
+                    todo_id: 'm1',
+                    text: 'PR merge monitor',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '6h',
+                    next_due_at: '2099-01-01T06:00:00Z',
+                    last_checked_at: '2026-12-05T00:00:00Z',
+                    watch_only: true,
+                  },
+                ],
+                open_count: 2,
+                done_count: 0,
+                total_count: 2,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/api/chat/todo/detail')) {
+        const isWork = url.includes('todo_id=w1');
+        return Response.json(isWork ? {
+          ok: true, goal_id: 'g', todo_id: 'w1', role: 'agent', text: 'Ship PR', status: 'open',
+          archive_state: 'active', task_class: 'advancement_task', claimed_by: 'codex',
+        } : {
+          ok: true, goal_id: 'g', todo_id: 'm1', role: 'agent', text: 'PR merge monitor', status: 'open',
+          archive_state: 'active', task_class: 'continuous_monitor', claimed_by: 'steward',
+          cadence: '6h', next_due_at: '2099-01-01T06:00:00Z', last_checked_at: '2026-12-05T00:00:00Z',
+          target_key: 'steward-gpt-mergeable-pr-monitor', watch_only: true,
+        });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        return Response.json({
+          proposal: {
+            proposal_id: 'prop-run-now-1',
+            action_kind: 'monitor.update',
+            summary: 'Run monitor m1 now',
+            status: 'previewed',
+            validation_evidence: ['The monitor execution request is bound to the current Goal state.'],
+          },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-run-now-1/apply')) {
+        if (rejectApplyBusy) {
+          return Response.json({
+            ok: false,
+            error: 'Background watch carrier busy',
+            error_code: 'protected_action',
+            gate: {
+              kind: 'monitor_carrier_busy',
+              summary: 'the steward background watch carrier is busy; retain its current observation',
+              next_action: 'Wait for the active background monitor turn to finish, then retry.',
+            },
+          }, { status: 409 });
+        }
+        return Response.json({
+          proposal: { proposal_id: 'prop-run-now-1', action_kind: 'monitor.update', summary: 'Run monitor m1 now', status: 'applied' },
+          turn: { turn_id: 'turn-mon-1', status: 'queued', created: true },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g', refreshKey: 0 }));
+      await tick();
+      await tick();
+    });
+
+    // Non-monitor task must NOT show Run now.
+    const workCard = renderer!.root.find(node => node.props['data-task-id'] === 'w1');
+    const workInspect = workCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(workInspect);
+    await act(async () => {
+      workInspect.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      renderer!.root.findAllByType('button').some(b => textOf(b) === t('loopx.monitors.runNow')),
+      false,
+    );
+
+    // Open owned continuous_monitor task runs preview + apply in ONE click on Run now and surfaces busy carrier gates cleanly.
+    const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const monitorInspect = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(monitorInspect);
+    await act(async () => {
+      monitorInspect.props.onClick();
+      await tick();
+      await tick();
+    });
+    rejectApplyBusy = true;
+    const runNowBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runNowBtn);
+    await act(async () => {
+      runNowBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const previewReq = requests.find(r => r.url.endsWith('/api/loopx/api/actions/preview'));
+    assert.ok(previewReq?.body);
+    assert.equal(previewReq!.body!.action_kind, 'monitor.update');
+    assert.deepEqual(previewReq!.body!.normalized_parameters, {
+      goal_id: 'g',
+      todo_id: 'm1',
+      operation: 'run_now',
+      agent_id: 'steward',
+    });
+    const busyGate = renderer!.root.find(node => node.props['data-gate-kind'] === 'monitor_carrier_busy');
+    assert.ok(textOf(busyGate).includes('background watch carrier is busy'));
+
+    // Single-click retry when carrier is free succeeds via preview + /apply.
+    rejectApplyBusy = false;
+    const retryRunNowBtn = renderer!.root
+      .find(node => node.props['data-inspector-action'] === 'run_now')
+      .findAllByType('button')
+      .find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(retryRunNowBtn);
+    await act(async () => {
+      retryRunNowBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(requests.some(r => r.url.endsWith('/api/loopx/api/actions/prop-run-now-1/apply')));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
 test('StewardOverview shows bridge strip & Goal live turn/monitor vitals on demand and stays quiet when absent', async () => {
   const saved = globalThis.fetch;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -316,6 +473,124 @@ test('StewardOverview shows bridge strip & Goal live turn/monitor vitals on dema
     });
     const strip = renderer!.root.find(n => n.props['data-testid'] === 'steward-bridge-strip');
     assert.ok(textOf(strip).includes(t('loopx.bridge.openSummary', 1, 1)));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('readOnly GoalTasks with allowMonitorRunNow exposes only Run now in inspector for open continuous_monitor tasks', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/loopx/status.json')) {
+        return Response.json({
+          goal_filter: 'g-steward',
+          served_at: '2026-12-06T05:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'g-steward',
+              status: 'ok',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  { todo_id: 'w1', text: 'Regular task', status: 'open', done: false, task_class: 'advancement_task', claimed_by: 'steward' },
+                  {
+                    todo_id: 'm1',
+                    text: 'Overdue PR monitor',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '6h',
+                    next_due_at: '2026-12-06T01:00:00Z',
+                    watch_only: true,
+                  },
+                ],
+                open_count: 2,
+                done_count: 0,
+                total_count: 2,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/api/chat/todo/detail')) {
+        const todoId = new URL(url, 'http://localhost').searchParams.get('todo_id');
+        return Response.json({
+          ok: true,
+          goal_id: 'g-steward',
+          todo_id: todoId,
+          role: 'agent',
+          text: todoId === 'm1' ? 'Overdue PR monitor' : 'Regular task',
+          status: 'open',
+          archive_state: 'active',
+          task_class: todoId === 'm1' ? 'continuous_monitor' : 'advancement_task',
+          claimed_by: 'steward',
+          cadence: todoId === 'm1' ? '6h' : null,
+          next_due_at: todoId === 'm1' ? '2026-12-06T01:00:00Z' : null,
+          watch_only: todoId === 'm1',
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    // Unbound Core Steward Goal: readOnly=true + allowMonitorRunNow=true
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g-steward', readOnly: true, allowMonitorRunNow: true }));
+      await tick();
+      await tick();
+    });
+    // Create button stays hidden in readOnly mode
+    assert.equal(
+      renderer!.root.findAllByType('button').filter(b => textOf(b) === t('loopx.tasks.create.open')).length,
+      0,
+    );
+
+    // Inspecting a regular task still hides all actions
+    const workCard = renderer!.root.find(node => node.props['data-task-id'] === 'w1');
+    const inspectWorkBtn = workCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectWorkBtn);
+    await act(async () => {
+      inspectWorkBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' }).length, 0);
+
+    // Inspecting an open continuous_monitor exposes ONLY Run now (no Complete/Block/Defer)
+    const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const inspectMonBtn = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectMonBtn);
+    await act(async () => {
+      inspectMonBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const actionsSection = renderer!.root.findByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' });
+    const actionLabels = actionsSection.findAllByType('button').map(textOf);
+    assert.deepEqual(actionLabels, [t('loopx.monitors.runNow')]);
+
+    // Default readOnly=true without allowMonitorRunNow stays 100% read-only even for continuous_monitor
+    renderer!.unmount();
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g-steward', readOnly: true }));
+      await tick();
+      await tick();
+    });
+    const monCardStrict = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const inspectStrict = monCardStrict.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectStrict);
+    await act(async () => {
+      inspectStrict.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' }).length, 0);
   } finally {
     renderer?.unmount();
     globalThis.fetch = saved;

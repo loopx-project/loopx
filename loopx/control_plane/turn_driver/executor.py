@@ -38,7 +38,6 @@ from .command_validation import (
     normalize_reward_memory_reflection_validation,
     reward_memory_reflection_digest,
 )
-from ..quota.turn_envelope import turn_plan_host_source
 from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
@@ -68,6 +67,14 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
+from .host_candidate import (
+    HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
+    LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+    TurnHostReplayRequest,
+    _assemble_loopx_turn_host_request,
+    _complete_loopx_turn_host_request,
+    build_loopx_turn_host_request as build_loopx_turn_host_request,
+)
 from .host_binding import (
     HostResultWithSessionCandidate,
     managed_executor_unavailable_payload,
@@ -81,7 +88,6 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-    TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
@@ -135,7 +141,6 @@ __all__ = [
     "reward_memory_reflection_digest",
 ]
 
-LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = "loopx_turn_host_request_v0"
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
@@ -149,10 +154,6 @@ HOST_RESULT_TEXT_LIMITS = (
     ("vision_unchanged_reason", 240),
     ("summary", 400),
 )
-HOST_RESULT_EVIDENCE_LIMITS = {
-    "work_evidence": (8, 240, 1_200),
-    "validation_evidence": (8, 240, 1_200),
-}
 MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
     LoopXTurnResultKind.VALIDATED_COMPLETION,
@@ -212,64 +213,6 @@ class JournaledRoleHostRunner:
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
-
-
-def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
-    """Deliver the plan's original source; decode saved v0 plans as recorded."""
-    return _complete_loopx_turn_host_request(_assemble_loopx_turn_host_request(plan))
-
-
-def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
-    boundary = plan.get("boundary")
-    if isinstance(boundary, Mapping) and boundary.get("inspection_only") is True:
-        raise ValueError("LoopX Turn CLI inspection requires the explicit run-once execution surface")
-    transaction = (
-        plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
-    )
-    turn_key = str(transaction.get("turn_key") or "")
-    if not TURN_KEY_RE.fullmatch(turn_key):
-        raise ValueError("LoopX Turn plan has no valid transaction turn_key")
-    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
-    if route.get("would_invoke_host") is not True:
-        raise ValueError(str(plan.get("error") or "LoopX Turn route is not host executable"))
-    request = {
-        "schema_version": LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
-        "turn_key": turn_key,
-        "route": route.get("kind"),
-        "session": plan.get("session"),
-        "turn_envelope": plan.get("turn_envelope"),
-        "result_contract": {
-            "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
-            "completed_phases": list(TRANSACTION_PHASES[:2]),
-            "stdout": "one public-safe JSON object",
-        },
-    }
-    if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-        request.pop("turn_envelope")
-        request.update(turn_plan_host_source(plan))
-    if "work_contract" in plan:
-        # Presence selects the current reader, including malformed values.
-        # The checked source below must refuse them, never select legacy input.
-        contract = plan["work_contract"]
-        request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
-    goal_ref = plan.get("goal_ref")
-    if isinstance(goal_ref, Mapping):
-        request["goal_ref"] = dict(goal_ref)
-    request.update(project_turn_context(plan))
-    request.update(subagent.subagent_host_request_projection(plan))
-    from ...extensions.codex_native_child import configured_native_child_limit
-
-    if configured_native_child_limit(request) is not None:
-        request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
-    return request
-
-
-def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
-    if "work_contract" in request:
-        from .host_candidate import complete_host_input
-
-        return complete_host_input(request)
-    return request
 
 
 def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -1618,6 +1561,7 @@ def run_loopx_turn_once(
     execute: bool,
     retry_failed: bool = False,
     resume_existing_turn: bool = False,
+    explicit_replay: bool = False,
     decision_capture_payload: Mapping[str, Any] | None = None,
     require_decision_capture: bool = False,
     task_validator: TaskValidator | None = None,
@@ -1653,11 +1597,12 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
+    request_builder = TurnHostReplayRequest(explicit_replay=execute and explicit_replay)
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,
         runtime_root=runtime_root, goal_id=goal_id, quiet_turn=quiet_turn,
         decision_capture_payload=decision_capture_payload,
-        journal_path_fn=turn_journal_path, request_builder=build_loopx_turn_host_request,
+        journal_path_fn=turn_journal_path, request_builder=request_builder.initial,
     )
     empty_effects = {
         "host_invoked": False,
@@ -1749,7 +1694,7 @@ def run_loopx_turn_once(
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
-                plan, request = recorded_plan, build_loopx_turn_host_request(recorded_plan)
+                plan, request = recorded_plan, request_builder.recorded(recorded_plan, stopped=journal.get("status") == "stopped")
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
             agent_id = effective_turn_agent_id(plan, settlement_lineage)

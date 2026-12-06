@@ -1,3 +1,4 @@
+import type { Session } from '@botiverse/oar/browser';
 import type { OarSessionObservation } from './types.js';
 
 /** Project either driver's status onto the fields safe to return to a browser. */
@@ -26,4 +27,20 @@ export function oarSessionObservation(reading: Partial<Record<keyof OarSessionOb
     if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) observation.failed_record_count = count;
   }
   return observation;
+}
+
+/** Read a live native OAR Session onto the same public status projection used by Core-bridged sessions. */
+export function observeNativeOarSession(
+  session: Pick<Session, 'status' | 'contextUsage' | 'model' | 'effort'>,
+): OarSessionObservation | null {
+  const status = session.status().value;
+  if (status.kind === 'idle' && status.released) return null;
+  return oarSessionObservation({
+    kind: status.kind,
+    phase: status.kind === 'running' ? status.phase : undefined,
+    last_outcome: status.kind === 'idle' ? status.lastTurnOutcome?.kind : undefined,
+    context_percent: session.contextUsage().value?.percent,
+    model: session.model().value,
+    effort: session.effort().value,
+  });
 }

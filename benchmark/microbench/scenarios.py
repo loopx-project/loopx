@@ -221,10 +221,24 @@ def _mkdir_private(path: Path) -> Path:
     return path
 
 
-def _materialize_pointer_selections(selections: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _materialize_pointer_selections(
+    selections: Sequence[Any],
+    *,
+    pointer_prefixes: Sequence[str] | None = None,
+) -> dict[str, Any]:
     root: dict[str, Any] = {}
+    prefixes = list(pointer_prefixes) if isinstance(pointer_prefixes, Sequence) else []
     for row in selections:
-        pointer = str(row.get("pointer") or "")
+        if isinstance(row, Mapping):
+            pointer = str(row.get("pointer") or "")
+            value = row.get("value")
+        elif isinstance(row, (list, tuple)) and len(row) >= 3 and isinstance(row[0], int):
+            idx = row[0]
+            prefix = prefixes[idx] if 0 <= idx < len(prefixes) else ""
+            pointer = f"{prefix}{row[1]}"
+            value = row[2]
+        else:
+            continue
         if not pointer.startswith("/"):
             continue
         tokens = [
@@ -242,14 +256,14 @@ def _materialize_pointer_selections(selections: Sequence[Mapping[str, Any]]) -> 
                 while len(cursor) <= pos:
                     cursor.append(None)
                 if is_last:
-                    cursor[pos] = row.get("value")
+                    cursor[pos] = value
                 else:
                     if cursor[pos] is None or not isinstance(cursor[pos], (dict, list)):
                         cursor[pos] = [] if nxt_is_idx else {}
                     cursor = cursor[pos]
             elif isinstance(cursor, dict):
                 if is_last:
-                    cursor[tok] = row.get("value")
+                    cursor[tok] = value
                 else:
                     existing = cursor.get(tok)
                     if existing is None or (
@@ -590,8 +604,14 @@ def _m1_arm_capture(
         round_trips += 1
         first_doc = json.loads(str(fr_out["content"]))
         selections = first_doc.get("selections") if isinstance(first_doc.get("selections"), list) else []
+        pointer_prefixes = (
+            first_doc.get("pointer_prefixes")
+            if isinstance(first_doc.get("pointer_prefixes"), list)
+            else None
+        )
         delivered = _materialize_pointer_selections(
-            [row for row in selections if isinstance(row, Mapping)]
+            selections,
+            pointer_prefixes=pointer_prefixes,
         )
         measured_text = json.dumps(
             {"navigation": view, "first_read": first_doc},

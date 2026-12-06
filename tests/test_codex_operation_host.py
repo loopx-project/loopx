@@ -344,7 +344,6 @@ def _enable_default_oar_for_codex(monkeypatch, executable: Path) -> None:
 def test_confirmed_operation_is_automatically_carried_into_accepted_native_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
     _enable_default_oar_for_codex(monkeypatch, Path(options["codex_bin"]))
     prompt = tmp_path / "native-prompt.txt"

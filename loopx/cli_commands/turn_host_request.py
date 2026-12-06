@@ -84,6 +84,7 @@ def prepare_turn_host_request(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
     validator_builder: Callable[..., Callable[..., Mapping[str, Any]]],
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> tuple[Path, list[str] | None, Callable[..., Mapping[str, Any]] | None, dict[str, Any]]:
     planned_host = (
         cast(dict[str, Any], payload.get("host")) if isinstance(payload.get("host"), dict) else {}
@@ -97,7 +98,8 @@ def prepare_turn_host_request(
     )
     from ..control_plane.turn_driver.driver import read_turn_execution_context
 
-    return project, raw_argv, task_validator, read_turn_execution_context(payload)
+    context = recorded_execution_context if recorded_execution_context is not None else read_turn_execution_context(payload)
+    return project, raw_argv, task_validator, context
 
 
 def bind_codex_role_preview(

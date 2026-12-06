@@ -68,6 +68,50 @@ def test_missing_install_does_not_create_state(tmp_path):
     assert not state.exists()
 
 
+def test_start_tolerates_dual_default_registry_conflict_without_runtime_root(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.cli_commands import workbench as wb_cmd
+
+    captured: list[dict] = []
+
+    def fake_global_registry(runtime_root=None):
+        if runtime_root is None:
+            raise ValueError("Both default LoopX registries exist.")
+        return Path(runtime_root) / "registry.global.json"
+
+    def fake_run(cmd, *, input, capture_output, text, encoding, timeout, env, check):
+        captured.append(json.loads(input))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "state": "running"}))
+
+    monkeypatch.setattr(wb_cmd, "probe_oar_node", lambda: SimpleNamespace(ready=True, executable="node", version="24.21.0"))
+    monkeypatch.setattr(wb_cmd, "global_registry_path", fake_global_registry)
+    monkeypatch.setattr(wb_cmd.subprocess, "run", fake_run)
+    printed: list[dict] = []
+    args = SimpleNamespace(
+        workbench_action="start",
+        state_dir=str(tmp_path),
+        runtime_root=None,
+        workbench_registry=None,
+        workdir=None,
+        workbench_dir=None,
+        env_file=None,
+        port=None,
+        with_core=False,
+        core_port=None,
+        force=False,
+        autostart=False,
+        disable_autostart=False,
+    )
+    code = wb_cmd.handle_workbench_command(
+        args,
+        print_payload=lambda payload, fmt, render: printed.append(payload),
+        output_format=lambda _args: "json",
+    )
+    assert code == 0
+    assert captured and captured[0]["defaultRegistry"] is None
+    assert printed and printed[0]["ok"] is True
+
+
 def test_legacy_listener_is_never_replaced_or_stopped(workbench_tmp_path):
     tmp_path = workbench_tmp_path
     sock = socket.socket(socket.AF_UNIX)

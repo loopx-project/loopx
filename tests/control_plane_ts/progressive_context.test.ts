@@ -5,7 +5,8 @@ import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabi
 import {contextReadSectionDigests, initialContextReadPointers, inlineNormalWorkOpening, pendingInboxSettlementSelectors,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
-import {referenceExploreGuidance} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
+import {expandCliVisionAuditForRead, referenceExploreGuidance}
+  from "../../loopx/control_plane/quota/turn_envelope_references.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE} from "../../loopx/control_plane/work_items/interaction_contract.ts";
 
 const outcome = {id: "o", objective: "Keep all requirements.", revision: 1, owner_agent_id: "a", todo_ids: ["t"],
@@ -15,6 +16,60 @@ const outcome = {id: "o", objective: "Keep all requirements.", revision: 1, owne
 const source = {source: "goal_acceptance", reason: "Adopt the current objective. " + FULL_OUTCOME_READ_GUIDANCE,
   content: {status: "loaded", goal_acceptance_contract: {outcome_requirements: {
     schema_version: "loopx_goal_outcomes_v0", outcomes: [outcome]}}}};
+
+test("observed opening reuses the verified CLI audit view without consuming a reference as text", () => {
+  const identity = {goal_id: "goal", agent_id: "agent", todo_id: "todo", effect_id: "next-effect"};
+  const auditAddress = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const auditPointer = "/" + auditAddress.join("/");
+  const audit = {
+    required: true, recommended_action: "Verify current closeout evidence.",
+    required_before_closeout: ["Scope verification"],
+    vision_gap_judge: {done: false, decision: "continue", reason: "Read evidence from the current verified source. ".repeat(32)},
+  };
+  const context = {
+    schema_version: "loopx_turn_envelope_v1", effective_action: "normal_run", ok: true,
+    goal_id: "goal", agent_id: "agent", registry: "registry", runtime_root: "runtime",
+    normal_delivery_allowed: true, selected_todo: {todo_id: "todo"}, heartbeat_receipt: {settlement_identity: identity},
+    vision_continuation_audit: {schema_version: "vision_continuation_audit_v0", ...audit, acceptance_gaps: []},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0", agent_channel: {delivery_allowed: true},
+      cli_channel: {
+        execution_preparation: {state: "ready", todo_id: "todo"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity,
+          ordered_steps: [{kind: "durable_writeback", owner: "agent", precondition: "Verify delivery."}]},
+        vision_continuation_audit: {
+          projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true,
+        },
+      },
+    },
+  };
+  const {interaction_contract: contract} = context;
+  const shown = {...context, interaction_contract: {...contract, cli_channel: {...contract.cli_channel,
+    vision_continuation_audit: audit}}};
+  const consumed = contextReadSectionDigests({context: shown}, [auditAddress]);
+
+  function observed(value: typeof context, consumed_pointers: Record<string, unknown>) {
+    const request = {context: value, consumed_pointers, observe_first_read: true, include_initial_read_plan: true,
+      scope: {goal_id: "goal", agent_id: "agent", session_id: "session", context_epoch: "epoch"},
+      capture_id: "cap", surface: "complete_turn", native_projection: {path: "projection.json", sha256: "a".repeat(64)}};
+    const result = prepareProgressiveContextDelivery(request, [], ["ok", "goal_id", "effective_action"]);
+    const edits = result.changes as {path: string[]; value?: unknown}[];
+    const observed = edits.filter(edit => edit.path[0] === "observed_first_read" && edit.path[1] === "reused");
+    const record = observed.find(edit => edit.path.length === 2)?.value as Record<string, unknown> | undefined;
+    return observed.find(edit => edit.path[2] === auditPointer)?.value ?? record?.[auditPointer];
+  }
+  const before = structuredClone(context);
+  assert.equal(observed(context, {}), undefined);
+  assert.equal(observed(context, consumed), consumed[auditPointer]);
+  assert.deepEqual(context, before);
+
+  const changed = structuredClone(context);
+  changed.vision_continuation_audit.recommended_action = "Apply the fresh approval condition.";
+  assert.equal(observed(changed, consumed), undefined);
+  const wrong = structuredClone(context);
+  wrong.interaction_contract.cli_channel.vision_continuation_audit.projection_ref = "$.other_audit";
+  assert.equal(observed(wrong, consumed), undefined);
+});
 
 test("initial navigation keeps unknown supporting-index obligations whole", () => {
   const known = {coverage_confirmed: false, read_before_dependent_work: true,
@@ -276,8 +331,29 @@ test("ready work defers exact settlement authoring to the original capture", () 
       {kind: "operator_inbox", capability_id: "manager-context", ordering: "before_work",
         source: "turn_start_capability_hook", hook_id: "manager.context_inbox", command: "read inbox"}]}}};
   const detailRoot = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0";
-  assert.deepEqual(pendingInboxSettlementSelectors(pending), [detailRoot + "/vision_authoring",
-    detailRoot + "/optional_attachments", "/scheduler_hint/app_automation/host_action", "/scheduler_hint/app_automation/ack_hint"]);
+  const steady = {host_surface: "codex_app", host_action: "none",
+    host_action_contract: "skip_automation_update_when_apply_needed_false",
+    stateful_backoff: {schema_version: "app_automation_stateful_backoff_v0", apply_needed: false, ack_needed: false}};
+  const hostAction = "/scheduler_hint/app_automation/host_action";
+  const ackFields = [hostAction, "/scheduler_hint/app_automation/ack_hint"];
+  const visionField = detailRoot + "/vision_authoring";
+  const attachmentField = detailRoot + "/optional_attachments";
+  const pendingCli = pending.interaction_contract.cli_channel;
+  for (const [app, schedulerFields] of [[observed, ackFields], [steady, [hostAction]]] as const) {
+    const current = {...pending, scheduler_hint: {app_automation: app}};
+    assert.deepEqual(pendingInboxSettlementSelectors(current), [visionField, ...schedulerFields]);
+    for (const optional_attachments of [[{...explore, required: true}], [{...explore, future_obligation: "Read before use."}]]) {
+      const otherStep = {...step, optional_attachments};
+      const other = {...current, interaction_contract: {...current.interaction_contract, cli_channel: {
+        ...pendingCli, settlement_plan: {...pendingCli.settlement_plan, ordered_steps: [otherStep]},
+      }}};
+      assert.deepEqual(pendingInboxSettlementSelectors(other), [visionField, attachmentField, ...schedulerFields]);
+    }
+  }
+  for (const app of [{...steady, host_surface: "other"}, {...steady, ack_hint: observed.ack_hint},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, apply_needed: true}},
+    {...steady, stateful_backoff: {...steady.stateful_backoff, ack_needed: true}}])
+    assert.equal(pendingInboxSettlementSelectors({...pending, scheduler_hint: {app_automation: app}}), undefined);
   for (const changed of [payload, {...pending, autonomous_replan_obligation: {}},
     {...pending, interaction_contract: payload.interaction_contract},
     {...pending, selected_todo: {todo_id: "different"}},
@@ -543,8 +619,9 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   const reasonUpdate = plan.instructions.find(inst => inst.path.at(-1) === "reason");
   assert.ok(typeof reasonUpdate?.value === "string");
   assert.ok(!reasonUpdate.value.includes("cumulative outcome requirements"));
-  assert.ok(reasonUpdate.value.includes("Active/suggested outcomes retain complete requirements here"));
-  assert.ok(reasonUpdate.value.includes("historical non-selected outcome requirements remain in context_details"));
+  assert.ok(reasonUpdate.value.includes("Use the opening's recovery hints for omitted applicable requirements"));
+  assert.ok(!reasonUpdate.value.includes("outcomes retain complete requirements here"));
+  assert.ok(reasonUpdate.value.includes("Historical non-selected outcome requirements remain in context_details"));
 
   // Autonomous replan obligation carriers retain full requirements inline for all outcomes.
   const replanPlan = progressiveContextPlan({
@@ -982,6 +1059,11 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     ...details.unread_context_index, pointers: ["/unrelated/items"],
   }}).includes(agendaPath));
 
+  const agendaCommand = "/interaction_contract/agent_channel/work_context/sources/0/command";
+  assert.ok(!first.includes(agendaCommand));
+  const changedRead = opening({...compact, read_command: "loopx manager-inbox read --different-route"});
+  assert.ok(changedRead.includes(agendaPath) && changedRead.includes(agendaCommand));
+
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
   exploreTurn.selected_todo = {todo_id: "todo-active", required_capabilities: ["explore"]};
@@ -1000,6 +1082,84 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     entry => "/" + entry.path.map(k => String(k)).join("/"),
   );
   assert.equal(smallDeferred.some(ptr => ptr.includes("unfinished_delegations")), false);
+});
+
+test("ready work reuses only an observed Vision judge and keeps its current controls", () => {
+  const identity = {goal_id: "goal", todo_id: "work", agent_id: "worker", effect_id: "receipt"};
+  const judge = {done: false, decision: "continue", reason: "Acceptance evidence is incomplete.",
+    agent_judge_instruction: "Check every required outcome before making a claim. ".repeat(22),
+    evidence_read_instruction: "Verify the current source before relying on a result. ".repeat(14),
+    registry_read_instruction: "Open the registered evidence through its owner. ".repeat(13),
+    done_only_when: ["All requirements have been independently verified."],
+    continue_when: ["An applicable requirement still lacks evidence."], otherwise: "continue"};
+  const audit = {required: true, required_before_closeout: ["Review the acceptance evidence."],
+    recommended_action: "Check the current missing evidence.", vision_gap_judge: judge};
+  const context = {
+    schema_version: "loopx_turn_envelope_v1", ok: true, should_run: true,
+    goal_id: "goal", agent_identity: {agent_id: "worker"}, registry: "registry.json", runtime_root: "runtime",
+    selected_todo: {todo_id: "work"}, effective_action: "normal_run", normal_delivery_allowed: true,
+    heartbeat_receipt: {settlement_identity: identity},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0", mode: "bounded_delivery",
+      user_channel: {action_required: false}, agent_channel: {delivery_allowed: true, work_context: {sources: []}},
+      cli_channel: {execution_preparation: {state: "ready", todo_id: "work"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: []},
+        vision_continuation_audit: audit}},
+  };
+  const path = ["interaction_contract", "cli_channel", "vision_continuation_audit"];
+  const address = "/" + [...path, "vision_gap_judge"].join("/");
+  const seen = contextReadSectionDigests({context}, [path]);
+  assert.match(String(seen[address]), /^[a-f0-9]{64}$/);
+
+  const observed = (current: Record<string, unknown>, proof: Record<string, unknown>, visionDetail = false) => {
+    const {changes} = prepareProgressiveContextDelivery({
+      scope: {goal_id: "goal", agent_id: "worker", session_id: "session", context_epoch: "epoch"},
+      capture_id: "current", surface: "quota_packet", context: current, observe_first_read: true,
+      native_projection: {path: "projection.json", sha256: "a".repeat(64),
+        command_template: "loopx --format json quota context-read --select '<pointer>'"},
+      consumed_pointers: proof, include_vision_detail: visionDetail,
+    }, [], ["effective_action"], undefined, undefined, undefined, expandCliVisionAuditForRead) as {
+      changes: {path: (string | number)[]; value: unknown}[];
+    };
+    const writes = changes.filter(change => change.path[0] === "observed_first_read");
+    if (!writes.length) return undefined;
+    return {
+      reused: writes.find(change => change.path.join("/") === "observed_first_read/reused")?.value,
+      pointers: writes.filter(change => change.path[1] === "selections" && change.path[3] === "pointer")
+        .map(change => change.value),
+    };
+  };
+  const before = structuredClone(context);
+  assert.equal(observed(context, {}), undefined);
+  assert.equal(observed(context, {[address]: "0".repeat(64)}), undefined);
+  const warm = observed(context, seen);
+  assert.deepEqual(warm?.reused, {[address]: seen[address]});
+  for (const key of ["done", "decision", "reason"])
+    assert.ok(warm?.pointers.includes(address + "/" + key));
+  for (const key of ["required", "required_before_closeout", "recommended_action"])
+    assert.ok(warm?.pointers.includes("/" + [...path, key].join("/")));
+  assert.ok(warm?.pointers.every(pointer => typeof pointer === "string" && pointer !== address && !pointer.includes("judge_instruction")));
+  assert.deepEqual(context, before, "explicit recovery keeps the complete audit");
+
+  const withAudit = (value: typeof audit) => ({...context, interaction_contract: {...context.interaction_contract,
+    cli_channel: {...context.interaction_contract.cli_channel, vision_continuation_audit: value}}});
+  assert.equal(observed(withAudit({...audit, vision_gap_judge: {...judge, reason: "A requirement changed."}}), seen), undefined);
+  assert.equal(observed(withAudit({...audit, vision_gap_judge: {...judge, registry_read_instruction: "See the new owner."}}), seen), undefined);
+  const unknown = {...judge, unknown_obligation: "Check the new source."};
+  const unknownContext = withAudit({...audit, vision_gap_judge: unknown});
+  const unknownSeen = contextReadSectionDigests({context: unknownContext}, [path]);
+  assert.equal(unknownSeen[address], undefined);
+  assert.equal(observed(unknownContext, seen), undefined);
+  assert.equal(observed({...context, registry: "another.json"}, seen), undefined);
+  assert.equal(observed({...context, replan_action_packet: {active: true}}, seen), undefined);
+  assert.equal(observed(context, seen, true), undefined);
+
+  const alias = {projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true};
+  const linked = {...context, vision_continuation_audit: {schema_version: "vision_continuation_audit_v0", ...audit},
+    interaction_contract: {...context.interaction_contract, cli_channel: {...context.interaction_contract.cli_channel,
+      vision_continuation_audit: alias}}};
+  assert.deepEqual(observed(linked, seen), warm);
+  assert.deepEqual(linked.interaction_contract.cli_channel.vision_continuation_audit, alias);
+  assert.throws(() => observed({...linked, vision_continuation_audit: {}}, seen), /complete inline root owner/);
 });
 
 test("inline work preserves the current scoped step and omits its server-owned basis", () => {

@@ -482,7 +482,7 @@ def _history_batches(items: list[JsonDict]) -> list[list[JsonDict]]:
 def _restore_native_history(session: CodexChatAgentSession, history_items: list[JsonDict], *,
                             hard_timeout_sec: float | None, history_check: Callable[[], None] | None,
                             always_check_history: bool) -> None:
-    if getattr(session, "_oar_session_key", None) is not None:
+    if bool(getattr(session, "uses_oar_backend", False)):
         if history_items:
             raise CodexChatAgentError(
                 "OAR Codex sessions do not support direct native history item injection.",
@@ -936,16 +936,22 @@ class CodexAppServerAdapter:
     def team_plan_context(self, context: JsonMap | None) -> None:
         self.session.team_plan_context = context
 
+    @property
+    def uses_oar_backend(self) -> bool:
+        return bool(getattr(self.session, "uses_oar_backend", False))
+
     def completed_work_observation(self, *, thread_ids: list[str], turn_id: str,
                                    known_turn_ids: set[str] | None = None) -> JsonDict | None:
         """Read live effects through the adapter that owns the original thread."""
-        if self.upstream_thread_id not in thread_ids or not self.healthcheck():
+        # Upstream @botiverse/oar does not expose Codex thread/turns/list,
+        # thread/items/list, or thread/backgroundTerminals/list readback RPCs.
+        if self.uses_oar_backend or self.upstream_thread_id not in thread_ids or not self.healthcheck():
             return None
         return completed_work_readback(self.session, turn_id, known_turn_ids=known_turn_ids)
 
     def answer_review_replaceable(self) -> bool:
         """Observe whether replacing this live transport would abandon work."""
-        if not self.healthcheck():
+        if self.uses_oar_backend or not self.healthcheck():
             return False
         deadline = time.monotonic() + 5
         try:
@@ -1185,6 +1191,12 @@ class CodexAppServerAdapter:
 
     def steering_delivery_readback(self, turn_id: str) -> list[JsonDict]:
         """Read every native item page without dispatching or resuming a Turn."""
+        if self.uses_oar_backend:
+            raise CodexChatAgentError(
+                "OAR Codex sessions do not expose direct thread/items/list readback.",
+                error_code="unsupported_configuration",
+                gate=None,
+            )
         return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec, 5.0))
 
     @staticmethod
@@ -1211,10 +1223,9 @@ class CodexAppServerAdapter:
             self.session.close()
 
     def healthcheck(self) -> bool:
-        if getattr(self.session, "_oar_session_key", None) is not None:
-            from ...chat.oar_codex_chat import healthcheck_oar_codex_chat
-
-            return healthcheck_oar_codex_chat(self.session)
+        backend = getattr(self.session, "oar_backend", None)
+        if backend is not None and getattr(self.session, "_oar_session_key", None) is not None:
+            return bool(backend.healthcheck())
         return self.session.process is not None and self.session.process.poll() is None
 
 
