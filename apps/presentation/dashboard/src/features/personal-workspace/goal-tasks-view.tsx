@@ -2,7 +2,7 @@ import {Bot, Check, ChevronDown, CircleHelp, ExternalLink, ListPlus, LoaderCircl
 import {ContextHelp} from "./context-help";
 import type {GoalWorkspaceDigest} from "../../../../../../loopx/control_plane/presentation/goal_workspace_digest.js";
 import {useGoalWorkspaceDigest} from "./goal-masthead";
-import {goalWorkClassLabel} from "./goal-workspace-work";
+import {goalWorkClassLabel, monitorWaitReason} from "./goal-workspace-work";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type {
@@ -198,6 +198,11 @@ export function GoalTasksView({
     .filter((todo) => isGoalWorkTodo(todo) && !todo.done)
     .filter(taskMatches)
     .sort((left, right) => priorityRank(left) - priorityRank(right));
+  const hasHeldTask = openAgentTodos.some(todo => {
+    const state = displayClasses.get(todo.todoId);
+    return (todo.resumeWhen && todo.resumeReady !== true)
+      || (state !== undefined && state !== "open" && state !== "running_observed");
+  });
   const doneAgentTodos = goal.agentTodos
     .filter((todo) => isGoalWorkTodo(todo) && todo.done)
     .filter((todo) => laneMatches(todo.claimedBy));
@@ -217,8 +222,8 @@ export function GoalTasksView({
   const replyPending = latestUserIndex >= 0
     && conversation.slice(latestUserIndex + 1).some((item) => item.message.role === "assistant" && item.message.pending);
   const filterLabels: Record<GoalWorkBrowseState["filter"], string> = zh
-    ? {all: "全部", needsYou: "等待决定", open: "未完成", blocked: "受阻与延后", done: "已完成"}
-    : {all: "All", needsYou: "Needs a decision", open: "Open", blocked: "Blocked and deferred", done: "Done"};
+    ? {all: "全部", needsYou: "等待决定", open: "待处理", blocked: "受阻或等待", done: "已完成"}
+    : {all: "All", needsYou: "Needs a decision", open: "Open", blocked: "Blocked or waiting", done: "Done"};
 
   return (
     <section aria-label={t("header.tasks")} className={`personal-task-board${listView ? " is-list-view" : ""}`} tabIndex={-1} ref={boardRef}>
@@ -292,12 +297,14 @@ export function GoalTasksView({
         })}
         {!attentionItems.length ? <ContextHelp label={locale === "zh-CN" ? "暂无待确认任务" : "No tasks awaiting confirmation"} icon={CircleHelp}><p className="personal-task-empty">{t("tasks.emptyConfirm")}</p></ContextHelp> : null}
       </TaskLane> : null}
-      {filter !== "done" ? <TaskLane listView={listView} count={openAgentTodos.length} label={t("tasks.pendingAndRunning")} tone="progress">
+      {filter !== "done" ? <TaskLane listView={listView} count={openAgentTodos.length} label={hasHeldTask ? (zh ? "未完成任务" : "Unfinished tasks") : t("tasks.pendingAndRunning")} tone="progress">
         {openAgentTodos.map((todo) => {
           const enriched = { ...todo, goalId: goal.goalId, goalTitle: goal.title, ownerLabel: todo.claimedBy ?? t("drawer.notAssigned") };
           const execution = executionRuns.find((item) => item.run.todoId === todo.todoId)?.run;
           const state = displayClasses.get(todo.todoId);
-          const reason = state === "blocked" ? todo.blockedReason : state === "deferred" ? todo.resumeWhen : null;
+          const reason = state === "blocked" ? todo.blockedReason
+            : state === "deferred" ? monitorWaitReason(todo, goal.agentTodos, zh) ?? todo.resumeWhen
+              : state === "waiting_dependency" ? monitorWaitReason(todo, goal.agentTodos, zh) : null;
           return (
             <div className={`personal-task-card${execution ? " has-session" : ""}${selectedTodoId === todo.todoId ? " is-selected" : ""}`} data-work-class={displayClasses.get(todo.todoId)} key={todo.todoId} ref={selectedTodoId === todo.todoId ? (element) => { selectedTodoRef.current = element; } : undefined}>
               <button aria-pressed={selectedTodoId === todo.todoId} onClick={(event) => selectFromButton(event.currentTarget, { item: enriched, kind: "todo" })} type="button">
