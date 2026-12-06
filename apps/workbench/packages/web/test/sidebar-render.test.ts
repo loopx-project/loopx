@@ -399,6 +399,46 @@ test('Sidebar migrates legacy kindFilter=all to mutually exclusive tabs, follows
       renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']),
       ['loop-1'],
     );
+    await act(async () => {
+      renderer.root.findByProps({ 'aria-label': t('sidebar.closeSearch') }).props.onClick();
+    });
+
+    // App-level draftNav (e.g. Command Palette ⌘K -> 新建会话 / 新 loop):
+    // 1) Switch to loop tab first, then start an ordinary draft via Command Palette (seq: 1, kind: 'ordinary') -> switches to "对话".
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, draftNav: { seq: 1, kind: 'ordinary' } }));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
+    assert.deepEqual(
+      renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']),
+      ['chat-1'],
+    );
+
+    // 2) Manually browsing "loop" while the same ordinary draft remains open stays on "loop" (seq: 1 already consumed).
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+
+    // 3) Invoking Command Palette -> 新建会话 again (seq: 2, kind: 'ordinary') switches back to "对话".
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, draftNav: { seq: 2, kind: 'ordinary' } }));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
+
+    // 4) Invoking Command Palette -> 新 loop (seq: 3, kind: 'main') switches to "loop", and manual click back to "对话" sticks.
+    await act(async () => {
+      renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, mainDraftActive: true, draftNav: { seq: 3, kind: 'main' } }));
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
+    });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], true);
     await act(async () => { renderer.unmount(); });
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');

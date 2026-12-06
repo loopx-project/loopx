@@ -3473,6 +3473,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onNew={() => newThread()}
           onNewMain={demo ? undefined : () => newMain()}
           mainDraftActive={!selected && !onPage && draftMain}
+          draftNav={
+            !selected && !onPage && (draftGeneration > 0 || (typeof start === 'object' && 'draft' in start))
+              ? { seq: draftGeneration > 0 ? draftGeneration : -1, kind: draftMain ? 'main' : 'ordinary' }
+              : null
+          }
           onNewIn={newThread}
           compact={compact}
           onSearch={api ? (q) => api.search(q) : undefined}

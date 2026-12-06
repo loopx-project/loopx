@@ -67,6 +67,8 @@ interface Props {
   /** Starts a new LoopX Goal main conversation. */
   onNewMain?: () => void;
   mainDraftActive?: boolean;
+  /** One-shot draft navigation intent from shared App entrypoints (Command Palette, topbar, shortcuts). */
+  draftNav?: { seq: number; kind: SidebarTabKind } | null;
   /** Starts a new thread with a directory or section pre-filled, from a group's "+". */
   onNewIn: (opts: { cwd?: string; sectionId?: string; scratch?: boolean }) => void;
   onThreadMenu: (thread: Thread, x: number, y: number) => void;
@@ -171,6 +173,7 @@ export function Sidebar({
   onNew,
   onNewMain,
   mainDraftActive = false,
+  draftNav = null,
   onNewIn,
   onThreadMenu,
   onSectionMenu,
@@ -279,7 +282,10 @@ export function Sidebar({
         return null;
       })()
     : threadSidebarKind(selectedId, everyRow, { forks, members, dispatchedChildren });
-  const effectiveKind = resolveSidebarTabKind({
+  const syncedDraftSeqRef = useRef<number>(0);
+  const pendingDraftKind: SidebarTabKind | null =
+    draftNav && draftNav.seq !== syncedDraftSeqRef.current ? draftNav.kind : null;
+  const effectiveKind = pendingDraftKind ?? resolveSidebarTabKind({
     stored: storedKind,
     mainDraftActive,
     selectedKind,
@@ -287,6 +293,13 @@ export function Sidebar({
   });
   const syncedSelectedIdRef = useRef<string | null>(selectedKind !== null ? selectedId : null);
   const prevMainDraftRef = useRef<boolean>(mainDraftActive);
+  useEffect(() => {
+    if (draftNav && draftNav.seq !== syncedDraftSeqRef.current) {
+      syncedDraftSeqRef.current = draftNav.seq;
+      chooseKindFilter(draftNav.kind);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current) {
       chooseKindFilter('main');
@@ -927,7 +940,7 @@ export function Sidebar({
             <span className="group-name">{section.name}</span>,
             list,
             <span className="group-head-actions">
-              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => onNewIn({ sectionId: section.id })} />
+              <GroupAdd label={t('sidebar.newInSection', section.name)} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ sectionId: section.id }); }} />
               <button
                 className="row-more"
                 aria-label={t('sidebar.sectionMore', section.name)}
@@ -948,7 +961,7 @@ export function Sidebar({
               {p.key === personalDirectory ? t('personal.private') : p.name}
             </span>,
             p.threads,
-            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => onNewIn({ cwd: p.cwd })} />,
+            <GroupAdd label={t('sidebar.newInProject', p.name)} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ cwd: p.cwd }); }} />,
           ),
         )}
         {model.scratch.length > 0 &&
@@ -956,7 +969,7 @@ export function Sidebar({
             'scratch',
             <span className="group-name">{t('projects.none')}</span>,
             model.scratch,
-            <GroupAdd label={t('sidebar.newScratch')} onClick={() => onNewIn({ scratch: true })} />,
+            <GroupAdd label={t('sidebar.newScratch')} onClick={() => { chooseKindFilter('ordinary'); onNewIn({ scratch: true }); }} />,
           )}
       </>
     );
