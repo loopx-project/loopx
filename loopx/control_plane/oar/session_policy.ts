@@ -325,7 +325,7 @@ function decodeTomlBasicStringKey(input: string, start: number): { value: string
  * into decoded segments. Returns `null` on malformed/ambiguous syntax so
  * callers fail closed.
  */
-function parseTomlConfigKeyPath(config: string): readonly string[] | null {
+function parseTomlConfigOverride(config: string): { segments: readonly string[]; value: string } | null {
   const segments: string[] = [];
   let i = 0;
   const skipWs = (): void => {
@@ -363,15 +363,20 @@ function parseTomlConfigKeyPath(config: string): readonly string[] | null {
       continue;
     }
     if (config[i] === "=") {
-      return segments;
+      return { segments, value: config.slice(i + 1).trim() };
     }
     return null;
   }
 }
 
 function isForbiddenCodexConfigOverride(config: string): boolean {
-  const segments = parseTomlConfigKeyPath(config);
-  if (segments === null || segments.length === 0) return true;
+  const parsed = parseTomlConfigOverride(config);
+  if (parsed === null) return true;
+  const { segments, value } = parsed;
+  // The middle key names an MCP server. Disabling that server cannot grant a capability.
+  if (segments.length === 3 && segments[0] === "mcp_servers" && segments[2] === "enabled" && value === "false") {
+    return false;
+  }
   const normalized = segments.map((segment) => segment.trim().toLowerCase());
   if (normalized.some((segment) => FORBIDDEN_CODEX_CONFIG_KEYS.has(segment))) {
     return true;

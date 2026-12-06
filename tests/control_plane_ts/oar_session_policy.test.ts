@@ -161,6 +161,18 @@ const ADVERSARIAL_DSH_LAUNCH_ARGS: readonly (readonly string[])[] = [
   ["--sandbox", "danger-full-access"],
 ];
 
+test("read-only Codex sessions can disable an MCP server whose name is also a policy key", async () => {
+  const codex = await loadOarRuntime("codex");
+  for (const name of ["fixture_tools", "permissions"]) {
+    const argument = `mcp_servers.${name}.enabled=false`;
+    const built = buildLoopxSessionOptions(codex, {
+      cwd: "/tmp/ws", permissionMode: "read_only", launchArgs: ["-c", argument],
+    });
+    assert.equal(built.sessionOptions.launchArgs?.at(-1), argument);
+    assert.ok(built.sessionOptions.launchArgs?.includes('sandbox_mode="read-only"'));
+  }
+});
+
 test("session_policy adversarial matrix rejects every permission override across Codex, Claude, and DSH for all restricted modes", async () => {
   const codex = await loadOarRuntime("codex");
   const claude = await loadOarRuntime("claude");
