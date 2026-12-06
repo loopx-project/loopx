@@ -10,20 +10,20 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import plistlib
 import shutil
 import stat
 import subprocess
 import tempfile
+from pathlib import Path
 
 RECEIPT_NAME = ".loopx-desktop-app-build.json"
 BUNDLE_NAME = "LoopX.app"
 EXECUTABLE_NAME = "loopx-control-plane"
 BUNDLE_IDENTIFIER = "io.loopx.control-plane"
 ICON_FILENAME = "LoopX.icns"
-EXCLUDED_DIRS = {"target", "node_modules", "runtime", ".git", "__pycache__"}
+EXCLUDED_DIRS = {"target", "node_modules", "runtime", "binaries", ".git", "__pycache__"}
 
 
 def source_fingerprint(desktop_dir: Path) -> str:
@@ -68,29 +68,30 @@ def resolve_app_dir(explicit: str | None = None) -> Path:
     return (Path.home() / "Applications").resolve()
 
 
+def _read_json_dict(path: Path) -> dict[str, object] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _desktop_version(desktop_dir: Path) -> str:
-    conf = desktop_dir / "src-tauri" / "tauri.conf.json"
-    if conf.is_file():
-        try:
-            value = json.loads(conf.read_text(encoding="utf-8")).get("version")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        except (OSError, json.JSONDecodeError):
-            pass
-    return "0.1.0"
+    conf = _read_json_dict(desktop_dir / "src-tauri" / "tauri.conf.json")
+    value = conf.get("version") if conf else None
+    return value.strip() if isinstance(value, str) and value.strip() else "0.1.0"
 
 
 def can_reuse_installed_app(app_path: Path, expected_fingerprint: str) -> bool:
-    receipt_path = app_path / "Contents" / "Resources" / RECEIPT_NAME
     executable = app_path / "Contents" / "MacOS" / EXECUTABLE_NAME
-    if not (receipt_path.is_file() and executable.is_file() and os.access(executable, os.X_OK)):
+    if not (executable.is_file() and os.access(executable, os.X_OK)):
         return False
-    try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    return (
-        receipt.get("schema_version") == "loopx_desktop_app_build_v1"
+    receipt = _read_json_dict(app_path / "Contents" / "Resources" / RECEIPT_NAME)
+    return bool(
+        receipt
+        and receipt.get("schema_version") == "loopx_desktop_app_build_v1"
         and receipt.get("source_fingerprint") == expected_fingerprint
         and receipt.get("default_surface") == "workbench"
         and receipt.get("custom_protocol") is True
@@ -237,10 +238,9 @@ def build_release_binary(desktop_dir: Path, target_dir: Path) -> Path:
     manifest = desktop_dir / "src-tauri" / "Cargo.toml"
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    # Thin local shell installs reuse the installed CLI rather than embedding runtime-source.tar.gz.
-    env["TAURI_CONFIG"] = json.dumps({"bundle": {"resources": []}})
-    # Tauri v2 only embeds frontendDist (../static) instead of loading devUrl
-    # (:5173) when compiled with `tauri/custom-protocol` (`cfg(not(dev))`).
+    # Thin installs use the installed CLI and host Node, with the Workbench UI
+    # embedded via Tauri's custom protocol so it can start without a dev server.
+    env["TAURI_CONFIG"] = json.dumps({"bundle": {"resources": [], "externalBin": []}})
     subprocess.run(
         [
             cargo,
@@ -286,11 +286,8 @@ def clear_stale_managed_runtime_selection(
         / BUNDLE_IDENTIFIER
         / "runtime-selection.json"
     )
-    if not selection_path.is_file():
-        return False
-    try:
-        payload = json.loads(selection_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    payload = _read_json_dict(selection_path)
+    if payload is None:
         return False
     executable = payload.get("executable")
     if not isinstance(executable, str) or not executable.strip():

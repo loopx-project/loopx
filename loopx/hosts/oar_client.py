@@ -37,11 +37,11 @@ from typing import IO, TYPE_CHECKING, Protocol, TypedDict
 import weakref
 
 from ..control_plane.runtime.node_probe import (
+    MINIMUM_NODE_VERSION_TEXT,
     NodeProbe,
-    OAR_MIN_NODE_TEXT,
     STARTUP_READY_TIMEOUT_SECONDS,
     node_typescript_flags,
-    probe_oar_node,
+    probe_node,
 )
 from ..control_plane.runtime.private_permissions import (
     protect_private_path,
@@ -855,7 +855,7 @@ class OarSessionClient:
                 except OSError:
                     _reap_exited_daemon_pid(existing.pid)
 
-            probe: NodeProbe = probe_oar_node(timeout=_rpc_timeout(STARTUP_READY_TIMEOUT_SECONDS, deadline))
+            probe: NodeProbe = probe_node(timeout=_rpc_timeout(STARTUP_READY_TIMEOUT_SECONDS, deadline))
             if deadline is not None:
                 _rpc_timeout(STARTUP_WAIT_SECONDS, deadline)
             if not probe.ready or not probe.executable:
@@ -1844,7 +1844,7 @@ def default_oar_client() -> OarSessionClient:
 
 def collect_oar_runtime_readiness() -> dict[str, object]:
     """Non-throwing readiness summary for ``loopx doctor`` and diagnostics."""
-    probe = probe_oar_node()
+    probe = probe_node()
     pkg_path = oar_package_manifest_path()
     oar_version: str | None = None
     if pkg_path.is_file():
@@ -1860,7 +1860,7 @@ def collect_oar_runtime_readiness() -> dict[str, object]:
         "engine_selected": True,
         "node_status": probe.status,
         "detected_node_version": probe.version,
-        "minimum_node_version": OAR_MIN_NODE_TEXT,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
         "oar_package_installed": oar_version is not None,
         "oar_version": oar_version,
         "process_containment": (

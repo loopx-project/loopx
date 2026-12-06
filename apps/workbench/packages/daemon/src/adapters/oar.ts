@@ -48,16 +48,17 @@ export { projectOarEvent } from './oar-events.js';
 export type { OarManagedSession, OarOpenSessionRequest, OarSessionBackend } from './oar-core.js';
 
 const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
+const OAR_NODE_VERSION_PATTERN =
+  /^v?([0-9]{1,15})\.([0-9]{1,15})\.([0-9]{1,15})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 const OAR_NODE_REQUIREMENT = `Node.js ${MINIMUM_OAR_NODE_VERSION.join('.')}+`;
 
 export function isSupportedOarNodeVersion(version: string): boolean {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(version);
+  const match = OAR_NODE_VERSION_PATTERN.exec(version.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, ''));
   if (!match) return false;
-  const parts = match.slice(1, 4).map(Number);
   for (let i = 0; i < MINIMUM_OAR_NODE_VERSION.length; i += 1) {
-    if (parts[i]! > MINIMUM_OAR_NODE_VERSION[i]!) return true;
-    if (parts[i]! < MINIMUM_OAR_NODE_VERSION[i]!) return false;
+    const delta = Number(match[i + 1]) - MINIMUM_OAR_NODE_VERSION[i]!;
+    if (delta !== 0) return delta > 0;
   }
   return match[4] === undefined;
 }

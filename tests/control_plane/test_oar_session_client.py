@@ -921,7 +921,7 @@ def test_ensure_daemon_uses_temp_cwd_unlinked_stderr_and_sanitized_env(
     monkeypatch.setenv("LOOCHAT_OAR_CORE_SECRET", "leaked-core-secret")
     monkeypatch.setattr(
         oar_client,
-        "probe_oar_node",
+        "probe_node",
         lambda **_kwargs: NodeProbe(NodeProbeOutcome.READY, "/fake/node", "24.21.0"),
     )
     monkeypatch.setattr(oar_client.subprocess, "Popen", _fake_popen)
