@@ -10,20 +10,61 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 
-from .review_body import _visible_lines
+from .review_body import FENCE_CLOSE, FENCE_OPEN
 
 _HTML_IMG_TAG_PATTERN = re.compile(r"<img\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _HTML_IMG_SRC_ATTR_PATTERN = re.compile(
-    r"""\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"'/=]+))""",
+    r"""\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
     re.IGNORECASE,
 )
 _BLOCKQUOTE_PREFIX_PATTERN = re.compile(r"^(?: {0,3}>[ \t]?)+")
 _NON_PARAGRAPH_LINE_PATTERN = re.compile(
-    r"^(?: {0,3}#{1,6}(?:[ \t]|$)| {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    r"^(?: {0,3}#{1,6}(?:[ \t]|$)"
+    r"| {0,3}(?:=+|-+)[ \t]*$"
+    r"| {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$"
     r"| {0,3}</?(?:details|summary|div|p|table|thead|tbody|tr|td|th|hr|br|figure|figcaption|picture)\b)",
     re.IGNORECASE,
 )
 _LIST_ITEM_MARKER_PATTERN = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+
+
+def _visible_lines_with_block_breaks(body: str) -> list[str]:
+    """Strip HTML comments and fenced code blocks while preserving fence block boundaries."""
+    lines: list[str] = []
+    fence: str | None = None
+    comment_open = False
+    for line in body.splitlines():
+        if fence is not None:
+            closing = FENCE_CLOSE.match(line)
+            if closing and closing[1][0] == fence[0] and len(closing[1]) >= len(fence):
+                fence = None
+                lines.append("")
+            continue
+        visible_parts: list[str] = []
+        offset = 0
+        while offset < len(line):
+            if comment_open:
+                end = line.find("-->", offset)
+                if end < 0:
+                    break
+                comment_open = False
+                offset = end + 3
+            else:
+                start = line.find("<!--", offset)
+                if start < 0:
+                    visible_parts.append(line[offset:])
+                    break
+                visible_parts.append(line[offset:start])
+                comment_open = True
+                offset = start + 4
+        visible = "".join(visible_parts)
+        opening = FENCE_OPEN.match(visible)
+        if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+            fence = opening[1]
+            lines.append("")
+            continue
+        lines.append(visible)
+    return lines
 
 
 def _is_escaped(text: str, pos: int) -> bool:
@@ -358,7 +399,7 @@ def extract_markdown_image_refs(body: object) -> list[str]:
     text = body if isinstance(body, str) else str(body or "")
     if not text.strip():
         return []
-    visible_lines = list(_visible_lines(text))
+    visible_lines = _visible_lines_with_block_breaks(text)
     definitions, remaining_text = _extract_reference_definitions(visible_lines)
     unquoted = _strip_inline_code_spans(remaining_text)
     located: list[tuple[int, str]] = _extract_markdown_images(unquoted, definitions)

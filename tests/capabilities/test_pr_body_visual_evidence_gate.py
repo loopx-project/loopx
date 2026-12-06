@@ -142,6 +142,86 @@ def test_extract_pr_body_image_refs_supports_gfm_reference_images_and_rejects_no
         "https://example.com/list-desktop.png",
     ]
 
+    # Setext headings (`===` / `---`), post-fence boundaries, and unquoted HTML `src` attributes match GFM.
+    setext_eq_body = (
+        "Visual Evidence\n"
+        "===\n"
+        "[before]: https://example.com/before.png\n"
+        "[after]: https://example.com/after.png\n\n"
+        "![Before][before]\n"
+        "![After][after]\n"
+    )
+    assert extract_pr_body_image_refs(setext_eq_body) == [
+        "https://example.com/before.png",
+        "https://example.com/after.png",
+    ]
+    setext_dash_body = (
+        "Visual Evidence\n"
+        "---\n"
+        "[before]: https://example.com/before.png\n\n"
+        "![Before][before]\n"
+    )
+    assert extract_pr_body_image_refs(setext_dash_body) == [
+        "https://example.com/before.png",
+    ]
+    post_fence_body = (
+        "Summary paragraph\n"
+        "```txt\n"
+        "ok\n"
+        "```\n"
+        "[before]: https://example.com/after-fence.png\n\n"
+        "![Before][before]\n"
+    )
+    assert extract_pr_body_image_refs(post_fence_body) == [
+        "https://example.com/after-fence.png",
+    ]
+    unquoted_html_body = (
+        "<img src=https://example.com/a.png> "
+        "<img src=https://example.com/b.png />\n"
+    )
+    assert extract_pr_body_image_refs(unquoted_html_body) == [
+        "https://example.com/a.png",
+        "https://example.com/b.png",
+    ]
+
+
+def test_merge_readiness_passes_ui_pr_with_atx_and_setext_reference_screenshots() -> None:
+    bodies = [
+        (
+            "## Visual Evidence\n"
+            "[before]: https://example.com/before.png\n"
+            "[after]: https://example.com/after.png\n\n"
+            "![Before][before]\n"
+            "![After][after]\n"
+        ),
+        (
+            "Visual Evidence\n"
+            "===\n"
+            "[before]: https://example.com/before.png\n"
+            "[after]: https://example.com/after.png\n\n"
+            "![Before][before]\n"
+            "![After][after]\n"
+        ),
+    ]
+    for body in bodies:
+        pr = _base_pr(
+            files=[{"path": "apps/workbench/packages/web/src/components/Sidebar.tsx", "additions": 10, "deletions": 2}],
+            body=body,
+        )
+        packet = build_pr_merge_readiness_packet(
+            pull_request=pr,
+            repository="demo-org/demo-repo",
+            expected_exact_head=f"42@{HEAD_OID}",
+            reviewer_login="reviewer",
+            review_threads={"complete": True, "total_count": 0, "unresolved_count": 0},
+            source="fixture",
+            wait_for_ci=False,
+        )
+        assert packet["ready"] is True
+        assert packet["blocking_reasons"] == []
+        assert packet["pr_body_visual_evidence"]["status"] == "present"
+        assert packet["pr_body_visual_evidence"]["embedded_image_count"] == 2
+
 
 def test_merge_readiness_passes_ui_pr_with_reference_style_screenshots() -> None:
     pr = _base_pr(
