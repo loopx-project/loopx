@@ -915,6 +915,11 @@ export class OarSessionHub {
     return this.sessions.size;
   }
 
+  hasActiveTurn(sessionKey: string): boolean {
+    const entry = this.sessions.get(sessionKey);
+    return entry !== undefined && entry.activeTurnAbort !== null;
+  }
+
   private requireEntry(sessionKey: string): ManagedSessionEntry {
     const entry = this.sessions.get(sessionKey);
     if (!entry) {

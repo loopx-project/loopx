@@ -21,6 +21,7 @@ import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import type { McpServer, SessionFork, SessionOptions } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { isStrippedOarSecretKey } from "./runtime_loader.ts";
 
 export type LoopxPermissionMode =
   | "read_only"
@@ -131,6 +132,20 @@ function deleteEnvKeyCaseInsensitive(
   }
 }
 
+function maskAmbientEnvKeyCaseInsensitive(
+  env: Record<string, string | null>,
+  targetKey: string,
+  preserveCanonicalKey = false,
+): void {
+  const lower = targetKey.toLowerCase();
+  for (const key of Object.keys(process.env)) {
+    if (key.toLowerCase() === lower) {
+      if (preserveCanonicalKey && key === targetKey) continue;
+      env[key] = null;
+    }
+  }
+}
+
 /**
  * Isolate LoopX's single-directory, network-disabled Codex write profile from
  * ordinary `read-only` / `workspace-write` sandbox modes.
@@ -146,10 +161,11 @@ function applyCodexWriteDirectoryProfile(
   launchArgs: string[],
 ): { readonly codexSandboxMode: string; readonly enforcementMechanism: string } {
   deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+  maskAmbientEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
   env.OAR_CODEX_SANDBOX = null;
   const profile = `loopx_${randomBytes(16).toString("hex")}`;
   const rule = `{${JSON.stringify(writeDirectory)}="write"}`;
-  launchArgs.push(
+  launchArgs.unshift(
     "--strict-config",
     "--ignore-rules",
     "-c",
@@ -184,8 +200,7 @@ function applyPre1337CodexSandboxCompat(
   sandboxValue: "read-only" | "workspace-write",
   launchArgs: string[],
 ): void {
-  launchArgs.push("-c", `sandbox_mode="${sandboxValue}"`);
-  launchArgs.push("-c", 'approval_policy="never"');
+  launchArgs.unshift("-c", `sandbox_mode="${sandboxValue}"`, "-c", 'approval_policy="never"');
 }
 
 function applyCodexOrdinarySandbox(
@@ -197,12 +212,202 @@ function applyCodexOrdinarySandbox(
   // Pin per-session OAR_CODEX_SANDBOX unconditionally so caller env cannot
   // widen authority and the policy is forward-compatible with botiverse/oar#1337.
   deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+  maskAmbientEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX", true);
   env.OAR_CODEX_SANDBOX = sandboxValue;
   applyPre1337CodexSandboxCompat(sandboxValue, launchArgs);
   return {
     codexSandboxMode: sandboxValue,
     enforcementMechanism: "codex_sandbox_launch_args",
   };
+}
+
+const FORBIDDEN_CODEX_CONFIG_KEYS = new Set([
+  "sandbox_mode",
+  "sandbox_workspace_write",
+  "approval_policy",
+  "default_permissions",
+  "permissions",
+  "profile",
+  "profiles",
+]);
+
+const FORBIDDEN_CLAUDE_FLAGS = new Set([
+  "--permission-mode",
+  "--permission-prompts",
+  "--dangerously-skip-permissions",
+  "--allow-dangerously-skip-permissions",
+  "--tools",
+  "--allowedtools",
+  "--allowed-tools",
+  "--disallowedtools",
+  "--disallowed-tools",
+  "--settings",
+  "--setting-sources",
+  "--permission-prompt-tool",
+  "--add-dir",
+]);
+
+const FORBIDDEN_CODEX_FLAGS = new Set([
+  "--sandbox",
+  "--ask-for-approval",
+  "--profile",
+  "--full-auto",
+  "--yolo",
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--add-dir",
+  "--cd",
+]);
+
+const FORBIDDEN_DSH_FLAGS = new Set([
+  "--permission-mode",
+  "--patch",
+  "--profile",
+  "--yolo",
+  "--dangerously-skip-permissions",
+  "--sandbox",
+]);
+
+function decodeTomlBasicStringKey(input: string, start: number): { value: string; next: number } | null {
+  let out = "";
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"') {
+      return { value: out, next: i + 1 };
+    }
+    if (ch === "\\") {
+      i += 1;
+      if (i >= input.length) return null;
+      const esc = input[i]!;
+      if (esc === '"' || esc === "\\") {
+        out += esc;
+        i += 1;
+      } else if (esc === "b") {
+        out += "\b";
+        i += 1;
+      } else if (esc === "f") {
+        out += "\f";
+        i += 1;
+      } else if (esc === "n") {
+        out += "\n";
+        i += 1;
+      } else if (esc === "r") {
+        out += "\r";
+        i += 1;
+      } else if (esc === "t") {
+        out += "\t";
+        i += 1;
+      } else if (esc === "x" || esc === "u" || esc === "U") {
+        const width = esc === "x" ? 2 : esc === "u" ? 4 : 8;
+        const hex = input.slice(i + 1, i + 1 + width);
+        if (hex.length !== width || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+        const cp = Number.parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          return null;
+        }
+        out += String.fromCodePoint(cp);
+        i += 1 + width;
+      } else {
+        // Fail closed on unrecognized or ambiguous TOML escape sequences.
+        return null;
+      }
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") return null;
+    out += ch;
+    i += 1;
+  }
+  return null;
+}
+
+/**
+ * Parse a Codex `-c` / `--config` TOML key path (`a.b="v"`, `"a".'b'=1`, etc.)
+ * into decoded segments. Returns `null` on malformed/ambiguous syntax so
+ * callers fail closed.
+ */
+function parseTomlConfigOverride(config: string): { segments: readonly string[]; value: string } | null {
+  const segments: string[] = [];
+  let i = 0;
+  const skipWs = (): void => {
+    while (i < config.length && (config[i] === " " || config[i] === "\t")) i += 1;
+  };
+  skipWs();
+  if (i >= config.length) return null;
+
+  while (true) {
+    skipWs();
+    if (i >= config.length) return null;
+    const ch = config[i]!;
+    if (ch === '"') {
+      const decoded = decodeTomlBasicStringKey(config, i);
+      if (decoded === null) return null;
+      segments.push(decoded.value);
+      i = decoded.next;
+    } else if (ch === "'") {
+      const end = config.indexOf("'", i + 1);
+      if (end < 0) return null;
+      const literal = config.slice(i + 1, end);
+      if (literal.includes("\n") || literal.includes("\r")) return null;
+      segments.push(literal);
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < config.length && /[A-Za-z0-9_-]/.test(config[i]!)) i += 1;
+      if (i === start) return null;
+      segments.push(config.slice(start, i));
+    }
+    skipWs();
+    if (i >= config.length) return null;
+    if (config[i] === ".") {
+      i += 1;
+      continue;
+    }
+    if (config[i] === "=") {
+      return { segments, value: config.slice(i + 1).trim() };
+    }
+    return null;
+  }
+}
+
+function isForbiddenCodexConfigOverride(config: string): boolean {
+  const parsed = parseTomlConfigOverride(config);
+  if (parsed === null) return true;
+  const { segments, value } = parsed;
+  // The middle key names an MCP server. Disabling that server cannot grant a capability.
+  if (segments.length === 3 && segments[0] === "mcp_servers" && segments[2] === "enabled" && value === "false") {
+    return false;
+  }
+  const normalized = segments.map((segment) => segment.trim().toLowerCase());
+  if (normalized.some((segment) => FORBIDDEN_CODEX_CONFIG_KEYS.has(segment))) {
+    return true;
+  }
+  if (normalized[0] === "shell_environment_policy") {
+    if (normalized.length !== 3 || normalized[1] !== "set") {
+      return true;
+    }
+    const targetEnv = segments[2]?.trim() ?? "";
+    if (!targetEnv || targetEnv.toLowerCase() === "oar_codex_sandbox" || isStrippedOarSecretKey(targetEnv)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function maskSecretEnvKeys(env: Record<string, string | null>): void {
+  for (const key of Object.keys(env)) {
+    if (isStrippedOarSecretKey(key)) {
+      env[key] = null;
+      const upper = key.toUpperCase();
+      if (upper !== key) {
+        env[upper] = null;
+      }
+    }
+  }
+  for (const key of Object.keys(process.env)) {
+    if (isStrippedOarSecretKey(key) && !(key in env)) {
+      env[key] = null;
+    }
+  }
 }
 
 function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): void {
@@ -214,33 +419,48 @@ function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): 
   };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === "--") reject();
     const flag = arg.split("=", 1)[0]!;
+    const flagLower = flag.toLowerCase();
     if (runtimeId === "claude") {
-      if (
-        [
-          "--permission-mode",
-          "--dangerously-skip-permissions",
-          "--allow-dangerously-skip-permissions",
-          "--tools",
-          "--allowedTools",
-          "--allowed-tools",
-          "--settings",
-        ].includes(flag)
-      ) {
+      if (FORBIDDEN_CLAUDE_FLAGS.has(flagLower)) {
+        reject();
+      }
+      continue;
+    }
+    if (runtimeId === "dsh") {
+      if (FORBIDDEN_DSH_FLAGS.has(flagLower)) {
         reject();
       }
       continue;
     }
     if (runtimeId !== "codex") continue;
-    if (["--sandbox", "--ask-for-approval", "--profile", "--full-auto", "--yolo",
-      "--dangerously-bypass-approvals-and-sandbox", "--"].includes(flag)
-      || /^-[sap](?:[^-].*)?$/.test(arg)) reject();
+    if (FORBIDDEN_CODEX_FLAGS.has(flagLower)) reject();
+
     let config: string | undefined;
-    if (arg === "-c" || arg === "--config") config = args[++index];
-    else if (arg.startsWith("--config=")) config = arg.slice("--config=".length);
-    else if (arg.startsWith("-c")) config = arg.slice(2).replace(/^=/, "");
-    if (config !== undefined
-      && /^\s*["']?(?:sandbox_mode|sandbox_workspace_write|approval_policy|default_permissions|permissions|profile|profiles)["']?\s*[.=]/.test(config)) {
+    let isConfigFlag = false;
+    if (flagLower === "--config" && !arg.includes("=")) {
+      isConfigFlag = true;
+      if (index + 1 >= args.length) reject();
+      config = args[++index];
+    } else if (flagLower === "--config" && arg.includes("=")) {
+      isConfigFlag = true;
+      config = arg.slice(arg.indexOf("=") + 1);
+    } else if (arg === "-c") {
+      isConfigFlag = true;
+      if (index + 1 >= args.length) reject();
+      config = args[++index];
+    } else if (arg.startsWith("-c") && arg.length > 2) {
+      isConfigFlag = true;
+      config = arg.slice(2).replace(/^=/, "");
+    } else if (arg.startsWith("-") && !arg.startsWith("--") && arg.length >= 2) {
+      // Reject Codex short flags (-s, -a, -p, -C) and short-flag clusters containing them
+      // or smuggling -c (e.g. -vs, -vc, -S, -A, -P, -C).
+      const cluster = flag.slice(1);
+      if (/[sapc]/i.test(cluster)) reject();
+    }
+
+    if (isConfigFlag && (config === undefined || isForbiddenCodexConfigOverride(config))) {
       reject();
     }
   }
@@ -278,6 +498,7 @@ export function buildLoopxSessionOptions(
     : Math.max(256 * 1024, Math.min(MAX_RETAINED_BYTES, Math.floor(request.retainedBytes)));
 
   const env: Record<string, string | null> = { ...(request.env ?? {}) };
+  maskSecretEnvKeys(env);
   const launchArgs: string[] = [...(request.launchArgs ?? [])];
   const disallowedTools: string[] = [...(request.disallowedTools ?? [])];
   const model = normalizeModelForRuntime(runtime.id, request.provider, request.model);
@@ -335,8 +556,10 @@ export function buildLoopxSessionOptions(
 
     if (runtime.id === "codex") {
       if (request.permissionMode === "inherit") {
-        // Never allow caller-supplied OAR_CODEX_SANDBOX to leak into an inherit session.
+        // Never allow caller-supplied or ambient process.env OAR_CODEX_SANDBOX
+        // to leak into an inherit session.
         deleteEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
+        maskAmbientEnvKeyCaseInsensitive(env, "OAR_CODEX_SANDBOX");
       } else if (!refused.launchArgs) {
         const applied = writeDirectory
           ? applyCodexWriteDirectoryProfile(writeDirectory, env, launchArgs)
@@ -348,9 +571,11 @@ export function buildLoopxSessionOptions(
 
     if (runtime.id === "dsh") {
       // OAR's dshEnvironment defaults DSH_PERMISSION_MODE to "danger-full-access"
-      // unless explicitly set. In read_only mode, pin "read-only" unconditionally
-      // so caller credentials/env can NEVER widen authority.
+      // unless explicitly set. Strip all case variants and mask ambient variants
+      // so caller credentials/env or process.env can NEVER widen authority.
       if (request.permissionMode === "read_only") {
+        deleteEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE");
+        maskAmbientEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE", true);
         env.DSH_PERMISSION_MODE = "read-only";
         dshPermissionMode = "read-only";
         enforcementMechanism = "dsh_permission_mode_env";
@@ -358,18 +583,25 @@ export function buildLoopxSessionOptions(
         const requested = typeof env.DSH_PERMISSION_MODE === "string"
           ? env.DSH_PERMISSION_MODE.trim()
           : "";
+        deleteEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE");
+        maskAmbientEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE", true);
         dshPermissionMode = requested === "read-only" || requested === "plan"
           ? requested
           : "workspace-write";
         env.DSH_PERMISSION_MODE = dshPermissionMode;
         enforcementMechanism = "dsh_permission_mode_env";
-      } else if (typeof env.DSH_PERMISSION_MODE === "string") {
-        const requested = env.DSH_PERMISSION_MODE.trim();
-        if (requested) {
+      } else {
+        const requested = typeof env.DSH_PERMISSION_MODE === "string"
+          ? env.DSH_PERMISSION_MODE.trim()
+          : "";
+        deleteEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE");
+        if (requested === "read-only" || requested === "plan" || requested === "workspace-write") {
+          maskAmbientEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE", true);
+          env.DSH_PERMISSION_MODE = requested;
           dshPermissionMode = requested;
-          if (requested === "read-only" || requested === "plan" || requested === "workspace-write") {
-            enforcementMechanism = "dsh_permission_mode_env";
-          }
+          enforcementMechanism = "dsh_permission_mode_env";
+        } else {
+          maskAmbientEnvKeyCaseInsensitive(env, "DSH_PERMISSION_MODE");
         }
       }
     }
@@ -377,21 +609,24 @@ export function buildLoopxSessionOptions(
     if (runtime.id === "claude" && !refused.launchArgs && request.permissionMode !== "inherit") {
       // OAR's claudePermissionArgs switches off `--dangerously-skip-permissions`
       // only when `--permission-mode <default|dontAsk|acceptEdits|plan>` is set.
+      // Prepend enforced permission flags ahead of caller launchArgs so a
+      // trailing caller option cannot consume them.
       const mode = request.permissionMode === "read_only" ? "plan" : "acceptEdits";
       claudePermissionMode = mode;
+      const enforcedClaudeArgs: string[] = [];
       if (!hasFlag(launchArgs, "--permission-mode")) {
-        launchArgs.push("--permission-mode", mode);
+        enforcedClaudeArgs.push("--permission-mode", mode);
       }
       if (request.permissionMode === "read_only") {
         if (!hasFlag(launchArgs, "--disable-slash-commands")) {
-          launchArgs.push("--disable-slash-commands");
+          enforcedClaudeArgs.push("--disable-slash-commands");
         }
         if (request.toolScope === "disabled") {
           if (!hasFlag(launchArgs, "--tools")) {
-            launchArgs.push("--tools", "");
+            enforcedClaudeArgs.push("--tools", "");
           }
         } else if (request.toolScope === "read_only" && !hasFlag(launchArgs, "--tools")) {
-          launchArgs.push("--tools", "Read,Glob,Grep");
+          enforcedClaudeArgs.push("--tools", "Read,Glob,Grep");
         }
         if (!refused.disallowedTools) {
           for (const toolName of CLAUDE_READ_ONLY_DISALLOWED_TOOLS) {
@@ -400,6 +635,9 @@ export function buildLoopxSessionOptions(
             }
           }
         }
+      }
+      if (enforcedClaudeArgs.length > 0) {
+        launchArgs.unshift(...enforcedClaudeArgs);
       }
       enforcementMechanism = "claude_permission_mode_args";
     }
