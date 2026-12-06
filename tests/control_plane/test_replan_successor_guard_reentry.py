@@ -437,6 +437,40 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_acknowledged_as_needed_vision_waits_until_a_successor_is_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    call, _, index = _fixture(tmp_path, monkeypatch, provider, later_vision=True, future_monitor=False)
+    # Seed a valid same-agent review at the current Vision revision.
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        row["generated_at"] = "2026-08-01T00:30:00Z"
+        if vision := row.get("agent_vision"):
+            vision["state"] = "vision_patch_proposed"
+            vision["generated_at"] = row["generated_at"]
+            vision["vision_patch"]["advancement_policy"] = "as_needed"
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    guarded = _guard(call)
+    assert guarded["goal_frontier_projection"]["acceptance_gaps"]
+    assert guarded["effective_action"] == "agent_scope_wait"
+    assert guarded["should_run"] is False
+    assert guarded["normal_delivery_allowed"] is False
+    assert guarded["heartbeat_receipt"].get("settlement_identity") is None
+    assert guarded["interaction_contract"]["cli_channel"].get("settlement_plan") is None
+
+    successor = call("todo", "add", "--goal-id", GOAL, "--role", "agent", "--claimed-by", AGENT,
+        "--text", "Independently verify the new artifact", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "new-artifact")
+    resumed = _guard(call, "turn-after-new-artifact")
+    assert resumed["normal_delivery_allowed"] is True
+    assert resumed["selected_todo"]["todo_id"] == successor["todo_id"]
+    identity = resumed["heartbeat_receipt"]["settlement_identity"]
+    assert identity["todo_id"] == successor["todo_id"]
+    assert identity["turn_instance_id"] == "turn-after-new-artifact"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("later_vision,interleaved_ack", [
     (False, False), (True, False), (True, "precise"), (True, "same_second"),
 ])

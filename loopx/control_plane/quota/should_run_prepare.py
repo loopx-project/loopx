@@ -36,6 +36,7 @@ from ..agents.identity import (
 )
 from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
+    GoalFrontierProjectionContext,
     build_goal_frontier_projection_context_from_status,
 )
 from ..goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
@@ -178,6 +179,7 @@ class _QuotaDecisionPreparation:
     replan_obligation: dict[str, Any] | None
     replan_scope: dict[str, Any]
     goal_frontier_projection: dict[str, Any]
+    acknowledged_idle_vision: bool
     latest_replan_ack: dict[str, Any] | None
     projection_gap: dict[str, Any] | None
     boundary_projection_repair: dict[str, Any] | None
@@ -262,7 +264,7 @@ def _prepare_quota_replan_context(
     receipt_bound_replan_review: Mapping[str, Any] | None,
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
     preferred_todo_id: str | None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[GoalFrontierProjectionContext, dict[str, Any] | None]:
     """Project the current frontier and contextualize its receipt-bound review."""
     # Once the settlement owner verifies writeback, an old review's sources
     # cannot be prerequisites for spending its receipt (or replaying it).
@@ -1180,6 +1182,7 @@ def _prepare_quota_should_run_item(
         replan_obligation=replan_obligation,
         replan_scope=replan_scope,
         goal_frontier_projection=goal_frontier_projection,
+        acknowledged_idle_vision=goal_frontier_context.acknowledged_idle_vision,
         latest_replan_ack=goal_frontier_context.get("latest_replan_ack"),
         projection_gap=projection_gap,
         boundary_projection_repair=boundary_projection_repair,
