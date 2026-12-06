@@ -95,6 +95,11 @@ test("every file, path and address a message names can be clicked, in an answer 
         await panel.getByText('图标说明在这里。', { exact: true }).waitFor({ timeout: 5000 });
         if (process.env.LOOCHAT_E2E_SHOTS_DIR) await page.screenshot({ animations: 'disabled', path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `message-links-open-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`) });
         await panel.getByRole('button', { name: mobile ? '关闭' : '关闭文件', exact: true }).click();
+        // A keyboard opens it the same way: Enter on the focused link.
+        await fileLink.focus();
+        await page.keyboard.press('Enter');
+        await panel.getByText('图标说明在这里。', { exact: true }).waitFor({ timeout: 5000 });
+        await panel.getByRole('button', { name: mobile ? '关闭' : '关闭文件', exact: true }).click();
         // What is not there stays words; a picture named relatively is found too.
         await say(neither);
         await bubble().locator('a').first().waitFor({ timeout: 15_000 });
