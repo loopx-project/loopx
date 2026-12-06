@@ -121,7 +121,7 @@ OAR 宿主仅提供「完全访问」模式：原生工具可以直接修改文�
 
 在普通 OAR 对话中输入 `/status`，展开「OAR 会话状态」可查看当前线程的运行阶段、上次结果，以及宿主实际报告的模型、推理档位和上下文用量。在 Goal 的「原会话」中，打开具体会话后可查看该 Core 会话的状态。查看或刷新状态只读取已打开的会话。
 
-本次接入不提供这些宿主的原生历史导入、分叉、账号复制、原生会话删除、订阅额度或实时语音。工作台自己的聊天记录仍可查看。图片按 OAR 和宿主声明的能力开放；各宿主能力及版本条件见 [OAR 运行时矩阵](https://github.com/botiverse/oar/blob/main/docs/spec/runtime-matrix.md)。
+OpenCode v2 支持在同一工作目录分叉整段对话。Factory Droid、Grok 和 Kimi 可展示宿主返回的订阅用量。各宿主报告的技能与 MCP 服务可在对应管理页只读查看。工作台保留自己的聊天记录；原生历史导入、账号复制、原生会话删除和实时语音尚未接入。图片按 OAR 和宿主声明的能力开放；各宿主能力及版本条件见 [OAR 运行时矩阵](https://github.com/botiverse/oar/blob/main/docs/spec/runtime-matrix.md)。
 
 可在 Agent 行菜单中隐藏或移除已连接实例；移除不会删除原生客户端的会话和凭据。OAR 与 Cursor SDK 固定版本随 lockfile 更新，故障回退时同时恢复工作台源码和 lockfile，再安装依赖、构建。现有原生适配器不经过 OAR。
 

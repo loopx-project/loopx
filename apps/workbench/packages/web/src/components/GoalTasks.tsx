@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
-  applyGoalTodo,
-  applyTodoMutation,
+  createGoalTodoOneClick,
   DEFAULT_BROWSE,
   defaultTodoActorAgent,
-  dryRunGoalTodo,
+  executeTodoMutationOneClick,
   fetchCompletedGoalTodos,
   fetchGoalTasks,
   isUserGateTask,
@@ -14,7 +13,6 @@ import {
   monitorTasks,
   nextMorningResumeWhen,
   owners,
-  previewTodoMutation,
   TASK_FILTERS,
   TodoApiError,
   type Browse,
@@ -25,7 +23,6 @@ import {
   type TaskGroup,
   type TaskRole,
   type TodoActionGate,
-  type TodoActionProposal,
   type TodoCreateResult,
   type TodoMutationKind,
 } from '../loopx/tasks';
@@ -48,7 +45,6 @@ interface CardMutationState {
   agentId: string;
   note: string;
   resumeWhen: string;
-  proposal: TodoActionProposal | null;
   busy: boolean;
   error: string | null;
   gate: TodoActionGate | null;
@@ -101,12 +97,12 @@ function CreateTodoPanel({
   const [priority, setPriority] = useState<string>('');
   const [claimedBy, setClaimedBy] = useState('');
   const [prereqId, setPrereqId] = useState('');
-  const [preview, setPreview] = useState<TodoCreateResult | null>(null);
+  const [existingNotice, setExistingNotice] = useState<TodoCreateResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const resetPreview = () => {
-    setPreview(null);
+    setExistingNotice(null);
     setError(null);
   };
 
@@ -119,40 +115,30 @@ function CreateTodoPanel({
     resumeWhen: prereqId ? `todo_done:${prereqId}` : undefined,
   });
 
-  const handleDryRun = async () => {
+  const handleSubmit = async () => {
     if (!text.trim()) {
       setError(t('loopx.tasks.validation.textRequired'));
       return;
     }
     setBusy(true);
     setError(null);
+    setExistingNotice(null);
     try {
-      const result = await dryRunGoalTodo(token, draftInput());
-      setPreview(result);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleApply = async () => {
-    if (!preview?.previewId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await applyGoalTodo(token, { ...draftInput(), previewId: preview.previewId });
+      const result = await createGoalTodoOneClick(token, draftInput());
+      if (result.alreadyExists) {
+        setExistingNotice(result);
+        return;
+      }
       setText('');
       setPriority('');
       setClaimedBy('');
       setPrereqId('');
-      setPreview(null);
+      setExistingNotice(null);
       onCreated();
     } catch (cause) {
       const message = cause instanceof TodoApiError && cause.status === 409
         ? t('loopx.tasks.create.stale')
         : (cause instanceof Error ? cause.message : String(cause));
-      setPreview(null);
       setError(message);
     } finally {
       setBusy(false);
@@ -218,33 +204,23 @@ function CreateTodoPanel({
 
       {error ? <p role="alert" className="goal-failure">{error}</p> : null}
 
-      {preview ? (
-        <div className="goal-task-preview-box" data-testid="goal-task-create-preview">
+      {existingNotice ? (
+        <div className="goal-task-preview-box" data-testid="goal-task-create-preview" role="status">
           <p>
-            <strong>{preview.alreadyExists ? t('loopx.tasks.create.alreadyExists') : t('loopx.tasks.preview.ready')}</strong>{' '}
-            {preview.todo ? `${preview.todo.text} (${preview.todo.todoId})` : text.trim()}
+            <strong>{t('loopx.tasks.create.alreadyExists')}</strong>{' '}
+            {existingNotice.todo ? `${existingNotice.todo.text} (${existingNotice.todo.todoId})` : text.trim()}
           </p>
-          <div className="goal-task-action-row">
-            {!preview.alreadyExists && preview.previewId ? (
-              <button type="button" className="goal-task-btn is-primary" disabled={busy} onClick={() => void handleApply()}>
-                {busy ? t('common.loading') : t('loopx.tasks.create.confirm')}
-              </button>
-            ) : null}
-            <button type="button" className="goal-task-btn" disabled={busy} onClick={() => setPreview(null)}>
-              {t('common.cancel')}
-            </button>
-          </div>
         </div>
-      ) : (
-        <div className="goal-task-action-row">
-          <button type="button" className="goal-task-btn is-primary" disabled={busy} onClick={() => void handleDryRun()}>
-            {busy ? t('common.loading') : t('loopx.tasks.create.preview')}
-          </button>
-          <button type="button" className="goal-task-btn" disabled={busy} onClick={onCancel}>
-            {t('common.cancel')}
-          </button>
-        </div>
-      )}
+      ) : null}
+
+      <div className="goal-task-action-row">
+        <button type="button" className="goal-task-btn is-primary" disabled={busy} onClick={() => void handleSubmit()}>
+          {busy ? t('common.loading') : t('loopx.tasks.create.confirm')}
+        </button>
+        <button type="button" className="goal-task-btn" disabled={busy} onClick={onCancel}>
+          {t('common.cancel')}
+        </button>
+      </div>
     </div>
   );
 }
@@ -440,8 +416,7 @@ function TaskCard({
   onInspect,
   onStartMutation,
   onUpdateMutation,
-  onPreviewMutation,
-  onApplyMutation,
+  onSubmitMutation,
   onCancelMutation,
   renderActions,
 }: {
@@ -455,8 +430,7 @@ function TaskCard({
   onInspect: () => void;
   onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
   onUpdateMutation: (patch: Partial<CardMutationState>) => void;
-  onPreviewMutation: () => void;
-  onApplyMutation: () => void;
+  onSubmitMutation: () => void;
   onCancelMutation: () => void;
   renderActions?: (task: Task) => ReactNode;
 }) {
@@ -531,7 +505,7 @@ function TaskCard({
               value={editingHere.agentId}
               list={`card-agents-${task.id}`}
               placeholder={t('loopx.tasks.field.ownerPlaceholder')}
-              onChange={e => onUpdateMutation({ agentId: e.target.value, proposal: null, error: null, gate: null })}
+              onChange={e => onUpdateMutation({ agentId: e.target.value, error: null, gate: null })}
             />
             <datalist id={`card-agents-${task.id}`}>
               {availableAgents.map(agent => <option key={agent} value={agent} />)}
@@ -547,7 +521,7 @@ function TaskCard({
               value={editingHere.resumeWhen}
               list={`card-deps-${task.id}`}
               placeholder={t('loopx.tasks.field.resumeWhenPlaceholder')}
-              onChange={e => onUpdateMutation({ resumeWhen: e.target.value, proposal: null, error: null, gate: null })}
+              onChange={e => onUpdateMutation({ resumeWhen: e.target.value, error: null, gate: null })}
             />
             <datalist id={`card-deps-${task.id}`}>
               {knownTaskIds.filter(id => id !== task.id).map(id => <option key={id} value={`todo_done:${id}`} />)}
@@ -562,7 +536,7 @@ function TaskCard({
               type="text"
               value={editingHere.note}
               placeholder={editingHere.kind === 'block' ? t('loopx.tasks.field.blockReasonPlaceholder') : t('loopx.tasks.field.notePlaceholder')}
-              onChange={e => onUpdateMutation({ note: e.target.value, proposal: null, error: null, gate: null })}
+              onChange={e => onUpdateMutation({ note: e.target.value, error: null, gate: null })}
             />
           </label>
         ) : null}
@@ -574,28 +548,14 @@ function TaskCard({
           </div>
         ) : editingHere.error ? <p role="alert" className="goal-failure">{editingHere.error}</p> : null}
 
-        {editingHere.proposal ? (
-          <div className="goal-task-preview-box">
-            <p><strong>{t('loopx.tasks.preview.ready')}</strong> {editingHere.proposal.summary}</p>
-            <div className="goal-task-action-row">
-              <button type="button" className="goal-task-btn is-primary" disabled={editingHere.busy} onClick={onApplyMutation}>
-                {editingHere.busy ? t('common.loading') : t('loopx.tasks.preview.confirm')}
-              </button>
-              <button type="button" className="goal-task-btn" disabled={editingHere.busy} onClick={onCancelMutation}>
-                {t('common.cancel')}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="goal-task-action-row">
-            <button type="button" className="goal-task-btn is-primary" disabled={editingHere.busy} onClick={onPreviewMutation}>
-              {editingHere.busy ? t('common.loading') : t('loopx.tasks.preview.run')}
-            </button>
-            <button type="button" className="goal-task-btn" disabled={editingHere.busy} onClick={onCancelMutation}>
-              {t('common.cancel')}
-            </button>
-          </div>
-        )}
+        <div className="goal-task-action-row">
+          <button type="button" className="goal-task-btn is-primary" disabled={editingHere.busy} onClick={onSubmitMutation}>
+            {editingHere.busy ? t('common.loading') : t('loopx.tasks.preview.confirm')}
+          </button>
+          <button type="button" className="goal-task-btn" disabled={editingHere.busy} onClick={onCancelMutation}>
+            {t('common.cancel')}
+          </button>
+        </div>
       </div>
     ) : null}
 
@@ -626,8 +586,7 @@ function Lane({
   onInspect,
   onStartMutation,
   onUpdateMutation,
-  onPreviewMutation,
-  onApplyMutation,
+  onSubmitMutation,
   onCancelMutation,
   renderActions,
   empty,
@@ -646,8 +605,7 @@ function Lane({
   onInspect: (task: Task) => void;
   onStartMutation: (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => void;
   onUpdateMutation: (patch: Partial<CardMutationState>) => void;
-  onPreviewMutation: () => void;
-  onApplyMutation: () => void;
+  onSubmitMutation: () => void;
   onCancelMutation: () => void;
   renderActions?: (task: Task) => ReactNode;
   empty: string;
@@ -667,8 +625,7 @@ function Lane({
         onInspect={() => onInspect(task)}
         onStartMutation={onStartMutation}
         onUpdateMutation={onUpdateMutation}
-        onPreviewMutation={onPreviewMutation}
-        onApplyMutation={onApplyMutation}
+        onSubmitMutation={onSubmitMutation}
         onCancelMutation={onCancelMutation}
         renderActions={renderActions}
       />
@@ -764,51 +721,35 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
     onChanged?.();
   };
 
-  const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
-    setCardMutation({
-      taskKey: `${task.role}:${task.id}`,
-      task,
-      kind,
-      decision,
-      agentId: defaultTodoActorAgent(task, actorAgents, data?.registeredAgents !== undefined),
-      note: '',
-      resumeWhen: kind === 'defer' && !task.resumeWhen && task.role === 'user' ? nextMorningResumeWhen() : (task.resumeWhen ?? ''),
-      proposal: null,
-      busy: false,
-      error: null,
-      gate: null,
-    });
-  };
-
   const noRegisteredAgents = data?.registeredAgents !== undefined && data.registeredAgents.length === 0;
 
-  const previewCardMutation = async () => {
-    if (!cardMutation) return;
-    const { task, kind, decision, agentId, note, resumeWhen } = cardMutation;
+  const submitCardMutation = async (target: CardMutationState | null = cardMutation) => {
+    if (!target) return;
+    const { task, kind, decision, agentId, note, resumeWhen } = target;
     if (kind === 'claim' && noRegisteredAgents && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null } : prev));
+      setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.noRegisteredAgents'), gate: null });
       return;
     }
     if (kind === 'claim' && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.ownerRequired'), gate: null } : prev));
+      setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.ownerRequired'), gate: null });
       return;
     }
     if (task.role === 'user' && kind !== 'archive' && !agentId.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null } : prev));
+      setCardMutation({ ...target, busy: false, error: noRegisteredAgents ? t('loopx.tasks.validation.noRegisteredAgents') : t('loopx.tasks.validation.actorRequired'), gate: null });
       return;
     }
     if (kind === 'block' && !note.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.reasonRequired'), gate: null } : prev));
+      setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.reasonRequired'), gate: null });
       return;
     }
     if (kind === 'defer' && !resumeWhen.trim()) {
-      setCardMutation(prev => (prev ? { ...prev, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null } : prev));
+      setCardMutation({ ...target, busy: false, error: t('loopx.tasks.validation.resumeWhenRequired'), gate: null });
       return;
     }
-    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
+    setCardMutation({ ...target, busy: true, error: null, gate: null });
     const errorCtx = { availableAgents: actorAgents, boundAgent: task.boundAgent, owner: task.owner };
     try {
-      const proposal = await previewTodoMutation(token, {
+      const result = await executeTodoMutationOneClick(token, {
         goalId,
         todoId: task.id,
         role: task.role,
@@ -820,45 +761,45 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
         note: note.trim() || undefined,
         resumeWhen: resumeWhen.trim() || undefined,
       });
-      const failed = Boolean(proposal.error) || proposal.status === 'failed';
-      setCardMutation(prev => (prev ? {
-        ...prev,
-        proposal: failed ? null : proposal,
-        busy: false,
-        error: localizeTodoMutationError(proposal.error, errorCtx),
-        gate: null,
-      } : prev));
-    } catch (cause) {
-      const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const raw = cause instanceof Error ? cause.message : String(cause);
-      setCardMutation(prev => (prev ? { ...prev, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate } : prev));
-    }
-  };
-
-  const applyCardMutation = async () => {
-    if (!cardMutation?.proposal) return;
-    setCardMutation(prev => (prev ? { ...prev, busy: true, error: null, gate: null } : prev));
-    try {
-      const result = await applyTodoMutation(token, cardMutation.proposal.proposalId);
       if (result.stale) {
-        setCardMutation(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
+        setCardMutation({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
-      if (result.error) {
-        setCardMutation(prev => (prev ? { ...prev, busy: false, error: result.error, gate: null } : prev));
+      if (result.error || result.status === 'failed') {
+        setCardMutation({ ...target, busy: false, error: localizeTodoMutationError(result.error, errorCtx) ?? result.status, gate: null });
         return;
       }
       setCardMutation(null);
       triggerReload();
     } catch (cause) {
       if (cause instanceof TodoApiError && cause.code === 'action_stale') {
-        setCardMutation(prev => (prev ? { ...prev, proposal: null, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null } : prev));
+        setCardMutation({ ...target, busy: false, error: t('loopx.tasks.mutation.stale'), gate: null });
         return;
       }
       const gate = cause instanceof TodoApiError ? cause.gate : null;
-      const message = cause instanceof Error ? cause.message : String(cause);
-      setCardMutation(prev => (prev ? { ...prev, proposal: gate ? null : prev.proposal, busy: false, error: gate ? null : message, gate } : prev));
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      setCardMutation({ ...target, busy: false, error: gate ? null : localizeTodoMutationError(raw, errorCtx), gate });
     }
+  };
+
+  const startCardMutation = (task: Task, kind: TodoMutationKind, decision?: GateDecisionOutcome) => {
+    const next: CardMutationState = {
+      taskKey: `${task.role}:${task.id}`,
+      task,
+      kind,
+      decision,
+      agentId: defaultTodoActorAgent(task, actorAgents, data?.registeredAgents !== undefined),
+      note: '',
+      resumeWhen: kind === 'defer' && !task.resumeWhen && task.role === 'user' ? nextMorningResumeWhen() : (task.resumeWhen ?? ''),
+      busy: false,
+      error: null,
+      gate: null,
+    };
+    if (kind === 'archive') {
+      void submitCardMutation(next);
+      return;
+    }
+    setCardMutation(next);
   };
 
   if (loading && !data) return <div className="loading-note">{t('common.loading')}</div>;
@@ -951,8 +892,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
               onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
-              onPreviewMutation={() => void previewCardMutation()}
-              onApplyMutation={() => void applyCardMutation()}
+              onSubmitMutation={() => void submitCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
               renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.needsYou')}
@@ -973,8 +913,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
               onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
-              onPreviewMutation={() => void previewCardMutation()}
-              onApplyMutation={() => void applyCardMutation()}
+              onSubmitMutation={() => void submitCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
               renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.todo')}
@@ -995,8 +934,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
               onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
-              onPreviewMutation={() => void previewCardMutation()}
-              onApplyMutation={() => void applyCardMutation()}
+              onSubmitMutation={() => void submitCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
               renderActions={renderActions}
               empty={t('loopx.monitors.empty')}
@@ -1017,8 +955,7 @@ export function GoalTasks({ token, goalId, refreshKey = 0, readOnly = false, all
               onInspect={task => openInspectorById(task.id, task.role)}
               onStartMutation={startCardMutation}
               onUpdateMutation={patch => setCardMutation(prev => (prev ? { ...prev, ...patch } : prev))}
-              onPreviewMutation={() => void previewCardMutation()}
-              onApplyMutation={() => void applyCardMutation()}
+              onSubmitMutation={() => void submitCardMutation()}
               onCancelMutation={() => setCardMutation(null)}
               renderActions={laneRenderActions}
               empty={t('loopx.tasks.empty.done')}

@@ -14,7 +14,20 @@ export function modelLoginFailure(error: unknown, label: string): unknown {
   return error;
 }
 
-export interface RuntimeDiagnostic { protocol: string; version: string | null }
+export interface RuntimeUpdateDiagnostic {
+  status: 'available' | 'current' | 'unavailable';
+  installed?: string;
+  latest?: string;
+  channel?: string;
+  source?: string;
+  reason?: string;
+}
+
+export interface RuntimeDiagnostic {
+  protocol: string;
+  version: string | null;
+  update?: RuntimeUpdateDiagnostic;
+}
 
 /** Only a version flag, never a prompt or a login/config mutation. */
 export function cliDiagnostic(command: string[], env: Record<string, string>, protocol: string): Promise<RuntimeDiagnostic> {
@@ -29,9 +42,14 @@ export function cliDiagnostic(command: string[], env: Record<string, string>, pr
 }
 
 export function diagnosticFailure(error: unknown): { state: string; message: string } {
+  const code = (error as { details?: { code?: unknown } } | null)?.details?.code;
   const message = String(error);
-  if (/unauthori[sz]ed|authentication|not logged|sign.?in required|未登录|凭据|401/i.test(message)) return { state: 'authentication', message: '登录或凭据校验失败，请在该实例的原生 CLI 中检查登录状态。' };
-  if (/method not found|unsupported|protocol|升级|不支持|无效的协议/i.test(message)) return { state: 'unsupported', message: '原生 CLI 的协议或功能不兼容，请检查版本。' };
+  if (code === 'agent_login_required' || /unauthori[sz]ed|authentication|not (?:logged|signed) in|sign.?in required|未登录|凭据|401/i.test(message)) {
+    return { state: 'authentication', message: '登录或凭据校验失败，请在该实例的原生 CLI 中检查登录状态。' };
+  }
+  if (code === 'agent_unsupported' || /method not found|unsupported|protocol|升级|不支持|无效的协议/i.test(message)) {
+    return { state: 'unsupported', message: '原生 CLI 的协议或功能不兼容，请检查版本。' };
+  }
   if (/timeout|timed out|超时/i.test(message)) return { state: 'timeout', message: '读取超时，请检查该机器上的 CLI 和网络后重试。' };
   return { state: 'failed', message: '模型读取失败，请在该机器的原生 CLI 中检查配置、登录及连接。' };
 }

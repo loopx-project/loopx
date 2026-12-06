@@ -93,7 +93,7 @@ test('managed Workbench connects directly to session_host_server.ts without Pyth
     HOME: process.env.HOME ?? '',
     PATH: process.env.PATH ?? '',
     LOOPX_OAR_HOST_DIR: dir,
-    LOOPX_OAR_SESSIONS_DB: '',
+    LOOPX_OAR_SESSIONS_DB: join(dir, 'sessions.sqlite'),
     LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR: '',
   };
   const openLog = join(dir, 'opens');
@@ -107,12 +107,12 @@ test('managed Workbench connects directly to session_host_server.ts without Pyth
     LOOCHAT_HUB_TOKEN: 'legacy-hub-test-value',
     LOOPX_FIXTURE_WORKBENCH_ONLY: 'yes',
     LOOPX_OAR_HOST_DIR: dir,
-    LOOPX_OAR_SESSIONS_DB: '',
+    LOOPX_OAR_SESSIONS_DB: coreEnv.LOOPX_OAR_SESSIONS_DB,
     LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR: '',
   };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
-  const inspect = (method: 'list_sessions' | 'shutdown') =>
+  const inspect = (method: 'list_sessions' | 'list_persisted_sessions' | 'shutdown') =>
     JSON.parse(
       execFileSync(
         python,
@@ -134,9 +134,16 @@ test('managed Workbench connects directly to session_host_server.ts without Pyth
     assert.equal(existsSync(openLog), false, 'Reading the model catalog must not create a native session');
     session = await adapter.start({ cwd: dir, permissionMode: 'full_access', model: 'grok/reasoning-fixture', effort: 'high' });
     assert.equal(readFileSync(openLog, 'utf8'), 'new\n');
+    const opencode = fileURLToPath(new URL('./fixtures/fake-oar-opencode.mjs', import.meta.url));
+    const forkAdapter = new OarAdapter('opencode', [opencode]);
+    const forkId = await forkAdapter.forkSession('source-thread', dir);
+    assert.equal(forkId, 'copied-thread');
+    const persisted = inspect('list_persisted_sessions');
+    assert.ok(persisted.sessions.some((row: { native_session_id: string; status: string }) =>
+      row.native_session_id === forkId && row.status === 'closed'), 'Core must own and close the native fork');
     const nativeId = session.agentSessionId;
     const active = inspect('list_sessions');
-    assert.equal(active.active_sessions, 1);
+    assert.equal(active.active_sessions, 1, 'Core must release the temporary fork handle and keep the Grok session');
     assert.equal(active.sessions[0].native_session_id, nativeId);
     const key = active.sessions[0].session_key;
     const settings = JSON.parse(
@@ -368,13 +375,14 @@ test('opening a session rejects a lost connection before publishing its native I
 test('CoreOarHostBackend enforces handle isolation, status projection, multiplex cancel, and disconnect cleanup', {
   timeout: 15_000,
 }, async t => {
-  await t.test('rejects foreign sessionKey/session_key and closes leaked mismatched resume handle', async () => {
+  await t.test('rejects foreign session keys and releases a handle with the wrong resume or fork identity', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'loopx-workbench-core-invariants-'));
     const calls: string[] = [];
+    let openNativeId = 'wrong-native';
     const mock = await createMockOarHost(dir, (req, reply) => {
       calls.push(req.method);
       if (req.method === 'oar.open_session') {
-        reply({ ok: true, request_id: req.request_id, result: { session_key: 'owned-1', native_session_id: 'wrong-native', capabilities: {} } });
+        reply({ ok: true, request_id: req.request_id, result: { session_key: 'owned-1', native_session_id: openNativeId, capabilities: {} } });
       } else if (req.method === 'oar.close_session') {
         reply({ ok: true, request_id: req.request_id, result: { closed: true } });
       }
@@ -404,6 +412,21 @@ test('CoreOarHostBackend enforces handle isolation, status projection, multiplex
       /expected native session/,
     );
     assert.deepEqual(calls, ['oar.open_session', 'oar.close_session']);
+
+    calls.length = 0;
+    await assert.rejects(
+      backend.openSession({ runtimeId: 'opencode', cwd: dir, permissionMode: 'unrestricted_explicit', resume: 'wrong-native', fork: {}, env: {} }),
+      /expected native session/,
+    );
+    assert.deepEqual(calls, ['oar.open_session', 'oar.close_session'], 'a fork returning its parent must release the handle');
+
+    calls.length = 0;
+    openNativeId = '   ';
+    await assert.rejects(
+      backend.openSession({ runtimeId: 'opencode', cwd: dir, permissionMode: 'unrestricted_explicit', resume: 'source-id', fork: {}, env: {} }),
+      /expected native session/,
+    );
+    assert.deepEqual(calls, ['oar.open_session', 'oar.close_session'], 'whitespace-only native session id must release the handle');
   });
 
   await t.test('projects safe status fields, rejects sibling readings, and returns null for ended/missing sessions', async () => {

@@ -7,8 +7,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { Event } from '@botiverse/oar/browser';
-import { oarImages, oarTurnResult, projectOarEvent } from './oar-events.js';
+import type { SessionOptions } from '@botiverse/oar/browser';
+import { assertOarAbortConfirmed, OarSessionDriver, type OarPromptResult } from './oar-events.js';
 import { OarHostClient, OarHostError } from './oar-host-client.js';
 import { oarSessionObservation } from './oar-status.js';
 import type { AgentSession, OarSessionObservation, TurnHooks, TurnInput, TurnResult } from './types.js';
@@ -31,6 +31,7 @@ export interface OarOpenSessionRequest {
   readonly cwd: string;
   readonly permissionMode: 'unrestricted_explicit';
   readonly resume?: string;
+  readonly fork?: SessionOptions['fork'];
   readonly model?: string;
   readonly effort?: string;
   readonly env: Record<string, string | null>;
@@ -210,27 +211,10 @@ function projectHostTelemetryStatus(
   });
 }
 
-class PreDispatchCancelledError extends Error {
-  constructor() {
-    super('OAR turn cancelled before host dispatch.');
-    this.name = 'PreDispatchCancelledError';
-  }
-}
-
-interface ActiveTurnState {
-  readonly turnId: string;
-  readonly hooks: TurnHooks;
-  readonly toolText: Map<string, string>;
-  dispatched: boolean;
-  cancelledBeforeDispatch: boolean;
-}
-
 export class CoreOarSession implements OarManagedSession {
-  private activeTurn?: ActiveTurnState;
-  private closing?: Promise<void>;
-  private closed = false;
-  private readonly closeListeners = new Set<() => void>();
-  private unsubscribeDisconnect: () => void = () => {};
+  private activeTurnId?: string;
+  private readonly driver: OarSessionDriver;
+  private readonly unsubscribeDisconnect: () => void;
 
   constructor(
     private readonly client: OarHostClient,
@@ -240,90 +224,45 @@ export class CoreOarSession implements OarManagedSession {
     readonly images: boolean,
     private readonly timeouts: ResolvedTimeouts,
   ) {
-    this.unsubscribeDisconnect = client.onConnectionLost(connectionToken, () => {
-      this.markClosed();
-    });
+    this.driver = new OarSessionDriver(agentSessionId, () => client.activeConnectionToken !== connectionToken);
+    this.unsubscribeDisconnect = client.onConnectionLost(connectionToken, () => this.driver.markClosed());
   }
 
   get isClosed(): boolean {
-    return this.closed || this.client.activeConnectionToken !== this.connectionToken;
+    return this.driver.isClosed;
   }
 
   onClosed(listener: () => void): () => void {
-    if (this.isClosed) {
-      this.markClosed();
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-      return () => {};
-    }
-    this.closeListeners.add(listener);
-    return () => { this.closeListeners.delete(listener); };
+    return this.driver.onClosed(listener);
   }
 
-  private markClosed(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.unsubscribeDisconnect();
-    const listeners = [...this.closeListeners];
-    this.closeListeners.clear();
-    for (const listener of listeners) {
-      try { listener(); } catch { /* listener failure must not break cleanup */ }
-    }
-  }
-
-  async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
-    if (this.isClosed || this.closing || this.activeTurn) {
-      throw new Error('OAR session is closed, closing, or already has an active turn.');
-    }
-    const images = oarImages(input);
-    const turnId = `oar-turn-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-    const turn: ActiveTurnState = {
-      turnId,
-      hooks,
-      toolText: new Map(),
-      dispatched: false,
-      cancelledBeforeDispatch: false,
-    };
-    this.activeTurn = turn;
-    try {
-      const { result } = await this.client.request(
-        'oar.prompt_stream',
-        {
-          sessionKey: this.sessionKey,
-          input: input.text,
-          images,
-          turn_id: turnId,
-        },
-        {
-          existingHostOnly: true,
-          expectedConnection: this.connectionToken,
-          beforeSend: () => {
-            if (turn.cancelledBeforeDispatch) {
-              throw new PreDispatchCancelledError();
-            }
-            turn.dispatched = true;
+  prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
+    return this.driver.runTurn(input, hooks, async (images, projector, beforeSend) => {
+      const turnId = `oar-turn-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+      this.activeTurnId = turnId;
+      try {
+        const { result } = await this.client.request(
+          'oar.prompt_stream',
+          { sessionKey: this.sessionKey, input: input.text, images, turn_id: turnId },
+          {
+            existingHostOnly: true,
+            expectedConnection: this.connectionToken,
+            beforeSend,
+            onEvent: value => projector.project(value),
           },
-          onEvent: (value) => {
-            if (!value || typeof value !== 'object' || !('kind' in value)) return;
-            projectOarEvent(value as unknown as Event, turn.hooks, this.agentSessionId, turn.toolText);
-          },
-        },
-      );
-      if (result.native_session_id !== this.agentSessionId) {
-        throw new Error('OAR prompt returned a different native session.');
+        );
+        if (result.native_session_id !== this.agentSessionId) {
+          throw new Error('OAR prompt returned a different native session.');
+        }
+        return result as unknown as OarPromptResult;
+      } finally {
+        this.activeTurnId = undefined;
       }
-      return oarTurnResult(result as unknown as Parameters<typeof oarTurnResult>[0]);
-    } catch (error) {
-      if (error instanceof PreDispatchCancelledError) {
-        return { stopReason: 'cancelled' };
-      }
-      throw error;
-    } finally {
-      if (this.activeTurn === turn) this.activeTurn = undefined;
-    }
+    });
   }
 
   async oarStatus(): Promise<OarSessionObservation | null> {
-    if (this.isClosed || this.closing) return null;
+    if (this.isClosed || this.driver.isClosing) return null;
     try {
       const { result } = await this.client.request(
         'oar.session_telemetry',
@@ -344,31 +283,22 @@ export class CoreOarSession implements OarManagedSession {
   }
 
   async cancel(): Promise<void> {
-    const turn = this.activeTurn;
-    if (!turn) return;
-    if (!turn.dispatched) {
-      turn.cancelledBeforeDispatch = true;
-      return;
-    }
-    if (this.isClosed) return;
+    const turnId = this.activeTurnId;
+    if (!turnId || this.driver.cancelBeforeDispatch() || this.isClosed) return;
     const { result } = await this.client.request(
       'oar.abort',
-      { session_key: this.sessionKey, expected_turn_id: turn.turnId },
+      { session_key: this.sessionKey, expected_turn_id: turnId },
       {
         timeoutMs: this.timeouts.cancelMs,
         existingHostOnly: true,
         expectedConnection: this.connectionToken,
       },
     );
-    const outcome = result.outcome as { kind?: unknown; code?: unknown; reason?: unknown } | undefined;
-    if (outcome?.kind === 'rejected' && outcome.code === 'no_active_turn') return;
-    if (outcome?.kind !== 'accepted') {
-      throw new Error(typeof outcome?.reason === 'string' ? outcome.reason : 'OAR could not confirm cancellation.');
-    }
+    assertOarAbortConfirmed(result.outcome);
   }
 
   close(): Promise<void> {
-    return (this.closing ??= (async () => {
+    return this.driver.closeOnce(async () => {
       try {
         if (!this.isClosed) {
           await this.client.request(
@@ -384,9 +314,9 @@ export class CoreOarSession implements OarManagedSession {
       } catch {
         // Host or socket may already be gone; never restart the host during close.
       } finally {
-        this.markClosed();
+        this.unsubscribeDisconnect();
       }
-    })());
+    });
   }
 }
 
@@ -401,6 +331,20 @@ export class CoreOarHostBackend implements OarSessionBackend {
     this.timeouts = resolveTimeouts(timeouts);
   }
 
+  private closeLeakedSession(sessionKey: string, connectionToken: symbol): Promise<void> {
+    return this.client
+      .request(
+        'oar.close_session',
+        { session_key: sessionKey },
+        {
+          timeoutMs: this.timeouts.closeMs,
+          existingHostOnly: true,
+          expectedConnection: connectionToken,
+        },
+      )
+      .then(() => undefined, () => undefined);
+  }
+
   async openSession(params: OarOpenSessionRequest): Promise<CoreOarSession> {
     const rawParams = params as unknown as Record<string, unknown>;
     if ('sessionKey' in rawParams || 'session_key' in rawParams) {
@@ -413,41 +357,23 @@ export class CoreOarHostBackend implements OarSessionBackend {
     const { result, connectionToken } = await this.client.request('oar.open_session', wireParams, {
       timeoutMs: this.timeouts.openMs,
       onLateResult: (lateResult, lateToken) => {
-        const leakedKey = typeof lateResult.session_key === 'string' ? lateResult.session_key : '';
+        const leakedKey = typeof lateResult.session_key === 'string' ? lateResult.session_key.trim() : '';
         if (!leakedKey) return;
-        void this.client
-          .request(
-            'oar.close_session',
-            { session_key: leakedKey },
-            {
-              timeoutMs: this.timeouts.closeMs,
-              existingHostOnly: true,
-              expectedConnection: lateToken,
-            },
-          )
-          .catch(() => {});
+        void this.closeLeakedSession(leakedKey, lateToken);
       },
     });
-    const sessionKey = typeof result.session_key === 'string' ? result.session_key : '';
-    const nativeSessionId = typeof result.native_session_id === 'string' ? result.native_session_id : '';
+    const rawSessionKey = typeof result.session_key === 'string' ? result.session_key : '';
+    const sessionKey = rawSessionKey.trim();
+    const nativeSessionId = typeof result.native_session_id === 'string' ? result.native_session_id.trim() : '';
     const capabilities =
       result.capabilities && typeof result.capabilities === 'object'
         ? (result.capabilities as Record<string, unknown>)
         : {};
-    if (!sessionKey || !nativeSessionId || (params.resume && params.resume !== nativeSessionId)) {
-      if (sessionKey) {
-        await this.client
-          .request(
-            'oar.close_session',
-            { session_key: sessionKey },
-            {
-              timeoutMs: this.timeouts.closeMs,
-              existingHostOnly: true,
-              expectedConnection: connectionToken,
-            },
-          )
-          .catch(() => {});
-      }
+    const expectedResume = params.resume?.trim();
+    const unexpectedIdentity = expectedResume
+      && (params.fork ? nativeSessionId === expectedResume : nativeSessionId !== expectedResume);
+    if (!sessionKey || !nativeSessionId || unexpectedIdentity) {
+      if (rawSessionKey) await this.closeLeakedSession(rawSessionKey, connectionToken);
       throw new Error('OAR did not confirm the expected native session.');
     }
     const session = new CoreOarSession(

@@ -6,9 +6,27 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AgyAdapter, cloneAgySession } from '../src/adapters/agy.js';
+import { HttpError } from '../src/errors.js';
 import { sessionStoreKey, type TurnHooks } from '../src/adapters/types.js';
 import type { EmittedEvent } from '../src/events.js';
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
+
+test('agy model lookup distinguishes a missing CLI and recovers when the binary appears', { skip: process.platform === 'win32' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-missing-cli-'));
+  try {
+    const bin = join(root, 'agy');
+    const adapter = new AgyAdapter([bin, fixture]);
+    assert.equal(await adapter.available(), false);
+    assert.deepEqual(adapter.capabilities.cliInstall, { name: 'agy', configuredExecutable: bin });
+    await assert.rejects(adapter.models(),
+      error => error instanceof HttpError && error.status === 409 && error.details?.code === 'agent_cli_missing');
+    symlinkSync(process.execPath, bin, 'file');
+    assert.equal(await adapter.available(), true);
+    assert.ok((await adapter.models(true)).some(model => model.id === 'fast'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('agy ACP: settings and compact stay in one process, queries do not enter the conversation, old IDs resume', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-acp-'));

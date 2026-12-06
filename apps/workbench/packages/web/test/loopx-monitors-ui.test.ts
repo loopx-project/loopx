@@ -316,7 +316,7 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       false,
     );
 
-    // Open continuous_monitor task shows Run now and dispatches monitor.update(operation='run_now').
+    // Open owned continuous_monitor task runs preview + apply in ONE click on Run now and surfaces busy carrier gates cleanly.
     const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
     const monitorInspect = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
     assert.ok(monitorInspect);
@@ -325,16 +325,11 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       await tick();
       await tick();
     });
+    rejectApplyBusy = true;
     const runNowBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
     assert.ok(runNowBtn);
     await act(async () => {
       runNowBtn.props.onClick();
-      await tick();
-    });
-    const previewBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.preview.run'));
-    assert.ok(previewBtn);
-    await act(async () => {
-      previewBtn.props.onClick();
       await tick();
       await tick();
     });
@@ -347,32 +342,18 @@ test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs 
       operation: 'run_now',
       agent_id: 'steward',
     });
-
-    // Busy carrier gate is surfaced cleanly without losing the alert role.
-    rejectApplyBusy = true;
-    const confirmBusyBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.preview.confirm'));
-    assert.ok(confirmBusyBtn);
-    await act(async () => {
-      confirmBusyBtn.props.onClick();
-      await tick();
-      await tick();
-    });
     const busyGate = renderer!.root.find(node => node.props['data-gate-kind'] === 'monitor_carrier_busy');
     assert.ok(textOf(busyGate).includes('background watch carrier is busy'));
 
-    // Retry when carrier is free succeeds via /apply.
+    // Single-click retry when carrier is free succeeds via preview + /apply.
     rejectApplyBusy = false;
-    const retryPreviewBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.preview.run'));
-    assert.ok(retryPreviewBtn);
+    const retryRunNowBtn = renderer!.root
+      .find(node => node.props['data-inspector-action'] === 'run_now')
+      .findAllByType('button')
+      .find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(retryRunNowBtn);
     await act(async () => {
-      retryPreviewBtn.props.onClick();
-      await tick();
-      await tick();
-    });
-    const confirmBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.preview.confirm'));
-    assert.ok(confirmBtn);
-    await act(async () => {
-      confirmBtn.props.onClick();
+      retryRunNowBtn.props.onClick();
       await tick();
       await tick();
     });
