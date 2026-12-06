@@ -33,6 +33,9 @@ from .capabilities.pr_review_queue.github_source import (
 )
 from .capabilities.pr_review_queue.check_attempts import latest_check_attempts
 from .capabilities.pr_review_queue.scheduling import is_owner_authored
+from .capabilities.pr_review_queue.visual_assessment import (
+    assess_pr_body_visual_evidence,
+)
 from .capabilities.pr_review_queue.review_body import (
     author_owned_review_title_matches,
     check_review_body,
@@ -1039,6 +1042,11 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        "pr_body_visual_evidence": assess_pr_body_visual_evidence(
+            pr.get("body"),
+            [str(entry.get("path") or "") for entry in files],
+            body_present=("body" in pr),
+        ),
         "commit_headlines": _commit_headlines(pr),
         "checks": checks,
         "wait_for_ci": wait_for_ci,
