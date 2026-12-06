@@ -35,7 +35,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标�
 |---|---|---|---|---|
 | Claude Code | ACP（`@agentclientprotocol/claude-agent-acp`，随项目安装） | 有 | 有 | 有 |
 | pi | `pi --mode rpc` | 无（pi 本身没有） | 有。纯文本模型需要装 pi 扩展 `pi-aux-vision` | 有 |
-| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 暂无 |
+| Antigravity | `agy acp`（ACP 1） | 有 | 有（原生 ACP 图片） | 有 |
 | Codex | `codex app-server` | 有 | 有 | 有 |
 | TRAE CLI | app-server 执行，ACP 模型与历史接口 | 有 | 有 | 有 |
 | zcode | `zcode app-server` 精简接入 | 有 | 按原生模型能力 | 暂无 |
@@ -81,7 +81,7 @@ LooChat 不动 agent 本身的目录、配置和会话，装好即用。图标�
 
 模型和强度通过 ACP 在当前会话内切换；调整后继续发送即可。旧的 `模型-high` 等选择在目录可识别时转换为模型与强度，当前会话、归档会话和该账号的已保存偏好保留原强度。明确设置的强度优先，目录读取失败不会重置选择。
 
-Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。旧的原生会话 ID 通过 `session/resume` 恢复。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
+Agy 的权限请求使用现有审批入口；已有「完全访问」默认值保留。图片通过原生 ACP 图片块传入，上下文占用使用 ACP 用量事件；`/compact` 在当前会话内执行，并显示成功、失败或取消。本机历史列表同时扫描 `~/.gemini/antigravity-cli`（CLI）与 `~/.gemini/antigravity`（桌面 App）中的顶层会话并导入完整历史；旧的原生会话 ID 通过 `session/resume` 恢复（桌面 App 会话在恢复或整会话分叉时通过只读 SQLite `VACUUM INTO` 快照同步至 CLI 目录，不改动原桌面端数据库）。登录和 `/usage` 等账号查询继续走已有原生 CLI 入口。
 
 审批卡对应当前会话中的一次工具请求。等待期间，如果工具结束、请求被撤回或替换、目标或输入改变，工作台会关闭旧卡，并向 Agent 返回取消。结束当前轮次或切换权限策略也会取消待处理的审批。对话历史记录审批已取消。继续执行需要 Agent 为仍然有效的调用发起新请求。
 

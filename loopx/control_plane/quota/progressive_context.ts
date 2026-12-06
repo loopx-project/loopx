@@ -1488,7 +1488,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const sources = object(channel?.work_context)?.sources;
   const unreadPointers = at(details, ["unread_context_index", "pointers"]);
   const deferred = supportingSource && details?.path === supportingSource.path
-    && details.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
+    && details?.sha256 === supportingSource.sha256 && Array.isArray(unreadPointers)
     ? new Set(unreadPointers) : undefined;
   const sourceRows = Array.isArray(sources) ? sources.map((source, index) => {
     const path = pointer([...work, "sources", index, "content", "unfinished_delegations"]);

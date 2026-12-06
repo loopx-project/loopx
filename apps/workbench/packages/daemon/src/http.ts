@@ -2022,6 +2022,12 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.threadRoots(threadId));
       }
 
+      // POST /api/threads/:id/paths: what the paths a message names are, in one batch, for the page to link
+      // the ones that are there (see ThreadManager.threadPaths).
+      if (method === 'POST' && sub === 'paths') {
+        return sendJson(res, 200, manager.threadPaths(threadId, (await readJson(req)).paths));
+      }
+
       // GET /api/threads/:id/tree?path=: one folder of the thread's directory, for the file browser
       if (method === 'GET' && sub === 'tree') {
         return sendJson(res, 200, await manager.listThreadDir(threadId, url.searchParams.get('path')));

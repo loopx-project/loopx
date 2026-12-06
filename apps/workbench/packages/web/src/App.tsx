@@ -121,7 +121,7 @@ import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGo
 import { drivenByApp } from './loopx/session';
 import { GoalConfirm, GoalPermissionPicker } from './components/LoopxGoal';
 import { LoopStarters } from './components/LoopStarters';
-import type { CreatedLoop } from './loopx/one-click';
+import { createGoalFromComposer, OneClickError, type CreatedLoop, type OneClickAttempt } from './loopx/one-click';
 import type { GoalPrefill } from './loopx/starter-templates';
 import { ComposerOptionsPopover, LoopComposerFooter, MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { LoopSupervisionBar } from './components/LoopSupervisionBar';
@@ -131,7 +131,7 @@ import { LoopRightRail, type RightRailTab } from './components/LoopRightRail';
 import { GoalTasks } from './components/GoalTasks';
 import { parseLoopSupervisionIntent, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { defaultGoalPermission, fetchGoalCapabilities, goalOf, type GoalAgentCapability, type GoalPermission } from './loopx/launch';
+import { defaultGoalPermission, fetchGoalCapabilities, goalOf, LoopxError, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -697,7 +697,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [draftMain, setDraftMain] = useState(false);
   const [goalCaps, setGoalCaps] = useState<GoalAgentCapability[]>([]);
   const [draftGoalPermission, setDraftGoalPermission] = useState<GoalPermission | null>(null);
-  const [pendingGoal, setPendingGoal] = useState<(GoalPrefill & { onCreated?: (threadId: string) => void; resolve: () => void; reject: (e: unknown) => void }) | null>(null);
+  // The dialog a Goal is created from when the composer's settings cannot be used as they stand; the words, the pictures and the files travel with it.
+  const [pendingGoal, setPendingGoal] = useState<(GoalPrefill & { images?: LaunchImage[]; videos?: PreparedVideo[]; onCreated?: (threadId: string) => void; resolve: () => void; reject: (e: unknown) => void }) | null>(null);
   const [worktreeOffer, setWorktreeOffer] = useState<{ cwd: string; branch: string | null; changes: number } | null>(null);
   const [draftSectionId, setDraftSectionId] = useState<string | null>(null);
   const [draftWorkMode, setDraftWorkMode] = useState<WorkMode>('execute');
@@ -2223,15 +2224,50 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return id;
   };
 
+  // The proposal a failed send left, for the next click of the same words: a reply the browser lost does not become a second Goal.
+  const goalAttempt = useRef<OneClickAttempt | null>(null);
+  /** Files cannot ride on a launch: they are uploaded to the new conversation and sent as its next message. */
+  const sendLaunchFiles = async (threadId: string, videos: PreparedVideo[]) => {
+    try {
+      const stored = await Promise.all(videos.map(video => api.uploadVideo(threadId, video.file)));
+      await api.startTurn(threadId, t('loopx.goal.attachedFiles'), [], { queue: true, videos: stored.map(video => video.id) });
+    } catch (e) { handleError(e, threadId); }
+  };
+  /**
+   * A Goal from the composer, created at once with the agent, permission and directory chosen there: the core
+   * reviews the words and the Goal is confirmed without another question. The pictures go with its first message.
+   */
+  const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void) => {
+    const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
+    try {
+      const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel, objective: text },
+        model: draftModel, effort: draftEffort, images,
+        retry: goalAttempt.current ?? undefined, onAttempt: attempt => { goalAttempt.current = attempt; } });
+      goalAttempt.current = null;
+      created(done.threadId); setDraftMain(false); setSelectedId(done.threadId); setView('thread'); goalsChanged();
+      if (videos.length) await sendLaunchFiles(done.threadId, videos);
+    } catch (e) {
+      if (e instanceof OneClickError) goalAttempt.current = e.attempt ?? null;
+      // A directory the core has not granted is chosen in the dialog: it opens for that, with the words and the attachments.
+      if (e instanceof LoopxError && e.code === 'workspace_not_granted') {
+        return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images, videos, onCreated: created, resolve, reject }));
+      }
+      throw e instanceof LoopxError && e.code === 'loopx_core_unavailable' ? new Error(t('loopx.goal.coreDown')) : e;
+    }
+  };
   const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
     setError(null);
     const id = selectedId;
     const created = (threadId: string) => onCreated?.(hostId ? `host:${hostId}:${threadId}` : threadId);
     try {
-      // A Goal main conversation always routes through Core preview + confirmation; never silently downgrade to ordinary chat.
+      // A Goal main conversation always goes through Core review + confirmation, never down to ordinary chat. The settings chosen
+      // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
+      // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
-        if (images.length || videos.length) throw new Error(t('loopx.goal.noMedia'));
-        return await new Promise<void>((resolve, reject) => setPendingGoal({ text, onCreated: created, resolve, reject }));
+        if (goalCap && !goalCap.available) {
+          return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
+        }
+        return await createGoalNow(text, images, videos, created);
       }
       await runOptimisticMainSend({
         api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
@@ -4433,10 +4469,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       )}
       {pendingGoal && (
         <GoalConfirm api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
-          model={draftModel} effort={draftEffort}
+          model={draftModel} effort={draftEffort} images={pendingGoal.images}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}
           onCreated={(threadId, scheduleError) => {
             pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged();
+            if (pendingGoal.videos?.length) void sendLaunchFiles(threadId, pendingGoal.videos);
             if (scheduleError) setErrorState({ text: t('loopx.goal.scheduleFailed', scheduleError), thread: threadId });
           }} />
       )}

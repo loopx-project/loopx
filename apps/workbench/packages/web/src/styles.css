@@ -1717,10 +1717,20 @@ html.list-open body {
 }
 
 .markdown a.file-link:focus-visible,
-.markdown a.thread-link:focus-visible {
+.markdown a.thread-link:focus-visible,
+.bubble a.file-link:focus-visible {
   outline: 2px solid var(--border-strong);
   outline-offset: 2px;
   border-radius: 3px;
+}
+
+/* A path in a person's own message is the same link in words that are not Markdown: underlined as in an answer. */
+.bubble a.file-link {
+  position: relative;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
 }
 
 .file-link-note {
