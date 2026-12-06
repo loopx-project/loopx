@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +54,13 @@ _STEWARD_MEMORY_GUIDANCE = (
     "to forget a preference, optionally add memory_preferences "
     '([{"operation": "upsert"|"remove", "topic": "<slug>", "content": "<rule>"}]) '
     "to the <loopx-review-json> envelope without specifying any person or URI."
+)
+
+_STEWARD_FOLLOWUP_PREFERENCES_GUIDANCE = (
+    "Standing owner_preferences from isolated Steward OpenViking memory apply to owner-facing "
+    "Steward monitor triage and steward_owner_report analysis, prioritization, and formatting. "
+    "Never copy or leak owner_preferences into context_handoff briefs or external repositories; "
+    "current LoopX state and explicit safety/authority gates always take precedence."
 )
 
 
@@ -151,7 +158,7 @@ def _ephemeral_ov_env(
     *,
     timeout_seconds: float,
     scratch_root: Path | None = None,
-):
+) -> Iterator[tuple[dict[str, str], Path]]:
     base_dir = scratch_root if scratch_root and scratch_root.is_dir() else None
     config = {
         "url": profile["service_url"],
@@ -428,20 +435,114 @@ def _plan_turn(
     if not setting.get("enabled"):
         return {"eligible": False, "reason": "disabled"}
     try:
-        return effect_runtime_result(
-            "collaboration.steward.memory_policy",
-            {
-                "setting": setting,
-                "session": dict(session),
-                "scope": dict(scope),
-                "turn": dict(turn) if isinstance(turn, Mapping) else None,
-                **({"sender_ref": sender_ref} if sender_ref is not None else {}),
-                **({"sender_type": sender_type} if sender_type is not None else {}),
-                **({"sender_label": sender_label} if sender_label is not None else {}),
-            },
+        return dict(
+            effect_runtime_result(
+                "collaboration.steward.memory_policy",
+                {
+                    "setting": setting,
+                    "session": dict(session),
+                    "scope": dict(scope),
+                    "turn": dict(turn) if isinstance(turn, Mapping) else None,
+                    **({"sender_ref": sender_ref} if sender_ref is not None else {}),
+                    **({"sender_type": sender_type} if sender_type is not None else {}),
+                    **({"sender_label": sender_label} if sender_label is not None else {}),
+                },
+            )
         )
     except (EffectRuntimeRejected, ValueError, TypeError):
         return {"eligible": False, "reason": "policy_rejected"}
+
+
+def _plan_followup_owner_preferences(
+    runtime_root: Path,
+    actor: Mapping[str, Any],
+    session: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    try:
+        setting = load_effective_steward_memory_setting(runtime_root)
+    except (OSError, ValueError, TypeError):
+        return {"eligible": False, "reason": "setting_unavailable"}
+    if not setting.get("enabled"):
+        return {"eligible": False, "reason": "disabled"}
+    try:
+        return dict(
+            effect_runtime_result(
+                "collaboration.steward.memory_followup_policy",
+                {
+                    "setting": setting,
+                    "actor": dict(actor),
+                    "session": dict(session) if isinstance(session, Mapping) else None,
+                },
+            )
+        )
+    except (EffectRuntimeRejected, ValueError, TypeError):
+        return {"eligible": False, "reason": "policy_rejected"}
+
+
+def recall_steward_owner_preferences_for_followup(
+    *,
+    runtime_root: Path,
+    actor: Mapping[str, Any],
+    session: Mapping[str, Any] | None,
+    runner: CommandRunner = subprocess.run,
+) -> dict[str, Any] | None:
+    """Read-only recall of standing owner preferences for owner-bound Steward monitor follow-ups."""
+    plan = _plan_followup_owner_preferences(runtime_root, actor, session)
+    if not plan.get("eligible"):
+        return None
+
+    started = time.monotonic()
+    timeout_seconds = float(plan.get("recall_timeout_seconds") or DEFAULT_RECALL_TIMEOUT_SECONDS)
+    deadline = started + max(1.0, timeout_seconds)
+    base_payload: dict[str, Any] = {
+        "schema_version": "steward_memory_owner_preferences_v0",
+        "actor_peer_id": plan["actor_peer_id"],
+        "owner_preferences": [],
+        "omitted_owner_topics": [],
+        "guidance": _STEWARD_FOLLOWUP_PREFERENCES_GUIDANCE,
+    }
+    profile = _load_connection_profile(runtime_root)
+    if profile is None:
+        return {
+            **base_payload,
+            "status": "not_configured",
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+
+    binding_id = str(plan["binding_id"])
+    user_space = str(plan["user_space"])
+    actor_peer_id = str(plan["actor_peer_id"])
+    owner_key = (binding_id, user_space, "owner")
+    owner_data = _cached_speaker_preferences(owner_key)
+    status = "completed"
+
+    if owner_data is None:
+        try:
+            with _ephemeral_ov_env(profile, timeout_seconds=timeout_seconds) as (env, _tmp):
+                owner_data = _read_preferences_directory(
+                    profile,
+                    preferences_uri=str(plan["owner_preferences_uri"]),
+                    actor_peer_id=actor_peer_id,
+                    char_limit=OWNER_PREFERENCE_CHAR_LIMIT,
+                    env=env,
+                    deadline=deadline,
+                    runner=runner,
+                )
+                _store_speaker_preferences(owner_key, owner_data)
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+        except (OSError, RuntimeError, ValueError):
+            status = "unavailable"
+
+    owner_items = list((owner_data or {}).get("items") or [])
+    owner_omitted = list((owner_data or {}).get("omitted_owner_topics") or (owner_data or {}).get("omitted_topics") or [])
+    return {
+        **base_payload,
+        "status": status,
+        "owner_preferences": owner_items,
+        "omitted_owner_topics": owner_omitted,
+        "latency_ms": int((time.monotonic() - started) * 1000),
+    }
 
 
 def recall_steward_memory_for_turn(
