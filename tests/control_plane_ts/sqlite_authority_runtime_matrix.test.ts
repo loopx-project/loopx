@@ -456,7 +456,7 @@ async function assertFailClosedRow(session: ChildSession, oracle: RawDriverOracl
     // The refusal names the observed embedded driver and the documented floor.
     assert.match(result.reason!, new RegExp(driverPair.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
       `${label}: ${name} reason names the observed driver pair`);
-    assert.match(result.reason!, /Node 22\.22\.3 or newer/, `${label}: ${name} reason names the floor`);
+    assert.ok(result.reason!.includes(`Node ${NODE_FLOOR.join(".")} or newer`), `${label}: ${name} reason names the floor`);
     assert.match(result.reason!, driverRequirement, `${label}: ${name} reason names the driver requirement`);
     // Never half-works: no success payload ever escapes the refused runtime.
     assert.ok(!("provider_revision" in result) && !("cursor" in result), `${label}: ${name} leaks no revision`);
