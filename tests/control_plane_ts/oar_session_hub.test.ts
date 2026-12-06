@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createConnection, createServer as createNetServer } from "node:net";
+import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1720,7 +1720,15 @@ test("scripted runtime is dynamically imported only when LOOPX_OAR_ALLOW_SCRIPTE
 });
 
 test("session_host_server enforces timing-safe token auth, scrubs host token env, and guards post-response stream frames", async t => {
-  const dir = await tempDir(t, "oar-host-server-");
+  const dir = await mkdtemp(path.join(tmpdir(), "oar-host-server-"));
+  let stopHost: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try {
+      await stopHost?.();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   const infoPath = path.join(dir, "host-info.json");
   const token = "loopx-test-host-token-9f8e7d6c5b4a";
   const serverPath = path.resolve(import.meta.dirname, "../../loopx/control_plane/oar/session_host_server.ts");
@@ -1746,9 +1754,24 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  t.after(() => {
-    if (child.exitCode === null) child.kill("SIGTERM");
-  });
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  let keepAliveSock: Socket | undefined;
+  stopHost = async () => {
+    keepAliveSock?.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    // The host still retires its locator and SQLite store after its last reply.
+    let forced = false;
+    const deadline = setTimeout(() => {
+      forced = true;
+      child.kill("SIGKILL");
+    }, 5_000);
+    try {
+      await closed;
+    } finally {
+      clearTimeout(deadline);
+    }
+    assert.equal(forced, false, "session_host_server did not exit during cleanup");
+  };
 
   // Wait for locator publication.
   let info: { host: string; port: number; token: string } | null = null;
@@ -1793,8 +1816,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   assert.equal((sameLenBad.error as { code?: string }).code, "unauthorized");
 
   // 2) Keep-alive socket running oar.prompt_stream receives no stray stream frames after terminal frame.
-  const keepAliveSock = createConnection({ host: info.host, port: info.port });
-  t.after(() => keepAliveSock.destroy());
+  keepAliveSock = createConnection({ host: info.host, port: info.port });
   keepAliveSock.setEncoding("utf8");
   const frames: Record<string, unknown>[] = [];
   let lineBuf = "";
