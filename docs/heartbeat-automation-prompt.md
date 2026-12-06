@@ -437,6 +437,10 @@ The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
 transcript cursor. At the next wake the loader checks the bounded native tool
 output following that cursor for the complete packet and matching body digest.
+After a workspace move, a fresh wake can establish presentation when the native
+root Turn records confirm its current workspace. A missing or conflicting
+Turn record keeps the full body. General context replay retains its own
+workspace checks.
 A wrapper that returns only the exit code leaves the next wake in full.
 A verified repeat carries the current scope, caller rules and admission commands.
 A changed body, unavailable evidence, session start, interruption or compaction

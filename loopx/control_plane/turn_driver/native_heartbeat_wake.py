@@ -6,11 +6,44 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 import uuid
 
 
 _WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
+_WAKE_PROOF_BYTES = 128 * 1024
+
+
+def observed_root_turn_workdir(
+    stream: BinaryIO, records_start: int, end: int, event: Mapping[str, object],
+) -> bool:
+    """Prove a moved workspace for this wake from Codex's root Turn records."""
+    from .codex_context_history_replay import _mapping_field, _records
+
+    turn, workdir = event.get("turn_id"), event.get("cwd")
+    if not isinstance(turn, str) or not turn or not isinstance(workdir, str) or not workdir:
+        return False
+    start = max(records_start, end - _WAKE_PROOF_BYTES)
+    if start > records_start:
+        stream.seek(start - 1)
+        if stream.read(1) != b"\n":
+            if not stream.readline(end - start).endswith(b"\n"):
+                return False
+            start = stream.tell()
+    root_started = matching_workdir = False
+    for _, record in _records(stream, start, end):
+        kind = record.get("type")
+        payload = _mapping_field(record, "payload")
+        if kind == "event_msg" and payload.get("type") == "task_started":
+            root_started = payload.get("turn_id") == payload.get("root_turn_id") == turn
+            matching_workdir = False
+        elif kind == "event_msg" and payload.get("type") in ("task_complete", "turn_aborted"):
+            root_started = matching_workdir = False
+        elif root_started and kind == "turn_context":
+            matching_workdir = (payload.get("turn_id") == payload.get("root_turn_id") == turn
+                                and payload.get("cwd") == workdir
+                                and payload.get("model") == event.get("model"))
+    return root_started and matching_workdir
 
 
 def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -19,7 +52,8 @@ def wake_output_anchor(event: Mapping[str, Any] | None) -> dict[str, Any] | None
     if not event or not event.get("turn_id"):
         return None
     try:
-        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, _):
+        with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                       allow_wake_workdir=True) as (facts, _):
             return {**facts, "turn_id": event["turn_id"]}
     except (AttributeError, ValueError, OSError, TypeError):
         return None
@@ -33,12 +67,13 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
     event = {**anchor, "transcript_path": anchor["path"],
              "session_id": state["session_id"], "cwd": state["cwd"]}
     offset = int(anchor["observed_bytes"])
-    eligible_sizes = range(offset, offset + 128 * 1024 + 1)
+    eligible_sizes = range(offset, offset + _WAKE_PROOF_BYTES + 1)
     # A path observation can reject an oversized tail. Only the verified
     # descriptor below can establish presentation, including after a size race.
     if Path(anchor["path"]).lstat().st_size not in eligible_sizes:
         return False
-    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS) as (facts, stream):
+    with _snapshot(event, additional_writer_versions=_WAKE_WRITER_VERSIONS,
+                   allow_wake_workdir=True, wake_scope_end=offset) as (facts, stream):
         if any(facts[key] != anchor[key] for key in ("device", "inode", "metadata_sha256")):
             return False
         size = int(facts["observed_bytes"])
