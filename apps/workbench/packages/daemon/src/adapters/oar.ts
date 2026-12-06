@@ -488,11 +488,14 @@ export class OarAdapter implements AgentAdapter {
     }
   }
 
+  get unsupportedVersion(): VersionUnsupportedInstallation | undefined {
+    const snapshot = this.lastSnapshot;
+    return snapshot?.kind === 'unsupported' && snapshot.code === 'version_unsupported' ? snapshot : undefined;
+  }
+
   async diagnose(): Promise<RuntimeDiagnostic> {
     const installed = await this.installation();
-    const snapshot = this.lastSnapshot;
-    const target: AvailableInstallation | VersionUnsupportedInstallation | null = installed
-      ?? (snapshot?.kind === 'unsupported' && snapshot.code === 'version_unsupported' ? snapshot : null);
+    const target = installed ?? this.unsupportedVersion;
     const protocol = installed?.via === 'bundled' ? 'OAR (SDK)' : 'OAR';
     let version: string | null = installed?.via === 'executable'
       ? installed.version ?? null

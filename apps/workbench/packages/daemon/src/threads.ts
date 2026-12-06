@@ -1361,8 +1361,14 @@ export class ThreadManager {
     entry.value = (async () => {
       const base = { agent, label: adapter.label, capabilities: adapter.capabilities };
       try {
-        if (!await adapter.available()) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
+        const available = await adapter.available();
+        const unsupportedVersion = available ? undefined : adapter.unsupportedVersion;
+        if (!available && unsupportedVersion === undefined) return { ...base, checkedAt: new Date().toISOString(), state: 'missing', message: '没有找到 CLI，请检查该实例的命令和 PATH。', version: null, protocol: null, models: [] };
         const runtime = await adapter.diagnose?.().catch(() => null);
+        if (unsupportedVersion !== undefined) return {
+          ...base, version: null, protocol: null, ...runtime, checkedAt: new Date().toISOString(),
+          state: 'unsupported', message: unsupportedVersion.reason, models: [],
+        };
         if (adapter.capabilities.modelCatalog === false) return {
           ...base, ...runtime, checkedAt: new Date().toISOString(), state: 'cli_only', models: [],
           message: 'CLI 可启动；原生接口不提供模型目录，沿用 CLI 默认设置。登录有效性以实际请求结果为准。',

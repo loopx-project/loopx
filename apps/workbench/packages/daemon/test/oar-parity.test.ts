@@ -577,6 +577,56 @@ test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly
   assert.equal(forked.agentSessionId, 'forked-whole-1');
 });
 
+test('HTTP diagnostics preserve an installed unsupported CLI and distinguish a missing one', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-version-'));
+  const runtime = scriptedRuntime({ id: 'grok', turn() {} });
+  const oldCli = {
+    kind: 'unsupported', code: 'version_unsupported', via: 'executable', command: 'grok',
+    reason: 'Grok CLI requires version 1.0.89 or later', installedVersion: '1.0.0', requiredVersion: '1.0.89',
+  } as const;
+  let checks = 0;
+  const adapter = new OarAdapter('grok', [], {}, async () => ({
+    ...runtime, installation: async () => oldCli,
+    checkUpdate: async target => {
+      assert.deepEqual(target, oldCli);
+      checks++;
+      return { kind: 'ok', installed: '1.0.0', latest: '1.0.95', updateAvailable: true, source: 'grok --check-update' };
+    },
+  }));
+  const missing = new OarAdapter('grok', [], {}, async () => ({
+    ...runtime, installation: async () => ({ kind: 'not_found' }),
+  }));
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map<string, AgentAdapter>([['old-grok', adapter], ['absent-grok', missing]]), [dir], new AttachmentStore(dir));
+  const server = createHttpServer({ manager, token: 'test-token', webDir: null, version: 'test' });
+  t.after(async () => {
+    server.close();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const readDiagnostic = async (agent: string) => {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/agents/${agent}/diagnostics`,
+      { headers: { Authorization: 'Bearer test-token' } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const old = await readDiagnostic('old-grok');
+  assert.equal(old.state, 'unsupported');
+  assert.equal(old.message, oldCli.reason);
+  assert.equal(old.version, oldCli.installedVersion);
+  assert.equal(old.protocol, 'OAR');
+  assert.equal(old.update?.latest, '1.0.95');
+  assert.deepEqual(old.models, []);
+  assert.equal(await adapter.available(), false);
+  assert.equal(checks, 1);
+  const absent = await readDiagnostic('absent-grok');
+  assert.equal(absent.state, 'missing');
+  assert.equal(absent.version, null);
+  assert.equal(absent.update, undefined);
+});
+
 test('OAR diagnose reports version, protocol, and read-only checkUpdate without ever invoking upgrade', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-oar-diag-'));
   const base = scriptedRuntime({ id: 'grok', turn() {} });

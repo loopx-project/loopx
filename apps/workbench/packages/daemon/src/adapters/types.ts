@@ -360,6 +360,8 @@ export interface StreamBridgeCapability {
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
+  /** A detected CLI version that cannot run can still be diagnosed for updates. */
+  readonly unsupportedVersion?: { readonly reason: string };
   /** Optional task capabilities exposed through LoopX's on-demand CLI. */
   readonly borrowedTools?: readonly import('./borrowed-tools.js').BorrowedTool[];
   readonly id: string;
