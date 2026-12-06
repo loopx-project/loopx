@@ -1117,7 +1117,8 @@ def test_dsh_chat_oar_tracks_active_slot_and_suppresses_interrupted_partial_text
                 "outcome": {"kind": "completed"},
             }
 
-        def abort(self, session_key: str) -> dict[str, object]:
+        def abort(self, session_key: str, *, expected_turn_id: str, timeout: float) -> dict[str, object]:
+            assert expected_turn_id == stream_calls[-1]["turn_id"] and timeout > 0
             aborted_keys.append(session_key)
             release.set()
             return {"outcome": {"kind": "accepted"}}

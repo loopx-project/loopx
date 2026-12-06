@@ -4,7 +4,7 @@ import { PreviewNotes } from './preview-notes.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
 import { PersonalBriefSchedule } from './personal-brief-schedule.js';
-import { changedFiles, mentionedFiles, checkMissingFiles, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
+import { changedFiles, mentionedFiles, checkMissingFiles, IMAGE_PATH, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
 import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
 import { LoopDiscovery } from './loop-discovery.js';
@@ -353,6 +353,9 @@ function isDirectory(path: string): boolean {
   }
 }
 
+/** A path a message names and what it is on this machine, for the page to link the ones that are there. */
+export interface AskedPath { path: string; kind: 'image' | 'file' | 'directory' | 'missing' | 'denied' }
+
 /**
  * Owns thread lifecycle: starts agent sessions, runs turns, persists every event,
  * fans events out to subscribers, and routes approval decisions back to agents.
@@ -450,7 +453,7 @@ export class ThreadManager {
     private readonly store: Store,
     private readonly adapters: Map<string, AgentAdapter>,
     workdirs: string[] | Workdirs,
-    private readonly attachments: AttachmentStore,
+    readonly attachments: AttachmentStore,
     /** What each instance is beyond its adapter: its adapter kind and linked account. */
     private readonly agentMeta: () => Array<{ id: string; adapter?: string; account?: string | null; hidden?: boolean; activeLogin?: { id: string } & LoginState }> = () => [],
   ) {
@@ -1824,6 +1827,44 @@ export class ThreadManager {
     return { roots: this.browseRoots(this.getThread(threadId)) };
   }
 
+  /** At most this many paths are asked about at once: a message's worth, and not a way to walk a disk. */
+  static readonly MAX_ASKED_PATHS = 50;
+
+  /**
+   * What the paths a message names are, for the page to link the ones that are there: a picture, a
+   * file, a folder, or missing. One that is there but not this thread's to read (see
+   * resolveReadableFile) is `denied`, so the page can tell it from a missing one.
+   */
+  threadPaths(threadId: string, rawPaths: unknown): { paths: AskedPath[] } {
+    if (!Array.isArray(rawPaths) || rawPaths.length > ThreadManager.MAX_ASKED_PATHS) throw new HttpError(400, `paths must be a list of at most ${ThreadManager.MAX_ASKED_PATHS}`);
+    const notFound = new HttpError(404, 'no such file in this thread');
+    const kind = (rawPath: string): AskedPath['kind'] => {
+      if (rawPath.length > 4096) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      let real: string;
+      try {
+        real = this.resolveReadableFile(threadId, rawPath, notFound).real;
+      } catch (error) {
+        if (error === notFound) return 'missing';
+        if (error instanceof HttpError && error.status === 403) return 'denied';
+        throw error;
+      }
+      let stat: ReturnType<typeof statSync>;
+      try {
+        stat = statSync(real);
+      } catch {
+        return 'missing'; // gone between the two looks
+      }
+      if (stat.isDirectory()) return 'directory';
+      if (!stat.isFile()) return 'missing';
+      return IMAGE_PATH.test(real) ? 'image' : 'file';
+    };
+    const paths = rawPaths.map(rawPath => {
+      if (typeof rawPath !== 'string' || !rawPath) throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      return { path: rawPath, kind: kind(rawPath) };
+    });
+    return { paths };
+  }
+
   /**
    * An image file the agent made or mentioned, for showing it in the thread. Only files the thread
    * may show (see resolveReadableFile), and only real images: one of the four bitmap formats, or an SVG.
@@ -2587,7 +2628,7 @@ export class ThreadManager {
 
   private static isUnknownUpstreamSessionError(err: unknown): 'definitive' | 'check_location' | false {
     if (!(err instanceof RpcError)) return false;
-    if (err.code === -32602 && /\b(?:unknown thread|session not found|no such thread)\b/i.test(err.message)) {
+    if ((err.code === -32602 || err.code === -32002) && /\b(?:unknown thread|session not found|no such thread|not found)\b/i.test(err.message)) {
       return 'definitive';
     }
     if (err.code === -32600 && /^invalid thread id:/i.test(err.message)) {

@@ -62,7 +62,7 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
     from types import SimpleNamespace
 
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
-    from loopx.file_lock import exclusive_file_lock
+    from loopx.file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
     from loopx.hosts import oar_client, oar_deadline
     from tests.test_loopx_turn_codex_cli import _request
 
@@ -76,9 +76,9 @@ def test_cold_bounded_codex_expires_while_waiting_for_daemon_startup_lock(tmp_pa
 
     def startup_lock(path, **kwargs):
         startup_limits.append(kwargs["timeout_seconds"])
-        return exclusive_file_lock(path, **kwargs)
+        return exclusive_cross_runtime_file_lock(path, **kwargs)
 
-    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_file_lock", startup_lock)
+    monkeypatch.setattr("loopx.hosts.oar_client.exclusive_cross_runtime_file_lock", startup_lock)
     request = _request()
     with exclusive_file_lock(runtime_dir / locator):
         with pytest.raises(BuiltInHostError) as timed_out:
@@ -294,6 +294,11 @@ sys.stdin.readline()
                 time.sleep(0.025)
             session = json.loads(ready.read_text())
             assert client.health()["pid"] == session["pid"]
+            # The real daemon must publish a natively private locator before
+            # either client can discover it, including a protected Windows DACL.
+            locators = list((tmp_path / "host").glob("oar-host-*.json"))
+            assert len(locators) == 1
+            oar_client.require_private_path(locators[0])
             first.communicate(input=b"exit\n", timeout=10)
             assert first.returncode == 0
             reply = client.prompt({"session_key": session["key"], "input": "Continue after launcher exit."})
@@ -704,7 +709,16 @@ def test_oar_source_fingerprint_tracks_shared_control_plane_and_lockfile(
     assert fp3 != fp2
 
     contract_file.write_text('{"phases":["host_execute","validation"]}', encoding="utf-8")
-    assert oar_client._source_fingerprint() != fp3
+    fp4 = oar_client._source_fingerprint()
+    assert fp4 != fp3
+
+    helper = fake_root / "loopx" / "control_plane" / "runtime" / "private_permissions.py"
+    helper.parent.mkdir()
+    helper.write_text("pass\n", encoding="utf-8")
+    fp5 = oar_client._source_fingerprint()
+    assert fp5 != fp4
+    helper.write_text("# changed ACL contract\n", encoding="utf-8")
+    assert oar_client._source_fingerprint() != fp5
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shutdown signals")

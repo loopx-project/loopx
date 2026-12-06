@@ -71,6 +71,23 @@ test('restrictive permissions are refused before a permissive OAR session opens'
   assert.equal(calls, 0);
 });
 
+test('an immediate standalone stop skips the pending prompt and permits the next turn', async t => {
+  const seen: string[] = [];
+  const runtime = scriptedRuntime({ turn(turn) {
+    seen.push(turn.input);
+    turn.say('done');
+  } });
+  const adapter = new OarAdapter('grok', [], {}, async () => runtime);
+  const session = await adapter.start({ cwd: '/tmp', permissionMode: 'full_access' });
+  t.after(() => session.close());
+  const pending = session.prompt({ text: 'stop before sending', images: [] }, hooks([]));
+  await session.cancel();
+  assert.equal((await pending).stopReason, 'cancelled');
+  assert.deepEqual(seen, []);
+  assert.equal((await session.prompt({ text: 'next', images: [] }, hooks([]))).stopReason, 'end_turn');
+  assert.deepEqual(seen, ['next']);
+});
+
 test('cancellation waits for the native OAR turn to end, then permits a new turn', async () => {
   let entered!: () => void;
   const began = new Promise<void>(resolve => { entered = resolve; });

@@ -55,9 +55,11 @@ export function createOarTurnProjector(hooks: TurnHooks, rootSessionId: string):
   };
 }
 
+class CancelledBeforeDispatch extends Error {}
+
 /** Shared active-turn, event-projection, and close/eviction lifecycle for standalone and Core-bridged OAR sessions. */
 export class OarSessionDriver {
-  private activeTurn?: OarTurnProjector;
+  private activeTurn?: { phase: 'pending' | 'sent' | 'cancelled' };
   private closing?: Promise<void>;
   private closed = false;
   private readonly closeListeners = new Set<() => void>();
@@ -99,14 +101,16 @@ export class OarSessionDriver {
     this.notifyClosed();
   }
 
-  projectActiveEvent(value: unknown): void {
-    this.activeTurn?.project(value);
+  cancelBeforeDispatch(): boolean {
+    if (!this.activeTurn || this.activeTurn.phase === 'sent') return false;
+    this.activeTurn.phase = 'cancelled';
+    return true;
   }
 
   async runTurn(
     input: TurnInput,
     hooks: TurnHooks,
-    dispatch: (images: ReturnType<typeof oarImages>, projector: OarTurnProjector) => Promise<OarPromptResult>,
+    dispatch: (images: ReturnType<typeof oarImages>, projector: OarTurnProjector, beforeSend: () => void) => Promise<OarPromptResult>,
     opts: { allowWhenExternallyClosed?: boolean } = {},
   ): Promise<TurnResult> {
     const unavailable = opts.allowWhenExternallyClosed
@@ -117,15 +121,24 @@ export class OarSessionDriver {
     }
     const images = oarImages(input);
     const projector = createOarTurnProjector(hooks, this.rootSessionId);
-    this.activeTurn = projector;
+    const turn: NonNullable<typeof this.activeTurn> = { phase: 'pending' };
+    this.activeTurn = turn;
+    const beforeSend = () => {
+      if (turn.phase === 'cancelled' || this.activeTurn !== turn) throw new CancelledBeforeDispatch();
+      turn.phase = 'sent';
+    };
     try {
-      return oarTurnResult(await dispatch(images, projector));
+      return oarTurnResult(await dispatch(images, projector, beforeSend));
+    } catch (error) {
+      if (error instanceof CancelledBeforeDispatch) return { stopReason: 'cancelled' };
+      throw error;
     } finally {
       this.activeTurn = undefined;
     }
   }
 
   closeOnce(performClose: () => Promise<void>): Promise<void> {
+    this.cancelBeforeDispatch();
     return this.closing ??= (async () => {
       try {
         await performClose();

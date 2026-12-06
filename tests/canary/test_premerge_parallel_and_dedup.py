@@ -723,3 +723,86 @@ def test_premerge_parallel_and_serial_preserve_tracked_write_block_alongside_inh
         assert risk_run["advisory_failure_count"] == 1
         assert payload["validation_summary"]["runs"]["risk_profile_run"]["advisory_failure_count"] == 1
         assert payload["validation_summary"]["advisory_failure_count"] == 2
+
+
+def test_control_plane_integrated_canary_smoke_is_classified_serial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reason = runner._serial_smoke_reason(
+        {"command": "python3 examples/control_plane/control-plane-integrated-canary-smoke.py"}
+    )
+    assert "60s" in reason
+    assert "contention" in reason
+
+    repo = tmp_path / "repo"
+    (repo / "examples" / "control_plane").mkdir(parents=True)
+    (repo / "examples" / "canary").mkdir(parents=True)
+    (repo / "examples" / "control_plane" / "control-plane-integrated-canary-smoke.py").write_text(
+        "print('ok')\n", encoding="utf-8"
+    )
+    (repo / "examples" / "canary" / "fast-parallel-a-smoke.py").write_text(
+        "print('ok')\n", encoding="utf-8"
+    )
+    (repo / "examples" / "canary" / "fast-parallel-b-smoke.py").write_text(
+        "print('ok')\n", encoding="utf-8"
+    )
+
+    execution_order: list[str] = []
+
+    def fake_run_check(
+        check: dict[str, Any],
+        *,
+        timeout_seconds: float,
+        check_index: int | None = None,
+        check_count: int | None = None,
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
+        normalized = runner.normalize_canary_command(
+            str(check.get("command") or ""), repo_root=repo_root
+        )
+        script = str(normalized.get("script") or "")
+        execution_order.append(script)
+        return {
+            **check,
+            "normalized": normalized,
+            "ok": True,
+            "status": "passed",
+            "returncode": 0,
+            "duration_seconds": 0.01,
+            "check_index": check_index,
+            "check_count": check_count,
+            "timeout_seconds": timeout_seconds,
+        }
+
+    monkeypatch.setattr(runner, "_tracked_change_paths", lambda **_kwargs: (True, [], ""))
+    monkeypatch.setattr(runner, "_run_check", fake_run_check)
+
+    suite_run = build_canary_smoke_suite_run(
+        suite="full-public",
+        repo_root=repo,
+        scripts=[
+            "control_plane/control-plane-integrated-canary-smoke.py",
+            "canary/fast-parallel-a-smoke.py",
+            "canary/fast-parallel-b-smoke.py",
+        ],
+        execute=True,
+        parallel_jobs=4,
+    )
+
+    assert suite_run["ok"] is True
+    assert suite_run["serial_check_count"] == 1
+    assert suite_run["effective_parallel_jobs"] == 2
+    assert execution_order[-1] == "examples/control_plane/control-plane-integrated-canary-smoke.py"
+    assert set(execution_order[:2]) == {
+        "examples/canary/fast-parallel-a-smoke.py",
+        "examples/canary/fast-parallel-b-smoke.py",
+    }
+    serial_result = next(
+        item
+        for item in suite_run["selected_checks"]
+        if item["normalized"]["script"]
+        == "examples/control_plane/control-plane-integrated-canary-smoke.py"
+    )
+    assert serial_result["serial_execution_required"] is True
+    assert serial_result["serial_execution_reason"] == reason

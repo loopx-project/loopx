@@ -634,6 +634,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.chat_mode", lazyHandler(() => import("./collaboration/chat_mode.ts"), ({planChatMode}) => planChatMode)],
     ["collaboration.goal_draft", lazyHandler(() => import("./collaboration/goal_draft.ts"), ({admitGoalDraft}) => (params) => ({draft: admitGoalDraft(params)}))],
     ["collaboration.conversation.trigger", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({resolveConversationTrigger}) => resolveConversationTrigger)],
+    ["collaboration.conversation.bot_loop_guard", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({evaluateConversationBotLoopGuard}) => evaluateConversationBotLoopGuard)],
     ["collaboration.conversation.scope", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({resolveConversationScope}) => resolveConversationScope)],
     ["collaboration.project.context", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveProjectConversation}) => resolveProjectConversation)],
     ["collaboration.project.recipient", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveOriginalConversationRecipient}) => resolveOriginalConversationRecipient)],

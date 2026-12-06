@@ -561,6 +561,7 @@ import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
+import type { PathKind } from './path-presence';
 
 /** Where threads may work: the project roots, and whether one can start outside any project. */
 export interface FolderEntry {
@@ -2393,6 +2394,12 @@ export class Api {
   /** A text file in the thread's directory. A binary one comes back with `text: null`. */
   threadText(threadId: string, path: string): Promise<TextFile> {
     return this.request('GET', `/api/threads/${threadId}/text?path=${encodeURIComponent(path)}`);
+  }
+
+  /** What the paths a message names are on this machine: a picture, a file, a folder, missing, or one the thread may not read. */
+  threadPaths(threadId: string, paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', `/api/threads/${threadId}/paths`, { paths });
+    return answer.then(res => res.paths);
   }
 
   /** Starts writing mode, or moves it to another stage. */

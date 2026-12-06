@@ -34,9 +34,17 @@ import type {
 import { EFFORT_LEVELS, sessionEnvironment } from './types.js';
 import { agentLoginRequired, type RuntimeDiagnostic, type RuntimeUpdateDiagnostic } from './diagnostics.js';
 import { observeNativeOarSession } from './oar-status.js';
-import { coreOarBridge, openCoreOarSession } from './oar-core.js';
+import {
+  CoreOarHostBackend,
+  coreOarHostConfig,
+  sharedCoreOarHostClient,
+  type OarManagedSession,
+  type OarOpenSessionRequest,
+  type OarSessionBackend,
+} from './oar-core.js';
 import { assertOarAbortConfirmed, OarSessionDriver, type OarPromptResult } from './oar-events.js';
 export { projectOarEvent } from './oar-events.js';
+export type { OarManagedSession, OarOpenSessionRequest, OarSessionBackend } from './oar-core.js';
 
 const MINIMUM_OAR_NODE_VERSION = [24, 21, 0] as const;
 
@@ -293,11 +301,27 @@ export class OarAdapter implements AgentAdapter {
   private probe?: { at: number; value: Promise<AvailableInstallation | null> };
   private lastSnapshot: InstallationSnapshot | null = null;
 
-  constructor(readonly id: OarAgentId, private readonly command: string[] = [], private readonly env: Record<string, string> = {},
-    private readonly runtimeLoader: (id: OarAgentId) => Promise<Runtime> = loadRuntime) {
+  constructor(
+    readonly id: OarAgentId,
+    private readonly command: string[] = [],
+    private readonly env: Record<string, string> = {},
+    private readonly runtimeLoader: (id: OarAgentId) => Promise<Runtime> = loadRuntime,
+    private readonly customBackend?: OarSessionBackend,
+  ) {
     const meta = OAR_AGENTS.find(agent => agent.adapter === id)!;
     this.label = meta.label;
     this.installGuide = meta.installGuide;
+  }
+
+  private resolveSessionBackend(installed: AvailableInstallation): OarSessionBackend {
+    if (this.customBackend) return this.customBackend;
+    if (this.runtimeLoader === loadRuntime) {
+      const config = coreOarHostConfig();
+      if (config) {
+        return new CoreOarHostBackend(sharedCoreOarHostClient(config));
+      }
+    }
+    return new LocalOarBackend(() => this.engine(), installed);
   }
 
   private engine(): Promise<Runtime> {
@@ -451,30 +475,16 @@ export class OarAdapter implements AgentAdapter {
     const runtime = await this.engine();
     const refused = installedSessionCapabilities(runtime, installed).refusedSessionOptions?.fork;
     if (refused) throw new Error(refused);
-    const options = {
-      cwd,
-      resume: agentSessionId,
-      fork: {},
-      env: this.environment(),
-      ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
-    };
-    const managed = this.openManagedSession(installed, options);
-    if (managed) {
-      const copy = await managed;
-      try {
-        return copy.agentSessionId; // The bridge checked that Core returned a new identity.
-      } finally {
-        await copy.close();
-      }
-    }
-    const native = await runtime.session(installed, options);
+    const copy = await this.openSession(installed, {
+      cwd, resume: agentSessionId, fork: {}, env: this.environment(),
+    });
     try {
-      if (typeof native.id !== 'string' || !native.id || native.id === agentSessionId) {
+      if (!copy.agentSessionId || copy.agentSessionId === agentSessionId) {
         throw new Error(`${this.label} did not return a new session id for the fork.`);
       }
-      return native.id;
+      return copy.agentSessionId;
     } finally {
-      await native.dispose();
+      await copy.close();
     }
   }
 
@@ -557,24 +567,11 @@ export class OarAdapter implements AgentAdapter {
     if (opts.speed) throw new Error('OAR service tiers are not exposed by this adapter.');
     const installed = await this.installation();
     if (!installed) throw new Error(this.unavailableReason ?? `${this.label} is not installed.`);
-    const options = {
+    const session = await this.openSession(installed, {
       cwd: opts.cwd, resume: opts.resumeId, model: opts.model, effort: opts.effort,
-      env: this.environment(opts.coordinationEnv),
-      ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
-      retainedBytes: 8 * 1024 * 1024,
-    };
-    const owned = this.openManagedSession(installed, options);
-    let session: AgentSession & { readonly agentSessionId: string };
-    if (owned) {
-      const managed = await owned;
-      this.capabilities.images = managed.images;
-      session = managed;
-    } else {
-      const runtime = await this.engine();
-      const native = await runtime.session(installed, options);
-      this.capabilities.images = native.capabilities.images;
-      session = new OarSession(native);
-    }
+      env: this.environment(opts.coordinationEnv), retainedBytes: 8 * 1024 * 1024,
+    });
+    this.capabilities.images = session.images;
     try {
       opts.onSessionId?.(session.agentSessionId);
       return session;
@@ -585,18 +582,44 @@ export class OarAdapter implements AgentAdapter {
     }
   }
 
-  private openManagedSession(installed: AvailableInstallation, options: SessionOptions) {
-    const bridge = coreOarBridge();
-    if (!bridge) return undefined;
-    return openCoreOarSession(bridge, {
+  private openSession(
+    installed: AvailableInstallation,
+    options: Pick<OarOpenSessionRequest, 'cwd' | 'resume' | 'fork' | 'model' | 'effort' | 'env' | 'retainedBytes'>,
+  ): Promise<OarManagedSession> {
+    return this.resolveSessionBackend(installed).openSession({
       ...options, runtimeId: this.id, permissionMode: 'unrestricted_explicit',
+      ...(this.command.length > 1 ? { launchArgs: this.command.slice(1) } : {}),
       ...(installed.via === 'executable' ? { executablePath: installed.command } : {}),
       ...(this.id === 'cursor' ? { cursorSdkModule: import.meta.resolve('@cursor/sdk') } : {}),
     });
   }
 }
 
-class OarSession implements AgentSession {
+export class LocalOarBackend implements OarSessionBackend {
+  readonly owner = 'standalone' as const;
+
+  constructor(
+    private readonly loadEngine: () => Promise<Runtime>,
+    private readonly installed: AvailableInstallation,
+  ) {}
+
+  async openSession(params: OarOpenSessionRequest): Promise<OarManagedSession> {
+    const runtime = await this.loadEngine();
+    const native = await runtime.session(this.installed, {
+      cwd: params.cwd,
+      resume: params.resume,
+      fork: params.fork,
+      model: params.model,
+      effort: params.effort,
+      env: params.env,
+      ...(params.launchArgs?.length ? { launchArgs: [...params.launchArgs] } : {}),
+      retainedBytes: params.retainedBytes,
+    });
+    return new OarSession(native);
+  }
+}
+
+class OarSession implements OarManagedSession {
   private readonly driver: OarSessionDriver;
   private readonly unwatchLifecycle?: () => void;
   private exited = false;
@@ -619,6 +642,7 @@ class OarSession implements AgentSession {
   }
 
   get agentSessionId() { return this.session.id; }
+  get images() { return this.session.capabilities.images; }
   get isClosed() { return this.driver.isClosed; }
 
   onClosed(listener: () => void): () => void {
@@ -631,13 +655,14 @@ class OarSession implements AgentSession {
   }
 
   prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
-    return this.driver.runTurn(input, hooks, async (images, projector) => {
+    return this.driver.runTurn(input, hooks, async (images, projector, beforeSend) => {
       const { promptAndWait } = await import('@botiverse/oar/observe');
       const unsubscribe = this.session.events(
         event => projector.project(event),
         { cursor: { sessionId: this.session.id, afterSeq: this.session.records().at(-1)?.seq ?? -1 } },
       );
       try {
+        beforeSend();
         return await promptAndWait(this.session, input.text, { images }) as OarPromptResult;
       } finally {
         unsubscribe();
@@ -646,7 +671,7 @@ class OarSession implements AgentSession {
   }
 
   async cancel() {
-    assertOarAbortConfirmed(await this.session.abort());
+    if (!this.driver.cancelBeforeDispatch()) assertOarAbortConfirmed(await this.session.abort());
   }
 
   close(): Promise<void> {

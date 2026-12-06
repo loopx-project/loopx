@@ -18,7 +18,7 @@ const git = (cwd, ...args) => {
   return r.stdout.trim();
 };
 
-function fixture(t) {
+function fixture(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-install-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, 'home');
@@ -29,6 +29,8 @@ function fixture(t) {
   copyFileSync(join(fakes, 'restart.sh'), join(source, 'apps/workbench/scripts/restart.sh'));
   writeFileSync(join(source, 'apps/workbench/package.json'), '{}');
   writeFileSync(join(source, 'apps/workbench/revision.txt'), 'first');
+  mkdirSync(join(source, 'loopx/control_plane/presentation'), { recursive: true });
+  writeFileSync(join(source, 'loopx/control_plane/presentation/explore_history.ts'), 'export {};');
   mkdirSync(join(source, 'unrelated'));
   writeFileSync(join(source, 'unrelated/keep.txt'), 'not part of Workbench');
   git(source, 'init', '-q', '-b', 'main');
@@ -37,6 +39,7 @@ function fixture(t) {
   const env = {
     PATH: `${fakes}:${process.env.PATH}`, HOME: home, USER: process.env.USER ?? 'user', SHELL: '/bin/bash',
     LOOCHAT_REPO: `file://${source}`, LOOCHAT_FAKE_STATE: state, LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:18792',
+    ...overrides,
   };
   const run = (...args) => spawnSync('bash', [join(repo, 'install.sh'), ...args], { env, encoding: 'utf8' });
   const read = (name) => existsSync(join(state, name)) ? readFileSync(join(state, name), 'utf8') : '';
@@ -62,8 +65,9 @@ test('a first install builds, writes the settings, starts the service and prints
     const env = readFileSync(paths.env, 'utf8');
     assert.match(token(paths.env), /^[0-9a-f]{48}$/);
     assert.match(env, new RegExp(`^LOOCHAT_DATA_DIR=${home}/.local/state/loochat/data$`, 'm'));
-    assert.match(env, new RegExp(`^LOOCHAT_WORKDIRS=${home}$`, 'm'));
-    assert.deepEqual(read('npm.log').trim().split('\n'), ['install --no-audit --no-fund', 'run build']);
+    assert.ok(env.split('\n').includes(`LOOCHAT_WORKDIRS=${join(paths.data, 'projects')}`));
+    assert.ok(existsSync(join(paths.data, 'projects')));
+    assert.deepEqual(read('npm.log').trim().split('\n'), ['install --no-save --no-audit --no-fund', 'run build']);
     assert.match(readFileSync(paths.unit, 'utf8'), new RegExp(`^WorkingDirectory=${paths.app}$`, 'm'));
     assert.match(read('systemctl.log'), /restart loochat/);
     assert.match(r.stdout, /LooChat is running: http:\/\/127\.0\.0\.1:8787\//);
@@ -73,7 +77,7 @@ test('a first install builds, writes the settings, starts the service and prints
     assert.ok(r.stdout.includes(`Installed Workbench revision: ${revision}`));
     assert.ok(r.stdout.includes(`Workbench directory: ${paths.app}`));
     assert.equal(git(paths.checkout, 'rev-parse', 'HEAD'), revision);
-    assert.equal(git(paths.checkout, 'sparse-checkout', 'list'), 'apps/workbench');
+    assert.ok(existsSync(join(paths.checkout, 'loopx/control_plane/presentation/explore_history.ts')));
     assert.equal(existsSync(join(paths.app, 'packages/daemon/dist')), true);
     assert.equal(existsSync(join(paths.checkout, 'packages/daemon/dist')), false);
     assert.equal(existsSync(join(paths.checkout, 'unrelated')), false);
@@ -95,6 +99,10 @@ test('running it again updates in place: same token, and the restart waits for i
   const { run, read, state, paths } = fixture(t);
   assert.equal(run().status, 0);
   const first = token(paths.env);
+  // Earlier installers checked out only the app. Rerunning must restore its shared build source.
+  git(paths.checkout, 'sparse-checkout', 'set', 'apps/workbench');
+  const shared = join(paths.checkout, 'loopx/control_plane/presentation/explore_history.ts');
+  assert.equal(existsSync(shared), false);
   const settings = readFileSync(paths.env, 'utf8');
   mkdirSync(paths.data, { recursive: true });
   const data = join(paths.data, 'saved-thread.json');
@@ -102,6 +110,7 @@ test('running it again updates in place: same token, and the restart waits for i
   const r = run();
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(token(paths.env), first);
+  assert.equal(existsSync(shared), true);
   assert.equal(readFileSync(paths.env, 'utf8'), settings);
   assert.equal(readFileSync(data, 'utf8'), '{"text":"keep this thread"}');
   assert.match(r.stdout, /Already there; kept as it is/);
@@ -110,6 +119,14 @@ test('running it again updates in place: same token, and the restart waits for i
   const failed = run();
   assert.notEqual(failed.status, 0, failed.stdout + failed.stderr);
   assert.doesNotMatch(failed.stdout, /LooChat is running:|To start LooChat:/);
+});
+
+test('fresh install honors explicitly selected workspaces', (t) => {
+  const { run, paths } = fixture(t, { LOOCHAT_WORKDIRS: '/projects/one,/projects/two' });
+  const result = run('--no-service');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(readFileSync(paths.env, 'utf8').split('\n').includes('LOOCHAT_WORKDIRS=/projects/one,/projects/two'));
+  assert.equal(existsSync(join(paths.data, 'projects')), false);
 });
 
 test('setup preserves current and historical tokens without appending a second current key', t => {

@@ -8,6 +8,7 @@ import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
+import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
 import { coreUrl } from './proxy.js';
@@ -384,7 +385,7 @@ export class LoopxService implements LoopxHooks {
       manager.announceLoopx(thread.id);
       // A handover would move the conversation to another agent and leave the Goal's boundary behind.
       manager.autoHandover.setOverride(thread.id, false);
-      return { ...(await this.dispatch(thread.id, text)), goalId, adapter: adapter.id };
+      return { ...(await this.dispatch(thread.id, text, Array.isArray(input.images) ? input.images : [])), goalId, adapter: adapter.id };
     } catch (err) { return this.fail(err); }
   }
 
@@ -396,7 +397,7 @@ export class LoopxService implements LoopxHooks {
    * answer says so; the conversation shows the interrupted turn, where it can be sent again by hand.
    * A turn still open is in flight and left alone; one that ended before prompt_sent is sent again.
    */
-  private async dispatch(threadId: string, text: string) {
+  private async dispatch(threadId: string, text: string, images: unknown[] = []) {
     const events = this.manager!.listEvents(threadId, 0);
     const turns = events.filter((e) => e.type === 'turn.started').map((e) => e.turnId);
     const of = (turnId: string | null) => events.filter((e) => e.turnId === turnId);
@@ -413,8 +414,25 @@ export class LoopxService implements LoopxHooks {
       if (!ended) return { threadId, turnId: last };
       if (of(last).some((e) => e.type === 'turn.phase' && e.data?.phase === 'prompt_sent')) return { threadId, turnId: last, delivery: 'uncertain' as const };
     }
-    const started = await this.manager!.startTurn(threadId, { text, fromUser: true } as never);
+    const first = images.length ? await this.withPictures(threadId, text, images) : { text, images };
+    const started = await this.manager!.startTurn(threadId, { text: first.text, images: first.images, fromUser: true } as never);
     return { threadId, turnId: 'turnId' in started ? started.turnId : null };
+  }
+
+  /**
+   * The pictures a launch carries, for its first message. An agent that reads them gets them as pictures.
+   * One that cannot still gets its Goal: they are stored with the conversation and named in the text instead,
+   * for its tools to open.
+   */
+  private async withPictures(threadId: string, text: string, images: unknown[]): Promise<{ text: string; images: unknown[] }> {
+    const manager = this.manager!;
+    const thread = manager.getThread(threadId);
+    const reads = await manager.checkImages(thread.agent, thread.model, images).then(() => true, (error: unknown) => {
+      if (error instanceof HttpError) return false;
+      throw error;
+    });
+    if (reads) return { text, images };
+    return { text: text + imagePathNote(manager.attachments.save(threadId, images).images), images: [] };
   }
 
   /**

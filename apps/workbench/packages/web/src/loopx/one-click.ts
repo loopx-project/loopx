@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from './discovery';
 import { goalDraftInput, type GoalDraftResult } from './goal-draft';
 import { createConfirmedGoal } from './goal-creation';
-import { LoopxError, previewGoal, type GoalPermission, type LaunchInput } from './launch';
+import { LoopxError, previewGoal, type ApplyInput, type GoalPermission, type LaunchImage, type LaunchInput } from './launch';
 import { boundedSchedule, cadenceLabel } from './starter-templates';
 
 export type OneClickRow = Pick<LoopDiscoveryCandidate, 'id' | 'title' | 'objective' | 'completion' | 'boundary' | 'schedule' | 'cwd'> & { category?: LoopDiscoveryCandidate['category']; evidence?: string };
@@ -76,9 +76,12 @@ export async function createLoopOneClick(input: {
   const draft = goalDraftInput(input.source.row, input.source.cwd, input.source.template);
   if (!draft.cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
   // The attempt belongs to the agent, permission and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
-  let attempt = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === draft.cwd ? input.retry : undefined;
-  if (attempt) input.onPhase?.('creating');
-  else {
+  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === draft.cwd ? input.retry : undefined;
+  let reviewed: Pick<OneClickAttempt, 'launch' | 'schedule' | 'generatedBy'>;
+  if (retry) {
+    reviewed = retry;
+    input.onPhase?.('creating');
+  } else {
     // The static draft is the floor: it is created as it was whenever the model cannot help, and it is bounded here too.
     const concrete = (schedule: Pick<LoopSuggestedSchedule, 'cron' | 'prompt' | 'maxRuns' | 'endAt'>) => {
       const bounded = boundedSchedule({ ...schedule, maxRuns: schedule.maxRuns ?? null, endAt: schedule.endAt ?? null })!;
@@ -91,31 +94,85 @@ export async function createLoopOneClick(input: {
       if (usable(result)) generated = { ...result, schedule: concrete(result.schedule) };
     } catch { /* the static draft is created as it was */ }
     input.onPhase?.('creating');
-    const launch: LaunchInput = { agent: input.agent, cwd: draft.cwd, permission: input.permission,
-      objective: generated.objective, title: generated.title, completion: generated.completion, boundary: generated.boundary };
-    const preview = await previewGoal(input.token, launch, input.signal);
-    attempt = { launch, proposalId: preview.proposalId, title: preview.title, schedule: input.source.row.schedule ? generated.schedule : null, generatedBy: generated.generatedBy };
+    reviewed = {
+      launch: { agent: input.agent, cwd: draft.cwd, permission: input.permission,
+        objective: generated.objective, title: generated.title, completion: generated.completion, boundary: generated.boundary },
+      schedule: input.source.row.schedule ? generated.schedule : null, generatedBy: generated.generatedBy,
+    };
   }
-  let done: Awaited<ReturnType<typeof createConfirmedGoal>>;
+  const { attempt, done } = await confirmGoal({ api: input.api, token: input.token, ...reviewed,
+    apply: { agent: input.agent, permission: input.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
+    retry, signal: input.signal });
+  return { threadId: done.threadId, goalId: done.goalId, title: attempt.title,
+    cadence: done.schedule ? cadenceLabel(done.schedule) : attempt.schedule ? cadenceLabel(attempt.schedule) : null,
+    generatedBy: attempt.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
+}
+
+/**
+ * Confirms a Goal: the proposal an earlier click left, else a fresh review of `launch`. A proposal is
+ * confirmed at most once, so a reply the browser lost does not become a second Goal. A refusal ends the
+ * attempt (nothing is left to continue); a confirmation that could not be completed keeps the proposal for
+ * the next click.
+ */
+export async function confirmGoal(input: {
+  api: Pick<Api, 'thread' | 'createSchedule' | 'updateSchedule'>;
+  token: string | undefined;
+  launch: LaunchInput;
+  apply: Omit<ApplyInput, 'proposalId'>;
+  schedule: LoopSuggestedSchedule | null;
+  /** What wrote the texts, for the notice after a starter's creation; rules when left out. */
+  generatedBy?: OneClickAttempt['generatedBy'];
+  /** The attempt an earlier click left: its proposal is confirmed, nothing is reviewed again. */
+  retry?: OneClickAttempt;
+  signal?: AbortSignal;
+  /** The proposal as soon as the core reviewed it, so a failure that follows leaves it for the next click. */
+  onAttempt?: (attempt: OneClickAttempt) => void;
+}): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof createConfirmedGoal>> }> {
+  let attempt = input.retry;
+  if (!attempt) {
+    const preview = await previewGoal(input.token, input.launch, input.signal);
+    attempt = { launch: input.launch, proposalId: preview.proposalId, title: preview.title, schedule: input.schedule, generatedBy: input.generatedBy ?? 'rules' };
+  }
+  input.onAttempt?.(attempt);
   for (let reviewed = 0; ; reviewed++) {
     try {
-      done = await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
-        apply: { proposalId: attempt.proposalId, agent: input.agent, permission: input.permission,
-          ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
-        schedule: attempt.schedule });
-      break;
+      return { attempt, done: await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
+        apply: { ...input.apply, proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
     } catch (error) {
       // The daemon no longer knows the proposal (it restarted, or this is another daemon): the same content is reviewed once more, and that confirmed.
       if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
       try {
-        const preview = await previewGoal(input.token, attempt.launch, input.signal);
+        const preview = await previewGoal(input.token, input.launch, input.signal);
         attempt = { ...attempt, proposalId: preview.proposalId, title: preview.title };
+        input.onAttempt?.(attempt);
       } catch (error) { throw unconfirmed(error); }
     }
   }
-  return { threadId: done.threadId, goalId: done.goalId, title: attempt.title,
-    cadence: done.schedule ? cadenceLabel(done.schedule) : attempt.schedule ? cadenceLabel(attempt.schedule) : null,
-    generatedBy: attempt.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
+}
+
+/**
+ * A Goal from what the person wrote in the composer, created at once with the agent, permission and
+ * directory chosen there, without another question. The pictures attached go with its first message.
+ * A failed send's proposal is continued only for the same words and settings; an edit starts anew.
+ */
+export async function createGoalFromComposer(input: {
+  api: Pick<Api, 'thread' | 'createSchedule' | 'updateSchedule'>;
+  token: string | undefined;
+  launch: LaunchInput;
+  model?: string | null;
+  effort?: string | null;
+  /** Pictures attached in the composer, for the Goal's first message. */
+  images?: LaunchImage[];
+  retry?: OneClickAttempt;
+  signal?: AbortSignal;
+  onAttempt?: (attempt: OneClickAttempt) => void;
+}): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof createConfirmedGoal>> }> {
+  const { launch } = input;
+  const retry = input.retry?.launch.agent === launch.agent && input.retry.launch.permission === launch.permission
+    && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
+  return confirmGoal({ api: input.api, token: input.token, launch, schedule: null, retry, signal: input.signal, onAttempt: input.onAttempt,
+    apply: { agent: launch.agent, permission: launch.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
+      ...(input.images?.length ? { images: input.images } : {}) } });
 }
 
 /**

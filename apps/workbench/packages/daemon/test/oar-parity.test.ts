@@ -516,10 +516,9 @@ test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly
     session: async (installation, options) => {
       if (options.fork) {
         forkCalls.push(options);
-        const native = await base.session(installation, { ...options, resume: undefined, fork: undefined });
+        const native = await base.session(installation, { ...options, resume: 'forked-whole-1', fork: undefined });
         return {
           ...native,
-          id: 'forked-whole-1',
           dispose: async () => { disposed += 1; await native.dispose(); },
         } as Session;
       }
@@ -550,8 +549,8 @@ test('OAR forkSession copies via OAR session({ resume, fork }), disposes cleanly
   const badForkAdapter = new OarAdapter('opencode', [], {}, async () => ({
     ...runtime,
     session: async (installation, options) => {
-      const native = await base.session(installation, { ...options, resume: undefined, fork: undefined });
-      return { ...native, id: 'src-1', dispose: async () => { badDisposed += 1; await native.dispose(); } } as Session;
+      const native = await base.session(installation, { ...options, fork: undefined });
+      return { ...native, dispose: async () => { badDisposed += 1; await native.dispose(); } } as Session;
     },
   }));
   await assert.rejects(badForkAdapter.forkSession('src-1', dir), /new session id/);

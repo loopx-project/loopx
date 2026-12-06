@@ -874,6 +874,9 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     );
   }
 
+  const treeOnly = shown === null && !editing;
+  const showTree = treeOpen || treeOnly;
+
   return (
     <aside className={`files-panel${article ? ' article' : ''}`} style={{ width }} aria-label={t('files.files')}>
       <div className="files-resize" onPointerDown={startResize} role="separator" aria-orientation="vertical" aria-label={t('common.resize')} />
@@ -939,11 +942,13 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           {fileActions}
           <button
             type="button"
-            className={`icon-btn${treeOpen ? ' on' : ''}`}
-            aria-pressed={treeOpen}
+            className={`icon-btn${showTree ? ' on' : ''}`}
+            aria-pressed={showTree}
+            disabled={treeOnly}
             aria-label={t('files.tree')}
             title={t('files.tree')}
             onClick={() => {
+              if (treeOnly) return;
               setTreeOpen(!treeOpen);
               remember(TREE_KEY, !treeOpen);
             }}
@@ -955,10 +960,10 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </button>
         </div>
       </div>
-      {/* Nothing open: the folder is the content, not a dead pane beside an empty viewer. */}
-      <div className={`files-body${shown === null && !editing && treeOpen ? ' only-tree' : ''}`}>
-        {!(shown === null && !editing && treeOpen) && viewer}
-        {treeOpen && (
+      {/* Nothing open: always show the full folder tree so the panel never opens as an empty pane. */}
+      <div className={`files-body${treeOnly ? ' only-tree' : ''}`}>
+        {!treeOnly && viewer}
+        {showTree && (
           <div className="files-tree">
             <div className="files-toolbar">
               {rootsMenu}

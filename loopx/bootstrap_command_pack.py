@@ -1018,6 +1018,7 @@ def build_loopx_bootstrap_command_pack(
         available_capabilities=available_capabilities,
         fresh_agent_default=fresh_agent_default,
         thread_binding=thread_binding,
+        resolve_local_executable=True,
     )
     selected_agent_id = host_loop_activation.get("agent_id")
     thread_binding_projection = {"status": thread_binding.get("status")}

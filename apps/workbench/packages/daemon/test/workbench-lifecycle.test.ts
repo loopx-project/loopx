@@ -7,11 +7,18 @@ import { request } from 'node:http';
 import { serveLifecycle } from '../src/workbench-lifecycle.js';
 import { configuredOarSessionOwner } from '../src/adapters/oar-core.js';
 
-test('lifecycle reports the owner used by the OAR adapter and rejects incomplete Core configuration', () => {
+test('lifecycle reports the owner used by the OAR adapter and rejects incomplete or legacy Core configuration', () => {
   assert.equal(configuredOarSessionOwner({}), 'standalone');
-  const bridge = { LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py' };
-  assert.throws(() => configuredOarSessionOwner(bridge), /launch environment/);
-  assert.equal(configuredOarSessionOwner({ ...bridge, LOOCHAT_OAR_CORE_ENV: '{}' }), 'core');
+  const host = {
+    LOOCHAT_OAR_CORE_ROOT: '/core',
+    LOOCHAT_OAR_CORE_HOST_ENTRY: '/core/loopx/control_plane/oar/session_host_server.ts',
+  };
+  assert.throws(() => configuredOarSessionOwner(host), /launch environment/);
+  assert.throws(
+    () => configuredOarSessionOwner({ LOOCHAT_OAR_CORE_PYTHON: '/core/python', LOOCHAT_OAR_CORE_ENTRY: '/core/bridge.py', LOOCHAT_OAR_CORE_ENV: '{}' }),
+    /Core root and session host entry/,
+  );
+  assert.equal(configuredOarSessionOwner({ ...host, LOOCHAT_OAR_CORE_ENV: '{}' }), 'core');
 });
 
 test('private lifecycle fences replacement, refuses busy stop and issues links only on demand', async () => {
