@@ -743,45 +743,52 @@ def _run_codex_exec(
     return observation
 
 
-_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int], bool] = {}
+_OAR_CODEX_BINARY_CACHE: set[tuple[str, int]] = set()
 _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
 
 
-def _codex_binary_supports_oar(
+def _require_codex_oar_binary(
     resolved: str, *, client_environment: Mapping[str, str] | None = None, deadline: OarTurnDeadline | None = None,
-) -> bool:
-    """Return True if ``resolved`` is a Codex CLI verified by OAR's probe."""
+) -> None:
+    """Require a supported binary while preserving probe failures for the Turn journal."""
     if deadline is not None:
         deadline.remaining()
     try:
-        mtime_ns = Path(resolved).stat().st_mtime_ns
-    except OSError:
-        return False
-    cache_key = (resolved, mtime_ns)
+        cache_key = (resolved, Path(resolved).stat().st_mtime_ns)
+    except OSError as exc:
+        raise OarHostError(
+            "oar_runtime_unavailable", "Codex executable is unavailable", failure_kind="contract_rejected",
+        ) from exc
     with _OAR_CODEX_BINARY_CACHE_LOCK:
-        cached = _OAR_CODEX_BINARY_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+        if cache_key in _OAR_CODEX_BINARY_CACHE:
+            return
+    probe = default_oar_client().probe_runtime(
+        "codex", executable_path=resolved, client_environment=client_environment,
+        timeout=deadline.remaining() if deadline is not None else None,
+    )
+    if deadline is not None:
+        deadline.remaining()
+    if probe.get("available") is False:
+        if probe.get("unavailable_reason") == "version_unsupported":
+            raise OarHostError("oar_upgrade_required", "Unsupported Codex version", failure_kind="contract_rejected")
+        raise OarHostError("oar_runtime_unavailable", "Codex installation is unavailable", failure_kind="contract_rejected")
+    if probe.get("available") is not True:
+        raise OarHostError("oar_probe_failed", "Invalid Codex probe result", failure_kind="transport_lost")
+    with _OAR_CODEX_BINARY_CACHE_LOCK:
+        _OAR_CODEX_BINARY_CACHE.add(cache_key)
+
+
+def _codex_binary_supports_oar(resolved: str, *, client_environment: Mapping[str, str] | None = None) -> bool:
+    """Optional Chat can use direct app-server on a failed probe and try OAR on its next open."""
     try:
-        probe = default_oar_client().probe_runtime(
-            "codex", executable_path=resolved, client_environment=client_environment,
-            timeout=deadline.remaining() if deadline is not None else None,
-        )
-        available = bool(probe.get("available"))
+        _require_codex_oar_binary(resolved, client_environment=client_environment)
     except OarHostError as exc:
         if exc.code == OAR_LEGACY_ENGINE_REMOVED_CODE or exc.failure_kind == "executor_timeout":
             raise
-        available = False
-    except Exception:
-        available = False
-    if deadline is not None:
-        deadline.remaining()
-    # A restarting host or an unavailable installation can recover without
-    # changing the executable. Retry that probe on the next session.
-    if available:
-        with _OAR_CODEX_BINARY_CACHE_LOCK:
-            _OAR_CODEX_BINARY_CACHE[cache_key] = True
-    return available
+        return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def build_oar_codex_session_params(
@@ -943,16 +950,11 @@ def _run_codex_via_oar(
             with launch_guard():
                 if verify_oar_binary:
                     try:
-                        supported = _codex_binary_supports_oar(resolved, deadline=deadline)
-                    except OarHostError as exc:
-                        if exc.code == OAR_LEGACY_ENGINE_REMOVED_CODE:
-                            raise
+                        _require_codex_oar_binary(resolved, deadline=deadline)
+                    except TimeoutError as exc:
                         raise BuiltInHostError("codex_cli_timeout", failure_kind="executor_timeout") from exc
-                    if not supported:
-                        raise BuiltInHostError(
-                            "codex_cli_oar_upgrade_required",
-                            failure_kind="contract_rejected",
-                        )
+                    except (OSError, ValueError) as exc:
+                        raise BuiltInHostError("codex_cli_oar_probe_failed", failure_kind="transport_lost") from exc
                 opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout":

@@ -649,7 +649,7 @@ def test_codex_chat_defaults_to_direct_app_server_without_explicit_oar_opt_in(
         session.close()
 
 
-@pytest.mark.parametrize("probe_failure", ["transport", "unavailable"])
+@pytest.mark.parametrize("probe_failure", ["transport", "socket_timeout", "unavailable"])
 def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, monkeypatch, probe_failure):
     executable = _write_fake_direct_codex_app_server(tmp_path, tmp_path / "native.jsonl")
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "oar")
@@ -664,6 +664,8 @@ def test_new_codex_chat_uses_recovered_oar_without_process_restart(tmp_path, mon
         if len(attempts) == 1:
             if probe_failure == "transport":
                 raise OarHostError("host_unavailable", "test host restarting", failure_kind="transport_lost")
+            if probe_failure == "socket_timeout":
+                raise TimeoutError("test probe transport timed out")
             return {"available": False}
         return real_probe(*args, **kwargs)
 
