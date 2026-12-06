@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-import string
 import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTRUCTIONS = ROOT / "AGENTS.md"
@@ -26,21 +26,14 @@ IGNORED_SCAN_PARTS = frozenset({".git", "node_modules", ".venv", ".pytest_cache"
 # "agents\.md", a percent-encoded char of "agents.md", or a tracked symlink name.
 _AGENTS_PREFILTER_TOKENS = (
     "agents.md", "agents\\.md",
+    "&#", "&period;",
     "%41", "%61", "%47", "%67", "%45", "%65", "%4e", "%6e",
     "%54", "%74", "%53", "%73", "%2e", "%4d", "%6d", "%44", "%64",
 )
 _BLOCKQUOTE_RE = re.compile(r"^(?:[ ]{0,3}>[ ]?)+")
 _LIST_ITEM_RE = re.compile(r"^([ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)")
 _FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
-_REF_DEF_RE = re.compile(
-    r'^[ ]{0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s<>]+))'
-    r'(?:[ \t]+(?:"[^"\n]*"|\'[^\'\n]*\'|\([^)\n]*\)))?[ \t]*$',
-    re.MULTILINE,
-)
-_INLINE_TAIL_RE = re.compile(
-    r'[ \t\r\n]*(?:(?<=[ \t\r\n])(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\((?:\\.|[^()\\])*\))[ \t\r\n]*)?\)'
-)
-_ASCII_PUNCT = frozenset(string.punctuation)
+_MARKDOWN = MarkdownIt("commonmark").enable("table")
 
 
 def _strip_markdown_code_blocks(text: str) -> str:
@@ -93,133 +86,14 @@ def _strip_markdown_code_blocks(text: str) -> str:
     return "\n".join(kept)
 
 
-def _strip_inline_code_spans(text: str) -> str:
-    """Strip CommonMark inline code spans per paragraph, ignoring escaped opening backticks."""
-    if "`" not in text:
-        return text
-    chunks = re.split(r"(\n[ \t]*\n)", text)
-    for idx in range(0, len(chunks), 2):
-        para = chunks[idx]
-        if "`" not in para:
-            continue
-        out: list[str] = []
-        i, n = 0, len(para)
-        while (pos := para.find("`", i)) != -1:
-            out.append(para[i:pos])
-            bs = len(para[:pos]) - len(para[:pos].rstrip("\\"))
-            if bs % 2 == 1:
-                out.append("`")
-                i = pos + 1
-                continue
-            j = pos
-            while j < n and para[j] == "`":
-                j += 1
-            ticks = j - pos
-            needle, search, closed = "`" * ticks, j, False
-            while (end := para.find(needle, search)) != -1:
-                after = end + ticks
-                if (end == 0 or para[end - 1] != "`") and (after == n or para[after] != "`"):
-                    span = para[pos:after]
-                    out.append("\n" * span.count("\n") if "\n" in span else " " * len(span))
-                    i, closed = after, True
-                    break
-                search = end + 1
-            if not closed:
-                out.append(para[pos:j])
-                i = j
-        out.append(para[i:])
-        chunks[idx] = "".join(out)
-    return "".join(chunks)
-
-
-def _normalize_ref_label(label: str) -> str:
-    return re.sub(r"\s+", " ", label.strip()).casefold()
-
-
-def _parse_inline_destination(body: str, start: int) -> tuple[str | None, int]:
-    """Parse a CommonMark inline link destination starting right after `](`."""
-    n, i = len(body), start
-    while i < n and body[i] in " \t":
-        i += 1
-    if i < n and body[i] == "\n":
-        i += 1
-        while i < n and body[i] in " \t":
-            i += 1
-    if i >= n:
-        return None, start
-
-    chars: list[str] = []
-    if body[i] == "<":
-        i += 1
-        while i < n and body[i] not in ">\n":
-            if body[i] == "\\" and i + 1 < n:
-                chars.append(body[i + 1])
-                i += 2
-            else:
-                chars.append(body[i])
-                i += 1
-        if i >= n or body[i] != ">":
-            return None, start
-        i += 1
-    else:
-        depth = 0
-        while i < n and body[i] not in " \t\r\n":
-            ch = body[i]
-            if ch == "\\" and i + 1 < n and body[i + 1] in _ASCII_PUNCT:
-                chars.append(body[i + 1])
-                i += 2
-                continue
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                if depth == 0:
-                    break
-                depth -= 1
-            chars.append(ch)
-            i += 1
-        if not chars or depth != 0:
-            return None, start
-
-    tail = _INLINE_TAIL_RE.match(body, i)
-    return ("".join(chars), tail.end()) if tail else (None, start)
-
-
 def _extract_markdown_link_targets(text: str) -> list[str]:
-    body = _strip_inline_code_spans(_strip_markdown_code_blocks(text))
-    ref_defs: dict[str, str] = {}
-    for match in _REF_DEF_RE.finditer(body):
-        label = _normalize_ref_label(match.group(1))
-        dest = match.group(2) if match.group(2) is not None else match.group(3)
-        if label and dest and label not in ref_defs:
-            ref_defs[label] = dest
-    clean = _REF_DEF_RE.sub("", body)
-
     targets: list[str] = []
-    i = 0
-    while (pos := clean.find("](", i)) != -1:
-        if pos > 0 and clean[pos - 1] == "\\":
-            i = pos + 2
-            continue
-        dest, end = _parse_inline_destination(clean, pos + 2)
-        if dest is not None:
-            targets.append(dest)
-            i = end
-        else:
-            i = pos + 2
-
-    if ref_defs:
-        used: list[tuple[int, int]] = []
-        for match in re.finditer(r"\[([^\[\]\n]+)\]\[([^\[\]\n]*)\]", clean):
-            label = _normalize_ref_label(match.group(2) or match.group(1))
-            if label in ref_defs:
-                targets.append(ref_defs[label])
-                used.append(match.span())
-        for match in re.finditer(r"\[([^\[\]\n]+)\](?![(\[:])", clean):
-            s_pos, e_pos = match.span()
-            if not any(s <= s_pos and e_pos <= e for s, e in used):
-                label = _normalize_ref_label(match.group(1))
-                if label in ref_defs:
-                    targets.append(ref_defs[label])
+    for block in _MARKDOWN.parse(text):
+        for token in block.children or ():
+            if token.type == "link_open":
+                href = token.attrGet("href")
+                if isinstance(href, str):
+                    targets.append(href)
     return targets
 
 
@@ -443,6 +317,13 @@ def _missing_always_on_obligations(text: str) -> list[str]:
     ):
         missing.append("caller-facing capabilities trigger in frontend delivery row")
     if not any(
+        "all product changes" in row.partition("|")[2].split("|")[0].lower()
+        and "read the delivery guide before implementation" in row.lower()
+        and "inspect existing settings and capability editors before declaring a change backend-only" in row.lower()
+        for row in routing_lines if "docs/development/frontend-delivery.md#" in row
+    ):
+        missing.append("pre-implementation product delivery and backend-only inspection")
+    if not any(
         "fixture" in r.split("|")[1].lower()
         for r in routing_lines
         if "docs/development/README.md#scope-fit-review" in r and len(r.split("|")) > 2
@@ -544,8 +425,8 @@ def test_markdown_parser_handles_code_blocks_escapes_references_and_root_links(t
     assert _heading_anchors(tmp_path / "AGENTS.md") == {"root", "see-design--code"}
     anchors = [a for target, a in _local_links(doc, root=tmp_path) if target == (tmp_path / "AGENTS.md").resolve()]
     assert anchors == [
-        "missing-title", "missing-angle", "missing-root", "between-escaped",
-        "after-blocks", "missing-ref-a", "missing-ref-b", "missing-ref-c",
+        "missing-title", "missing-angle", "missing-root", "missing-ref-a", "missing-ref-b",
+        "missing-ref-c", "between-escaped", "after-blocks",
     ]
 
 
@@ -568,6 +449,15 @@ def test_tracked_files_handles_non_ascii_and_root_relative_links(tmp_path: Path)
         "docs/政策.md -> AGENTS.md#bad-bs",
         "docs/政策.md -> AGENTS.md#bad-pct",
     ]
+
+
+def test_inbound_guard_reads_rendered_links_and_decodes_entity_destinations(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "AGENTS.md").write_text("# Root\n", encoding="utf-8")
+    (tmp_path / "plain.md").write_text("Unmatched ](AGENTS.md#plain)\n", encoding="utf-8")
+    (tmp_path / "entity.md").write_text("[Runbook](&#65;GENTS.md#missing)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "AGENTS.md", "plain.md", "entity.md"], cwd=tmp_path, check=True)
+    assert _find_broken_inbound_anchors(tmp_path) == ["entity.md -> AGENTS.md#missing"]
 
 
 def test_instruction_budgets_enforce_chain_override_and_ignore_untracked_overrides(tmp_path: Path) -> None:
@@ -631,6 +521,9 @@ def test_instruction_budgets_measure_symlinked_file_at_checkout_location(tmp_pat
             1,
             "caller-facing capabilities trigger in frontend delivery row",
         ),
+        (r"All product changes", "UI changes", 1, "pre-implementation product delivery and backend-only inspection"),
+        (r"guide before implementation", "guide after implementation", 1, "pre-implementation product delivery and backend-only inspection"),
+        (r"Inspect existing settings and capability editors", "Skip existing editors", 1, "pre-implementation product delivery and backend-only inspection"),
         (r",\s*fixture", "", 1, "fixture trigger in scope-fit routing row"),
         (r': "\$\{PR_BASE_REF:\?[^"]+\}" && ', "", 1, "verified base-ref guard for bilingual RFC gate"),
     ],
