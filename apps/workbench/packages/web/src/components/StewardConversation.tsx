@@ -9,6 +9,7 @@ import { mentionAt } from '../mentions';
 import { IconSend, IconStop } from './icons';
 import {
   groupStewardMessages,
+  partitionStewardSurfaceCards,
   StewardInlineCards,
   StewardStatusDock,
 } from './StewardInlineCards';
@@ -506,7 +507,8 @@ export function StewardConversation({
     </div>;
   }
 
-  const hasInlineCards = (surface?.inlineCards.length ?? 0) > 0;
+  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
+  const hasInlineCards = streamCards.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(messages) : null;
   return <div className="steward-chat">
@@ -549,7 +551,7 @@ export function StewardConversation({
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
       <StewardInlineCards
-        cards={surface?.inlineCards ?? []}
+        cards={streamCards}
         api={api}
         token={token}
         onChanged={() => refreshSurface()}

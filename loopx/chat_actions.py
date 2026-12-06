@@ -28,6 +28,7 @@ from .chat_action_store import (
 )
 from .chat.goal_lifecycle_actions import ChatGoalLifecycleActionMixin
 from .chat.monitor_actions import ChatMonitorActionMixin
+from .chat.proposal_freshness import list_proposals_with_freshness, project_proposal_freshness
 from .chat_store import ChatSessionStore, TERMINAL_TURN_STATES
 from .chat.todo_actions import ChatTodoActionMixin
 from .chat.todo_creation import ChatTodoCreationMixin
@@ -1419,13 +1420,20 @@ class ChatActionService(
 
     def load(self, proposal_id: str) -> dict[str, object] | None:
         proposal = self.store.load(proposal_id)
-        return self._project_creation_recovery(proposal) if proposal is not None else None
+        if proposal is None:
+            return None
+        return project_proposal_freshness(self, self._project_creation_recovery(proposal))
 
     def list_proposals(
         self, *, goal_id: str | None, context_kind: str | None, status: str | None,
     ) -> list[dict[str, object]]:
-        proposals = self.store.list(goal_id=goal_id, context_kind=context_kind, status=status)
-        return [self._project_creation_recovery(proposal) for proposal in proposals]
+        return list_proposals_with_freshness(
+            self,
+            goal_id=goal_id,
+            context_kind=context_kind,
+            status=status,
+            project_recovery=self._project_creation_recovery,
+        )
 
     def cancel(self, proposal_id: str) -> dict[str, object]:
         return self.store.cancel(proposal_id)
@@ -1476,7 +1484,8 @@ class ChatActionService(
         if is_todo_create_recovery(proposal) or (
                 proposal.get("action_kind") == "goal.create" and action_checkpoint_steps(proposal)):
             raise ActionConflictError("Creation already recorded effects; recover the original operation instead of regenerating")
-        if proposal.get("status") not in {"stale", "failed", "gated", "rejected"}:
+        projected = project_proposal_freshness(self, proposal)
+        if projected.get("status") not in {"stale", "failed", "gated", "rejected"}:
             raise ActionConflictError(
                 f"proposal in {proposal.get('status')} state cannot be regenerated"
             )
@@ -1547,6 +1556,15 @@ class ChatActionService(
                     "next_action": "Confirm the exact request through its authenticated operation card.",
                 },
             )
+        projected = project_proposal_freshness(self, proposal)
+        if proposal.get("status") == "preview_ready" and projected.get("status") == "stale":
+            stale_payload = projected.get("stale")
+            persisted = self.store._transition(
+                proposal_id, from_states={"preview_ready"}, to_state="stale",
+                updates={"stale": stale_payload} if isinstance(stale_payload, Mapping) else {},
+                idempotent_states={"stale"},
+            )
+            return {"proposal": persisted, "turn": None}
         parameters = proposal.get("normalized_parameters")
         action_kind = proposal.get("action_kind")
         if isinstance(parameters, dict) and (action_kind in {"todo.create", "monitor.create"}
