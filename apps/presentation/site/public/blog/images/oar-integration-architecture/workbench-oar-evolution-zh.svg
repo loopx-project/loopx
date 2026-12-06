@@ -83,16 +83,16 @@
   </defs>
   <rect x="0" y="0" width="1440" height="690" class="bg" />
   <text x="24" y="34" class="title">Workbench 对接 OAR：三阶段演进、双模架构与 9+7 收口路线</text>
-  <text x="24" y="57" class="subtitle">从 #9854 四进程三跳桥接，演进至 #10241 纯 Node 单连接直连骨架与 #10242 能力拉齐</text>
+  <text x="24" y="57" class="subtitle">#9854 已合入 Python 桥接。#10241 提议让 Node 直连宿主，#10242 在直连分支上扩展运行时能力。</text>
   <rect x="1136" y="17" width="280" height="28" rx="6" class="pill-muted" />
-  <text x="1276.0" y="35.5" text-anchor="middle" class="pill-muted-t">单条多路复用 TCP · 托管/独立双模</text>
+  <text x="1276.0" y="35.5" text-anchor="middle" class="pill-muted-t">直连客户端 · 提案</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
-  <text x="24" y="95" class="sec-hdr">一、连接拓扑对比：旧三跳桥接  →  目标纯 Node 直连双模架构</text>
+  <text x="24" y="95" class="sec-hdr">一、main 上的托管链路与 Node 直连提案</text>
   <rect x="24" y="106" width="460" height="286" rx="10" class="panel" />
   <rect x="24" y="106" width="4" height="40" rx="2" fill="#DC2626" />
-  <text x="40" y="132" class="p-title">阶段一：#9854 三跳桥接（已淘汰）</text>
+  <text x="40" y="132" class="p-title">阶段一 · #9854 Python 桥接</text>
   <rect x="366" y="115" width="104" height="24" rx="5" class="tag-r" />
-  <text x="418.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">已由 #10241 删</text>
+  <text x="418.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">已合入 main</text>
   <line x1="24" y1="148" x2="484" y2="148" class="rule-soft" />
   <rect x="44" y="160" width="420" height="38" rx="8" class="box-n" />
   <text x="58" y="184" class="bt">Workbench Daemon (Node)</text>
@@ -105,12 +105,12 @@
   <rect x="44" y="280" width="420" height="38" rx="8" class="box-n" />
   <text x="58" y="304" class="bt">Session Host (Node) → Hop 3 → Agent</text>
   <rect x="44" y="332" width="420" height="44" rx="8" class="box-r" />
-  <text x="58" y="359" class="bt-r">痛点：4 进程 3 跳 · 超时漏孤儿 · 35s 关停倒挂</text>
+  <text x="58" y="359" class="bt-r">每个托管 OAR 线程启动一个桥接进程</text>
   <rect x="508" y="106" width="908" height="286" rx="10" class="panel" />
   <rect x="508" y="106" width="4" height="40" rx="2" fill="#4F46E5" />
   <text x="524" y="132" class="p-title">阶段二/三：#10241 纯 Node 直连骨架 + #10242 能力对齐</text>
   <rect x="1318" y="115" width="84" height="24" rx="5" class="tag-i" />
-  <text x="1360.0" y="131" text-anchor="middle" class="tag-t-s" fill="#4338CA">目标架构</text>
+  <text x="1360.0" y="131" text-anchor="middle" class="tag-t-s" fill="#4338CA">提案</text>
   <line x1="508" y1="148" x2="1416" y2="148" class="rule-soft" />
   <rect x="528" y="168" width="240" height="124" rx="8" class="box-p" />
   <circle cx="550" cy="191" r="10" fill="#7C3AED" /><text x="550" y="195" text-anchor="middle" class="step-n">1</text>
@@ -135,10 +135,10 @@
   <text x="1074" y="298" class="bs">无 Core env · 本地 @botiverse/oar 零依赖</text>
   <rect x="528" y="336" width="868" height="40" rx="8" class="box-n" />
   <text x="542" y="361" class="bt">0 Python 进程 · 字节一致 SHA-256 指纹 · onLateResult 防泄漏 · 并行关停（升级须重 build）</text>
-  <text x="24" y="418" class="sec-hdr">二、前端观测清点、9+7 Agent 收敛与必守 PR 合流顺序</text>
+  <text x="24" y="418" class="sec-hdr">二、Workbench 能力、适配器与各 PR 的目标分支</text>
   <rect x="24" y="428" width="456" height="200" rx="10" class="panel" />
   <rect x="24" y="428" width="4" height="40" rx="2" fill="#7C3AED" />
-  <text x="40" y="454" class="p-title">事件投影与 Web UI（#10242）</text>
+  <text x="40" y="454" class="p-title">会话状态与运行时清单提案</text>
   <rect x="362" y="437" width="104" height="24" rx="5" class="tag-p" />
   <text x="414.0" y="453" text-anchor="middle" class="tag-t-s" fill="#6D28D9">Daemon → Web</text>
   <line x1="24" y1="470" x2="480" y2="470" class="rule-soft" />
@@ -152,29 +152,29 @@
   <rect x="500" y="428" width="4" height="40" rx="2" fill="#0F766E" />
   <text x="516" y="454" class="p-title">9 + 7 家 Agent 渐进收敛</text>
   <rect x="834" y="437" width="108" height="24" rx="5" class="tag-t" />
-  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">约 65–70% 对接</text>
+  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">9 家 OAR / 7 家原生</text>
   <line x1="500" y1="470" x2="956" y2="470" class="rule-soft" />
   <rect x="516" y="482" width="424" height="62" rx="8" class="box-b" />
   <text x="530" y="509" class="bt-b">9 家 OAR 组：cursor · kimi · grok · opencode 等</text>
-  <text x="530" y="530" class="bs">已接 commands/skills/mcp · 3 quota · 1 fork · full_access</text>
+  <text x="530" y="530" class="bs">#10242 提议接入命令、技能、MCP 与配额</text>
   <rect x="516" y="554" width="424" height="60" rx="8" class="box-a" />
   <text x="530" y="581" class="bt-a">7 家原生组：dsh → claude → agy → pi → codex</text>
   <text x="530" y="602" class="bs">等上游补审批与历史后迁传输 · zcode/traex 留原生</text>
   <rect x="976" y="428" width="440" height="200" rx="10" class="panel" />
   <rect x="976" y="428" width="4" height="40" rx="2" fill="#4F46E5" />
-  <text x="992" y="454" class="p-title">必守 PR 合流顺序（解 5 文件撞车）</text>
+  <text x="992" y="454" class="p-title">LoopX PR 目标分支</text>
   <rect x="1324" y="437" width="78" height="24" rx="5" class="tag-i" />
-  <text x="1363.0" y="453" text-anchor="middle" class="tag-t-s" fill="#4338CA">严格串行</text>
+  <text x="1363.0" y="453" text-anchor="middle" class="tag-t-s" fill="#4338CA">2026-12-06</text>
   <line x1="976" y1="470" x2="1416" y2="470" class="rule-soft" />
   <rect x="992" y="482" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="501" r="10" fill="#4F46E5" /><text x="1012" y="505" text-anchor="middle" class="step-n">1</text>
-  <text x="1030" y="505.5" class="bt">#9854 总闸门 → #10241 先定直连骨架</text>
+  <circle cx="1012" cy="501" r="4" fill="#4F46E5" />
+  <text x="1030" y="505.5" class="bt">已合入 main · #9854 共享宿主与桥接</text>
   <rect x="992" y="528" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="547" r="10" fill="#2563EB" /><text x="1012" y="551" text-anchor="middle" class="step-n">2</text>
-  <text x="1030" y="551.5" class="bt">#10244 统一 Node 24 + Desktop Sidecar</text>
+  <circle cx="1012" cy="547" r="4" fill="#2563EB" />
+  <text x="1030" y="551.5" class="bt">目标为 main · #10241、#10244、#10251</text>
   <rect x="992" y="574" width="408" height="38" rx="7" class="box-n" />
-  <circle cx="1012" cy="593" r="10" fill="#0F766E" /><text x="1012" y="597" text-anchor="middle" class="step-n">3</text>
-  <text x="1030" y="597.5" class="bt">#10242 迁直连骨架 → #10251 删旧双轨</text>
+  <circle cx="1012" cy="593" r="4" fill="#0F766E" />
+  <text x="1030" y="597.5" class="bt">目标为 #10241 · #10242 扩展 Workbench 能力</text>
   <rect x="24" y="642" width="1392" height="32" rx="7" class="foot-bar" />
-  <text x="720" y="662.5" text-anchor="middle" class="foot-t">收口路线：先立直连骨架 (#10241) → 迁能力对齐 (#10242) → 补 SSE 与高级控制 → 渐进瘦身 7 家原生适配器</text>
+  <text x="720" y="662.5" text-anchor="middle" class="foot-t">#10242 扩展 #10241 的直连客户端。后续工作包括 SSE、会话控制及原生适配器迁移。</text>
 </svg>
