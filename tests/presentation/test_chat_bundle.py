@@ -12,7 +12,13 @@ import time
 import zipfile
 
 import pytest
-from loopx.presentation.chat_bundle import MANIFEST, runtime_source_root, validate_bundle
+from loopx.presentation.chat_bundle import (
+    MANIFEST,
+    legacy_dashboard_relpath,
+    runtime_source_root,
+    source_inputs,
+    validate_bundle,
+)
 
 spec = importlib.util.spec_from_file_location(
     "chat_builder", Path(__file__).resolve().parents[2] / "scripts/chat_bundle.py"
@@ -30,9 +36,13 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(builder.shutil, "which", lambda _: "npm")
     generation = {"name": "one", "fail": False}
 
+    real_run = subprocess.run
+
     def run(command, **kwargs):
         if command[0] == "git":
             return subprocess.CompletedProcess(command, 0, stdout="a" * 40 + "\n")
+        if command[0] != "npm":
+            return real_run(command, **kwargs)
         if command[1] == "ci":
             return subprocess.CompletedProcess(command, 0)
         output = Path(kwargs["env"]["LOOPX_CHAT_OUT_DIR"])
@@ -139,6 +149,8 @@ original_run = subprocess.run
 def run(command, **kwargs):
     if command[0] == 'git':
         return subprocess.CompletedProcess(command, 0, stdout='a' * 40)
+    if command[0] != sys.executable:
+        return original_run(command, **kwargs)
     mode = 'ci' if command[1] == 'ci' else 'build'
     output = kwargs.get('env', {}).get('LOOPX_CHAT_OUT_DIR', '')
     return original_run([sys.executable, str(root / 'backend.py'), str(root), mode, output], check=True)
@@ -545,3 +557,43 @@ def test_release_build_exhausts_bounded_gh_download_retries(monkeypatch):
 
     assert download_attempts == 4
     assert sleeps == [1.0, 2.0, 4.0]
+
+
+def test_chat_bundle_resolves_deprecated_dashboard_location(tmp_path, monkeypatch):
+    deprecated = tmp_path / "deprecated/dashboard"
+    (deprecated / "src").mkdir(parents=True)
+    (deprecated / "package.json").write_text("{}")
+    (deprecated / "src/entry.ts").write_text("export const v = 1;\n")
+    assert legacy_dashboard_relpath(tmp_path) == "deprecated/dashboard"
+    inputs = source_inputs(tmp_path)
+    assert "deprecated/dashboard/package.json" in inputs
+    assert "deprecated/dashboard/src/entry.ts" in inputs
+
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(builder, "OUTPUT", tmp_path / "loopx/web/chat")
+    monkeypatch.setattr(builder.shutil, "which", lambda _: "npm")
+    real_run = subprocess.run
+    seen_cwds = []
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, stdout="a" * 40 + "\n")
+        if command[0] != "npm":
+            return real_run(command, **kwargs)
+        seen_cwds.append(Path(kwargs["cwd"]))
+        output = Path(kwargs["env"]["LOOPX_CHAT_OUT_DIR"])
+        (output / "assets").mkdir(parents=True)
+        (output / "assets/app.js").write_text("export const ok = true;")
+        (output / "index.html").write_text('<script type="module" src="/chat/assets/app.js"></script>')
+        (output / "manifest.webmanifest").write_text("{}")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    builder.build(None)
+    assert seen_cwds == [deprecated]
+    manifest = validate_bundle(tmp_path / "loopx/web/chat", source_root=tmp_path)
+    assert "deprecated/dashboard/src/entry.ts" in manifest["source_files"]
+
+    (deprecated / "src/entry.ts").write_text("export const v = 2;\n")
+    with pytest.raises(RuntimeError, match="frontend source changed"):
+        validate_bundle(tmp_path / "loopx/web/chat", source_root=tmp_path)

@@ -67,7 +67,7 @@ def build(previous: Path | None, *, install: bool = False) -> None:
 
 
 def _build(previous: Path | None, *, install: bool) -> None:
-    dashboard = ROOT / "apps/presentation/dashboard"
+    dashboard = ROOT / contract.legacy_dashboard_relpath(ROOT)
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
         raise RuntimeError(
