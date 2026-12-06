@@ -46,12 +46,20 @@ export class EffectRuntimeConflictError extends EffectRuntimeBoundaryError {
   }
 }
 
+export class EffectRuntimeTransientIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_transient" as const;
+}
+
 export class EffectRuntimeLockTimeoutError extends EffectRuntimeBoundaryError {
   readonly kind = "lock_timeout" as const;
 
   constructor(message = "Effect runtime mutation lock timed out") {
     super(message, "mutation_lock_timeout");
   }
+}
+
+export class EffectRuntimePermanentIOError extends EffectRuntimeBoundaryError {
+  readonly kind = "io_permanent" as const;
 }
 
 const TRANSIENT_IO_CODES: Readonly<Record<string, string>> = {
