@@ -1,9 +1,14 @@
 import { useEffect, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
-import { originalConversations, originalHistory, type OriginalConversation } from '../loopx/original-conversations';
+import {
+  originalConversations,
+  originalHistory,
+  type OriginalConversation,
+} from '../loopx/original-conversations';
 import type { ManagerMessage } from '../loopx/manager';
 
 import { OriginalConversationComposer } from './OriginalConversationComposer';
+import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import type { GoalBinding } from '../loopx/launch';
 
@@ -28,7 +33,10 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
   }
 
   return <div className="goal-files-reader">
-    {selected && <div className="original-selection"><button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button><small>{selected.sessionId}</small></div>}
+    {selected && <div className="original-selection">
+      <button type="button" className="ghost" onClick={() => choose(null)}>{t('common.back')}</button>
+      <small>{selected.sessionId}</small>
+    </div>}
     {view.kind === 'loading' && <p role="status" className="goal-empty">{t('common.loading')}</p>}
     {view.kind === 'error' && <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>}
     {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
@@ -39,6 +47,7 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{view.messages.map(message =>
       <li key={message.id}><strong>{message.role === 'user' ? t('markdown.you') : agentId}</strong><p>{message.text}</p></li>)}</ol>
       : <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
+    {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
     {view.kind === 'history' && selected && binding?.permission === 'workspace_auto'
       && binding.goalId === selected.goalId && binding.managedAgentId === selected.agentId
       && binding.goalInstanceId === selected.instance && <>

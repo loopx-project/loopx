@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { isSupportedOarNodeVersion } from '../../daemon/dist/adapters/oar.js';
 import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 const fixture = fileURLToPath(new URL('../../daemon/test/fixtures/fake-oar-grok.mjs', import.meta.url));
@@ -29,7 +30,7 @@ test('OAR dependencies cannot shadow the existing native Pi on the shipped serve
 });
 
 for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark']) {
-  test(`OAR discovery and native ACP chat: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, { timeout: 90000 }, async () => {
+  test(`OAR discovery and native ACP chat: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, { timeout: 90000, skip: !isSupportedOarNodeVersion(process.versions.node) }, async () => {
     const daemon = await startDaemon({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'grok', adapter: 'grok', command: [fixture] }] }) });
     const browser = await launchBrowser();
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: mobile, hasTouch: mobile, colorScheme });
@@ -45,15 +46,29 @@ for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark'])
       const supported = await (await api(daemon, '/api/agents/supported')).json();
       for (const id of ids) assert.ok(supported.some(agent => agent.adapter === id), id);
       await openUi(page, daemon);
+      if (mobile) await page.locator('.composer textarea').last().tap();
+      const picker = page.getByRole('button', { name: /^模型与思考强度：/ });
+      await picker.click();
+      await page.getByRole('menuitemradio', { name: 'Grok reasoning fixture' }).click();
+      await page.getByRole('slider').press('End');
+      await page.getByRole('slider').press('Escape');
+      assert.deepEqual(await (await api(daemon, '/api/threads')).json(), []);
+      const firstCreate = page.waitForRequest(req => req.method() === 'POST' && new URL(req.url()).pathname === '/api/threads');
       await page.locator('.composer textarea').last().fill('hello');
       await page.locator('.composer .send-btn:not(.stop)').last().click();
       await page.getByText(/Native ACP answer: hello/).first().waitFor({ timeout: 25000 });
+      const firstPayload = (await firstCreate).postDataJSON();
+      assert.equal(firstPayload.model, 'grok/reasoning-fixture');
+      assert.equal(firstPayload.effort, 'high');
       const threads = await (await api(daemon, '/api/threads')).json();
       assert.equal(threads.length, 1);
       assert.equal(threads[0].permissionMode, 'full_access');
       assert.equal(threads[0].agentSessionId, 'public-fixture-session');
       await page.waitForFunction(async ({ base, token, id }) => { const response = await fetch(base + '/api/threads/' + id, { headers: { Authorization: 'Bearer ' + token } }); return (await response.json()).status === 'idle'; }, { base: daemon.base, token: daemon.token, id: threads[0].id });
       await page.locator('.composer .send-btn:not(.stop)').last().waitFor();
+      const status = await (await api(daemon, '/api/threads/' + threads[0].id + '/oar-status')).json();
+      assert.equal(status.observation.model, 'grok/reasoning-fixture');
+      assert.equal(status.observation.effort, 'high');
       await shot('chat');
       await page.goto(daemon.base + '/#/thread/' + threads[0].id, { waitUntil: 'domcontentloaded' });
       await page.getByText(/Native ACP answer: hello/).first().waitFor();

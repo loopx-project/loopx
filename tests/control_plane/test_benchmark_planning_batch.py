@@ -585,3 +585,50 @@ def test_planning_batch_cross_version_interrupted_retry_preserves_padded_ids_and
     by_id = {item["todo_id"]: item for item in after["existing_todos"]}
     assert set(by_id) == set(todo_ids)
     assert [by_id[item]["action_kind"] for item in todo_ids] == ["implement", "validate"]
+
+
+def test_planning_batch_resolves_live_task_plan_packet_after_import_time_patch(tmp_path, monkeypatch):
+    """Importing planning_batch while planning.task_plan_packet is patched must not capture the stub."""
+    import importlib
+
+    from benchmark.runtime import planning, planning_batch
+
+    real_task_plan_packet = planning.task_plan_packet
+    sentinel_called = {"real": False, "stub": False}
+
+    def _stale_stub(*_args, **_kwargs):
+        sentinel_called["stub"] = True
+        return {"result_schema": {}, "marker": "stale-stub"}
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(planning, "task_plan_packet", _stale_stub)
+        importlib.reload(planning_batch)
+
+    assert planning.task_plan_packet is real_task_plan_packet
+
+    def _live_packet(_env, _cli):
+        sentinel_called["real"] = True
+        return {
+            "ok": True,
+            "schema_version": "loopx_task_planning_v0",
+            "goal_id": "goal-1",
+            "agent_id": "agent-1",
+            "execution_handoff": {"owner": "caller"},
+            "input_digest": "digest-1",
+            "existing_todos": [],
+            "goal_waiting_on": ["waiting-gate"],
+            "blocking_todo_ids": [],
+            "goal_acceptance": {"provider_revision": "rev-1", "goal_acceptance_contract": {}},
+        }
+
+    monkeypatch.setattr(planning, "task_plan_packet", _live_packet)
+    env = {
+        "LOOPX_TASK_STAGE": "plan",
+        "LOOPX_CLI": str(tmp_path / "unused-loopx"),
+        "LOOPX_PROJECT": str(tmp_path),
+        "LOOPX_REGISTRY": str(tmp_path / "registry.json"),
+        "LOOPX_RUNTIME_ROOT": str(tmp_path / "runtime"),
+    }
+    with pytest.raises(ValueError, match="ordinary planning path for a Goal wait or blocker"):
+        planning_batch.apply_initial_plan(env, _base_proposal())
+    assert sentinel_called == {"real": True, "stub": False}

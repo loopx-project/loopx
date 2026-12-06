@@ -1095,3 +1095,106 @@ def test_qualify_release_commit_ensure_chat_bundle_flag(tmp_path: Path) -> None:
     )
     assert res_cached.returncode == 0, res_cached.stdout + res_cached.stderr
     assert log_path.read_text(encoding="utf-8").splitlines() == ["verify --source"]
+
+
+def test_qualify_release_commit_prefers_short_posix_tmp_base_over_long_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))
+    shard_temp_base = runner["_shard_temp_base_dir"]
+    globals_ = shard_temp_base.__globals__
+
+    short_dir = tmp_path / "short-tmp"
+    short_dir.mkdir()
+    long_macos_tmpdir = "/var/folders/aa/synthetic_macos_temp_root_example/T"
+
+    # Default macOS /var/folders TMPDIR (>32 chars) shortens to short_base when writable.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={"TMPDIR": long_macos_tmpdir},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        == str(short_dir)
+    )
+
+    # Unset TMPDIR with long gettempdir() also shortens to short_base.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        == str(short_dir)
+    )
+
+    # Explicit short TMPDIR is preserved (returns None so tempfile.mkdtemp uses it).
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={"TMPDIR": "/tmp"},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # Short default temp dir needs no override.
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir="/tmp",
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # Missing short_base falls back to default (returns None).
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=tmp_path / "missing-tmp",
+        )
+        is None
+    )
+
+    # Unwritable short_base falls back to default (returns None).
+    monkeypatch.setattr(globals_["os"], "access", lambda _path, _mode: False)
+    assert (
+        shard_temp_base(
+            os_name="posix",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+    monkeypatch.undo()
+
+    # Non-POSIX returns None.
+    assert (
+        shard_temp_base(
+            os_name="nt",
+            env={},
+            default_tempdir=long_macos_tmpdir,
+            short_base=short_dir,
+        )
+        is None
+    )
+
+    # On real POSIX hosts with writable /tmp, the default short_base resolves to "/tmp".
+    if os.name == "posix" and Path("/tmp").is_dir() and os.access("/tmp", os.W_OK | os.X_OK):
+        assert (
+            shard_temp_base(
+                os_name="posix",
+                env={"TMPDIR": long_macos_tmpdir},
+                default_tempdir=long_macos_tmpdir,
+            )
+            == "/tmp"
+        )

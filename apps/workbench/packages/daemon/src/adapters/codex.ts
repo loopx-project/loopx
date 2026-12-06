@@ -1064,13 +1064,13 @@ class CodexSession implements AgentSession {
 
   async close(): Promise<void> {
     this.voice?.handleClosed();
-    this.onClosed();
+    this.onPeerClosed();
     this.peer.close();
     await this.computer?.close();
   }
 
   /** The peer is gone: a running turn can only end as an error now. */
-  onClosed(): void {
+  onPeerClosed(): void {
     this.voice?.handleClosed();
     void this.computer?.close();
     if (this.turn) {
@@ -1410,7 +1410,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
       {
         onNotification: (method, params) => holder.session?.onNotification(method, params),
         onRequest: async (method, params, id) => holder.session?.onRequest(method, params, id),
-        onClosed: () => holder.session?.onClosed(),
+        onClosed: () => holder.session?.onPeerClosed(),
       },
       this.name,
     );

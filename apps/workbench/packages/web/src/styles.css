@@ -7666,6 +7666,23 @@ div.file-card:hover { background: var(--surface); }
   width: min(560px, 100%);
 }
 
+.oar-session-status {
+  font-size: 13px;
+}
+
+.oar-session-status summary {
+  cursor: pointer;
+}
+
+.oar-session-status p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.status-panel .oar-session-status {
+  padding: 0 22px 12px;
+}
+
 .status-list {
   margin: 8px 0 0;
   padding: 0 22px 8px;

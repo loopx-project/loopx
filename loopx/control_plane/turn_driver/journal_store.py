@@ -347,11 +347,14 @@ def find_loopx_turn_key_by_settlement_identity(
 
 def find_loopx_turn_key_by_instance(
     runtime_root: Path, *, goal_id: str, agent_id: str, turn_instance_id: str,
+    receipt_todo_id: str | None = None, receipt_goal_ref: Mapping[str, object] | None = None,
 ) -> str | None:
     """Recover a unique original journal locator after a lost reply."""
     return _find_turn_key("turn_journal.find_instance", {
         "runtime_root": str(runtime_root.resolve()),
         "goal_id": goal_id, "agent_id": agent_id, "turn_instance_id": turn_instance_id,
+        **({"receipt_todo_id": receipt_todo_id} if receipt_todo_id is not None else {}),
+        **({"receipt_goal_ref": dict(receipt_goal_ref)} if receipt_goal_ref is not None else {}),
     })
 
 

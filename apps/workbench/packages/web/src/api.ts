@@ -1369,6 +1369,7 @@ export interface AgentInfo {
   activeLogin?: AgentLogin;
   streamBridgeEnabled?: boolean;
   capabilities: {
+    oarSessionStatus?: boolean;
     workModes?: WorkMode[];
     speed?: boolean;
     coordination?: boolean;
@@ -2262,6 +2263,10 @@ export class Api {
   /** What the thread produced over all its turns: changed files, pictures and files. Names and counts only. */
   outputs(threadId: string): Promise<ThreadOutputs> {
     return this.request('GET', `/api/threads/${threadId}/outputs`);
+  }
+
+  threadOarStatus(threadId: string, signal: AbortSignal): Promise<unknown> {
+    return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/oar-status`, undefined, { signal });
   }
 
   /** The thread's session statistics: summary numbers only, timing from per-turn storage. */

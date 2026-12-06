@@ -34,17 +34,17 @@ MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
 SESSION_ID_MAX_CHARS = 256
 _UNCHECKED_SESSION_DOCUMENT = object()
 _ABSENT_WORK_CONTRACT = object()
+_ABSENT_EXECUTOR_ADAPTER = object()
 
 
 class _SessionBindingChanged(ValueError):
     """The selected native binding was superseded by another writer."""
-_ABSENT_EXECUTOR_ADAPTER = object()
 
 
 def _host_session_schema(host: str) -> str:
     if host == "codex-cli":
         return CODEX_CLI_SESSION_SCHEMA_VERSION
-    if host == "dsh":
+    if host in {"dsh", "oar"}:
         return MANAGED_CLI_SESSION_SCHEMA_VERSION
     raise ValueError("unsupported managed session host")
 
@@ -250,8 +250,8 @@ def _store_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
-    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
@@ -324,8 +324,8 @@ def _store_codex_cli_session(
             session_profile_digest=session_profile_digest,
             session_id=session_id,
             goal_ref=goal_ref,
-            operation_transport=operation_transport,
             operation_profile_digest=operation_profile_digest,
+            operation_transport=operation_transport,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
             session_file=session_file,
@@ -539,8 +539,8 @@ def _write_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
-    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
     session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
