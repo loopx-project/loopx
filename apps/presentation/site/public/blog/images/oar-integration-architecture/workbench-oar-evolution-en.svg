@@ -1,44 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 920" width="1440" height="920" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 690" width="1440" height="690" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
   <style>
     .bg { fill: #FFFFFF; }
     .rule { stroke: #E5E7EB; stroke-width: 1; }
     .rule-soft { stroke: #F3F4F6; stroke-width: 1; }
     .panel { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
-    .panel-soft { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.25; }
-    .sec-hdr { fill: #374151; font-size: 13px; font-weight: 700; }
+    .sec-hdr { fill: #374151; font-size: 13.5px; font-weight: 700; }
 
-    .title { fill: #111827; font-size: 20px; font-weight: 800; }
-    .subtitle { fill: #6B7280; font-size: 12.5px; }
+    .title { fill: #111827; font-size: 21px; font-weight: 800; }
+    .subtitle { fill: #6B7280; font-size: 13px; }
     .pill-muted { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
     .pill-muted-t { fill: #374151; font-size: 12px; font-weight: 600; }
 
-    .p-title { fill: #111827; font-size: 14px; font-weight: 800; }
-    .p-sub { fill: #6B7280; font-size: 11.8px; }
+    .p-title { fill: #111827; font-size: 14.5px; font-weight: 800; }
+    .p-sub { fill: #6B7280; font-size: 12px; }
 
-    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.25; }
-    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.4; }
-    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.4; }
-    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.4; }
-    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.4; }
-    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.4; }
-    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.4; }
-    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.15; }
-    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.2; stroke-dasharray: 4 3; }
-    .box-r-solid { fill: #FEF2F2; stroke: #DC2626; stroke-width: 1.35; }
-    .box-dark { fill: #111827; stroke: #111827; stroke-width: 1.2; }
+    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.3; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.45; }
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.45; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.45; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.45; }
+    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.45; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.45; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.2; }
+    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.25; stroke-dasharray: 4 3; }
 
-    .bt { fill: #111827; font-size: 12.2px; font-weight: 700; }
-    .bs { fill: #4B5563; font-size: 11.4px; }
-    .bm { fill: #6B7280; font-size: 11px; }
-    .bt-w { fill: #FFFFFF; font-size: 12px; font-weight: 700; }
-    .bt-i { fill: #4338CA; font-size: 12px; font-weight: 700; }
-    .bt-b { fill: #1D4ED8; font-size: 12px; font-weight: 700; }
-    .bt-t { fill: #0F766E; font-size: 12px; font-weight: 700; }
-    .bt-g { fill: #047857; font-size: 12px; font-weight: 700; }
-    .bt-a { fill: #B45309; font-size: 12px; font-weight: 700; }
-    .bt-p { fill: #6D28D9; font-size: 12px; font-weight: 700; }
-    .bt-r { fill: #B91C1C; font-size: 12px; font-weight: 700; }
-    .bs-r { fill: #991B1B; font-size: 11.2px; }
+    .bt { fill: #111827; font-size: 13px; font-weight: 700; }
+    .bs { fill: #4B5563; font-size: 11.8px; }
+    .bt-i { fill: #4338CA; font-size: 13px; font-weight: 700; }
+    .bt-b { fill: #1D4ED8; font-size: 13px; font-weight: 700; }
+    .bt-t { fill: #0F766E; font-size: 13px; font-weight: 700; }
+    .bt-g { fill: #047857; font-size: 13px; font-weight: 700; }
+    .bt-a { fill: #B45309; font-size: 13px; font-weight: 700; }
+    .bt-p { fill: #6D28D9; font-size: 13px; font-weight: 700; }
+    .bt-r { fill: #B91C1C; font-size: 13px; font-weight: 700; }
+    .bs-r { fill: #991B1B; font-size: 11.8px; }
 
     .tag-i { fill: #EEF2FF; stroke: #C7D2FE; stroke-width: 1; }
     .tag-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
@@ -47,22 +42,19 @@
     .tag-a { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1; }
     .tag-p { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
     .tag-r { fill: #FEF2F2; stroke: #FECACA; stroke-width: 1; }
-    .tag-n { fill: #F3F4F6; stroke: #D1D5DB; stroke-width: 1; }
+    .tag-t-s { font-size: 11.8px; font-weight: 700; }
 
-    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.35; }
-    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.4; }
-    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.4; }
-    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.4; }
-    .wire-g { fill: none; stroke: #059669; stroke-width: 1.4; }
-    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.4; }
-    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.4; }
-    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.35; stroke-dasharray: 4 3; }
-    .wire-i-d { fill: none; stroke: #4F46E5; stroke-width: 1.35; stroke-dasharray: 4 3; }
-    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.35; stroke-dasharray: 4 3; }
-    .wire-a-d { fill: none; stroke: #D97706; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.45; }
+    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.5; }
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.5; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.5; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.5; }
+    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.5; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.5; }
+    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.4; stroke-dasharray: 4 3; }
+    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.4; stroke-dasharray: 4 3; }
 
-    .lbl { font-size: 11.2px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round; }
-    .lbl-k { fill: #374151; }
+    .lbl { font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 5px; stroke-linejoin: round; }
     .lbl-i { fill: #4338CA; }
     .lbl-b { fill: #1D4ED8; }
     .lbl-t { fill: #0F766E; }
@@ -72,11 +64,11 @@
     .lbl-r { fill: #B91C1C; }
 
     .step-n { fill: #FFFFFF; font-size: 11.5px; font-weight: 800; }
-    .water-line { stroke: #94A3B8; stroke-width: 1.2; stroke-dasharray: 6 4; }
+    .water-line { stroke: #94A3B8; stroke-width: 1.25; stroke-dasharray: 6 4; }
     .water-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.1; }
-    .water-t { fill: #334155; font-size: 12px; font-weight: 700; }
+    .water-t { fill: #334155; font-size: 12.5px; font-weight: 700; }
     .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.2; }
-    .foot-t { fill: #374151; font-size: 12px; font-weight: 600; }
+    .foot-t { fill: #374151; font-size: 12.5px; font-weight: 600; }
   </style>
   <defs>
     <marker id="ak" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4B5563" /></marker>
@@ -89,122 +81,100 @@
     <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
     <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
   </defs>
-  <rect x="0" y="0" width="1440" height="920" class="bg" />
-  <text x="24" y="34" class="title">Workbench OAR Integration: 3-Stage Evolution, Dual-Mode Backend &amp; 9+7 Convergence</text>
-  <text x="24" y="56" class="subtitle">From PR #9854's 4-process 3-hop bridge to PR #10241's direct multiplexed Node backend and PR #10242's 9-runtime parity</text>
-  <rect x="1086" y="18" width="330" height="28" rx="6" class="pill-muted" />
-  <text x="1251.0" y="36.5" text-anchor="middle" class="pill-muted-t">1 Multiplexed TCP · Core/Standalone · 9+7 Plan</text>
-  <line x1="24" y1="70" x2="1416" y2="70" class="rule" />
-  <text x="24" y="92" class="sec-hdr">1. Workbench → OAR Host Topology Evolution (Eliminating the Node → Python → Node 3-Hop Loop)</text>
-  <rect x="24" y="102" width="488" height="372" rx="10" class="panel" />
-  <rect x="24" y="102" width="4" height="46" rx="2" fill="#DC2626" />
-  <text x="40" y="123" class="p-title">Stage 1: PR #9854 3-Hop Bridge (Retired)</text>
-  <text x="40" y="141" class="p-sub">4 processes · 2 languages · 3 hops · per-thread Python proc</text>
-  <rect x="376" y="113" width="122" height="24" rx="5" class="tag-r" />
-  <text x="437.0" y="129.2" text-anchor="middle" class="bt-r">Deleted in #10241</text>
-  <line x1="24" y1="151" x2="512" y2="151" class="rule-soft" />
-  <rect x="44" y="160" width="448" height="42" rx="7" class="box-n" />
-  <text x="56" y="184" class="bt">Workbench Daemon (Node) — oar.ts + old oar-core.ts</text>
-  <line x1="210" y1="202" x2="210" y2="226" class="wire-r" marker-end="url(#ar)" />
-  <text x="222" y="218" class="lbl lbl-r">Hop 1: stdio JSON-RPC (1 proc/thread)</text>
-  <rect x="44" y="228" width="448" height="48" rx="7" class="box-r" />
-  <text x="56" y="252" class="bt-r">python -I workbench_oar.py (Per-Session Subprocess)</text>
-  <text x="56" y="273" class="bs-r">Re-hashed full directory SHA-256 on open · stale launch.json PATH</text>
-  <line x1="210" y1="276" x2="210" y2="300" class="wire-r" marker-end="url(#ar)" />
-  <text x="222" y="292" class="lbl lbl-r">Hop 2: ≤4 TCP sockets (HOL blocking)</text>
-  <rect x="44" y="302" width="448" height="48" rx="7" class="box-n" />
-  <text x="56" y="326" class="bt">OAR Session Host (Node) → Hop 3 → Agent Subprocess</text>
-  <text x="56" y="347" class="bs">Single-slot inFlight + socket.pause() · 35s serial close &gt; 20s limit</text>
-  <rect x="44" y="362" width="448" height="96" rx="7" class="box-r" />
-  <text x="56" y="386" class="bt-r">Root Pain Points Exposed in Audit</text>
-  <text x="56" y="407" class="bs-r">① Node calling local Node routed through Python amplified latency &amp; RAM</text>
-  <text x="56" y="425" class="bs-r">② Timeouts only called stdin.end() (orphan leak); inverted shutdown SLA</text>
-  <text x="56" y="443" class="bs-r">③ Diverged Core vs standalone code; released sessions once returned 503</text>
-  <rect x="532" y="102" width="884" height="372" rx="10" class="panel" />
-  <rect x="532" y="102" width="4" height="46" rx="2" fill="#4F46E5" />
-  <text x="548" y="123" class="p-title">Stage 2/3: PR #10241 Direct Node Skeleton + PR #10242 Parity (Target)</text>
-  <text x="548" y="141" class="p-sub">0 Python bridge processes · 1 shared multiplexed TCP socket · unified OarSessionBackend &amp; OarSessionDriver</text>
-  <rect x="1284" y="113" width="118" height="24" rx="5" class="tag-i" />
-  <text x="1343.0" y="129.2" text-anchor="middle" class="bt-i">Target Topology</text>
-  <line x1="532" y1="151" x2="1416" y2="151" class="rule-soft" />
-  <rect x="550" y="166" width="250" height="126" rx="7" class="box-p" />
-  <circle cx="570" cy="186" r="9.5" fill="#7C3AED" /><text x="570" y="190" text-anchor="middle" class="step-n">1</text>
-  <text x="586" y="190" class="bt-p">OarAdapter + OarSessionDriver</text>
-  <text x="562" y="211" class="bs">Unified entry for 9 OAR runtimes</text>
-  <text x="562" y="229" class="bs">Shared turn lock &amp; event projector</text>
-  <text x="562" y="247" class="bs">assertOarAbortConfirmed verification</text>
-  <text x="562" y="265" class="bs">onClosed eviction prevents zombies</text>
-  <line x1="800" y1="229" x2="836" y2="229" class="wire-i" marker-end="url(#ai)" />
-  <rect x="838" y="166" width="210" height="126" rx="7" class="box-i" />
-  <circle cx="858" cy="186" r="9.5" fill="#4F46E5" /><text x="858" y="190" text-anchor="middle" class="step-n">2</text>
-  <text x="874" y="190" class="bt-i">OarSessionBackend</text>
-  <text x="850" y="211" class="bs">configuredOarSessionOwner()</text>
-  <text x="850" y="229" class="bs">Reads LOOCHAT_OAR_CORE_*</text>
-  <text x="850" y="247" class="bs">Legacy PYTHON/ENTRY env</text>
-  <text x="850" y="265" class="bs">fails closed immediately</text>
-  <path d="M 1048 202 L 1084 202" class="wire-b" marker-end="url(#ab)" />
-  <path d="M 1048 264 L 1068 264 L 1068 318 L 1084 318" class="wire-t" marker-end="url(#at)" />
-  <rect x="1086" y="162" width="312" height="106" rx="7" class="box-b" />
-  <text x="1098" y="186" class="bt-b">Managed: CoreOarHostBackend</text>
-  <text x="1098" y="207" class="bs">Pure Node OarHostClient (855 LOC)</text>
-  <text x="1098" y="225" class="bs">All OAR threads share 1 multiplexed TCP</text>
-  <text x="1098" y="243" class="bs">Uses session_policy &amp; sessions.sqlite</text>
-  <text x="1098" y="261" class="bs">onLateResult prevents timed-out leaks</text>
-  <rect x="1086" y="280" width="312" height="86" rx="7" class="box-t" />
-  <text x="1098" y="304" class="bt-t">Standalone: LocalOarBackend</text>
-  <text x="1098" y="325" class="bs">Auto-selected when Core env is absent</text>
-  <text x="1098" y="343" class="bs">Invokes Daemon-local @botiverse/oar</text>
-  <text x="1098" y="361" class="bs">Zero Python Core dependency for dev</text>
-  <rect x="550" y="378" width="848" height="70" rx="7" class="box-n" />
-  <text x="562" y="402" class="bt">Key Contract Guarantees (PR #10241 + #10242 Combined)</text>
-  <text x="562" y="423" class="bs">• Launcher contract: workbench.ts passes absolute LOOCHAT_OAR_CORE_ROOT + HOST_ENTRY + sanitized ENV (rebuild apps/workbench)</text>
-  <text x="562" y="441" class="bs">• Shutdown &amp; parity: parallel ThreadManager.shutdown() + closeSharedCoreOarHostClients(); byte-identical SHA-256 fingerprint with Python</text>
-  <text x="24" y="498" class="sec-hdr">2. Web UI Observation / Read-Only Inventories &amp; 9+7 Agent Progressive Convergence</text>
-  <rect x="24" y="508" width="676" height="352" rx="10" class="panel" />
-  <rect x="24" y="508" width="4" height="46" rx="2" fill="#7C3AED" />
-  <text x="40" y="529" class="p-title">Event Projection, Status API &amp; Web UI (PR #10242)</text>
-  <text x="40" y="547" class="p-sub">Live stream rendering + status observation + read-only Skills/MCP views</text>
-  <rect x="574" y="519" width="112" height="24" rx="5" class="tag-p" />
-  <text x="630.0" y="535.2" text-anchor="middle" class="bt-p">Daemon → Web</text>
-  <line x1="24" y1="557" x2="700" y2="557" class="rule-soft" />
-  <rect x="40" y="568" width="316" height="120" rx="7" class="box-p" />
-  <text x="52" y="592" class="bt-p">Live Event Projection (oar-events.ts)</text>
-  <text x="52" y="613" class="bs">Root text_delta → message.delta</text>
-  <text x="52" y="631" class="bs">reasoning → reasoning.delta · usage → %</text>
-  <text x="52" y="649" class="bs">Composite [session,agentPath,call] IDs</text>
-  <text x="52" y="667" class="bs">Maps tool_call started/input/progress/end</text>
-  <rect x="368" y="568" width="316" height="120" rx="7" class="box-b" />
-  <text x="380" y="592" class="bt-b">Status &amp; Read-Only Inventory UI</text>
-  <text x="380" y="613" class="bs">GET /api/threads/:id/oar-status (5s / 200 null)</text>
-  <text x="380" y="631" class="bs">OarSessionStatus.tsx (EN/ZH/JA): phase/degraded</text>
-  <text x="380" y="649" class="bs">commands(cwd) slash autocomplete for all 9</text>
-  <text x="380" y="667" class="bs">Read-only SkillsPage / McpPage (no fake writes)</text>
-  <rect x="40" y="700" width="644" height="142" rx="7" class="box-r" />
-  <text x="52" y="724" class="bt-r">Mid-Term UX &amp; Protocol Gaps to Close</text>
-  <text x="52" y="745" class="bs-r">① Route installation()/models()/startLogin() through OarSessionBackend to remove dual @botiverse/oar drift</text>
-  <text x="52" y="763" class="bs-r">② Push OarSessionObservation over SSE; fix 11+ dropped OAR events &amp; O(N²) JSON.parse in oar-events.ts</text>
-  <text x="52" y="781" class="bs-r">③ Expose Core-ready steer_or_queue, compact, answer_question, stop_task &amp; workspace_write/read_only modes</text>
-  <text x="52" y="799" class="bs-r">④ Unify duplicate Dashboard &amp; Workbench /api/chat/sessions clients into shared @loopx/core-client</text>
-  <rect x="720" y="508" width="696" height="352" rx="10" class="panel" />
-  <rect x="720" y="508" width="4" height="46" rx="2" fill="#0F766E" />
-  <text x="736" y="529" class="p-title">9+7 Agent Convergence &amp; PR Merge Order</text>
-  <text x="736" y="547" class="p-sub">New agents onboard via OAR; legacy 7 stay zero-regression until upstream readiness</text>
-  <rect x="1284" y="519" width="118" height="24" rx="5" class="tag-t" />
-  <text x="1343.0" y="535.2" text-anchor="middle" class="bt-t">~65%–70% Wired</text>
-  <line x1="720" y1="557" x2="1416" y2="557" class="rule-soft" />
-  <rect x="736" y="568" width="664" height="76" rx="7" class="box-b" />
-  <text x="748" y="592" class="bt-b">9 OAR-Backed Agents (Wired + PR #10242 Parity)</text>
-  <text x="748" y="613" class="bs">cursor · codebuddy · devin · factory · grok · kimi · opencode · qoder · qwen</text>
-  <text x="748" y="631" class="bs">Wired: commands, read-only skills/mcpServers, 3 quotas, opencode fork, 5 checkUpdate (full_access only)</text>
-  <rect x="736" y="654" width="664" height="96" rx="7" class="box-a" />
-  <text x="748" y="678" class="bt-a">7 Native Adapters (Progressive Transport Migration)</text>
-  <text x="748" y="699" class="bs">Order: dsh.ts (89L) → claude.ts (528L) → agy.ts (635L) → pi.ts (1,077L) → codex.ts (1,532L standard chat)</text>
-  <text x="748" y="717" class="bs">Prerequisites: upstream requestApproval + local history CRUD + hot setModel/setEffort</text>
-  <text x="748" y="735" class="bs">Stays native: zcode, traex, multi-account cloning, Borrowed Tools &amp; Codex Realtime voice</text>
-  <rect x="736" y="760" width="664" height="82" rx="7" class="box-i" />
-  <text x="748" y="784" class="bt-i">Required PR Merge Order (Resolving #10241 vs #10242 5-File Overlap)</text>
-  <text x="748" y="805" class="bs">① #9854 (gate) → ② #10241 (direct Node skeleton, deletes workbench_oar.py) → ③ #10244 (Node 24)</text>
-  <text x="748" y="823" class="bs">→ ④ #10242 (rebased onto direct skeleton + green typescript-core) → ⑤ #10251 (first dual-track cut)</text>
-  <rect x="24" y="874" width="1392" height="32" rx="7" class="foot-bar" />
-  <text x="720" y="894.5" text-anchor="middle" class="foot-t">Workbench Roadmap: Land direct skeleton (#10241) → rebase parity (#10242) → add SSE &amp; live controls → shrink 7 native adapters as OAR matures</text>
+  <rect x="0" y="0" width="1440" height="690" class="bg" />
+  <text x="24" y="34" class="title">Workbench OAR Integration: 3-Stage Evolution &amp; 9+7 Convergence</text>
+  <text x="24" y="57" class="subtitle">From #9854's 4-process 3-hop bridge to #10241's single multiplexed Node socket and #10242's 9-runtime parity</text>
+  <rect x="1130" y="17" width="286" height="28" rx="6" class="pill-muted" />
+  <text x="1273.0" y="35.5" text-anchor="middle" class="pill-muted-t">1 Multiplexed TCP · Core / Standalone</text>
+  <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
+  <text x="24" y="95" class="sec-hdr">1. Connection Topology: Retired 3-Hop Bridge  →  Target Direct Dual-Mode Architecture</text>
+  <rect x="24" y="106" width="460" height="286" rx="10" class="panel" />
+  <rect x="24" y="106" width="4" height="40" rx="2" fill="#DC2626" />
+  <text x="40" y="132" class="p-title">Stage 1: #9854 3-Hop Bridge (Retired)</text>
+  <rect x="366" y="115" width="104" height="24" rx="5" class="tag-r" />
+  <text x="418.0" y="131" text-anchor="middle" class="tag-t-s" fill="#B91C1C">Cut in #10241</text>
+  <line x1="24" y1="148" x2="484" y2="148" class="rule-soft" />
+  <rect x="44" y="160" width="420" height="38" rx="8" class="box-n" />
+  <text x="58" y="184" class="bt">Workbench Daemon (Node)</text>
+  <line x1="176" y1="198" x2="176" y2="218" class="wire-r" marker-end="url(#ar)" />
+  <text x="188" y="212" class="lbl lbl-r">Hop 1 · 1 Python proc / thread</text>
+  <rect x="44" y="220" width="420" height="38" rx="8" class="box-r" />
+  <text x="58" y="244" class="bt-r">python -I workbench_oar.py</text>
+  <line x1="176" y1="258" x2="176" y2="278" class="wire-r" marker-end="url(#ar)" />
+  <text x="188" y="272" class="lbl lbl-r">Hop 2 · ≤4 TCP (HOL blocked)</text>
+  <rect x="44" y="280" width="420" height="38" rx="8" class="box-n" />
+  <text x="58" y="304" class="bt">Session Host (Node) → Hop 3 → Agent</text>
+  <rect x="44" y="332" width="420" height="44" rx="8" class="box-r" />
+  <text x="58" y="359" class="bt-r">Pain: 4 procs · 3 hops · orphan leaks · 35s close</text>
+  <rect x="508" y="106" width="908" height="286" rx="10" class="panel" />
+  <rect x="508" y="106" width="4" height="40" rx="2" fill="#4F46E5" />
+  <text x="524" y="132" class="p-title">Stage 2/3: #10241 Direct Node Skeleton + #10242 Parity</text>
+  <rect x="1324" y="115" width="78" height="24" rx="5" class="tag-i" />
+  <text x="1363.0" y="131" text-anchor="middle" class="tag-t-s" fill="#4338CA">Target</text>
+  <line x1="508" y1="148" x2="1416" y2="148" class="rule-soft" />
+  <rect x="528" y="168" width="240" height="124" rx="8" class="box-p" />
+  <circle cx="550" cy="191" r="10" fill="#7C3AED" /><text x="550" y="195" text-anchor="middle" class="step-n">1</text>
+  <text x="568" y="195" class="bt-p">OarAdapter + Driver</text>
+  <text x="542" y="216" class="bs">Unified entry for 9 runtimes</text>
+  <text x="542" y="235" class="bs">Shared turn lock &amp; projector</text>
+  <text x="542" y="254" class="bs">Clean onClosed eviction</text>
+  <line x1="768" y1="230" x2="804" y2="230" class="wire-i" marker-end="url(#ai)" />
+  <rect x="806" y="168" width="214" height="124" rx="8" class="box-i" />
+  <circle cx="828" cy="191" r="10" fill="#4F46E5" /><text x="828" y="195" text-anchor="middle" class="step-n">2</text>
+  <text x="846" y="195" class="bt-i">OarSessionBackend</text>
+  <text x="820" y="216" class="bs">Auto core vs standalone</text>
+  <text x="820" y="235" class="bs">Checks LOOCHAT_OAR_CORE_*</text>
+  <text x="820" y="254" class="bs">Legacy env fails closed</text>
+  <path d="M 1020 202 L 1058 202" class="wire-b" marker-end="url(#ab)" />
+  <path d="M 1020 264 L 1040 264 L 1040 290 L 1058 290" class="wire-t" marker-end="url(#at)" />
+  <rect x="1060" y="164" width="336" height="74" rx="8" class="box-b" />
+  <text x="1074" y="191" class="bt-b">Managed: CoreOarHostBackend</text>
+  <text x="1074" y="212" class="bs">OarHostClient · 1 multiplexed TCP to Core</text>
+  <rect x="1060" y="250" width="336" height="74" rx="8" class="box-t" />
+  <text x="1074" y="277" class="bt-t">Standalone: LocalOarBackend</text>
+  <text x="1074" y="298" class="bs">No Core env · local @botiverse/oar directly</text>
+  <rect x="528" y="336" width="868" height="40" rx="8" class="box-n" />
+  <text x="542" y="361" class="bt">0 Python procs · byte-identical SHA-256 fingerprint · onLateResult cleanup · parallel shutdown</text>
+  <text x="24" y="418" class="sec-hdr">2. Web UI Observation, 9+7 Agent Convergence &amp; Required PR Merge Order</text>
+  <rect x="24" y="428" width="456" height="200" rx="10" class="panel" />
+  <rect x="24" y="428" width="4" height="40" rx="2" fill="#7C3AED" />
+  <text x="40" y="454" class="p-title">Event Projection &amp; Web UI (#10242)</text>
+  <rect x="360" y="437" width="106" height="24" rx="5" class="tag-p" />
+  <text x="413.0" y="453" text-anchor="middle" class="tag-t-s" fill="#6D28D9">Daemon → Web</text>
+  <line x1="24" y1="470" x2="480" y2="470" class="rule-soft" />
+  <rect x="40" y="482" width="424" height="62" rx="8" class="box-p" />
+  <text x="54" y="509" class="bt-p">Live Stream + Status + Read-Only Views</text>
+  <text x="54" y="530" class="bs">oar-events · /oar-status (5s/200) · Skills/Mcp</text>
+  <rect x="40" y="554" width="424" height="60" rx="8" class="box-r" />
+  <text x="54" y="581" class="bt-r">Next: SSE · Live Controls · Probe Merge</text>
+  <text x="54" y="602" class="bs-r">Add SSE push · expose steer/compact · 1 OAR copy</text>
+  <rect x="500" y="428" width="456" height="200" rx="10" class="panel" />
+  <rect x="500" y="428" width="4" height="40" rx="2" fill="#0F766E" />
+  <text x="516" y="454" class="p-title">9 + 7 Agent Convergence</text>
+  <rect x="834" y="437" width="108" height="24" rx="5" class="tag-t" />
+  <text x="888.0" y="453" text-anchor="middle" class="tag-t-s" fill="#0F766E">~65–70% Wired</text>
+  <line x1="500" y1="470" x2="956" y2="470" class="rule-soft" />
+  <rect x="516" y="482" width="424" height="62" rx="8" class="box-b" />
+  <text x="530" y="509" class="bt-b">9 OAR: cursor · kimi · grok · opencode ...</text>
+  <text x="530" y="530" class="bs">Wired commands/skills/mcp · 3 quota · 1 fork</text>
+  <rect x="516" y="554" width="424" height="60" rx="8" class="box-a" />
+  <text x="530" y="581" class="bt-a">7 Native: dsh → claude → agy → pi → codex</text>
+  <text x="530" y="602" class="bs">Migrate after approval/history · keep zcode/traex</text>
+  <rect x="976" y="428" width="440" height="200" rx="10" class="panel" />
+  <rect x="976" y="428" width="4" height="40" rx="2" fill="#4F46E5" />
+  <text x="992" y="454" class="p-title">Merge Order (Resolves 5-File Overlap)</text>
+  <rect x="1308" y="437" width="94" height="24" rx="5" class="tag-i" />
+  <text x="1355.0" y="453" text-anchor="middle" class="tag-t-s" fill="#4338CA">Strict Order</text>
+  <line x1="976" y1="470" x2="1416" y2="470" class="rule-soft" />
+  <rect x="992" y="482" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="501" r="10" fill="#4F46E5" /><text x="1012" y="505" text-anchor="middle" class="step-n">1</text>
+  <text x="1030" y="505.5" class="bt">#9854 gate → #10241 direct Node skeleton</text>
+  <rect x="992" y="528" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="547" r="10" fill="#2563EB" /><text x="1012" y="551" text-anchor="middle" class="step-n">2</text>
+  <text x="1030" y="551.5" class="bt">#10244 Node 24 floor + Desktop sidecar</text>
+  <rect x="992" y="574" width="408" height="38" rx="7" class="box-n" />
+  <circle cx="1012" cy="593" r="10" fill="#0F766E" /><text x="1012" y="597" text-anchor="middle" class="step-n">3</text>
+  <text x="1030" y="597.5" class="bt">#10242 rebase parity → #10251 cut legacy</text>
+  <rect x="24" y="642" width="1392" height="32" rx="7" class="foot-bar" />
+  <text x="720" y="662.5" text-anchor="middle" class="foot-t">Roadmap: Land direct skeleton (#10241) → rebase parity (#10242) → add SSE &amp; live controls → slim 7 native adapters</text>
 </svg>
