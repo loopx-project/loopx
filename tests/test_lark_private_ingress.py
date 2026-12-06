@@ -1327,3 +1327,210 @@ def test_topic_lane_captures_do_not_trigger_false_gaps_or_reconnect(source_monit
     f.pages[0]["data"]["messages"].append(owner_source("om_foreign_topic"))
     assert f.monitor.observe() == ["owner-app"]
     assert f.monitor.health(f.binding["binding_id"])["source_gap_count"] == 1
+
+
+def test_private_ingress_observes_and_recovers_dropped_p2p_thread_reply(source_monitor):
+    f = source_monitor
+    f.binding["context_kind"] = "steward"
+    f.binding["provider_ref"] = "p" * 24
+    f.binding["operator_ref"] = "o" * 24
+    f.transport.core = SimpleNamespace(
+        root=f.root.parent / "external-requests",
+        history_answer_correction_candidate=lambda *_a, **_kw: False,
+    )
+    f.transport.core.root.mkdir(parents=True, exist_ok=True)
+    f.carrier["request_ref"] = "0" * 24
+    f.carrier["status"] = "delivered"
+    (f.root / "known.json").write_text(json.dumps(f.carrier))
+
+    # Top-level chat-messages-list returns only the thread root (not replies inside the thread).
+    f.pages[0]["data"]["messages"] = [
+        owner_source("om_known", thread_id="omt_p2p_1", create_time="1050000"),
+    ]
+    base_runner = f.transport.runner
+    thread_calls = []
+
+    def runner(args, cwd=None, timeout=None):
+        if "api" in args and "/open-apis/im/v1/messages" in args:
+            params = json.loads(args[args.index("--params") + 1])
+            assert params["container_id_type"] == "thread"
+            assert params["container_id"] == "omt_p2p_1"
+            thread_calls.append(params)
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [
+                            {
+                                "message_id": "om_known",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "create_time": "1050000",
+                                "deleted": False,
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                            {
+                                "message_id": "om_thread_replied",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_known",
+                                "create_time": "1060000",
+                                "deleted": False,
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                            {
+                                "message_id": "om_bot_reply",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_thread_replied",
+                                "create_time": "1065000",
+                                "deleted": False,
+                                "sender": {"id": "cli_owner", "sender_type": "app"},
+                            },
+                            {
+                                "message_id": "om_thread_dropped",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_known",
+                                "create_time": "1080000",
+                                "deleted": False,
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                            {
+                                # Within the 5s live race window (clock=1100.0 -> window_end=1095.0): must be ignored.
+                                "message_id": "om_thread_inflight",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_known",
+                                "create_time": "1098000",
+                                "deleted": False,
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                        ],
+                    },
+                }),
+                "stderr": "",
+            }
+        if "+messages-mget" in args:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "data": {
+                        "messages": [
+                            {
+                                "message_id": "om_thread_replied",
+                                "chat_id": "oc_owner",
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                                "msg_type": "text",
+                                "content": "Already replied in thread",
+                            },
+                            {
+                                "message_id": "om_thread_dropped",
+                                "chat_id": "oc_owner",
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                                "msg_type": "text",
+                                "content": "Dropped thread follow-up",
+                            },
+                        ],
+                    },
+                }),
+                "stderr": "",
+            }
+        if "/open-apis/im/v1/messages/mget" in args:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_thread_replied",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_known",
+                                "create_time": "1060000",
+                                "msg_type": "text",
+                                "body": {"content": json.dumps({"text": "Already replied in thread"})},
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                            {
+                                "message_id": "om_thread_dropped",
+                                "chat_id": "oc_owner",
+                                "thread_id": "omt_p2p_1",
+                                "root_id": "om_known",
+                                "parent_id": "om_known",
+                                "create_time": "1080000",
+                                "msg_type": "text",
+                                "body": {"content": json.dumps({"text": "Dropped thread follow-up"})},
+                                "sender": {"id": "ou_owner", "sender_type": "user"},
+                            },
+                        ],
+                    },
+                }),
+                "stderr": "",
+            }
+        return base_runner(args, cwd, timeout)
+
+    f.transport.runner = runner
+    assert f.monitor.observe() == ["owner-app"]
+    assert len(thread_calls) == 1
+    health = f.monitor.health(f.binding["binding_id"])
+    assert health["status"] == "gap"
+    assert health["source_gap_count"] == 2  # om_thread_replied (reply_observed=True) + om_thread_dropped
+    assert health["without_reply_count"] == 1
+
+    candidates = list(f.monitor.answer_candidates())
+    assert len(candidates) == 1
+    profile, history = candidates[0]
+    assert profile == "owner-app"
+    assert history["message_id"] == "om_thread_dropped"
+    assert history["content"] == "Dropped thread follow-up"
+    assert history["thread_id"] == "omt_p2p_1"
+    assert history["root_id"] == "om_known"
+    assert history["parent_id"] == "om_known"
+
+
+def test_private_ingress_thread_read_failure_marks_unavailable_and_preserves_top_level_gaps(source_monitor):
+    f = source_monitor
+    f.pages[0]["data"]["messages"] = [
+        owner_source("om_known", thread_id="omt_fail_1", create_time="1050000"),
+    ]
+    base_runner = f.transport.runner
+
+    def runner(args, cwd=None, timeout=None):
+        if "api" in args and "/open-apis/im/v1/messages" in args:
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [{
+                            "message_id": "om_wrong_chat",
+                            "chat_id": "oc_foreign",
+                            "thread_id": "omt_fail_1",
+                            "create_time": "1060000",
+                            "sender": {"id": "ou_owner", "sender_type": "user"},
+                        }],
+                    },
+                }),
+                "stderr": "",
+            }
+        return base_runner(args, cwd, timeout)
+
+    f.transport.runner = runner
+    assert f.monitor.observe() == []
+    health = f.monitor.health(f.binding["binding_id"])
+    assert health["status"] == "unavailable"
+    assert health["source_gap_count"] == 0

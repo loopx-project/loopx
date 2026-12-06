@@ -271,11 +271,68 @@ def _project_capture(_path: Path, row: Any) -> dict[str, Any]:
     return row
 
 
+_MAX_OBSERVED_THREADS = 12
+_MAX_THREAD_PAGES = 4
+_THREAD_LOOKBACK_SECONDS = 7 * 86400
+
+
 def _base_private_source(source: object) -> dict[str, Any]:
     """Compare private p2p source identity across top-level and topic/auto-topic lanes."""
     if not isinstance(source, Mapping):
         return {}
     return {key: value for key, value in source.items() if key != "topic_ref"}
+
+
+def _message_timestamp_seconds(row: Mapping[str, Any]) -> float | None:
+    raw = row.get("create_time")
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw) / 1000.0
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return float(text) / 1000.0
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _recent_p2p_thread_ids(
+    messages: list[Mapping[str, Any]],
+    bound: list[dict[str, Any]],
+    *,
+    cutoff: float,
+) -> list[str]:
+    """Select bounded recent private thread IDs from live window messages and captures."""
+    ranked: dict[str, float] = {}
+    for row in messages:
+        thread_id = str(row.get("thread_id") or "").strip()
+        if not thread_id:
+            continue
+        ts = _message_timestamp_seconds(row) or 0.0
+        if thread_id not in ranked or ts > ranked[thread_id]:
+            ranked[thread_id] = ts
+    for row in bound:
+        event = row.get("event")
+        if not isinstance(event, Mapping):
+            continue
+        thread_id = str(event.get("thread_id") or "").strip()
+        if not thread_id:
+            continue
+        ts = _message_timestamp_seconds(event)
+        if ts is not None and ts < cutoff:
+            continue
+        score = ts if ts is not None else cutoff
+        if thread_id not in ranked or score > ranked[thread_id]:
+            ranked[thread_id] = score
+    ordered = sorted(ranked.items(), key=lambda item: (-item[1], item[0]))
+    return [thread_id for thread_id, _ in ordered[:_MAX_OBSERVED_THREADS]]
 
 
 class PrivateIngressObserver:
@@ -500,6 +557,63 @@ class PrivateIngressObserver:
             raise ValueError("provider history destination changed")
         return page, more, token
 
+    def _thread_messages(
+        self,
+        profile: str,
+        chat: str,
+        thread_id: str,
+        *,
+        cancelled: Callable[[], bool],
+    ) -> list[Mapping[str, Any]]:
+        """Read bounded messages inside one private thread (omitted by chat-messages-list)."""
+        transport = self.transport
+        collected: list[Mapping[str, Any]] = []
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        for _ in range(_MAX_THREAD_PAGES):
+            if cancelled():
+                raise OSError("source observation stopped")
+            params: dict[str, Any] = {
+                "container_id_type": "thread",
+                "container_id": thread_id,
+                "page_size": 50,
+                "sort_type": "ByCreateTimeAsc",
+            }
+            if page_token:
+                params["page_token"] = page_token
+            result = call(
+                lambda argv, cwd, _timeout: transport.runner(argv, cwd, 5),
+                lark_args(
+                    cli_bin=transport.cli_bin,
+                    profile=profile,
+                    tail=["api", "GET", "/open-apis/im/v1/messages", "--params", json.dumps(params), "--as", "bot"],
+                ),
+            )
+            if result.get("returncode") != 0:
+                raise OSError("thread history unavailable")
+            payload = json_payload(result)
+            data = payload.get("data")
+            items = data.get("items") if isinstance(data, Mapping) else None
+            if payload.get("code", 0) != 0 or payload.get("ok") is False or not isinstance(items, list):
+                raise ValueError("thread history payload invalid")
+            for item in items:
+                if (not isinstance(item, Mapping) or not isinstance(item.get("message_id"), str)
+                        or not item["message_id"] or item.get("chat_id") != chat
+                        or item.get("thread_id") not in (None, "", thread_id)):
+                    raise ValueError("thread history destination changed")
+                collected.append(item)
+            has_more = bool(data.get("has_more")) if isinstance(data, Mapping) else False
+            next_token = data.get("page_token") if isinstance(data, Mapping) else None
+            if not has_more:
+                break
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                raise ValueError("thread history cursor repeated")
+            seen_tokens.add(next_token)
+            page_token = next_token
+        else:
+            raise ValueError("bounded thread history observation remains incomplete")
+        return collected
+
     def _observe(self, binding: dict[str, Any], records: list[dict[str, Any]],
                  state: dict[str, Any], cancelled: Callable[[], bool]) -> bool:
         transport = self.transport
@@ -569,6 +683,26 @@ class PrivateIngressObserver:
                 raise ValueError("historical source cursor repeated")
             history_tokens.add(str(token))
             history.update(page_token=token, seen_tokens=sorted(history_tokens))
+        threads_incomplete = False
+        seen_message_ids = {row["message_id"] for row in messages}
+        for thread_id in _recent_p2p_thread_ids(messages, bound, cutoff=now - _THREAD_LOOKBACK_SECONDS):
+            if cancelled():
+                raise OSError("source observation stopped")
+            try:
+                thread_rows = self._thread_messages(profile, chat, thread_id, cancelled=cancelled)
+            except (OSError, ValueError, KeyError, TypeError):
+                threads_incomplete = True
+                continue
+            for row in thread_rows:
+                ts = _message_timestamp_seconds(row)
+                if ts is not None and ts > window_end:
+                    continue  # Preserve live WebSocket admission race window.
+                msg_id = row["message_id"]
+                if msg_id not in seen_message_ids:
+                    seen_message_ids.add(msg_id)
+                    messages.append(row)
+                if ts is None or ts >= start:
+                    live_refs.add(msg_id)
         if cancelled():
             raise OSError("source observation stopped")
         current = next((row for row in transport.bindings.read()["bindings"]
@@ -606,7 +740,7 @@ class PrivateIngressObserver:
         reconnect = any(not gaps[ref]["reply_observed"] for ref in (gaps.keys() - prior_gaps) & live_refs)
         # Only source identifiers and content-free observations persist. A
         # source missing from a later window is never silently forgotten.
-        behind = window_end < end - 1
+        behind = window_end < end - 1 or threads_incomplete
         state.update(source_fingerprint=fingerprint, last_checked_at=now,
                      last_complete_at=window_end,
                      window_start=start, window_end=window_end, gaps=gaps, history=history,
