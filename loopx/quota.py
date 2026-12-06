@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import shlex
 from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
 
 if TYPE_CHECKING:
@@ -12,9 +11,7 @@ if TYPE_CHECKING:
 
 from .control_plane import compact_control_plane_policy
 from .control_plane.effect_program import (
-    ReceiptBoundMonitorPhase,
-    ReceiptBoundReplayPhase,
-    ReceiptBoundTerminalPhase,
+    ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase, ReceiptBoundTerminalPhase,
 )
 from .control_plane.goals.activation import goal_is_stopped
 from .control_plane.quota.blocked_retry import overlay_active_turn_retries
@@ -54,7 +51,7 @@ from .control_plane.quota.scheduler_ack import (
     record_quota_scheduler_ack_for_decision,
 )
 from .control_plane.quota.settlement import (
-    read_heartbeat_settlement,
+    attach_auxiliary_monitor_settlement_resume,
     read_quota_spend_precheck,
     settlement_result_payload,
 )
@@ -824,6 +821,7 @@ def build_quota_should_run(
     goal_ref: Mapping[str, object] | None = None,
     authoritative_fallback_todo_items: FallbackTodoSource = None,
     app_scheduler_state_observer: Callable[[Mapping[str, object]], None] | None = None,
+    reuse_fresh_canonical_snapshot: bool = False,
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
@@ -848,6 +846,7 @@ def build_quota_should_run(
         codex_app_automation_id=codex_app_automation_id, scheduler_execution_context=scheduler_execution_context,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         receipt_bound_todo_id=receipt_bound_todo_id, requested_action_todo_id=requested_action_todo_id,
+        retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
         receipt_bound_terminal_phase=receipt_bound_terminal_phase,
@@ -861,6 +860,7 @@ def build_quota_should_run(
         runtime_root=runtime_root, workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
         replan_explore_reader=read_explore_context, app_scheduler_state_observer=app_scheduler_state_observer,
+        reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
     )
 
 
@@ -986,73 +986,6 @@ def build_quota_slot_spend_event(
         source=source, generated_at=generated_at,
     )
 
-
-def _attach_auxiliary_monitor_settlement_resume(
-    result: dict[str, object],
-    *,
-    runtime_root: Path | None,
-    registry_path: Path | None,
-    goal_id: str,
-    agent_id: str | None,
-    todo_id: str | None,
-    turn_instance_id: str | None,
-    available_capabilities: object,
-    goal_ref: Mapping[str, object] | None,
-) -> None:
-    # The open-work readback may now select another Todo. Render the
-    # original receipt's closeout separately; never borrow that selection
-    # to construct this Turn's refresh/spend commands.
-    from .control_plane.agents.capability_gate import runtime_capabilities_for_cli_projection
-    from .control_plane.quota.settlement import (
-        attach_settlement_progress,
-        build_turn_scoped_cli_settlement_plan,
-    )
-
-    readback = read_heartbeat_settlement(
-        cast(Path, runtime_root), goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-        turn_instance_id=turn_instance_id, registry_path=registry_path, goal_ref=goal_ref,
-    )
-    if readback is None or readback.identity.value is None:
-        raise RuntimeError("auxiliary monitor receipt lost its original settlement readback")
-    attach_settlement_progress(
-        result, readback, registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
-    )
-    identity = readback.identity.value
-    prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
-    prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
-    scoped_args = "".join(
-        f" --available-capability {shlex.quote(capability)}"
-        for capability in runtime_capabilities_for_cli_projection(available_capabilities)
-    )
-    progress = _as_dict(readback.progress)
-    plan = build_turn_scoped_cli_settlement_plan(
-        goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
-        turn_instance_id=identity.turn_instance_id, replan_obligation_id=identity.replan_obligation_id,
-        command_prefix=prefix, scoped_cli_args=scoped_args, lifecycle_actor_args="",
-        quota_spend_source=str(progress["quota_spend_source"]), goal_ref=goal_ref, composed_settlement=True,
-    )
-    ordered_steps = _dict_items(plan.as_dict().get("ordered_steps"))
-    result["settlement_resume"] = {
-        "schema_version": "auxiliary_monitor_settlement_resume_v0",
-        "identity": identity.as_dict(),
-        "progress_ref": "$.settlement_progress",
-        "next_step": next((step for step in ordered_steps if step.get("kind") == progress["next_step"]), None),
-        "grants_new_delivery": False,
-    }
-    # A later discovery projection is not a second settlement plan. The
-    # top-level resume/readback above owns this original Turn's closeout.
-    raw_after = result.get("after")
-    after = raw_after if isinstance(raw_after, Mapping) else {}
-    contract = after.get("interaction_contract")
-    cli = contract.get("cli_channel") if isinstance(contract, Mapping) else None
-    selected = after.get("selected_todo")
-    selected_id = selected.get("todo_id") if isinstance(selected, Mapping) else None
-    if isinstance(cli, dict) and selected_id != identity.todo_id:
-        cli.pop("settlement_plan", None)
-        cli.pop("next_cli_actions", None)
-        cli.update(spend_allowed_now=False, spend_after_validation=False, settlement_resume_ref="$.settlement_resume")
-
-
 def record_quota_monitor_poll(
     status_payload: dict[str, object],
     *,
@@ -1173,7 +1106,7 @@ def record_quota_monitor_poll(
         and isinstance(continuation, Mapping)
         and continuation.get("settlement_binding_matches_observation") is False
     ):
-        _attach_auxiliary_monitor_settlement_resume(
+        attach_auxiliary_monitor_settlement_resume(
             result, runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
             agent_id=agent_id, todo_id=normalized_receipt_todo_id, turn_instance_id=turn_instance_id,
             available_capabilities=available_capabilities, goal_ref=goal_ref,

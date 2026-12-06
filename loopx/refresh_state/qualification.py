@@ -21,6 +21,9 @@ from ..control_plane.goals.vision_checkpoint import (
 )
 from ..control_plane.quota.blocked_retry import require_blocked_retry_wait
 from ..control_plane.quota.settlement import QuotaSettlementReadback, SettlementIdentity
+from ..control_plane.quota.settlement_workspace_causality import (
+    uses_registered_verification_workspace,
+)
 from ..control_plane.runtime.time import chronology_key, now_local_iso
 from ..control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from ..control_plane.todos.completion_validation_accountability import (
@@ -49,12 +52,6 @@ def _dict_or_none(value: object) -> dict[str, object] | None:
 
 def _dict_or_empty(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
-
-
-def _str_list_or_empty(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item) for item in value if isinstance(item, str)]
 
 
 @dataclass(frozen=True)
@@ -169,6 +166,7 @@ def qualify_vision_replan_and_completion(
         explicit_action=recommended_action,
         next_step=normalized_next_action,
         next_step_basis=next_action_basis,
+        admitted_next_step_basis=(settlement_readback.admission_next_action_basis if settlement_readback else None),
         source_context=recommendation_context,
         runs=newest_first_runs,
         agent_id=normalized_agent_id or None,
@@ -221,8 +219,8 @@ def qualify_vision_replan_and_completion(
             },
             goal_id=read_goal_id,
             agent_id=read_agent_id,
-            review_pages=_str_list_or_empty(explore_review.get("result_pages"))
-            or None,
+            review_pages=explore_review.get("result_pages"),
+            preferred_yardstick_todo_id=settlement_identity.todo_id if settlement_identity else None,
         )
 
     selected_obligation = settlement_replan_guard.get("selected_obligation_id")
@@ -504,14 +502,32 @@ def resolve_refresh_delivery_workspace(
                     break
         raw_task_repo = selected_contract.get("task_repository")
         task_repository = str(raw_task_repo) if isinstance(raw_task_repo, str) else None
-        explicit_req = goal_context.explicit_peer_worktree_requirement
+        explicit_value = goal_context.explicit_peer_worktree_requirement
+        explicit_req = explicit_value if isinstance(explicit_value, bool) else None
+        registered_verification = uses_registered_verification_workspace(
+            settlement_workspace_requirement, task_repository=task_repository,
+            explicit_peer_worktree_requirement=explicit_value,
+        )
+        if registered_verification and delivery_workspace is not None:
+            registered_project = goal_context.resolved_project
+            if registered_project is None:
+                raise ValueError("read-only verification requires a registered Goal workspace")
+            observed_path = delivery_workspace_path or Path.cwd()
+            if observed_path.resolve() != registered_project.resolve():
+                registered = capture_delivery_workspace_fn(
+                    current_path=registered_project,
+                    local_goal_id=goal_id,
+                    local_project_root=registered_project,
+                )
+                if registered is None or (
+                    registered["workspace_identity"] != delivery_workspace["workspace_identity"]
+                ):
+                    raise ValueError("read-only verification must use the registered Goal repository")
         delivery_workspace, peer_independent_worktree_required = (
             qualify_delivery_workspace_isolation(
                 delivery_workspace,
                 multi_agent_goal=goal_context.multi_agent_goal,
-                explicit_peer_worktree_requirement=(
-                    explicit_req if isinstance(explicit_req, bool) else None
-                ),
+                explicit_peer_worktree_requirement=False if registered_verification else explicit_req,
                 task_repository=task_repository,
             )
         )

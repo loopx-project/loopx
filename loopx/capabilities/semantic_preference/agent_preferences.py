@@ -5,7 +5,7 @@ from typing import Any
 
 from ...command_invocation import loopx_cli_argv
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 def agent_preferences(*, registry_path: Path, runtime_root: Path, goal_id: str,
@@ -99,7 +99,8 @@ def extend_turn_start_dispatch(
             "ordering": "before_work"},
     )
 
-    extra = dispatch_turn_start_hooks((hook,))
+    with effect_runtime_request_scope():
+        extra = dispatch_turn_start_hooks((hook,))
     # Another Goal/Agent's journal does not opt this scope into preference
     # context. Retirements and expiry remain present and must invalidate cache.
     if snapshot is not None and snapshot.get("ok") and snapshot.get("status") == "absent":

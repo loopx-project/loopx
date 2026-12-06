@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { linkDaemon, startDaemon, openUi, api, launchBrowser, closeSettings, openCollaboration } from '../harness.mjs';
 
-const SOCKET_IN_HOME = '.local/state/loochat/daemon.sock';
+const SOCKET_IN_HOME = '.local/state/loopx-workbench/daemon.sock';
 
 let root;
 let nodeSocket;
@@ -21,7 +21,7 @@ before(async () => {
   const nodeHome = join(root, 'devbox');
   mkdirSync(nodeHome);
   nodeSocket = join(nodeHome, SOCKET_IN_HOME);
-  node = await startDaemon({ LOOCHAT_SOCKET: nodeSocket, LOOCHAT_TERM_SHELL: '/bin/sh' });
+  node = await startDaemon({ LOOPX_WORKBENCH_SOCKET: nodeSocket, LOOPX_WORKBENCH_TERM_SHELL: '/bin/sh' });
 
   hub = await startDaemon();
 
@@ -60,7 +60,7 @@ test('a machine gets join settings once and appears online when the node connect
   await panel.getByRole('button', { name: '生成接入配置', exact: true }).click();
   const settings = panel.locator('.host-join-lines');
   await settings.waitFor();
-  joinToken = (await settings.innerText()).match(/LOOCHAT_HUB_TOKEN=(.+)/)[1];
+  joinToken = (await settings.innerText()).match(/LOOPX_WORKBENCH_HUB_TOKEN=(.+)/)[1];
   const row = panel.locator('.host-row', { hasText: 'devbox' });
   await row.getByText('离线', { exact: true }).waitFor();
   assert.match(await row.innerText(), /还没连上来/);
@@ -173,33 +173,32 @@ test('on a phone, switching machines stays on the thread list', async () => {
   }
 });
 
-test('handover creates and persists a draft only on the selected remote machine', async () => {
-  await page.getByRole('tab',{name:'devbox'}).click();
-  await page.locator('.sidebar .thread-item',{hasText:'开发机上的对话'}).click();
-  const beforeLocal=await (await api(hub,'/api/threads')).json();
-  const beforeRemote=await (await api(node,'/api/threads')).json();
+test('handoff creates a continuation thread only on the selected remote machine', async () => {
+  await page.getByRole('tab', { name: 'devbox' }).click();
+  await page.locator('.sidebar .thread-item', { hasText: '开发机上的对话' }).click();
+  const beforeLocal = await (await api(hub, '/api/threads')).json();
+  const beforeRemote = await (await api(node, '/api/threads')).json();
   await page.getByLabel('这个对话的更多操作').click();
-  await page.getByRole('menuitem', { name: '分叉与交接', exact: true }).click();
-  await page.getByRole('menuitem',{name:'交接',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'交接',exact:true});
-  await dialog.locator('.handover-summary').waitFor();
-  const summary=await dialog.locator('.handover-summary').innerText();
-  assert.ok(summary.includes('远端机器（ID：devbox）'));
-  await dialog.getByRole('button',{name:'新建接手对话'}).click();
-  await dialog.waitFor({state:'detached'});
-  await page.locator('.topbar-title',{hasText:'开发机上的对话（接手）'}).waitFor();
-  assert.equal(await page.locator('.composer textarea').inputValue(),summary);
-  const created=(await (await api(node,'/api/threads')).json()).filter(t=>!beforeRemote.some(old=>old.id===t.id));
-  assert.equal(created.length,1);assert.equal(created[0].cwd,node.workdir);assert.equal(created[0].agentSessionId,null);
-  assert.equal((await (await api(hub,'/api/threads')).json()).length,beforeLocal.length);
-  const key=`host:devbox:${created[0].id}`;
-  assert.equal(await page.evaluate(key=>JSON.parse(localStorage.getItem('calli.drafts'))[key].text,key),summary);
-  await page.getByRole('tab',{name:'本机'}).click();
-  await page.locator('.sidebar .thread-title',{hasText:'本机的对话'}).waitFor();
-  assert.equal(await page.locator('.composer textarea').inputValue(),'');
-  await page.getByRole('tab',{name:'devbox'}).click();
-  await page.locator('.sidebar .handover-group .thread-item',{hasText:'开发机上的对话'}).click();
-  assert.equal(await page.locator('.composer textarea').inputValue(),summary);
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const dialog = page.locator('.fork-subchat-dialog');
+  await dialog.waitFor();
+  await dialog.locator('.fork-composer textarea').fill('在远端继续排查');
+  const [forkRes] = await Promise.all([
+    page.waitForResponse(r => r.url().includes('/hosts/devbox/proxy/threads/') && r.url().endsWith('/fork') && r.request().method() === 'POST'),
+    dialog.getByRole('button', { name: '接力并发送', exact: true }).click(),
+  ]);
+  assert.equal(forkRes.status(), 201);
+  await dialog.waitFor({ state: 'detached' });
+  await page.locator('.topbar-title', { hasText: '在远端继续排查' }).waitFor();
+  const created = (await (await api(node, '/api/threads')).json()).filter(t => !beforeRemote.some(old => old.id === t.id));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].cwd, node.workdir);
+  assert.equal(created[0].forkKind, 'handoff');
+  assert.equal((await (await api(hub, '/api/threads')).json()).length, beforeLocal.length);
+  await page.getByRole('tab', { name: '本机' }).click();
+  await page.locator('.sidebar .thread-title', { hasText: '本机的对话' }).waitFor();
+  await page.getByRole('tab', { name: 'devbox' }).click();
+  await page.locator('.sidebar .handover-group .thread-item', { hasText: '开发机上的对话' }).waitFor();
 });
 
 test('a machine that drops says so in place of its threads, and is back after a retry', async () => {
@@ -216,7 +215,7 @@ test('a machine that drops says so in place of its threads, and is back after a 
   // The hub's own machine is still a click away.
   assert.equal(await page.getByRole('tab', { name: '本机' }).count(), 1);
 
-  node = await startDaemon({ LOOCHAT_SOCKET: nodeSocket });
+  node = await startDaemon({ LOOPX_WORKBENCH_SOCKET: nodeSocket });
   await api(node, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: node.workdir, title: '回来以后的对话' }) });
   await node.connectRelay(hub, joinToken);
   await down.getByRole('button', { name: '重试' }).click();
@@ -258,7 +257,7 @@ test('a remote member leaves a result file, and the page downloads it', async ()
   }
   const result = view.messages?.find(m => m.kind === 'result' && m.resultFile);
   assert.ok(result, 'the result names the file the member left');
-  const exchange = `/tmp/loochat-exchange/${root.id}`;
+  const exchange = `/tmp/loopx-workbench-exchange/${root.id}`;
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true });
     const page = await context.newPage();
@@ -303,11 +302,11 @@ for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark'])
       assert.ok(box && box.x >= 0 && box.x + box.width <= p.viewportSize().width);
       await submit.click();
       await panel.locator('.host-join-lines').waitFor();
-      assert.match(await panel.locator('.host-join-lines').innerText(), /LOOCHAT_HUB_URL=.*\nLOOCHAT_HUB_TOKEN=/);
+      assert.match(await panel.locator('.host-join-lines').innerText(), /LOOPX_WORKBENCH_HUB_URL=.*\nLOOCHAT_HUB_TOKEN=/);
       await p.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished.catch(() => {}))));
-      if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-        mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-        await p.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `${label}.png`) });
+      if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+        mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+        await p.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `${label}.png`) });
       }
       await panel.getByRole('button', { name: '完成', exact: true }).click();
       assert.equal(await panel.locator('.host-join-lines').count(), 0);

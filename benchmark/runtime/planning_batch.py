@@ -28,7 +28,7 @@ from loopx.control_plane.goals.planning_batch import (
 )
 from loopx.control_plane.todos.contract import TODO_ACTION_KIND_PATTERN
 
-from .planning import task_plan_packet
+from . import planning as _planning
 
 __all__ = [
     "PlanningBatchCommandError",
@@ -71,7 +71,7 @@ def apply_initial_plan(env: dict[str, str], proposal: dict[str, object]) -> dict
         cli=cli,
         cwd=env["LOOPX_PROJECT"],
         env=env,
-        packet_reader=lambda: task_plan_packet(env, cli),
+        packet_reader=lambda: _planning.task_plan_packet(env, cli),
         project=env["LOOPX_PROJECT"],
     )
     result = apply_planning_batch(

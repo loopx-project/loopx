@@ -132,9 +132,6 @@ export function effectRuntimeErrorPayload(
   return {
     kind: "internal_failure",
     code: "unexpected_handler_error",
-    message: boundedMessage(
-      `Effect runtime handler failed unexpectedly: ${(error as any)?.message || String(error)}`,
-      "Effect runtime handler failed unexpectedly",
-    ),
+    message: "Effect runtime handler failed unexpectedly",
   };
 }

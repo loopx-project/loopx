@@ -357,7 +357,7 @@ const runTurn = (text, turnId, done) => {
       review: { status: 'inProgress', riskLevel: null, userAuthorization: null, rationale: null }, action });
     notify('item/autoApprovalReview/completed', { turnId, reviewId, startedAtMs: 1, completedAtMs: 2,
       targetItemId: id, decisionSource: 'agent', review: { status: denied ? 'denied' : 'approved',
-        riskLevel: denied ? 'critical' : 'low', userAuthorization: 'high', rationale: denied ? 'too risky' : 'authorized' }, action });
+        riskLevel: denied ? 'critical' : 'low', userAuthorization: null, rationale: denied ? 'too risky' : 'authorized' }, action });
     notify('item/completed', { turnId, item: { type: 'commandExecution', id, command, cwd: '/tmp/one',
       status: denied ? 'failed' : 'completed', exitCode: denied ? 1 : 0, aggregatedOutput: denied ? 'auto-review denied' : 'gone', durationMs: 5 } });
     say(`auto-review:${denied ? 'denied' : 'approved'}`);
@@ -394,7 +394,7 @@ const runTurn = (text, turnId, done) => {
   }
   if (text === 'delayed') { setTimeout(done, 5000); return; }
   if (text.includes('slow')) return; // only turn/interrupt ends this
-  say(`echo:${text}`);
+  say(process.env.FAKE_CODEX_FINAL_REPLY ?? `echo:${text}`);
   if (process.env.FAKE_TELEMETRY) billedTokens += 150;
   const tokenUsage = process.env.FAKE_TELEMETRY ? { total: { totalTokens: billedTokens, inputTokens: billedTokens * .8, outputTokens: billedTokens * .2, cachedInputTokens: billedTokens * .4 }, last: { totalTokens: 150, inputTokens: 120, outputTokens: 30, cachedInputTokens: 60, reasoningOutputTokens: 10 }, modelContextWindow: 100000 } : text.includes('usage')
     ? {
@@ -510,8 +510,8 @@ rl.on('line', (line) => {
           if (activeTurn !== id) return;
           let task = process.env.FAKE_CODEX_VOICE_TASK;
           if (task === 'voice-delegate') {
-            if (!voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
-            const target = /loochat send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
+            if (!voiceInstructions.includes('<loopx-context kind="coordination">') && !voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
+            const target = /(?:loopx-context|loochat) send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
             const args = target ? ['send', target] : ['spawn', '--agent', process.env.FAKE_CODEX_VOICE_AGENT ?? 'worker', '--name', 'voice-worker'];
             const command = { args: [...args, '--message-file', '-', '--request-id', 'voice-first'], text: process.env.FAKE_CODEX_VOICE_MESSAGE ?? 'LOOCHAT_ENV' };
             coordinationFixture(`LOOCHAT_COMMAND:${Buffer.from(JSON.stringify(command)).toString('base64')}`);
@@ -615,13 +615,22 @@ rl.on('line', (line) => {
       if (typeof msg.params?.model === 'string') currentModel = msg.params.model;
       ensureRollout();
       return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
-    case 'thread/resume':
+    case 'thread/resume': {
       currentWebSearch = msg.params?.config?.web_search ?? null;
       threadId = msg.params?.threadId ?? threadId;
       if (typeof msg.params?.sandbox === 'string') currentSandbox = msg.params.sandbox.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       if (typeof msg.params?.approvalPolicy === 'string') currentApproval = msg.params.approvalPolicy;
       if (typeof msg.params?.approvalsReviewer === 'string') currentApprovalsReviewer = msg.params.approvalsReviewer;
-      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId ?? threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+      const responseId = process.env.FAKE_CODEX_RESUME_ID === 'missing' ? undefined
+        : process.env.FAKE_CODEX_RESUME_ID ?? threadId;
+      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: responseId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+    }
+    case 'thread/name/set': {
+      const failure = process.env.FAKE_CODEX_NAME_ERROR;
+      return out({ jsonrpc: '2.0', id: msg.id, ...(failure
+        ? { error: { code: Number(failure), message: 'Could not persist thread name' } }
+        : { result: {} }) });
+    }
     case 'turn/start': {
       if (activeTurn) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'ActiveTurnNotSteerable' } });
       applyTurnOverrides(msg.params ?? {});

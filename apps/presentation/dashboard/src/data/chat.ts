@@ -4,7 +4,7 @@ import {sourceReadApiUrl} from "./local-status-query";
 import type {OracleEvidence} from "./goal-acceptance-observation";
 import { HANDOFF_MODES, EXECUTION_HANDOFF_MODES, type ExecutionHandoffMode } from "../../../../../loopx/control_plane/coordination/handoff_mode_vocabulary.js";
 import { normalizeGoalDraft } from "../../../../../loopx/control_plane/collaboration/goal_draft.js";
-import { parseTurnStep, type TurnStep } from "./turn-steps.js";
+import { parseTurnStep, parseTurnStepOutcomes, type TurnStep, type TurnStepOutcome } from "./turn-steps.js";
 import { z } from "zod";
 import {normalizeExploreMeasurements} from "../../../../../loopx/control_plane/capabilities/explore_measurements.js";
 import { actionSourceBasisSchema, todoUpdateSourceBasisSchema } from "./action-source-basis.js";
@@ -33,6 +33,21 @@ export function exportConfigurationBackup(goalIds?: string[]) {
   return requestJson<ConfigurationBackupResult & {backup: Record<string, unknown>}>("/api/chat/configuration-backup/export", {
     method: "POST", body: JSON.stringify(goalIds === undefined ? {} : {goal_ids: goalIds}),
   });
+}
+
+export type ConfigurationBackupComparison = {
+  ok: boolean; status: "compared"; before_sha256: string; after_sha256: string;
+  before_goal_ids: string[]; after_goal_ids: string[]; only_in_before: string[]; only_in_after: string[];
+  before_machine_configuration_present: boolean; after_machine_configuration_present: boolean;
+  change_count: number; changes: {path: string; before_present: boolean; after_present: boolean; before?: unknown; after?: unknown}[];
+};
+
+export function compareConfigurationSnapshots(before: Record<string, unknown>, after: Record<string, unknown>) {
+  const body = JSON.stringify({before, after});
+  if (new TextEncoder().encode(body).byteLength > 64 * 1024 * 1024) {
+    throw new Error("Combined configuration snapshots exceed the 64 MiB comparison limit.");
+  }
+  return requestJson<ConfigurationBackupComparison>("/api/chat/configuration-backup/compare", {method: "POST", body});
 }
 
 export function restoreConfigurationCheckpoint(backup: Record<string, unknown>, execute: boolean) {
@@ -477,6 +492,7 @@ export const typedActionProposalSchema = z.object({
   gate: z.record(z.string(), z.unknown()).nullable().optional(),
   error: z.record(z.string(), z.unknown()).nullable().optional(),
   checkpoint: z.record(z.string(), z.unknown()).nullable().optional(),
+  creation_retry_available: z.literal(true).optional(),
   failure: z.record(z.string(), z.unknown()).nullable().optional(),
   canonical_update_basis: actionSourceBasisSchema.optional(),
   // The workspace a Goal creation resolved to, named for the owner's review.
@@ -650,6 +666,14 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
   return parsedPayload as T;
 }
 
+const metaGoalEvidence = z.object({
+  evidence_ref: z.string(), summary: z.string().nullish(),
+  verification_result: z.object({
+    value: z.number().nullable(), planned_method_id: z.string(), executed_method_id: z.string(),
+    change_reason: z.string().optional(), result_ref: z.string(), exit_code: z.number().optional(),
+  }).optional(),
+});
+
 export async function readTodoRequest(goalId: string, todoId: string, signal: AbortSignal, sourceNamespace?: string, readSourceUrl?: string) {
   const query = new URLSearchParams({goal_id: goalId, todo_id: todoId});
   if (sourceNamespace) query.set("source_namespace", sourceNamespace);
@@ -659,10 +683,26 @@ export async function readTodoRequest(goalId: string, todoId: string, signal: Ab
     ok: z.literal(true), goal_id: z.string(), todo_id: z.string(), text: z.string(),
     status: z.string(), archive_state: z.string(), updated_at: z.string().nullable(),
     evidence: z.string().nullable().optional(), note: z.string().nullable().optional(),
+    stride_meta_goal: z.union([z.object({unavailable: z.literal(true)}), z.object({
+      decision_ref: z.string(), agent_id: z.string(), action: z.string(),
+      evidence_unavailable: z.literal(true).optional(),
+      meta_goal: z.object({todo_id: z.string(), objective: z.string(), resolution_criterion: z.string(),
+        measurement_basis: z.object({
+          authoritative: z.object({unit: z.string(), higher_is_better: z.boolean()}),
+          verification: z.object({threshold: z.number()}).optional(),
+        }).optional(),
+        resolution: z.string().optional(), previous_decision_ref: z.string().optional()}),
+      next_probe: z.object({scope: z.string(), prediction: z.string(), adoption_criterion: z.string(),
+        cost_bound: z.string(), minimum_evidence: z.string()}),
+      evidence: z.array(metaGoalEvidence), subsequent_evidence: z.array(metaGoalEvidence).optional(),
+      latest_verification: metaGoalEvidence.optional(),
+    })]).optional(),
     review_basis: todoUpdateSourceBasisSchema.optional(),
     source_access: z.object({namespace: z.string()}).optional(),
   }).parse(await requestJson<unknown>(url, {signal}));
   if (result.goal_id !== goalId || result.todo_id !== todoId) throw new Error("Task source changed");
+  if (result.stride_meta_goal && "meta_goal" in result.stride_meta_goal &&
+      result.stride_meta_goal.meta_goal.todo_id !== todoId) throw new Error("Meta-goal source changed");
   if (expectedNamespace && result.source_access?.namespace !== expectedNamespace) throw new Error("Task source changed");
   return result;
 }
@@ -805,17 +845,22 @@ export type AgentModelDiscovery = {
   schema_version: "loopx_chat_agent_model_options_v1";
   agent_id: string;
   supported: boolean;
-  model: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
-  reasoning_effort?: { id: string; label: string; selected: string; options: AgentModelOption[] } | null;
+  model: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
+  reasoning_effort?: { id: string; label: string; selected: string | null; options: AgentModelOption[] } | null;
 };
 
-export function discoverAgentModelOptions(agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string) {
+export function discoverAgentModelOptions(
+  agentId: string, signal?: AbortSignal, goalId?: string, modelId?: string, projectRef?: string,
+) {
   return requestJson<AgentModelDiscovery>("/api/chat/agent-model-options", {
-    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(goalId ? {goal_id: goalId} : {}), ...(modelId ? {agent_model_id: modelId} : {})}),
+    method: "POST", signal, body: JSON.stringify({agent_id: agentId, ...(projectRef ? {project_ref: projectRef} : goalId ? {goal_id: goalId} : {}),
+      ...(modelId ? {agent_model_id: modelId} : {})}),
   });
 }
 
 export type ChatStreamEvent = {
+  step_outcomes?: TurnStepOutcome[];
+  replay_after?: string;
   event_id: string;
   sequence: number;
   kind: string;
@@ -1095,10 +1140,10 @@ const chatMessagePageSchema = z.object({
   visible_page_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
-// A long original transcript can outlive the interactive request budget even
-// when each verified page succeeds. Apply the same bounded read deadline to
-// its pages and fresh source checks; caller cancellation still takes priority.
-const CHAT_HISTORY_READ_TIMEOUT_MS = 30_000;
+// Apply one bounded read deadline to transcript pages and fresh source checks.
+export const CHAT_HISTORY_READ_TIMEOUT_MS = 30_000;
+const MAX_VERIFIED_HISTORY_MESSAGES = 50_000;
+const MAX_VERIFIED_HISTORY_BASIS_CHARS = 6 + Math.ceil(MAX_VERIFIED_HISTORY_MESSAGES / 200) * 64;
 
 type ChatHistoryReadProgress = {
   first: ChatSessionSnapshot;
@@ -1213,14 +1258,13 @@ async function readChatSessionHistory(session: ChatSessionSummary | string, sign
 }
 
 function historyBasisMatches(basis: string, count: number) {
-  const match = /^([1-9][0-9]{0,3}):([a-f0-9]+)$/.exec(basis);
-  return match !== null && count >= 1 && count <= 5000 && Number(match[1]) === count
+  const match = /^([1-9][0-9]{0,4}):([a-f0-9]+)$/.exec(basis);
+  return match !== null && count >= 1 && count <= MAX_VERIFIED_HISTORY_MESSAGES && Number(match[1]) === count
     && match[2].length === Math.ceil(count / 200) * 64;
 }
 
 function historyImageHeaders(linkImages: boolean): HeadersInit | undefined {
-  // The linked bytes are same-origin resources. A separately configured Chat
-  // server still uses the compatible inline representation.
+  // The linked bytes are same-origin resources; a separate Chat origin stays inline.
   return linkImages && !configuredChatOrigin ? {"X-LoopX-History-Images": "linked"} : undefined;
 }
 
@@ -1240,7 +1284,7 @@ async function tryResumeChatSessionHistory(session: ChatSessionSummary, saved: C
   }
   if (!snapshot || snapshot.history_resume === undefined) return null; // Restart or older service.
   const proof = z.object({schema_version: z.literal("loopx_chat_history_resume_v1"),
-    base: z.literal(basis), next: z.string().max(1605)}).safeParse(snapshot.history_resume);
+    base: z.literal(basis), next: z.string().max(MAX_VERIFIED_HISTORY_BASIS_CHARS)}).safeParse(snapshot.history_resume);
   if (!proof.success || snapshot.ok !== true || snapshot.schema_version !== "loopx_chat_store_v1"
     || !snapshot.session || !sameHistorySource(snapshot.session, session) || Object.hasOwn(snapshot, "message_page")
     || !Array.isArray(snapshot.messages) || snapshot.messages.length > 200
@@ -1572,6 +1616,8 @@ function parseSseBlock(block: string): ChatStreamEvent | null {
     const parsed = JSON.parse(data) as Partial<ChatStreamEvent>;
     if (!parsed.kind || !parsed.payload || typeof parsed.payload !== "object") return null;
     return {
+      ...(Array.isArray(parsed.step_outcomes) ? {step_outcomes: parseTurnStepOutcomes(parsed.step_outcomes)} : {}),
+      ...(typeof parsed.replay_after === "string" ? {replay_after: parsed.replay_after} : {}),
       event_id: String(parsed.event_id ?? ""),
       sequence: Number(parsed.sequence ?? 0),
       kind: String(parsed.kind),
@@ -1605,6 +1651,18 @@ function waitForRetry(ms: number, signal?: AbortSignal) {
   });
 }
 
+function isTerminalChatEvent(kind: string) {
+  return kind === "turn.completed" || kind === "turn.interrupted" || kind === "turn.failed";
+}
+
+function deliveredEvent(id: string, cursor: string): boolean {
+  if (!id || !cursor) return false;
+  if (id === cursor) return true;
+  // Core cursors are decimal journal sequences. Older opaque IDs support exact replay suppression.
+  return /^[1-9]\d*$/.test(id) && /^[1-9]\d*$/.test(cursor)
+    && (id.length < cursor.length || (id.length === cursor.length && id < cursor));
+}
+
 export async function streamChatTurn(
   eventsUrl: string,
   onEvent: (event: ChatStreamEvent) => void,
@@ -1623,7 +1681,11 @@ export async function streamChatTurn(
     signal?.throwIfAborted();
     const origin = typeof window === "undefined" ? "http://127.0.0.1" : window.location.origin;
     const url = new URL(chatApiUrl(eventsUrl), origin);
-    if (cursor) url.searchParams.set("after", cursor);
+    const requestedCursor = cursor;
+    if (requestedCursor) {
+      url.searchParams.set("after", requestedCursor);
+      url.searchParams.set("recover", "terminal");
+    }
     const attempt = new AbortController();
     const abortAttempt = () => attempt.abort();
     signal?.addEventListener("abort", abortAttempt, { once: true });
@@ -1659,10 +1721,20 @@ export async function streamChatTurn(
           buffer = buffer.slice(boundary + 2);
           const event = parseSseBlock(block);
           if (event) {
-            if (event.event_id) cursor = event.event_id;
-            onEvent(event);
-            signal?.throwIfAborted();
-            terminal = ["turn.completed", "turn.interrupted", "turn.failed"].includes(event.kind);
+            const endsTurn = isTerminalChatEvent(event.kind);
+            const accept = event.replay_after === undefined
+              ? !deliveredEvent(event.event_id, cursor)
+              : endsTurn && requestedCursor !== "" && event.replay_after === cursor;
+            if (accept) {
+              onEvent(event);
+              signal?.throwIfAborted();
+              if (event.event_id) cursor = event.event_id;
+              if (endsTurn) {
+                terminal = true;
+                void reader.cancel().catch(() => {});
+                break;
+              }
+            }
           }
           boundary = buffer.indexOf("\n\n");
         }
@@ -1755,11 +1827,13 @@ const managedTaskEntrySchema = z.object({ok: z.literal(true), session_id: z.stri
 export type ManagedTaskEntry = z.infer<typeof managedTaskEntrySchema>;
 export type ManagedTaskTurn = z.infer<typeof managedTaskTurnSchema>;
 
-const managedTaskValidationSchema = z.object({
+const managedTaskOutcomeSchema = z.object({
   native_loopx: z.object({
     schema_version: z.literal("loopx_turn_execution_v0"),
     dry_run: z.literal(false),
     validation_stage: z.literal("task_postcondition"),
+    status: z.literal("committed").optional().catch(undefined),
+    quota_slot_spend_count: z.number().int().nonnegative().optional().catch(undefined),
     receipt: z.object({ok: z.literal(true), lineage: z.object({
       goal_id: z.string(), agent_id: z.string(), todo_id: z.string(),
     })}),
@@ -1772,16 +1846,16 @@ const managedTaskValidationSchema = z.object({
   }),
 });
 
-/** Read independent checks from an already verified managed Task turn. */
-export function readManagedTaskValidation(turn: ManagedTaskTurn) {
+/** Read the independent check and settled debit from a verified managed Task Turn. */
+export function readManagedTaskOutcome(turn: ManagedTaskTurn) {
   if (turn.status !== "completed") return undefined;
-  const parsed = managedTaskValidationSchema.safeParse(turn.response);
+  const parsed = managedTaskOutcomeSchema.safeParse(turn.response);
   if (!parsed.success) return undefined;
-  const {receipt: {lineage}, validation} = parsed.data.native_loopx;
+  const {receipt: {lineage}, validation, status, quota_slot_spend_count} = parsed.data.native_loopx;
   const {actor, todo_id: todoId} = turn.loopx_request;
   if (lineage.goal_id !== actor.goal_id || lineage.agent_id !== actor.agent_id || lineage.todo_id !== todoId
     || validation.ok !== (validation.status === "passed")) return undefined;
-  return validation;
+  return {validation, quotaSlotsSpent: status === "committed" && validation.ok ? quota_slot_spend_count : undefined};
 }
 
 function verifyManagedTaskTurn(turn: ManagedTaskTurn, target: ManagedConversationTarget, operationId: string, todoId?: string) {
@@ -1975,17 +2049,18 @@ export function sendLoopXMessage(sessionId: string, message: string, deliveryMod
   });
 }
 
+type TurnStreamOptions = {
+  onDelta?: (text: string) => void;
+  onActivity?: (label: string, step: TurnStep | null) => void;
+  onStepOutcomes?: (outcomes: readonly TurnStepOutcome[]) => void;
+  onPhase?: (phase: string, turnId: string) => void;
+  signal?: AbortSignal;
+};
+
 export async function sendChatTurnStreaming(
   sessionId: string,
   message: string,
-  options: {
-    attachments?: ChatImageAttachmentInput[];
-    clientTurnId?: string;
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions & { attachments?: ChatImageAttachmentInput[]; clientTurnId?: string } = {},
 ) {
   const clientTurnId = options.clientTurnId ?? crypto.randomUUID();
   const accepted = await acceptChatTurn(
@@ -2008,12 +2083,7 @@ async function receiveChatTurnStreaming(
   sessionId: string,
   turnId: string,
   eventsUrl: string,
-  options: {
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions = {},
 ) {
   let finalResponse: unknown = null;
   let steeredIntoTurnId: string | undefined;
@@ -2026,6 +2096,9 @@ async function receiveChatTurnStreaming(
       eventsUrl,
       (event) => {
         options.onPhase?.(event.kind, turnId);
+        if (event.step_outcomes?.length && isTerminalChatEvent(event.kind)) {
+          options.onStepOutcomes?.(event.step_outcomes);
+        }
         if (event.kind === "answer.delta" || event.kind === "assistant.delta") {
           options.onDelta?.(String(event.payload.text ?? ""));
         }
@@ -2097,12 +2170,7 @@ export async function readCompletedChatTurn(sessionId: string, turnId: string, s
 export async function resumeChatTurnStreaming(
   sessionId: string,
   turnId: string,
-  options: {
-    onDelta?: (text: string) => void;
-    onActivity?: (label: string, step: TurnStep | null) => void;
-    onPhase?: (phase: string, turnId: string) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: TurnStreamOptions = {},
 ) {
   return receiveChatTurnStreaming(
     sessionId,
@@ -2964,8 +3032,11 @@ const larkTopicEventRejectionReasons = [
   "self_message",
   "invalid_routing_state",
   "not_addressed",
+  "worker_co_addressed",
   "historical_context_only",
   "bot_message",
+  "bot_loop_hop_limit",
+  "bot_loop_cooldown",
   "human_identity_unverified",
 ] as const;
 export type LarkTopicEventRejectionReason = typeof larkTopicEventRejectionReasons[number];

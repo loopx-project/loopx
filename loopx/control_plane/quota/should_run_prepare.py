@@ -38,6 +38,7 @@ from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
 )
+from ..goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
 from ..quota.blocked_transition_notice import build_blocked_transition_notice
 from ..quota.error_codes import HeartbeatReceiptIdentityConflictError
 from ..effect_runtime import EffectRuntimeRejected
@@ -186,7 +187,9 @@ class _QuotaDecisionPreparation:
     resolved_scheduler_context: SchedulerExecutionContextResolution
     delivery_continuity_anchor: dict[str, Any] | None
     delivery_continuity_todo: dict[str, Any] | None
+    prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
     vision_initialization_context: dict[str, Any] | None = None
+    captured_local_workspace: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -258,6 +261,7 @@ def _prepare_quota_replan_context(
     receipt_bound_guard_turn_instance_id: str | None,
     receipt_bound_replan_review: Mapping[str, Any] | None,
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None,
+    preferred_todo_id: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Project the current frontier and contextualize its receipt-bound review."""
     # Once the settlement owner verifies writeback, an old review's sources
@@ -286,6 +290,7 @@ def _prepare_quota_replan_context(
             receipt_bound_replan_obligation_id if reconstruct_review else None
         ),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        preferred_todo_id=preferred_todo_id,
     )
     replan_obligation = (
         None
@@ -312,6 +317,7 @@ def _prepare_quota_replan_context(
             explore_reader=replan_explore_reader,
             goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
             todo_items=agent_todo_terminal_source_items,
+            preferred_todo_id=preferred_todo_id,
         )
     return goal_frontier_context, replan_obligation
 
@@ -745,6 +751,7 @@ def _prepare_quota_should_run_item(
     health_items: list[Any],
     receipt_bound_todo_id: str | None,
     requested_action_todo_id: str | None,
+    retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None,
     receipt_bound_replan_obligation_id: str | None,
@@ -756,6 +763,7 @@ def _prepare_quota_should_run_item(
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, Any] | None = None,
+    reuse_fresh_canonical_snapshot: bool = False,
 ) -> _QuotaDecisionPreparation:
     quota = cast(dict[str, Any], item.get("quota")) if isinstance(item.get("quota"), dict) else {}
     state = str(quota.get("state") or "unknown")
@@ -765,6 +773,11 @@ def _prepare_quota_should_run_item(
     if not goal_health_ok:
         reason = "status or contract health is not ok; skip automatic compute"
     agent_identity = build_quota_agent_identity(item, agent_id=requested_agent_id)
+    agent_frontier_id = (
+        normalize_todo_claimed_by(agent_identity.get("agent_id"))
+        if isinstance(agent_identity, dict)
+        else None
+    )
     item, project_asset, agent_lane_recommendation = _scope_status_item_to_agent_lane(
         item=item,
         latest_runs=_goal_latest_runs(status_payload, goal_id=safe_goal_id),
@@ -776,6 +789,11 @@ def _prepare_quota_should_run_item(
         item=item, project_asset=project_asset, available=available_capabilities,
     )
     effective_available_capabilities = availability["effective"]
+    # Prepared facts only accelerate waits for an active vision. The frontier
+    # can still build wait facts from its terminal rows when needed.
+    latest_vision = latest_agent_vision_from_status_payload(
+        status_payload, goal_id=safe_goal_id, agent_id=agent_frontier_id,
+    )
     user_todo_summary, agent_todo_summary, agent_todo_display_views, user_todo_source_items = select_quota_todo_contexts(
         item.get("user_todos"),
         project_asset.get("user_todos") if project_asset else None,
@@ -783,6 +801,8 @@ def _prepare_quota_should_run_item(
         project_asset.get("agent_todos") if project_asset else None,
         agent_identity=agent_identity,
         available_capabilities=effective_available_capabilities,
+        reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        consume_vision_wait_basis=latest_vision is not None,
     )
     # Only this Agent source is consumed as summary, planning and retained
     # terminal rows below. User-source and general display calls stay single-view.
@@ -1027,11 +1047,6 @@ def _prepare_quota_should_run_item(
         capability_monitor_fallback = scoped_user_gate_fallback = workspace_guard = None
     else:
         workspace_guard = None
-    agent_frontier_id = (
-        normalize_todo_claimed_by(agent_identity.get("agent_id"))
-        if isinstance(agent_identity, dict)
-        else None
-    )
     registered_agent_ids = (
         list(agent_identity.get("registered_agents") or [])
         if isinstance(agent_identity, dict)
@@ -1059,7 +1074,32 @@ def _prepare_quota_should_run_item(
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
         receipt_bound_replan_review=receipt_bound_replan_review,
         replan_explore_reader=replan_explore_reader,
+        preferred_todo_id=receipt_bound_todo_id,
     )
+    initial_choice = (
+        requested_action_todo_id or retained_action_selection_todo_id
+        if not (receipt_bound_todo_id or receipt_bound_replan_obligation_id) else None
+    )
+
+    def prioritize_initial_replan_todo(
+        obligation: dict[str, Any], selected_todo: Mapping[str, object] | None,
+    ) -> dict[str, Any]:
+        # A retained choice can be deferred by an independent replan. Only the
+        # projected selection survives that reentry as the Turn's Todo.
+        if initial_choice is None or selected_todo is None:
+            return obligation
+        selected_todo_id = normalize_todo_id(selected_todo.get("todo_id"))
+        if selected_todo_id != initial_choice:
+            return obligation
+        entries = (obligation.get("replan_context") or {}).get("todo_meta_goals")
+        if not entries or any(row["meta_goal"]["todo_id"] == selected_todo_id for row in entries):
+            return obligation
+        return attach_receipt_replan_context(
+            obligation, None, goal_id=safe_goal_id, agent_id=agent_frontier_id,
+            source_status=status_payload, explore_reader=replan_explore_reader,
+            goal_acceptance_contract=(agent_todo_summary or {}).get("goal_acceptance_contract"),
+            todo_items=agent_todo_display_views["terminal"], preferred_todo_id=selected_todo_id,
+        ) or obligation
     replan_scope = goal_frontier_context.get("replan_scope") or {}
     goal_frontier_projection = (
         cast(dict[str, Any], goal_frontier_context.get("goal_frontier_projection"))
@@ -1149,4 +1189,5 @@ def _prepare_quota_should_run_item(
         resolved_scheduler_context=resolved_scheduler_context,
         delivery_continuity_anchor=delivery_continuity_anchor,
         delivery_continuity_todo=delivery_continuity_todo,
+        prioritize_initial_replan_todo=prioritize_initial_replan_todo,
     )

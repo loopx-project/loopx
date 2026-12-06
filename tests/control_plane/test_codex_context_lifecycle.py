@@ -43,6 +43,7 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "registry": str(tmp_path / "registry.json"),
         "runtime_root": str(tmp_path / "runtime"),
         "should_run": True,
+        "agent_identity": {"runtime_available_capabilities": []},
         "selected_todo": {"todo_id": "todo_fixture", "claimed_by": "agent"},
         "execution_preparation": {
             "schema_version": "execution_preparation_v0",
@@ -68,6 +69,7 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "goal_id": "fixture",
         "agent_id": "agent",
         "todo_id": "todo_fixture",
+        "runtime_available_capabilities": [],
         "claim_workspace": {
             "path": str(tmp_path.resolve()), "device": tmp_path.stat().st_dev, "inode": tmp_path.stat().st_ino,
         },
@@ -1394,3 +1396,40 @@ def test_numeric_subtree_cannot_relocate_a_float_into_an_integer_field(tmp_path,
     destination = result["changes"]["changed"]["destination"]
     assert "from" not in destination  # Whole-subtree reuse would copy 1.0.
     assert json.dumps(destination["changed"]["number"]["value"]) == "1"
+
+
+def test_codex_context_hook_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver import semantic_unit_hook
+
+    event = setup(tmp_path, monkeypatch)
+    project(tmp_path)
+
+    seen: list[object | None] = []
+    orig_update = turn_envelope.update_native_context_lifecycle
+    orig_semantic = semantic_unit_hook.run_locked_semantic_unit_hook
+    orig_resolve = context._resolve_codex_context_hook_output
+
+    def spy_update(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_update(*args, **kwargs)
+
+    def spy_semantic(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_semantic(*args, **kwargs)
+
+    def spy_resolve(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(turn_envelope, "update_native_context_lifecycle", spy_update)
+    monkeypatch.setattr(semantic_unit_hook, "run_locked_semantic_unit_hook", spy_semantic)
+    monkeypatch.setattr(context, "_resolve_codex_context_hook_output", spy_resolve)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "SessionStart", "source": "compact"})
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 3
+    assert all(token is not None for token in seen)
+    assert len({id(token) for token in seen}) == 1

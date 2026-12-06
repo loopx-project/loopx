@@ -10,7 +10,7 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from loopx.cli import main
+from loopx.entrypoint import main
 from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -501,6 +501,72 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
         service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id="todo_other")
 
 
+def linked_goal_registry(source_controller, tmp_path):
+    source_root, source_registry = source_controller.coordination_runtime_root, source_controller.registry_path
+    source = json.loads(source_registry.read_text())
+    source["common_runtime_root"] = str(source_root)
+    source_registry.write_text(json.dumps(source))
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    registry = shared / "registry.global.json"
+    linked = {**source, "registry_role": "global-local", "common_runtime_root": str(shared),
+              "goals": [{**row, "source_registry": str(source_registry)} for row in source["goals"]]}
+    registry.write_text(json.dumps(linked))
+    return registry
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit_selection", [False, True])
+def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, monkeypatch, provider, explicit_selection):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.chat_runtime import ChatRuntimeController
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    _, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, source_controller, *_ = steward
+    goal_id, agent_id = actor["goal_id"], actor["agent_id"]
+    source_root = source_controller.coordination_runtime_root
+    registry = linked_goal_registry(source_controller, tmp_path)
+    shared = registry.parent
+    linked = json.loads(registry.read_text())
+    controller = ChatRuntimeController(store=store, codex_bin=source_controller.codex_bin,
+        registry_path=registry, project_contexts=source_controller.project_contexts)
+    service = ManagedSessionTurn(controller)
+    session_id = session["session_id"]
+    original_calls = capture.read_bytes()
+    original_spend = _spend_run_count(source_root, goal_id=goal_id)
+    requested = todo_id if explicit_selection else None
+
+    try:
+        accepted, created = service.submit(session_id, agent_id=agent_id, operation_id="linked-native", todo_id=requested)
+        assert created
+        completed = finish(controller, accepted)
+        assert completed["status"] == "completed", completed.get("error")
+        result = (completed.get("response") or {}).get("native_loopx", {})
+        assert result.get("status") == "committed", result
+        assert result["validation"]["status"] == "passed" and result["effects"]["quota_spent"] is True
+        readback = cli(source_controller, "todo", "list", "--goal-id", goal_id, "--todo-id", todo_id)
+        assert readback["todo"]["status"] == "done"
+        assert _spend_run_count(source_root, goal_id=goal_id) == original_spend + 1
+        calls = capture.read_bytes()
+        assert sum(json.loads(row)["method"] == "turn/start" for row in calls[len(original_calls):].splitlines()) == 1
+        replay, created = service.submit(session_id, agent_id=agent_id, operation_id="linked-native", todo_id=requested)
+        assert not created and replay["turn_id"] == completed["turn_id"]
+        assert capture.read_bytes() == calls
+
+        for row in linked["goals"]:
+            row["source_registry"] = str(tmp_path / "unavailable-source.json")
+        registry.write_text(json.dumps(linked))
+        with pytest.raises((OSError, ValueError), match="source_registry|original managed Goal"):
+            service.submit(session_id, agent_id=agent_id, operation_id="missing-source", todo_id=requested)
+        assert store.turn_for_client(session_id, "managed.missing-source") is None
+        assert capture.read_bytes() == calls
+        assert _spend_run_count(source_root, goal_id=goal_id) == original_spend + 1
+        assert not (shared / "goals" / goal_id).exists()
+    finally:
+        controller.close()
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_native_preparer_declining_a_claim_keeps_the_native_refusal(steward, tmp_path, monkeypatch, provider):
     from loopx.control_plane.turn_driver import codex_execution_preparation
@@ -845,7 +911,7 @@ def test_native_submission_history_read_allows_input_and_rejects_changed_binding
     entered, release, quota_checked = Event(), Event(), Event()
     params = {}
     if report:
-        window = {"window_id": "fixture-window", "subscription_revision": 1}
+        window = {"window_id": "fixture-window", "subscription_revision": 1, "goal_id": actor["goal_id"]}
         operation = "report." + window["window_id"]
         params = {"work_kind": "report", "report_window": window}
     else:
@@ -1237,7 +1303,8 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
 
     def fake_start(cls, *, work_dir, objective, resume_thread_id=None, history=None,
                    runtime_profile="restricted", team_plan_context=None, executor_model=None,
-                   env=None, idle_timeout_sec=None, hard_timeout_sec=None):
+                   env=None, idle_timeout_sec=None, hard_timeout_sec=None,
+                   workspace_instructions_loaded=False):
         return cls(
             work_dir=work_dir,
             objective=objective,
@@ -1248,6 +1315,7 @@ def test_native_steward_advancement_and_report_run_on_qualified_antigravity_fall
             model_placeholder="MODEL_PLACEHOLDER_M427",
             reasoning_effort="high",
             runtime_profile=runtime_profile,
+            workspace_instructions_loaded=workspace_instructions_loaded,
         )
 
     def fake_turn(self, message, event_sink=None, **_kwargs):

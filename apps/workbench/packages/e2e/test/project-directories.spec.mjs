@@ -13,10 +13,10 @@ before(async () => {
   mkdirSync(remoteHome);
   mkdirSync(localHome);
   mkdirSync(join(localHome, 'local-only'));
-  const socket = join(remoteHome, '.local/state/loochat/daemon.sock');
+  const socket = join(remoteHome, '.local/state/loopx-workbench/daemon.sock');
   remote = await startDaemon({
-    HOME: remoteHome, LOOCHAT_SOCKET: socket, FAKE_CODEX_RPC_LOG: join(root, 'codex-rpc.jsonl'),
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')] }] }),
+    HOME: remoteHome, LOOPX_WORKBENCH_SOCKET: socket, FAKE_CODEX_RPC_LOG: join(root, 'codex-rpc.jsonl'),
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')] }] }),
   });
   hub = await startDaemon({ HOME: localHome });
   await linkDaemon(hub, remote);
@@ -96,9 +96,9 @@ for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark'])
       await dialog.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
       const bounds = await dialog.boundingBox();
       assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= page.viewportSize().width + 1 && bounds.y + bounds.height <= page.viewportSize().height + 1);
-      if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-        mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-        await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `projects-${tag}.png`) });
+      if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+        mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+        await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `projects-${tag}.png`) });
       }
       await dialog.getByRole('button', { name: '添加并使用', exact: true }).click();
       await dialog.waitFor({ state: 'detached' });

@@ -21,6 +21,11 @@ from .benchmark_experiment_board import (
     handle_benchmark_experiment_board_command,
     register_benchmark_experiment_board_commands,
 )
+from .benchmark_golden_cases import (
+    BENCHMARK_GOLDEN_CASES_COMMANDS,
+    handle_benchmark_golden_cases_command,
+    register_benchmark_golden_cases_commands,
+)
 from .benchmark_rebalance import (
     BENCHMARK_REBALANCE_COMMANDS,
     handle_benchmark_rebalance_command,
@@ -69,7 +74,10 @@ def _resolve_benchmark_project(
     *,
     registry_path: Path,
 ) -> Path | None:
-    if args.benchmark_command not in BENCHMARK_PROJECT_COMMANDS:
+    if args.benchmark_command in BENCHMARK_GOLDEN_CASES_COMMANDS:
+        if not getattr(args, "goal_id", None):
+            return None
+    elif args.benchmark_command not in BENCHMARK_PROJECT_COMMANDS:
         return None
     goal_id = str(args.goal_id)
     project_override = getattr(args, "project", None)
@@ -100,6 +108,8 @@ def _resolve_benchmark_project(
 
 
 def _benchmark_project_parser(args: argparse.Namespace) -> argparse.ArgumentParser:
+    if args.benchmark_command in BENCHMARK_GOLDEN_CASES_COMMANDS:
+        return args.benchmark_golden_cases_parser
     if args.benchmark_command in BENCHMARK_CONTINUATION_COMMANDS:
         return args.benchmark_continuation_parser
     if args.benchmark_command in BENCHMARK_REBALANCE_COMMANDS:
@@ -135,6 +145,7 @@ def register_benchmark_command_group(
         add_subcommand_format,
     )
     register_benchmark_study_commands(benchmark_sub, add_subcommand_format)
+    register_benchmark_golden_cases_commands(benchmark_sub, add_subcommand_format)
     register_benchmark_trajectory_commands(benchmark_sub, add_subcommand_format)
 
 
@@ -179,6 +190,14 @@ def handle_benchmark_command(
         return handled
     handled = handle_benchmark_study_command(
         args,
+        print_payload=print_payload,
+        output_format=output_format,
+    )
+    if handled is not None:
+        return handled
+    handled = handle_benchmark_golden_cases_command(
+        args,
+        project=project,
         print_payload=print_payload,
         output_format=output_format,
     )

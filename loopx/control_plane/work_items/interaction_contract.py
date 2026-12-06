@@ -10,7 +10,7 @@ from ..quota.blocked_transition_notice import blocked_priority_fallback_owner_re
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import required_environment_arg
 from ..quota.execution_preparation import attach_interaction_execution_preparation
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 from ...install_contract import render_host_cli_command
 
@@ -285,20 +285,22 @@ def finalize_user_gate_notification_cooldown(
     )
     if isinstance(cooldown, dict):
         payload["user_gate_notification_cooldown"] = dict(cooldown)
-    if _user_gate_notification_suppressed(payload):
+    suppressed = _user_gate_notification_suppressed(payload)
+    if suppressed:
         payload["pending_user_action"] = bool(
             payload.get("requires_user_action")
             or user_channel_action_todo_actions(payload.get("user_todo_summary"))
         )
         payload["requires_user_action"] = False
-    payload["interaction_contract"] = build_interaction_contract(
-        payload,
-        available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-        turn_instance_id=turn_instance_id,
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-    )
+    if suppressed or not isinstance(payload.get("interaction_contract"), dict):
+        payload["interaction_contract"] = build_interaction_contract(
+            payload,
+            available_capabilities=available_capabilities,
+            scheduler_execution_context=scheduler_execution_context,
+            turn_instance_id=turn_instance_id,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+        )
     attach_user_action_compat_fields(payload)
 
 
@@ -1673,6 +1675,7 @@ def _interaction_fallback_policy_required(payload: Mapping[str, object], *, mode
     } or bool(payload.get("blocked_priority_fallback"))
 
 
+@effect_runtime_request_scope()
 def unadmitted_action_selection(payload: dict[str, object]) -> bool:
     """Use the same current-obligation facts as interaction and CLI preflight."""
     qualification = payload.get("action_selection_qualification")
@@ -1692,6 +1695,7 @@ def unadmitted_action_selection(payload: dict[str, object]) -> bool:
     )
 
 
+@effect_runtime_request_scope()
 def _build_interaction_contract_projection(
     payload: dict[str, object],
     *,

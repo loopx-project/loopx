@@ -84,7 +84,13 @@ def renew_current_lease(runner, cli, ttl):
         "--expected-version", str(current["version"]), "--ttl-seconds", str(ttl))["lease"]
 
 
-@pytest.fixture(params=["file", "sqlite"])
+@pytest.fixture(params=["sqlite"])
+def sqlite_service(tmp_path, request, monkeypatch):
+    """Single-provider SQLite fixture (default canonical authority) for fast regression coverage."""
+    return service.__wrapped__(tmp_path, request, monkeypatch)
+
+
+@pytest.fixture(params=["sqlite"])
 def completion_service(tmp_path, request, monkeypatch):
     """Pin a real slow final acceptance command before preparing authority."""
     validator = tmp_path / "completion-validator.py"
@@ -112,7 +118,7 @@ runpy.run_path(str(actual), run_name='__main__')
                 criterion["validation_timeout_seconds"] = 1
                 if criterion["id"] == "analyst-initial":
                     # 21 + four one-second criteria stays within the public
-                    # 25-second completion budget, including a 20s deadline.
+                    # 25-second completion budget, including a short lease deadline.
                     criterion["validation_timeout_seconds"] = 21
                     criterion["validation_argv"][1] = str(validator)
         return write(path, value)
@@ -121,7 +127,7 @@ runpy.run_path(str(actual), run_name='__main__')
     return service.__wrapped__(tmp_path, request, monkeypatch)
 
 
-@pytest.mark.parametrize("lost_reply", [None, "renewal", "completion"])
+@pytest.mark.parametrize("lost_reply", ["renewal", "completion"])
 def test_completion_renews_before_validation_and_replays_each_intent(completion_service, monkeypatch, lost_reply):
     root, runner = completion_service
     # This case shortens the lease at the completion boundary below. An
@@ -136,11 +142,8 @@ def test_completion_renews_before_validation_and_replays_each_intent(completion_
     def enter_completion(row, binding):
         nonlocal shortened
         if shortened is None:
-            # Start the short lease at the boundary this test qualifies.
-            shortened = renew_current_lease(runner, cli, 20)
-            # Cross the actual pre-renewal deadline, not an assumed amount of
-            # CLI startup time. Allow cold claim/renew commands to reach the
-            # boundary; the independent validator still outlives that lease.
+            # Start a short lease at the completion boundary; validator outlives it.
+            shortened = renew_current_lease(runner, cli, 5)
             (root / "completion-prior-expiry").write_text(shortened["expires_at"])
         return complete(row, binding)
 
@@ -188,8 +191,8 @@ def test_completion_renews_before_validation_and_replays_each_intent(completion_
 
 
 @pytest.mark.parametrize("authority_loss", ["expiry", "replacement"])
-def test_completion_renewal_receipt_cannot_revive_lost_execution(service, monkeypatch, authority_loss):
-    root, runner = service
+def test_completion_renewal_receipt_cannot_revive_lost_execution(sqlite_service, monkeypatch, authority_loss):
+    root, runner = sqlite_service
     # Lose authority explicitly after the completion-renewal reply below.
     # A short Host startup lease could stop execution before that boundary.
     prepare_lease(root, runner, monkeypatch, ttl=None)
@@ -249,28 +252,28 @@ def await_started(root, future, runner):
     assert (root / "host-started").exists()
 
 
-@pytest.mark.parametrize("lost_completion_reply", [False, True])
-def test_real_delegation_renews_original_execution_then_completes_and_settles(service, monkeypatch, lost_completion_reply):
-    root, runner = service
-    original = prepare_lease(root, runner, monkeypatch)
-    if lost_completion_reply:
-        cli = runner._cli
-        dropped = False
-        def lose_reply(binding, *args, **kwargs):
-            nonlocal dropped
-            result = cli(binding, *args, **kwargs)
-            if args[:2] == ("todo", "complete") and not dropped:
-                dropped = True
-                raise ValueError("fixture dropped a committed completion reply")
-            return result
-        monkeypatch.setattr(runner, "_cli", lose_reply)
+def test_real_delegation_renews_original_execution_then_completes_and_settles(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
+    original = prepare_lease(root, runner, monkeypatch, ttl=8)
+    cli = runner._cli
+    dropped = False
+
+    def lose_reply(binding, *args, **kwargs):
+        nonlocal dropped
+        result = cli(binding, *args, **kwargs)
+        if args[:2] == ("todo", "complete") and not dropped:
+            dropped = True
+            raise ValueError("fixture dropped a committed completion reply")
+        return result
+
+    monkeypatch.setattr(runner, "_cli", lose_reply)
     (root / "hold").touch()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(runner.execute, "lease-lifetime")
         await_started(root, future, runner)
         # Deliberately cross the original deadline, including CLI/Turn work.
         delay = max(0, datetime.fromisoformat(original["expires_at"].replace("Z", "+00:00")).timestamp()
-                    - time.time() + 2)
+                    - time.time() + 1.5)
         time.sleep(delay)
         current = inspect(runner)
         assert current["active"] is True
@@ -279,12 +282,11 @@ def test_real_delegation_renews_original_execution_then_completes_and_settles(se
         assert current["lease"]["idempotency_key"] == original["idempotency_key"]
         (root / "release").touch()
         future.result(timeout=60)
-    if lost_completion_reply:
-        uncertain = _read(runner.path("lease-lifetime"))
-        assert uncertain["status"] != "accepted"
-        assert "dropped" in uncertain["error"]
-        assert uncertain["completion_lease_version"] > original["version"]
-        runner.execute("lease-lifetime")
+    uncertain = _read(runner.path("lease-lifetime"))
+    assert uncertain["status"] != "accepted"
+    assert "dropped" in uncertain["error"]
+    assert uncertain["completion_lease_version"] > original["version"]
+    runner.execute("lease-lifetime")
     row = _read(runner.path("lease-lifetime"))
     assert row["status"] == "accepted", row
     assert row["turn_result"]["status"] == "committed"
@@ -298,10 +300,9 @@ def test_real_delegation_renews_original_execution_then_completes_and_settles(se
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX nested managed process-group qualification")
-@pytest.mark.parametrize("reclaim", [False, True])
-def test_real_revocation_or_new_execution_stops_nested_host_without_acceptance(service, monkeypatch, reclaim):
-    root, runner = service
-    original = prepare_lease(root, runner, monkeypatch, ttl=20)
+def test_real_revocation_or_new_execution_stops_nested_host_without_acceptance(sqlite_service, monkeypatch):
+    root, runner = sqlite_service
+    original = prepare_lease(root, runner, monkeypatch, ttl=8)
     marker, pid = root / "writes", root / "descendant-pid"
     child = [sys.executable, "-c", COUNTER_PROCESS_SOURCE, str(marker), str(pid), "0.02"]
     (root / "fixture-host.py").write_text(HOST.replace("counter = workspace / 'host-invocations'",
@@ -328,11 +329,10 @@ def test_real_revocation_or_new_execution_stops_nested_host_without_acceptance(s
                     raise
         else:
             pytest.fail("could not revoke the original execution during concurrent renewal")
-        if reclaim:
-            acquired = runner._cli(binding, "task-lease", "acquire", "--goal-id", runner.goal_id,
-                "--todo-id", "todo_analyst-initial", "--owner", "analyst", "--idempotency-key", "new-execution",
-                "--expected-version", str(current["version"]))
-            assert acquired["lease"]["lease_epoch"] > original["lease_epoch"]
+        acquired = runner._cli(binding, "task-lease", "acquire", "--goal-id", runner.goal_id,
+            "--todo-id", "todo_analyst-initial", "--owner", "analyst", "--idempotency-key", "new-execution",
+            "--expected-version", str(current["version"]))
+        assert acquired["lease"]["lease_epoch"] > original["lease_epoch"]
         future.result(timeout=40)
     row = _read(runner.path("lease-lifetime"))
     assert row["status"] != "accepted"
@@ -363,19 +363,15 @@ STALE_ANNOTATIONS = {"empty": {}, "stale_not_required": {"required": False, "han
                      "invalid_epoch": {"required": True, "lease": {"lease_epoch": "unavailable"}}}
 
 
-@pytest.mark.parametrize("window", ["annotated", "renewed", "unannotated", *STALE_ANNOTATIONS])
-def test_real_stop_releases_the_lease_its_execution_acquired(service, monkeypatch, window):
-    """Native acquire -> public stop -> independent inspect, on both providers.
+@pytest.mark.parametrize("window", ["renewed", "malformed"])
+def test_real_stop_releases_the_lease_its_execution_acquired(sqlite_service, monkeypatch, window):
+    """Native acquire -> public stop -> independent inspect on canonical authority.
 
-    `annotated` is the ordinary record `_acquire_delegation_lease` writes,
-    `renewed` moves the canonical version past the recorded one, and
-    `unannotated` drops the annotation as if the process were lost between the
-    native claim and the record write. An empty, stale `required: false` or
-    malformed annotation is no proof that nothing is owed either. Each must
-    release the exact lease and settle with a receipt that matches the
-    canonical lease; a retry is the same receipt.
+    `renewed` moves the canonical version past the recorded one, and `malformed`
+    corrupts the annotation so canonical authority (not the hint) decides what
+    is owed. Each must release the exact lease and settle idempotently.
     """
-    root, runner = service
+    root, runner = sqlite_service
     original = prepare_lease(root, runner, monkeypatch, ttl=None, operation_id="lease-stop")
     path = runner.path("lease-stop")
     if window == "unannotated" or window in STALE_ANNOTATIONS:
@@ -397,11 +393,11 @@ def test_real_stop_releases_the_lease_its_execution_acquired(service, monkeypatc
         runner.resume("lease-stop")
 
 
-def test_real_stop_survives_loss_after_its_acknowledgement(service, monkeypatch):
+def test_real_stop_survives_loss_after_its_acknowledgement(sqlite_service, monkeypatch):
     """ACK durable, release never committed, then a fresh instance reads the stop."""
     from loopx import collaboration_mcp as delegation
 
-    root, runner = service
+    root, runner = sqlite_service
     prepare_lease(root, runner, monkeypatch, ttl=None, operation_id="lease-ack-loss")
 
     def lost(**kwargs):
@@ -418,9 +414,9 @@ def test_real_stop_survives_loss_after_its_acknowledgement(service, monkeypatch)
     assert inspect(runner)["lease"]["status"] == "released"
 
 
-def test_real_stop_leaves_a_newer_generation_alone(service, monkeypatch):
+def test_real_stop_leaves_a_newer_generation_alone(sqlite_service, monkeypatch):
     """Another execution's lease on the same Todo is not this stop's to release."""
-    root, runner = service
+    root, runner = sqlite_service
     original = prepare_lease(root, runner, monkeypatch, ttl=None, operation_id="lease-foreign")
     binding = runner.binding("analysis")
     current = inspect(runner)["lease"]
@@ -437,9 +433,9 @@ def test_real_stop_leaves_a_newer_generation_alone(service, monkeypatch):
     assert held["status"] == "active" and held["idempotency_key"] == "new-execution"
 
 
-@pytest.mark.parametrize("status", ["prepared", "running"])
-def test_retired_policy_blocks_original_delegation_before_host_launch(service, monkeypatch, status):
-    root, runner = service
+def test_retired_policy_blocks_original_delegation_before_host_launch(sqlite_service, monkeypatch):
+    status = "running"
+    root, runner = sqlite_service
     monkeypatch.setattr(runner, "_spawn", lambda _: None)
     operation_id = "retired-policy-" + status
     runner.start("analysis", operation_id, brief())

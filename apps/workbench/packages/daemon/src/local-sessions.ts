@@ -85,7 +85,7 @@ const MAX_PER_AGENT = 2000;
  * bound where a thread may work, not what can be found, and importing a session from elsewhere
  * adds its directory then. Sessions in hidden or removed directories, in a home directory or the
  * root that no workdir covers, or already a thread here, are left out; the newest MAX_PER_AGENT of each store bound the rest. Together with machine-usage.ts this is the one subsystem that reads what the agents
- * on this machine have been doing; `LOOCHAT_LOCAL_SCAN=off` stands both down.
+ * on this machine have been doing; `LOOPX_WORKBENCH_LOCAL_SCAN=off` stands both down.
  */
 export class LocalSessions {
   private readonly cache = new Map<string, { at: number; sessions: ExternalSession[] }>();
@@ -97,6 +97,18 @@ export class LocalSessions {
   constructor(deps: LocalSessionsDeps, opts: { enabled?: boolean } = {}) {
     this.deps = deps;
     this.enabled = opts.enabled !== false;
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  lastScannedAt(): string | null {
+    let newest: number | null = null;
+    for (const { at } of this.cache.values()) {
+      if (newest === null || at > newest) newest = at;
+    }
+    return newest === null ? null : new Date(newest).toISOString();
   }
 
   /** The one scan after startup; there is no timer — requests keep the list fresh. */

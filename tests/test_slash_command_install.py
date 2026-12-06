@@ -5,7 +5,7 @@ import pytest
 
 from loopx.entrypoint import main as loopx_main
 from loopx import slash_command_install
-from loopx.pi_goal_mode.installation import inspect_pi_installations
+from loopx.hosts.pi.installation import inspect_pi_installations
 from loopx.slash_command_install import (
     install_slash_commands,
     materialize_loopx_entry_skill,
@@ -473,14 +473,18 @@ def test_facade_alias_role_comes_from_catalog_not_name_prefix(tmp_path, monkeypa
     assert (root / "skills" / "loopx-global-summary" / "SKILL.md").is_file()
 
 
-def test_opencode_static_uninstall_preserves_installed_bridge(tmp_path: Path) -> None:
-    opencode_home = tmp_path / "opencode"
-    install_slash_commands(
+def _install_opencode_bridge(opencode_home):
+    return install_slash_commands(
         execute=True,
         with_goal_bridge=True,
         surfaces=["opencode"],
         opencode_home=str(opencode_home),
     )
+
+
+def test_opencode_static_uninstall_preserves_installed_bridge(tmp_path: Path) -> None:
+    opencode_home = tmp_path / "opencode"
+    _install_opencode_bridge(opencode_home)
 
     payload = install_slash_commands(
         execute=True,
@@ -500,12 +504,7 @@ def test_opencode_bridge_uninstall_retires_managed_files_and_keeps_package(
     tmp_path: Path,
 ) -> None:
     opencode_home = tmp_path / "opencode"
-    install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    _install_opencode_bridge(opencode_home)
 
     payload = install_slash_commands(
         execute=True,
@@ -563,12 +562,7 @@ def test_opencode_install_fails_closed_for_tuple_goal_plugin_registration(
         encoding="utf-8",
     )
 
-    payload = install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    payload = _install_opencode_bridge(opencode_home)
 
     assert payload["ok"] is False
     assert _row(payload, "opencode_goal_bridge")["status"] == (
@@ -592,12 +586,7 @@ def test_opencode_bridge_preflight_blocks_user_owned_bridge_without_partial_writ
     user_file.parent.mkdir(parents=True)
     user_file.write_text("// user-owned bridge file\n", encoding="utf-8")
 
-    payload = install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    payload = _install_opencode_bridge(opencode_home)
 
     assert payload["ok"] is False
     bridge = _row(payload, "opencode_goal_bridge")
@@ -621,12 +610,7 @@ def test_opencode_bridge_preflight_blocks_all_writes_for_invalid_config(
     opencode_home.mkdir()
     (opencode_home / "opencode.jsonc").write_text("{ invalid\n", encoding="utf-8")
 
-    payload = install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    payload = _install_opencode_bridge(opencode_home)
 
     assert payload["ok"] is False
     assert _row(payload, "opencode_goal_bridge")["status"] == (
@@ -661,12 +645,7 @@ def test_opencode_bridge_preflight_blocks_all_writes_for_invalid_package(
     package = opencode_home / "package.json"
     package.write_text("[]\n", encoding="utf-8")
 
-    payload = install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    payload = _install_opencode_bridge(opencode_home)
 
     assert payload["ok"] is False
     assert _row(payload, "opencode_goal_dependencies")["status"] == (
@@ -691,12 +670,7 @@ def test_opencode_install_ignores_commented_jsonc_goal_plugin(
         encoding="utf-8",
     )
 
-    payload = install_slash_commands(
-        execute=True,
-        with_goal_bridge=True,
-        surfaces=["opencode"],
-        opencode_home=str(opencode_home),
-    )
+    payload = _install_opencode_bridge(opencode_home)
 
     assert payload["ok"] is True
     assert (opencode_home / "plugins" / "loopx-goal.js").exists()

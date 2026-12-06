@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Standalone example that evaluates an allocation snapshot without network I/O."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+
+
+PROTOCOL = "byoc_domain_operator_example_v0"
+STORE_IDENTITY = re.compile(r"postgresql:[0-9a-f]{32}")
+MAX_REQUEST_BYTES = 16_384
+
+
+def valid_state(state):
+    return (
+        isinstance(state, dict)
+        and set(state) == {"order", "requested", "reserved", "store_identity"}
+        and isinstance(state["order"], str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", state["order"]) is not None
+        and all(type(state[key]) is int and 0 <= state[key] <= 1_000_000
+                for key in ("requested", "reserved"))
+        and isinstance(state["store_identity"], str)
+        and STORE_IDENTITY.fullmatch(state["store_identity"]) is not None
+    )
+
+
+def evaluate(request, configured_store):
+    if (
+        not isinstance(request, dict)
+        or set(request) != {"schema_version", "domain_state"}
+        or request["schema_version"] != PROTOCOL
+    ):
+        return {"ok": False, "error": "invalid_request"}
+    state = request["domain_state"]
+    if not valid_state(state):
+        return {
+            "ok": True,
+            "accepted": False,
+            "checks": {"shape": "failed", "store_binding": "unavailable", "allocation": "unavailable"},
+        }
+    store_matches = state["store_identity"] == configured_store
+    within_reservation = state["requested"] <= state["reserved"]
+    frozen_state = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "ok": True,
+        "accepted": store_matches and within_reservation,
+        "candidate_sha": "sha256:" + hashlib.sha256(frozen_state).hexdigest(),
+        "checks": {
+            "shape": "passed",
+            "store_binding": "passed" if store_matches else "failed",
+            "allocation": "passed" if within_reservation else "failed",
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="loopx-byoc-operator")
+    parser.add_argument("--doctor", action="store_true")
+    args = parser.parse_args()
+    store = os.environ.get("LOOPX_BYOC_EXAMPLE_STORE_ID", "")
+    if args.doctor:
+        return 0 if STORE_IDENTITY.fullmatch(store) else 1
+    if not STORE_IDENTITY.fullmatch(store):
+        payload = {"ok": False, "error": "store_binding_unavailable"}
+    else:
+        try:
+            data = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+            if len(data) > MAX_REQUEST_BYTES:
+                raise ValueError("oversized")
+            payload = evaluate(json.loads(data.decode("utf-8")), store)
+        except (OSError, ValueError, RecursionError):
+            payload = {"ok": False, "error": "invalid_request"}
+    print(json.dumps({"schema_version": PROTOCOL, **payload}, ensure_ascii=True))
+    return 0 if payload["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

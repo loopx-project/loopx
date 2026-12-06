@@ -8,6 +8,7 @@ from typing import Any
 
 from ...turn_identity import normalize_turn_instance_id
 from ..scheduler.execution_context import (
+    APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES,
     ExecutionMode,
     HostSurface,
     NATIVE_GOAL_RUNTIME_PROFILES,
@@ -33,10 +34,14 @@ def resolve_heartbeat_capture_root(
     codex_context_dir: str | None = None,
     codex_context_root: str | None = None,
     context_delivery: str = "off",
+    captured_file: bool = False,
 ) -> Path | None:
     """Validate capture transport for an already resolved host-owned Turn."""
     enabled = context_delivery == "on"
-    if enabled and not (codex_context_dir or codex_context_root):
+    if enabled and captured_file:
+        if root is None or codex_context_dir or codex_context_root or decision_handoff_socket:
+            raise ValueError("Antigravity context delivery needs a capture root without Codex context or socket options")
+    elif enabled and not (codex_context_dir or codex_context_root):
         raise ValueError("context-delivery requires a native context location")
     if codex_context_dir is not None and codex_context_root is not None:
         raise ValueError("choose codex-context-dir or codex-context-root")
@@ -130,16 +135,15 @@ def resolve_exact_heartbeat_turn_identity(
             scheduler_execution_context
         )
     )
-    if profile not in {
-        SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP,
-        SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT,
-        SchedulerRuntimeProfile.TRAE_APP,
-        SchedulerRuntimeProfile.ANTIGRAVITY_APP,
-    }:
+    supported = APP_HEARTBEAT_SETTLEMENT_RUNTIME_PROFILES | {
+        SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP
+    }
+    if profile not in supported:
+        choices = ", ".join(sorted(item.value for item in supported))
         raise ValueError(
-            "--turn-instance-id requires runtime-profile generic_cli or "
-            "codex_app_heartbeat, or trae_app so quota guard creates "
-            "a heartbeat receipt"
+            f"--turn-instance-id is supported by these heartbeat-prompt profiles: {choices}. "
+            "Keep the current profile and omit --turn-instance-id and --decision-output-root "
+            "for a standard prompt. Use the original Turn ID when running its quota should-run guard."
         )
     return normalized, f" --turn-instance-id {shlex.quote(normalized)}", {
         "schema_version": HEARTBEAT_PROMPT_SCHEMA_VERSION,

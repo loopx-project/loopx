@@ -325,6 +325,8 @@ def main() -> int:
         assert wrapper.resolve() != REPO_ROOT / "scripts" / "loopx", wrapper.resolve()
         assert wrapper.resolve().name == "loopx", wrapper.resolve()
         release_root = wrapper.resolve().parents[1]
+        subprocess.run(["node", "--input-type=module", "--eval", "await import('@botiverse/oar/brands')"],
+                       cwd=release_root / "loopx/control_plane/oar", env=env, check=True)
         assert fallback_wrapper.resolve() == (
             release_root / "scripts" / "loopx-apply-rrule"
         ), fallback_wrapper.resolve()
@@ -972,13 +974,16 @@ def main() -> int:
         assert "```bash\n" in canary_task_body and "LOOPX_TURN=<current_time_iso>" in canary_task_body, canary_payload
         assert "not a command-prefix assignment" in canary_task_body, canary_payload
 
-        # Exercise two actual upgrades after the default install. Readiness
-        # freshness and optional Host configuration are independent inputs:
-        # pair fresh evidence with a broken OpenCode config, then stale evidence
-        # with a healthy config. Keep every warning/Host assertion without
-        # paying for two extra copies and complete candidate checks.
-        # The initial install covers post-install extension revalidation;
-        # repeating that same provider scan does not add upgrade coverage.
+        # The two upgrades exercise readiness and OpenCode with the original
+        # default launcher in place. The first install already verified the
+        # canary, packaged skills, and command surfaces for the same source.
+        upgrade_env = {
+            **env,
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_SKILL": "0",
+            "LOOPX_INSTALL_SLASH_COMMAND_SURFACES": "opencode",
+            "LOOPX_INSTALL_OPENCODE": "1",
+        }
         blocked_opencode_root = home / ".config" / "opencode-blocked"
         blocked_opencode_root.mkdir(parents=True)
         (blocked_opencode_root / "opencode.jsonc").write_text(
@@ -987,8 +992,7 @@ def main() -> int:
         )
         fresh_install = run_install(
             {
-                **env,
-                "LOOPX_INSTALL_OPENCODE": "1",
+                **upgrade_env,
                 "OPENCODE_CONFIG_DIR": str(blocked_opencode_root),
             },
             "install-smoke-fresh",
@@ -1010,7 +1014,7 @@ def main() -> int:
         stale_generated_at = (datetime.now(timezone.utc) - timedelta(hours=25)).replace(microsecond=0).isoformat()
         write_promotion_readiness(runtime_run_dir, generated_at=stale_generated_at, label="stale")
         stale_install = run_install(
-            {**env, "LOOPX_INSTALL_OPENCODE": "1"},
+            upgrade_env,
             "install-smoke-stale",
             revalidate_extensions=False,
         )

@@ -103,9 +103,9 @@ def register_quota_command(
         help=(
             "Include one command-specific cold-path detail section. Status/plan default "
             "to bounded Todo summaries; use agent-todos or user-todos for full lists. For `quota "
-            "should-run`: scheduler, agent-todos, user-todos, goal-boundary, or "
-            "vision. For `quota monitor-poll`: decisions. Repeat for multiple "
-            "sections or use `all`."
+            "should-run`: scheduler, agent-todos, user-todos, goal-boundary, "
+            "goal_acceptance (expands current live Goal acceptance at invocation time, not historical capture replay; use quota context-read on the original capture for admission-time readback), or vision. "
+            "For `quota monitor-poll`: decisions. Repeat for multiple sections or use `all`."
         ),
     )
     quota_parser.add_argument(
@@ -442,5 +442,10 @@ def register_quota_command(
         type=int,
         default=120,
         help="Freshness window for --use-projection-cache. Defaults to 120 seconds.",
+    )
+    quota_parser.add_argument(
+        "--include-settlement",
+        action="store_true",
+        help="For `quota receipt`, also verify committed Todo completion settlement readback (default-off).",
     )
     quota_parser.add_argument("--limit", type=int, default=5)

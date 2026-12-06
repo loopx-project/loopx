@@ -1,5 +1,8 @@
+import type { GoalBinding } from './loopx/launch';
 import type { PreviewNote, PreviewPick } from './preview-notes';
 import type { ContextReference } from './context-references';
+import type { LoopDiscoveryStatus } from './loopx/discovery';
+import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
@@ -12,6 +15,541 @@ export interface GeneralSettings {
   autoArchiveDays: AutoArchiveDays;
   /** List every conversation the agents on this machine already have; off: only LoopX Goal conversations. */
   autoImportLocal: boolean;
+  /** Let Steward read and search local Workbench and CLI sessions on demand (read-only). Defaults to true. */
+  ledgerCapture?: boolean;
+  /** Enable automatic Steward supervision for explicitly granted tasks. Defaults to false. */
+  supervisionEnabled?: boolean;
+}
+
+import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
+
+export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
+export type StewardGovernanceTier = 'goal' | 'supervised' | 'observed';
+
+export interface StewardSourceHealthEntry {
+  status: 'ok' | 'stale' | 'unavailable';
+  reason?: string;
+  error?: string;
+  scannedAt?: string | null;
+  itemCount?: number;
+}
+
+export interface StewardCoreGoalProjection {
+  goalId: string;
+  status: string;
+  activationState: string;
+  waitingOn: string | null;
+  userTodosOpen: number;
+  agentTodosOpen: number;
+  topTodo: string | null;
+  recommendedAction: string | null;
+  linkedThreadIds: string[];
+  linkedTaskIds: string[];
+}
+
+export interface StewardLedgerItem {
+  id: string;
+  kind: 'core_goal' | 'workbench_thread' | 'local_session';
+  governanceTier?: StewardGovernanceTier;
+  phase: StewardLedgerPhase;
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  goalId: string | null;
+  goalTitle: string | null;
+  linkedGoalId?: string | null;
+  taskId?: string | null;
+  taskStatus?: string | null;
+  promotedGoalId?: string | null;
+  supervisionFenced?: boolean;
+  summary: string | null;
+  chainIds: string[];
+  task?: {
+    taskId: string;
+    planId: string | null;
+    status: string;
+    doneWhen: string[];
+    ownerStep: StewardOwnerStep | null;
+    workspacePolicy: string;
+    queuedBehindTaskId: string | null;
+    promotedGoalId?: string | null;
+    promotedAt?: string | null;
+    supervisionFenced?: boolean;
+  } | null;
+  coreGoal?: StewardCoreGoalProjection | null;
+  jumpTarget:
+    | { kind: 'goal'; goalId: string; threadId?: string | null }
+    | { kind: 'thread'; threadId: string }
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string }
+    | null;
+}
+
+export interface StewardLedgerSnapshot {
+  revision: string;
+  generatedAt: string;
+  ledgerCapture: boolean;
+  sourceHealth: {
+    coreGoals?: StewardSourceHealthEntry;
+    workbenchThreads: StewardSourceHealthEntry;
+    localSessions: StewardSourceHealthEntry;
+  };
+  sources?: {
+    coreGoals: StewardSourceHealthEntry;
+    workbenchThreads: StewardSourceHealthEntry;
+    localSessions: StewardSourceHealthEntry;
+  };
+  coverage: {
+    coreGoals?: 'complete' | 'unavailable';
+    workbenchThreads: 'complete' | 'unavailable';
+    localSessions: 'complete' | 'unavailable';
+  };
+  counts: Record<StewardLedgerPhase, number>;
+  tierCounts?: Record<StewardGovernanceTier, number>;
+  items: StewardLedgerItem[];
+  nextCursor: string | null;
+}
+
+export interface StewardPromoteTaskInput {
+  mode: 'attach' | 'create';
+  goalId?: string;
+  title?: string;
+  objective?: string;
+  completion?: string;
+  boundary?: string;
+  permission?: 'read_only' | 'workspace_auto';
+  cwd?: string;
+  agent?: string;
+}
+
+export interface StewardPromoteTaskResult {
+  task: {
+    id: string;
+    title: string;
+    status: string;
+    threadId: string | null;
+    promotedGoalId: string | null;
+    promotedAt: string | null;
+    supervisionFenced: boolean;
+  };
+  mode: 'attach' | 'create';
+  goalId: string;
+  goalTitle: string;
+  threadId: string | null;
+  proposalId: string | null;
+  alreadyPromoted: boolean;
+  supervisionFenced: true;
+  promotedAt: string;
+}
+
+export interface StewardSessionFindHit {
+  id: string;
+  kind: 'workbench_thread' | 'local_session';
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  phase: StewardLedgerPhase;
+  goalId: string | null;
+  snippet: string;
+  jumpTarget:
+    | { kind: 'thread'; threadId: string }
+    | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
+}
+
+export interface StewardSessionsFindResult {
+  query: string;
+  revision: string;
+  indexStatus: 'ready' | 'rebuilding';
+  sourceHealth: StewardLedgerSnapshot['sourceHealth'];
+  hits: StewardSessionFindHit[];
+}
+
+export interface StewardSessionReadChunk {
+  index: number;
+  role: 'user' | 'assistant' | 'tool' | 'summary';
+  ts: string | null;
+  text: string;
+}
+
+export interface StewardSessionReadResult {
+  id: string;
+  kind: 'workbench_thread' | 'local_session';
+  title: string;
+  agent: string;
+  cwd: string;
+  updatedAt: string | null;
+  imported: boolean;
+  mode: 'outline' | 'recent_turns' | 'turn_range';
+  chunks: StewardSessionReadChunk[];
+  nextCursor: string | null;
+}
+
+export type StewardOwnerStep = 'money' | 'outward' | 'irreversible';
+
+export interface StewardConcernRecord {
+  id: string;
+  title: string;
+  conditionSummary: string;
+  targetThreadId: string | null;
+  originLaneKey: string;
+  status: 'open' | 'reported' | 'cancelled';
+  reportText: string | null;
+  reportEvidence: string | null;
+  acknowledgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface StewardFollowupRecord {
+  id: string;
+  prompt: string;
+  dueAt: string;
+  everyMinutes: number | null;
+  threadId: string | null;
+  status: 'scheduled' | 'due' | 'fired' | 'cancelled';
+  lastFiredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StewardReviewFinding {
+  severity: 'blocking' | 'advisory';
+  criterion: string;
+  detail: string;
+}
+
+export type StewardInlineCard =
+  | {
+      id: string;
+      kind: 'plan_approval';
+      planId: string;
+      title: string;
+      ownerSteps: StewardOwnerStep[];
+      tasks: Array<{
+        taskId: string;
+        title: string;
+        objective: string;
+        doneWhen: string[];
+        cwd: string;
+        agent: string;
+        ownerStep: StewardOwnerStep | null;
+      }>;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      kind: 'thread_approval';
+      approvalId: string;
+      threadId: string;
+      threadTitle: string;
+      title: string;
+      options: Array<{ optionId: string; name: string; kind: string }>;
+    }
+  | {
+      id: string;
+      kind: 'thread_input';
+      inputId: string;
+      threadId: string;
+      threadTitle: string;
+      inputKind: 'question' | 'plan';
+      title: string;
+      plan?: string;
+      questions: UserQuestion[];
+    }
+  | {
+      id: string;
+      kind: 'concern_report';
+      concernId: string;
+      title: string;
+      reportText: string;
+      reportEvidence: string | null;
+      targetThreadId: string | null;
+      closedAt: string | null;
+    }
+  | {
+      id: string;
+      kind: 'followup_due';
+      followupId: string;
+      prompt: string;
+      dueAt: string;
+      everyMinutes: number | null;
+      threadId: string | null;
+    }
+  | {
+      id: string;
+      kind: 'free_text_question';
+      threadId: string;
+      threadTitle: string;
+      turnId: string;
+      question: string;
+      options: string[];
+      verbatimVerified: true;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'supervision_alert';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      threadId: string;
+      threadTitle: string;
+      turnId: string | null;
+      summary: string;
+      detail: string | null;
+      retryCount: number;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'review_escalated';
+      taskId: string;
+      threadId: string | null;
+      title: string;
+      reworkCount: number;
+      maxReworkRounds: number;
+      summary: string;
+      findings: StewardReviewFinding[];
+      doneWhen: string[];
+      updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'core_action_proposal';
+      proposalId: string;
+      actionKind: CoreActionKind;
+      summary: string;
+      status: string;
+      goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
+      parameters: Record<string, unknown>;
+      evidence: string[];
+      availableTransitions: string[];
+      permissionClassification: string | null;
+      riskLevel: CoreActionRiskLevel;
+      requiresConfirmation: boolean;
+      stale: boolean;
+      gate: { kind: string; summary: string; nextAction: string | null } | null;
+      error: string | null;
+      regeneratedFrom: string | null;
+      createdAt: string | null;
+      updatedAt: string | null;
+    };
+
+export type StewardSupervisionAction = 'retry' | 'continue' | 'review' | 'rework' | 'answer_choice';
+
+export interface StewardSupervisionGrant {
+  taskId: string;
+  threadId: string | null;
+  scopeCwd: string;
+  scopeRevision: string;
+  actions: StewardSupervisionAction[];
+  grantedAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  updatedAt: string;
+}
+
+export interface StewardSupervisionEventRecord {
+  id: number;
+  kind: string;
+  taskId: string | null;
+  threadId: string | null;
+  turnId: string | null;
+  detail: string;
+  createdAt: string;
+}
+
+export interface StewardSupervisionStatus {
+  enabled: boolean;
+  intervalMs: number;
+  maxTransientRetries: number;
+  maxReviewReworkRounds: number;
+  noProgressThreshold: number;
+  activeGrants: StewardSupervisionGrant[];
+  activeAlerts: Array<{
+    id: string;
+    alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    summary: string;
+    detail: string | null;
+    retryCount: number;
+    detectedAt: string;
+  }>;
+  pendingQuestions: Array<{
+    id: string;
+    threadId: string;
+    threadTitle: string;
+    turnId: string;
+    question: string;
+    options: string[];
+    verbatimVerified: true;
+    detectedAt: string;
+  }>;
+  escalatedReviews: Array<{
+    id: string;
+    taskId: string;
+    threadId: string | null;
+    title: string;
+    reworkCount: number;
+    maxReworkRounds: number;
+    summary: string;
+    findings: StewardReviewFinding[];
+    doneWhen: string[];
+    updatedAt: string;
+  }>;
+  scheduledRetries: Array<{
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    retryCount: number;
+    nextRetryAt: string;
+    lastError: string | null;
+  }>;
+  recentEvents?: StewardSupervisionEventRecord[];
+}
+
+export interface StewardSurfaceItem {
+  id: string;
+  kind: 'task' | 'thread';
+  taskId: string | null;
+  threadId: string | null;
+  title: string;
+  agent: string;
+  cwd: string;
+  status: string;
+  summary: string | null;
+  doneWhen: string[];
+  queuedBehindTaskId: string | null;
+  supervisionGrant?: StewardSupervisionGrant | null;
+  updatedAt: string;
+}
+
+export interface StewardSurfaceSourceHealth {
+  status: 'ok' | 'unavailable';
+  itemCount?: number;
+  error?: string;
+}
+
+export interface StewardReturnRoute {
+  channel?: string;
+  laneKey?: string;
+  originId?: string;
+  goalId?: string;
+  parentThreadId?: string;
+}
+
+export type StewardTaskPermissionMode = 'read_only' | 'ask' | 'auto_edit' | 'full_access';
+
+export type StewardTaskStatus =
+  | 'awaiting_approval'
+  | 'queued_workspace'
+  | 'running'
+  | 'idle'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'user_intervened';
+
+export interface StewardTaskRecord {
+  id: string;
+  planId: string | null;
+  title: string;
+  objective: string;
+  doneWhen: string[];
+  readonly: boolean;
+  ownerStep: StewardOwnerStep | null;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
+  sourceCwd: string;
+  resolvedCwd: string;
+  lockDir: string | null;
+  workspacePolicy: string;
+  workspaceResolved: {
+    path: string;
+    worktree: { root: string; branch: string; of: string } | null;
+    queued: boolean;
+    queuedBehindTaskId: string | null;
+    queuePosition: number | null;
+  };
+  threadId: string | null;
+  status: StewardTaskStatus;
+  lastTurnId: string | null;
+  expectedLastTurnId?: string | null;
+  returnRoute: StewardReturnRoute | null;
+  clientRequestId?: string | null;
+  resultSummary?: string | null;
+  queueSeq: number | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string | null;
+  settledAt: string | null;
+  promotedGoalId: string | null;
+  promotedAt: string | null;
+  supervisionFenced: boolean;
+  pendingPromotionProposalId?: string | null;
+}
+
+export interface StewardSessionHandoffInput {
+  mode: 'spawn' | 'continue';
+  title?: string;
+  objective?: string;
+  message?: string;
+  doneWhen?: string[];
+  readonly?: boolean;
+  cwd?: string;
+  repo?: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode | null;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none';
+  ownerStep?: StewardOwnerStep | null;
+  requireApproval?: boolean;
+  targetKind?: 'workbench_thread' | 'local_session';
+  targetId?: string;
+  expectedLastTurnId?: string | null;
+  queue?: boolean;
+  returnRoute?: StewardReturnRoute | null;
+  clientRequestId?: string | null;
+}
+
+export interface StewardSessionHandoffResult {
+  mode: 'spawn' | 'continue';
+  task: StewardTaskRecord;
+  threadId: string | null;
+  turnId: string | null;
+  queuedId: string | null;
+  imported: boolean;
+  reused?: boolean;
+}
+
+export interface StewardSurfaceSnapshot {
+  generatedAt: string;
+  supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
+  counts: {
+    needsYou: number;
+    coreActions?: number;
+    inProgress: number;
+    stewardReviewing: number;
+    openConcerns: number;
+    dueFollowups: number;
+  };
+  sources?: {
+    coreActions?: StewardSurfaceSourceHealth;
+  };
+  inlineCards: StewardInlineCard[];
+  inProgress: StewardSurfaceItem[];
+  stewardReviewing: StewardSurfaceItem[];
+  concerns: StewardConcernRecord[];
+  followups: StewardFollowupRecord[];
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
@@ -26,6 +564,7 @@ import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
+import type { PathKind } from './path-presence';
 
 /** Where threads may work: the project roots, and whether one can start outside any project. */
 export interface FolderEntry {
@@ -226,25 +765,15 @@ export interface CoordinationMessage {
   resultFile?: { name: string; size: number; truncated?: boolean };
 }
 export interface HandoverTarget { agent: string; model?: string }
-/** How another account of the same agent takes over: a copy of the conversation, or a brief. Absent on older daemons. */
-export type HandoverMethod = 'resume' | 'summary';
-export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean; method?: HandoverMethod }
-/** Quota-aware context compression ahead of the handover: another agent (a third-party bridge,
- *  say) reads the hub's transcript and writes the brief, so official-account quota buys no summarizing.
- *  `agents` are asked in order, the next when one is unavailable or fails; none means a native
- *  /compact in place. Absent on older daemons. */
-export interface AutoCompactSettings { enabled: boolean; threshold: number; agents: HandoverTarget[]; minChars: number; chunkChars: number; maxChars: number }
-export interface AutoCompactStatus { last?: { threadId: string; successorId?: string; native: boolean; chars: number; chunks: number; at: string }; error?: { threadId: string; message: string; at: string }; skipped?: { threadId: string; reason: string; chars: number; at: string } }
+export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean }
 /** A watch waiting for the thread's agent quota to reset; the daemon then resends the failed turn. */
 export interface ResumeView { origin: 'user' | 'global'; resetsAt: string | null; nextCheckAt: string; lastError?: string }
 /** A transient failure the daemon is retrying by itself (`turn.retry` marks each attempt). */
 export interface AutoRetryView { attempts: number; max: number; nextAt: string }
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
-  state?: 'checking' | 'preparing' | 'countdown' | 'stopped' | 'failed';
-  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; error?: string;
-  /** Where a preparing handover is; all but `summary` are past the point of calling it off. */
-  step?: 'summary' | 'switch' | 'copy' | 'handover';
+  state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
+  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; forkedThreadId?: string; error?: string;
   /** Present when this thread waits for its quota to come back; absent on older daemons. */
   resume?: ResumeView | null;
 }
@@ -284,6 +813,8 @@ export interface Thread {
   forkedFrom: string | null;
   /** Root thread id of a grouped fork family, if this thread is a grouped sub-conversation. */
   forkGroup?: string | null;
+  /** Kind of derived thread nested under a topic: native fork, new-session handoff, or side-chat ask. */
+  forkKind?: 'fork' | 'handoff' | 'ask' | null;
   /** Short purpose tag for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
   forkTag?: string | null;
   handover?: { sourceId: string; title: string; agent: string; mode?: 'continue' | 'branch'; automatic?: boolean; detached?: boolean; method?: 'resume' | 'summary'; sourceSeq?: number; sourceMoved?: boolean } | null;
@@ -334,6 +865,8 @@ export interface Thread {
    * daemon): the row mixes into the list by time, and clicking it imports the session.
    */
   external?: ExternalSession;
+  /** Bound Goal identity and permission supplied by the daemon on a Workbench thread. */
+  loopx?: GoalBinding | null;
   /** Which Goal this conversation is on, for lists; absent on an ordinary one. */
   loopxInfo?: SessionLoopx | null;
   /** Which front end started the agent session (its app or its terminal client), when its file says. */
@@ -385,6 +918,9 @@ export interface Schedule {
   enabled: boolean;
   timezone: string | null;
   catchUp: boolean;
+  endAt?: string | null;
+  maxRuns?: number | null;
+  runCount?: number;
   /** The cron in words. Empty for uncommon shapes: show the raw expression. */
   description: string;
   nextRunAt: string | null;
@@ -514,7 +1050,7 @@ export interface ExploreStatus {
   finishedAt?: string;
 }
 
-export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loochat-threads';
+export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loopx-threads';
 export interface ExploreSource { id: ExploreSourceId; available: boolean; reason?: string }
 
 export interface PersonalSettings { routerThreadId?: string | null; directoryIsDefault?: boolean; defaultDirectory?: string; defaultDirectoryDisplay?: string; directoryDisplay?: string | null; directory: string | null; agent: string | null; model: string | null }
@@ -578,12 +1114,17 @@ export interface SignalMaterialRead {
   material: SignalMaterial;
   content: string | null;
 }
-/** A signal the channel kept on a matter, and where it went. */
+export interface SignalReviewCursor { at: string; key: string }
+/** A signal the channel archived, and where it went. */
 export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: {
+    outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn'; reason?: string; pending?: boolean;
+    deliveries?: Array<{ matterId: string; threadId: string }>;
+    workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
+  };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -702,6 +1243,7 @@ export interface Todo {
   notePreview?: string | null;
   /** How many things the assistant did on its own on this matter; the runs themselves load when asked for. */
   proactiveRunCount?: number;
+  unconfirmedWorkerDeliveries?: number;
   stage?: TodoStage | null;
   /** The outside threads this matter follows. */
   subscriptions?: TodoSubscription[];
@@ -829,6 +1371,7 @@ export interface AgentInfo {
   activeLogin?: AgentLogin;
   streamBridgeEnabled?: boolean;
   capabilities: {
+    oarSessionStatus?: boolean;
     workModes?: WorkMode[];
     speed?: boolean;
     coordination?: boolean;
@@ -840,6 +1383,10 @@ export interface AgentInfo {
     defaultPermissionMode?: string;
     /** False when native model discovery is unavailable; no model picker is offered. */
     modelCatalog?: boolean;
+    /** Installation guidance from the owning machine, including the command for its platform. */
+    cliInstall?:
+      | { name: string; install: string; verify: string; docs: string }
+      | { name: string; configuredExecutable: string };
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
@@ -1017,9 +1564,9 @@ export interface SkillLocation {
   agents: string[];
 }
 
-/** One skill as it stands in one folder. */
+/** One skill as it stands in one folder, or in a runtime's read-only inventory. */
 export interface SkillPlace {
-  /** The folder the skill sits in, not the skill's own folder. */
+  /** The folder the skill sits in, or the runtime's read-only path/source label. */
   path: string;
   mtime: string;
   sizeBytes: number;
@@ -1027,6 +1574,12 @@ export interface SkillPlace {
   /** sha256 of the layout plus the SKILL.md: how two machines tell they hold the same. */
   digest: string;
   agents: string[];
+  readOnly?: boolean;
+  description?: string;
+  scope?: string;
+  source?: string;
+  plugin?: string;
+  enabled?: boolean;
 }
 
 /** A skill merged across the folders it sits in, newest first. */
@@ -1041,6 +1594,7 @@ export interface SkillEntry extends SkillPlace {
 export interface SkillsListing {
   locations: SkillLocation[];
   skills: SkillEntry[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillEntry {
@@ -1071,6 +1625,7 @@ export interface McpServer {
   name: string;
   config: Record<string, unknown>;
   sourcePath: string;
+  readOnly?: boolean;
 }
 
 /** One agent instance's MCP servers, as the machine this client is for reads them. */
@@ -1078,6 +1633,7 @@ export interface McpAgentListing {
   agent: string;
   writable: boolean;
   servers: McpServer[];
+  partial?: boolean;
   error?: string;
 }
 
@@ -1184,7 +1740,7 @@ export type VoiceEvent =
       role?: 'user' | 'assistant'; at?: string; afterSeq?: number; order?: number };
 
 /**
- * Random UUID per browser tab session, sent in X-LooChat-Voice-Owner header.
+ * Random UUID per browser tab session, sent in X-LoopX-Voice-Owner header.
  * Generated in memory; never saved to storage and never exposed to extensions.
  */
 const TAB_VOICE_OWNER =
@@ -1321,6 +1877,126 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
+  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+    const q = new URLSearchParams();
+    if (opts.cursor) q.set('cursor', opts.cursor);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardFindSessions(query: string, opts: { repo?: string; agent?: string; limit?: number } = {}, signal?: AbortSignal): Promise<StewardSessionsFindResult> {
+    const q = new URLSearchParams({ q: query });
+    if (opts.repo) q.set('repo', opts.repo);
+    if (opts.agent) q.set('agent', opts.agent);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    return this.request('GET', `/api/steward/sessions/find?${q}`, undefined, { signal });
+  }
+  stewardReadSession(
+    kind: 'workbench_thread' | 'local_session',
+    id: string,
+    opts: { agent?: string; mode?: 'outline' | 'recent_turns' | 'turn_range'; cursor?: string; maxChars?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<StewardSessionReadResult> {
+    const q = new URLSearchParams({ kind, id });
+    if (opts.agent) q.set('agent', opts.agent);
+    if (opts.mode) q.set('mode', opts.mode);
+    if (opts.cursor) q.set('cursor', opts.cursor);
+    if (opts.maxChars !== undefined) q.set('maxChars', String(opts.maxChars));
+    return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
+  }
+  stewardSurface(
+    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; signal?: AbortSignal },
+  ): Promise<StewardSurfaceSnapshot> {
+    const isSignal = optsOrSignal instanceof AbortSignal;
+    const signal = isSignal ? optsOrSignal : optsOrSignal?.signal;
+    const q = new URLSearchParams();
+    if (!isSignal && optsOrSignal?.goalId) q.set('goalId', optsOrSignal.goalId);
+    if (!isSignal && optsOrSignal?.parentThreadId) q.set('parentThreadId', optsOrSignal.parentThreadId);
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/surface${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardTasks(
+    opts: { status?: string; planId?: string; goalId?: string; parentThreadId?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<{ tasks: StewardTaskRecord[] }> {
+    const q = new URLSearchParams();
+    if (opts.status) q.set('status', opts.status);
+    if (opts.planId) q.set('planId', opts.planId);
+    if (opts.goalId) q.set('goalId', opts.goalId);
+    if (opts.parentThreadId) q.set('parentThreadId', opts.parentThreadId);
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+    const suffix = q.toString();
+    return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
+    return this.request('POST', '/api/steward/handoff', input);
+  }
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  }
+  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  }
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  }
+  stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
+  }
+  stewardCancelConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/cancel`, {});
+  }
+  stewardAckFollowup(followupId: string, expectedDueAt?: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/ack`, expectedDueAt ? { expectedDueAt } : {});
+  }
+  stewardCancelFollowup(followupId: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/cancel`, {});
+  }
+  stewardAnswerFreeTextQuestion(threadId: string, answer: string): Promise<{ threadId: string; turnId: string | null }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/answer`, { answer });
+  }
+  stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
+    return this.request('POST', `/api/steward/core-actions/${encodeURIComponent(proposalId)}/dismiss`, {});
+  }
+  stewardReviewTask(
+    taskId: string,
+    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+  ): Promise<unknown> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
+  }
+  stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
+    return this.request('GET', '/api/steward/supervision', undefined, { signal });
+  }
+  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
+    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  }
+  stewardGrantTaskSupervision(
+    taskId: string,
+    body: { actions?: StewardSupervisionAction[]; scopeCwd?: string } = {},
+  ): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/grant`, body);
+  }
+  stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
+  }
+  stewardSetLoopSupervision(body: {
+    goalId?: string;
+    parentThreadId?: string;
+    enabled: boolean;
+    reason?: string;
+  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    return this.request('POST', '/api/steward/supervision/loop', body);
+  }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
   exploreStatus(): Promise<ExploreStatus | null> { return this.request('GET', '/api/personal/explore'); }
@@ -1346,7 +2022,22 @@ export class Api {
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
-  matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
+  signalReviewCount(): Promise<{ count: number }> {
+    return this.request('GET', '/api/personal/signals?outcome=unconfirmed&view=count');
+  }
+  signalReviewPage(after?: SignalReviewCursor): Promise<{ signals: MatterSignal[]; nextCursor: SignalReviewCursor | null }> {
+    const query = new URLSearchParams({ outcome: 'unconfirmed' });
+    if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition']; routerNeedsReview?: boolean }> {
+    return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
+  }
+  matterSignals(matterId: string, cursor?: string): Promise<{ signals: MatterSignal[]; nextCursor?: string | null }> {
+    const query = new URLSearchParams({ matterId });
+    if (cursor) query.set('cursor', cursor);
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */
@@ -1366,8 +2057,10 @@ export class Api {
   delegateTodo(id: string, cwd?: string): Promise<Thread> { return this.request('POST', `/api/todos/${id}/delegate`, { cwd }); }
   /** The latest "summarize recent days" run on the plan page. */
   todoSummary(): Promise<TodoSummaryStatus> { return this.request('GET', '/api/todos/summary'); }
-  /** Starts a personal thread that summarizes recent threads into the plan; `heading` is the parent item's text. */
-  summarizeTodos(days: number, title: string, heading: string): Promise<Thread> { return this.request('POST', '/api/todos/summary', { days, title, heading }); }
+  /** Starts a plan summary. The heading is the display text for a new daily parent, and `day` binds it to the caller's YYYY-MM-DD local date. */
+  summarizeTodos(days: number, title: string, heading: string, day?: string): Promise<Thread> {
+    return this.request('POST', '/api/todos/summary', { days, title, heading, dailyParent: true, ...(day ? { day } : {}) });
+  }
   wishCount(): Promise<{ count: number }> { return this.request('GET', '/api/wishes?summary=true'); }
   wishes(): Promise<Wish[]> { return this.request('GET', '/api/wishes'); }
   pushSettings(): Promise<PushSettings> { return this.request('GET', '/api/push/settings'); }
@@ -1418,6 +2111,23 @@ export class Api {
     return this.request('GET', '/api/schedules');
   }
 
+  loopDiscovery(cwd: string, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('GET', `/api/loopx/discover?cwd=${encodeURIComponent(cwd)}`, undefined, { signal });
+  }
+
+  discoverLoops(input: { cwd?: string; force?: boolean }, signal?: AbortSignal): Promise<LoopDiscoveryStatus> {
+    return this.request('POST', '/api/loopx/discover', input, { signal });
+  }
+
+  dismissLoopCandidate(id: string, signal?: AbortSignal): Promise<{ ok: true; dismissed: string }> {
+    return this.request('POST', '/api/loopx/discover/dismiss', { id }, { signal });
+  }
+
+  /** Read-only: the static draft of a starter or candidate made concrete by the configured model, or unchanged. */
+  goalDraft(input: GoalDraftInput, signal?: AbortSignal): Promise<GoalDraftResult> {
+    return this.request('POST', '/api/loopx/goal-draft', input, { signal });
+  }
+
   createSchedule(input: {
     name?: string;
     agent: string;
@@ -1430,6 +2140,8 @@ export class Api {
     enabled?: boolean;
     timezone?: string | null;
     catchUp?: boolean;
+    endAt?: string | null;
+    maxRuns?: number | null;
   }): Promise<Schedule> {
     return this.request('POST', '/api/schedules', input);
   }
@@ -1465,17 +2177,12 @@ export class Api {
   }
 
   /** `forward` reads the eight turns after `after`, from the conversation's beginning on; otherwise the newest eight before `before`. */
-  historyPage(id: string, before?: number, after?: number, chain = false, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
+  historyPage(id: string, before?: number, after?: number, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
     const params = new URLSearchParams();
     if (before) params.set('before', String(before));
     if (after) params.set('after', String(after));
-    if (chain) params.set('chain', '1');
     if (forward) params.set('forward', '1');
     return this.request('GET', `/api/threads/${id}/history${params.size ? `?${params}` : ''}`, undefined, { signal });
-  }
-
-  historyHandover(id: string, full = false): Promise<{ source: { sourceId: string; agent: string; title: string }; method: 'resume' | 'summary' | null; turnId: string | null; reason: string | null; size: number; preview: string; text?: string }> {
-    return this.request('GET', `/api/threads/${id}/history/handover${full ? '?text=1' : ''}`);
   }
 
   historySummary(id: string, turn: string, cursor?: number, version?: number): Promise<{ prompt: string; text: string; snapshotSeq: number; nextOffset: number | null }> {
@@ -1486,8 +2193,8 @@ export class Api {
     return this.request('GET', `/api/threads/${id}/history?head=1`);
   }
 
-  historyWork(id: string, ref: DetailRef, cursor?: number, chain = false): Promise<HistoryWork> {
-    return this.request('GET', `/api/threads/${id}/history/work?${chain ? 'chain=1&' : ''}turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
+  historyWork(id: string, ref: DetailRef, cursor?: number): Promise<HistoryWork> {
+    return this.request('GET', `/api/threads/${id}/history/work?turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
   }
 
   historyDetail(id: string, ref: DetailRef, cursor?: number, path?: string): Promise<HistoryDetail> {
@@ -1530,6 +2237,10 @@ export class Api {
     worktree?: boolean;
     /** In no project: the hub gives the thread a scratch folder of its own; `cwd` is ignored. */
     scratch?: boolean;
+    /** Optional parent topic id to nest this derived thread under in the sidebar. */
+    forkGroup?: string | null;
+    /** Kind of derived thread nested under a parent topic. */
+    forkKind?: 'fork' | 'handoff' | 'ask' | null;
   }): Promise<Thread> {
     return this.request('POST', '/api/threads', input);
   }
@@ -1567,6 +2278,10 @@ export class Api {
   /** What the thread produced over all its turns: changed files, pictures and files. Names and counts only. */
   outputs(threadId: string): Promise<ThreadOutputs> {
     return this.request('GET', `/api/threads/${threadId}/outputs`);
+  }
+
+  threadOarStatus(threadId: string, signal: AbortSignal): Promise<unknown> {
+    return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/oar-status`, undefined, { signal });
   }
 
   /** The thread's session statistics: summary numbers only, timing from per-turn storage. */
@@ -1697,6 +2412,12 @@ export class Api {
     return this.request('GET', `/api/threads/${threadId}/text?path=${encodeURIComponent(path)}`);
   }
 
+  /** What the paths a message names are on this machine: a picture, a file, a folder, missing, or one the thread may not read. */
+  threadPaths(threadId: string, paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', `/api/threads/${threadId}/paths`, { paths });
+    return answer.then(res => res.paths);
+  }
+
   /** Starts writing mode, or moves it to another stage. */
   setWriting(threadId: string, stage: WritingStage): Promise<Thread> {
     return this.request('PUT', `/api/threads/${threadId}/writing`, { stage });
@@ -1801,6 +2522,10 @@ export class Api {
       done?: boolean;
       /** Places the thread on the board by hand; clears done. */
       stage?: ProgressReport['stage'];
+      /** Root topic id to nest under, or null to promote out to a standalone topic. */
+      forkGroup?: string | null;
+      /** Kind of derived thread nested under a topic. */
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
       /** Short purpose tag for a grouped forked sub-conversation. */
       forkTag?: string | null;
     },
@@ -1851,23 +2576,45 @@ export class Api {
   /** With `turnId` the copy ends where that turn ended; with `worktree` it runs in a git worktree of its own. */
   forkThread(
     threadId: string,
-    opts: { turnId?: string; worktree?: boolean; agent?: string; grouped?: boolean; lightweight?: boolean; forkTag?: string | null; firstMessage?: string } = {},
+    opts: {
+      turnId?: string;
+      worktree?: boolean;
+      agent?: string;
+      model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
+      grouped?: boolean;
+      lightweight?: boolean;
+      continueFromSource?: boolean;
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      forkTag?: string | null;
+      firstMessage?: string;
+      images?: OutgoingImage[];
+      references?: string[];
+    } = {},
   ): Promise<Thread> {
     const body = {
       ...(opts.turnId ? { turnId: opts.turnId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+      ...(opts.speed !== undefined ? { speed: opts.speed } : {}),
       ...(opts.worktree ? { worktree: true } : {}),
       ...(opts.grouped ? { grouped: true } : {}),
       ...(opts.lightweight ? { lightweight: true } : {}),
+      ...(opts.continueFromSource ? { continueFromSource: true } : {}),
+      ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+      ...(opts.references?.length ? { references: opts.references } : {}),
     };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }
 
   /** What forking this thread can offer besides a copy in the same directory. */
-  forkOptions(threadId: string): Promise<ForkOptions> {
-    return this.request('GET', `/api/threads/${threadId}/fork-options`);
+  forkOptions(threadId: string, opts: { lightweight?: boolean } = {}): Promise<ForkOptions> {
+    return this.request('GET', `/api/threads/${threadId}/fork-options${opts.lightweight ? '?lightweight=1' : ''}`);
   }
 
   /** Pulls in turns the terminal added to this thread's session. */
@@ -1888,8 +2635,6 @@ export class Api {
   /** Creates an empty successor in the same directory and worktree, without starting an agent turn. */
   handoverSettings(): Promise<HandoverSettings> { return this.request('GET', '/api/handover-settings'); }
   saveHandoverSettings(value: HandoverSettings): Promise<HandoverSettings> { return this.request('PUT', '/api/handover-settings', value); }
-  autoCompactSettings(): Promise<{ settings: AutoCompactSettings; status: AutoCompactStatus }> { return this.request('GET', '/api/autocompact-settings'); }
-  saveAutoCompactSettings(value: AutoCompactSettings): Promise<AutoCompactSettings> { return this.request('PUT', '/api/autocompact-settings', value); }
   autoHandover(id: string): Promise<AutoHandoverView & { targets: HandoverTarget[] }> { return this.request('GET', `/api/threads/${id}/auto-handover`); }
   /** The thread's native goal, for the goal card above the input. */
   threadGoal(id: string): Promise<{ goal: GoalView | null }> { return this.request('GET', `/api/threads/${id}/goal`); }
@@ -1900,32 +2645,9 @@ export class Api {
   cancelAutoHandover(id: string): Promise<AutoHandoverView> { return this.request('DELETE', `/api/threads/${id}/auto-handover`); }
   setCollaborationHandover(id: string, enabled: boolean): Promise<Coordination> { return this.request('PATCH', `/api/threads/${id}/collaboration-handover`, { enabled }); }
 
-  createHandoverThread(threadId: string, agent: string, model?: string, mode?: 'continue' | 'branch', takeTeam?: boolean): Promise<Thread> {
-    return this.request('POST', `/api/threads/${threadId}/handover-thread`, { agent, model, mode, ...(takeTeam === false ? { takeTeam: false } : {}) });
-  }
-  /** Hands the thread to `target` now: its conversation, queue and any collaboration lead. */
-  takeOver(threadId: string, target: string | HandoverTarget, note?: string, references: string[] = []): Promise<Thread> {
-    const body: HandoverTarget & { note?: string; references: string[] } = { ...(typeof target === 'string' ? { agent: target } : target), references };
-    if (note !== undefined) body.note = note;
-    return this.request('POST', `/api/threads/${threadId}/takeover`, body);
-  }
-  detachAutomaticHandover(threadId: string): Promise<{ detached: string[]; thread: Thread }> {
-    return this.request('DELETE', `/api/threads/${threadId}/handover-link`);
-  }
-
-  /** Asks the thread's agent to write a handover summary for another agent, in its own session. */
-  startHandover(threadId: string, target: string): Promise<{ turnId: string }> {
-    return this.request('POST', `/api/threads/${threadId}/handover`, { target });
-  }
-
-  /** The handover summary: `{ pending: true }` while the handover turn is still running. */
-  handoverSummary(
-    threadId: string,
-    turn = '',
-    target = '',
-  ): Promise<{ pending: true } | { summary: string; source: 'agent' | 'log' }> {
-    const q = `turn=${encodeURIComponent(turn)}&target=${encodeURIComponent(target)}`;
-    return this.request('GET', `/api/threads/${threadId}/handover?${q}`);
+  /** Read-only 0-token handover brief for copying to another tool or agent. */
+  handoverSummary(threadId: string): Promise<{ summary: string; source: 'log' }> {
+    return this.request('GET', `/api/threads/${threadId}/handover`);
   }
 
   /** CLIs on PATH that look like another copy of a known agent, offered for adding. */
@@ -2299,7 +3021,7 @@ export class Api {
   // ---------------------------------------------------------------- Realtime Voice
 
   private voiceHeaders(extra: Record<string, string> = {}): Record<string, string> {
-    return this.headers({ 'X-LooChat-Voice-Owner': TAB_VOICE_OWNER, ...extra });
+    return this.headers({ 'X-LoopX-Voice-Owner': TAB_VOICE_OWNER, ...extra });
   }
 
   protected async sendVoice<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -2354,7 +3076,7 @@ export class Api {
 
   /**
    * Opens an SSE stream for voice session events using fetch so the Authorization
-   * and X-LooChat-Voice-Owner headers are passed.
+   * and X-LoopX-Voice-Owner headers are passed.
    */
   async streamVoiceEvents(sessionId: string, onEvent: (ev: VoiceEvent) => void, signal: AbortSignal): Promise<void> {
     const res = await fetch(this.url(`/api/voice/${encodeURIComponent(sessionId)}/events`), {

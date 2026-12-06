@@ -39,9 +39,15 @@ def test_activation_uses_explicit_runtime_for_linked_project_discovery(
 
     monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
     monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     markers = {}
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
         marker = root / "owned-state" / "marker.json"
+        assert marker.resolve().is_relative_to(tmp_path.resolve())
         marker.parent.mkdir(parents=True)
         marker.write_text('{"preserved":true}\n', encoding="utf-8")
         markers[marker] = marker.read_bytes()

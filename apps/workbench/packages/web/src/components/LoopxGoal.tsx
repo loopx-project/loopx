@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import '../loopx/loopx.css';
-import { applyGoal, defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, statusWord,
+import { defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, LoopxError, permissionCopy, previewGoal, statusWord,
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
 import { IconCheck, IconHand, IconShield, LooMark } from './icons';
 import { Popover } from './Popover';
+import type { Api } from '../api';
+import type { LoopSuggestedSchedule } from '../loopx/discovery';
+import type { LaunchImage } from '../loopx/launch';
+import { cadenceLabel, type GoalPrefill } from '../loopx/starter-templates';
+import { createConfirmedGoal } from '../loopx/goal-creation';
 
 /** The LoopX mark next to the voice button: turns a new conversation into a Goal conversation. */
 export function LoopxToggle({ active, onToggle, disabledReason }: { active: boolean; onToggle: () => void; disabledReason?: string }) {
@@ -20,17 +25,17 @@ export function LoopxToggle({ active, onToggle, disabledReason }: { active: bool
 }
 
 /** The two levels of a Goal conversation, in the place the ordinary conversation has its three. */
-export function GoalPermissionPicker({ capability, value, onChange }: { capability: GoalAgentCapability | undefined; value: GoalPermission; onChange: (p: GoalPermission) => void }) {
+export function GoalPermissionPicker({ capability, value, onChange, disabled = false }: { capability: GoalAgentCapability | undefined; value: GoalPermission; onChange: (p: GoalPermission) => void; disabled?: boolean }) {
   const Icon = value === 'workspace_auto' ? IconShield : IconHand;
   return (
-    <Popover label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
+    <Popover disabled={disabled} label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
       trigger={<><Icon size={16} /><span className="composer-goal-permission-name">{permissionCopy(value, capability).label}</span></>}>
       {(close) => <>
         <div className="pop-title">{t('loopx.goal.permissionTitle')}</div>
         {(capability?.permissions ?? []).map((p) => {
           const ItemIcon = p.id === 'workspace_auto' ? IconShield : IconHand;
           return (
-            <button key={p.id} type="button" role="menuitemradio" aria-checked={p.id === value} aria-disabled={!p.available} disabled={!p.available}
+            <button key={p.id} type="button" role="menuitemradio" aria-checked={p.id === value} aria-disabled={disabled || !p.available} disabled={disabled || !p.available}
               className="pop-item" title={p.reason} onClick={() => { onChange(p.id); close(); }}>
               <span className="pop-item-icon"><ItemIcon size={18} /></span>
               <span className="pop-item-text">
@@ -47,111 +52,134 @@ export function GoalPermissionPicker({ capability, value, onChange }: { capabili
 }
 
 interface ConfirmProps {
+  api: Api;
   token: string | undefined;
   agent: string;
   agentLabel: (agent: string) => string;
   cwd: string;
   permission: GoalPermission;
   text: string;
+  prefill?: GoalPrefill;
   model: string | null;
   effort: string | null;
-  onCreated: (threadId: string) => void;
+  /** Pictures attached in the composer, for the Goal's first message. */
+  images?: LaunchImage[];
+  onCreated: (threadId: string, scheduleError?: string) => void;
   onCancel: () => void;
 }
 
-/**
- * The review a Goal needs before it exists: the core checks the request (workspace, agent, boundary)
- * and shows what it will create; nothing is made until the person confirms. Editing the completion
- * or boundary asks the core again.
- */
-export function GoalConfirm({ token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, model, effort, onCreated, onCancel }: ConfirmProps) {
-  // The composer's choices are where the review starts; agent, permission and directory can still be changed here.
+/** All entrypoints review the same proposal; automation stays off until explicitly selected. */
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, images, onCreated, onCancel }: ConfirmProps) {
   const [agent, setAgent] = useState(draftAgent);
-  const [permission, setPermission] = useState(draftPermission);
-  const [cwd, setCwd] = useState(draftCwd);
+  const [permission, setPermission] = useState(prefill?.initialPermission ?? draftPermission);
+  const [cwd, setCwd] = useState(prefill?.initialCwd ?? draftCwd);
+  const [objective, setObjective] = useState(text);
+  const [title, setTitle] = useState(prefill?.initialTitle ?? '');
+  const [completion, setCompletion] = useState(prefill?.initialCompletion ?? '');
+  const [boundary, setBoundary] = useState(prefill?.initialBoundary ?? '');
   const [agents, setAgents] = useState<GoalAgentCapability[]>([]);
   const [workspaces, setWorkspaces] = useState<GoalWorkspace[]>([]);
+  // From a starter or a candidate the cadence comes prefilled and on: one click would have created it; everything stays editable here.
+  const [scheduled, setScheduled] = useState(Boolean(prefill?.suggestedSchedule));
+  const [cron, setCron] = useState(prefill?.suggestedSchedule?.cron ?? '0 10 * * *');
+  const [maxRuns, setMaxRuns] = useState(String(prefill?.suggestedSchedule?.maxRuns ?? ''));
+  const [endAt, setEndAt] = useState(prefill?.suggestedSchedule?.endAt ?? '');
+  const scheduleValid = !scheduled || (!!cron.trim() && (!maxRuns || (/^[1-9]\d*$/.test(maxRuns) && Number.isSafeInteger(Number(maxRuns))))
+    && (!endAt || Number.isFinite(Date.parse(endAt))));
+  const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const inputKey = JSON.stringify({ agent, cwd, permission, objective, title, completion, boundary });
+  const [review, setReview] = useState<{ key: string; preview?: GoalPreview; error?: LoopxError | Error } | null>(null);
+  const currentReview = review?.key === inputKey ? review : null;
+
   useEffect(() => {
     const controller = new AbortController();
-    fetchGoalCapabilities(token, controller.signal).then(setAgents, () => undefined);
-    fetchGoalWorkspaces(token, controller.signal).then((list) => {
+    fetchGoalCapabilities(token, controller.signal).then(list => { if (!controller.signal.aborted) setAgents(list); }, () => undefined);
+    fetchGoalWorkspaces(token, controller.signal).then(list => {
+      if (controller.signal.aborted) return;
       setWorkspaces(list);
-      // A directory the core has not granted cannot hold a Goal: start from the first one it has.
-      const here = list.filter((w) => w.path);
-      if (here.length && !here.some((w) => w.path === draftCwd)) setCwd(here[0].path!);
+      if (!(prefill?.initialCwd ?? draftCwd)) setCwd(current => current || list.find(w => w.path)?.path || '');
     }, () => undefined);
     return () => controller.abort();
-  }, [token, draftCwd]);
-  const capability = agents.find((a) => a.agent === agent);
-  const pickAgent = (next: string) => {
-    setAgent(next);
-    const permissions = agents.find((a) => a.agent === next)?.permissions ?? [];
-    if (!permissions.some((p) => p.id === permission && p.available)) setPermission(permissions.find((p) => p.isDefault && p.available)?.id ?? 'read_only');
-  };
-  const choices = workspaces.filter((w) => w.path);
-  const [completion, setCompletion] = useState('');
-  const [boundary, setBoundary] = useState('');
-  const [review, setReview] = useState<{ status: 'loading' } | { status: 'ready'; preview: GoalPreview } | { status: 'error'; error: LoopxError | Error }>({ status: 'loading' });
-  const [creating, setCreating] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-
+  }, [token, draftCwd, prefill?.initialCwd]);
   useEffect(() => {
     const controller = new AbortController();
-    setReview({ status: 'loading' });
     const timer = setTimeout(() => {
-      previewGoal(token, { agent, cwd, permission, objective: text, completion, boundary }, controller.signal)
-        .then((preview) => setReview({ status: 'ready', preview }), (error) => { if (!controller.signal.aborted) setReview({ status: 'error', error }); });
+      previewGoal(token, JSON.parse(inputKey), controller.signal).then(
+        preview => { if (!controller.signal.aborted) setReview({ key: inputKey, preview }); },
+        error => { if (!controller.signal.aborted) setReview({ key: inputKey, error }); },
+      );
     }, 500);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [token, agent, cwd, permission, text, completion, boundary]);
+  }, [token, inputKey]);
 
-  const create = async () => {
-    if (review.status !== 'ready') return;
-    setCreating(true); setFailure(null);
-    try { const done = await applyGoal(token, { proposalId: review.preview.proposalId, agent, permission, model: agent === draftAgent ? model : null, effort: agent === draftAgent ? effort : null }); onCreated(done.threadId); }
-    catch (error) { setFailure(error instanceof Error ? error.message : String(error)); setCreating(false); }
+  const capability = agents.find(a => a.agent === agent);
+  const pickAgent = (next: string) => {
+    setAgent(next);
+    const permissions = agents.find(a => a.agent === next)?.permissions ?? [];
+    if (!permissions.some(p => p.id === permission && p.available)) setPermission(defaultGoalPermission(agents.find(a => a.agent === next)));
   };
-
-  const error = review.status === 'error' ? review.error : null;
-  return (
-    <Dialog title={t('loopx.goal.createTitle')} confirmLabel={creating ? t('loopx.goal.creating') : t('loopx.goal.createGo')}
-      confirmDisabled={review.status !== 'ready' || creating} cancelDisabled={creating} className="goal-confirm" onConfirm={() => void create()} onCancel={onCancel}>
-      <div className="goal-confirm-body">
-        <label className="goal-confirm-field"><span>{t('loopx.goal.goal')}</span><div className="goal-confirm-objective">{text}</div></label>
-        <label className="goal-confirm-field"><span>{t('loopx.goal.completion')}</span>
-          <textarea rows={2} value={completion} onChange={(e) => setCompletion(e.target.value)} placeholder={t('loopx.goal.completionHint')} /></label>
-        <label className="goal-confirm-field"><span>{t('loopx.goal.boundary')}</span>
-          <textarea rows={2} value={boundary} onChange={(e) => setBoundary(e.target.value)} placeholder={t('loopx.goal.boundaryHint')} /></label>
+  // The schedule as the fields stand now: the create button creates it, and the cadence note in the form is its
+  // words, so the note never describes another stop condition than the one that will be enabled.
+  const scheduleNow = (): LoopSuggestedSchedule => ({ cron,
+    prompt: objective === text ? prefill?.suggestedSchedule?.prompt ?? objective : objective, maxRuns: maxRuns ? Number(maxRuns) : null,
+    endAt: endAt ? new Date(endAt).toISOString() : null });
+  const create = async () => {
+    if (!currentReview?.preview || !objective.trim() || !scheduleValid || creatingRef.current) return;
+    creatingRef.current = true;
+    setCreating(true); setFailure(null);
+    let done;
+    try {
+      done = await createConfirmedGoal({ api, token, title: currentReview.preview.title,
+        apply: { proposalId: currentReview.preview.proposalId, agent, permission, model: agent === draftAgent ? model : null, effort: agent === draftAgent ? effort : null,
+          ...(images?.length ? { images } : {}) },
+        schedule: scheduled ? scheduleNow() : null });
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
+      creatingRef.current = false; setCreating(false);
+      return;
+    }
+    onCreated(done.threadId, done.scheduleError);
+  };
+  const error = currentReview?.error;
+  return <Dialog title={t('loopx.goal.createTitle')} confirmLabel={creating ? t('loopx.goal.creating') : t('loopx.goal.createGo')}
+    confirmDisabled={!currentReview?.preview || !objective.trim() || !scheduleValid || creating} cancelDisabled={creating}
+    className="goal-confirm" onConfirm={() => void create()} onCancel={onCancel}>
+    <fieldset className="goal-confirm-body" disabled={creating}>
+      <div className="goal-confirm-fields">
+        <label className="goal-confirm-field"><span>{t('loopx.goal.initialTitle')}</span><input value={title} onChange={e => setTitle(e.target.value)} /></label>
+        <label className="goal-confirm-field"><span>{t('loopx.goal.goal')}</span><textarea rows={3} value={objective} onChange={e => setObjective(e.target.value)} /></label>
+        <label className="goal-confirm-field"><span>{t('loopx.goal.completion')}</span><textarea rows={2} value={completion} onChange={e => setCompletion(e.target.value)} placeholder={t('loopx.goal.completionHint')} /></label>
+        <label className="goal-confirm-field"><span>{t('loopx.goal.boundary')}</span><textarea rows={2} value={boundary} onChange={e => setBoundary(e.target.value)} placeholder={t('loopx.goal.boundaryHint')} /></label>
         <dl className="goal-confirm-facts">
-          <dt>{t('loopx.goal.agent')}</dt>
-          <dd><select className="goal-confirm-select" value={agent} onChange={(e) => pickAgent(e.target.value)} aria-label={t('loopx.goal.agent')}>
-            {(agents.length ? agents.filter((a) => a.available || a.agent === agent) : [{ agent, available: true, permissions: [] } as GoalAgentCapability]).map((a) =>
-              <option key={a.agent} value={a.agent} disabled={!a.available} title={a.reason}>{agentLabel(a.agent)}{a.available ? '' : ` · ${a.reason ?? ''}`}</option>)}
-          </select></dd>
-          <dt>{t('loopx.goal.permission')}</dt>
-          <dd><select className="goal-confirm-select" value={permission} onChange={(e) => setPermission(e.target.value as GoalPermission)} aria-label={t('loopx.goal.permission')}>
-            {(capability?.permissions.length ? capability.permissions : [{ id: permission, available: true }]).map((p) =>
-              <option key={p.id} value={p.id} disabled={!p.available}>{permissionCopy(p.id, capability).label} · {p.available ? permissionCopy(p.id, capability).hint : p.reason}</option>)}
-          </select></dd>
-          <dt>{t('loopx.goal.workspace')}</dt>
-          <dd>{choices.length
-            ? <select className="goal-confirm-select" value={cwd} title={cwd} onChange={(e) => setCwd(e.target.value)} aria-label={t('loopx.goal.workspace')}>
-                {!choices.some((w) => w.path === cwd) && <option value={cwd}>{cwd}</option>}
-                {choices.map((w) => <option key={w.ref} value={w.path!} title={w.path!}>{w.title}</option>)}
-              </select>
-            : <code>{review.status === 'ready' ? review.preview.workspace : cwd}</code>}</dd>
+          <dt>{t('loopx.goal.agent')}</dt><dd><Popover disabled={creating} label={t('loopx.goal.agent')} triggerLabel={t('loopx.goal.agent')} trigger={agentLabel(agent)} triggerClassName="goal-confirm-select">
+            {close => (agents.length ? agents : [{ agent, available: true }]).map(a => <button type="button" className="pop-item" role="menuitemradio" aria-checked={a.agent === agent} disabled={creating || !a.available} title={'reason' in a ? a.reason : undefined} key={a.agent} onClick={() => { pickAgent(a.agent); close(); }}>{agentLabel(a.agent)}</button>)}
+          </Popover></dd>
+          <dt>{t('loopx.goal.permission')}</dt><dd><GoalPermissionPicker disabled={creating} capability={capability} value={permission} onChange={setPermission} /></dd>
+          <dt>{t('loopx.goal.workspace')}</dt><dd><label className="goal-confirm-field"><span className="sr-only">{t('loopx.goal.workspace')}</span><input value={cwd} onChange={e => setCwd(e.target.value)} /></label>
+            {!!workspaces.filter(w => w.path).length && <Popover disabled={creating} label={t('loopx.goal.workspace')} triggerLabel={t('loopx.goal.chooseWorkspace')} trigger={t('loopx.goal.chooseWorkspace')} triggerClassName="goal-confirm-select">
+              {close => workspaces.filter(w => w.path).map(w => <button type="button" className="pop-item" role="menuitemradio" aria-checked={w.path === cwd} disabled={creating} key={w.ref} title={w.path!} onClick={() => { setCwd(w.path!); close(); }}>{w.title}</button>)}
+            </Popover>}
+          </dd>
         </dl>
-        {review.status === 'loading' && <p className="goal-confirm-note" role="status">{t('loopx.goal.reviewing')}</p>}
-        {review.status === 'ready' && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{review.preview.title}</p>}
-        {error && <div className="goal-confirm-error" role="alert">
-          <p>{error.message}</p>
-          {error instanceof LoopxError && error.code === 'workspace_not_granted' && error.candidates?.length ? <>
-            <p>{t('loopx.goal.notGranted')}</p>
-            <ul>{error.candidates.map((c) => <li key={c.title}><code>{c.title}</code></li>)}</ul></> : null}
+        <label className="dialog-option"><input type="checkbox" checked={scheduled} onChange={e => setScheduled(e.target.checked)} /><span>{t('loopx.goal.scheduleEnable')}</span></label>
+        {scheduled && <div className="goal-confirm-schedule">
+          {prefill?.suggestedSchedule && scheduleValid && <p className="goal-confirm-note">{cadenceLabel(scheduleNow())}</p>}
+          <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleCron')}</span><input value={cron} onChange={e => setCron(e.target.value)} /></label>
+          <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleMaxRuns')}</span><input inputMode="numeric" value={maxRuns} onChange={e => setMaxRuns(e.target.value)} placeholder={t('loopx.goal.scheduleUnlimited')} /></label>
+          <label className="goal-confirm-field"><span>{t('loopx.goal.scheduleEndAt')}</span><input value={endAt} onChange={e => setEndAt(e.target.value)} placeholder={t('loopx.goal.scheduleEndHint')} /></label>
+          <p className="goal-confirm-note">{t('loopx.goal.scheduleHint')}</p>
+          {!scheduleValid && <p className="goal-confirm-error" role="alert">{t('loopx.goal.scheduleInvalid')}</p>}
+        </div>}
+        {!currentReview && <p className="goal-confirm-note" role="status">{t('loopx.goal.reviewing')}</p>}
+        {currentReview?.preview && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{currentReview.preview.title}</p>}
+        {error && <div className="goal-confirm-error" role="alert"><p>{error.message}</p>
+          {error instanceof LoopxError && error.code === 'workspace_not_granted' && error.candidates?.length ? <><p>{t('loopx.goal.notGranted')}</p><ul>{error.candidates.map(c => <li key={c.title}>{c.title}</li>)}</ul></> : null}
           {error instanceof LoopxError && error.code === 'loopx_core_unavailable' && <p>{t('loopx.goal.coreDown')}</p>}
         </div>}
-        {failure && <div className="goal-confirm-error" role="alert"><p>{failure}</p></div>}
+        {failure && <div className="goal-confirm-error" role="alert">{failure}</div>}
       </div>
-    </Dialog>
-  );
+    </fieldset>
+  </Dialog>;
 }

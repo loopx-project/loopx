@@ -1,4 +1,5 @@
 """Bound external project Chat uses Core Session, queue, and exact stop."""
+from contextlib import closing
 import time
 import json
 
@@ -46,7 +47,7 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
 ''' + code[end:]
     fake.write_text(code)
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "old-partial-result", "Confirm the requested update")
         transport.admit("notes-app", event)
         binding = next(row for row in transport.bindings.read()["bindings"] if row["transport_ref"] == "notes-app")
@@ -131,8 +132,6 @@ def test_original_project_worker_reviews_existing_partial_results_without_busine
             assert not any(row.get("method") in {"thread/fork", "thread/inject_items"} for row in calls)
         assert store._turn_path(sid, original["turn_id"]).read_bytes() == old_bytes
         assert artifact.read_bytes() == retained
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["stop", "new"])
@@ -146,7 +145,7 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
     fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
         '"codexErrorInfo": "usageLimitExceeded"').replace(
         '            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', ''))
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "quota-stop", "typed terminal failure"))
         row = transport.core.pending()[0]
         failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
@@ -182,8 +181,6 @@ def test_quota_backlog_observes_a_later_source_stop_before_new_admission(ordinar
         assert restarted.health()[row["binding_id"]]["pending_count"] == 0
         assert (ordinary[4].read_bytes(), provider.calls) == before
         assert store.load_turn(row["session_id"], row["turn_id"]) == failed
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("lost_receipt", [False, True], ids=["accepted", "lost-outer-receipt"])
@@ -210,7 +207,7 @@ def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monk
         return transport.core.read_request(identity_ref(provider_ref, event["message_id"]))
 
     text = "typed terminal failure"
-    try:
+    with closing(runtime):
         original = admit("notes-app", "quota-original", text)
         sid, tid = original["session_id"], original["turn_id"]
         failed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
@@ -308,8 +305,6 @@ def test_original_retry_yields_to_a_newer_equivalent_lark_request(ordinary, monk
         assert transport.reconcile_request(resend_path) == 0
         assert json.loads(original_path.read_text())["deliveries"]["terminal"] == failure_notice
         assert store._turn_path(sid, tid).read_bytes() == failed_bytes
-    finally:
-        runtime.close()
 
 
 @pytest.fixture
@@ -389,7 +384,17 @@ def recorded_return_continuation(private_return, monkeypatch):  # noqa: F811
             data = {"api": [{"body": {"msg_type": "post", "content": content}}]}
         else:
             replies.append(list(args))
-            provider.messages["om_out_recovered_worker"] = {"message_id": "om_out_recovered_worker", "msg_type": "post", "body": {"content": content}}
+            provider.messages["om_out_recovered_worker"] = {
+                "message_id": "om_out_recovered_worker",
+                "msg_type": "post",
+                "chat_id": event["chat_id"],
+                "body": {"content": content},
+            }
+            if "+messages-reply" in args:
+                provider.messages["om_out_recovered_worker"].update(
+                    parent_id=event["message_id"],
+                    root_id=event.get("root_id") or event["message_id"],
+                )
             data = {"data": {"message_id": "om_out_recovered_worker"}}
         return {"returncode": 0, "stdout": json.dumps(data)}
     transport.runner = runner
@@ -971,6 +976,171 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
+def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+    from test_chat_manager_model_adoption import configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    event = provider.event("steward-app", "flexible-steward-request", "Read the original conversation")
+    transport.admit("steward-app", event)
+    request_ref = identity_ref(binding["provider_ref"], event["message_id"])
+    request = transport.core.read_request(request_ref)
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=10)["status"] == "completed"
+    transport.reconcile()
+
+    before = bindings.read()
+    stale = {
+        **before,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in before["bindings"]
+        ],
+    }
+    bindings.path.write_text(json.dumps(stale))
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="xhigh", policy="flexible")
+    defaults = runtime.steward_executor_defaults()
+    assert defaults["selection_policy"] == "flexible"
+    revision = defaults["configuration_revision"]
+    session = store.update_session(sid, agent_model_id="gpt-6.1-sol", agent_reasoning_effort="xhigh")
+    session["manager_executor_allocation"] = {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_primary_available",
+        "executor_endpoint": "codex",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": revision,
+        "available": True,
+        "model": "gpt-6.1-sol",
+        "model_source": "machine_configuration",
+        "reasoning_effort": "xhigh",
+        "configured_model": "gpt-6.1-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+    store._session_path(sid).write_text(json.dumps(session))
+
+    bindings.reconcile_steward_executors()
+    reconciled = bindings.read()
+    reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
+    assert reconciled_binding["executor_endpoint_id"] == "codex"
+    assert reconciled["revision"] == before["revision"] + 1
+
+
+@pytest.mark.parametrize("root_state", ["absent", "busy"])
+def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
+    steward, monkeypatch, root_state,  # noqa: F811
+):
+    from pathlib import Path
+    from test_chat_manager_model_adoption import Adapter, configure
+
+    store, runtime, provider, transport, binding, capture, workspace = steward
+    bindings = transport.bindings
+    assert binding["executor_endpoint_id"] == "codex"
+    configure(
+        store.root.parent,
+        endpoint="antigravity",
+        model="gemini-4-argon-high",
+        effort="high",
+        policy="flexible",
+    )
+    capabilities = [
+        {"agent_id": "antigravity", "available": True, "adapter_kind": "antigravity_ls"},
+        {"agent_id": "codex", "available": True, "adapter_kind": "codex_app_server"},
+    ]
+    monkeypatch.setattr(runtime, "capabilities", lambda: capabilities)
+    orig_start = runtime._start_adapter
+    started_agents: list[str] = []
+
+    def start_adapter(**kwargs):
+        agent_id = kwargs["agent_id"]
+        started_agents.append(agent_id)
+        if agent_id == "antigravity":
+            adapter = Adapter(len(started_agents))
+            adapter.current_model_id = kwargs["executor_model"]["model"]
+            return adapter
+        return orig_start(**kwargs)
+
+    monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+
+    baseline_codex_starts = 0
+    if root_state == "busy":
+        root_session, _ = runtime.open_session(
+            goal_id=None,
+            agent_id="codex",
+            work_dir=Path("."),
+            objective="",
+            mode="resume_latest",
+            conversation_binding_id=binding["binding_id"],
+            source_context={
+                "source_ref": identity_ref(binding["provider_ref"], "oc_steward_app"),
+                "sender_ref": binding["operator_ref"],
+                "private_human_message": True,
+            },
+        )
+        busy_turn, _ = store.create_turn(root_session["session_id"], client_turn_id="root-busy-turn", message="Busy")
+        store.update_turn(root_session["session_id"], busy_turn["turn_id"], status="running")
+        store.update_session(root_session["session_id"], status="busy", active_turn_id=busy_turn["turn_id"])
+        bindings.reconcile_steward_executors()
+        assert next(row for row in bindings.read()["bindings"] if row["binding_id"] == binding["binding_id"])[
+            "executor_endpoint_id"
+        ] == "codex"
+        baseline_codex_starts = sum(agent == "codex" for agent in started_agents)
+        assert baseline_codex_starts == 1
+
+    root_event = provider.event("steward-app", "fresh-topic-root", "Topic root message")
+
+    def topic_event(name: str, text: str) -> dict[str, object]:
+        ev = {
+            **provider.event("steward-app", name, text),
+            "thread_id": "omt-fresh-topic-1",
+            "root_id": root_event["message_id"],
+            "parent_id": root_event["message_id"],
+        }
+        provider.messages[ev["message_id"]].update(
+            thread_id=ev["thread_id"], root_id=ev["root_id"], parent_id=ev["parent_id"],
+        )
+        return ev
+
+    first_event = topic_event("fresh-topic-turn-1", "First message in a fresh topic")
+    admitted_first = transport.admit("steward-app", first_event)
+    assert admitted_first["status"] == "durably_accepted", admitted_first
+    first_ref = identity_ref(binding["provider_ref"], first_event["message_id"])
+    first_request = transport.core.read_request(first_ref)
+    assert first_request["status"] == "accepted"
+
+    topic_session = store.load_session(first_request["session_id"])
+    assert topic_session["agent_id"] == "antigravity"
+    assert topic_session["executor_endpoint_id"] == "antigravity"
+    allocation = topic_session["manager_executor_allocation"]
+    assert allocation["selection_policy"] == "flexible"
+    assert allocation["allocation_reason"] == "flexible_primary_available"
+    assert allocation["executor_endpoint_source"] == "flexible_pool"
+    assert allocation["executor_endpoint"] == "antigravity"
+    assert not topic_session.get("upstream_context_history")
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
+    codex_thread_starts = (
+        [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line).get("method") == "thread/start"]
+        if capture.exists()
+        else []
+    )
+    assert len(codex_thread_starts) == baseline_codex_starts
+    bindings.session_context(topic_session["steward_context"], session=topic_session)
+
+    second_event = topic_event("fresh-topic-turn-2", "Follow-up in the same topic")
+    admitted_second = transport.admit("steward-app", second_event)
+    assert admitted_second["status"] == "durably_accepted", admitted_second
+    second_ref = identity_ref(binding["provider_ref"], second_event["message_id"])
+    second_request = transport.core.read_request(second_ref)
+    assert second_request["status"] == "accepted"
+    assert second_request["session_id"] == first_request["session_id"]
+    assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
+
+
+
 @pytest.mark.parametrize("change", ["selection", "revocation"])
 def test_app_steward_snapshot_rechecks_grant_after_core_discovery(steward, monkeypatch, change):  # noqa: F811
     store, runtime, provider, transport, binding, capture, _ = steward
@@ -1299,7 +1469,7 @@ def test_listener_active_stop_keeps_immediate_exact_interruption(ordinary, monke
     store, runtime, provider, transport = connect_group(ordinary)
     root = provider.topic("active-listener-stop", "wait for interrupt")
     admit = _listener_private_admitter(transport, runtime, monkeypatch)
-    try:
+    with closing(runtime):
         admit("notes-app", root)
         first = transport.core.pending()[0]
         _wait_for_native_turn(store, first["session_id"], first["turn_id"])
@@ -1309,8 +1479,6 @@ def test_listener_active_stop_keeps_immediate_exact_interruption(ordinary, monke
         row = next(r for r in transport.core.pending() if r["command"] == "stop")
         assert row["status"] == "command_completed" and row["turn_id"] == first["turn_id"]
         assert runtime.wait_for_turn(session_id=first["session_id"], turn_id=first["turn_id"], timeout_sec=10)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_binding_observation_is_opt_in_fresh_and_never_part_of_the_context(ordinary):  # noqa: F811
@@ -1379,7 +1547,7 @@ def test_binding_change_while_identity_is_observed_uses_current_grant(ordinary, 
         return result
 
     monkeypatch.setattr(bindings, "observe", changed)
-    try:
+    with closing(runtime):
         if change == "unrelated":
             selected = bindings.resolve(binding_id=binding["binding_id"], **source)
             assert selected["binding"] == binding
@@ -1389,8 +1557,6 @@ def test_binding_change_while_identity_is_observed_uses_current_grant(ordinary, 
             assert not any(row["enabled"] and row["binding_id"] == binding["binding_id"]
                            for row in bindings.read()["bindings"])
         assert not store.list_sessions() and not provider.writes
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("revoke", [False, True])
@@ -1517,6 +1683,60 @@ def _bound_project(fixture):
     return bindings, args, binding, session, turn
 
 
+def test_bound_history_http_orders_verified_sessions_by_utc(ordinary, monkeypatch):  # noqa: F811
+    from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+
+    store, runtime, contexts, request, capture, _fake, workspace = ordinary
+    observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
+                   "operator_ref": "d" * 24, "verified": True}
+    bindings = ChatConversationBindings(
+        root=store.root, project_contexts=contexts, observe=lambda _: observation,
+    )
+    contexts.conversation_bindings = bindings
+    ChatExternalConversations(runtime)
+    binding = bindings.configure(
+        transport_ref="notes-app", project_ref=contexts.available()[0]["project_ref"],
+        executor_endpoint_id="codex", project_grant="workspace_read",
+    )
+
+    with closing(runtime):
+        with monkeypatch.context() as clock:
+            clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T10:00:00Z")
+            older, _ = runtime.open_session(
+                goal_id=None, agent_id="codex", work_dir=workspace, objective="",
+                mode="resume_latest", conversation_binding_id=binding["binding_id"],
+                source_context={"source_ref": "a" * 24, "sender_ref": observation["operator_ref"],
+                                "private_human_message": True},
+            )
+        for session_id, timestamp in (
+            ("session-offset-tie", "2026-02-03T18:00:00+08:00"),
+            ("session-later", "2026-02-03T10:00:00.000001Z"),
+        ):
+            with monkeypatch.context() as clock:
+                clock.setattr("loopx.chat_store.utc_now", lambda: timestamp)
+                store.create_session(
+                    goal_id=None, agent_id="codex", adapter_kind="codex_app_server",
+                    upstream_thread_id=f"fixture-{session_id}", session_id=session_id,
+                    channel_id=older["channel_id"], project_context=older["project_context"],
+                )
+        expected = ["session-later", "session-offset-tie", older["session_id"]]
+        before = {session_id: store.load_session(session_id) for session_id in expected}
+        before_calls = capture.read_bytes()
+
+        status, history = request(
+            f"/api/chat/sessions?conversation_binding_id={binding['binding_id']}"
+        )
+
+        assert status == 200, history
+        assert history["conversation_binding_id"] == binding["binding_id"]
+        assert [row["session_id"] for row in history["sessions"]] == expected
+        assert [row["updated_at"] for row in history["sessions"]] == [
+            before[session_id]["updated_at"] for session_id in expected
+        ]
+        assert {session_id: store.load_session(session_id) for session_id in expected} == before
+        assert capture.read_bytes() == before_calls
+
+
 def test_bound_http_continuation_preserves_identity_after_json_key_reordering(ordinary):  # noqa: F811
     store, runtime, _contexts, request, capture, _fake, _workspace = ordinary
     bindings, _args, binding, session, active = _bound_project(ordinary)
@@ -1526,7 +1746,7 @@ def test_bound_http_continuation_preserves_identity_after_json_key_reordering(or
     # A JSON writer may reorder object members without changing their values.
     # Exercise the real store, HTTP discovery/admission and queued worker path.
     saved = dict(reversed(list(session["project_context"].items())))
-    try:
+    with closing(runtime):
         # Re-serialize only this idle, isolated fixture. Source context remains
         # immutable through the production Session update API.
         from loopx.chat_store import _atomic_write_json
@@ -1550,8 +1770,6 @@ def test_bound_http_continuation_preserves_identity_after_json_key_reordering(or
         bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
         status, _ = request(f"/api/chat/sessions/{sid}/turns", {**body, "client_turn_id": "revoked-context"})
         assert status == 400 and store.turn_for_client(sid, "revoked-context") is None
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -1572,7 +1790,7 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
             raise OSError("managed input publication interrupted")
         return append(*args, **kwargs)
 
-    try:
+    with closing(runtime):
         with monkeypatch.context() as patch:
             patch.setattr(store, "append_message", interrupted)
             status, failed = request(f"/api/chat/sessions/{sid}/turns", body)
@@ -1596,8 +1814,6 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
         assert len(inputs) == 1 and inputs[0]["message_id"] == message_id and inputs[0]["text"] == body["message"]
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -1789,13 +2005,11 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
     thread.start()
     def request(method="GET", body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, "/api/chat/lark/private-conversations",
                 None if body is None else json.dumps(body), {"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     interrupt = runtime.interrupt_turn
     def unavailable(**kwargs):
         raise RuntimeError("private transport detail")
@@ -1915,7 +2129,7 @@ def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=str(fake),
         project_contexts=contexts, registry_path=workspace / "no-registry.json")
-    try:
+    with closing(restarted):
         resumed = open_bound(restarted, write)
         assert resumed["session_id"] == one["session_id"] and resumed["upstream_thread_id"] == original
         requests = [json.loads(line) for line in capture.read_text().splitlines()]
@@ -1934,8 +2148,6 @@ def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_
         assert open_bound(restarted, downgraded)["session_id"] != one["session_id"]
         assert store.turn_for_client(old["session_id"], "stale") is None
         assert not (workspace / "ACTIVE_GOAL_STATE.md").exists()
-    finally:
-        restarted.close()
 
 
 def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(ordinary):  # noqa: F811
@@ -1960,7 +2172,7 @@ def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(
             mode="resume_latest", conversation_binding_id=row["binding_id"], source_context={
                 "source_ref": "a" * 24, "sender_ref": row["operator_ref"], "private_human_message": True})[0]
 
-    try:
+    with closing(runtime):
         one, two = open_bound(first), open_bound(second)
         assert one["session_id"] != two["session_id"] and one["channel_id"] != two["channel_id"]
         assert one["goal_id"] is None and two["goal_id"] is None
@@ -1996,8 +2208,6 @@ def test_two_bound_audiences_continue_independently_and_use_core_queue_and_stop(
             runtime.enqueue_turn(session_id=one["session_id"], client_turn_id="revoked", message="old grant",
                                  work_dir=workspace, objective="ignored", origin="lark")
         assert store.turn_for_client(one["session_id"], "revoked") is None
-    finally:
-        runtime.close()
 
 
 def test_binding_replacement_or_identity_change_cannot_move_existing_context(tmp_path):
@@ -2238,7 +2448,7 @@ def test_missing_origin_in_legacy_request_retains_lark_identity(ordinary):  # no
     args = {"binding_id": binding["binding_id"], "source": {"source_ref": "a" * 24,
             "sender_ref": observation["operator_ref"], "private_human_message": True},
             "request_ref": "e" * 24, "message": "/help", "command": "help"}
-    try:
+    with closing(runtime):
         original = core.admit(**args)
         path = core.root / (args["request_ref"] + ".json")
         original.pop("origin")
@@ -2247,8 +2457,6 @@ def test_missing_origin_in_legacy_request_retains_lark_identity(ordinary):  # no
         with pytest.raises(ValueError, match="identity"):
             core.admit(**args, origin="external")
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_external_request_listing_ignores_lock_holder_records(ordinary):  # noqa: F811
@@ -2264,7 +2472,7 @@ def test_external_request_listing_ignores_lock_holder_records(ordinary):  # noqa
     args = {"binding_id": binding["binding_id"], "source": {"source_ref": "a" * 24,
             "sender_ref": observation["operator_ref"], "private_human_message": True},
             "request_ref": "e" * 24, "message": "/help", "command": "help"}
-    try:
+    with closing(runtime):
         first = core.admit(**args)
         # Older Windows releases left persistent lock metadata named like a journal.
         (core.root / (args["request_ref"] + ".json.lock.holder.json")).write_text(
@@ -2272,5 +2480,3 @@ def test_external_request_listing_ignores_lock_holder_records(ordinary):  # noqa
         second = core.admit(**{**args, "request_ref": "f" * 24})
         assert second["status"] == first["status"]
         assert [row["request_ref"] for row in core.pending()] == ["e" * 24, "f" * 24]
-    finally:
-        runtime.close()

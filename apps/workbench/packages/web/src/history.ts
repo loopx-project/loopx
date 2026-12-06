@@ -176,29 +176,29 @@ export function prependHistory(older: StoredEvent[], loaded: StoredEvent[]): Sto
   return [...older.filter(event => !seen.has(event.seq)), ...loaded];
 }
 
-export async function historyPage(api: Api, id: string, before?: number, after?: number, chain = false, pinned = false): Promise<HistoryPage> {
-  const cached = readCachedPage(api, id, before, after, chain);
+export async function historyPage(api: Api, id: string, before?: number, after?: number, pinned = false): Promise<HistoryPage> {
+  const cached = readCachedPage(api, id, before, after);
   if (cached) return cached;
   if (api.demo) {
     const events = before ? await api.eventsBefore(id, before) : await api.eventsTail(id);
     const nextCursor = (events[0]?.seq ?? 0) > 1 ? events[0].seq : null;
     const page = { events, nextCursor, hasOlder: nextCursor !== null, snapshotSeq: events.at(-1)?.seq ?? 0 };
-    rememberPage(api, id, page, before, after, chain, pinned);
+    rememberPage(api, id, page, before, after, false, pinned);
     return page;
   }
-  const page = await api.historyPage(id, before, after, chain);
-  rememberPage(api, id, page, before, after, chain, pinned);
+  const page = await api.historyPage(id, before, after);
+  rememberPage(api, id, page, before, after, false, pinned);
   return page;
 }
 
 /** A decision response may arrive without its SSE event. Read a fresh, bounded summary, not raw history. */
-export async function refreshHistoryPage(api: Api, id: string, chain = false, pinned = false): Promise<HistoryPage> {
+export async function refreshHistoryPage(api: Api, id: string, pinned = false): Promise<HistoryPage> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const page = await api.historyPage(id, undefined, undefined, chain, controller.signal);
+    const page = await api.historyPage(id, undefined, undefined, controller.signal);
     forgetThreadPages(api, id);
-    rememberPage(api, id, page, undefined, undefined, chain, pinned);
+    rememberPage(api, id, page, undefined, undefined, false, pinned);
     return page;
   } finally {
     clearTimeout(timer);
@@ -224,7 +224,6 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
   minimumSeq?: number;
   /** A historical segment ends before this sequence; it never subscribes to later events. */
   maximumSeq?: number;
-  chain?: boolean;
   pinned?: boolean;
 }) {
   let after = 0;
@@ -236,7 +235,7 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
     clearTimeout(timer); timer = undefined;
     const batch = buffer; buffer = [];
     if (!signal.aborted && batch.length) {
-      updateCachedLivePage(api, id, batch, callbacks.minimumSeq, callbacks.chain, callbacks.pinned);
+      updateCachedLivePage(api, id, batch, callbacks.minimumSeq, false, callbacks.pinned);
       callbacks.events(batch);
     }
   };
@@ -244,20 +243,20 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
     while (!signal.aborted) {
       try {
         if (!loaded) {
-          if (!shownStored && callbacks.maximumSeq === undefined && !readCachedPage(api, id, undefined, callbacks.minimumSeq, callbacks.chain) && !api.demo && callbacks.minimumSeq === undefined) {
-            const stored = cachedHistoryPage(api.host, id, callbacks.chain);
+          if (!shownStored && callbacks.maximumSeq === undefined && !readCachedPage(api, id, undefined, callbacks.minimumSeq) && !api.demo && callbacks.minimumSeq === undefined) {
+            const stored = cachedHistoryPage(api.host, id);
             if (stored && !signal.aborted) {
               shownStored = true;
               callbacks.page(stored);
             }
           }
-          const page = await historyPage(api, id, callbacks.maximumSeq, callbacks.minimumSeq, callbacks.chain, callbacks.pinned);
+          const page = await historyPage(api, id, callbacks.maximumSeq, callbacks.minimumSeq, callbacks.pinned);
           if (signal.aborted) return;
           after = page.snapshotSeq; callbacks.page(page); loaded = true;
         }
         if (callbacks.maximumSeq !== undefined) return;
         callbacks.connection?.(true);
-        await api.stream(`/api/threads/${id}/stream?view=history&after=${after}${callbacks.chain ? '&chain=1' : ''}`, (ev: StoredEvent) => {
+        await api.stream(`/api/threads/${id}/stream?view=history&after=${after}`, (ev: StoredEvent) => {
           after = Math.max(after, ev.seq);
           buffer.push(ev);
           timer ??= setTimeout(flush, 40);
@@ -286,7 +285,7 @@ export class HistoryClient {
   private cache = new Map<string, { value: unknown; bytes: number }>();
   private pending = new Map<string, Promise<any>>();
   private bytes = 0;
-  constructor(readonly api: Api, readonly threadId: string, private onWork?: (ref: DetailRef, value: HistoryWork) => void, readonly chain = false) {}
+  constructor(readonly api: Api, readonly threadId: string, private onWork?: (ref: DetailRef, value: HistoryWork) => void) {}
   private key(kind: ResourceKind, ref: DetailRef, path?: string, cursor?: number) { return JSON.stringify([kind, ref.turnId, ref.id, ref.version, path, cursor]); }
   invalidate(kind: ResourceKind, ref: DetailRef, path?: string) {
     const key = this.key(kind, ref, path);
@@ -310,7 +309,7 @@ export class HistoryClient {
     if (hit) { this.cache.delete(key); this.cache.set(key, hit); return Promise.resolve(hit.value as T); }
     const existing = this.pending.get(key);
     if (existing) return existing;
-    const request = (kind === 'work' ? this.api.historyWork(this.threadId, ref, cursor, this.chain) : this.api.historyDetail(this.threadId, ref, cursor, kind === 'file' ? path : undefined))
+    const request = (kind === 'work' ? this.api.historyWork(this.threadId, ref, cursor) : this.api.historyDetail(this.threadId, ref, cursor, kind === 'file' ? path : undefined))
       .then(value => {
         this.remember(kind, ref, value, path, cursor);
         if (kind === 'work') this.onWork?.(ref, value as HistoryWork);
@@ -340,6 +339,7 @@ export function hydrateWork(history: StoredEvent[], live: StoredEvent[], snapsho
       const thought = thoughts.find(t => event.seq >= t.seq && event.seq <= Number(t.data.detail?.version));
       if (thought && (!localSeqs.has(thought.seq) || !localSeqs.has(Number(thought.data.detail?.version)))) continue;
     }
+    if ((event.type === 'turn.done' || event.type === 'turn.error') && events.get(event.seq)?.data.workDetail) continue;
     events.set(event.seq, event);
   }
   return [...events.values()].sort((a, b) => a.seq - b.seq);

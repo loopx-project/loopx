@@ -1,13 +1,26 @@
-import { EXECUTION_PREPARATION_SCHEMA_VERSION } from "../work_items/execution_preparation.ts";
+import { isDeepStrictEqual } from "node:util";
+import {
+  EXECUTION_PREPARATION_SCHEMA_VERSION, isKnownReadyLeasePreparation,
+} from "../work_items/execution_preparation.ts";
 import { leaseEpoch } from "../work_items/task_lease_record.ts";
 import { capturedContextSelection } from "./context_selection.ts";
 import {
-  contextReadSectionDigests, inlineNormalWorkOpening, initialContextReadPointers, normalWorkReadContext,
+  contextReadSectionDigests, inlineNormalWorkOpening, pendingInboxSettlementSelectors, initialContextReadPointers, normalWorkReadContext,
   prepareProgressiveContext, prepareProgressiveContextDelivery, progressiveContextPlan,
   type PreparationScopeDetail, type ReusableExactBody,
 } from "./progressive_context.ts";
 import type { LoopXTurnRouteValue } from "../turn_driver/turn_contract_generated.ts";
 import {turnSessionPlan} from "../turn_driver/session_binding.ts";
+import {
+  buildSettlementFoldEvalRequest,
+  decodeSemanticUnitFoldOption,
+  planNextTurnSemanticUnitFoldProjection,
+  resolveSemanticUnitTurnScope,
+  semanticUnitCoveredDigestsOp,
+  semanticUnitPartitionExploratoryOp,
+  semanticUnitPrefixDigestOp,
+  semanticUnitWireStripOp,
+} from "../turn_driver/semantic_unit_fold_settlement.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
@@ -16,16 +29,31 @@ import {
 import { prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
+  buildSemanticUnitFoldSwap,
+  computeQuietTurnStateDigest,
+  evaluateEpochPrefetchPromptGate,
+  evaluateEpochPrefetchSwap,
+  evaluateQuietTurn,
+  planStageThenSwapPrefetch,
+  recordSemanticUnitAnchor,
+} from "./stage_then_swap.ts";
+import {
+  adjudicateContextStrategyAdoption,
+  parseContextStrategyProposal,
+  resolveHostContextStrategyExecution,
+} from "./context_strategy_decision.ts";
+import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
 } from "./diagnostic_projection.ts";
 import { completeCliSettlementChannel } from "./settlement_plan.ts";
+import { compactRoutineSettlementPlan, scopeTurnGoalAcceptance } from "./turn_envelope_scoping.ts";
 import {
   interpretQuotaShouldRunPacket, assertSupportedQuotaPacket,
   settlementIdentityFromPlan, settlementIdentityPayload, type JsonObject,
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { projectTurnStartUnavailableContext } from "../capability_hooks.ts";
+import { projectEmptyTurnStartObservations, projectTurnStartUnavailableContext } from "../capability_hooks.ts";
 import {
   jsonObject, pythonString, requireBoolean, requireJsonObject,
   requireNonEmptyString, requireStringLiteral, sourceNumberTokens,
@@ -48,10 +76,10 @@ import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
   type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
   nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
-  referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
+  expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
   requiredReads, requireCompleteDecisionSource, requireCompleteTurnDecision,
-  resolveExploreGuidance, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
+  resolveExploreGuidance, projectCapturedWorkYardstick, responsePlan, selectedTodo, unboundExploreReplan, userChannel,
 } from "./turn_envelope_references.ts";
 
 export { TURN_ENVELOPE_BUDGET_BYTES } from "./turn_envelope_budget.ts";
@@ -72,6 +100,10 @@ export const ACTION_SIGNATURE_COVERAGE = ACTION_SIGNATURE_COVERAGE_V0;
 // Single owner for the should-run artifact path a child brief points at, so the
 // legacy field token stays inside this module's retirement budget.
 export const QUOTA_GOAL_BOUNDARY_ARTIFACT = "quota_should_run.goal_boundary";
+export type QuotaGoalBoundaryReference = Readonly<{
+  capture_sha256: string;
+  pointer: "/goal_boundary";
+}>;
 export const SCHEDULER_QUOTA_IDENTITY_KEYS = ["goal_id", "agent_identity.agent_id", "effective_action", "heartbeat_recommendation.recommended_mode", "interaction_contract.mode"];
 
 const PLANNING_HORIZON_DETAIL_REFS_REF = "$.detail_ref";
@@ -417,7 +449,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   const settlementPlan = jsonObject(cliChannel.settlement_plan) ?? {};
   const hasSettlementPlan = Object.keys(settlementPlan).length > 0;
   const recovery = object(payload.unsettled_host_turn_recovery);
-  const receiptBoundSettlementOnly = recovery.scope === "current_turn" && recovery.repair === "quota_spend";
+  const receiptBoundSettlementOnly = recovery.scope === "current_turn" &&
+    (recovery.repair === "quota_spend" || recovery.repair === "durable_writeback");
   let preserveBoundReplanCommands = replanSettlementOnly;
   if (replanPacket && !replanSettlementOnly) {
     const writebackContract = object(object(payload.replan_action_packet).writeback_contract);
@@ -501,6 +534,8 @@ function actionProjection(payload: JsonObject, deferSettlement = true, precision
   }
   const orchestration = object(payload.task_orchestration_contract);
   if (Object.keys(orchestration).length > 0) projection.task_orchestration_contract = orchestration;
+  const peerDigest = object(payload.peer_coordination_digest);
+  if (Object.keys(peerDigest).length > 0) projection.peer_coordination_digest = peerDigest;
   const plan = responsePlan(interaction);
   if (plan) projection.response_plan = plan;
   return projection;
@@ -726,6 +761,7 @@ export function turnEnvelopeActionSignatureDocument(value: unknown): JsonObject 
   }
   if (Object.keys(object(envelope.agent_context)).length > 0) signature.agent_context = object(envelope.agent_context);
   if (Object.keys(object(envelope.work_context)).length > 0) signature.work_context = object(envelope.work_context);
+  if (Object.keys(object(envelope.peer_coordination_digest)).length > 0) signature.peer_coordination_digest = object(envelope.peer_coordination_digest);
   if (Object.keys(object(responsePlanValue)).length > 0) signature.response_plan = { ...object(responsePlanValue) };
   return signature;
 }
@@ -811,23 +847,135 @@ export function completeHostSource(request: JsonObject): {decision: JsonObject; 
   return {decision, projection};
 }
 
+/** Collapse the unconfigured recall readback. Known active, failed and extended
+ * records still carry their full context. This only classifies presentation. */
+function disabledRewardMemoryView(value: unknown): JsonObject | null {
+  const readback = jsonObject(value);
+  const experiment = jsonObject(readback?.experiment);
+  const route = jsonObject(experiment?.config_runtime_route);
+  if (!readback || readback.status !== "disabled" || !experiment || !route ||
+      typeof readback.goal_id !== "string" || typeof readback.agent_id !== "string" ||
+      typeof route.registry_role !== "string" || typeof route.runtime_scope !== "string" ||
+      !Array.isArray(experiment.host_coverage)) return null;
+  const coverage = experiment.host_coverage;
+  if (!coverage.every(value => {
+    const host = jsonObject(value);
+    return host && Object.keys(host).length === 3 && typeof host.host_id === "string" &&
+      typeof host.automatic_recall === "string" && typeof host.automatic_ingest === "string";
+  })) return null;
+  const {goal_id, agent_id, status} = readback;
+  const expected = {
+    schema_version: "agent_turn_recall_v0", ok: true, status, goal_id, agent_id,
+    surface_id: "agent_workflow.turn_admission", host_wiring: "agent_turn_admission",
+    reason_code: null, context: null, automatic_recall: false, provider_call_count: 0,
+    fail_open: true, provider_failure_is_user_gate: false, grants_new_action_authority: false,
+    quota_spend_performed: false, external_writes_performed: false, suppress_external_sinks: true,
+    experiment: {
+      schema_version: "reward_memory_experiment_status_v1", ok: true, status, goal_id, agent_id,
+      experimental: false, enabled: false, available: false, configured_for_agent: false,
+      config_pointer_registered: false, automatic_ingest: false, automatic_recall: false,
+      fail_open: true, external_writes_performed: false, host_coverage: coverage,
+      config_runtime_route: {
+        schema_version: "reward_memory_config_runtime_route_v0", registry_source: "invoked_registry",
+        registry_role: route.registry_role, runtime_scope: route.runtime_scope, goal_source: "registry.goals",
+        config_source: "goal_repo_relative_config_pointer", readback_status: "not_attempted",
+        exact_readback_verified: false,
+      },
+    },
+  };
+  return isDeepStrictEqual(value, expected) ? {status, goal_id, agent_id} : null;
+}
+
 /** Task presentation is derived only after full-source validation. Keep task
  * facts (including unknown additions) and original scalar carriers intact;
  * scheduler/effect instructions remain with the outer executor. This view is
  * not a replacement source or a permission/settlement contract. */
-function hostModelContextChanges(decision: JsonObject): JsonObject {
+const STANDARD_ONE_STEP_SPEND_POLICY =
+  "append exactly one heartbeat spend only after scope-bounded work " +
+  "is validated and written back; one_step: mode, not an operation limit";
+
+const STANDARD_TODO_WRITE_HINT_RULE =
+  "Verified owner-only blocker: add or reuse a user_gate this turn, even if noted " +
+  "in Next Action. Split mixed work; link the smallest blocked Todo. Give the owner " +
+  "the action and verification check. Before yielding, reuse a runnable independent " +
+  "Todo or check Goal acceptance for a useful independent successor to record. " +
+  "Settle any bound Turn, then rerun admission. Non-blocking requests use user_action.";
+
+function usesStandardOneStepWorkSegment(decision: JsonObject): boolean {
+  const heartbeat = object(decision.heartbeat_recommendation);
+  return decision.normal_delivery_allowed === true &&
+    heartbeat.recommended_mode === "steering_audit_then_one_step" &&
+    heartbeat.spend_policy === STANDARD_ONE_STEP_SPEND_POLICY;
+}
+
+function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
+  const writeHint = object(decision.todo_write_hint);
+  return decision.normal_delivery_allowed === true &&
+    decision.effective_action === EffectiveAction.NORMAL_RUN &&
+    writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
+}
+
+function hostModelContextChanges(decision: JsonObject, canReadOriginal: boolean): JsonObject {
   const context = {...decision};
+  // Maintenance warnings are actionable in the operator's quota/status view.
   for (const field of ["schema_version", "contract_binding", "projection_envelope",
     "scheduler_hint", "automation_cadence_readback", "automation_liveness",
-    "scheduler_execution_context"]) {
+    "scheduler_execution_context", "promotion_readiness_warning", "completed_todo_archive_warning"]) {
     delete context[field];
   }
+  // Todo-authoring CLI templates and queue headings stay with the outer executor.
+  // Strip the standard rule only for admitted ordinary work (replacing it with
+  // checked Worker disposition guidance); preserve custom or non-ordinary rules.
+  const writeHint = object(decision.todo_write_hint);
+  const hintCount = Object.keys(writeHint).length;
+  const removeWriteHintKeys = usesStandardOwnerBlockerGuidance(decision)
+    ? ["rule", "section", "agent_todo_command_template",
+       "user_action_command_template", "user_gate_command_template"]
+    : ["section", "agent_todo_command_template",
+       "user_action_command_template", "user_gate_command_template"];
+  for (const key of removeWriteHintKeys) {
+    if (typeof writeHint[key] === "string") delete writeHint[key];
+  }
+  const retainedHints = Object.keys(writeHint).length;
+  if (retainedHints !== hintCount) {
+    if (retainedHints) context.todo_write_hint = writeHint;
+    else delete context.todo_write_hint;
+  }
+  // Only the standard legacy rule has a known split: accounting stays with
+  // settlement, and the built-in renderers explain the work segment. Keep
+  // unfamiliar text intact; it can carry additional execution conditions.
+  if (usesStandardOneStepWorkSegment(decision)) {
+    const heartbeat = object(decision.heartbeat_recommendation);
+    delete heartbeat.spend_policy;
+    context.heartbeat_recommendation = heartbeat;
+  }
+  const emptyObservations = projectEmptyTurnStartObservations(decision.turn_start_capability_hook_dispatch);
+  if (emptyObservations) context.turn_start_capability_hook_dispatch = emptyObservations;
+  const disabledRecall = disabledRewardMemoryView(decision.reward_memory_recall);
+  if (disabledRecall) context.reward_memory_recall = disabledRecall;
   const interaction = {...object(decision.interaction_contract)};
   const agent = object(interaction.agent_channel);
+  // Start and settlement use the original preparation. Keep unfamiliar
+  // records and disagreements visible even when the rest of the task is ready.
+  const preparation = agent.execution_preparation;
+  if (decision.ok === true && decision.should_run === true &&
+      decision.normal_delivery_allowed === true && decision.effective_action === EffectiveAction.NORMAL_RUN &&
+      agent.must_attempt === true && agent.delivery_allowed === true && object(agent.work_context).complete === true &&
+      object(interaction.user_channel).action_required === false && decision.replan_action_packet == null &&
+      object(decision.goal_boundary).handoff_mode === "hard_lease" &&
+      isKnownReadyLeasePreparation(preparation, object(decision.agent_identity).agent_id, selectedWorkTodoId(decision)) &&
+      isDeepStrictEqual(decision.execution_preparation, preparation) &&
+      isDeepStrictEqual(object(interaction.cli_channel).execution_preparation, preparation)) {
+    delete context.execution_preparation;
+    delete agent.execution_preparation;
+  }
   // The complete source may share task authoring/evidence with its effect
   // owner. Resolve those existing references before omitting that owner.
-  if (Object.hasOwn(agent, "work_context")) interaction.agent_channel = {...agent,
-    work_context: resolveExploreGuidance(decision, object(agent.work_context))};
+  if (Object.hasOwn(agent, "work_context")) {
+    const work = resolveExploreGuidance(decision, object(agent.work_context));
+    interaction.agent_channel = {...agent,
+      work_context: canReadOriginal ? projectCapturedWorkYardstick(decision, work) : work};
+  }
   const packet = object(decision.replan_action_packet);
   if (Object.hasOwn(object(packet.writeback_contract), "vision_authoring_ref"))
     context.replan_action_packet = {...packet, writeback_contract: replanAuthoringContract(decision)};
@@ -901,11 +1049,11 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
 }
 
 export function completePlanningFacts(request: JsonObject): JsonObject {
-  // An explicitly supplied old carrier retains its consistency proof. New
-  // producers start from the complete source and never construct that view.
-  const checked = Object.hasOwn(request, "envelope") ? completeHostSource(request) : null;
-  const decision = checked?.decision ?? requireCompleteTurnDecision(request.payload, request.source_number_tokens);
-  const work = {goal_id: decision.goal_id ?? null, ...(checked?.projection ?? turnActionProjection(decision))};
+  if (Object.hasOwn(request, "envelope")) {
+    throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
+  }
+  const decision = requireCompleteTurnDecision(request.payload, request.source_number_tokens);
+  const work = {goal_id: decision.goal_id ?? null, ...turnActionProjection(decision)};
   const lineage = admittedDriverLineage(work, decision, true);
   let scopedIdentity: JsonObject | null = null, identityError: string | null = null;
   if (lineage.route === "replan_required" || lineage.route === "ready_for_host" && !lineage.todo_id) {
@@ -942,17 +1090,68 @@ function checkedContextPresentationSource(request: JsonObject): JsonObject {
   return context;
 }
 
+function legacyRecommendationFallbackReferences(payload: JsonObject): JsonObject[] {
+  const rootFallback = jsonObject(payload.blocked_priority_fallback);
+  const recFallback = jsonObject(object(payload.heartbeat_recommendation).blocked_priority_fallback);
+  if (!rootFallback || !recFallback || !isDeepStrictEqual(rootFallback, recFallback)) return [];
+  return [{
+    path: ["heartbeat_recommendation", "blocked_priority_fallback"],
+    from: ["blocked_priority_fallback"],
+    value: {context_ref: "/blocked_priority_fallback"},
+  }];
+}
+
+function presentationDetailFlags(request: JsonObject): {
+  includeVisionDetail: boolean;
+  includeGoalAcceptanceDetail: boolean;
+  includeAgentTodosDetail: boolean;
+} {
+  return {
+    includeVisionDetail: request.include_vision_detail === undefined ? false
+      : requireBoolean(request.include_vision_detail, "include_vision_detail"),
+    includeGoalAcceptanceDetail: request.include_goal_acceptance_detail === undefined ? false
+      : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail"),
+    includeAgentTodosDetail: request.include_agent_todos_detail === undefined ? false
+      : requireBoolean(request.include_agent_todos_detail, "include_agent_todos_detail"),
+  };
+}
+
+function buildContextPresentationPlan(
+  payload: JsonObject,
+  surface: unknown,
+  flags: ReturnType<typeof presentationDetailFlags>,
+): JsonObject {
+  return progressiveContextPlan(
+    {
+      payload,
+      surface,
+      ...(flags.includeVisionDetail ? {include_vision_detail: true} : {}),
+      ...(flags.includeGoalAcceptanceDetail ? {include_goal_acceptance_detail: true} : {}),
+      ...(flags.includeAgentTodosDetail ? {include_agent_todos_detail: true} : {}),
+    },
+    progressivePreparationScopes(payload),
+    flags.includeAgentTodosDetail ? [] : legacyRecommendationFallbackReferences(payload),
+  );
+}
+
+function hasBoundVisionDetail(context: JsonObject): boolean {
+  return context.schema_version === COMPLETE_TURN_DECISION_VERSION
+    && object(context.contract_binding).include_vision_detail === true;
+}
+
 /** The unsigned root is used for path selection; edits and recovery still
  * address the unchanged, signed original capture. */
 function checkedContextPresentationPlan(request: JsonObject): JsonObject {
+  const flags = presentationDetailFlags(request);
   const context = checkedContextPresentationSource(request);
   if (request.surface !== "complete_turn")
-    return nativeReplanPresentation(request) ?? contextPresentationPlan(request);
+    return nativeReplanPresentation(request) ?? contextPresentationPlan(request, flags);
+  const effectiveFlags = hasBoundVisionDetail(context) && !flags.includeVisionDetail
+    ? {...flags, includeVisionDetail: true} : flags;
   const source = {...context};
   delete source.schema_version;
   delete source.contract_binding;
-  return nativeReplanPresentation(request) ??
-    progressiveContextPlan({payload: source, surface: "quota_packet"}, progressivePreparationScopes(source));
+  return nativeReplanPresentation(request) ?? buildContextPresentationPlan(source, "quota_packet", effectiveFlags);
 }
 
 function completeWorkIdentity(decision: JsonObject): JsonObject {
@@ -1011,10 +1210,12 @@ function sealCompleteTurnDecision(
   source: JsonObject,
   schedulerExecutionArgs: string,
   identity: ReturnType<typeof contextSourceIdentity>,
+  includeVisionDetail = false,
 ): JsonObject {
   requireCompleteDecisionSource(source);
   const result: JsonObject = {...source, schema_version: COMPLETE_TURN_DECISION_VERSION,
     contract_binding: {scheduler_execution_args: schedulerExecutionArgs,
+      ...(includeVisionDetail ? {include_vision_detail: true} : {}),
       hash_codec: COMPLETE_TURN_HASH_CODEC,
       source_decision_hash: completeSourceHash(source, identity)}};
   result.contract_binding = {...object(result.contract_binding), content_hash: completeSourceHash(result, identity)};
@@ -1026,9 +1227,35 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
   const payload = requireJsonObject(request.payload, "complete Turn decision source");
   const composedSettlement = request.composed_settlement === undefined ? false
     : requireBoolean(request.composed_settlement, "composed_settlement");
+  const includeGoalAcceptanceDetail = request.include_goal_acceptance_detail === undefined ? false
+    : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail");
+  const includeVisionDetail = request.include_vision_detail === undefined ? false
+    : requireBoolean(request.include_vision_detail, "include_vision_detail");
+  const explicitVisionDetail = request.explicit_vision_detail === undefined ? false
+    : requireBoolean(request.explicit_vision_detail, "explicit_vision_detail");
   if (typeof request.scheduler_execution_args !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
+  const cliArgv = request.cli_argv === undefined ? ["loopx"] : executableCliArgs(request.cli_argv);
+  if (request.cli_argv !== undefined && cliArgv.length === 0) {
+    throw new EffectRuntimeRequestError("Turn envelope cli_argv must be a non-empty list of strings");
+  }
+  const captureReferenceFile = request.capture_reference_file;
+  if (captureReferenceFile !== undefined && !isNonEmptyFilePath(captureReferenceFile)) {
+    throw new EffectRuntimeRequestError("Turn envelope capture_reference_file must be a non-empty file path");
+  }
+  if (request.cli_registry !== undefined && !isNonEmptyFilePath(request.cli_registry)) {
+    throw new EffectRuntimeRequestError("Turn envelope cli_registry must be a non-empty file path");
+  }
+  if (request.cli_runtime_root !== undefined && !isNonEmptyFilePath(request.cli_runtime_root)) {
+    throw new EffectRuntimeRequestError("Turn envelope cli_runtime_root must be a non-empty file path");
+  }
+  const coldReadOptions = {
+    cliArgv,
+    captureReferenceFile,
+    registry: request.cli_registry ?? payload.registry,
+    runtimeRoot: request.cli_runtime_root ?? payload.runtime_root,
+  };
   if (payload.schema_version === COMPLETE_TURN_DECISION_VERSION) {
     const prior = requireCompleteTurnDecision(payload, request.source_number_tokens);
     if (object(prior.contract_binding).scheduler_execution_args !== request.scheduler_execution_args) {
@@ -1083,13 +1310,19 @@ export function composeCompleteTurnDecision(value: unknown): JsonObject {
         })}}}};
     }
   }
+  if (!includeVisionDetail) {
+    source = compactRoutineSettlementPlan(source, coldReadOptions);
+  }
   source = referenceGoalAcceptance(source, sourceIdentity);
+  if (!includeGoalAcceptanceDetail) {
+    source = scopeTurnGoalAcceptance(source, coldReadOptions);
+  }
   source = referenceReplanAuthoring(source, sourceIdentity);
   source = referenceExploreGuidance(source);
   source = referenceCurrentTaskTitle(source);
   source = referenceVisionContinuation(source, sourceIdentity, true);
   source = referenceQuotaSummaryLanes(source, sourceIdentity);
-  return sealCompleteTurnDecision(source, request.scheduler_execution_args, sourceIdentity);
+  return sealCompleteTurnDecision(source, request.scheduler_execution_args, sourceIdentity, explicitVisionDetail);
 }
 
 const CONTEXT_ADDITION_FIELD_PATTERN = /^(?:turn_context_contributions|turn_context_hook_failures|[a-z][a-z0-9_]{2,95})$/;
@@ -1097,10 +1330,12 @@ const CONTEXT_ADDITION_FIELD_PATTERN = /^(?:turn_context_contributions|turn_cont
 export function attachCompleteTurnContext(value: unknown): JsonObject {
   const request = requireJsonObject(value, "complete Turn context request");
   const decision = requireCompleteTurnDecision(request.payload, request.source_number_tokens);
-  const schedulerExecutionArgs = object(decision.contract_binding).scheduler_execution_args;
+  const binding = object(decision.contract_binding);
+  const schedulerExecutionArgs = binding.scheduler_execution_args;
   if (typeof schedulerExecutionArgs !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
+  const includeVisionDetail = binding.include_vision_detail === true;
   const additions = requireJsonObject(request.context_additions, "complete Turn context additions");
   const additionTokens = Array.isArray(request.context_addition_tokens)
     ? request.context_addition_tokens : [];
@@ -1120,7 +1355,7 @@ export function attachCompleteTurnContext(value: unknown): JsonObject {
     ...additionTokens,
   ];
   const sourceIdentity = contextSourceIdentity(source, combinedTokens);
-  return sealCompleteTurnDecision(source, schedulerExecutionArgs, sourceIdentity);
+  return sealCompleteTurnDecision(source, schedulerExecutionArgs, sourceIdentity, includeVisionDetail);
 }
 
 export function buildTurnEnvelope(value: unknown): JsonObject {
@@ -1375,8 +1610,7 @@ function turnPlanInspectionPaths(decision: JsonObject, route: "ready_for_host" |
       "action_required", "action_selection_qualification", "execution_profile", "task_scope",
       "handoff_readiness", "planning_horizon"])
       paths.push([field]);
-    for (const field of ["next_step", "next_action_basis"])
-      paths.push(["agent_lane_next_action", field]);
+    paths.push(["agent_lane_next_action", "next_step"]);
     for (const field of ["selected_todo_ref", "selected_todo_authority", "user_todos", "unavailable_context", "failures"])
       paths.push(["interaction_contract", "agent_channel", "work_context", field]);
   }
@@ -1388,6 +1622,8 @@ function readyWorkOpening(context: JsonObject): JsonObject | undefined {
     work_lane_contract: context.work_lane_contract, goal_boundary: context.goal_boundary,
     goal_acceptance: context.goal_acceptance, task_scope: context.task_scope,
     latest_run_recommended_action: context.latest_run_recommended_action,
+    ...(context.peer_coordination_digest !== undefined
+      ? { peer_coordination_digest: context.peer_coordination_digest } : {}),
   });
 }
 
@@ -1396,14 +1632,24 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
   const normalOnly = request.normal_work_initial_read === undefined ? false
     : requireBoolean(request.normal_work_initial_read, "normal_work_initial_read");
   const context = normalOnly ? requireJsonObject(request.context, "captured context") : undefined;
-  const scoped = context && !normalWorkReadContext(context)
+  const explicitVisionReplan = request.include_vision_detail === true
+    && context?.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED;
+  const scoped = context && !normalWorkReadContext(context) && !explicitVisionReplan
     ? {...request, include_initial_read_plan: false} : request;
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";
-  const selection = capturedContextSelection(scoped, initial ? initialContextReadPointers(
-    context ?? requireJsonObject(request.context, "captured context"), INITIAL_CONTEXT_DECISION_FIELDS) : []);
+  const selection = capturedContextSelection(scoped, initial ? (() => {
+    const target = context ?? requireJsonObject(request.context, "captured context");
+    return initialContextReadPointers(
+      target, INITIAL_CONTEXT_DECISION_FIELDS,
+      request.include_vision_detail === true || hasBoundVisionDetail(target),
+    );
+  })() : []);
   const opening = context && selection.initial_read_plan ? readyWorkOpening(context) : undefined;
-  return opening ? {...selection, inline_opening: opening} : selection;
+  if (opening) return {...selection, inline_opening: opening};
+  const detail = context && selection.initial_read_plan && request.include_vision_detail !== true && !hasBoundVisionDetail(context)
+    ? pendingInboxSettlementSelectors(context) : undefined;
+  return detail ? {...selection, settlement_detail_select: detail} : selection;
 }
 
 /** Only the exact list can carry forward. Current boundary controls stay inline. */
@@ -1482,14 +1728,32 @@ function progressivePreparationScopes(payload: JsonObject): PreparationScopeDeta
   return scopes;
 }
 
-function contextPresentationPlan(request: JsonObject): JsonObject {
+function contextPresentationPlan(
+  request: JsonObject,
+  flags = presentationDetailFlags(request),
+): JsonObject {
   const context = requireJsonObject(request.context, "current projection");
-  return progressiveContextPlan({payload: context, surface: request.surface}, progressivePreparationScopes(context));
+  return buildContextPresentationPlan(context, request.surface, flags);
 }
 
 const resolveViewWriteback = (
   payload: JsonObject, precision: ReplanReadPrecision | undefined, verifiedSourceHash: string,
 ): JsonObject => object(actionProjection(payload, false, precision, verifiedSourceHash).writeback);
+
+function turnExecutionContext(decision: JsonObject, projection: JsonObject): JsonObject {
+  const work = {selected_todo: object(projection.action).selected_todo,
+    task_orchestration_contract: projection.task_orchestration_contract};
+  const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
+  const preparation = object(decision.execution_preparation);
+  return {selected_todo: selectedWorkTodo(work), sha256,
+    selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
+    effective_action: decision.effective_action ?? null,
+    writeback: object(projection.writeback),
+    task_lease_proof: object(preparation.lease_proof),
+    ...(preparation.lease_epoch == null ? {} : {task_lease_epoch: leaseEpoch(preparation)}),
+    replan_guard_scoped: Object.hasOwn(projection, "replan_action_packet"),
+    replan_action_packet: projection.replan_action_packet ?? null};
+}
 
 export function evaluateTurnEnvelope(value: unknown): JsonObject {
   let request = requireJsonObject(value, "turn envelope request");
@@ -1505,10 +1769,14 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "session_plan") return turnSessionPlan(request);
   if (operation === "planning_facts") return completePlanningFacts(request);
   if (operation === "recorded_plan_lineage") {
-    const {work, decision} = checkedTurnPlanSource(
-      requireJsonObject(request.plan, "recorded Turn plan"), request.source_number_tokens);
+    const plan = requireJsonObject(request.plan, "recorded Turn plan");
+    const {work, decision} = checkedTurnPlanSource(plan, request.source_number_tokens);
     const identity = decision === null ? work : completeSessionLineage(decision);
-    return {goal_id: identity.goal_id ?? null, agent_id: identity.agent_id ?? null};
+    return {goal_id: identity.goal_id ?? null, agent_id: identity.agent_id ?? null,
+      ...(request.include_execution_context === true && plan.schema_version === "loopx_turn_plan_v1"
+          && decision !== null && identity.goal_id === request.goal_id
+          && (request.agent_id === undefined || identity.agent_id === request.agent_id)
+        ? {execution_context: turnExecutionContext(decision, work)} : {})};
   }
   if (operation === "plan_work") {
     const {decision, projection} = completeHostSource(request);
@@ -1602,6 +1870,14 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     // need the historical executor projection to prove agreement with them.
     const legacy = Object.hasOwn(request, "complete_host_request") ? null : completeHostSource(request);
     const decision = legacy?.decision ?? completeHostDecision(request);
+    if (Object.hasOwn(request, "required_write_scope")) {
+      const scope = [requireNonEmptyString(request.required_write_scope, "required Host write scope")];
+      const todoId = selectedWorkTodoId(decision);
+      if (!todoId || !isDeepStrictEqual(object(decision.goal_boundary).write_scope, scope) ||
+          !isDeepStrictEqual(selectedTodoRequiredWriteScopes(decision, todoId), scope)) {
+        throw new EffectRuntimeRequestError("Codex write directory must match the admitted task and goal scope.");
+      }
+    }
     const {primaryAction, replanPacket} = legacy
       ? {primaryAction: object(legacy.projection.action).primary_action ?? null,
         replanPacket: legacy.projection.replan_action_packet ?? null}
@@ -1614,9 +1890,11 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
       checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
+      ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
+      owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
       ...(request.include_model_context === true
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
-          model_context_changes: hostModelContextChanges(decision)} : {}),
+          model_context_changes: hostModelContextChanges(decision, request.original_context_readable === true && legacy === null)} : {}),
       ...(operation === "host_dispatch_context" ? {work_identity: completeWorkIdentity(decision),
         ...(request.include_session_lineage === true ? {session_lineage: completeSessionLineage(decision)} : {})} : {})};
   }
@@ -1643,22 +1921,8 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     return admittedDriverLineage(work, decision, completeWire, historical);
   }
   if (operation === "execution_context") {
-    // The CLI consumes one checked source for execution, not the historical
-    // adapter's layout. Reuse the projection already checked against that
-    // source for effect conditions; this is not another model-facing contract.
     const {decision, projection} = completeHostSource(request);
-    const work = {selected_todo: object(projection.action).selected_todo,
-      task_orchestration_contract: projection.task_orchestration_contract};
-    const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
-    const preparation = object(decision.execution_preparation);
-    return {selected_todo: selectedWorkTodo(work), sha256,
-      selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
-      effective_action: decision.effective_action ?? null,
-      writeback: object(projection.writeback),
-      task_lease_proof: object(preparation.lease_proof),
-      ...(preparation.lease_epoch == null ? {} : {task_lease_epoch: leaseEpoch(preparation)}),
-      replan_guard_scoped: Object.hasOwn(projection, "replan_action_packet"),
-      replan_action_packet: projection.replan_action_packet ?? null};
+    return turnExecutionContext(decision, projection);
   }
   if (operation === "captured_todo_text") {
     const envelope = requireJsonObject(request.envelope, "Turn completion envelope");
@@ -1706,17 +1970,33 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       (selected.selections as {path: (string | number)[]}[]).map(row => row.path),
       readyWriteScope(requireJsonObject(request.context, "read section source")))};
   }
-  if (operation === "progressive_context_delivery")
-    return prepareProgressiveContext(request, checkedContextPresentationPlan(request));
+  if (operation === "progressive_context_delivery") {
+    const plan = checkedContextPresentationPlan(request);
+    const navigate = request.include_initial_read_plan === true ? (context: JsonObject) => {
+      // Attached ordinary pages only need a reusable selection. Other
+      // captures use the reader's existing availability and fallback checks.
+      if (request.initial_read === true && request.include_vision_detail !== true && !normalWorkReadContext(context))
+        return undefined;
+      return capturedDecisionSelection({
+        context, select: [""], list_fields: true, include_initial_read_plan: true, normal_work_initial_read: true,
+        include_vision_detail: request.include_vision_detail === true,
+      });
+    } : undefined;
+    return prepareProgressiveContext(request, plan, navigate);
+  }
   if (operation === "context_delivery") {
     if (request.native_projection === undefined) {
+      presentationDetailFlags(request);
       if (request.surface === "complete_turn") checkedContextPresentationSource(request);
       return prepareContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
     }
     const context = requireJsonObject(request.context, "current projection");
-    return prepareProgressiveContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS, INITIAL_CONTEXT_DECISION_FIELDS,
-      checkedContextPresentationPlan(request), readyWriteScope(context),
-      request.include_initial_read_plan === true ? readyWorkOpening(context) : undefined);
+    const effectiveRequest = request.surface === "complete_turn" && hasBoundVisionDetail(context)
+      && request.include_vision_detail === undefined ? {...request, include_vision_detail: true} : request;
+    return prepareProgressiveContextDelivery(effectiveRequest, LEGACY_QUOTA_CONTEXT_FIELDS, INITIAL_CONTEXT_DECISION_FIELDS,
+      checkedContextPresentationPlan(effectiveRequest), readyWriteScope(context),
+      effectiveRequest.include_initial_read_plan === true ? readyWorkOpening(context) : undefined,
+      effectiveRequest.include_vision_detail === true ? undefined : expandCliVisionAuditForRead);
   }
   if (operation === "native_context_lifecycle") {
     const journal = updateNativeContextLifecycle(request);
@@ -1724,6 +2004,24 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
       ? contextProjectionChanges(requireJsonObject(request.state, "native context journal"), journal)
       : journal;
   }
+  if (operation === "stage_then_swap_plan") return planStageThenSwapPrefetch(request);
+  if (operation === "stage_then_swap_evaluate") return evaluateEpochPrefetchSwap(request);
+  if (operation === "stage_then_swap_prompt_gate") return evaluateEpochPrefetchPromptGate(request);
+  if (operation === "semantic_unit_anchor_record") return recordSemanticUnitAnchor(request);
+  if (operation === "semantic_unit_fold_swap") return buildSemanticUnitFoldSwap(request);
+  if (operation === "semantic_unit_fold_decode_option") return decodeSemanticUnitFoldOption(request);
+  if (operation === "semantic_unit_fold_plan_projection") return planNextTurnSemanticUnitFoldProjection(request);
+  if (operation === "semantic_unit_fold_resolve_scope") return resolveSemanticUnitTurnScope(request);
+  if (operation === "semantic_unit_fold_build_settlement") return buildSettlementFoldEvalRequest(request);
+  if (operation === "semantic_unit_fold_prefix_digest") return semanticUnitPrefixDigestOp(request);
+  if (operation === "semantic_unit_fold_partition_exploratory") return semanticUnitPartitionExploratoryOp(request);
+  if (operation === "semantic_unit_fold_wire_strip") return semanticUnitWireStripOp(request);
+  if (operation === "semantic_unit_fold_covered_digests") return semanticUnitCoveredDigestsOp(request);
+  if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
+  if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
+  if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);
+  if (operation === "context_strategy_host_execution") return resolveHostContextStrategyExecution(request);
+  if (operation === "context_strategy_adjudicate") return adjudicateContextStrategyAdoption(request);
   if (operation === "context_recovery") return restoreContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
   if (operation === "bind_capture") return bindTurnDecisionCapture(request);
   if (operation === "scoped_settlement_identity") return {identity: turnEnvelopeScopedSettlementIdentity(
@@ -1741,6 +2039,12 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
  */
 function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown): JsonObject | null {
   assertSupportedQuotaPacket(work);
+  if (work.effective_action === EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY &&
+      object(work.action).delivery_allowed === false) {
+    // A blocked Turn displays the prior settlement for recovery. The original
+    // Turn retains its settlement identity.
+    return null;
+  }
   const writeback = object(work.writeback);
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};

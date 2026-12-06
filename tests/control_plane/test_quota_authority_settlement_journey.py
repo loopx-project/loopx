@@ -7,11 +7,13 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import test_quota_settlement_cli as cli
+from test_declared_terminal_settlement_cli import _fixture as _repository_worktree_fixture
 from canonical_authority_fixture import initialize_canonical_authority
 from codex_checkpoint_fixture import read_cli_policy_payload, selected_context_values
 
@@ -23,7 +25,7 @@ from loopx.entrypoint import main as cli_main
 from loopx.presentation.renderers.quota_event_markdown import render_quota_slot_preview_markdown
 from loopx.rollout_event_log import rollout_event_log_path
 from loopx.state_refresh import render_state_refresh_markdown
-from loopx.todos import list_goal_todos
+from loopx.todos import complete_goal_todo, list_goal_todos
 
 
 def _row(todo_id: str, *, status: str = "open", extra: str = "") -> str:
@@ -636,8 +638,36 @@ def test_migrated_hard_lease_can_write_settle_retry_and_continue(tmp_path, provi
     prep = ready["interaction_contract"]["cli_channel"]["execution_preparation"]
     assert prep["state"] == "ready"
     assert prep["lease_proof"] == {"idempotency_key": lease_key, "expected_version": int(version)}
-    code, refreshed = _refresh(project, runtime, registry, *proof_args)
+
+    captures = tmp_path / "captures"
+    captures.mkdir(mode=0o700)
+    code, captured = run(
+        "quota", "should-run", "--codex-app", "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID,
+        "--turn-instance-id", cli.TURN_ID, "--context-delivery", "on", "--delta-delivery", "off",
+        "--decision-output-root", str(captures), "--codex-context-root", str(captures),
+    )
+    assert code == 0 and captured["ok"], captured
+    selector = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/1/vision_authoring"
+    reader = shlex.split(captured["recovery"]["command"])
+    code, page = cli._run_cli(registry, runtime, *reader[reader.index("quota"):], "--select", selector, cwd=project)
+    assert code == 0 and page["eof"], page
+    authoring = selected_context_values(page["content"])[selector]
+    assert authoring["path_delta"]["open_progress_outcomes"] == ["continue", "no_change", "replan"]
+    assert "wait" in authoring["path_delta"]["outcomes"]
+    assert "resume_when" in authoring["rule"]
+    assert "path_delta.reentry_condition" in authoring["rule"]
+    assert authoring["fields"]["todo_delta"]["retain_existing"] == "retain:todo_<id>"
+
+    dependency = "Continue when the next verification input is available."
+    vision = authoring["minimal_example"]
+    vision["path_delta"]["reentry_condition"] = dependency
+    vision_file = tmp_path / "vision.json"
+    vision_file.write_text(json.dumps(vision))
+    code, refreshed = _refresh(project, runtime, registry, *proof_args, "--agent-vision-json", str(vision_file))
     assert code == 0, refreshed
+    assert refreshed["vision_checkpoint"]["satisfied"] is True
+    persisted = json.loads(Path(refreshed["json_path"]).read_text())
+    assert persisted["agent_vision"]["path_delta"]["reentry_condition"] == dependency
     command = refreshed["settlement_owed"]["command"]
     code, spent = _execute(command, project, runtime, registry)
     assert code == 0 and spent["appended"] is True, spent
@@ -792,7 +822,7 @@ def test_first_blocked_writeback_checks_original_lease(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_todo_cli):
+def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_lease_todo_cli):
     project, runtime, registry, run = hard_lease_todo_cli
 
     code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
@@ -814,23 +844,11 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
     assert replacement_lease["lease_epoch"] > admitted["execution_preparation"]["lease_epoch"]
     before_retry = journal.read_bytes()
 
-    code, recovery = _guard(project, runtime, registry)
-    assert code == 0 and recovery["ok"], recovery
-    assert recovery["normal_delivery_allowed"] is False
-    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
-    debt = recovery["unsettled_host_turn_recovery"]
-    assert debt["prior_turn_instance_id"] == cli.TURN_ID
-    assert debt["repair"] == "execution_loss_closeout"
-    assert debt["execution_loss"]["original_prepared_epoch"] == admitted["execution_preparation"]["lease_epoch"]
-    assert debt["execution_loss"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
-    assert "settlement_owed" not in recovery
-    assert journal.read_bytes() == before_retry
-
-    code, refused = _refresh(
-        project, runtime, registry,
+    replacement_proof = (
         "--task-lease-idempotency-key", replacement_lease["idempotency_key"],
         "--task-lease-expected-version", str(replacement_lease["version"]),
     )
+    code, refused = _refresh(project, runtime, registry, *replacement_proof)
     assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
     assert not refused["appended"]
     assert journal.read_bytes() == before_retry
@@ -844,6 +862,602 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
 
     assert readback.prepared_lease["prepared_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
     assert readback.prepared_lease["prepared_lease_version"] == original_proof["expected_version"]
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and recovery["normal_delivery_allowed"] is True, recovery
+    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
+    assert "settlement_owed" not in recovery
+    receipt = recovery["heartbeat_receipt"]
+    original_receipt = admitted["heartbeat_receipt"]
+    assert receipt["status"] == "upgraded"
+    identity = original_receipt["settlement_identity"]
+    assert receipt["settlement_identity"] == identity
+    assert receipt["lease_takeover"]["original_receipt_event_id"] == original_receipt["event_id"]
+    assert receipt["lease_takeover"]["original_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
+    assert receipt["lease_takeover"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
+
+    after_retry = journal.read_bytes()
+    assert after_retry.startswith(before_retry)
+    assert len(after_retry[len(before_retry):].splitlines()) == 1
+    prepared = read_heartbeat_settlement(
+        runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID, todo_id=cli.TODO_ID,
+        turn_instance_id=cli.TURN_ID, registry_path=registry,
+    )
+    assert prepared is not None and prepared.heartbeat_receipt["event_id"] == receipt["event_id"]
+    assert prepared.prepared_lease["prepared_lease_epoch"] == replacement_lease["lease_epoch"]
+    assert prepared.prepared_lease["prepared_lease_version"] == replacement_lease["version"]
+    assert not prepared.writeback.receipts and not prepared.spend.receipts
+    assert cli._spend_run_count(runtime) == 0
+
+    code, stale = _refresh(
+        project, runtime, registry,
+        "--task-lease-idempotency-key", original_proof["idempotency_key"],
+        "--task-lease-expected-version", str(original_proof["expected_version"]),
+    )
+    assert code == 1 and stale["error_code"] == "refresh_task_lease_unavailable", stale
+    assert not stale["appended"]
+    code, repeated_guard = _guard(project, runtime, registry)
+    assert code == 0 and repeated_guard["heartbeat_receipt"]["event_id"] == receipt["event_id"]
+    assert journal.read_bytes() == after_retry
+
+    closeout = (*replacement_proof, "--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_identity"] == identity
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert replay["settlement_result"] == settled["settlement_result"]
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
+
+
+def _prepared_turn(hard_lease_todo_cli):
+    """Claim the fixture Todo and admit the fixture Turn with that prepared lease."""
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["ok"], claim
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    complete = ("todo", "complete", "--agent-id", cli.AGENT_ID,
+                "--claim-operation-id", claim["claim_operation_id"],
+                "--evidence", "evidence:fixture-complete")
+    return guard, complete
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_cannot_strand_the_turn_that_prepared_its_lease(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+
+    # Without --turn-instance-id the completion would release the Turn's
+    # prepared lease without its completion receipt; refuse and name the Turn.
+    code, refused = run(*complete)
+    assert code == 1 and not refused.get("ok"), refused
+    assert f"held by the prepared lease of Turn {cli.TURN_ID}" in refused["error"], refused
+    assert f"--turn-instance-id {cli.TURN_ID}" in refused["error"], refused
+    todo = list_goal_todos(registry_path=registry, goal_id=cli.GOAL_ID,
+                           runtime_root_arg=str(runtime), todo_id=cli.TODO_ID)["todo"]
+    assert todo["status"] == "open", todo
+
+    # The completion the refusal names succeeds, and the Turn settles.
+    code, completed = run(*complete, "--turn-instance-id", cli.TURN_ID)
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+    code, spent = _execute(refreshed["settlement_owed"]["command"], project, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_remains_available_without_an_open_prepared_turn(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+
+    # A claim that no Turn prepared keeps the existing unscoped completion.
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["ok"], claim
+    code, completed = run("todo", "complete", "--agent-id", cli.AGENT_ID,
+                          "--claim-operation-id", claim["claim_operation_id"],
+                          "--evidence", "evidence:fixture-complete")
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_another_todo_ignores_the_open_turn(hard_lease_todo_cli):
+    project, runtime, registry, _ = hard_lease_todo_cli
+    _prepared_turn(hard_lease_todo_cli)
+    other = ("--goal-id", cli.GOAL_ID, "--todo-id", "todo_ready_0")
+
+    # The open Turn is bound to the fixture Todo, not to this one.
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *other,
+                               "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *other,
+                                   "--agent-id", cli.AGENT_ID,
+                                   "--claim-operation-id", claim["claim_operation_id"],
+                                   "--evidence", "evidence:fixture-complete", cwd=project)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_after_the_turn_closed_out_is_not_refused(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    guard, complete = _prepared_turn(hard_lease_todo_cli)
+    proof = guard["execution_preparation"]["lease_proof"]
+
+    # A typed blocked writeback closes the Turn without spend and keeps the lease.
+    code, closed = _refresh(
+        project, runtime, registry,
+        "--progress-result-class", "blocked", "--progress-blocker-id", "blocker:fixture-dependency",
+        "--progress-evidence-id", "evidence:fixture-dependency", "--settle-turn", "--settlement-receipt",
+        "--task-lease-idempotency-key", proof["idempotency_key"],
+        "--task-lease-expected-version", str(proof["expected_version"]),
+        outcome="outcome_gap",
+    )
+    assert code == 0 and closed["settlement_progress"]["closeout_kind"] == "typed_blocked_writeback_no_spend", closed
+    code, completed = run(*complete)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+def _strand_with_unscoped_completion(hard_lease_todo_cli):
+    """Strand the fixture Turn the way a pre-guard CLI or a non-CLI caller can."""
+    project, runtime, registry, _ = hard_lease_todo_cli
+    guard, _ = _prepared_turn(hard_lease_todo_cli)
+    proof = guard["execution_preparation"]["lease_proof"]
+    completed = complete_goal_todo(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id=cli.GOAL_ID,
+        todo_id=cli.TODO_ID, agent_id=cli.AGENT_ID, evidence="evidence:fixture-complete",
+        task_lease_idempotency_key=proof["idempotency_key"],
+        task_lease_expected_version=proof["expected_version"],
+        completion_validation_workspace_path=project,
+    )
+    assert completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_done_todo_is_not_held_by_its_released_lease(hard_lease_todo_cli):
+    _, _, _, run = hard_lease_todo_cli
+    _strand_with_unscoped_completion(hard_lease_todo_cli)
+
+    # The Turn's lease is already released, so the guard has nothing to protect;
+    # whatever the completion owner answers, it is not this guard's refusal.
+    code, answered = run("todo", "complete", "--agent-id", cli.AGENT_ID, "--evidence", "evidence:fixture-complete")
+    assert "held by the prepared lease" not in str(answered.get("error") or ""), answered
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_reclaimed_generation_is_not_refused(hard_lease_todo_cli):
+    _, _, _, run = hard_lease_todo_cli
+    guard, _ = _prepared_turn(hard_lease_todo_cli)
+    proof = guard["execution_preparation"]["lease_proof"]
+
+    # Whether the Turn can take over a later generation depends on the full
+    # completed-lease takeover rule, so the check leaves it as before.
+    code, released = run("task-lease", "release", "--owner", cli.AGENT_ID,
+                         "--idempotency-key", proof["idempotency_key"],
+                         "--expected-version", str(proof["expected_version"]))
+    assert code == 0 and released["released"], released
+    code, newer = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and newer["ok"], newer
+    code, completed = run("todo", "complete", "--agent-id", cli.AGENT_ID,
+                          "--claim-operation-id", newer["claim_operation_id"],
+                          "--evidence", "evidence:fixture-complete")
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_after_the_turns_first_writeback_is_not_refused(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    guard, complete = _prepared_turn(hard_lease_todo_cli)
+    proof = guard["execution_preparation"]["lease_proof"]
+
+    # Once the Turn's writeback is recorded, its closeout only owes the spend.
+    code, written = _refresh(project, runtime, registry,
+                             "--task-lease-idempotency-key", proof["idempotency_key"],
+                             "--task-lease-expected-version", str(proof["expected_version"]))
+    assert code == 0 and written["appended"], written
+    assert written["settlement_progress"]["state"] == "spend_required", written
+    code, completed = run(*complete)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+    code, spent = _execute(written["settlement_owed"]["command"], project, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("relative", ["registry", "argument"])
+def test_unscoped_completion_under_a_relative_runtime_root_is_not_refused(hard_lease_todo_cli, relative):
+    project, runtime, registry, _ = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+    root = os.path.relpath(runtime, project)
+    if relative == "registry":
+        config = json.loads(registry.read_text())
+        config["common_runtime_root"] = root
+        registry.write_text(json.dumps(config))
+
+    # The `--turn-instance-id` retry cannot resolve a relative root on main, so
+    # refusing would leave no way to complete; the check stays out.
+    argv = ["--registry", str(registry), *(["--runtime-root", root] if relative == "argument" else []),
+            "--format", "json", *complete, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID]
+    code, stdout = cli._invoke_loopx_cli(argv, cwd=project)
+    completed = json.loads(stdout)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("corrupt", ["rollout_log", "run_index"])
+def test_unscoped_completion_is_not_blocked_by_unreadable_history(hard_lease_todo_cli, corrupt):
+    _, runtime, _, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+    path = (rollout_event_log_path(runtime, cli.GOAL_ID) if corrupt == "rollout_log"
+            else runtime / "goals" / cli.GOAL_ID / "runs" / "index.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("{malformed json line\n")
+
+    # The check is best effort; history it cannot read never fails a
+    # completion that would otherwise proceed.
+    code, completed = run(*complete)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_dry_run_is_not_refused(hard_lease_todo_cli):
+    _, _, _, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+
+    # A dry run writes nothing and releases no lease.
+    code, planned = run(*complete, "--dry-run")
+    assert code == 0 and planned["dry_run"] is True, planned
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_terminal_refusal_names_both_steps_and_they_close(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+
+    code, refused = run(*complete, "--no-follow-up")
+    assert code == 1, refused
+    assert f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}, without --no-follow-up" in refused["error"]
+    assert "rerun that same command with --no-follow-up" in refused["error"], refused
+
+    # Step one inside the Turn, then the Turn settles, then step two.
+    scoped = (*complete, "--turn-instance-id", cli.TURN_ID)
+    code, completed = run(*scoped)
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+    code, spent = _execute(refreshed["settlement_owed"]["command"], project, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    code, closed = run(*scoped, "--no-follow-up")
+    assert code == 0 and closed["completion_continuation"] == "no_followup", closed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_stopped_goal_is_not_refused(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+    code, stopped = cli._run_cli(registry, runtime, "goal-lifecycle", "--goal-id", cli.GOAL_ID,
+                                 "--operation", "stop", "--actor-kind", "owner",
+                                 "--reason", "Owner stopped the fixture goal.", "--execute", cwd=project)
+    assert code == 0, stopped
+
+    # A stopped Goal owes no prior-Turn closeout; complete as before.
+    code, completed = run(*complete, "--no-follow-up")
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_with_a_mismatched_role_keeps_its_own_error(hard_lease_todo_cli):
+    _, _, _, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+
+    code, rejected = run(*complete, "--role", "user")
+    assert code == 1 and rejected.get("error_code") == "todo_role_mismatch", rejected
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_monitor_cycle_is_not_refused(tmp_path, provider):
+    now = datetime.now(timezone.utc)
+    due = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    expires = (now + timedelta(hours=5)).isoformat().replace("+00:00", "Z")
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    goal = json.loads(registry.read_text())["goals"][0]
+    path = project / goal["state_file"]
+    prefix = path.read_text().split("## Agent Todo")[0] + "## Agent Todo\n\n"
+    path.write_text(prefix + (
+        f"- [ ] [P1] Poll {cli.TODO_ID}.\n"
+        f"  <!-- loopx:todo todo_id={cli.TODO_ID} status=open task_class=continuous_monitor "
+        f"action_kind=monitor target_key=ci-run cadence=5m next_due_at={due} expires_at={expires} "
+        f"claimed_by={cli.AGENT_ID} -->\n"
+    ))
+    fields = parse_active_state_todos(path.read_text(), goal=goal, item_limit=None)
+    initialize_canonical_authority(
+        runtime, cli.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=cli.GOAL_ID, todos=fields["agent_todos"]["items"], handoff_mode="hard_lease",
+        ),
+        state_path=path, provider=provider,
+    )
+    scope = ("--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID)
+    code, claim = cli._run_cli(registry, runtime, "todo", "claim", *scope, "--claimed-by", cli.AGENT_ID, cwd=project)
+    assert code == 0 and claim["ok"], claim
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["execution_preparation"]["state"] == "ready", guard
+
+    # A monitor cycle closes by its lifecycle, not by a durable writeback, so
+    # completing it outside the Turn does not strand the Turn.
+    code, completed = cli._run_cli(registry, runtime, "todo", "complete", *scope,
+                                   "--claim-operation-id", claim["claim_operation_id"],
+                                   "--evidence", "evidence:monitor-cycle", cwd=project)
+    assert code == 0 and completed["completion_identity_source"] == "unscoped_completion", completed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_due_wait_without_successor_is_refused_and_the_turn_settles(tmp_path, provider):
+    due = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID} resume_when=resume_at:{due}",
+    )
+
+    def run(*args):
+        return cli._run_cli(registry, runtime, *args, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, cwd=project)
+
+    # A due wait with no successor is still open advancement work for the Turn.
+    _, complete = _prepared_turn((project, runtime, registry, run))
+    code, refused = run(*complete)
+    assert code == 1 and f"--turn-instance-id {cli.TURN_ID}" in refused["error"], refused
+    code, completed = run(*complete, "--turn-instance-id", cli.TURN_ID)
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+    code, spent = _execute(refreshed["settlement_owed"]["command"], project, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file"])
+@pytest.mark.parametrize("failing", ["recovery", "readback"])
+def test_unscoped_completion_guard_fails_open_when_a_read_times_out(hard_lease_todo_cli, monkeypatch, failing):
+    from argparse import Namespace
+
+    from loopx.cli_commands import todo_settlement
+    from loopx.control_plane.quota import unsettled_host_turn
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    _, runtime, registry, _ = hard_lease_todo_cli
+    _prepared_turn(hard_lease_todo_cli)
+    args = Namespace(goal_id=cli.GOAL_ID, todo_id=cli.TODO_ID, agent_id=cli.AGENT_ID)
+    assert todo_settlement._unsettled_turn_holding_todo(
+        args, registry_path=registry, runtime_root=runtime,
+    ) is not None
+
+    # A timed-out read-only query happens before any write: complete as before.
+    def timed_out(*_args, **_kwargs):
+        raise EffectRuntimeResponseAmbiguous("quota.fixture", timeout=5.0)
+
+    if failing == "recovery":
+        monkeypatch.setattr(unsettled_host_turn, "owed_host_turn_recovery", timed_out)
+    else:
+        monkeypatch.setattr(todo_settlement, "read_heartbeat_settlement", timed_out)
+    assert todo_settlement._unsettled_turn_holding_todo(
+        args, registry_path=registry, runtime_root=runtime,
+    ) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_guard_normalizes_the_agent_id(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    _, complete = _prepared_turn(hard_lease_todo_cli)
+
+    # The completion owner lowercases the actor, so the guard must too.
+    shouted = tuple(cli.AGENT_ID.upper() if part == cli.AGENT_ID else part for part in complete)
+    code, refused = run(*shouted)
+    # The retry it names uses the normalized actor that the Turn's receipts use.
+    assert code == 1, refused
+    assert f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}" in refused["error"], refused
+    code, completed = run("todo", "complete", "--agent-id", cli.AGENT_ID, "--turn-instance-id", cli.TURN_ID,
+                          *complete[complete.index("--claim-operation-id"):])
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    code, refreshed = _refresh(project, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+
+
+def _repository_turn(tmp_path, monkeypatch, provider):
+    """Admit the fixture Turn for a validated repository Todo from its independent worktree."""
+    project, workspace, runtime, registry, run, lease, marker, _, todo = _repository_worktree_fixture(
+        tmp_path, monkeypatch, provider,
+    )
+    code, guard = run("quota", "should-run", "--codex-app", "--goal-id", cli.GOAL_ID,
+                      "--agent-id", cli.AGENT_ID, "--todo-id", cli.TODO_ID, "--turn-instance-id", cli.TURN_ID,
+                      "--available-capability", "shell", "--available-capability", "filesystem_write")
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    complete = ("todo", "complete", "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID,
+                "--agent-id", cli.AGENT_ID, *lease, "--evidence", "evidence:fixture-complete")
+    return project, workspace, runtime, registry, marker, todo["task_repository"], complete
+
+
+def _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker=None):
+    """Run the retry a refusal names from `workspace`, then close the Turn out with one spend."""
+    code, completed = cli._run_cli(registry, runtime, *complete, "--turn-instance-id", cli.TURN_ID, cwd=workspace)
+    assert code == 0 and completed["completion_identity_source"] == "turn_settlement", completed
+    if marker is not None:  # the Todo's own declared check ran exactly once
+        assert completed["validation_receipt"]["passed"] is True and marker.read_text() == "run\n", completed
+    code, refreshed = _refresh(workspace, runtime, registry)
+    assert code == 0 and refreshed["appended"], refreshed
+    code, spent = _execute(refreshed["settlement_owed"]["command"], workspace, runtime, registry)
+    assert code == 0 and spent["settlement_progress"]["state"] == "settled", spent
+    assert cli._spend_run_count(runtime) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_repository_todo_in_its_worktree_is_refused_and_the_turn_settles(
+    tmp_path, monkeypatch, provider,
+):
+    _, workspace, runtime, registry, marker, _, complete = _repository_turn(tmp_path, monkeypatch, provider)
+
+    # The Turn-scoped retry validates from this worktree, so name it as usual.
+    code, refused = cli._run_cli(registry, runtime, *complete, cwd=workspace)
+    assert code == 1 and not refused.get("ok"), refused
+    assert ("Complete it inside that Turn: rerun with "
+            f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}") in refused["error"], refused
+    assert not marker.exists()
+    _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("blocked", ["canonical_checkout", "dirty_worktree"])
+def test_unscoped_completion_of_a_repository_todo_names_the_worktree_its_retry_needs(
+    tmp_path, monkeypatch, provider, blocked,
+):
+    project, workspace, runtime, registry, marker, repository, complete = _repository_turn(
+        tmp_path, monkeypatch, provider,
+    )
+    cwd, status = (project, "workspace_receipt_mismatch") if blocked == "canonical_checkout" else (
+        workspace, "workspace_dirty")
+    untracked = workspace / "untracked.txt"
+    if blocked == "dirty_worktree":
+        untracked.write_text("pending\n")
+
+    # Completing here would strand the Turn from any directory, and its retry
+    # cannot validate here: refuse, and name the worktree before the retry.
+    code, refused = cli._run_cli(registry, runtime, *complete, cwd=cwd)
+    assert code == 1 and not refused.get("ok"), refused
+    assert f"cannot run from the current directory ({status})" in refused["error"], refused
+    assert (f"clean independent git worktree of {repository}. From such a worktree, rerun with "
+            f"--agent-id {cli.AGENT_ID} --turn-instance-id {cli.TURN_ID}") in refused["error"], refused
+    assert "Complete it inside that Turn" not in refused["error"], refused
+    # The validation owner the refusal asked rejects that retry from here too.
+    code, rejected = cli._run_cli(registry, runtime, *complete, "--turn-instance-id", cli.TURN_ID, cwd=cwd)
+    assert code == 1, rejected
+    assert rejected["validation_failure"]["validation_receipt"]["status"] == status, rejected
+    assert not marker.exists()
+
+    untracked.unlink(missing_ok=True)
+    _complete_in_turn_and_settle(workspace, runtime, registry, complete, marker)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_repository_todo_without_validation_is_refused_as_usual(tmp_path, provider):
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID} task_repository=git:github.com/example/read-only-settlement-fixture",
+    )
+    cli._initialize_git_checkout(project)
+
+    def run(*args):
+        return cli._run_cli(registry, runtime, *args, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID, cwd=project)
+
+    _, complete = _prepared_turn((project, runtime, registry, run))
+
+    # No declared validation, so the retry needs no particular worktree.
+    code, refused = run(*complete)
+    assert code == 1 and "Complete it inside that Turn: rerun with " in refused["error"], refused
+    _complete_in_turn_and_settle(
+        project, runtime, registry, (*complete, "--goal-id", cli.GOAL_ID, "--todo-id", cli.TODO_ID),
+    )
+
+
+def _goal_acceptance_repository_turn(tmp_path, provider):
+    """Admit the fixture Turn, from an independent worktree, for a repository Todo bound to an owner criterion."""
+    repository = "git:github.com/example/read-only-settlement-fixture"
+    project, runtime, registry, _, _ = _source(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        extra=f"claimed_by={cli.AGENT_ID} task_repository={repository}",
+    )
+    cli._initialize_git_checkout(project)
+    subprocess.run(["git", "add", ".codex"], cwd=project, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=LoopX Test", "-c", "user.email=loopx-test@example.invalid",
+                    "commit", "--quiet", "-m", "settlement fixture"], cwd=project, check=True, capture_output=True)
+    workspace = tmp_path / "independent-worktree"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(workspace)],
+                   cwd=project, check=True, capture_output=True)
+
+    def run(*args, cwd=workspace):
+        return cli._run_cli(registry, runtime, *args, "--goal-id", cli.GOAL_ID, cwd=cwd)
+
+    # The Todo declares no check of its own; an owner criterion bound to it validates its completion.
+    document = tmp_path / "acceptance.json"
+    document.write_text(json.dumps({
+        "scope": {"kind": "selected_work", "todo_ids": [cli.TODO_ID]}, "objective": "Deliver the fixture",
+        "non_goals": [], "criteria": [{"id": "fixture", "description": "The fixture is verified",
+                                        "validation_argv": [sys.executable, "-c", "pass"]}],
+        "bindings": [{"todo_id": cli.TODO_ID, "criterion_ids": ["fixture"]}],
+    }))
+    code, inspected = run("goal-acceptance", "inspect")
+    assert code == 0, inspected
+    code, configured = run("goal-acceptance", "configure", "--document", str(document),
+                           "--expected-provider-revision", inspected["provider_revision"],
+                           "--operation-id", "confirm-owner", "--execute")
+    assert code == 0, configured
+    code, claim = run("todo", "claim", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["ok"], claim
+    code, guard = _guard(workspace, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    complete = ("todo", "complete", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID,
+                "--claim-operation-id", claim["claim_operation_id"], "--evidence", "evidence:fixture-complete")
+    return project, workspace, runtime, registry, run, repository, complete
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_of_a_goal_acceptance_repository_todo_names_the_worktree(tmp_path, provider):
+    project, workspace, runtime, registry, run, repository, complete = _goal_acceptance_repository_turn(
+        tmp_path, provider,
+    )
+
+    code, refused = run(*complete, cwd=project)
+    assert code == 1 and not refused.get("ok"), refused
+    assert "cannot run from the current directory (workspace_receipt_mismatch)" in refused["error"], refused
+    assert f"clean independent git worktree of {repository}" in refused["error"], refused
+    # The acceptance check rejects the retry from the canonical checkout too.
+    code, rejected = run(*complete, "--turn-instance-id", cli.TURN_ID, cwd=project)
+    assert code == 1 and "workspace_receipt_mismatch" in json.dumps(rejected), rejected
+
+    _complete_in_turn_and_settle(workspace, runtime, registry, (*complete, "--goal-id", cli.GOAL_ID))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unscoped_completion_blocked_by_goal_acceptance_keeps_its_own_error(tmp_path, provider):
+    project, _, _, _, run, _, complete = _goal_acceptance_repository_turn(tmp_path, provider)
+    # Changing the work after owner confirmation makes its acceptance association stale.
+    code, updated = run("todo", "update", "--todo-id", cli.TODO_ID, "--agent-id", cli.AGENT_ID,
+                        complete[complete.index("--claim-operation-id")], complete[complete.index("--claim-operation-id") + 1],
+                        "--text", "Deliver the clarified fixture.")
+    assert code == 0, updated
+
+    # Acceptance rejects the completion before any write, with or without the Turn.
+    for scope in ((), ("--turn-instance-id", cli.TURN_ID)):
+        code, rejected = run(*complete, *scope, cwd=project)
+        assert code == 1 and rejected.get("error_code") == "goal_acceptance_stale", rejected
+        assert "held by the prepared lease" not in rejected["error"], rejected
+
+
+@pytest.mark.parametrize("provider", ["file"])
+def test_unscoped_completion_guard_reads_the_retry_workspace_and_fails_open(tmp_path, monkeypatch, provider):
+    from argparse import Namespace
+
+    from loopx.cli_commands import todo_settlement
+    from loopx.control_plane.todos import completion_validation
+
+    project, workspace, runtime, registry, _, repository, _ = _repository_turn(tmp_path, monkeypatch, provider)
+    args = Namespace(goal_id=cli.GOAL_ID, todo_id=cli.TODO_ID, agent_id=cli.AGENT_ID)
+
+    def holding():
+        return todo_settlement._unsettled_turn_holding_todo(args, registry_path=registry, runtime_root=runtime)
+
+    monkeypatch.chdir(workspace)
+    assert holding()[3] is None
+    monkeypatch.chdir(project)
+    assert holding()[3] == ("workspace_receipt_mismatch", repository)
+
+    # An unreadable workspace is a failed read before any write: complete as before.
+    def unreadable(**_kwargs):
+        raise RuntimeError("TypeScript delivery workspace result shape mismatch")
+
+    monkeypatch.setattr(completion_validation, "completion_validation_workspace_status", unreadable)
+    assert holding() is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

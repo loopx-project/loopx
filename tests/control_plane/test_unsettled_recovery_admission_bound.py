@@ -1,11 +1,15 @@
 """Recovery admissions are bounded per original debt, never treated as spend."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
 from threading import Barrier
+from typing import Any
 
 import pytest
 
@@ -19,16 +23,72 @@ from loopx.rollout_event_log import (
 from scripts import external_scheduler_worker as worker
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _spend_run_count, _write_fixture,
+    AGENT_ID,
+    GOAL_ID,
+    TODO_ID,
+    _run_cli as _run_cli_subprocess,
+    _spend_run_count,
+    _write_fixture,
 )
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("unsettled-recovery-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    from loopx.cli import main as cli_main
+
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    buffer = io.StringIO()
+    target_cwd = _REPO_ROOT if cwd is None else cwd
+    previous_cwd = Path.cwd()
+    os.chdir(target_cwd)
+    try:
+        with redirect_stdout(buffer):
+            rc = cli_main(argv)
+    finally:
+        os.chdir(previous_cwd)
+    return rc, json.loads(buffer.getvalue())
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("reset", ["writeback", "owner_resume", "blocked_closeout", "controller_resume"])
 def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, reset: str,
+    tmp_path: Path, provider: str, reset: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     if reset == "controller_resume":
         for operation in ("stop", "resume"):
@@ -128,11 +188,10 @@ def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_recovery_attention_keeps_inbox_read_without_admitting_work(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
     from tests.control_plane.test_context_first_read import read_selection
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
     rc, original = _run_cli(registry, runtime, *guard, "--turn-instance-id", "owed-original",
@@ -184,7 +243,6 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
 def test_recovery_wait_keeps_observed_app_schedule_and_acknowledgement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, remote_binding: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     codex_home = tmp_path / "codex"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -265,9 +323,8 @@ def test_recovery_wait_keeps_observed_app_schedule_and_acknowledgement(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("intermediate_guard", [False, True])
 def test_owner_resume_survives_controller_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, intermediate_guard: bool,
+    tmp_path: Path, provider: str, intermediate_guard: bool,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
     lifecycle = ("goal-lifecycle", "--goal-id", GOAL_ID)
@@ -326,14 +383,14 @@ def test_owner_resume_survives_controller_lifecycle(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_only_one_process_can_take_the_last_recovery_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
 
-    def read(turn: str, *scoping: str) -> dict:
-        rc, payload = _run_cli(registry, runtime, *guard, "--turn-instance-id", turn, *scoping)
+    def read(turn: str, *scoping: str, subprocess_mode: bool = False) -> dict:
+        runner = _run_cli_subprocess if subprocess_mode else _run_cli
+        rc, payload = runner(registry, runtime, *guard, "--turn-instance-id", turn, *scoping)
         assert rc == 0, payload
         return payload
 
@@ -355,7 +412,7 @@ def test_only_one_process_can_take_the_last_recovery_admission(
 
     def claim_last(turn: str) -> tuple[str, dict]:
         start.wait(timeout=15)
-        return turn, read(turn)
+        return turn, read(turn, subprocess_mode=True)
 
     with ThreadPoolExecutor(max_workers=3) as workers:
         results = dict(workers.map(claim_last, (f"racing-recovery-{i}" for i in range(3))))
@@ -390,9 +447,8 @@ def test_only_one_process_can_take_the_last_recovery_admission(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("pause_mode", ["goal_stopped", "compute_zero"])
 def test_paused_goal_blocks_unsettled_recovery_without_fabricating_receipts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, pause_mode: str,
+    tmp_path: Path, provider: str, pause_mode: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
     guard = ("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
     rc, first = _run_cli(
@@ -466,7 +522,6 @@ def test_scheduler_observation_and_external_worker_enforce_recovery_admission_li
     capsys: pytest.CaptureFixture[str],
     provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     cli = tmp_path / "loopx-cli"
@@ -589,10 +644,8 @@ def test_scheduler_observation_and_external_worker_enforce_recovery_admission_li
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_scheduler_observation_recovery_overrides_blocked_todo_wait_hint(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     rc, blocked = _run_cli(
         registry, runtime, "todo", "update", "--goal-id", GOAL_ID,

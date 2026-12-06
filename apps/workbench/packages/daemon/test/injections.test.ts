@@ -55,7 +55,7 @@ async function setup() {
     async close() { await manager.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); rmSync(work, { recursive: true, force: true }); },
   };
 }
-const carried = (prompt: string) => prompt.includes('<loochat-progress>');
+const carried = (prompt: string) => prompt.includes('<loopx-context kind="progress">');
 
 test('a block is attached to the first turn and left out until it is worth a reminder', async () => {
   const h = await setup();
@@ -98,5 +98,15 @@ test('records go with their thread, and a thread without any gets the block', as
     assert.ok(h.store.injection(h.thread.id, 'progress'));
     h.store.deleteThread(h.thread.id);
     assert.equal(h.store.injection(h.thread.id, 'progress'), null);
+  } finally { await h.close(); }
+});
+
+test('legacy loochat-* tags are recognized when already carried in a prompt so blocks are not duplicated', async () => {
+  const h = await setup();
+  try {
+    const legacy = '继续\n\n<loochat-progress>\nlegacy block\n</loochat-progress>';
+    const sent = await h.say(legacy);
+    assert.equal(sent, legacy);
+    assert.ok(h.store.injection(h.thread.id, 'progress'), 'legacy tag still records injection state');
   } finally { await h.close(); }
 });

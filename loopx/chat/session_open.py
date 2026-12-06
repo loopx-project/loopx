@@ -43,6 +43,7 @@ from ..capabilities.native_chat.model_settings import (
     normalize_agent_reasoning_effort,
     session_model_settings_pending,
 )
+from ..capabilities.native_chat.rollover_history import rollover_history
 from ..capabilities.native_chat.steward_managed_mode import (
     prepare_managed_session_route,
     require_managed_agent_session,
@@ -51,10 +52,12 @@ from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
+from .endpoint_catalog import managed_host_capability
 from ..chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
+    is_private_global_manager_scope,
     manager_agent_objective,
     manager_workspace,
     open_manager_session,
@@ -71,7 +74,7 @@ from ..control_plane.collaboration import conversation_scope
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock
-from ..kiro_cli_goal_mode import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
+from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -122,7 +125,10 @@ def read_goal_creation_session(
     recorded_proposal = action_store.load(proposal_id)
     if recorded_proposal is None:
         raise ValueError("The original creation checkpoint is unavailable")
-    recorded = ((recorded_proposal.get("checkpoint") or {}).get("steps") or {}).get("first_session_opened") or {}
+    checkpoint = recorded_proposal.get("checkpoint")
+    steps = checkpoint.get("steps") if isinstance(checkpoint, Mapping) else None
+    raw_recorded = steps.get("first_session_opened") if isinstance(steps, Mapping) else None
+    recorded = raw_recorded if isinstance(raw_recorded, Mapping) else {}
     for field in ("channel_id", "managed_agent_id", "goal_instance_id"):
         if field in recorded and recorded[field] != session.get(field):
             raise ValueError("The original first Session route changed; restore its recorded identity")
@@ -293,7 +299,9 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 
 def _supports_live_model_id(adapter: object) -> bool:
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter)) or (
+    from .oar_chat_adapter import OarChatAdapter
+
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -352,10 +360,17 @@ class ChatSessionLifecycleMixin:
             return None, work_dir, objective
         runtime = self.manager_runtime_profile(str(channel_id or "manager"), steward_context=steward_context)
         runtime_profile = str(runtime["runtime_profile"])
+        private_global = is_private_global_manager_scope(runtime.get("conversation_scope"))
         return (
             runtime,
-            manager_workspace(self.store.root, str(channel_id), runtime_profile=runtime_profile),
-            manager_agent_objective(runtime_profile),
+            manager_workspace(
+                self.store.root,
+                str(channel_id),
+                runtime_profile=runtime_profile,
+                steward_context=steward_context,
+                private_global_scope=private_global,
+            ),
+            manager_agent_objective(runtime_profile, private_global_scope=private_global),
         )
 
     def _start_acp_adapter(
@@ -364,6 +379,8 @@ class ChatSessionLifecycleMixin:
     ) -> ChatRuntimeAdapter:
         return ACPStdioAdapter.start(
             command=command, work_dir=work_dir,
+            # The endpoint contract specifies stdio, including cwd mapping and resume.
+            allow_oar=False,
             **({"agent_work_dir": agent_work_dir} if agent_work_dir is not None else {}),
             resume_thread_id=resume_thread_id, startup_timeout_sec=self.acp_startup_timeout_sec,
             idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
@@ -413,7 +430,8 @@ class ChatSessionLifecycleMixin:
             from ..capabilities.native_chat.codex_adapter import native_runtime_context, start_runtime_adapter
             native_context = native_runtime_context(
                 self, goal_id=goal_id, objective=objective, manager_profile=manager_profile,
-                project_coordination=project_coordination, execution_mode=execution_mode)
+                project_coordination=project_coordination, execution_mode=execution_mode,
+                work_dir=work_dir, agent_id=agent_id)
         if agent_id == "antigravity":
             from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
             if execution_mode or project_context is not None or read_only_review:
@@ -440,9 +458,7 @@ class ChatSessionLifecycleMixin:
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
-            # The managed host has no interactive session transport, so this
-            # channel holds one bounded segment per turn on the resolved managed
-            # execution profile, authenticated by the operator credential.
+            # Both DSH engines use the same managed profile and operator credential.
             from .. import chat_runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
@@ -456,8 +472,7 @@ class ChatSessionLifecycleMixin:
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
                 timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
-                # A segment is fresh, so this adapter carries the visible history
-                # itself instead of relying on a host session to remember it.
+                # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
             return direct_model_from_environment(
@@ -472,6 +487,21 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
+        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+        oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
+        if oar_spec is not None:
+            from .oar_chat_adapter import OarChatAdapter
+
+            return OarChatAdapter.start(
+                runtime_id=oar_spec["runtime_id"],
+                display_name=oar_spec["display_name"],
+                work_dir=work_dir,
+                executable=oar_spec["executable"],
+                resume_thread_id=resume_thread_id,
+                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                model=agent_config.get("model") if agent_config else None,
+                reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+            )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 
     def open_session(
@@ -496,13 +526,16 @@ class ChatSessionLifecycleMixin:
     ) -> tuple[dict[str, Any], bool]:
         if agent_model_id:
             agent_model_id = normalize_agent_model_id(agent_model_id)
-        capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
+        if agent_id == MANAGED_TURN_HOST:
+            capability = managed_host_capability(self.store.root.parent, verify_installation=True)
+        else:
+            capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
         if (
             capability
             and capability.get("available")
             and agent_model_id
             and agent_id not in {"codex", "antigravity", "claude-code"}
-            and capability.get("adapter_kind") != "acp"
+            and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
         ):
             raise CodexChatAgentError("This Agent does not offer model selection.",
                                       error_code="unsupported_configuration", gate=None)
@@ -512,7 +545,7 @@ class ChatSessionLifecycleMixin:
                 capability
                 and capability.get("available")
                 and agent_id not in {"codex", "antigravity"}
-                and capability.get("adapter_kind") != "acp"
+                and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
             ):
                 raise CodexChatAgentError("This Agent does not offer reasoning choices.",
                                           error_code="unsupported_configuration", gate=None)
@@ -530,6 +563,8 @@ class ChatSessionLifecycleMixin:
                 raise ValueError("bound conversation authority is unavailable")
             context = self.project_contexts.open_bound(
                 conversation_binding_id, source_context, executor=agent_id, channel_id=channel_id,
+                **({"manager_executor_allocation": manager_executor_allocation}
+                   if manager_executor_allocation is not None else {}),
             )
             goal_id, selected_channel = context["goal_id"], context["channel_id"]
             project_context, steward_context = context["project_context"], context["steward_context"]
@@ -725,11 +760,12 @@ class ChatSessionLifecycleMixin:
                 self.store, persisted, runtime_root=self.coordination_runtime_root,
             )
             if manager_runtime is not None:
+                manager_fields: dict[str, Any] = dict(alloc.manager_executor_session_fields(manager_executor_allocation))
+                manager_fields.update(manager_runtime_session_fields(manager_runtime))
                 persisted = self.store.update_session(
                     persisted["session_id"],
                     manager_context_version=MANAGER_CONTEXT_VERSION,
-                    **alloc.manager_executor_session_fields(manager_executor_allocation),
-                    **manager_runtime_session_fields(manager_runtime),
+                    **manager_fields,
                 )
             elif conversation_scope(persisted)["kind"] == "owner_goal":
                 persisted = self.store.update_session(
@@ -814,11 +850,20 @@ class ChatSessionLifecycleMixin:
         recovery: dict[str, Any] = {}
         if self.project_contexts.conversation_bindings is not None:
             from ..capabilities.native_chat.external_conversations import ChatExternalConversations
-            recovery = ChatExternalConversations(self).queued_recovery_context(session, active, accepted_turn_id)
+            recovery = ChatExternalConversations.for_controller(self).queued_recovery_context(session, active, accepted_turn_id)
         quota_route = None
         metadata_fallback = recovery.get("metadata_review") is True and recovery.get("metadata_executor") == "codex"
         quota_fallback = bool(recovery.get("quota_attempt") and recovery.get("quota_executor") == "codex")
         answer_fallback = recovery.get("answer_review") is True and recovery.get("answer_executor") == "codex"
+        # The external owner has already verified that this exact input never
+        # reached the provider. Do not pin its bounded retry to the failed host.
+        preparation_attempt = recovery.get("preparation_attempt")
+        preparation_retry = (
+            type(preparation_attempt) is int and 1 <= preparation_attempt <= 3
+            and (recovery.get("preparation_observation") or {}).get("kind") == "core_runtime_preparation_failure"
+            and session.get("steward_context") is not None
+        )
+        route_recovery = metadata_fallback or quota_fallback or answer_fallback or preparation_retry
         if (
             manager_runtime is not None
             and active
@@ -826,8 +871,8 @@ class ChatSessionLifecycleMixin:
             and active.get("status") == "queued"
             and not active.get("upstream_turn_id")
             and active.get("origin") != "native_loopx"
-            and (not recovery or metadata_fallback or quota_fallback or answer_fallback)
-            and ("-recovery-" not in str(active.get("client_turn_id")) or metadata_fallback or quota_fallback or answer_fallback)
+            and (not recovery or route_recovery)
+            and ("-recovery-" not in str(active.get("client_turn_id")) or route_recovery)
             and session.get("upstream_mode") in {"default", "chat"}
         ):
             quota_route = _runtime.manager_session_quota_route(self, session)
@@ -863,7 +908,7 @@ class ChatSessionLifecycleMixin:
 
         if active and active.get("status") == "queued" and active_id == accepted_turn_id:
             check_route_configuration()
-        selected_agent = model_allocation["executor_endpoint"] if quota_route else session["agent_id"]
+        selected_agent = quota_route["allocation"]["executor_endpoint"] if quota_route else session["agent_id"]
         executor_model = (
             alloc.manager_executor_model(model_allocation)
             if model_allocation is not None
@@ -1020,6 +1065,18 @@ class ChatSessionLifecycleMixin:
                 if legacy_provider_context or legacy_manager_context or legacy_project_context
                 or selected_agent == "antigravity"
                 or session.get("agent_id") in {"anthropic-api", "openai-api", MANAGED_TURN_HOST} else None)
+            if quota_route and native_history:
+                recent = rollover_history(native_history)
+                if recent != native_history:
+                    background = {row["turn_id"] for row in stored_messages
+                                  if row.get("turn_id") and row.get("origin") == "native_loopx" and row.get("role") == "user"}
+                    if background:
+                        recent = rollover_history(history_restore.messages(
+                            [row for row in stored_messages if row.get("turn_id") not in background]))
+                    objective += ("\nThe executor changed. Recent visible messages may be abbreviated. "
+                                  "Consult the original conversation for missing constraints or choices "
+                                  "before acting on an ambiguous reference.")
+                native_history = recent
             if (selected_agent == "codex" and accepted_turn_id is not None
                     and not (self.store.load_turn(session_id, accepted_turn_id) or {}).get("native_context_preparation")):
                 # Save the actual routing inputs before native IO. This is an
@@ -1140,6 +1197,7 @@ class ChatSessionLifecycleMixin:
                             agent_model_id=adapter.current_model_id, **observed_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
+                            preparation_recovery_attempt=preparation_attempt if preparation_retry else None,
                             expected_upstream_thread_id=session["upstream_thread_id"])
                         if selected_agent == "codex":
                             changes["codex_home"] = str(selected_codex_home)

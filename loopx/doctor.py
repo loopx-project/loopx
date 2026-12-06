@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, cast
 
 from datetime import datetime, timezone
@@ -130,6 +131,11 @@ def _current_invocation(*, inspect_distribution_launcher: bool) -> tuple[Path | 
     if not sys.argv or not sys.argv[0]:
         return None, False
     path = Path(sys.argv[0]).expanduser()
+    if os.name == "nt" and path.name.lower() == "loopx" and len(sys.orig_argv) > 1:
+        # pip's Windows console wrapper strips .exe from sys.argv[0].
+        original = Path(sys.orig_argv[1])
+        if original.suffix.lower() == ".exe" and original.with_suffix("") == path:
+            path = original
     if not path.is_absolute():
         path = Path.cwd() / path
     try:
@@ -760,6 +766,103 @@ def latest_promotion_readiness_event(runtime_root: Path, goal_id: str | None = N
     return latest
 
 
+def _oar_runtime_from_effect_readiness(
+    typescript_control_plane: Mapping[str, object],
+) -> dict[str, object]:
+    """Derive OAR runtime readiness from the single Node observation made for Effect."""
+    from .control_plane.runtime.node_probe import (
+        MINIMUM_NODE_VERSION_TEXT,
+        is_supported_node_version,
+    )
+    from .hosts.oar_client import (
+        legacy_execution_engine_env_error,
+        oar_package_manifest_path,
+    )
+
+    has_detected_key = "detected_node_version" in typescript_control_plane
+    raw_detected = typescript_control_plane.get("detected_node_version")
+    detected_node_version = (
+        raw_detected if isinstance(raw_detected, str) and raw_detected else None
+    )
+    raw_status = str(typescript_control_plane.get("status") or "")
+    if detected_node_version is not None:
+        if is_supported_node_version(detected_node_version):
+            node_status = "ready"
+            node_ready = True
+        else:
+            node_status = "unsupported"
+            node_ready = False
+    elif not has_detected_key and raw_status == "ready":
+        node_status = "ready"
+        node_ready = True
+    elif raw_status in {"missing", "unsupported", "probe_failed"}:
+        node_status = raw_status
+        node_ready = False
+    else:
+        node_status = "probe_failed" if raw_status else "missing"
+        node_ready = False
+
+    pkg_path = oar_package_manifest_path()
+    oar_version: str | None = None
+    if pkg_path.is_file():
+        try:
+            oar_version = (
+                str(json.loads(pkg_path.read_text(encoding="utf-8")).get("version") or "")
+                or None
+            )
+        except (OSError, json.JSONDecodeError):
+            oar_version = None
+
+    legacy_error = legacy_execution_engine_env_error()
+    result: dict[str, object] = {
+        "schema_version": "loopx_oar_readiness_v0",
+        "ready": node_ready and oar_version is not None and legacy_error is None,
+        "engine_selected": True,
+        "node_status": node_status,
+        "detected_node_version": detected_node_version,
+        "minimum_node_version": MINIMUM_NODE_VERSION_TEXT,
+        "oar_package_installed": oar_version is not None,
+        "oar_version": oar_version,
+        "process_containment": (
+            "windows_job_object" if os.name == "nt" else "posix_process_group"
+        ),
+    }
+    if legacy_error is not None:
+        result["legacy_engine_error"] = legacy_error
+    return result
+
+
+def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, object]:
+    if oar_runtime.get("ready"):
+        detail = (
+            f"ready (node={oar_runtime.get('detected_node_version')}, "
+            f"@botiverse/oar={oar_runtime.get('oar_version')})"
+        )
+    else:
+        parts: list[str] = []
+        from .control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
+
+        min_node = str(oar_runtime.get("minimum_node_version") or MINIMUM_NODE_VERSION_TEXT)
+        if oar_runtime.get("node_status") != "ready":
+            detected = oar_runtime.get("detected_node_version")
+            if detected:
+                parts.append(f"node {detected} < {min_node} ({oar_runtime.get('node_status')})")
+            else:
+                parts.append(f"node {oar_runtime.get('node_status')} (requires >={min_node})")
+        if not oar_runtime.get("oar_package_installed"):
+            parts.append("@botiverse/oar not installed")
+        legacy_error = oar_runtime.get("legacy_engine_error")
+        if isinstance(legacy_error, str) and legacy_error:
+            parts.append(legacy_error)
+        detail = "; ".join(parts) or "unavailable"
+    return {
+        "id": "oar_runtime",
+        "required": True,
+        "ok": bool(oar_runtime.get("ready")),
+        "detail": detail,
+    }
+
+
 def collect_doctor(
     *,
     deep: bool = False,
@@ -874,7 +977,7 @@ def collect_doctor(
             f"--zcode-home {home_arg}"
         )
     elif canonical_agent_type in {"agy", "antigravity-app"}:
-        from .agy_goal_mode import antigravity_config_home
+        from .hosts.agy import antigravity_config_home
         from .slash_command_install import inspect_skill_facades
 
         agy_cfg_skills = antigravity_config_home() / "skills"
@@ -1045,6 +1148,11 @@ def collect_doctor(
         ),
     }
     default_global_registry = global_registry_path(selected_runtime_root)
+    # The caller may have selected its registry explicitly; every diagnostic
+    # below reads that same file, so a moved registry is not reported empty.
+    diagnostic_registry_path = (
+        registry_path if registry_path is not None else default_global_registry
+    )
     global_registry_writability = (
         probe_registry_write_path(default_global_registry, create_parent=True)
         if local_state_route["status"] not in {"conflict", "invalid"}
@@ -1052,13 +1160,14 @@ def collect_doctor(
     )
     runtime_projection_routes = (
         collect_runtime_projection_route_diagnostics(
-            registry_path=default_global_registry,
+            registry_path=diagnostic_registry_path,
             runtime_root=selected_runtime_root,
         )
-        if default_global_registry.exists() and local_state_route["status"] not in {"conflict", "invalid"}
+        if diagnostic_registry_path.exists()
+        and local_state_route["status"] not in {"conflict", "invalid"}
         else {
             "schema_version": "runtime_projection_route_diagnostics_v0",
-            "registry": str(default_global_registry.resolve()),
+            "registry": str(diagnostic_registry_path.resolve()),
             "runtime_root": str(selected_runtime_root.resolve()),
             "goal_filter": None,
             "activation_state_filter": None,
@@ -1073,9 +1182,19 @@ def collect_doctor(
         capture_host_diagnostics_detail,
         collect_capture_host_diagnostics,
     )
+    from .control_plane.agents.host_delivery_diagnosis import (
+        collect_host_delivery_diagnosis_route,
+        host_delivery_diagnosis_check,
+    )
+
+    host_delivery_diagnosis = collect_host_delivery_diagnosis_route(
+        registry_path=diagnostic_registry_path,
+        route_status=str(local_state_route["status"]),
+    )
 
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
+    oar_runtime = _oar_runtime_from_effect_readiness(typescript_control_plane)
     typescript_runtime_required = True
     deep_validation = None
     if deep:
@@ -1221,6 +1340,7 @@ def collect_doctor(
                 sort_keys=True,
             ),
         },
+        host_delivery_diagnosis_check(host_delivery_diagnosis),
         {
             "id": "decision_context_capture_hosts_healthy",
             "required": False,
@@ -1234,6 +1354,7 @@ def collect_doctor(
             "detail": str(typescript_control_plane.get("status")),
         },
     ]
+    checks.append(_oar_runtime_doctor_check(oar_runtime))
     from .desktop_installation import desktop_installation_status
 
     desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))
@@ -1246,10 +1367,17 @@ def collect_doctor(
         })
     if deep_validation:
         checks.extend(deep_validation["checks"])
+    from .release_candidate import collect_companion_distribution_diagnostics
+
+    runtime_identity = release_runtime_identity()
+    companions, companion_checks, companion_fix = collect_companion_distribution_diagnostics(
+        runtime_identity=runtime_identity,
+    )
+    checks.extend(companion_checks)
     payload: dict[str, Any] = {
         "ok": all(check["ok"] for check in checks if check["required"]),
         "mode": "deep" if deep else "standard",
-        "service_runtime_identity": release_runtime_identity(),
+        "service_runtime_identity": runtime_identity,
         "agent_type": canonical_agent_type,
         "python": {
             "executable": sys.executable,
@@ -1289,7 +1417,9 @@ def collect_doctor(
         "global_registry_writability": global_registry_writability,
         "runtime_projection_routes": runtime_projection_routes,
         "decision_context_capture": decision_context_capture,
+        "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
+        "oar_runtime": oar_runtime,
         "install_freshness": install_freshness,
         "upgrade_hint": install_freshness,
         "skill": {
@@ -1347,6 +1477,10 @@ def collect_doctor(
             )
         ),
     }
+    if companions:
+        payload["companion_distributions"] = companions
+    if companion_fix:
+        payload["fix"] = f"{companion_fix}\n{payload['fix']}"
     if canonical_agent_type == "zcode":
         from .zcode_goal_mode.diagnostics import collect_zcode_host_diagnostics
 
@@ -1366,7 +1500,7 @@ def collect_doctor(
         else:
             payload["fix"] += "\nAfter restoring the LoopX installation/runtime, " + skill_fix
     if canonical_agent_type in {"agy", "antigravity-app"}:
-        from .agy_goal_mode import (
+        from .hosts.agy import (
             ANTIGRAVITY_HOOKS_CONFIG_FILENAME,
             ANTIGRAVITY_MCP_CONFIG_FILENAME,
             ANTIGRAVITY_SIDECAR_FILENAME,
@@ -1454,6 +1588,28 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         if isinstance(typescript_control_plane.get("runtime_lifecycle"), dict)
         else {}
     )
+    # Installation-only scope never reads host state, so the section is absent
+    # there rather than rendered as an empty value a reader would misread.
+    host_prompt_delivery = (
+        payload.get("host_prompt_delivery")
+        if isinstance(payload.get("host_prompt_delivery"), dict)
+        else None
+    )
+    host_prompt_delivery_lines: list[str] = []
+    if host_prompt_delivery:
+        stale_ticks = [
+            str(lane.get("last_observed_at"))
+            for lane in host_prompt_delivery.get("lanes") or []
+            if isinstance(lane, dict) and lane.get("window_state") == "stale"
+        ]
+        host_prompt_delivery_lines = [
+            f"- host_prompt_delivery: `{host_prompt_delivery.get('status')}`"
+            f" (reason=`{host_prompt_delivery.get('reason')}`,"
+            f" lanes=`{host_prompt_delivery.get('lane_count')}`,"
+            f" stale=`{(host_prompt_delivery.get('counts') or {}).get('stale')}`)"
+            f" last_ticks=`{','.join(stale_ticks) or 'none'}`"
+            f" labels_withheld=`{bool(host_prompt_delivery.get('labels_withheld'))}`"
+        ]
     lines = [
         "# LoopX Doctor",
         "",
@@ -1479,12 +1635,16 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f" (registry=`{(payload.get('runtime_projection_routes') or {}).get('registry')}`,"
         f" goals=`{(payload.get('runtime_projection_routes') or {}).get('goal_count')}`,"
         f" counts=`{json.dumps((payload.get('runtime_projection_routes') or {}).get('counts') or {}, sort_keys=True)}`)",
+        *host_prompt_delivery_lines,
         f"- decision_context_capture_hosts_healthy: `{(payload.get('decision_context_capture') or {}).get('healthy')}`"
         f" (hosts=`{(payload.get('decision_context_capture') or {}).get('host_count')}`,"
         f" unhealthy=`{(payload.get('decision_context_capture') or {}).get('unhealthy_count')}`)",
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",
+        f"- oar_runtime: `ready={(payload.get('oar_runtime') or {}).get('ready')}`"
+        f" (version=`{(payload.get('oar_runtime') or {}).get('oar_version')}`,"
+        f" engine_selected=`{(payload.get('oar_runtime') or {}).get('engine_selected')}`)",
         f"- typescript_runtime_state: `{typescript_runtime_lifecycle.get('state')}`",
         f"- typescript_runtime_diagnostic: `{typescript_runtime_lifecycle.get('diagnostic_code')}`",
         "- typescript_runtime_locator_state: "
@@ -1497,6 +1657,17 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
     for check in payload.get("checks") or []:
         required = "required" if check.get("required") else "optional"
         lines.append(f"- {check.get('id')} ({required}): `{check.get('ok')}` - {check.get('detail')}")
+    companions = payload.get("companion_distributions")
+    if isinstance(companions, list) and companions:
+        lines.extend(["", "## Companion Distributions"])
+        for item in companions:
+            if not isinstance(item, dict):
+                continue
+            lines.append(
+                f"- {item.get('distribution')}: version=`{item.get('version')}`, "
+                f"core_version=`{item.get('core_version')}`, ready=`{item.get('ready')}`, "
+                f"reason=`{item.get('reason')}`"
+            )
     provenance = cast(dict[str, Any], payload.get("release_provenance")) if isinstance(payload.get("release_provenance"), dict) else {}
     if provenance:
         default_release = cast(dict[str, Any], provenance.get("default_release")) if isinstance(provenance.get("default_release"), dict) else {}

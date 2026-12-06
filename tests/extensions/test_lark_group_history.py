@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from collections.abc import Sequence
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.cli_commands.lark_inbox import _required_extension_permissions
+from loopx.cli_commands.lark_inbox import _render, _required_extension_permissions
 from loopx.extensions.lark import LARK_COLLECTOR_PERMISSION, LARK_INBOX_WRITE_PERMISSION
 from loopx.extensions.lark.bot_scopes import INBOX_BOT_SCOPES
 from loopx.extensions.lark.group_history import (
@@ -442,12 +443,8 @@ def test_cursor_resumes_then_replays_completed_history_without_provider_read(
     assert replay_runner.calls == []
 
 
-@pytest.mark.parametrize("legacy_cursor", [False, True])
-def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
-    tmp_path: Path, legacy_cursor: bool
-) -> None:
-    project, config = _project(tmp_path)
-    initial = PageRunner(
+def _initial_context_page():
+    return PageRunner(
         [
             {
                 "messages": [_message("om_initial", "initial context")],
@@ -457,6 +454,14 @@ def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
             }
         ]
     )
+
+
+@pytest.mark.parametrize("legacy_cursor", [False, True])
+def test_completed_cursor_fetches_new_messages_from_a_later_provider_window(
+    tmp_path: Path, legacy_cursor: bool
+) -> None:
+    project, config = _project(tmp_path)
+    initial = _initial_context_page()
     completed = _catch_up(project, config, initial, execute=True)
     if legacy_cursor:
         cursor_path = project / ".loopx" / "inbox" / ".history" / "requirements-a.json"
@@ -528,16 +533,7 @@ def test_completed_cursor_compares_fractional_timestamp_bounds_chronologically(
         route_key="requirements-a",
         start=START,
         execute=True,
-        runner=PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
+        runner=_initial_context_page(),
         now=initial_now,
     )
     fractional_now = initial_now.replace(microsecond=500_000)
@@ -569,25 +565,7 @@ def test_completed_cursor_compares_fractional_timestamp_bounds_chronologically(
     assert argv[argv.index("--end") + 1] == "2026-08-21T00:00:00.500000Z"
 
 
-def test_forward_window_resumes_pagination_with_original_requested_start(
-    tmp_path: Path,
-) -> None:
-    project, config = _project(tmp_path)
-    _catch_up(
-        project,
-        config,
-        PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
-        execute=True,
-    )
+def _initial_history_page():
     later_now = datetime(2026, 8, 22, tzinfo=UTC)
     first_page = PageRunner(
         [
@@ -605,6 +583,20 @@ def test_forward_window_resumes_pagination_with_original_requested_start(
             }
         ]
     )
+    return later_now, first_page
+
+
+def test_forward_window_resumes_pagination_with_original_requested_start(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    _catch_up(
+        project,
+        config,
+        _initial_context_page(),
+        execute=True,
+    )
+    later_now, first_page = _initial_history_page()
     first_receipt = catch_up_lark_group_history(
         project=project,
         config_path=config,
@@ -659,16 +651,7 @@ def test_forward_window_after_earlier_backfill_resumes_from_covered_start(
     _catch_up(
         project,
         config,
-        PageRunner(
-            [
-                {
-                    "messages": [_message("om_initial", "initial context")],
-                    "total": 1,
-                    "has_more": False,
-                    "page_token": "",
-                }
-            ]
-        ),
+        _initial_context_page(),
         execute=True,
     )
     _catch_up(
@@ -687,23 +670,7 @@ def test_forward_window_after_earlier_backfill_resumes_from_covered_start(
         start="2026-08-19T00:00:00Z",
         execute=True,
     )
-    later_now = datetime(2026, 8, 22, tzinfo=UTC)
-    first_page = PageRunner(
-        [
-            {
-                "messages": [
-                    _message(
-                        "om_later_1",
-                        "first new page",
-                        create_time="2026-08-21T10:00:00Z",
-                    )
-                ],
-                "total": 2,
-                "has_more": True,
-                "page_token": "opaque-forward-page-2",
-            }
-        ]
-    )
+    later_now, first_page = _initial_history_page()
     catch_up_lark_group_history(
         project=project,
         config_path=config,
@@ -839,34 +806,82 @@ def test_completed_history_allows_one_earlier_start_window(tmp_path: Path) -> No
         )
 
 
-def test_permission_failure_is_typed_and_does_not_advance_cursor(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ({"type": "api", "code": 230002}, "group_history_bot_membership_required"),
+        ({"type": "api", "code": "230002"}, "group_history_bot_membership_required"),
+        ({"type": "api", "code": 230027}, "group_history_permission_required"),
+        ({"type": "auth"}, "group_history_authorization_required"),
+        ({"type": "api", "message": "230002"}, "group_history_provider_failed"),
+    ],
+)
+def test_provider_failure_reports_the_required_recovery(
+    tmp_path: Path, error: dict[str, object], status: str,
 ) -> None:
     project, config = _project(tmp_path)
 
     def runner(
         argv: Sequence[str], **_kwargs: object
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=list(argv),
-            returncode=1,
-            stdout="",
-            stderr=json.dumps(
-                {
-                    "ok": False,
-                    "identity": "bot",
-                    "error": {"type": "api", "code": 230027},
-                }
-            ),
-        )
+        payload = {
+            "ok": False,
+            "identity": "bot",
+            "error": error,
+            "_notice": {"code": 230002, "message": "private provider details"},
+        }
+        return subprocess.CompletedProcess(list(argv), 1, "", json.dumps(payload))
 
     receipt = _catch_up(project, config, runner, execute=True)
 
     assert receipt["ok"] is False
-    assert receipt["status"] == "group_history_permission_required"
+    assert receipt["status"] == status
     assert receipt["cursor_state_mutated"] is False
-    assert receipt["private_provider_error_returned"] is False
+    assert receipt["inbox_state_mutated"] is False
     assert not (project / ".loopx" / "inbox" / ".history").exists()
+    rendered = _render(receipt)
+    assert status in rendered
+    assert "private provider details" not in json.dumps(receipt)
+    if status == "group_history_bot_membership_required":
+        assert "configured collector profile" in receipt["recommended_action"]
+        assert receipt["recommended_action"] in rendered
+    else:
+        assert "recommended_action" not in receipt
+
+
+def test_membership_recovery_resumes_the_committed_page_once(tmp_path: Path) -> None:
+    project, config = _project(tmp_path)
+    first = _message("om_first", "first page")
+    next_page = _message("om_next", "next page")
+    first_page = PageRunner([{
+        "messages": [first], "has_more": True, "page_token": "resume-here",
+    }])
+    _catch_up(project, config, first_page, execute=True)
+    inbox = project / ".loopx" / "inbox"
+    cursor = inbox / ".history" / "requirements-a.json"
+    event_dir = inbox / "requirements-a"
+    committed_cursor = cursor.read_bytes()
+
+    def outsider(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 1, '{"code":230002}', "")
+
+    failed = _catch_up(project, config, outsider, execute=True)
+    assert failed["status"] == "group_history_bot_membership_required"
+    assert cursor.read_bytes() == committed_cursor
+    assert sorted(p.stem for p in event_dir.glob("om_*.json")) == ["om_first"]
+
+    recovered = PageRunner([{
+        "messages": [first, next_page], "has_more": False, "page_token": "",
+    }])
+    receipt = _catch_up(project, config, recovered, execute=True)
+    argv = recovered.calls[0]
+    assert argv[argv.index("--page-token") + 1] == "resume-here"
+    assert receipt["accepted_count"] == receipt["duplicate_count"] == 1
+    assert receipt["readback"]["inbox_event_count_verified"] == 2
+    assert sorted(p.stem for p in event_dir.glob("om_*.json")) == ["om_first", "om_next"]
+    replay = _catch_up(project, config, PageRunner([]), execute=True)
+    assert replay["external_read_performed"] is False
+    assert replay["accepted_count"] == 0
 
 
 @pytest.mark.parametrize(
@@ -916,8 +931,9 @@ def test_cursor_fails_closed_when_provider_binding_changes(tmp_path: Path) -> No
         _catch_up(project, config, PageRunner([]), execute=True)
 
 
+@pytest.mark.parametrize("stored_route", ["requirements-a", "other-route"])
 def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
-    tmp_path: Path,
+    tmp_path: Path, stored_route: str,
 ) -> None:
     project, config = _project(tmp_path)
     ingest_routed_lark_event_inbox(
@@ -935,6 +951,10 @@ def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
         ],
         execute=True,
     )
+    snapshot = project / ".loopx/inbox/requirements-a/om_edited.json"
+    original = json.loads(snapshot.read_text())
+    original["route_key"] = stored_route
+    snapshot.write_text(json.dumps(original))
     runner = PageRunner(
         [
             {
@@ -952,6 +972,14 @@ def test_cursor_does_not_advance_when_duplicate_content_readback_differs(
     assert receipt["status"] == "group_history_inbox_readback_failed"
     assert receipt["cursor_state_mutated"] is False
     assert receipt["readback"]["verified"] is False  # type: ignore[index]
+    if stored_route == "requirements-a":
+        digest = hashlib.sha256(b"om_edited").hexdigest()[:24]
+        assert receipt["readback"]["conflicting_message_ref"] == f"sha256:{digest}"
+    else:
+        assert "conflicting_message_ref" not in receipt["readback"]
+    assert json.loads(snapshot.read_text()) == original
+    public = json.dumps(receipt)
+    assert all(value not in public for value in ("om_edited", "old content", "new content"))
     assert not (project / ".loopx" / "inbox" / ".history").exists()
 
 

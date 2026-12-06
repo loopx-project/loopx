@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, normalize, resolve, relative, isAbsolute } from 'node:path';
-import type { AgentAdapter } from './adapters/types.js';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, normalize, resolve, relative, isAbsolute } from 'node:path';
+import type { AgentAdapter, ReadOnlySkillInfo } from './adapters/types.js';
 import { HttpError } from './errors.js';
 
 /**
@@ -26,13 +26,21 @@ export interface SkillLocationInfo {
 
 /** One skill as it stands in one place, on this machine. */
 export interface SkillInPlace {
-  /** The folder the skill sits in (a location), not the skill's own folder. */
+  /** The folder the skill sits in (a location), or the runtime's read-only path/source label. */
   path: string;
   mtime: string;
   sizeBytes: number;
   fileCount: number;
-  /** sha256 of all file contents, paths and executable bits, so two machines can tell whether they hold the same. */
+  /** sha256 of all file contents, paths and executable bits, so two machines can tell whether they hold the same. Empty for read-only inventory entries. */
   digest: string;
+  /** True when reported by a runtime's read-only inventory (cannot be deleted or exported as a hub-managed directory). */
+  readOnly?: boolean;
+  /** Per-location description reported by a read-only runtime inventory. */
+  description?: string;
+  scope?: string;
+  source?: string;
+  plugin?: string;
+  enabled?: boolean;
 }
 
 /** A skill, merged across the places it sits on this machine. */
@@ -49,6 +57,7 @@ export interface SkillSummary extends SkillInPlace {
 export interface SkillsListing {
   locations: SkillLocationInfo[];
   skills: SkillSummary[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillSummary {
@@ -219,16 +228,88 @@ interface LocationIndexEntry extends SkillLocationInfo {
   skills: Map<string, SkillInPlace>;
 }
 
+function compareSkillLocations(a: SkillInPlace, b: SkillInPlace): number {
+  const roDiff = Number(Boolean(a.readOnly)) - Number(Boolean(b.readOnly));
+  if (roDiff !== 0) return roDiff;
+  if (a.mtime !== b.mtime) return a.mtime < b.mtime ? 1 : -1;
+  return a.path.localeCompare(b.path);
+}
+
+/** Project one selected location onto SkillSummary without carrying stale optional metadata from another location. */
+function summarizeSkillLocation(
+  name: string,
+  description: string,
+  place: SkillInPlace,
+  locations: Array<SkillInPlace & { agents: string[] }>,
+  agents: string[],
+): SkillSummary {
+  const { path, mtime, sizeBytes, fileCount, digest, readOnly, scope, source, plugin, enabled } = place;
+  return {
+    name,
+    description,
+    path,
+    mtime,
+    sizeBytes,
+    fileCount,
+    digest,
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(plugin !== undefined ? { plugin } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    locations,
+    agents,
+  };
+}
+
+function readOnlySkillMtime(item: ReadOnlySkillInfo): string {
+  if (item.path && isAbsolute(item.path)) {
+    try {
+      return statSync(item.path).mtime.toISOString();
+    } catch {
+      // Fall back to runtime observation time when the reported path is virtual or unreadable.
+    }
+  }
+  return item.observedAt ?? new Date().toISOString();
+}
+
+function readOnlySkillLabel(item: ReadOnlySkillInfo): string {
+  if (item.path?.trim()) return isAbsolute(item.path.trim()) ? resolve(item.path.trim()) : item.path.trim();
+  const origin = item.source?.trim() || item.scope || 'runtime';
+  return item.plugin?.trim() ? `${origin}:${item.plugin.trim()}` : origin;
+}
+
+function matchWritableSkill(
+  item: ReadOnlySkillInfo,
+  locations: Map<string, LocationIndexEntry>,
+): { locationPath: string; skillName: string } | null {
+  if (!item.path || !isAbsolute(item.path)) return null;
+  const resolved = resolve(item.path);
+  let skillDir = resolved;
+  try {
+    const stat = statSync(resolved);
+    if (stat.isFile()) skillDir = dirname(resolved);
+  } catch {
+    if (basename(resolved).toLowerCase() === 'skill.md') skillDir = dirname(resolved);
+  }
+  const parent = dirname(skillDir);
+  const location = locations.get(parent);
+  if (!location) return null;
+  const folder = basename(skillDir);
+  if (location.skills.has(folder)) return { locationPath: parent, skillName: folder };
+  return null;
+}
+
 export class SkillsManager {
-  private cache: { at: number; value: SkillsListing } | null = null;
+  private readonly cache = new Map<string, { at: number; value: Promise<SkillsListing> }>();
 
-  constructor(private readonly adapters: Map<string, AgentAdapter>) {}
+  constructor(
+    private readonly adapters: Map<string, AgentAdapter>,
+    private readonly defaultCwd?: () => string | undefined,
+  ) {}
 
-  /** Every location and every skill on this machine. Skills an agent cannot see are still listed. */
-  listing(): SkillsListing {
-    // A short cache keeps several devices from re-reading and hashing the
-    // same folders within one breath. Anything that writes clears it.
-    if (this.cache && Date.now() - this.cache.at < 3_000) return this.cache.value;
+  /** Synchronous scan of writable filesystem skill folders (`adapter.skillDirs()`). */
+  private scanWritable(): { locations: Map<string, LocationIndexEntry>; skills: Map<string, SkillSummary> } {
     const locations = new Map<string, LocationIndexEntry>();
     for (const [id, adapter] of this.adapters) {
       for (const dir of adapter.skillDirs?.() ?? []) {
@@ -272,33 +353,126 @@ export class SkillsManager {
       for (const [name, place] of entry.skills) {
         let skill = skills.get(name);
         if (!skill) {
-          skill = { name, description: this.readMeta(join(entry.path, name)).description, ...place, locations: [], agents: [] };
+          skill = { name, description: '', ...place, locations: [], agents: [] };
           skills.set(name, skill);
         }
         skill.locations.push({ ...place, agents: [...entry.agents] });
         for (const id of entry.agents) if (!skill.agents.includes(id)) skill.agents.push(id);
       }
     }
-    // What the skill is here is its newest copy; the mismatch the page points at is older ones.
-    // The agents it reaches stay the union: a newer copy in one folder does not unsee the others.
-    for (const skill of skills.values()) {
-      skill.locations.sort((a, b) => (a.mtime < b.mtime ? 1 : -1));
-      const { agents: _reachedThrough, ...newest } = skill.locations[0];
-      Object.assign(skill, newest);
-      skill.description = this.readMeta(join(skill.path, skill.name)).description;
+    return { locations, skills };
+  }
+
+  /** Every location and every skill on this machine. Skills an agent cannot see are still listed. */
+  listing(cwd?: string): Promise<SkillsListing> {
+    const effectiveCwd = cwd ? resolve(cwd) : this.defaultCwd?.();
+    const cacheKey = effectiveCwd ?? '';
+    // A short cache keeps several devices from re-reading and hashing the
+    // same folders within one breath. Anything that writes clears it.
+    const now = Date.now();
+    for (const [key, entry] of this.cache) {
+      if (now - entry.at >= 3_000) this.cache.delete(key);
     }
-    const value: SkillsListing = {
-      locations: [...locations.values()].map(({ path, scope, agents }) => ({ path, scope, agents: [...agents] })),
-      skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)),
-    };
-    this.cache = { at: Date.now(), value };
+    const hit = this.cache.get(cacheKey);
+    if (hit) return hit.value;
+    const value = this.computeListing(effectiveCwd).catch((err) => {
+      if (this.cache.get(cacheKey)?.value === value) this.cache.delete(cacheKey);
+      throw err;
+    });
+    this.cache.set(cacheKey, { at: now, value });
     return value;
   }
 
+  private async computeListing(cwd?: string): Promise<SkillsListing> {
+    const { locations, skills } = this.scanWritable();
+
+    const readOnlyReaders: Array<[string, NonNullable<AgentAdapter['listSkills']>]> = [];
+    for (const [id, adapter] of this.adapters) {
+      if (typeof adapter.listSkills === 'function') readOnlyReaders.push([id, adapter.listSkills.bind(adapter)]);
+    }
+    const inventories = await Promise.all(
+      readOnlyReaders.map(async ([id, read]) => {
+        try {
+          return { id, inventory: await read(cwd) };
+        } catch (error) {
+          return { id, error: error instanceof Error ? error.message : String(error) };
+        }
+      }),
+    );
+
+    const issues: NonNullable<SkillsListing['issues']> = [];
+    for (const { id, inventory, error } of inventories) {
+      if (error !== undefined) issues.push({ agent: id, error });
+      if (!inventory) continue;
+      if (inventory.partial) issues.push({ agent: id, partial: true });
+      for (const item of inventory.items) {
+        const matched = matchWritableSkill(item, locations);
+        if (matched) {
+          const existing = skills.get(matched.skillName);
+          if (existing) {
+            if (!existing.agents.includes(id)) existing.agents.push(id);
+            const loc = existing.locations.find((l) => !l.readOnly && l.path === matched.locationPath);
+            if (loc && !loc.agents.includes(id)) loc.agents.push(id);
+            continue;
+          }
+        }
+        const place: SkillInPlace & { agents: string[] } = {
+          path: readOnlySkillLabel(item),
+          mtime: readOnlySkillMtime(item),
+          sizeBytes: 0,
+          fileCount: 0,
+          digest: '',
+          readOnly: true,
+          description: item.description,
+          ...(item.scope ? { scope: item.scope } : {}),
+          ...(item.source ? { source: item.source } : {}),
+          ...(item.plugin ? { plugin: item.plugin } : {}),
+          ...(item.enabled !== undefined ? { enabled: item.enabled } : {}),
+          agents: [id],
+        };
+        let skill = skills.get(item.name);
+        if (!skill) {
+          const { agents: _agents, ...summaryPlace } = place;
+          skill = { name: item.name, ...summaryPlace, description: item.description, locations: [place], agents: [id] };
+          skills.set(item.name, skill);
+        } else {
+          const existingPlace = skill.locations.find((l) => l.readOnly && l.path === place.path);
+          if (existingPlace) {
+            if (!existingPlace.agents.includes(id)) existingPlace.agents.push(id);
+            if (!existingPlace.description && item.description) existingPlace.description = item.description;
+          } else {
+            skill.locations.push(place);
+          }
+          if (!skill.agents.includes(id)) skill.agents.push(id);
+        }
+      }
+    }
+
+    // What the skill is here is its newest writable copy (else newest read-only entry); the mismatch
+    // the page points at is older writable copies. The agents it reaches stay the union.
+    const summaries: SkillSummary[] = [];
+    for (const skill of skills.values()) {
+      skill.locations.sort(compareSkillLocations);
+      const primary = skill.locations[0];
+      const description = primary.readOnly
+        ? (primary.description ?? '')
+        : this.readMeta(join(primary.path, skill.name)).description;
+      summaries.push(summarizeSkillLocation(skill.name, description, primary, skill.locations, skill.agents));
+    }
+    return {
+      locations: [...locations.values()].map(({ path, scope, agents }) => ({ path, scope, agents: [...agents] })),
+      skills: summaries.sort((a, b) => a.name.localeCompare(b.name)),
+      ...(issues.length ? { issues } : {}),
+    };
+  }
+
   /** The SKILL.md of one skill, for reading on the page. */
-  detail(name: string, path?: string | null): SkillDetail {
-    const skill = this.find(name, path);
-    // `find` narrowed the skill to the copy asked about (`path`), so that is the one to read.
+  async detail(name: string, path?: string | null, cwd?: string): Promise<SkillDetail> {
+    const skill = await this.findListed(name, path, cwd);
+    if (skill.readOnly) {
+      return { ...skill, skillMd: this.readReadOnlyDoc(skill.path, skill.description) };
+    }
+    // `findListed` narrowed the skill to the copy asked about (`path`), so that is the one to read.
     return { ...skill, skillMd: this.readMeta(join(skill.path, skill.name), MAX_SKILL_MD).text };
   }
 
@@ -308,7 +482,7 @@ export class SkillsManager {
    * reaches another's.
    */
   payload(name: string, path?: string | null): SkillPayload {
-    const skill = this.find(name, path);
+    const skill = this.findWritable(name, path);
     const root = join(skill.path, skill.name);
     const files = walkSkill(root, MAX_FILES + 1, true);
     const total = files.reduce((t, f) => t + f.size, 0);
@@ -355,19 +529,19 @@ export class SkillsManager {
       const target = join(dir.path, source.name);
       out.push(this.writeSkill(agent, target, source, overwrite));
     }
-    this.cache = null;
+    this.cache.clear();
     return out;
   }
 
   /** Takes a skill out of one folder. The folder itself, and everything else in it, stays. */
   remove(name: string, path: string | null): void {
     if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new HttpError(400, '不是技能名');
-    const entry = this.listing().locations.find((l) => l.path === resolve(path ?? ''));
+    const entry = this.scanWritable().locations.get(resolve(path ?? ''));
     if (!entry) throw new HttpError(404, '这个目录不在管理范围内');
     const dir = join(entry.path, name);
     if (!existsSync(join(dir, 'SKILL.md'))) throw new HttpError(404, `这里没有技能 ${name}`);
     rmSync(dir, { recursive: true, force: true });
-    this.cache = null;
+    this.cache.clear();
   }
 
   private writeSkill(agent: string, target: string, source: SkillPayload, overwrite: boolean): SkillInstallOutcome {
@@ -406,18 +580,97 @@ export class SkillsManager {
     }
   }
 
-  private find(name: string, path?: string | null): SkillSummary {
+  private findWritable(name: string, path?: string | null): SkillSummary {
     if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw new HttpError(400, '不是技能名');
-    const skill = this.listing().skills.find((s) => s.name === name);
+    const { skills } = this.scanWritable();
+    const skill = skills.get(name);
     if (!skill) throw new HttpError(404, `没有技能 ${name}`);
+    skill.locations.sort(compareSkillLocations);
+    const primary = skill.locations[0];
+    const primarySummary = summarizeSkillLocation(
+      skill.name,
+      this.readMeta(join(primary.path, skill.name)).description,
+      primary,
+      skill.locations,
+      skill.agents,
+    );
     if (path) {
       const wanted = resolve(path);
       const place = skill.locations.find((l) => resolve(l.path) === wanted);
       if (!place) throw new HttpError(404, `${name} 不在 ${path}`);
-      // The named copy is the one asked about; the summary keeps every place it sits.
-      return { ...skill, ...place };
+      return summarizeSkillLocation(
+        skill.name,
+        this.readMeta(join(place.path, skill.name)).description,
+        place,
+        skill.locations,
+        place.agents,
+      );
+    }
+    return primarySummary;
+  }
+
+  private async findListed(name: string, path?: string | null, cwd?: string): Promise<SkillSummary> {
+    if (typeof name !== 'string' || !name.trim()) throw new HttpError(400, '不是技能名');
+    const skill = (await this.listing(cwd)).skills.find((s) => s.name === name);
+    if (!skill) {
+      if (!SKILL_NAME.test(name)) throw new HttpError(400, '不是技能名');
+      throw new HttpError(404, `没有技能 ${name}`);
+    }
+    if (path) {
+      const wanted = isAbsolute(path) ? resolve(path) : path;
+      const place = skill.locations.find((l) => l.path === path || (isAbsolute(l.path) && resolve(l.path) === wanted));
+      if (!place) throw new HttpError(404, `${name} 不在 ${path}`);
+      const description = place.readOnly
+        ? (place.description ?? '')
+        : this.readMeta(join(place.path, skill.name)).description;
+      return summarizeSkillLocation(skill.name, description, place, skill.locations, place.agents);
     }
     return skill;
+  }
+
+  /** Read up to `maxBytes` of a regular non-symlink file without buffering the whole file in memory. */
+  private readBoundedRegularFile(filePath: string, maxBytes: number): string | null {
+    const lstat = lstatSync(filePath);
+    if (!lstat.isFile()) return null;
+    const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const length = Math.min(Math.max(stat.size, 0), maxBytes);
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const read = readSync(fd, buf, offset, length - offset, offset);
+        if (read <= 0) break;
+        offset += read;
+      }
+      return buf.subarray(0, offset).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** Read a read-only skill's markdown if its runtime reported a real regular file or skill dir; fall back to description. */
+  private readReadOnlyDoc(locationPath: string, fallback: string): string {
+    if (!isAbsolute(locationPath)) return fallback;
+    try {
+      const lstat = lstatSync(locationPath);
+      if (lstat.isSymbolicLink()) return fallback;
+      if (lstat.isFile()) return this.readBoundedRegularFile(locationPath, MAX_SKILL_MD) ?? fallback;
+      if (lstat.isDirectory()) {
+        const md = join(locationPath, 'SKILL.md');
+        const mdLstat = lstatSync(md);
+        if (!mdLstat.isFile()) return fallback;
+        const rootReal = realpathSync(locationPath);
+        const mdReal = realpathSync(md);
+        const inside = relative(rootReal, mdReal);
+        if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return fallback;
+        return this.readBoundedRegularFile(md, MAX_SKILL_MD) ?? fallback;
+      }
+    } catch {
+      // Unreadable, non-regular, or virtual path: return the runtime's reported description cleanly.
+    }
+    return fallback;
   }
 
   /** The frontmatter of one copy, read where it stands. */

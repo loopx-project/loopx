@@ -20,6 +20,41 @@ const waitIdle = async id => {
   throw new Error('thread did not finish');
 };
 
+test('marking a team member done shows the completion badge in the sidebar', async () => {
+  const title = 'Review the release documentation before publishing';
+  const root = await post('/api/threads', { agent: 'pi', cwd: daemon.workdir, title });
+  await post(`/api/threads/${root.id}/coordination`, {});
+  const directive = Buffer.from(JSON.stringify({
+    args: ['spawn', '--agent', 'claude', '--name', '文档审查', '--message-file', '-', '--request-id', 'member-done'],
+    text: '检查接口与异常处理 LOOCHAT_REPORT',
+  })).toString('base64');
+  await post(`/api/threads/${root.id}/turns`, { text: `LOOCHAT_COMMAND:${directive}` });
+  await waitIdle(root.id);
+  const team = await (await api(daemon, `/api/threads/${root.id}/coordination`)).json();
+  const member = team.members.find(item => item.name === '文档审查');
+  assert.ok(member);
+  await waitIdle(member.id);
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const page = await context.newPage();
+    await openUi(page, daemon);
+    const group = page.locator('.sidebar .team-group', { has: page.getByText(title, { exact: true }) });
+    await group.waitFor();
+    const toggle = group.locator('.handover-toggle');
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    const row = group.locator('.handover-member', { hasText: '文档审查' });
+    await row.waitFor();
+    assert.equal(await row.locator('.fork-done-mark').count(), 0);
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '看板状态' }).click();
+    await page.getByRole('menuitemradio', { name: '已完成', exact: true }).click();
+    await row.getByRole('img', { name: '已完成', exact: true }).waitFor();
+    const readback = await (await api(daemon, `/api/threads/${member.id}`)).json();
+    assert.ok(readback.doneAt);
+  } finally { await context.close(); }
+});
+
 for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) {
   test(`collaboration picker, output and draft preservation: ${phone ? 'phone' : 'desktop'} ${colorScheme}`, async () => {
     const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: phone, hasTouch: phone, colorScheme });
@@ -47,7 +82,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       assert.equal(await page.locator('.coord-row').count(), 0);
       const choiceRow = list.getByRole('menuitem', { name: /claude/i }).first();
       assert.ok(await choiceRow.locator('svg').count());
-      const shots = process.env.LOOCHAT_E2E_SHOTS_DIR ?? '/tmp/loochat-coordination-shots'; mkdirSync(shots, { recursive: true });
+      const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR ?? '/tmp/loochat-coordination-shots'; mkdirSync(shots, { recursive: true });
       await page.screenshot({ path: `${shots}/${phone ? 'phone' : 'desktop'}-${colorScheme}-menu.png` });
       await choiceRow.click();
       assert.equal(await box.inputValue(), 'Keep this draft while choosing a collaborator');
@@ -267,16 +302,13 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
       assert.equal(await direct.inputValue(), '');
       await panel.getByRole('button', { name: '关闭智能体面板' }).click();
       await page.getByLabel('这个对话的更多操作').click();
-      await page.getByRole('menuitem', { name: '分叉与交接', exact: true }).click();
-      await page.getByRole('menuitem', { name: '交接', exact: true }).click();
-      const handover = page.getByRole('dialog', { name: '交接', exact: true });
-      const takeTeam = handover.getByRole('checkbox', { name: /协作成员随交接带走/ });
-      assert.equal(await takeTeam.isChecked(), true);
-      await takeTeam.uncheck();
-      const handoverRequest = page.waitForRequest(req => req.url().endsWith(`/threads/${root.id}/handover-thread`) && req.method() === 'POST');
-      await handover.getByRole('button', { name: '新建接手对话', exact: true }).click();
-      assert.equal((await handoverRequest).postDataJSON().takeTeam, false);
-      await handover.waitFor({ state: 'detached' });
+      await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+      const handoff = page.locator('.fork-subchat-dialog');
+      await handoff.waitFor();
+      const handoffRequest = page.waitForRequest(req => req.url().endsWith(`/threads/${root.id}/fork`) && req.method() === 'POST');
+      await handoff.getByRole('button', { name: '接力继续', exact: true }).click();
+      assert.equal((await handoffRequest).postDataJSON().forkKind, 'handoff');
+      await handoff.waitFor({ state: 'detached' });
       assert.equal((await (await api(daemon, `/api/threads/${root.id}/coordination`)).json()).rootId, root.id);
       assert.deepEqual(errors, []);
     } finally { await context.close(); }

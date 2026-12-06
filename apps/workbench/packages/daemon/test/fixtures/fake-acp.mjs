@@ -46,10 +46,11 @@ const HIST_MESSAGE_IDS = ['m1a', 'm1b', 'm2'];
 
 const rl = createInterface({ input: process.stdin });
 const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
-const sessionId = process.env.FAKE_ACP_SESSION ?? 'acp-session-1';
+let sessionId = process.env.FAKE_ACP_SESSION ?? 'acp-session-1';
 let pendingPrompt = null; // { id, cancelled }
 let backgroundWork; // the timer of work the agent started on its own
 let nextAgentRequestId = 1000;
+let promptCount = 0;
 const awaitingInput = new Map();
 let currentMode = 'default';
 let currentModel = dsh ? '["deepseek-official","deepseek-v4-pro"]' : 'default';
@@ -151,7 +152,7 @@ const lifecyclePermission = (promptId, scenario) => {
     jsonrpc: '2.0', id, method: 'session/request_permission',
     params: {
       sessionId,
-      toolCall: { toolCallId: `lifecycle-${scenario}`, title: 'Run lifecycle probe', kind: 'execute', rawInput: { command: 'APPROVAL_LIFECYCLE_SECRET' } },
+      toolCall: { toolCallId: `lifecycle-${scenario}-${promptId}`, title: 'Run lifecycle probe', kind: 'execute', rawInput: { command: 'APPROVAL_LIFECYCLE_SECRET' } },
       options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }],
     },
   });
@@ -178,6 +179,8 @@ rl.on('line', (line) => {
     if (permission === undefined) return;
     awaitingPermission.delete(msg.id);
     const outcome = msg.result?.outcome;
+    if (permission.finishTool) update({sessionUpdate:'tool_call_update', toolCallId:permission.finishTool,
+      status:outcome?.optionId === 'allow-once' ? 'completed' : 'failed'});
     if (permission.scenario) {
       // Record the native reply without sending updates that would start background work.
       if (process.env.FAKE_ACP_PERMISSION_LOG) appendFileSync(process.env.FAKE_ACP_PERMISSION_LOG, JSON.stringify({ scenario: permission.scenario, outcome }) + '\n');
@@ -238,6 +241,7 @@ rl.on('line', (line) => {
       if (msg.params.sessionId === 'not-resumable') {
         return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `session is not resumable: ${msg.params.sessionId}` } });
       }
+      sessionId = msg.params.sessionId;
       if (process.env.FAKE_ACP_RESUME_LOG) appendFileSync(process.env.FAKE_ACP_RESUME_LOG, msg.params.sessionId + '\n');
       return out({ jsonrpc: '2.0', id: msg.id, result: { configOptions: sessionInfo().configOptions } });
     case 'session/list': {
@@ -266,6 +270,7 @@ rl.on('line', (line) => {
       }
     case 'session/load': {
       if (dsh) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'not found' } });
+      sessionId = msg.params.sessionId;
       // Tests read this file to see which account resumed which session.
       if (process.env.FAKE_ACP_LOAD_LOG) appendFileSync(process.env.FAKE_ACP_LOAD_LOG, `${process.env.CLAUDE_CONFIG_DIR ?? ''}\t${msg.params.sessionId}\n`);
       const replay = (u) => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: u } });
@@ -346,12 +351,17 @@ rl.on('line', (line) => {
       out({ jsonrpc: '2.0', id: msg.id, result: {} }); return;
     }
     case 'session/prompt': {
+      const promptNumber = ++promptCount;
+      const callId = label => promptNumber === 1 ? label : `${label}-${promptNumber}`;
       if (process.env.FAKE_ACP_HOLD_PROMPT === '1') return;
       recordSession(dsh ? 'dsh' : traex ? 'traex' : 'claude', msg.params.sessionId);
       const blocks = msg.params.prompt;
       let text = blocks.filter((p) => p.type === 'text').map((p) => p.text).join('');
-      // Fixture commands belong to the current ask, not the interrupted request in its envelope.
-      if (text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
+      // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
+      if (text.includes('[LoopX interrupted-turn context]\n') || text.includes('[Loochat interrupted-turn context]\n')) text = text.split('\nCurrent user message:\n').at(-1);
+      const askBody = text
+        .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
+        .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
       const lifecycle = text.match(/approval lifecycle (after-cancel|error|end|exit)/)?.[1];
       if (lifecycle) {
         if (lifecycle === 'after-cancel') {
@@ -390,10 +400,10 @@ rl.on('line', (line) => {
       if (text.includes('background later')) {
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
         backgroundWork = setTimeout(() => {
-          update({ sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'Read task output', kind: 'execute', status: 'pending', rawInput: { command: 'cat out' } });
+          update({ sessionUpdate: 'tool_call', toolCallId: callId('bg1'), title: 'Read task output', kind: 'execute', status: 'pending', rawInput: { command: 'cat out' } });
           if (text.includes('hold')) return;
           backgroundWork = setTimeout(() => {
-            update({ sessionUpdate: 'tool_call_update', toolCallId: 'bg1', status: 'completed', rawOutput: 'done' });
+            update({ sessionUpdate: 'tool_call_update', toolCallId: callId('bg1'), status: 'completed', rawOutput: 'done' });
             update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'background done' } });
             update({ sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: 0.01, currency: 'USD' } });
           }, 150);
@@ -427,7 +437,7 @@ rl.on('line', (line) => {
         awaitingInput.set(id, { prompt: msg.id, kind: planCommand === 'plan-approval' ? 'plan' : 'question' });
         if (planCommand === 'plan-approval') {
           const options = ['exit-plan-default', 'exit-plan-accept-edits', 'exit-plan-bypass'].map(optionId => ({ optionId, name: optionId, kind: 'allow_once' }));
-          out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId, options, toolCall: { toolCallId: 'plan', title: 'ExitPlanMode', rawInput: { plan: '## 实施计划\n\n1. 阅读代码\n2. 完成验证' } } } });
+          out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId, options, toolCall: { toolCallId: callId('plan'), title: 'ExitPlanMode', rawInput: { plan: '## 实施计划\n\n1. 阅读代码\n2. 完成验证' } } } });
         } else out({ jsonrpc: '2.0', id, method: 'elicitation/create', params: { sessionId, mode: 'form', toolCallId: 'ask', message: '优先支持哪一端？', requestedSchema: { type: 'object', properties: { question_0: { type: 'string', oneOf: [{ const: '桌面和手机', title: '桌面和手机' }, { const: '先做桌面', title: '先做桌面' }] }, question_0_custom: { type: 'string', title: '补充回答' } } } } });
         return;
       }
@@ -460,13 +470,13 @@ rl.on('line', (line) => {
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
       if (/^\/compact(?:\s|$)/.test(text)) {
-        update({ sessionUpdate: 'tool_call', toolCallId: 'manual-native', title: 'Compact conversation', status: 'in_progress', _meta: { claudeCode: { toolName: 'compact' } } });
+        update({ sessionUpdate: 'tool_call', toolCallId: callId('manual-native'), title: 'Compact conversation', status: 'in_progress', _meta: { claudeCode: { toolName: 'compact' } } });
         pendingPrompt = msg;
         setTimeout(() => {
           if (pendingPrompt !== msg) return;
           pendingPrompt = null;
           if (process.env.FAKE_COMPACT_FAIL) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'compaction failed' } });
-          update({ sessionUpdate: 'tool_call_update', toolCallId: 'manual-native', status: 'completed', _meta: { claudeCode: { toolName: 'compact' } } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: callId('manual-native'), status: 'completed', _meta: { claudeCode: { toolName: 'compact' } } });
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '上下文压缩完成。' } });
           out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
         }, Number(process.env.FAKE_COMPACT_DELAY ?? 20));
@@ -477,7 +487,7 @@ rl.on('line', (line) => {
         const status = text.includes('fail') ? 'failed' : text.includes('cancel') ? 'cancelled' : 'completed';
         const compact = (status, first) => update(native
           ? { sessionUpdate: 'compaction_update', compactionId: 'auto-1', status }
-          : { sessionUpdate: first ? 'tool_call' : 'tool_call_update', toolCallId: 'auto-1', title: 'Compact conversation', status, _meta: { claudeCode: { toolName: 'compact' } }, rawOutput: { trigger: 'automatic' } });
+          : { sessionUpdate: first ? 'tool_call' : 'tool_call_update', toolCallId: callId('auto-1'), title: 'Compact conversation', status, _meta: { claudeCode: { toolName: 'compact' } }, rawOutput: { trigger: 'automatic' } });
         compact('in_progress', true); compact(status, false);
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '继续处理。' } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
@@ -485,7 +495,7 @@ rl.on('line', (line) => {
       // With the board's consent a turn is asked for a `[进度]` line; "report 待验收 …" writes one.
       const progress = /^report (进行中|待验收|需要你)\s*(.*)/.exec(text.split('\n')[0]);
       if (progress) {
-        const asked = text.includes('<loochat-progress>');
+        const asked = text.includes('<loopx-context kind="progress">') || text.includes('<loochat-progress>');
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: asked ? `已处理。\n\n[进度] ${progress[1]}：${progress[2]}` : '已处理。' } });
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
         return;
@@ -504,13 +514,43 @@ rl.on('line', (line) => {
         return;
       }
       if (text.split('\n')[0] === 'borrow-image') {
-        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOCHAT_BIN_DIR, 'loochat'), ...args], {
+        const cli = (...args) => JSON.parse(execFileSync(process.execPath, [join(process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR, 'loopx-context'), ...args], {
           input: JSON.stringify({ prompt: 'a paper fox' }), encoding: 'utf8',
         }));
         const tool = cli('tools', 'search', '生图')[0];
         const job = cli('tools', 'run', tool.id, '--input-file', '-', '--request-id', 'fixture-image');
         const result = cli('jobs', 'wait', job.id, '--timeout', '15');
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(result) } });
+        out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
+      }
+      const mainDispatchMatch = /(?:^|\n)model-dispatch\s+([^\s]+)\s+([^|]+)\|([^\n]+)/.exec(text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, ''));
+      if (mainDispatchMatch) {
+        const [, targetAgent, rawTitle, rawObjective] = mainDispatchMatch;
+        const binDir = process.env.LOOPX_WORKBENCH_BIN_DIR ?? process.env.LOOCHAT_BIN_DIR;
+        const cliArgs = [
+          join(binDir || '', 'loopx-context'),
+          'main-dispatch',
+          '--agent', targetAgent.trim(),
+          '--title', rawTitle.trim(),
+          '--message', rawObjective.trim(),
+          '--permission', rawObjective.includes('approve') ? 'ask' : 'auto_edit',
+        ];
+        try {
+          const rawOut = execFileSync(process.execPath, cliArgs, { encoding: 'utf8' });
+          const parsed = JSON.parse(rawOut);
+          const taskId = parsed?.result?.task?.id ?? '';
+          const childThreadId = parsed?.result?.threadId ?? '';
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `dispatched:${taskId}:${childThreadId}` },
+          });
+        } catch (err) {
+          const msgText = (err && (err.stderr || err.message)) ? String(err.stderr || err.message).trim() : 'dispatch_failed';
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `dispatch_error:${msgText}` },
+          });
+        }
         out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }); return;
       }
 
@@ -522,14 +562,14 @@ rl.on('line', (line) => {
         });
       }
       if (text.includes('edit file')) {
-        update({ sessionUpdate: 'tool_call', toolCallId: 'e1', title: 'Preparing file…', kind: 'edit', status: 'pending', rawInput: {} });
+        update({ sessionUpdate: 'tool_call', toolCallId: callId('e1'), title: 'Preparing file…', kind: 'edit', status: 'pending', rawInput: {} });
         update({
           sessionUpdate: 'tool_call_update',
-          toolCallId: 'e1',
+          toolCallId: callId('e1'),
           title: `Edit ${process.cwd()}/src/app.ts`,
           content: [{ type: 'diff', path: `${process.cwd()}/src/app.ts`, oldText: 'const a = 1;\nconst b = 2;', newText: 'const a = 1;\nconst b = 3;\nconst c = 4;' }],
         });
-        update({ sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: 'completed', rawOutput: 'ok' });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: callId('e1'), status: 'completed', rawOutput: 'ok' });
       }
       if (text.includes('make outputs')) {
         mkdirSync(join(process.cwd(), 'out'), { recursive: true });
@@ -539,7 +579,7 @@ rl.on('line', (line) => {
         ];
         for (const [index, file] of files.entries()) {
           writeFileSync(join(process.cwd(), file.path), file.newText);
-          const toolCallId = `output-${index}`;
+          const toolCallId = callId(`output-${index}`);
           update({ sessionUpdate: 'tool_call', toolCallId, title: `Create ${file.path}`, kind: 'edit', status: 'pending' });
           update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'diff', ...file, oldText: null }] });
         }
@@ -548,9 +588,9 @@ rl.on('line', (line) => {
       if (text.includes('streamed command')) {
         // Like Claude's bridge: the call surfaces while its input still streams, as "Terminal" with
         // no input, and only a later update names the command.
-        update({ sessionUpdate: 'tool_call', toolCallId: 's1', title: 'Terminal', kind: 'execute', status: 'pending', rawInput: {} });
-        update({ sessionUpdate: 'tool_call_update', toolCallId: 's1', title: 'npm test -- --grep upload', kind: 'execute', rawInput: { command: 'npm test -- --grep upload', description: 'Run the upload tests' }, content: [{ type: 'content', content: { type: 'text', text: 'Run the upload tests' } }] });
-        update({ sessionUpdate: 'tool_call_update', toolCallId: 's1', status: 'completed', rawOutput: '2 passing' });
+        update({ sessionUpdate: 'tool_call', toolCallId: callId('s1'), title: 'Terminal', kind: 'execute', status: 'pending', rawInput: {} });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: callId('s1'), title: 'npm test -- --grep upload', kind: 'execute', rawInput: { command: 'npm test -- --grep upload', description: 'Run the upload tests' }, content: [{ type: 'content', content: { type: 'text', text: 'Run the upload tests' } }] });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: callId('s1'), status: 'completed', rawOutput: '2 passing' });
       }
       if (text.includes('plan')) {
         update({
@@ -567,16 +607,26 @@ rl.on('line', (line) => {
         update({ sessionUpdate: 'usage_update', used: 52000, size: 200000, ...(!dsh ? { cost: { amount: 0.42, currency: 'USD' } } : {}) });
       }
       update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } });
-      update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Run ls', kind: 'execute', status: 'pending', rawInput: { command: 'ls' } });
-      update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed', rawOutput: 'a.txt' });
-      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `echo:${process.env.FAKE_ACP_VISIBLE_ECHO === '1' ? text.split(/\n\n<loochat-/)[0] : text}` } });
+      update({ sessionUpdate: 'tool_call', toolCallId: callId('t1'), title: 'Run ls', kind: 'execute', status: 'pending', rawInput: { command: 'ls' } });
+      if (!dsh || !text.includes('approve')) update({ sessionUpdate: 'tool_call_update', toolCallId: callId('t1'), status: 'completed', rawOutput: 'a.txt' });
+      let visibleReplyText = text;
+      if (process.env.FAKE_ACP_VISIBLE_ECHO === '1') {
+        const stripped = text.replace(/<loopx-context kind="loop">[\s\S]*?<\/loopx-context>\s*|<loochat-loopx>[\s\S]*?<\/loochat-loopx>\s*/g, '').split(/\n\n<(?:loopx-context|loochat-)/)[0].trim();
+        const delegatedObjective = stripped.includes('Acceptance criteria (done_when)') || stripped.includes('<steward_report') || stripped.startsWith('[Read-only task]')
+          ? /(?:^|\n)Task:\s*[^\n]+\n([^\n]+)/.exec(stripped)?.[1]?.trim()
+          : null;
+        visibleReplyText = delegatedObjective ? `已完成：${delegatedObjective}` : `echo:${stripped}`;
+      } else {
+        visibleReplyText = `echo:${text}`;
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: visibleReplyText } });
       if (text.includes('model?')) {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `model:${currentModel};mode:${currentMode};effort:${currentEffort}` } });
         return out({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
       }
       if (text.includes('approve') && (dsh || (currentMode !== 'bypassPermissions' && currentMode !== 'bypass_permissions'))) {
         const reqId = nextAgentRequestId++;
-        awaitingPermission.set(reqId, { promptId: msg.id });
+        awaitingPermission.set(reqId, { promptId: msg.id, finishTool: dsh ? callId('t1') : undefined });
         pendingPrompt = { id: msg.id };
         // dsh offers one-shot choices and its toolCall names only the call id: the approval card
         // then has to borrow what the tool's own update showed.
@@ -586,11 +636,11 @@ rl.on('line', (line) => {
           method: 'session/request_permission',
           params: {
             sessionId,
-            toolCall: dsh ? { toolCallId: 't1' }
+            toolCall: dsh ? { toolCallId: callId('t1') }
               // "approve install": a shell command; "approve lockfile": an edit that names its file.
-              : text.includes('approve install') ? { toolCallId: 't2', title: 'npm install lodash', kind: 'execute', rawInput: { command: 'npm install lodash\n--save' } }
-              : text.includes('approve lockfile') ? { toolCallId: 't2', title: 'Edit package-lock.json', kind: 'edit', rawInput: { file_path: `${process.cwd()}/package-lock.json` } }
-              : { toolCallId: 't2', title: 'Edit file', kind: 'edit' },
+              : text.includes('approve install') ? { toolCallId: callId('t2'), title: 'npm install lodash', kind: 'execute', rawInput: { command: 'npm install lodash\n--save' } }
+              : text.includes('approve lockfile') ? { toolCallId: callId('t2'), title: 'Edit package-lock.json', kind: 'edit', rawInput: { file_path: `${process.cwd()}/package-lock.json` } }
+              : { toolCallId: callId('t2'), title: 'Edit file', kind: 'edit' },
             options: dsh
               ? [
                   { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
@@ -604,14 +654,14 @@ rl.on('line', (line) => {
         });
       }
       // A provider error that is not about quota; its request number differs on every attempt.
-      if (text.includes('flaky')) {
+      if (askBody.includes('flaky')) {
         return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: upstream connection reset (request ${Math.floor(Math.random() * 90000) + 10000})` } });
       }
       // FAKE_ACP_PLAN_LEFT stands for another account whose plan still has room.
-      if (text.includes('out of plan') && !process.env.FAKE_ACP_PLAN_LEFT) {
+      if (askBody.includes('out of plan') && !process.env.FAKE_ACP_PLAN_LEFT) {
         return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: "Internal error: You've hit your session limit · resets 10:10am (UTC)" } });
       }
-      if (text.includes('slow')) {
+      if (askBody.includes('slow')) {
         pendingPrompt = { id: msg.id };
         return;
       }

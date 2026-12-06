@@ -5,7 +5,10 @@ import shlex
 
 from .zcode_goal_mode import native_goal_activation
 from .agent_registry import normalize_registered_agents
-from .agy_goal_mode import (
+from .hosts.codex_capabilities import (
+    CODEX_APP_HOST_CAPABILITIES as CODEX_APP_HOST_CAPABILITIES,
+)
+from .hosts.agy import (
     AGY_ACCEPTED_INPUTS,
     ANTIGRAVITY_APP_AGENT_TYPE_CATALOG_ENTRY,
 )
@@ -18,7 +21,7 @@ from .hosts.skill_facade import (
     kiro_cli_activation,
     zcode_activation,
 )
-from .kiro_cli_goal_mode import KIRO_CLI_AGENT_TYPE_CATALOG_ENTRY
+from .hosts.kiro_cli import KIRO_CLI_AGENT_TYPE_CATALOG_ENTRY
 from .control_plane.todos.contract import (
     normalize_required_capabilities,
     normalize_todo_claimed_by,
@@ -293,7 +296,7 @@ AGENT_TYPE_CATALOG: dict[str, dict[str, Any]] = {
     "deepseek-harness": {
         "display_name": "DeepSeek Harness",
         "host_loop": "DeepSeek Harness headless/automation loop gated by LoopX quota",
-        "entry": "loopx turn run-once with loopx.dsh_goal_mode (python -m loopx.dsh_goal_mode; compat: scripts/dsh_turn_host_adapter.py)",
+        "entry": "loopx turn run-once with loopx.hosts.dsh (python -m loopx.hosts.dsh; compat: scripts/dsh_turn_host_adapter.py)",
         "accepted_inputs": [
             "deepseek-harness",
             "deepseek_harness",
@@ -1149,7 +1152,7 @@ def _deepseek_harness_activation(commands: dict[str, str]) -> dict[str, Any]:
         "host_surface": "deepseek_harness_automation_loop",
         "entry_command_hint": (
             "loopx turn run-once --host dsh "
-            "(compat: --host generic-cli with python -m loopx.dsh_goal_mode or "
+            "(compat: --host generic-cli with python -m loopx.hosts.dsh or "
             "scripts/dsh_turn_host_adapter.py)"
         ),
         "activation_method": "external_loop_driver",
@@ -1251,6 +1254,7 @@ def build_host_loop_activation_packet(
     available_capabilities: list[str] | None = None,
     fresh_agent_default: bool = False,
     thread_binding: dict[str, Any] | None = None,
+    resolve_local_executable: bool = False,
 ) -> dict[str, Any]:
     canonical = normalize_agent_type(agent_type)
     identity = _identity_state(
@@ -1336,6 +1340,7 @@ def build_host_loop_activation_packet(
             agent_id=str(selected_agent_id) if selected_agent_id else None,
             runtime_root=runtime_root,
             registry=registry,
+            resolve_local_executable=resolve_local_executable,
         )
     elif canonical == "kiro-cli":
         surface = kiro_cli_activation(commands, cli_bin)

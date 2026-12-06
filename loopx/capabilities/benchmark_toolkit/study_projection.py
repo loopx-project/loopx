@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import statistics
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -18,22 +17,43 @@ from .experiment_board import (
     _optional_token,
     _reject_unknown_fields,
     _timestamp,
-    benchmark_experiment_board_row_key,
-    benchmark_run_status_is_terminal,
     build_benchmark_experiment_board,
     normalize_benchmark_experiment_board_row,
-    preview_benchmark_experiment_board_upsert,
 )
 from .experiment_identity import (
     ARM_ROLES,
     experiment_run_key,
     experiment_token_text as _token,
 )
-from .factorial_contrast import benchmark_metric_comparison_value
-from .four_arm_contract import BENCHMARK_FOUR_ARM_CONTRACT_SCHEMA_VERSION
-from .runtime_observation import (
-    BENCHMARK_RUNTIME_OBSERVATION_SCHEMA_VERSION,
-    build_benchmark_runtime_observation,
+from .study_effort import (
+    _metric_aggregate as _metric_aggregate,
+    _sorted_value_counts as _sorted_value_counts,
+    aggregate_selected_effort as _effort_aggregate,  # noqa: F401
+    aggregate_terminal_effort as aggregate_terminal_effort,
+    build_study_arm_details,
+    build_study_case_matrix,
+    build_study_contrast_summary,
+    select_score_countable_cells,
+)
+from .study_upload_validation import (
+    BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION as BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION,
+    _CONFIDENCE_LEVELS as _CONFIDENCE_LEVELS,
+    _EXPECTEDNESS as _EXPECTEDNESS,
+    _as_map_list as _as_map_list,
+    _bounded_text as _bounded_text,
+    _normalize_runtime_observation as _normalize_runtime_observation,
+    _require_bool_arg as _require_bool_arg,
+    _require_str_arg as _require_str_arg,
+    _same_board_row as _same_board_row,
+    _validate_four_arm_manifest_alignment as _validate_four_arm_manifest_alignment,
+    normalize_benchmark_case_insight_projection as normalize_benchmark_case_insight_projection,
+    validate_case_insight_attachment as validate_case_insight_attachment,
+    validate_study_arm_role as validate_study_arm_role,
+    validate_study_board_rows_against_manifest,
+    validate_study_insights_against_manifest,
+    validate_study_uploaded_manifests,
+    validate_upload_attachments as validate_upload_attachments,
+    validate_upload_supersession,
 )
 
 Payload = dict[str, object]
@@ -45,9 +65,6 @@ BENCHMARK_UPLOAD_READBACK_RECEIPT_SCHEMA_VERSION = (
     "benchmark_upload_readback_receipt_v0"
 )
 BENCHMARK_LOCAL_UPLOAD_RECORD_SCHEMA_VERSION = "benchmark_local_upload_record_v0"
-BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION = (
-    "benchmark_case_insight_projection_v0"
-)
 BENCHMARK_STUDY_DASHBOARD_SCHEMA_VERSION = "benchmark_study_dashboard_v0"
 
 _METRIC_ROLES = {"primary", "guardrail", "supporting"}
@@ -58,38 +75,14 @@ _RECORD_KINDS = {
     "runtime_observation",
     "behavior_finding",
 }
-_CONFIDENCE_LEVELS = {"low", "medium", "high"}
-_EXPECTEDNESS = {"expected", "unexpected", "mixed", "unknown"}
 
 
 def _as_map(value: object) -> Payload:
     return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
 
 
-def _as_map_list(value: object) -> list[Payload]:
-    return (
-        [_as_map(item) for item in value if isinstance(item, Mapping)]
-        if isinstance(value, list)
-        else []
-    )
-
-
 def _as_int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _sorted_value_counts(values: Iterable[str]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for value in values:
-        counts[value] = counts.get(value, 0) + 1
-    return dict(sorted(counts.items()))
-
-
-def _bounded_text(value: object, *, field: str, limit: int = 600) -> str:
-    text = str(value or "").strip()
-    if not text or len(text) > limit or "\x00" in text:
-        raise ValueError(f"{field} must be bounded non-empty text")
-    return text
 
 
 def _canonical_digest(payload: PayloadView) -> str:
@@ -367,113 +360,6 @@ def normalize_benchmark_study_manifest(
     }
 
 
-def normalize_benchmark_case_insight_projection(
-    payload: PayloadView,
-) -> Payload:
-    """Validate a redacted post-run insight; raw evidence has no schema slot."""
-
-    if not isinstance(payload, Mapping):
-        raise TypeError("benchmark case insight projection must be an object")
-    _reject_unknown_fields(
-        payload,
-        allowed={
-            "schema_version",
-            "benchmark_id",
-            "study_id",
-            "case_id",
-            "run_id",
-            "outcome_status",
-            "failure_class",
-            "causal_summary",
-            "expectedness",
-            "implication",
-            "next_probe",
-            "confidence",
-            "evidence_refs",
-            "privacy_classification",
-            "producer_redaction_attested",
-        },
-        field="case insight projection",
-    )
-    if payload.get("schema_version") != BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION:
-        raise ValueError("benchmark case insight projection schema mismatch")
-    if payload.get("privacy_classification") != "public_safe":
-        raise ValueError("case insight projection must be public_safe")
-    if payload.get("producer_redaction_attested") is not True:
-        raise ValueError(
-            "case insight projection requires producer redaction attestation"
-        )
-    expectedness = _token(payload.get("expectedness"), field="expectedness")
-    confidence = _token(payload.get("confidence"), field="confidence")
-    if expectedness not in _EXPECTEDNESS or confidence not in _CONFIDENCE_LEVELS:
-        raise ValueError("case insight expectedness or confidence is unsupported")
-    outcome_status = _token(payload.get("outcome_status"), field="outcome_status")
-    if not benchmark_run_status_is_terminal(outcome_status):
-        raise ValueError("case insight outcome_status must be terminal")
-    raw_refs = payload.get("evidence_refs", [])
-    if not isinstance(raw_refs, list) or len(raw_refs) > 16:
-        raise ValueError("evidence_refs must contain at most 16 handles")
-    evidence_refs = [_token(item, field="evidence_refs") for item in raw_refs]
-    return {
-        "schema_version": BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION,
-        "benchmark_id": _token(payload.get("benchmark_id"), field="benchmark_id"),
-        "study_id": _token(payload.get("study_id"), field="study_id"),
-        "case_id": _token(payload.get("case_id"), field="case_id"),
-        "run_id": _token(payload.get("run_id"), field="run_id"),
-        "outcome_status": outcome_status,
-        "failure_class": _token(payload.get("failure_class"), field="failure_class"),
-        "causal_summary": _bounded_text(
-            payload.get("causal_summary"), field="causal_summary"
-        ),
-        "expectedness": expectedness,
-        "implication": _bounded_text(payload.get("implication"), field="implication"),
-        "next_probe": _bounded_text(payload.get("next_probe"), field="next_probe"),
-        "confidence": confidence,
-        "evidence_refs": evidence_refs,
-        "privacy_classification": "public_safe",
-        "producer_redaction_attested": True,
-    }
-
-
-def _require_bool_arg(value: object, *, field: str) -> bool:
-    if not isinstance(value, bool):
-        raise TypeError(f"{field}_must_be_boolean")
-    return value
-
-
-def _require_str_arg(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"invalid_{field}")
-    return value
-
-
-def _normalize_runtime_observation(payload: PayloadView) -> Payload:
-    if payload.get("schema_version") != BENCHMARK_RUNTIME_OBSERVATION_SCHEMA_VERSION:
-        raise ValueError("benchmark runtime observation schema mismatch")
-    normalized = build_benchmark_runtime_observation(
-        admission_active=_require_bool_arg(
-            payload.get("admission_active"), field="admission_active"
-        ),
-        job_receipt_state=_require_str_arg(
-            payload.get("job_receipt_state"), field="job_receipt_state"
-        ),
-        runner_owner_state=_require_str_arg(
-            payload.get("runner_owner_state"), field="runner_owner_state"
-        ),
-        terminal_result_present=_require_bool_arg(
-            payload.get("terminal_result_present"), field="terminal_result_present"
-        ),
-        typed_fatal_runner_error=_require_bool_arg(
-            payload.get("typed_fatal_runner_error"), field="typed_fatal_runner_error"
-        ),
-    )
-    if dict(payload) != normalized:
-        raise ValueError(
-            "runtime observation must match the canonical public projection"
-        )
-    return dict(normalized)
-
-
 def _normalize_record_payload(record_kind: str, payload: object) -> Payload:
     if not isinstance(payload, Mapping):
         raise TypeError("upload payload must be an object")
@@ -646,122 +532,14 @@ def read_benchmark_local_upload_records(
     return records
 
 
-def _same_board_row(left: PayloadView, right: PayloadView) -> bool:
-    return benchmark_experiment_board_row_key(
-        left
-    ) == benchmark_experiment_board_row_key(right)
-
-
-def _validate_case_insight_attachment(
-    envelope: PayloadView, active_envelopes: Iterable[PayloadView]
-) -> None:
-    if envelope["record_kind"] != "case_insight_projection":
-        return
-    insight = _as_map(envelope["payload"])
-    board_rows = [
-        _as_map(candidate["payload"])
-        for candidate in active_envelopes
-        if candidate["record_kind"] == "experiment_board_row"
-        and experiment_run_key(_as_map(candidate["payload"]))
-        == experiment_run_key(insight)
-    ]
-    if len(board_rows) != 1:
-        raise ValueError(
-            "case-insight upload requires one active exact-run board record"
-        )
-    run = board_rows[0]
-    if not benchmark_run_status_is_terminal(run["status"]):
-        raise ValueError("case-insight upload requires a terminal run")
-    if run["status"] != insight["outcome_status"]:
-        raise ValueError("case insight outcome does not match its terminal run")
-    if _as_map(run.get("insight")).get("status") != "complete":
-        raise ValueError(
-            "case-insight upload requires complete post-run analysis status"
-        )
-
-
-def _validate_case_insight_attachments(
-    records: Iterable[PayloadView],
-) -> None:
-    active_envelopes = _active_envelopes(records)
-    for envelope in active_envelopes:
-        _validate_case_insight_attachment(envelope, active_envelopes)
-
-
 def _validate_supersession(
     envelope: PayloadView, records: Sequence[PayloadView]
 ) -> None:
-    envelopes = [_as_map(row.get("envelope")) for row in records]
-    by_id = {str(item["record_id"]): item for item in envelopes}
-    supersedes = envelope.get("supersedes_record_id")
-    prior = by_id.get(str(supersedes)) if isinstance(supersedes, str) and supersedes else None
-    if envelope["record_kind"] == "study_manifest" and any(
-        item["record_kind"] == "study_manifest"
-        and item["benchmark_id"] == envelope["benchmark_id"]
-        and item["study_id"] == envelope["study_id"]
-        and item["record_id"] != envelope["record_id"]
-        for item in envelopes
-    ):
-        raise ValueError(
-            "study manifest comparison intent is immutable; use a new study_id"
-        )
-    if supersedes and prior is None:
-        raise ValueError("superseded upload record does not exist")
-    if supersedes == envelope["record_id"]:
-        raise ValueError("an upload record cannot supersede itself")
-    superseded_ids = {
-        item["supersedes_record_id"]
-        for item in envelopes
-        if item.get("supersedes_record_id")
-    }
-    if supersedes in superseded_ids:
-        raise ValueError("upload must supersede the current active record")
-    envelope_payload = _as_map(envelope["payload"])
-    if prior is not None:
-        for field in ("producer_id", "benchmark_id", "study_id", "record_kind"):
-            if prior[field] != envelope[field]:
-                raise ValueError("supersession identity does not match prior record")
-        old_payload = _as_map(prior["payload"])
-        if envelope["record_kind"] == "experiment_board_row":
-            if not _same_board_row(old_payload, envelope_payload):
-                raise ValueError("board-row supersession must preserve run identity")
-            preview_benchmark_experiment_board_upsert([old_payload], envelope_payload)
-        elif envelope["record_kind"] == "case_insight_projection":
-            for field in ("case_id", "run_id"):
-                if old_payload[field] != envelope_payload[field]:
-                    raise ValueError(
-                        "case-insight supersession must preserve case and run identity"
-                    )
-        elif envelope["record_kind"] == "behavior_finding":
-            if old_payload["finding_id"] != envelope_payload["finding_id"]:
-                raise ValueError("finding supersession must preserve finding identity")
-
-    if envelope["record_kind"] == "behavior_finding":
-        related = [
-            item
-            for item in _active_envelopes(records)
-            if item["record_kind"] == "behavior_finding"
-            and item["benchmark_id"] == envelope["benchmark_id"]
-            and item["study_id"] == envelope["study_id"]
-            and _as_map(item["payload"]).get("finding_id")
-            == envelope_payload.get("finding_id")
-        ]
-        if related and supersedes not in {item["record_id"] for item in related}:
-            raise ValueError("changed finding upload requires explicit supersession")
-
-    if envelope["record_kind"] == "experiment_board_row":
-        related = [
-            item
-            for item in envelopes
-            if item["record_kind"] == "experiment_board_row"
-            and _same_board_row(_as_map(item["payload"]), envelope_payload)
-            and item["record_id"] != envelope["record_id"]
-        ]
-        if related and not supersedes:
-            raise ValueError("changed board-row upload requires explicit supersession")
-        if related and supersedes not in {item["record_id"] for item in related}:
-            raise ValueError("board-row upload must supersede its current run record")
-    _validate_case_insight_attachments([*records, {"envelope": envelope}])
+    validate_upload_supersession(
+        envelope,
+        records,
+        active_envelopes_fn=_active_envelopes,
+    )
 
 
 def _receipt(
@@ -919,97 +697,6 @@ def _active_envelopes(records: Iterable[PayloadView]) -> list[Payload]:
     ]
 
 
-def _validate_four_arm_manifest_alignment(
-    study: PayloadView, four_arm_contract: PayloadView
-) -> None:
-    """Prevent a valid four-arm contract from being attached to another design."""
-
-    if (
-        four_arm_contract.get("schema_version")
-        != BENCHMARK_FOUR_ARM_CONTRACT_SCHEMA_VERSION
-    ):
-        raise ValueError("four-arm contract schema mismatch")
-    raw_arms = four_arm_contract.get("arms")
-    if not isinstance(raw_arms, list):
-        raise TypeError("four-arm contract arms must be a list")
-    study_arms = {
-        str(arm["arm_id"]): str(arm["arm_role"])
-        for arm in _as_map_list(study.get("arms"))
-    }
-    contract_arms = {
-        str(arm.get("arm_id") or ""): str(arm.get("arm_role") or "")
-        for arm in raw_arms
-        if isinstance(arm, Mapping)
-    }
-    if contract_arms != study_arms:
-        raise ValueError("four-arm contract arms do not match the study manifest")
-
-
-def _metric_aggregate(
-    rows: Sequence[PayloadView], metric_name: str
-) -> Payload:
-    metrics = [
-        _as_map(row_metrics[metric_name])
-        for row in rows
-        if metric_name in (row_metrics := _as_map(row.get("metrics")))
-    ]
-    values = [
-        float(metric_value)
-        for metric in metrics
-        if isinstance(metric_value := metric.get("value"), (int, float))
-        and not isinstance(metric_value, bool)
-    ]
-    totals = [metric.get("total") for metric in metrics]
-    result: Payload = {
-        "case_denominator": len(metrics),
-        "value_sum": sum(values),
-        "value_mean": statistics.fmean(values) if values else None,
-        "value_median": statistics.median(values) if values else None,
-        "value_min": min(values) if values else None,
-        "value_max": max(values) if values else None,
-    }
-    typed_totals = [
-        float(total)
-        for total in totals
-        if isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0
-    ]
-    if metrics and len(typed_totals) == len(totals):
-        rates = [value / total for value, total in zip(values, typed_totals)]
-        total_sum = sum(typed_totals)
-        result.update(
-            {
-                "case_macro_rate": statistics.fmean(rates),
-                "suite_micro_rate": sum(values) / total_sum,
-                "suite_micro_numerator": sum(values),
-                "suite_micro_denominator": total_sum,
-            }
-        )
-    return result
-
-
-def _effort_aggregate(rows: Sequence[PayloadView]) -> Payload:
-    output: Payload = {}
-    for field in (
-        "duration_ms",
-        "agent_steps",
-        "goal_turns",
-        "token_count",
-        "estimated_cost_usd",
-    ):
-        values = [
-            float(val)
-            for row in rows
-            if isinstance(val := _as_map(row.get("effort")).get(field), (int, float))
-            and not isinstance(val, bool)
-        ]
-        output[field] = {
-            "denominator": len(values),
-            "mean": statistics.fmean(values) if values else None,
-            "median": statistics.median(values) if values else None,
-        }
-    return output
-
-
 def build_benchmark_study_dashboard(
     manifest: PayloadView,
     records: Iterable[PayloadView],
@@ -1027,17 +714,7 @@ def build_benchmark_study_dashboard(
         if envelope["benchmark_id"] == study["benchmark_id"]
         and envelope["study_id"] == study["study_id"]
     ]
-    uploaded_manifests = [
-        _as_map(envelope["payload"])
-        for envelope in envelopes
-        if envelope["record_kind"] == "study_manifest"
-    ]
-    if len(uploaded_manifests) > 1:
-        raise ValueError("study upload store has multiple active manifests")
-    if uploaded_manifests and uploaded_manifests[0] != study:
-        raise ValueError(
-            "study upload store manifest does not match dashboard manifest"
-        )
+    validate_study_uploaded_manifests(envelopes, study)
     board_envelopes = [
         envelope
         for envelope in envelopes
@@ -1072,42 +749,25 @@ def build_benchmark_study_dashboard(
         for metric in study_metrics
         if metric["role"] == "primary"
     )
-    for row in board_rows:
-        if row["case_id"] not in declared_cases or row["arm_id"] not in arms_by_id:
-            raise ValueError("board row is outside manifest coverage")
-        if row["primary_metric"] != primary_metric:
-            raise ValueError("board row primary metric does not match manifest")
-        row_metrics = _as_map(row["metrics"])
-        if set(row_metrics) - set(metric_by_name):
-            raise ValueError("board row includes a metric absent from manifest catalog")
-        for metric_name, raw_val in row_metrics.items():
-            value_map = _as_map(raw_val)
-            declared = metric_by_name[metric_name]
-            if value_map.get("higher_is_better") != declared["higher_is_better"]:
-                raise ValueError("board row metric direction does not match manifest")
-            if value_map.get("unit") != declared.get("unit"):
-                raise ValueError("board row metric unit does not match manifest")
-            if declared["binary"] and value_map.get("value") not in {0, 1}:
-                raise ValueError("binary benchmark metric must be 0 or 1")
-        if row["comparison_protocol_id"] != study["comparison_protocol_id"]:
-            raise ValueError("board row comparison protocol does not match manifest")
+    validate_study_board_rows_against_manifest(
+        board_rows,
+        study=study,
+        declared_cases=declared_cases,
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        primary_metric=primary_metric,
+    )
 
     insight_envelopes = [
         envelope
         for envelope in envelopes
         if envelope["record_kind"] == "case_insight_projection"
     ]
-    insights = {
-        experiment_run_key(_as_map(envelope["payload"])): _as_map(envelope["payload"])
-        for envelope in insight_envelopes
-    }
-    if len(insights) != len(insight_envelopes):
-        raise ValueError("study upload store has multiple active insights for one run")
-    for insight_envelope in insight_envelopes:
-        insight = _as_map(insight_envelope["payload"])
-        if insight["case_id"] not in declared_cases:
-            raise ValueError("case insight is outside manifest coverage")
-        _validate_case_insight_attachment(insight_envelope, envelopes)
+    insights = validate_study_insights_against_manifest(
+        insight_envelopes,
+        active_envelopes=envelopes,
+        declared_cases=declared_cases,
+    )
     runtime_observations = [
         _as_map(envelope["payload"])
         for envelope in envelopes
@@ -1123,190 +783,34 @@ def build_benchmark_study_dashboard(
     board_comparison_rows = _as_map_list(board.get("comparisons"))
     board_contrast_rows = _as_map_list(board.get("factorial_contrasts"))
 
-    cells: dict[tuple[str, str], list[Payload]] = {}
-    for row in board_run_rows:
-        cells.setdefault((str(row["case_id"]), str(row["arm_id"])), []).append(row)
-    selected: dict[tuple[str, str], Payload] = {}
-    ambiguous_cells = 0
-    for key, candidates in cells.items():
-        countable = [
-            row
-            for row in candidates
-            if _as_map(row.get("countability")).get("score_countable")
-        ]
-        if len(countable) == 1:
-            selected[key] = countable[0]
-        elif len(countable) > 1:
-            ambiguous_cells += 1
-
-    arm_details: list[Payload] = []
-    for arm_id, arm in arms_by_id.items():
-        arm_rows = [
-            row
-            for (_case_id, candidate_arm), row in selected.items()
-            if candidate_arm == arm_id
-        ]
-        all_arm_rows = [row for row in board_run_rows if row["arm_id"] == arm_id]
-        binary: Payload = {}
-        for metric_name, metric in metric_by_name.items():
-            if not metric["binary"]:
-                continue
-            values = [
-                float(val)
-                for row in arm_rows
-                if metric_name in (rm := _as_map(row.get("metrics")))
-                and isinstance(val := _as_map(rm[metric_name]).get("value"), (int, float))
-                and not isinstance(val, bool)
-            ]
-            successes = sum(value == 1 for value in values)
-            binary[metric_name] = {
-                "success_count": successes,
-                "case_denominator": len(values),
-                "success_rate": successes / len(values) if values else None,
-            }
-        arm_details.append(
-            {
-                **arm,
-                "protocol_counts": _sorted_value_counts(
-                    str(row["protocol_id"]) for row in all_arm_rows
-                ),
-                "runner_revision_counts": _sorted_value_counts(
-                    str(rev)
-                    for row in all_arm_rows
-                    if (rev := row.get("runner_revision"))
-                ),
-                "orchestrator_runtime_counts": _sorted_value_counts(
-                    json.dumps(rt, sort_keys=True)
-                    for row in all_arm_rows
-                    if (rt := row.get("orchestrator_runtime"))
-                ),
-                "intended_case_count": len(declared_cases),
-                "run_count": len(all_arm_rows),
-                "terminal_run_count": sum(
-                    row["status"] in {"completed", "runner_invalid", "cancelled"}
-                    for row in all_arm_rows
-                ),
-                "selected_score_countable_case_count": len(arm_rows),
-                "coverage_rate": len(arm_rows) / len(declared_cases),
-                "metrics": {
-                    metric_name: _metric_aggregate(arm_rows, metric_name)
-                    for metric_name in metric_by_name
-                },
-                "binary_outcomes": binary,
-                "effort": _effort_aggregate(arm_rows),
-                "failure_class_counts": _sorted_value_counts(
-                    str(fc)
-                    for row in arm_rows
-                    if (fc := _as_map(insights.get(experiment_run_key(row))).get("failure_class"))
-                ),
-            }
-        )
-
-    case_matrix: list[Payload] = []
-    complete_design_case_count = 0
-    for case_id in declared_case_ids:
-        arm_cells: list[Payload] = []
-        for arm_id in arms_by_id:
-            selected_row = selected.get((case_id, arm_id))
-            arm_cells.append(
-                {
-                    "arm_id": arm_id,
-                    "selected_run_id": selected_row["run_id"] if selected_row else None,
-                    "score_countable": selected_row is not None,
-                    "metrics": selected_row["metrics"] if selected_row else {},
-                    "effort": selected_row["effort"] if selected_row else {},
-                    "insight": insights.get(experiment_run_key(selected_row)) if selected_row else None,
-                }
-            )
-        complete = all(cell["score_countable"] for cell in arm_cells)
-        complete_design_case_count += int(complete)
-        case_matrix.append(
-            {
-                "case_id": case_id,
-                "complete_declared_design": complete,
-                "arms": arm_cells,
-            }
-        )
-
+    selected, ambiguous_cells = select_score_countable_cells(board_run_rows)
+    arm_details = build_study_arm_details(
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        declared_cases=declared_cases,
+        board_run_rows=board_run_rows,
+        selected=selected,
+        insights=insights,
+    )
     countable_comparisons = [
         comparison
         for comparison in board_comparison_rows
         if comparison["matched_pair_countable"]
     ]
-    comparisons_by_case: dict[str, list[Payload]] = {}
-    for comparison in countable_comparisons:
-        comparisons_by_case.setdefault(str(comparison["case_id"]), []).append(comparison)
-    for case in case_matrix:
-        eligible = comparisons_by_case.get(str(case["case_id"]), [])
-        ranked = [
-            comparison
-            for comparison in eligible
-            if benchmark_metric_comparison_value(
-                _as_map(_as_map(comparison.get("metric_deltas")).get(primary_metric))
-            )
-            is not None
-        ]
-        # A raw count and a rate have no meaningful shared magnitude ordering.
-        scales = {
-            "delta_rate" in _as_map(_as_map(item.get("metric_deltas")).get(primary_metric))
-            for item in ranked
-        }
-        if len(scales) > 1:
-            ranked = []
-        largest = max(
-            ranked,
-            key=lambda item: abs(
-                benchmark_metric_comparison_value(
-                    _as_map(_as_map(item.get("metric_deltas")).get(primary_metric))
-                )
-                or 0
-            ),
-            default=None,
-        )
-        case["eligible_comparisons"] = eligible
-        case["largest_eligible_primary_contrast"] = largest
-
-    contrast_summary: Payload = {}
-    for candidate_arm in arms_by_id:
-        items = [
-            comparison
-            for comparison in countable_comparisons
-            if comparison["candidate_arm_id"] == candidate_arm
-        ]
-        if not items:
-            continue
-        directions = {"improved": 0, "flat": 0, "regressed": 0}
-        binary_transitions = {
-            metric_name: {"0_to_1": 0, "1_to_0": 0, "same": 0}
-            for metric_name, metric in metric_by_name.items()
-            if metric["binary"]
-        }
-        for item in items:
-            deltas = _as_map(item.get("metric_deltas"))
-            direction = _as_map(deltas.get(primary_metric)).get("direction")
-            if isinstance(direction, str) and direction in directions:
-                directions[direction] += 1
-            for metric_name, transitions in binary_transitions.items():
-                binary_delta = deltas.get(metric_name)
-                if not isinstance(binary_delta, Mapping) or binary_delta.get(
-                    "comparison_unavailable_reason"
-                ):
-                    continue
-                before, after = (
-                    binary_delta.get("baseline_value"),
-                    binary_delta.get("candidate_value"),
-                )
-                if before == 0 and after == 1:
-                    transitions["0_to_1"] += 1
-                elif before == 1 and after == 0:
-                    transitions["1_to_0"] += 1
-                elif before == after:
-                    transitions["same"] += 1
-        contrast_summary[candidate_arm] = {
-            "matched_pair_denominator": len(items),
-            "primary_metric_directions": directions,
-            "binary_metric_transitions": binary_transitions,
-        }
+    case_matrix, complete_design_case_count = build_study_case_matrix(
+        declared_case_ids=declared_case_ids,
+        arms_by_id=arms_by_id,
+        selected=selected,
+        insights=insights,
+        countable_comparisons=countable_comparisons,
+        primary_metric=primary_metric,
+    )
+    contrast_summary = build_study_contrast_summary(
+        arms_by_id=arms_by_id,
+        metric_by_name=metric_by_name,
+        countable_comparisons=countable_comparisons,
+        primary_metric=primary_metric,
+    )
 
     intended_cells = len(declared_cases) * len(arms_by_id)
     selected_count = len(selected)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,11 +18,8 @@ def _print_payload(payload, _format, _renderer):
     _print_payload.payload = payload
 
 
-def test_discover_projects_connector_registry_as_inventory_only(
-    tmp_path: Path, monkeypatch
-) -> None:
-    registry_path = tmp_path / "connectors.json"
-    registry_path.write_text(
+def _write_connector_registry(registry_path):
+    return registry_path.write_text(
         json.dumps(
             {
                 "schema_version": "connector_registry_v1",
@@ -40,6 +38,13 @@ def test_discover_projects_connector_registry_as_inventory_only(
         ),
         encoding="utf-8",
     )
+
+
+def test_discover_projects_connector_registry_as_inventory_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    registry_path = tmp_path / "connectors.json"
+    _write_connector_registry(registry_path)
     captured = {}
 
     def fake_runtime(method, params):
@@ -83,49 +88,35 @@ def test_discover_projects_connector_registry_as_inventory_only(
     }
 
 
+def _research_providers():
+    return {
+        "providers": [
+            {
+                "provider_id": "host:external-research",
+                "provider_kind": "method",
+                "protocol": "external_evidence_research_v0",
+                "declared": True,
+                "installed": True,
+                "enabled": True,
+                "ready": True,
+                "unavailable_reason": None,
+            }
+        ]
+    }
+
+
 def test_plan_projects_registry_as_inventory_not_readiness(
     tmp_path: Path, monkeypatch
 ) -> None:
     provider_path = tmp_path / "providers.json"
     provider_path.write_text(
         json.dumps(
-            {
-                "providers": [
-                    {
-                        "provider_id": "host:external-research",
-                        "provider_kind": "method",
-                        "protocol": "external_evidence_research_v0",
-                        "declared": True,
-                        "installed": True,
-                        "enabled": True,
-                        "ready": True,
-                        "unavailable_reason": None,
-                    }
-                ]
-            }
+            _research_providers()
         ),
         encoding="utf-8",
     )
     registry_path = tmp_path / "connectors.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "schema_version": "connector_registry_v1",
-                "connectors": [
-                    {
-                        "id": "official-docs",
-                        "name": "Official docs",
-                        "layer": "L1",
-                        "kind": "documentation",
-                        "status": "supported",
-                        "value_tier": "P1",
-                    }
-                ],
-                "usage": {},
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_connector_registry(registry_path)
     captured = {}
 
     def fake_runtime(method, params):
@@ -256,20 +247,7 @@ def test_source_cli_reaches_typescript_owner(tmp_path: Path) -> None:
     provider_path = tmp_path / "providers.json"
     provider_path.write_text(
         json.dumps(
-            {
-                "providers": [
-                    {
-                        "provider_id": "host:external-research",
-                        "provider_kind": "method",
-                        "protocol": "external_evidence_research_v0",
-                        "declared": True,
-                        "installed": True,
-                        "enabled": True,
-                        "ready": True,
-                        "unavailable_reason": None,
-                    }
-                ]
-            }
+            _research_providers()
         ),
         encoding="utf-8",
     )
@@ -310,25 +288,7 @@ def test_source_cli_discovers_inventory_without_claiming_readiness(
     tmp_path: Path,
 ) -> None:
     registry_path = tmp_path / "connectors.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "schema_version": "connector_registry_v1",
-                "connectors": [
-                    {
-                        "id": "official-docs",
-                        "name": "Official docs",
-                        "layer": "L1",
-                        "kind": "documentation",
-                        "status": "supported",
-                        "value_tier": "P1",
-                    }
-                ],
-                "usage": {},
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_connector_registry(registry_path)
     result = subprocess.run(
         [
             sys.executable,
@@ -476,12 +436,7 @@ def test_source_cli_rejects_duplicate_admission_and_accepts_corrected_input(
         return str(path)
 
     try:
-        providers = save("providers.json", {"providers": [{
-            "provider_id": "host:external-research", "provider_kind": "method",
-            "protocol": "external_evidence_research_v0", "declared": True,
-            "installed": True, "enabled": True, "ready": True,
-            "unavailable_reason": None,
-        }]})
+        providers = save("providers.json", _research_providers())
         code, plan = run(
             "plan", "--objective", "Inspect public evidence", "--user-activity",
             "Choose a provider", "--decision", "Whether to adopt",
@@ -533,13 +488,15 @@ def test_source_cli_preserves_receipt_clocks_and_idempotent_ledger(
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project = tmp_path / "research"
     project.mkdir()
+    installed_python = os.environ.get("LOOPX_RESEARCH_TEST_PYTHON")
+    interpreter = [installed_python, "-I"] if installed_python else [sys.executable]
 
     def run(*args: str):
         result = subprocess.run(
-            [sys.executable, "-m", "loopx.entrypoint", "--runtime-root",
+            [*interpreter, "-m", "loopx.entrypoint", "--runtime-root",
              str(tmp_path / "runtime"), "--registry", str(tmp_path / "registry.json"),
              "--format", "json", *args],
-            cwd=Path(__file__).resolve().parents[2], capture_output=True,
+            cwd=tmp_path if installed_python else Path(__file__).resolve().parents[2], capture_output=True,
             text=True, encoding="utf-8", check=False, timeout=30,
         )
         return result.returncode, json.loads(result.stdout)
@@ -637,7 +594,14 @@ def test_source_cli_preserves_receipt_clocks_and_idempotent_ledger(
         assert direct_row["accessed_at"]
         assert "recorded_at" not in direct_row and "publication_date" not in direct_row
     finally:
-        restart_effect_runtime()
+        if installed_python:
+            subprocess.run(
+                [*interpreter, "-c", "from loopx.control_plane.effect_runtime import restart_effect_runtime;"
+                 "restart_effect_runtime(wait_for_exit=True)"],
+                cwd=tmp_path, check=True, timeout=30,
+            )
+        else:
+            restart_effect_runtime()
 
 
 def test_zero_flag_discover_and_plan_auto_detect_local_evidence_capabilities(

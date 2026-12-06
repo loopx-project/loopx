@@ -36,6 +36,7 @@ from .control_plane.status.monitor_display_projection import (
 )
 from .control_plane.status.registry_health_projection import (
     SOURCE_REGISTRY_SHADOW_FINDINGS,
+    collect_global_registry_health,
 )
 from .control_plane.status.run_projection import (
     AGENT_LANE_PROGRESS_SCOPE,
@@ -109,7 +110,7 @@ from .control_plane.work_items.attention_item import (
     attention_item as _attention_item_read_model,
 )
 from .control_plane.work_items.attention_queue import (
-    AttentionQueueContext,
+    AttentionQueueContext, AttentionQueueItem, AttentionQueueProjection,
     build_attention_queue as _build_attention_queue_read_model,
 )
 from .control_plane.work_items.autonomous_replan_ack import (
@@ -477,11 +478,11 @@ def autonomous_monitor_candidates(
 
 def build_attention_queue_projection(
     *,
-    items: list[dict[str, object]],
+    items: Sequence[AttentionQueueItem],
     goal_id_filter: str | None,
     autonomous_backlog_candidates: dict[str, object] | None,
     autonomous_monitor_candidates: dict[str, object] | None,
-) -> dict[str, object]:
+) -> AttentionQueueProjection:
     from .control_plane.status.attention_projection import (
         build_attention_queue_projection as _build_attention_queue_projection,
     )
@@ -805,23 +806,6 @@ def merge_global_registry_attention_findings(
     )
 
 
-def collect_global_registry_health(
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    current_registry: dict[str, object],
-) -> dict[str, object]:
-    from .control_plane.status.registry_health_projection import (
-        collect_global_registry_health as _collect_global_registry_health,
-    )
-
-    return _collect_global_registry_health(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        current_registry=current_registry,
-    )
-
-
 def is_status_neutral_run(run: dict[str, object]) -> bool:
     from .control_plane.status.run_projection import (
         is_status_neutral_run as _is_status_neutral_run,
@@ -1035,7 +1019,7 @@ def build_attention_queue(
     include_goal_channel_projection: bool = True,
     tolerate_malformed_settlement_history: bool = False,
     agent_lane_id: str | None = None,
-) -> dict[str, object]:
+) -> AttentionQueueProjection:
     def request_active_state_todo_fields(
         goal: dict[str, object],
         *,
@@ -1109,7 +1093,7 @@ def build_attention_queue(
         agent_lane_id=agent_lane_id,
     )
     if runtime_root is not None:
-        for item in queue.get("items") or []:
+        for item in (raw_items if isinstance((raw_items := queue.get("items")), list) else ()):
             if not isinstance(item, dict):
                 continue
             goal_id = str(item.get("goal_id") or "").strip()
@@ -1311,26 +1295,28 @@ def collect_status(
     activation_state_filter: str | None = None,
     agent_lane_id: str | None = None,
     allow_missing_registry: bool = False,
+    allow_unsealed_empty_status: bool = False,
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
+    include_global_member_ids: bool = False,
 ) -> dict[str, object]:
     with effect_runtime_request_scope():
         return _collect_status_read_model(
             registry_path=registry_path,
             allow_missing_registry=allow_missing_registry,
+            allow_unsealed_empty_status=allow_unsealed_empty_status,
             runtime_root_override=runtime_root_override,
             limit=limit,
             include_task_graph=include_task_graph,
             goal_id=goal_id,
             available_capabilities=available_capabilities,
             recent_run_limit=recent_run_limit,
-            include_goal_subagent_configuration=(
-                include_goal_subagent_configuration
-            ),
+            include_goal_subagent_configuration=include_goal_subagent_configuration,
             include_zcode_goal_eligibility=include_zcode_goal_eligibility,
             activation_state_filter=activation_state_filter,
             agent_lane_id=agent_lane_id,
             include_presentation_projections=include_presentation_projections,
+            include_global_member_ids=include_global_member_ids,
             context=build_status_collection_context(
                 tolerate_malformed_settlement_history=(
                     tolerate_malformed_settlement_history

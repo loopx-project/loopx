@@ -134,17 +134,20 @@ def test_goal_repository_fallback_resolves_each_worktree_once(workspaces, monkey
         selected_todo={"required_write_scopes": ["src/**"]}, current_path=nested,
     ) is None
     assert sum(args == ("rev-parse", "--show-toplevel") for _, args in calls) == 2
+    canonical_subdir = canonical / "ordinary-subdir"
+    canonical_subdir.mkdir()
     guard = owner.build_agent_workspace_guard(
         {"repo": str(canonical)}, {"agent_id": "peer", "registered_agents": ["lead", "peer"]},
         selected_todo={"action_kind": "validate", "required_write_scopes": ["src/**"]},
-        current_path=canonical,
+        current_path=canonical_subdir,
     )
     assert guard is not None and guard["current_workspace"] == "canonical_checkout"
 
 
-def test_foreign_worktree_explains_missing_cross_repository_binding(workspaces, tmp_path):
+@pytest.mark.parametrize("nested", [False, True])
+def test_foreign_worktree_explains_missing_cross_repository_binding(workspaces, tmp_path, nested):
     canonical, _, _ = workspaces
-    foreign = tmp_path / "foreign"
+    foreign = (canonical if nested else tmp_path) / "foreign"
     foreign.mkdir()
     git(foreign, "init", "-q")
     git(foreign, "remote", "add", "origin", "https://github.com/example/foreign.git")
@@ -198,13 +201,15 @@ def test_foreign_worktree_progressive_initial_read_surfaces_missing_binding_guid
     git(project, "remote", "add", "origin", "https://github.com/example/workspace.git")
     git(project, "commit", "-q", "--allow-empty", "-m", "Initial goal commit")
 
-    foreign = tmp_path / "foreign-repo"
-    foreign.mkdir()
-    git(foreign, "init", "-q")
-    git(foreign, "config", "user.name", "Git fact fixture")
-    git(foreign, "config", "user.email", "fixture@example.test")
-    git(foreign, "remote", "add", "origin", "https://github.com/example/foreign.git")
-    git(foreign, "commit", "-q", "--allow-empty", "-m", "Initial foreign commit")
+    foreign_repo = tmp_path / "foreign-repo"
+    foreign_repo.mkdir()
+    git(foreign_repo, "init", "-q")
+    git(foreign_repo, "config", "user.name", "Git fact fixture")
+    git(foreign_repo, "config", "user.email", "fixture@example.test")
+    git(foreign_repo, "remote", "add", "origin", "https://github.com/example/foreign.git")
+    git(foreign_repo, "commit", "-q", "--allow-empty", "-m", "Initial foreign commit")
+    foreign = project / "foreign-worktree"
+    git(foreign_repo, "worktree", "add", "-q", "--detach", str(foreign))
 
     runtime = tmp_path / "runtime"
     goal_id = "foreign-repo-hint-fixture"

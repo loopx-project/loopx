@@ -10,6 +10,7 @@ QUOTA_SHOULD_RUN_DETAIL_SECTIONS = (
     "agent-todos",
     "user-todos",
     "goal-boundary",
+    "goal_acceptance",
     "vision",
 )
 QUOTA_MONITOR_POLL_DETAIL_SECTIONS = ("decisions",)
@@ -246,7 +247,10 @@ def quota_detail_sections_from_args(args: argparse.Namespace) -> frozenset[str]:
         sections.add("scheduler")
     if "all" in sections:
         sections.update(
-            QUOTA_COMMAND_DETAIL_SECTIONS.get(args.quota_command, ())
+            QUOTA_COMMAND_DETAIL_SECTIONS.get(
+                "should-run" if args.quota_command == "context-project" else args.quota_command,
+                (),
+            )
         )
         sections.discard("all")
     return frozenset(sections)

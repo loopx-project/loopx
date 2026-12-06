@@ -1,9 +1,10 @@
+import { acceptRouterBatch } from './fixtures/router-signal-receiver.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { LarkChannel, calendarSignals, nextLarkRun, type LarkChannelSettings } from '../src/channels/lark.js';
+import { LarkChannel, calendarSignals, nextLarkRun, type LarkChannelSettings, type LarkSignal } from '../src/channels/lark.js';
 import { Store, type TodoThread } from '../src/store.js';
 import { DatabaseSync } from 'node:sqlite';
 import { HttpError } from '../src/errors.js';
@@ -29,10 +30,10 @@ function setup(initial: object = {}, missing = false) {
     return todo;
   };
   const sent: string[] = []; let clock = new Date('2026-11-01T02:00:00Z'); let failSend = false;
-  const personal = { directory: () => directory, manager: { startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { queued: true, id: 'queued' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string) => { if (failSend) throw new Error('failed'); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
+  const personal = { directory: () => directory, manager: { broadcastTodo() {}, startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { turnId: 'accepted' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string, keys: string[]) => { if (failSend) throw new Error('failed'); acceptRouterBatch(store, directory, keys); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
   const opts = { executable: missing ? join(directory, 'absent-cli') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data, FAKE_LARK_LOG: log }, now: () => clock };
   const channel = new LarkChannel(store, personal, opts);
-  return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loochat/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
+  return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loopx-workbench/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
 
 test('missing CLI and unavailable user login return actionable status', async () => {
@@ -134,7 +135,7 @@ test('scheduler waits at startup, observes working hours after sleep, single-fli
 
 test('calendar avoids past/free conflicts; malformed cursor stays visible', async () => {
   assert.deepEqual(calendarSignals([{ event_id: 'past', summary: '准备', start_time: '2026-10-31T02:00:00Z', end_time: '2026-10-31T03:00:00Z' }], new Date('2026-11-01T02:00:00Z')), []);
-  const h = setup(); try { await h.channel.run(); writeFileSync(join(h.directory, '.loochat/lark-cursors.json'), '{broken'); assert.equal((await h.channel.run()).lastError, 'lark_cursor_invalid'); assert.equal(h.sent.length, 1); } finally { await h.close(); }
+  const h = setup(); try { await h.channel.run(); writeFileSync(join(h.directory, '.loopx-workbench/lark-cursors.json'), '{broken'); assert.equal((await h.channel.run()).lastError, 'lark_cursor_invalid'); assert.equal(h.sent.length, 1); } finally { await h.close(); }
 });
 
 test('a different Lark identity gets independent cursors; disabling mid-read does not dispatch', async () => {
@@ -284,6 +285,33 @@ test('topic catch-up pages all replies from untracked senders and isolates broke
     assert.equal(h.deliveries.length, 2, 'rescanning an exhausted topic does not redeliver');
     assert.equal(h.store.listSignals({ matterId: 'active' }).length, 2);
     assert.deepEqual(h.store.getSignal('lark-message:om_second')?.disposition.threadIds, ['worker']);
+  } finally { await h.close(); }
+});
+
+test('a legacy cursor recovers only proven Router delivery and never wakes a newly subscribed Worker', async () => {
+  const h = setup(discussion('legacy', '请看这条消息'));
+  try {
+    h.channel.save(settings);
+    await h.channel.run();
+    const key = 'lark-message:legacy';
+    const missing = 'lark-message:no-receipt';
+    const cursor = h.cursor();
+    assert.ok(cursor.seen.includes(key));
+    cursor.seen.push(missing);
+    writeFileSync(join(h.directory, '.loopx-workbench/lark-cursors.json'), JSON.stringify(cursor));
+    h.config({ tasks: [], messages: [...discussion('legacy', '请看这条消息').messages, ...discussion('no-receipt').messages] });
+    h.store.db.prepare('DELETE FROM signals WHERE key = ?').run(key);
+    h.subscribe('later', topic, [h.worker('new-worker')]);
+    const originalNotices = h.sent.length;
+    assert.equal((await h.channel.run()).lastError, null);
+    for (const source of [key, missing]) {
+      const archived = h.store.getSignal(source)!;
+      assert.equal(await h.channel.receive([archived.payload as LarkSignal]), 0);
+    }
+    assert.equal(h.store.getSignal(key)?.disposition.outcome, 'router');
+    assert.equal(h.store.getSignal(missing)?.disposition.outcome, 'unconfirmed');
+    assert.equal(h.deliveries.length, 0);
+    assert.equal(h.sent.length, originalNotices);
   } finally { await h.close(); }
 });
 

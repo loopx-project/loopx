@@ -3,6 +3,7 @@ import {execFileSync} from "node:child_process";
 import {mkdtemp, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
+import {setTimeout as delay} from "node:timers/promises";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {outputDir, packaged, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
@@ -90,18 +91,27 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       const search = history.getByRole("searchbox", {name: "Search research records"});
       const results = history.locator(".research-record-search");
       const downloadButton = results.getByRole("button", {name: "Download matches (JSON)", exact: true});
+      // Chromium admits ten rapid downloads per frame in a one-second burst.
+      // Pace actual test inputs so recovery exercises the same document and
+      // every export still crosses the real browser download boundary.
+      const minimumDownloadIntervalMs = 110;
+      let lastDownloadAt = -Infinity;
+      const downloadAfter = async trigger => {
+        const remaining = Math.ceil(lastDownloadAt + minimumDownloadIntervalMs - performance.now());
+        if (remaining > 0) await delay(remaining);
+        const [file] = await Promise.all([page.waitForEvent("download"), trigger()]);
+        lastDownloadAt = performance.now();
+        return file;
+      };
       const download = async () => {
-        const received = page.waitForEvent("download");
-        await downloadButton.click();
-        const file = await received;
+        const file = await downloadAfter(() => downloadButton.click());
         assert.match(file.suggestedFilename(), /^report-research-synthetic-[a-z-]+-readback\.json$/);
         return JSON.parse(await readFile(await file.path(), "utf8"));
       };
       const report = async () => {
         await results.getByRole("combobox", {name: "Download format"}).selectOption("md");
-        const received = page.waitForEvent("download");
-        await results.getByRole("button", {name: "Download reading report", exact: true}).click();
-        const file = await received;
+        const button = results.getByRole("button", {name: "Download reading report", exact: true});
+        const file = await downloadAfter(() => button.click());
         assert.match(file.suggestedFilename(), /-readback\.md$/);
         const text = await readFile(await file.path(), "utf8");
         await results.getByRole("combobox", {name: "Download format"}).selectOption("json");
@@ -250,10 +260,40 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.match(await comparison.innerText(), /candidate:amber-v2/);
       assert.deepEqual(await comparison.locator(".explore-measurement-reading strong").allTextContents(), ["Not measured", "0"]);
       const versionSelect = comparison.getByRole("combobox", {name: "Compare with"});
+      const comparisonDownload = async (format = "json") => {
+        const button = comparison.getByRole("button", {name: format === "json" ? "Download comparison (JSON)" : "Download comparison report (Markdown)", exact: true});
+        const file = await downloadAfter(() => button.click());
+        assert.match(file.suggestedFilename(), /research-comparison-.*-readback\.(json|md)$/);
+        const text = await readFile(await file.path(), "utf8");
+        return format === "json" ? JSON.parse(text) : text;
+      };
+      const pair = await comparisonDownload();
+      assert.deepEqual(pair.selected_record, selected.records[0]);
+      assert.equal(pair.comparison_record.run_id, "run:new", "The comparison outside the search is exported");
+      assert.equal(pair.selected_record.measurements[0].value, null);
+      assert.equal(pair.comparison_record.measurements[0].value, 0);
+      assert.deepEqual(pair.coverage, {loaded_records: 79, exported_records: 2, history_complete: true, refresh_failed: false});
+      assert(pair.changed_fields.includes("measurements"));
       await versionSelect.selectOption({index: 1});
       await comparison.getByText("Unmeasured follow-up", {exact: true}).waitFor();
       assert.match(await comparison.innerText(), /candidate:amber-v3/);
       assert.doesNotMatch(await comparison.innerText(), /candidate:amber-v2/);
+      const alternate = await comparisonDownload();
+      assert.equal(alternate.comparison_record.run_id, "run:follow-up");
+      assert.deepEqual(alternate.selected_record, pair.selected_record);
+      const comparisonReport = await comparisonDownload("md");
+      assert.match(comparisonReport, /质量下降|original negative evidence/);
+      assert.match(comparisonReport, /candidate:amber-v3/);
+      assert.doesNotMatch(comparisonReport, /candidate:amber-v2/);
+      assert.match(comparisonReport, /not matched evaluations/);
+      await page.evaluate(() => {
+        const original = URL.createObjectURL;
+        URL.createObjectURL = () => {URL.createObjectURL = original; throw new Error("Synthetic comparison download interruption");};
+      });
+      await comparison.getByRole("button", {name: "Download comparison (JSON)", exact: true}).click();
+      await comparison.getByRole("alert").waitFor();
+      assert.deepEqual((await comparisonDownload()).comparison_record, alternate.comparison_record);
+      assert.equal(await comparison.getByRole("alert").count(), 0);
       await versionSelect.selectOption({index: 0});
       await comparison.getByText("Later observation", {exact: true}).waitFor();
       const includeUnchanged = comparison.getByRole("checkbox", {name: "Include unchanged fields"});
@@ -308,6 +348,12 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(await results.locator("li").count(), 1);
       const stale = await download();
       assert.equal(stale.coverage.refresh_failed, true);
+      await comparisonSummary.click();
+      const stalePair = await comparisonDownload();
+      assert.equal(stalePair.coverage.refresh_failed, true);
+      assert.deepEqual(stalePair.selected_record, pair.selected_record);
+      assert.match(await comparisonDownload("md"), /Failed; previously read records retained/);
+      await comparisonSummary.click();
       assert.deepEqual(stale.filters, selected.filters);
       assert.equal(await history.locator(".research-phase").count(), 3, "A failed refresh retains the last complete time range");
       assert.match(await report(), /Failed; previously read records retained/);
@@ -513,15 +559,13 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       await page.screenshot({path: resolve(outputDir, "research-record-sources-390.png"), animations: "disabled"});
       await results.getByRole("button", {name: "清除筛选"}).click();
       const chineseDownload = results.getByRole("button", {name: "下载匹配记录（JSON）", exact: true});
-      const received = page.waitForEvent("download");
       await chineseDownload.focus();
-      await page.keyboard.press("Enter");
-      assert.equal(JSON.parse(await readFile(await (await received).path(), "utf8")).records.length, 79);
+      const chineseFile = await downloadAfter(() => page.keyboard.press("Enter"));
+      assert.equal(JSON.parse(await readFile(await chineseFile.path(), "utf8")).records.length, 79);
       await results.getByRole("combobox", {name: "下载格式"}).selectOption("md");
-      const chineseReport = page.waitForEvent("download");
       await results.getByRole("button", {name: "下载阅读报告", exact: true}).focus();
-      await page.keyboard.press("Enter");
-      const reportText = await readFile(await (await chineseReport).path(), "utf8");
+      const chineseReport = await downloadAfter(() => page.keyboard.press("Enter"));
+      const reportText = await readFile(await chineseReport.path(), "utf8");
       assert.match(reportText, /^# 研究记录报告/);
       assert.match(reportText, /\*\*数值:\*\* 未知/);
       assert.match(reportText, /\*\*数值:\*\* 0/);

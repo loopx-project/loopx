@@ -46,10 +46,18 @@ impl WorkspaceHandoff {
         self.pending = true;
         self.last_attempt = None;
     }
+    #[cfg(test)]
     pub(crate) fn services_ready(&mut self) {
+        self.services_ready_at(None);
+    }
+    pub(crate) fn services_ready_at(&mut self, destination: Option<Url>) {
         // A normal launch consumes the saved selection once. Explicit runtime
         // repair still returns to the root; it must not replay an old selection.
-        let launch = self.launch_workspace_url.take();
+        // An explicit same-origin launch URL (e.g. authenticated Workbench
+        // access URL) takes precedence while rejecting foreign origins.
+        let launch = destination
+            .filter(|url| url.origin() == self.workspace_url.origin())
+            .or_else(|| self.launch_workspace_url.take());
         self.reconnect();
         self.last_workspace_url = launch;
     }
@@ -161,6 +169,28 @@ mod tests {
         h.reconnect();
         assert_eq!(h.destination(), &root);
         h.services_ready();
+        assert_eq!(h.destination(), &root);
+    }
+
+    #[test]
+    fn workbench_ready_hands_over_same_origin_access_url_and_rejects_foreign_origin() {
+        let root: Url = "http://127.0.0.1:8796/".parse().unwrap();
+        let access: Url = format!("http://127.0.0.1:8796/#{}={}", "token", "fixture")
+            .parse()
+            .unwrap();
+        let foreign: Url = format!("https://example.invalid/#{}={}", "token", "bad")
+            .parse()
+            .unwrap();
+        let mut h = WorkspaceHandoff::new(
+            "tauri://localhost/".parse().unwrap(),
+            root.clone(),
+            NavigationRetry::UntilNativeCommit,
+        );
+        h.services_ready_at(Some(foreign));
+        assert_eq!(h.destination(), &root);
+        h.services_ready_at(Some(access.clone()));
+        assert_eq!(h.destination(), &access);
+        h.page_reached(&root);
         assert_eq!(h.destination(), &root);
     }
     #[test]

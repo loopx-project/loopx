@@ -32,8 +32,21 @@ class QuotaCommandValidationError(ValueError):
     """Public-safe diagnostic for an invalid ``loopx quota`` invocation."""
 
 
+TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE = (
+    "Turn heartbeat receipt belongs to another settlement identity"
+)
+
+
 class HeartbeatReceiptIdentityConflictError(ValueError):
     """Public-safe diagnostic for a same-turn settlement identity conflict."""
+
+    code = "heartbeat_receipt_identity_conflict"
+
+
+class MalformedSettlementStateError(ValueError):
+    """Public-safe diagnostic for persisted settlement state rejected by TS readback."""
+
+    diagnostic_code = "malformed_settlement_state"
 
 
 class QuotaRunIndexConflict(ValueError):
@@ -247,7 +260,7 @@ def quota_error_code(exc: BaseException) -> str:
     if isinstance(exc, QuotaActionSelectionConflictError):
         return exc.error_code
     if isinstance(exc, HeartbeatReceiptIdentityConflictError):
-        return "heartbeat_receipt_identity_conflict"
+        return exc.code
     if isinstance(exc, QuotaRunIndexConflict):
         return exc.reason_code
     if isinstance(exc, PermissionError):

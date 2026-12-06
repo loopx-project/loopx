@@ -2,6 +2,7 @@
 import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
+import { goalOf } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
@@ -125,8 +126,248 @@ export function withExternalSessions(threads: Thread[], external: ExternalSessio
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 }
 
-/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation. */
-export const isLoopxRow = (thread: Thread): boolean => Boolean(thread.external ? thread.external.loopx : thread.loopxInfo);
+/** Whether a row (a thread, or a session not yet a thread) is a LoopX Goal conversation (main conversation). */
+export const isLoopxRow = (thread: Thread): boolean =>
+  Boolean(thread.external ? thread.external.loopx : (thread.loopxInfo || goalOf(thread)));
+
+export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
+
+export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter): Thread[] {
+  if (filter === 'main') return threads.filter(isLoopxRow);
+  if (filter === 'ordinary') return threads.filter((thread) => !isLoopxRow(thread));
+  return threads;
+}
+
+export interface SidebarStatusPartition {
+  need: Thread[];
+  working: Thread[];
+  rest: Thread[];
+}
+
+/** One project folder in the sidebar's workspace strip. */
+export interface WorkspaceChip {
+  /** The directory with symlinks resolved, as the filter stores it: the same folder reached by two spellings is one chip. */
+  key: string;
+  label: string;
+  /** A folder worth a place in the row; false for scratch, task worktrees and hidden or hash-named folders. */
+  primary: boolean;
+  /** Something under this folder waits for the person. */
+  waiting: boolean;
+  /** Something under this folder runs right now. */
+  running: boolean;
+  /** Sessions in the folder, newest first. */
+  count: number;
+  /** The newest session's time, for ordering. */
+  latest: string;
+}
+
+const HASH_FOLDER = /^[0-9a-f]{8,}$/i;
+const TEMP_FOLDER = /^(tmp|temp|workdir|\.tmp)$|^[^/]*-probe$|^\/tmp\b|^\/var\/tmp\b/i;
+const TASK_WORKTREE_FOLDER = /^task-todo_/i;
+
+/**
+ * Whether a folder is a real project or the kind of directory sessions accrue in by accident:
+ * hidden folders (settings folders especially, anywhere on the path), temp folders, per-task
+ * worktrees and hash-named folders. The person's own directory is a real project wherever it sits.
+ */
+export function isSecondaryWorkspace(cwd: string, personalDirectory?: string | null): boolean {
+  if (personalDirectory && cwd === personalDirectory) return false;
+  const segments = cwd.split('/').filter(Boolean);
+  const name = segments[segments.length - 1] ?? cwd;
+  if (HASH_FOLDER.test(name) || TASK_WORKTREE_FOLDER.test(name)) return true;
+  return segments.some((part) => part.startsWith('.') || TEMP_FOLDER.test(part));
+}
+
+/**
+ * The workspace strip's folders: one chip per project root among the active rows, real projects
+ * first. A folder with something waiting comes before one with something running, which comes
+ * before one with a conversation started here, which comes before one with the most or the
+ * newest sessions. Folders that are only noise keep their place at the end of that order.
+ */
+export function buildWorkspaceChips(
+  rows: Thread[],
+  opts: {
+    personalDirectory?: string | null;
+    label: (cwd: string) => string;
+    needsYouGoals?: ReadonlySet<string>;
+    members?: ReadonlyMap<string, Thread[]>;
+    forks?: ReadonlyMap<string, ForkSubchatItem[]>;
+  },
+): WorkspaceChip[] {
+  const fold = (cwd: string) => (cwd.replace(/\/+$/, '') || '/');
+  const stats = new Map<string, { count: number; latest: string; waiting: boolean; running: boolean; native: boolean; cwd: string }>();
+  for (const thread of rows) {
+    if (thread.doneAt || thread.scratch) continue;
+    const { cwd, real } = projectDir(thread);
+    if (!cwd) continue;
+    const key = fold(real || cwd);
+    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
+    const childList = opts.members?.get(thread.id) ?? [];
+    const forkList = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
+    const waiting = Boolean(
+      thread.waiting ||
+      (goalId && opts.needsYouGoals?.has(goalId)) ||
+      childList.some((c) => !c.doneAt && c.waiting) ||
+      forkList.some((f) => f.waiting),
+    );
+    const running = !waiting && Boolean(
+      thread.status === 'running' ||
+      childList.some((c) => !c.doneAt && c.status === 'running') ||
+      forkList.some((f) => f.status === 'running'),
+    );
+    const at = thread.updatedAt || thread.createdAt || '';
+    const prev = stats.get(key);
+    if (!prev) {
+      stats.set(key, { count: 1, latest: at, waiting, running, native: !thread.external, cwd: fold(cwd) });
+      continue;
+    }
+    if (at >= prev.latest) prev.cwd = fold(cwd);
+    prev.count += 1;
+    if (at > prev.latest) prev.latest = at;
+    prev.waiting ||= waiting;
+    prev.running ||= running;
+    prev.native ||= !thread.external;
+  }
+  const rank = (s: { waiting: boolean; running: boolean; native: boolean; count: number; latest: string }) =>
+    (s.waiting ? 3 : s.running ? 2 : s.native ? 1 : 0);
+  // Folders may share a name (~/code/loopx and ~/workspace/loopx): those walk up until their
+  // paths part, and say that differing step, so two chips never read the same.
+  const base = new Map([...stats.entries()].map(([key, s]) => [key, opts.label(s.cwd)]));
+  const byName = new Map<string, string[]>();
+  for (const [key, name] of base) byName.set(name, [...(byName.get(name) ?? []), key]);
+  const labelOf = (key: string) => {
+    const name = base.get(key)!;
+    if (key === opts.personalDirectory || (byName.get(name)?.length ?? 0) < 2) return name;
+    // Up to three steps above the folder, the shortest tail that tells the rivals apart (the
+    // same repository reached through two mounts); otherwise the bare name, with the full path
+    // on the chip's title for whoever needs it.
+    const segments = key.split('/').filter(Boolean);
+    const rivals = byName.get(name)!.filter((other) => other !== key);
+    for (const take of [1, 2, 3]) {
+      if (segments.length <= take) break;
+      const tail = segments.slice(-1 - take, -1);
+      if (rivals.every((other) => { const r = other.split('/').filter(Boolean); return r.slice(-1 - take, -1).join('/') !== tail.join('/'); })) {
+        return `${tail.join('/')}/${name}`;
+      }
+    }
+    return name;
+  };
+  return [...stats.entries()]
+    .map(([key, s]) => ({
+      key,
+      label: labelOf(key),
+      primary: !isSecondaryWorkspace(key, opts.personalDirectory),
+      waiting: s.waiting,
+      running: s.running,
+      count: s.count,
+      latest: s.latest,
+    }))
+    .sort((a, b) => {
+      if (a.primary !== b.primary) return a.primary ? -1 : 1;
+      const ra = rank(stats.get(a.key)!), rb = rank(stats.get(b.key)!);
+      if (ra !== rb) return rb - ra;
+      if (a.count !== b.count) return b.count - a.count;
+      return a.latest < b.latest ? 1 : a.latest > b.latest ? -1 : a.key.localeCompare(b.key);
+    });
+}
+
+/**
+ * Which chips the single row shows: "All" is always first (the caller draws it), then up to
+ * `slots` primary folders. A folder picked from the overflow menu that would not fit gets one
+ * of those places, so the current filter is always on screen; it goes to the front of the row.
+ */
+export function visibleWorkspaceChips(chips: WorkspaceChip[], activeKey: string | null, slots: number): WorkspaceChip[] {
+  const primaries = chips.filter((c) => c.primary);
+  const active = activeKey ? chips.find((c) => c.key === activeKey) ?? null : null;
+  const out: WorkspaceChip[] = [];
+  if (active && !primaries.slice(0, Math.max(slots, 0)).some((c) => c.key === active.key)) {
+    out.push(active);
+    primaries.splice(primaries.findIndex((c) => c.key === active.key), 1);
+  }
+  for (const chip of primaries) {
+    if (out.length >= slots) break;
+    out.push(chip);
+  }
+  return out;
+}
+
+/**
+ * Splits active (non-done) threads into real-data urgent status buckets ("needs you" / "in progress")
+ * and settled threads (which remain grouped under pins, sections, projects, scratch and done).
+ * Empty buckets are omitted by the sidebar renderer.
+ */
+export function partitionSidebarStatusGroups(
+  threads: Thread[],
+  opts: {
+    selectedId: string | null;
+    needsYouGoals?: ReadonlySet<string>;
+    dispatchedChildren?: ReadonlyMap<string, Thread[]>;
+    members?: ReadonlyMap<string, Thread[]>;
+    forks?: ReadonlyMap<string, ForkSubchatItem[]>;
+  },
+): SidebarStatusPartition {
+  const need: Thread[] = [];
+  const working: Thread[] = [];
+  const rest: Thread[] = [];
+  const latestAt = (thread: Thread) => {
+    let at = thread.updatedAt || thread.createdAt || '';
+    for (const item of opts.forks?.get(thread.id) ?? []) {
+      if (!item.thread.doneAt && item.thread.updatedAt > at) at = item.thread.updatedAt;
+    }
+    for (const child of opts.members?.get(thread.id) ?? []) {
+      if (!child.doneAt && child.updatedAt > at) at = child.updatedAt;
+    }
+    return at;
+  };
+
+  for (const thread of threads) {
+    if (thread.external) {
+      rest.push(thread);
+      continue;
+    }
+    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
+    const dispatched = opts.dispatchedChildren?.get(thread.id) ?? [];
+    const team = (opts.members?.get(thread.id) ?? []).filter((c) => !c.doneAt);
+    const activeForks = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
+    const forkWaiting = activeForks.some((f) => f.waiting || (f.status === 'error' && f.unread && f.id !== opts.selectedId));
+    const forkRunning = activeForks.some((f) => f.status === 'running');
+    const teamWaiting = team.some((c) => c.waiting);
+    const childWaiting = dispatched.some((c) => c.waiting) || teamWaiting || forkWaiting;
+    const childRunning = dispatched.some((c) => c.status === 'running') || team.some((c) => c.status === 'running') || forkRunning;
+
+    if (thread.doneAt) {
+      if (forkWaiting || teamWaiting) need.push(thread);
+      else if (forkRunning) working.push(thread);
+      else rest.push(thread);
+      continue;
+    }
+    const goalWaiting = Boolean(goalId && opts.needsYouGoals?.has(goalId));
+    const unreadError = thread.status === 'error' && thread.unread && thread.id !== opts.selectedId;
+
+    if (thread.waiting || childWaiting || goalWaiting || unreadError) {
+      need.push(thread);
+      continue;
+    }
+
+    if (thread.status === 'running' || childRunning) {
+      working.push(thread);
+      continue;
+    }
+
+    rest.push(thread);
+  }
+
+  const byRecentActivity = (a: Thread, b: Thread) => {
+    const ta = latestAt(a);
+    const tb = latestAt(b);
+    return tb > ta ? 1 : tb < ta ? -1 : 0;
+  };
+  need.sort(byRecentActivity);
+  working.sort(byRecentActivity);
+  rest.sort(byRecentActivity);
+
+  return { need, working, rest };
+}
 
 /** A thread appears exactly once: under "pinned" if pinned, else under its section if it has one,
  * else under its project (working directory). Threads keep the order they arrive in.
@@ -176,6 +417,58 @@ export function buildSidebar(threads: Thread[], sections: Section[], search: str
     done: done.sort((a, b) => (a.doneAt! < b.doneAt! ? 1 : -1)),
     count: visible.length,
   };
+}
+
+/** Where the currently viewed thread lives in the project/section sidebar so leaving activity view can reveal it. */
+export interface SidebarLocation {
+  /** Collapsible group key (`pinned`, `section:<id>`, `project:<key>`, `scratch`), or null when in `done`. */
+  groupKey: string | null;
+  /** Parent lead thread id when the viewed thread is a forked sub-conversation or team member nested under it. */
+  parallelParentId: string | null;
+  /** True when the viewed thread (or its parent lead) lives inside the floating "done" drawer. */
+  inDone: boolean;
+}
+
+export function locateThreadInSidebar(
+  model: SidebarModel,
+  selectedId: string | null,
+  members?: Map<string, Thread[]>,
+  forks?: Map<string, ForkSubchatItem[]>,
+  dispatched?: Map<string, Thread[]>,
+  urgent?: Pick<SidebarStatusPartition, 'need' | 'working'> | null,
+): SidebarLocation | null {
+  if (!selectedId) return null;
+  const matchIn = (list: Thread[]): { parallelParentId: string | null } | null => {
+    for (const thread of list) {
+      if (thread.id === selectedId) return { parallelParentId: null };
+      const inTeam = members?.get(thread.id)?.some((m) => m.id === selectedId) ?? false;
+      const inFork = forks?.get(thread.id)?.some((f) => f.thread.id === selectedId) ?? false;
+      const inDispatched = dispatched?.get(thread.id)?.some((d) => d.id === selectedId) ?? false;
+      if (inTeam || inFork || inDispatched) return { parallelParentId: thread.id };
+    }
+    return null;
+  };
+  if (urgent) {
+    const needHit = matchIn(urgent.need);
+    if (needHit) return { groupKey: 'status:need', ...needHit, inDone: false };
+    const workingHit = matchIn(urgent.working);
+    if (workingHit) return { groupKey: 'status:working', ...workingHit, inDone: false };
+  }
+  const pinned = matchIn(model.pinned);
+  if (pinned) return { groupKey: 'pinned', ...pinned, inDone: false };
+  for (const { section, threads } of model.sections) {
+    const found = matchIn(threads);
+    if (found) return { groupKey: `section:${section.id}`, ...found, inDone: false };
+  }
+  for (const project of model.projects) {
+    const found = matchIn(project.threads);
+    if (found) return { groupKey: `project:${project.key}`, ...found, inDone: false };
+  }
+  const scratch = matchIn(model.scratch);
+  if (scratch) return { groupKey: 'scratch', ...scratch, inDone: false };
+  const done = matchIn(model.done);
+  if (done) return { groupKey: null, ...done, inDone: true };
+  return null;
 }
 
 export interface ActivityModel {
@@ -236,37 +529,182 @@ export function boardStage(t: Pick<Thread, 'id' | 'waiting' | 'waitingReason' | 
 export const isWait = (a: Attention | null): boolean => a !== null && a.kind !== 'unread' && a.kind !== 'error';
 
 /** What a thread wants, most pressing first; null when it wants nothing. */
-function urgency(t: Thread, selectedId: string | null): number | null {
+export function threadUrgency(t: Thread, selectedId: string | null): number | null {
   const attention = threadAttention(t, selectedId);
   if (attention) return isWait(attention) ? 0 : 1;
   if (t.status === 'running') return 2;
   return null;
 }
 
+/** Nested children under top-level topics that bubble priority and activity time in activity/merged views. */
+export interface ActivityChildren {
+  forks?: Map<string, ForkSubchatItem[]>;
+  members?: Map<string, Thread[]>;
+}
+
+/** Active non-retired collaboration members grouped by their lead thread id. */
+export function teamMembersByRoot(threads: Thread[]): Map<string, Thread[]> {
+  const byLead = new Map<string, Thread[]>();
+  for (const t of threads) {
+    if (t.coordination && !t.coordination.retired && t.coordination.rootId !== t.id) {
+      byLead.set(t.coordination.rootId, [...(byLead.get(t.coordination.rootId) ?? []), t]);
+    }
+  }
+  return byLead;
+}
+
+/** Whether a fork branch should auto-open and peek in activity/merged views. */
+export function isHotFork(thread: Thread, selectedId: string | null): boolean {
+  if (thread.id === selectedId) return true;
+  if (thread.doneAt) return false;
+  return threadUrgency(thread, selectedId) !== null;
+}
+
+/** Whether a collaboration member should auto-open and peek in activity/merged views. */
+export function isHotTeamMember(thread: Thread, selectedId: string | null): boolean {
+  if (thread.id === selectedId) return true;
+  if (thread.doneAt) return false;
+  return isWait(threadAttention(thread, selectedId)) || thread.status === 'running';
+}
+
+/** Order branches for display: urgent first (waiting -> error/unread -> running), undone before done, newest first. */
+export function compareBranches(a: Thread, b: Thread, selectedId: string | null): number {
+  const ua = a.doneAt ? 99 : (threadUrgency(a, selectedId) ?? 99);
+  const ub = b.doneAt ? 99 : (threadUrgency(b, selectedId) ?? 99);
+  if (ua !== ub) return ua - ub;
+  const da = Number(Boolean(a.doneAt));
+  const db = Number(Boolean(b.doneAt));
+  if (da !== db) return da - db;
+  return b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
+}
+
+export interface BranchSlice {
+  forks: ForkSubchatItem[];
+  team: Thread[];
+  hiddenCount: number;
+}
+
+/**
+ * In activity/merged views, an auto-opened topic drawer shows only the branches that need attention,
+ * are running, or are currently open, folding quiet history behind a single "expand N more" row.
+ */
+export function sliceParallelBranches(
+  forks: ForkSubchatItem[],
+  team: Thread[],
+  selectedId: string | null,
+  peek: boolean,
+): BranchSlice {
+  const sortedForks = [...forks].sort((a, b) => compareBranches(a.thread, b.thread, selectedId));
+  const sortedTeam = [...team].sort((a, b) => compareBranches(a, b, selectedId));
+  if (!peek) return { forks: sortedForks, team: sortedTeam, hiddenCount: 0 };
+  const hotForks = sortedForks.filter((f) => isHotFork(f.thread, selectedId));
+  const hotTeam = sortedTeam.filter((m) => isHotTeamMember(m, selectedId));
+  const total = sortedForks.length + sortedTeam.length;
+  const hot = hotForks.length + hotTeam.length;
+  if (hot > 0 && hot < total) {
+    return { forks: hotForks, team: hotTeam, hiddenCount: total - hot };
+  }
+  return { forks: sortedForks, team: sortedTeam, hiddenCount: 0 };
+}
+
+/** Count threads needing user attention across top-level rows, nested forks, and waiting team members. */
+export function sidebarAttentionCount(
+  threads: Thread[],
+  selectedId: string | null,
+  children?: ActivityChildren,
+): number {
+  const ids = new Set<string>();
+  for (const t of threads) {
+    if (!t.doneAt && threadAttention(t, selectedId) !== null) ids.add(t.id);
+    const { forks, waitingMembers } = bubblingChildren(t.id, selectedId, children);
+    for (const f of forks) {
+      if (threadAttention(f, selectedId) !== null) ids.add(f.id);
+    }
+    for (const m of waitingMembers) {
+      ids.add(m.id);
+    }
+  }
+  return ids.size;
+}
+
+/**
+ * Non-done children that count toward a parent topic's priority and activity timestamp:
+ * every undone fork/handoff/side-chat branch, plus collaboration members that are waiting on the user.
+ */
+function bubblingChildren(rootId: string, selectedId: string | null, children?: ActivityChildren): { forks: Thread[]; waitingMembers: Thread[] } {
+  const forks = (children?.forks?.get(rootId) ?? [])
+    .map((item) => item.thread)
+    .filter((t) => !t.doneAt);
+  const waitingMembers = (children?.members?.get(rootId) ?? [])
+    .filter((m) => !m.doneAt && isWait(threadAttention(m, selectedId)));
+  return { forks, waitingMembers };
+}
+
+function matchesWithChildren(thread: Thread, query: string, children?: ActivityChildren): boolean {
+  if (!query) return true;
+  const hit = (t: Thread) => t.title.toLowerCase().includes(query) || t.cwd.toLowerCase().includes(query);
+  if (hit(thread)) return true;
+  if (children?.forks?.get(thread.id)?.some((f) => hit(f.thread))) return true;
+  if (children?.members?.get(thread.id)?.some(hit)) return true;
+  return false;
+}
+
 /**
  * The list by what is going on, not by where a thread is filed. First the threads that want the
  * user or are at work: waiting for a response, then finished and not yet read, then running. After
  * them every other thread, newest first, under the day it last moved. Pins, sections and projects
- * play no part here.
+ * play no part here. When nested forks or waiting team members exist under a topic, the parent
+ * inherits their highest urgency and latest activity time so finished branches never stay buried.
  */
-export function buildActivity(threads: Thread[], search: string, now: Date, selectedId: string | null): ActivityModel {
-  const visible = matching(threads, search);
-  // Finished threads leave the activity order for the bottom fold, as they left the filed order.
-  const [busy, done] = visible.reduce(([busy, done]: [Thread[], Thread[]], t) => (t.doneAt ? [busy, [...done, t]] : [[...busy, t], done]), [[], []]);
-  // A handover chain is one entry, kept whole: it stands under its most pressing member, and under
-  // the day any of them last moved. Split by urgency, the original and its successor would sit in
-  // different groups, far apart.
-  const chains = handoverGroups(busy).map(({ members }) => ({
-    members,
-    urgent: Math.min(...members.map((t) => urgency(t, selectedId) ?? Infinity)),
-    moved: members.reduce((time, t) => (t.updatedAt > time ? t.updatedAt : time), ''),
-  }));
-  const newestFirst = (a: { moved: string }, b: { moved: string }) => (a.moved < b.moved ? 1 : a.moved > b.moved ? -1 : 0);
+export function buildActivity(
+  threads: Thread[],
+  search: string,
+  now: Date,
+  selectedId: string | null,
+  children?: ActivityChildren,
+): ActivityModel {
+  const query = search.trim().toLowerCase();
+  const visible = query ? threads.filter((t) => matchesWithChildren(t, query, children)) : threads;
 
-  const priority = chains
-    .filter((c) => c.urgent !== Infinity)
-    .sort((a, b) => a.urgent - b.urgent || newestFirst(a, b))
-    .flatMap((c) => c.members);
+  const meta = new Map<string, { urgent: number | null; activityAt: string }>();
+  for (const t of visible) {
+    const { forks, waitingMembers } = bubblingChildren(t.id, selectedId, children);
+    const urgents: number[] = [];
+    if (!t.doneAt) {
+      const own = threadUrgency(t, selectedId);
+      if (own !== null) urgents.push(own);
+    }
+    let activityAt = t.updatedAt;
+    for (const f of forks) {
+      const u = threadUrgency(f, selectedId);
+      if (u !== null) urgents.push(u);
+      if (f.updatedAt > activityAt) activityAt = f.updatedAt;
+    }
+    for (const m of waitingMembers) {
+      urgents.push(0);
+      if (m.updatedAt > activityAt) activityAt = m.updatedAt;
+    }
+    meta.set(t.id, { urgent: urgents.length ? Math.min(...urgents) : null, activityAt });
+  }
+
+  // Finished threads leave the activity order for the bottom fold unless a nested branch needs attention now.
+  const busy: Thread[] = [];
+  const done: Thread[] = [];
+  for (const t of visible) {
+    if (t.doneAt && meta.get(t.id)!.urgent === null) done.push(t);
+    else busy.push(t);
+  }
+  const newestActivity = (a: Thread, b: Thread) => {
+    const atA = meta.get(a.id)!.activityAt;
+    const atB = meta.get(b.id)!.activityAt;
+    return atA < atB ? 1 : atA > atB ? -1 : 0;
+  };
+
+  const priority = busy
+    .map((thread) => ({ thread, urgent: meta.get(thread.id)!.urgent ?? Infinity }))
+    .filter((entry) => entry.urgent !== Infinity)
+    .sort((a, b) => a.urgent - b.urgent || newestActivity(a.thread, b.thread))
+    .map((entry) => entry.thread);
 
   const today = startOfDay(now);
   const ages: Array<{ key: string; label: string; within: number }> = [
@@ -277,11 +715,11 @@ export function buildActivity(threads: Thread[], search: string, now: Date, sele
     { key: 'older', label: t('sidebar.group.older'), within: Infinity },
   ];
   const byAge = new Map<string, Thread[]>();
-  for (const chain of chains.filter((c) => c.urgent === Infinity).sort(newestFirst)) {
+  for (const thread of busy.filter((t) => meta.get(t.id)!.urgent === null).sort(newestActivity)) {
     // Rounded: a day that a clock change made 23 or 25 hours long is still one day.
-    const days = Math.round((today - startOfDay(new Date(chain.moved))) / DAY_MS);
+    const days = Math.round((today - startOfDay(new Date(meta.get(thread.id)!.activityAt))) / DAY_MS);
     const { key } = ages.find((a) => days <= a.within)!;
-    byAge.set(key, [...(byAge.get(key) ?? []), ...chain.members]);
+    byAge.set(key, [...(byAge.get(key) ?? []), thread]);
   }
 
   return {
@@ -293,116 +731,43 @@ export function buildActivity(threads: Thread[], search: string, now: Date, sele
   };
 }
 
-/**
- * Group explicit handovers only, within the caller's existing section or project. The groups are
- * the most recently moved first, or with `keepOrder` in the order their first thread has in `threads`.
- */
-export function handoverGroups(threads: Thread[], keepOrder = false): Array<{ key: string; latest: Thread; members: Thread[] }> {
-  const byId = new Map(threads.map((t) => [t.id, t]));
-  const root = (t: Thread): string => {
-    const seen = new Set<string>();
-    while (t.handover && !t.handover.detached && !seen.has(t.id)) {
-      seen.add(t.id);
-      const parent = byId.get(t.handover.sourceId);
-      if (!parent) return t.handover.sourceId;
-      t = parent;
-    }
-    return seen.has(t.id) ? [...seen].sort()[0] : t.id;
-  };
-  const groups = new Map<string, Thread[]>();
-  for (const t of threads) {
-    const key = root(t);
-    groups.set(key, [...(groups.get(key) ?? []), t]);
-  }
-  return [...groups].map(([key, members]) => {
-    members.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    const parents = new Set(members.map((t) => t.handover?.sourceId));
-    return { key, latest: members.find((t) => !parents.has(t.id)) ?? members[0], members };
-  }).sort((a, b) => {
-    if (keepOrder) return Math.min(...a.members.map((t) => threads.indexOf(t))) - Math.min(...b.members.map((t) => threads.indexOf(t)));
-    const newest = (members: Thread[]) => members.reduce((time, t) => t.updatedAt > time ? t.updatedAt : time, '');
-    return newest(b.members).localeCompare(newest(a.members));
-  });
-}
-
 export interface ForkSubchatItem {
   thread: Thread;
-  /** True when this forked branch itself underwent handover(s) and still occupies one row. */
-  handedOver: boolean;
 }
 
 /**
- * Grouped forks folded by their `forkGroup` root id. If a forked branch itself handed over, its
- * handover chain collapses into a single row (`handedOver: true`) so the sidebar never nests two levels.
+ * Grouped forks folded by their `forkGroup` root id, sorted newest first.
  */
 export function forkGroupsByRoot(threads: Thread[]): Map<string, ForkSubchatItem[]> {
   const byId = new Map(threads.map((t) => [t.id, t]));
-  const hasVisibleRoot = (groupId: string): boolean => {
-    if (byId.has(groupId)) return true;
-    // The original root may have handed over to a newer segment that is visible.
-    for (const t of threads) {
-      if (t.forkGroup) continue;
-      let cur: Thread | undefined = t;
-      const seen = new Set<string>();
-      while (cur?.handover && !cur.handover.detached && !seen.has(cur.id)) {
-        seen.add(cur.id);
-        if (cur.handover.sourceId === groupId) return true;
-        cur = byId.get(cur.handover.sourceId);
-      }
-    }
-    return false;
-  };
   const buckets = new Map<string, Thread[]>();
   for (const t of threads) {
     if (!t.forkGroup || t.forkGroup === t.id) continue;
     // Skip active collaboration members here so they are not shown twice.
     if (t.coordination && !t.coordination.retired && t.coordination.rootId !== t.id) continue;
-    if (!hasVisibleRoot(t.forkGroup)) continue;
+    if (!byId.has(t.forkGroup)) continue;
     buckets.set(t.forkGroup, [...(buckets.get(t.forkGroup) ?? []), t]);
   }
   const result = new Map<string, ForkSubchatItem[]>();
   for (const [groupId, list] of buckets) {
-    const collapsed = handoverGroups(list).map(({ latest, members }) => ({
-      thread: latest,
-      handedOver: members.length > 1,
-    }));
-    result.set(groupId, collapsed);
+    const sorted = [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
+    result.set(groupId, sorted.map((thread) => ({ thread })));
   }
   return result;
 }
 
+/** The threads listed as top-level rows: grouped forks fold under their topic, team members under their lead. */
 export function ownRows(threads: Thread[]): Thread[] {
   const byId = new Map(threads.map((t) => [t.id, t]));
-  const chains = new Map<string, Set<string>>();
-  const chainOf = (rootId: string): Set<string> => {
-    const cached = chains.get(rootId);
-    if (cached) return cached;
-    const chain = new Set<string>();
-    let cur = byId.get(rootId);
-    while (cur && !chain.has(cur.id)) {
-      chain.add(cur.id);
-      cur = cur.handover && !cur.handover.detached ? byId.get(cur.handover.sourceId) : undefined;
-    }
-    chains.set(rootId, chain);
-    return chain;
-  };
-  const groupedForkIds = new Set<string>();
   const visibleRootIds = new Set<string>();
   for (const t of threads) {
-    if (!t.forkGroup) {
+    if (!t.forkGroup && (!t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId))) {
       visibleRootIds.add(t.id);
-      for (const s of chainOf(t.id)) visibleRootIds.add(s);
-    }
-  }
-  for (const t of threads) {
-    if (t.forkGroup && t.forkGroup !== t.id && visibleRootIds.has(t.forkGroup)) {
-      groupedForkIds.add(t.id);
     }
   }
   return threads.filter((t) => {
-    if (groupedForkIds.has(t.id)) return false;
-    return !t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId)
-      || Boolean(t.coordination.retired) && chainOf(t.coordination.rootId).has(t.id);
+    if (t.forkGroup && t.forkGroup !== t.id && visibleRootIds.has(t.forkGroup)) return false;
+    return !t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId);
   });
 }
 
@@ -470,15 +835,21 @@ export interface MergedModel {
 export function buildMerged(sources: HostSource[], search: string, now: Date, selectedId: string | null): MergedModel {
   const owner = new Map<Thread, string | null>();
   const all: Thread[] = [];
+  const forks = new Map<string, ForkSubchatItem[]>();
+  const members = new Map<string, Thread[]>();
   for (const source of sources) {
-    const ids = new Set(source.threads.map((t) => t.id));
-    for (const thread of source.threads) {
-      if (thread.coordination && thread.coordination.rootId !== thread.id && ids.has(thread.coordination.rootId)) continue;
+    for (const [rootId, items] of forkGroupsByRoot(source.threads)) {
+      forks.set(rootId, [...(forks.get(rootId) ?? []), ...items]);
+    }
+    for (const [rootId, items] of teamMembersByRoot(source.threads)) {
+      members.set(rootId, [...(members.get(rootId) ?? []), ...items]);
+    }
+    for (const thread of ownRows(source.threads)) {
       owner.set(thread, source.hostId);
       all.push(thread);
     }
   }
-  const activity = buildActivity(all, search, now, selectedId);
+  const activity = buildActivity(all, search, now, selectedId, { forks, members });
   return {
     groups: activity.groups.map((g) => ({ key: g.key, label: g.label, items: g.threads.map((thread) => ({ thread, hostId: owner.get(thread) ?? null })) })),
     done: activity.done.map((thread) => ({ thread, hostId: owner.get(thread) ?? null })),

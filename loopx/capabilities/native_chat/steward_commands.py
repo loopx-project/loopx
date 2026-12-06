@@ -9,8 +9,9 @@ import argparse
 from collections.abc import Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
+from ...agent_registry import load_goal_from_registry
 from .steward_triage import (
     StewardFastPathError,
     build_portfolio_triage_projection,
@@ -18,6 +19,13 @@ from .steward_triage import (
     parse_steward_fast_path_intent,
     resolve_all_registered_goal_ids,
 )
+
+class _GoalSourceController(Protocol):
+    @property
+    def registry_path(self) -> Path | None: ...
+
+    @property
+    def coordination_runtime_root(self) -> Path: ...
 
 
 class NativeStewardCommandError(ValueError):
@@ -73,6 +81,31 @@ def native_fast_path_triage(
     )
 
 
+def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple[Path, Path]:
+    """Use the command owner's declared Goal source for native work."""
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+    from .project_context import goal_runtime_root_override
+
+    registry_path = controller.registry_path
+    if registry_path is None:
+        raise ValueError("the native Goal registry is unavailable")
+    registry = load_project_registry(registry_path)
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path, goal_id=goal_id, registry=registry,
+        runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
+    )
+    return Path(route["source_registry"]), Path(route["source_runtime_root"])
+
+
+def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:
+    registry_path, _ = native_goal_source(controller, goal_id)
+    goal = load_goal_from_registry(registry_path, goal_id)
+    control_plane = goal.get("control_plane") if isinstance(goal, Mapping) else None
+    report_config = control_plane.get("periodic_report") if isinstance(control_plane, Mapping) else None
+    return report_config if isinstance(report_config, Mapping) else {}
+
+
 def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     if argv and argv[0] == "triage":
         try:
@@ -98,17 +131,25 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
                 {"ok": False, "error_code": error_code, "error": str(exc)}
             ) from exc
 
-    from ...cli import build_parser
+    if not argv or argv[0] not in {"quota", "todo", "task-lease"}:
+        raise ValueError("unsupported native steward operation")
+
+    from ...cli_runtime import _build_selected_parser
     from ...cli_rollout import append_cli_rollout_event
     from ...cli_commands.quota import handle_quota_command
     from ...cli_commands.todo import handle_todo_command
     from ...cli_commands.task_lease import handle_task_lease_command
 
-    args = build_parser().parse_args(["--format", "json", *argv])
+    args = _build_selected_parser(argv[0]).parse_args(["--format", "json", *argv])
+    goal_id = getattr(args, "goal_id", None)
+    if goal_id:
+        registry_path, runtime_root = native_goal_source(controller, goal_id)
+    else:
+        registry_path, runtime_root = controller.registry_path, controller.coordination_runtime_root
     code: int | None
     result: dict[str, Any] = {}
-    kwargs: dict[str, Any] = {"registry_path": controller.registry_path,
-        "runtime_root_arg": str(controller.coordination_runtime_root),
+    kwargs: dict[str, Any] = {"registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
         "print_payload": lambda payload, *_args: result.update(payload)}
     if args.command == "todo":
         code = handle_todo_command(args, **kwargs, format_name="json",
@@ -116,10 +157,8 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     elif args.command == "quota":
         code = handle_quota_command(args, **kwargs,
             append_cli_rollout_event=append_cli_rollout_event)
-    elif args.command == "task-lease":
-        code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
     else:
-        raise ValueError("unsupported native steward operation")
+        code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
     if code or result.get("ok") is not True:
         raise NativeStewardCommandError(result)
     return result
@@ -162,9 +201,21 @@ def acquire_steward_task_lease(
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
         ".admission-retry." + turn_id if admission_retry else "")
-    return native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
-        "--idempotency-key", request["turn_instance_id"] + suffix, "--ttl-seconds", "3600",
-        "--expected-version", str(version)])["lease"]
+    idempotency_key = request["turn_instance_id"] + suffix
+    if (
+        not suffix
+        and observed.get("active") is not True
+        and isinstance(retained, Mapping)
+        and int(version) > 0
+        and retained.get("idempotency_key") == idempotency_key
+    ):
+        idempotency_key = f"{request['turn_instance_id']}.admission-retry.{turn_id}"
+    acquired = native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
+        "--idempotency-key", idempotency_key, "--ttl-seconds", "3600",
+        "--expected-version", str(version)]).get("lease")
+    if not isinstance(acquired, dict):
+        raise ValueError("native task lease unavailable")
+    return acquired
 
 
 _AUDIENCE_KEYS = ("binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref")
@@ -386,14 +437,12 @@ class ExternalStewardCommissionMixin:
                     else:
                         result = self.actions.apply(argument, steward_context=context, steward_confirmed_at=row["created_at"])
                         applied = result["proposal"]
-                        if applied.get("status") != "applied":
-                            raise ValueError("the creation preview became stale; prepare a new preview")
-                        resources = applied["receipt"]["resource_ids"]
                         if applied["action_kind"] == "todo.create":
-                            row.update(todo_receipt=applied["receipt"], response=(
-                                f"已记录待办：{applied['normalized_parameters']['text']}\n"
-                                f"目标：{resources['goal_id']}；规范写入回执已读回。本次没有启动执行。"))
+                            row.update(todo_confirmation_readback(applied, argument))
                         else:
+                            if applied.get("status") != "applied":
+                                raise ValueError("the creation preview became stale; prepare a new preview")
+                            resources = applied["receipt"]["resource_ids"]
                             # Persist a committed creation before fallible adoption.
                             row.update(commission_resources=resources, commission_adoption_pending=True,
                                        commission_gate=bool(result.get("gate")))
@@ -426,6 +475,20 @@ class ExternalStewardCommissionMixin:
             row["response"] += "首轮执行有待处理 Gate；请在本机查看该 Goal 的操作回执。"
 
 
+def todo_confirmation_readback(proposal: dict[str, Any], proposal_id: str) -> dict[str, Any]:
+    failure = proposal.get("failure") or {}
+    if (proposal.get("status") == "failed" and failure.get("error_code") == "canonical_create_projection_pending"
+            and (failure.get("details") or {}).get("canonical_committed") is True):
+        return {"response": ("待办已创建，展示尚未更新。请在原确认有效期内"
+                             f"重试 /confirm {proposal_id} 以完成更新。")}
+    if proposal.get("status") != "applied":
+        raise ValueError("the creation preview became stale; prepare a new preview")
+    receipt = proposal["receipt"]
+    return {"todo_receipt": receipt, "response": (
+        f"已记录待办：{proposal['normalized_parameters']['text']}\n"
+        f"目标：{receipt['resource_ids']['goal_id']}；规范写入回执已读回。本次没有启动执行。")}
+
+
 __all__ = [
     "ExternalStewardCommissionMixin",
     "NativeStewardCommandError",
@@ -433,4 +496,5 @@ __all__ = [
     "native_command",
     "native_fast_path_triage",
     "parse_steward_fast_path_intent",
+    "todo_confirmation_readback",
 ]

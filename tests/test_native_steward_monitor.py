@@ -1,4 +1,5 @@
 """Actual native Todo/deadline/Chat worker/poll path; no model is needed to observe."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import time
 
@@ -8,7 +9,7 @@ from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-from loopx.chat_loopx_mode import DelegationWakeService
+from loopx.chat.loopx_mode import DelegationWakeService
 
 steward = steward_fixture
 
@@ -94,14 +95,12 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
         return original_worker(**kw)
     monkeypatch.setattr(runtime, "_start_accepted_turn_worker", record)
     wake = DelegationWakeService(runtime, interval=.02).start()
-    try:
+    with closing(wake):
         deadline = time.monotonic() + 15
         while not turns:
             assert time.monotonic() < deadline, "the existing production pump did not continue the local native watch"
             time.sleep(.02)
         result = finish(runtime, turns[0])
-    finally:
-        wake.close()
     assert result["status"] == "completed", result
     native = result["response"]["native_loopx"]
     assert native["status"] == "observed" and not native["model_invoked"] and not native["quota_spent"]
@@ -124,7 +123,7 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent),
         codex_bin=runtime.codex_bin, registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         # Distinct native poll effects require strictly increasing observation
         # time. Advance to the next real scheduler tick before authoring this
@@ -147,8 +146,6 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
         assert capture.read_bytes() == before
         edit_local_watch(restarted, actor, todo_id, "--status", "blocked", "--clear-resume-when")
         assert not pump_steward_monitors(restarted)
-    finally:
-        restarted.close()
 
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
@@ -170,13 +167,11 @@ def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_rest
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent),
         codex_bin=runtime.codex_bin, registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         assert restarted.store.load_turn(session["session_id"], failed["turn_id"]) == failed
         assert restarted.store.messages(session["session_id"]) == history and capture.read_bytes() == before
         assert local_watch_row(restarted, actor, todo_id) == watch
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("fault", ["session", "queued_turn"])
@@ -309,14 +304,12 @@ def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(stewa
         return start_worker(**kwargs)
     monkeypatch.setattr(runtime, "_start_accepted_turn_worker", record_worker)
     service = DelegationWakeService(runtime, interval=.02).start()
-    try:
+    with closing(service):
         deadline = time.monotonic() + 10
         while not turns:
             assert time.monotonic() < deadline, "the production host never dispatched the due native monitor"
             time.sleep(.02)
         completed = finish(runtime, turns[0])
-    finally:
-        service.close()
     assert len(turns) == 1
     assert completed["status"] == "completed", completed
     native = completed["response"]["native_loopx"]
@@ -369,7 +362,7 @@ def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
 @pytest.mark.parametrize("entry", ["resume", "adapter", "http"])
 def test_session_resume_preserves_live_model_free_watch_after_client_restart(steward, tmp_path, monkeypatch, provider, entry):
     import threading
-    import loopx.chat_manager_context as contexts
+    import loopx.chat.manager_context as contexts
 
     store, runtime, _, _, _, capture, _ = steward
     foreground_id, _, _ = prepared(steward, tmp_path, monkeypatch, provider)
@@ -408,15 +401,13 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
             threading.Thread(target=server.serve_forever, daemon=True).start()
             connection = http.client.HTTPConnection(*server.server_address, timeout=5)
-            try:
+            with closing(connection):
                 connection.request("POST", f"/api/chat/sessions/{sid}/resume", "{}",
                     headers={"Content-Type": "application/json"})
                 response = connection.getresponse()
                 payload = json.loads(response.read())
                 assert response.status == 200, payload
                 restored = payload["session"]
-            finally:
-                connection.close()
         assert restored["active_turn_id"] == turn["turn_id"]
         # The live event buffer may publish phase timing while HTTP is open.
         # Resume must retain the operation/state, not freeze its progress.
@@ -521,7 +512,7 @@ def interrupt_unstarted_watch(store, turn):
 
 
 def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     _, runtime, _, transport, *_ = steward
     _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
     transport.reconcile()
@@ -539,7 +530,7 @@ def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
 
 
 def identity_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     store, runtime, source, transport, *_ = steward
@@ -884,14 +875,12 @@ def test_reopened_controller_recovers_only_the_persisted_untouched_watch(steward
     reopened = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
     reopened.manager_scope_resolver = runtime.manager_scope_resolver
-    try:
+    with closing(reopened):
         turns = pump_steward_monitors(reopened)
         assert len(turns) == 1 and finish(reopened, turns[0])["status"] == "completed"
         assert local_watch_row(reopened, actor, todo_id).get("last_checked_at")
         assert reopened.store.load_turn(sid, original["turn_id"]) == retained
         assert not pump_steward_monitors(reopened) and capture.read_bytes() == before
-    finally:
-        reopened.close()
 
 
 @pytest.mark.parametrize("unreadable", ["session", "queued_turn"])
@@ -1068,7 +1057,7 @@ def test_restarted_host_reads_paused_state_then_runs_one_fresh_native_generation
     restarted = ChatRuntimeController(store=ChatSessionStore(runtime.store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
     restarted.manager_scope_resolver = runtime.manager_scope_resolver
-    try:
+    with closing(restarted):
         monitor = StewardMonitor(restarted)
         assert monitor.current(actor) == retained and not pump_steward_monitors(restarted)
         plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
@@ -1083,8 +1072,6 @@ def test_restarted_host_reads_paused_state_then_runs_one_fresh_native_generation
         assert monitor.current(actor)["todo_id"] == retained["todo_id"]
         assert {row["session_id"] for row in restarted.store.list_sessions()} == {foreground_id, background_id}
         assert restarted.store.messages(foreground_id) == foreground_messages
-    finally:
-        restarted.close()
 
 
 def test_native_goal_stop_blocks_observation_and_owner_can_still_pause_the_monitor(steward, tmp_path, monkeypatch):
@@ -1687,3 +1674,403 @@ def test_lock_acquire_timeout_preserves_error_code_and_cooldown_bounds(
     done = finish(runtime, recovered[0])
     assert done["status"] == "completed", done
     assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_configure_rejects_malformed_plan_todo_and_preserves_due_open_watch(
+    steward, tmp_path, monkeypatch, provider,
+):
+    from loopx.capabilities.native_chat import steward_monitor as monitor_mod
+
+    _, runtime, _, _, binding, _, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    todo_id = monitor.current(actor)["todo_id"]
+    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
+    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] == due
+    assert [row["todo_id"] for row in monitor.due_monitors(actor)] == [todo_id]
+
+    bindings = runtime.project_contexts.conversation_bindings
+    orig_core = bindings._core
+    orig_native = monitor_mod.native_command
+    commands = []
+
+    def tracking_native(ctrl, args):
+        commands.append(list(args))
+        return orig_native(ctrl, args)
+
+    monkeypatch.setattr(monitor_mod, "native_command", tracking_native)
+    injected = {"value": None}
+
+    def wrapped_core(command, payload):
+        res = orig_core(command, payload)
+        if command == "collaboration.steward.monitor.plan" and injected["value"] is not _UNSET:
+            return {**res, "todo": injected["value"]}
+        return res
+
+    _UNSET = object()
+    monkeypatch.setattr(bindings, "_core", wrapped_core)
+
+    for bad_todo in ("bad-non-mapping", "", ["bad"], 123, False):
+        injected["value"] = bad_todo
+        for op in ("pause", "enable"):
+            preview = monitor.configure(binding["binding_id"], operation=op)["plan"]
+            with pytest.raises(TypeError, match="mapping or None"):
+                monitor.configure(
+                    binding["binding_id"],
+                    operation=op,
+                    execute=True,
+                    expected_plan_id=preview["plan_id"],
+                )
+        assert commands == []
+        persisted = local_watch_row(runtime, actor, todo_id)
+        assert persisted["status"] == "open"
+        assert persisted["next_due_at"] == due
+        fresh_monitor = StewardMonitor(runtime)
+        assert fresh_monitor.current(actor)["status"] == "open"
+        assert [row["todo_id"] for row in fresh_monitor.due_monitors(actor)] == [todo_id]
+
+    injected["value"] = _UNSET
+    valid_pause = StewardMonitor(runtime).configure(binding["binding_id"], operation="pause")["plan"]
+    paused = StewardMonitor(runtime).configure(
+        binding["binding_id"],
+        operation="pause",
+        execute=True,
+        expected_plan_id=valid_pause["plan_id"],
+    )
+    assert (
+        paused["ok"] is True
+        and paused["applied"] is True
+        and isinstance(paused.get("receipt"), dict)
+        and paused["receipt"].get("ok") is True
+        and len(commands) == 1
+        and "--status" in commands[0]
+        and "blocked" in commands[0]
+    )
+    assert local_watch_row(runtime, actor, todo_id)["status"] == "blocked"
+    assert StewardMonitor(runtime).current(actor)["status"] == "blocked"
+    assert StewardMonitor(runtime).due_monitors(actor) == []
+
+
+def test_readonly_steward_admit_timeout_recovers_after_manager_context_with_cooldown(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
+    from loopx.control_plane.runtime.effect_client_errors import (
+        EffectRuntimeResponseAmbiguous,
+        EffectRuntimeStartupError,
+    )
+
+    store, runtime, *_ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
+    todo_id = monitor.current(actor)["todo_id"]
+    due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    edit_local_watch(runtime, actor, todo_id, "--next-due-at", due)
+
+    orig_admit = StewardTurnHost._admit
+    failures_remaining = {"count": 2}
+
+    def flaky_admit(self, request, *args, turn=None, **kwargs):
+        post_context = turn is not None and any(
+            ev.get("kind") == "manager.context"
+            for ev in store.events_after(str(turn["session_id"]), str(turn["turn_id"]), None)
+        )
+        if post_context and failures_remaining["count"] == 2:
+            failures_remaining["count"] -= 1
+            raise EffectRuntimeResponseAmbiguous("collaboration.steward.managed_turn.admit", timeout=10.0)
+        if post_context and failures_remaining["count"] == 1:
+            failures_remaining["count"] -= 1
+            raise EffectRuntimeStartupError(
+                "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
+                diagnostic_code="runtime_request_timeout",
+            )
+        return orig_admit(self, request, *args, turn=turn, **kwargs)
+
+    monkeypatch.setattr(StewardTurnHost, "_admit", flaky_admit)
+
+    # First monitor attempt hits read-only admit EffectRuntimeResponseAmbiguous after manager.context.
+    runtime._steward_monitor_next_check.clear()
+    initial = pump_steward_monitors(runtime)[0]
+    failed = finish(runtime, initial)
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "runtime_error"
+    assert "collaboration.steward.managed_turn.admit" in failed["error"]
+
+    # Mutating core command timeouts stay excluded from zero-side-effect recovery.
+    mutating_turn = {
+        **failed,
+        "error": (
+            "TypeScript Effect runtime returned no verifiable response for "
+            "collaboration.steward.monitor.plan (request budget 10s); the operation may have committed. "
+            "Read its exact durable receipt before any retry"
+        ),
+        "loopx_request": {**failed["loopx_request"], "monitor_restart_recovery": {"original_turn_id": "0" * 32}},
+    }
+    assert StewardTurnHost.monitor_restart_request(mutating_turn) is None
+
+    # Immediate bounded recovery hits "did not connect" startup error for read-only admit.
+    runtime._steward_monitor_next_check.clear()
+    carrier = pump_steward_monitors(runtime)[0]
+    assert carrier["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == failed["turn_id"]
+    carrier_failed = finish(runtime, carrier)
+    assert carrier_failed["status"] == "failed"
+    assert "did not connect for collaboration.steward.managed_turn.admit" in carrier_failed["error"]
+
+    # Chained retry respects the 300s cooldown before recovering once runtime clears.
+    runtime._steward_monitor_next_check.clear()
+    assert pump_steward_monitors(runtime) == []
+    aged = (datetime.now(timezone.utc) - timedelta(seconds=MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS + 5)).isoformat().replace("+00:00", "Z")
+    store.update_turn(carrier_failed["session_id"], carrier_failed["turn_id"], completed_at=aged)
+    runtime._steward_monitor_next_check.clear()
+    recovered = pump_steward_monitors(runtime)
+    assert len(recovered) == 1
+    assert recovered[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == carrier_failed["turn_id"]
+    done = finish(runtime, recovered[0])
+    assert done["status"] == "completed", done
+    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
+
+
+def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archived(
+    steward, tmp_path, monkeypatch,
+):
+    import json
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
+    from loopx.chat.coordination import apply_context_handoff
+    from loopx.chat.manager_context import manager_authorization_scope_id_for_registry
+    from loopx.control_plane.projects.registry_codec import load_registry, mutate_project_registry
+
+    from loopx.bootstrap import build_goal_entry
+
+    store, runtime, _, transport, binding, _, workspace = steward
+    binding = transport.bindings.configure(
+        transport_ref=binding["transport_ref"],
+        project_ref=binding["project_ref"],
+        executor_endpoint_id=binding["executor_endpoint_id"],
+        context_kind="steward",
+        goal_scope="all_registered",
+    )
+    target_goal_id = "target-goal-handoff"
+    target_state_file = workspace / ".loopx" / "goals" / target_goal_id / "ACTIVE_GOAL_STATE.md"
+    target_state_file.parent.mkdir(parents=True, exist_ok=True)
+    target_state_file.write_text("# Active Goal State\n", encoding="utf-8")
+    target_entry = build_goal_entry(
+        project=workspace,
+        goal_id=target_goal_id,
+        domain="engineering",
+        role="primary",
+        parent_goal_id=None,
+        state_file=target_state_file,
+        goal_doc=None,
+        adapter_kind="generic_project_goal_v0",
+        adapter_status="connected",
+        next_probe=None,
+        spawn_allowed=False,
+        max_children=0,
+        allowed_domains=[],
+        write_scope=[],
+        execution_profile=None,
+        display_name="Target Goal",
+    )
+    target_entry.setdefault("coordination", {})["registered_agents"] = ["agent-a"]
+    assert mutate_project_registry(
+        runtime.registry_path,
+        operation="test_add_target_goal",
+        reducer=lambda payload: payload.setdefault("goals", []).append(target_entry) or True,
+    )
+    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch, "sqlite")
+    goal_id = actor["goal_id"]
+    coord_root = runtime.coordination_runtime_root
+
+    # Seed an authored periodic-report cadence file & an initial goal entry in registry to compare after healing.
+    cadence_path = coord_root / "goals" / goal_id / "periodic_reports" / "cadence.json"
+    cadence_path.parent.mkdir(parents=True, exist_ok=True)
+    cadence_path.write_text(json.dumps({
+        "window": {"schedule": {"schedule_id": "steward-daily-0900", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "timezone": "UTC", "start_date": "2026-11-20"}}
+    }), encoding="utf-8")
+
+    # Configure a real target goal for manager scope + handoff testing, and compute expected without-actor scope.
+    before_goal = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert before_goal is not None
+    session = store.load_session(sid)
+    assert session is not None
+    all_before = runtime.manager_scope_resolver(session)
+    assert goal_id in all_before and target_goal_id in all_before, all_before
+    without_actor_scope = manager_authorization_scope_id_for_registry(
+        runtime.registry_path,
+        [gid for gid in all_before if gid != goal_id],
+        runtime_root=coord_root,
+        channel_id=session.get("channel_id"),
+    )
+
+    # Disconnect steward-agent-* from registry (simulating stale snapshot overwrite).
+    def _drop_steward_goal(payload):
+        goals = payload.get("goals", [])
+        remaining = [row for row in goals if not (isinstance(row, dict) and row.get("id") == goal_id)]
+        if len(remaining) == len(goals):
+            return False
+        payload["goals"] = remaining
+        return True
+
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_steward_goal", reducer=_drop_steward_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+    # Archived Goal marker strictly blocks automatic registry self-healing.
+    archived_dir = coord_root / "archived-goals" / goal_id
+    archived_dir.mkdir(parents=True, exist_ok=True)
+    managed = StewardManagedMode(runtime, runtime.project_contexts.conversation_bindings)
+    assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+
+    # Removing the archive marker allows idle pump to heal steward-agent-* cleanly.
+    archived_dir.rmdir()
+    # Watch is not yet due so pump only self-heals without dispatching a turn.
+    runtime._steward_monitor_next_check = {}
+    pump_steward_monitors(runtime)
+    healed_goal = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert healed_goal is not None
+    assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
+    assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
+    assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
+    assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
+    health = managed.health(binding["binding_id"])
+    assert health["available"] is True and health["prepared"] is True, health
+
+    # Authorized bound-steward handoff with pre-recovery without_actor scope succeeds after healing,
+    # whereas an unrelated expected_scope_id or disabled/selected binding still fails closed.
+    from loopx.capabilities.manager_context import POLICY_SCHEMA, _root as _mc_root, _write as _mc_write, register_ingress
+    from loopx.chat.coordination import _recovered_steward_actor_scope_is_current
+
+    target_turn, _ = store.create_turn(sid, client_turn_id="handoff-after-heal", message="Forward note.", origin="web")
+    target_goal_id = next(gid for gid in all_before if gid != goal_id)
+    reg_payload = load_registry(runtime.registry_path)
+    target_agent = next(
+        g["coordination"]["registered_agents"][0]
+        for g in reg_payload["goals"]
+        if g["id"] == target_goal_id and g.get("coordination", {}).get("registered_agents")
+    )
+    _mc_write(_mc_root(coord_root) / "policy.json", {
+        "schema_version": POLICY_SCHEMA,
+        "sources": {session["channel_id"]: {
+            "local_delivery_scope": "selected",
+            "sender_ids": [binding["operator_ref"]],
+            "targets": [{"goal_id": target_goal_id, "agent_id": target_agent}],
+        }},
+    })
+    register_ingress(
+        coord_root,
+        session_id=sid,
+        client_turn_id="handoff-after-heal",
+        channel=session["channel_id"],
+        sender_id=binding["operator_ref"],
+        message="Forward note.",
+        source_id="steward:fixture",
+        origin="web",
+    )
+    assert _recovered_steward_actor_scope_is_current(runtime, session, without_actor_scope) is True
+    assert _recovered_steward_actor_scope_is_current(runtime, session, "stale-unrelated-scope") is False
+    ok_res = apply_context_handoff(
+        runtime,
+        {"kind": "external_audience"},
+        session,
+        target_turn,
+        {"context_handoff": {"goal_id": target_goal_id, "agent_id": target_agent}},
+        {"authorization_scope_id": without_actor_scope},
+        execution_allowed=lambda: True,
+    )
+    assert ok_res.get("context_handoff_receipt", {}).get("goal_id") == target_goal_id, ok_res
+
+    bad_res = apply_context_handoff(
+        runtime,
+        {"kind": "external_audience"},
+        session,
+        target_turn,
+        {"context_handoff": {"goal_id": target_goal_id, "agent_id": target_agent}},
+        {"authorization_scope_id": "stale-unrelated-scope"},
+        execution_allowed=lambda: True,
+    )
+    assert bad_res.get("context_handoff_receipt") is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_real_archive_blocks_steward_self_heal_while_preserving_prefix_and_lifecycle_boundaries(
+    steward, tmp_path, monkeypatch, provider,
+):
+    import json
+    from pathlib import Path
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_managed_mode import StewardManagedMode
+    from loopx.control_plane.projects.registry_codec import mutate_project_registry
+    from loopx.runtime import archive_runtime_goal
+
+    _, runtime, _, _, binding, _, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    goal_id = actor["goal_id"]
+    coord_root = runtime.coordination_runtime_root
+    managed = StewardManagedMode(runtime, runtime.project_contexts.conversation_bindings)
+
+    future_due = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    for watch in monitor.todos(actor):
+        edit_local_watch(runtime, actor, watch["todo_id"], "--next-due-at", future_due)
+
+    goal_dir = coord_root / "goals" / goal_id
+    goal_dir.mkdir(parents=True, exist_ok=True)
+    (goal_dir / "rollout-event-log.jsonl").write_text(
+        json.dumps({"goal_id": goal_id, "event_kind": "test_seed"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _drop_goal(payload):
+        goals = payload.get("goals", [])
+        remaining = [row for row in goals if not (isinstance(row, dict) and row.get("id") == goal_id)]
+        if len(remaining) == len(goals):
+            return False
+        payload["goals"] = remaining
+        return True
+
+    # 1. Decoy archives for same-prefix other goals and different lifecycles do NOT block genuine disconnect healing.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_for_decoy_heal", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archived_root = coord_root / "archived-goals"
+    same_prefix_other = archived_root / f"{goal_id}-other-20261205T010203Z"
+    same_prefix_other.mkdir(parents=True, exist_ok=True)
+    different_lifecycle = archived_root / f"{goal_id}-20261204T010203Z"
+    different_lifecycle.mkdir(parents=True, exist_ok=True)
+    (different_lifecycle / "manifest.json").write_text(
+        json.dumps({
+            "goal_id": goal_id,
+            "creation_operation_id": f"{actor['creation_operation_id']}-prior-lifecycle",
+        }),
+        encoding="utf-8",
+    )
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    healed = load_goal_from_registry(runtime.registry_path, goal_id)
+    assert healed is not None
+    assert healed["creation_operation_id"] == actor["creation_operation_id"]
+    health = managed.health(binding["binding_id"])
+    assert health["available"] is True and health["prepared"] is True, health
+
+    # 2. Removing the Goal from registry and archiving via archive_runtime_goal (unique_archive_path) blocks re-registration.
+    assert mutate_project_registry(runtime.registry_path, operation="test_drop_before_real_archive", reducer=_drop_goal)
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    archive_res = archive_runtime_goal(
+        registry_path=runtime.registry_path,
+        runtime_root_override=str(coord_root),
+        goal_id=goal_id,
+        archive_root=None,
+        allow_registered=False,
+        execute=True,
+    )
+    assert archive_res["archived"] is True
+    archive_path = Path(archive_res["archive_path"])
+    assert archive_path.is_dir() and archive_path.name.startswith(f"{goal_id}-")
+    assert not goal_dir.exists()
+
+    runtime._steward_monitor_next_check = {}
+    assert pump_steward_monitors(runtime) == []
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None
+    assert managed.heal_disconnected_goal(binding["binding_id"], binding=binding) is False
+    assert load_goal_from_registry(runtime.registry_path, goal_id) is None

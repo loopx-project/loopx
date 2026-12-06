@@ -597,32 +597,35 @@ class SettlementResult(Generic[T]):
         )
 
     def bind(self, step: Callable[[T], SettlementResult[U]]) -> SettlementResult[U]:
-        gate = effect_runtime_result(
-            "settlement.bind_gate",
-            {"result": _runtime_result(self)},
-        )
-        if not isinstance(gate, Mapping) or not isinstance(gate.get("execute"), bool):
-            raise RuntimeError("TypeScript settlement bind gate shape mismatch")
-        if gate["execute"] is False:
-            return SettlementResult(
-                value=None,
-                receipts=self.receipts,
-                failure=self.failure,
+        from .effect_runtime import effect_runtime_request_scope
+
+        with effect_runtime_request_scope():
+            gate = effect_runtime_result(
+                "settlement.bind_gate",
+                {"result": _runtime_result(self)},
             )
-        next_result = step(self.value)  # type: ignore[arg-type]
-        reduced = effect_runtime_result(
-            "settlement.bind_reduce",
-            {
-                "current": _runtime_result(self),
-                "next": _runtime_result(next_result),
-            },
-        )
-        _, receipts, failure = decode_settlement_result_payload(reduced)
-        return SettlementResult(
-            value=next_result.value,
-            receipts=receipts,
-            failure=failure,
-        )
+            if not isinstance(gate, Mapping) or not isinstance(gate.get("execute"), bool):
+                raise RuntimeError("TypeScript settlement bind gate shape mismatch")
+            if gate["execute"] is False:
+                return SettlementResult(
+                    value=None,
+                    receipts=self.receipts,
+                    failure=self.failure,
+                )
+            next_result = step(self.value)  # type: ignore[arg-type]
+            reduced = effect_runtime_result(
+                "settlement.bind_reduce",
+                {
+                    "current": _runtime_result(self),
+                    "next": _runtime_result(next_result),
+                },
+            )
+            _, receipts, failure = decode_settlement_result_payload(reduced)
+            return SettlementResult(
+                value=next_result.value,
+                receipts=receipts,
+                failure=failure,
+            )
 
 
 @dataclass(frozen=True, slots=True)

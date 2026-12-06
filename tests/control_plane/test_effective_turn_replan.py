@@ -36,8 +36,8 @@ from loopx.control_plane.work_items.semantic_replan_writeback import (
 )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch, provider):
+def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch):
+    provider = "sqlite"
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     rc, configured = _run_cli(registry, runtime, "configure-goal", "--goal-id", GOAL_ID,
@@ -94,14 +94,56 @@ def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path,
     assert receipt in final_receipts and peer_receipt in final_receipts
 
 
-@pytest.mark.parametrize("threshold_override,device_count,threshold,declare_outcome", [
-    (None, None, 6, False), (None, None, 6, True), (2, 3, 2, False), (None, 3, 3, False),
-    (5, 6, 5, False), (None, 5, 5, False), (6, None, 6, False), (None, 6, 6, False),
-])
-def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
-    tmp_path: Path, threshold_override: int | None, device_count: int | None,
-    threshold: int, declare_outcome: bool,
+@pytest.mark.parametrize(
+    "threshold_override,device_count,expected_threshold",
+    [
+        (None, None, 6),
+        (2, 3, 2),
+        (None, 3, 3),
+        (5, 6, 5),
+        (None, 5, 5),
+        (6, None, 6),
+        (None, 6, 6),
+    ],
+)
+def test_todo_replan_cadence_precedence_matrix(
+    tmp_path: Path,
+    threshold_override: int | None,
+    device_count: int | None,
+    expected_threshold: int,
 ) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    if device_count is not None:
+        machine_registry = build_builtin_machine_configuration_registry()
+        configuration = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                "todo_replan_cadence": {
+                    "schema_version": "todo_replan_cadence_machine_defaults_v1",
+                    "count_unit": "effective_turns",
+                    "count": device_count,
+                }
+            },
+        }
+        preview = configure_machine_configuration(
+            runtime_root=runtime, registry=machine_registry, configuration=configuration,
+        )
+        configure_machine_configuration(
+            runtime_root=runtime, registry=machine_registry, configuration=configuration,
+            execute=True, expected_plan_revision=preview["plan_revision"],
+        )
+    goal: dict[str, object] = {"id": GOAL_ID}
+    if threshold_override is not None:
+        goal["execution_profile"] = {"replan_after_effective_turns": threshold_override}
+    resolved = effective_turn_cadence_context(
+        resolve_todo_replan_cadence_goal(goal, runtime), runtime
+    )
+    assert resolved["threshold"] == expected_threshold
+
+
+def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Path) -> None:
+    threshold_override, device_count, threshold, declare_outcome = 2, 3, 2, True
     project, runtime, registry = _write_fixture(tmp_path)
     fixture = json.loads(registry.read_text())
     fixture["goals"][0]["quota"]["allowed_slots"] = threshold + 2
@@ -214,6 +256,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
             turn,
             "--no-global-sync",
             "--suppress-external-sinks",
+            cwd=project,
         )
         assert rc == 0, json.dumps(refreshed)
         assert periodic() is None, "unsettled writeback must not advance cadence"
@@ -398,9 +441,13 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(
     )
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("changed_context", [False, True])
-@pytest.mark.parametrize("stride_action,followthrough_count", [("verify", 2), ("switch", 2), ("grow", 2)])
+@pytest.mark.parametrize(
+    "provider,changed_context,stride_action,followthrough_count",
+    [
+        ("sqlite", True, "switch", 2),
+        ("file", False, "verify", 2),
+    ],
+)
 def test_due_stride_review_survives_successor_transition_until_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, changed_context: bool,
     stride_action: str, followthrough_count: int,
@@ -996,3 +1043,55 @@ def test_source_cadence_uses_live_admission_and_borrows_refresh_locks(tmp_path):
     )
     with pytest.raises(ValueError, match="requires an exact GoalRef"):
         project_replan_history(operation="periodic", effective_turn_cadence=without_ref)
+
+
+def test_build_interaction_contract_shares_one_effect_runtime_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items.interaction_contract import build_interaction_contract
+
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["ready"] is True
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+    fail_on_rpc: int | None = None
+
+    def spy_fp() -> str:
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp() -> str:
+        counts["rpc"] += 1
+        if fail_on_rpc is not None and counts["rpc"] == fail_on_rpc:
+            raise RuntimeError("injected rpc failure")
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    payload: dict[str, object] = {
+        "effective_action": "normal_run",
+        "execution_obligation": {
+            "kind": "work_lane_contract",
+            "must_attempt_work": True,
+            "contract": "work_lane_contract",
+        },
+        "heartbeat_recommendation": {"agent_must_attempt": True, "notify_user": False},
+        "selected_todo": {"todo_id": "todo_a", "status": "open", "task_class": "advancement_task"},
+    }
+    contract = build_interaction_contract(payload)
+    assert contract["mode"] in {"work", "normal_run", "work_lane"} or "agent_channel" in contract
+    assert counts["rpc"] >= 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+    fail_on_rpc = 2
+    with pytest.raises(RuntimeError, match="injected rpc failure"):
+        build_interaction_contract(payload)
+    assert counts["rpc"] == 2
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -7,26 +7,48 @@ string literal rather than a command; POSIX keeps shell quoting.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
 from collections.abc import Callable
-from importlib.metadata import Distribution, PackageNotFoundError, PackagePath
+from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import shlex
+from typing import Any
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+    """Select the distribution delivering the runtime for this installation.
 
     Callers still verify that its RECORD owns their actual imported file.
     Missing metadata, redirected records and content checks keep their original
     failure behavior.
     """
     try:
-        return lookup("loopx")
+        installed = lookup("loopx")
     except PackageNotFoundError:
         return lookup("loopx-core")
+
+    # The split release's loopx wheel contains only metadata and pins its Core
+    # owner. A full loopx wheel or an editable source install owns its own code.
+    try:
+        requires = getattr(installed, "requires", None) or ()
+        if not any(requirement.replace(" ", "") == f"loopx-core=={installed.version}" for requirement in requires):
+            return installed
+        info = Path(f"loopx-{installed.version}.dist-info")
+        records = distribution_recorded_files(installed)
+        if not records or any(
+            not Path(path).is_relative_to(info) or ".." in Path(path).parts or Path(path) == info / "entry_points.txt"
+            for path, _ in records
+        ):
+            return installed
+        core = lookup("loopx-core")
+        return core if core.name == "loopx-core" and core.version == installed.version else installed
+    except (PackageNotFoundError, OSError, ValueError):
+        # Missing dependencies or unreadable metadata cannot establish ownership.
+        return installed
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -48,10 +70,230 @@ def verified_distribution_console(recorded: Path) -> Path | None:
     return None
 
 
+def is_distribution_artifact(path: Path) -> bool:
+    """Whether a recorded package path is an installed runtime artifact rather than bytecode."""
+    return "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}
+
+
+def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path]] | None:
+    """Read raw wheel RECORD entries without filtering deleted files on disk."""
+    try:
+        record_text = installed.read_text("RECORD")
+    except (OSError, ValueError):
+        return None
+    if record_text is None:
+        if installed.files is None:
+            return None
+        return [
+            (
+                item.as_posix(),
+                distribution_record_path(item)
+                if isinstance(item, PackagePath)
+                else Path(item.locate()),
+            )
+            for item in installed.files
+        ]
+    try:
+        rows = list(csv.reader(record_text.splitlines()))
+    except csv.Error:
+        return None
+    entries: list[tuple[str, Path]] = []
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        item = PackagePath(row[0])
+        item.dist = installed
+        entries.append((item.as_posix(), distribution_record_path(item)))
+    return entries
+
+
+def read_editable_direct_url(installed: Distribution) -> bool | None:
+    """Inspect ``direct_url.json`` for editable metadata, returning ``None`` when malformed."""
+    try:
+        raw_direct_url = installed.read_text("direct_url.json")
+        if raw_direct_url is None:
+            dist_path = getattr(installed, "_path", None)
+            if isinstance(dist_path, (str, os.PathLike)):
+                direct_url_path = Path(dist_path) / "direct_url.json"
+                try:
+                    direct_url_path.lstat()
+                except FileNotFoundError:
+                    raw_direct_url = None
+                else:
+                    # PathDistribution.read_text swallows PermissionError and IsADirectoryError as None.
+                    raw_direct_url = direct_url_path.read_text(encoding="utf-8")
+        direct_url = json.loads(raw_direct_url) if raw_direct_url is not None else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(direct_url, dict):
+        return None
+    if "dir_info" in direct_url:
+        dir_info = direct_url["dir_info"]
+        if not isinstance(dir_info, dict):
+            return None
+        return bool(dir_info.get("editable"))
+    return False
+
+
+def inspect_builtin_capability_distribution(
+    distribution_name: str,
+    modules: tuple[str, ...],
+    *,
+    builtin_cli_present: bool | None = None,
+    resources: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Inspect companion capability installation, version, and file ownership."""
+    if builtin_cli_present is None:
+        builtin_cli_present = find_spec("loopx.cli") is not None
+    if builtin_cli_present:
+        return {
+            "distribution": distribution_name,
+            "installed": True,
+            "ready": True,
+            "version": None,
+            "core_version": None,
+            "reason": None,
+            "reasons": [],
+            "missing_modules": [],
+            "missing_resources": [],
+            "unowned_modules": [],
+            "unowned_resources": [],
+        }
+    try:
+        core_version: str | None = distribution("loopx-core").version
+    except PackageNotFoundError:
+        core_version = None
+    metadata_unreadable = False
+    try:
+        implementation = distribution(distribution_name)
+    except PackageNotFoundError:
+        implementation = None
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery confirms installation without requiring readable metadata.
+        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
+        metadata_unreadable = True
+    if implementation is None:
+        return {
+            "distribution": distribution_name,
+            "installed": False,
+            "ready": False,
+            "version": None,
+            "core_version": core_version,
+            "reason": "not_installed",
+            "reasons": ["not_installed"],
+            "missing_modules": [],
+            "missing_resources": [],
+            "unowned_modules": [],
+            "unowned_resources": [],
+        }
+
+    version = None
+    if not metadata_unreadable:
+        try:
+            version = implementation.metadata.get("Version") or None
+        except (OSError, UnicodeError):
+            pass
+    editable_flag = read_editable_direct_url(implementation)
+    invalid_metadata = version is None or editable_flag is None
+    editable = bool(editable_flag)
+    entries = distribution_recorded_files(implementation)
+    package_parent = Path(__file__).resolve().parent.parent
+    recorded = {path.resolve() for _name, path in entries or ()}
+    missing_recorded_assets: list[str] = []
+    unowned_recorded_assets: list[str] = []
+    if entries is None:
+        missing_recorded_assets.append("RECORD")
+    else:
+        for name, path in entries:
+            if not (name.startswith("loopx/") and is_distribution_artifact(Path(name))):
+                continue
+            target = package_parent / name
+            if ".." in Path(name).parts or target.is_symlink() or not target.is_file():
+                missing_recorded_assets.append(name)
+            elif path.resolve() != target.resolve():
+                unowned_recorded_assets.append(name)
+
+    missing_modules: list[str] = []
+    unowned_modules: list[str] = []
+    for module in modules:
+        spec = find_spec(module)
+        if spec is None or spec.origin is None or not Path(spec.origin).is_file():
+            missing_modules.append(module)
+            continue
+        if Path(spec.origin).resolve() not in recorded:
+            unowned_modules.append(module)
+    missing_resources: list[str] = list(missing_recorded_assets)
+    unowned_resources: list[str] = list(unowned_recorded_assets)
+    for resource in resources:
+        target = package_parent / resource
+        if target.is_symlink() or not target.is_file():
+            if resource not in missing_resources:
+                missing_resources.append(resource)
+        elif target.resolve() not in recorded:
+            if resource not in unowned_resources:
+                unowned_resources.append(resource)
+
+    reasons: list[str] = []
+    if core_version is None:
+        reasons.append("core_distribution_missing")
+    elif version is not None and version != core_version:
+        reasons.append("version_mismatch")
+    if invalid_metadata:
+        reasons.append("invalid_companion_metadata")
+    if editable:
+        reasons.append("editable_companion_unsupported")
+    if missing_modules or missing_resources:
+        reasons.append("missing_files")
+    if unowned_modules or unowned_resources:
+        reasons.append("unowned_files")
+    return {
+        "distribution": distribution_name,
+        "installed": True,
+        "ready": not reasons,
+        "version": version,
+        "core_version": core_version,
+        "reason": reasons[0] if reasons else None,
+        "reasons": reasons,
+        "missing_modules": missing_modules,
+        "missing_resources": missing_resources,
+        "unowned_modules": unowned_modules,
+        "unowned_resources": unowned_resources,
+    }
+
+
+def builtin_capability_installed(
+    distribution_name: str,
+    modules: tuple[str, ...],
+    *,
+    builtin_cli_present: bool | None = None,
+    resources: tuple[str, ...] = (),
+) -> bool:
+    """Check import locations and matching installed wheel ownership without loading code."""
+    return bool(
+        inspect_builtin_capability_distribution(
+            distribution_name,
+            modules,
+            builtin_cli_present=builtin_cli_present,
+            resources=resources,
+        )["ready"]
+    )
+
+
+WORKSPACE_DISTRIBUTION = "loopx-workspace"
+RESEARCH_DISTRIBUTION = "loopx-capability-research"
+BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 @dataclass(frozen=True)
 class PythonInstallOwner:
     manager: str
     environment: str | None = None
+
+
+SPLIT_UPDATE_GUIDANCE = (
+    "Install the intended split release in a separate environment and run "
+    "`loopx doctor --installation-only --deep` there. Reconcile outstanding work "
+    "before switching to that environment's executable."
+)
 
 
 def _powershell_literal(value: str) -> str:
@@ -113,6 +355,10 @@ def python_distribution_upgrade_command(
     doctor_command: str,
     distribution_name: str = "loopx",
 ) -> str | None:
+    if distribution_name == "loopx-core":
+        # Core may share its version with installed peers that pin it exactly.
+        # An unqualified package upgrade can break that composition.
+        return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
     elif owner.manager == "pip":

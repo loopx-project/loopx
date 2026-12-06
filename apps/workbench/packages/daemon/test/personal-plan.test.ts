@@ -64,7 +64,7 @@ test('calendar reads Lark RSVP and links and tolerates individual malformed even
     h.manager.lark.save({ enabled: true });
     const meeting = { ...event(), start_time: { datetime: '2026-11-13T20:20:00+08:00', timezone: 'Asia/Shanghai' },
       end_time: { datetime: '2026-11-13T21:20:00+08:00', timezone: 'Asia/Shanghai' }, self_rsvp_status: 'accept',
-      app_link: 'https://applink.larkoffice.com/calendar/event', vchat: { meeting_url: 'https://example.com/meeting' } };
+      app_link: 'https://applink.example.com/calendar/event', vchat: { meeting_url: 'https://example.com/meeting' } };
     const read = async (events: unknown[]) => new PersonalPlanService(h.manager, async () => JSON.stringify({ data: { events } })).calendar('hour', now);
     const result = await read([meeting, { ...meeting, event_id: 'declined', self_rsvp_status: 'decline' }, { event_id: 'bad' }]);
     assert.equal(result.state, 'ok'); assert.equal(result.items.length, 1);
@@ -77,7 +77,14 @@ test('calendar reads Lark RSVP and links and tolerates individual malformed even
   } finally { await h.close(); }
 });
 
-test('plan assigns urgent, due and goal rows, excludes done, caps after deduplication; horizon persists', async () => {
+test('plan assigns urgent, due and goal rows, excludes done, caps after deduplication; horizon persists', async (t) => {
+  const previousTimezone = process.env.TZ;
+  t.after(() => {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  });
+  process.env.TZ = 'UTC';
+  t.mock.timers.enable({ apis: ['Date'], now });
   const h = await setup(); try {
     const add = (id: string, fields = {}) => h.store.createTodo(id, id, null, fields);
     add('overdue', { dueAt: '2026-11-12T00:00:00.000Z' });

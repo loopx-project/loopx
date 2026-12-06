@@ -22,9 +22,12 @@ def test_smoke_failure_reaps_children_before_cleaning_fixture(tmp_path, monkeypa
     examples.mkdir()
     child = (
         "import os,time; from pathlib import Path\n"
-        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+        f"ready = Path({str(ready)!r})\n"
+        "staged = ready.with_suffix('.tmp')\n"
+        "staged.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "os.replace(staged, ready)\n"
         f"while not Path({str(release)!r}).exists(): time.sleep(.01)\n"
-        f"Path({str(effect)!r}).write_text('late effect')\n"
+        f"Path({str(effect)!r}).write_text('late effect', encoding='utf-8')\n"
     )
     script = examples / "owned.py"
     script.write_text(
@@ -78,10 +81,12 @@ def test_smoke_failure_reaps_children_before_cleaning_fixture(tmp_path, monkeypa
             assert not effect.exists(), "child performed a late effect before cleanup returned"
         finally:
             if ready.exists():
-                try:
-                    os.kill(int(ready.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                pid_text = ready.read_text(encoding="utf-8").strip()
+                if pid_text.isdigit():
+                    try:
+                        os.kill(int(pid_text), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             unrelated.kill()
             unrelated.wait()
 
@@ -251,7 +256,10 @@ def test_smoke_retires_every_owned_runtime_revision(tmp_path, monkeypatch, outco
         "infos=[]\n"
         "for fingerprint in (r._runtime_fingerprint(), 'f'*64):\n"
         " infos.append(r._start_runtime(fingerprint=fingerprint, info_path=r._runtime_info_path(fingerprint)))\n"
-        f"Path({str(marker)!r}).write_text(json.dumps({{'root':os.environ['TMPDIR'],'infos':infos}}))\n"
+        f"marker = Path({str(marker)!r})\n"
+        "staged = marker.with_suffix('.tmp')\n"
+        "staged.write_text(json.dumps({'root':os.environ['TMPDIR'],'infos':infos}), encoding='utf-8')\n"
+        "os.replace(staged, marker)\n"
         + ("time.sleep(60)\n" if outcome == "timed_out" else "")
         + f"raise SystemExit({3 if outcome == 'failed' else 0})\n",
         encoding="utf-8",

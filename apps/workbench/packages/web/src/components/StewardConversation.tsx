@@ -3,9 +3,16 @@ import { t } from '../i18n';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
-import brandIconLight from '../assets/loo-icon-paper.svg';
-import brandIconDark from '../assets/loo-icon-dark.svg';
-import { IconChevron, IconChevronRight, IconSend, IconStop } from './icons';
+import { LoopCycleIcon } from './LoopCycleIcon';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
+import { mentionAt } from '../mentions';
+import { IconSend, IconStop } from './icons';
+import {
+  groupStewardMessages,
+  partitionStewardSurfaceCards,
+  StewardInlineCards,
+  StewardStatusDock,
+} from './StewardInlineCards';
 import {
   applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
@@ -29,6 +36,27 @@ const GREETING_ASKS = () => [
   t('loopx.stewardAsk.push'),
 ];
 
+function folderTail(cwd: string): string {
+  const clean = cwd.replace(/[\\/]+$/, '');
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts.slice(-2).join('/') || cwd;
+}
+
+function phaseLabel(phase: StewardLedgerPhase): string {
+  switch (phase) {
+    case 'running':
+      return t('loopx.stewardMentionPhase.running');
+    case 'needs_user':
+      return t('loopx.stewardMentionPhase.needs_user');
+    case 'blocked':
+      return t('loopx.stewardMentionPhase.blocked');
+    case 'done_recent':
+      return t('loopx.stewardMentionPhase.done_recent');
+    default:
+      return t('loopx.stewardMentionPhase.idle_open');
+  }
+}
+
 /**
  * The steward conversation: the Python manager's own session, spoken to through the proxy. The page
  * is the chat, drawn with the thread's own parts — the person's words as user rows, the steward's
@@ -39,7 +67,13 @@ export function StewardConversation({
   token,
   failure,
   deferSessionOpen = false,
+  api,
+  ledger,
+  ledgerCapture = true,
+  onPeekSession,
   waitingGoals = [],
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -47,7 +81,13 @@ export function StewardConversation({
   token: string | undefined;
   failure: LoopxStatusFailure | null;
   deferSessionOpen?: boolean;
+  api?: Api;
+  ledger?: StewardLedgerSnapshot | null;
+  ledgerCapture?: boolean;
+  onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -59,7 +99,16 @@ export function StewardConversation({
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
   const [draft, setDraft] = useState('');
-  const [trayOpen, setTrayOpen] = useState(false);
+  const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [mentionHits, setMentionHits] = useState<StewardSessionFindHit[]>([]);
+  const [mentionSourceHealth, setMentionSourceHealth] = useState<StewardSessionsFindResult['sourceHealth'] | null>(null);
+  const [mentionFailed, setMentionFailed] = useState(false);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const composerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const [surface, setSurface] = useState<StewardSurfaceSnapshot | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -67,20 +116,25 @@ export function StewardConversation({
     setSessionOpening(false);
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
+  const refreshSurface = React.useCallback((signal?: AbortSignal) => {
+    if (!api?.stewardSurface) return;
+    api
+      .stewardSurface(signal)
+      .then((snap) => {
+        if (!signal?.aborted) setSurface(snap);
+      })
+      .catch(() => undefined);
+  }, [api]);
   useEffect(() => {
-    if (waitingGoals.length === 0) setTrayOpen(false);
-  }, [waitingGoals.length]);
-  useEffect(() => {
-    if (!trayOpen || typeof document === 'undefined') return;
-    const onEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !document.querySelector('.pop-panel, [role=menu], [role=dialog][aria-modal=true]')) {
-        event.preventDefault();
-        setTrayOpen(false);
-      }
+    if (!api?.stewardSurface) return;
+    const controller = new AbortController();
+    refreshSurface(controller.signal);
+    const timer = setInterval(() => refreshSurface(controller.signal), 4000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
     };
-    document.addEventListener('keydown', onEsc);
-    return () => document.removeEventListener('keydown', onEsc);
-  }, [trayOpen]);
+  }, [api, refreshSurface]);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
@@ -92,6 +146,7 @@ export function StewardConversation({
   const turnRef = useRef<ManagerTurn | null>(null);
   const attemptRef = useRef(0);
   const cursorRef = useRef<string>('');
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
   const sendAbort = useRef<AbortController | null>(null);
   const streamAbort = useRef<AbortController | null>(null);
   const scrollAnchor = useRef<HTMLDivElement | null>(null);
@@ -122,6 +177,7 @@ export function StewardConversation({
     // a later status refresh does not open another session over the one already open.
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
+      unconfirmedPost.current = null;
       attemptRef.current++;
       sendAbort.current?.abort();
       streamAbort.current?.abort();
@@ -133,7 +189,11 @@ export function StewardConversation({
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
-    if (deferSessionOpen || openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
+    if (deferSessionOpen) {
+      if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
+      return;
+    }
+    if (openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
     let alive = true;
     const controller = new AbortController();
     setError(null);
@@ -166,12 +226,90 @@ export function StewardConversation({
     streamAbort.current?.abort();
   }, []);
 
+  const canLookupSessions = Boolean(api && ledgerCapture !== false);
+  const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
+  const activeMentionQuery = mentionRange ? mentionRange.query : pickerQuery;
+
+  useEffect(() => {
+    if (!canLookupSessions) {
+      setMentionRange(null);
+      setPickerOpen(false);
+      setMentionHits([]);
+      setMentionSourceHealth(null);
+      setMentionFailed(false);
+    }
+  }, [canLookupSessions]);
+
+  useEffect(() => {
+    if (!mentionActive || !api) {
+      setMentionLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setMentionLoading(true);
+    api
+      .stewardFindSessions(activeMentionQuery, { limit: 8 }, controller.signal)
+      .then(res => {
+        if (controller.signal.aborted) return;
+        setMentionHits(res.hits);
+        setMentionSourceHealth(res.sourceHealth ?? null);
+        setMentionFailed(false);
+        setMentionIndex(0);
+        setMentionLoading(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setMentionHits([]);
+          setMentionSourceHealth(null);
+          setMentionFailed(true);
+          setMentionLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [api, mentionActive, activeMentionQuery]);
+
+  const mentionIncomplete = mentionFailed || (
+    mentionSourceHealth !== null &&
+    (mentionSourceHealth.localSessions.status !== 'ok' || mentionSourceHealth.workbenchThreads.status !== 'ok')
+  );
+
+  useEffect(() => {
+    if (!mentionActive || typeof document === 'undefined') return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (composerAnchorRef.current && event.target instanceof Node && !composerAnchorRef.current.contains(event.target)) {
+        setMentionRange(null);
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [mentionActive]);
+
+  const selectMentionHit = (hit: StewardSessionFindHit) => {
+    if (mentionRange) {
+      const before = draft.slice(0, mentionRange.start);
+      const after = draft.slice(mentionRange.end);
+      const nextDraft = (before.endsWith(' ') && after.startsWith(' ')) ? `${before}${after.slice(1)}` : `${before}${after}`;
+      setDraft(nextDraft.replace(/^\s+/, ''));
+    }
+    setMentionRange(null);
+    setPickerOpen(false);
+    setPickerQuery('');
+    onPeekSession?.(hit.jumpTarget, hit.title);
+  };
+
   const finishTurn = (ended: ManagerTurn | null, id: string, attempt: number) => {
     if (!ended || attemptRef.current !== attempt || sessionRef.current !== id) return;
     // The stored history is the truth; the live turn is only its preview. Read it back once.
     const stillCurrent = () => attemptRef.current === attempt && sessionRef.current === id && turnRef.current?.turnId === ended.turnId;
     readManagerHistory(token, id)
-      .then(history => { if (stillCurrent()) { setMessages(history); showTurn(null); } })
+      .then(history => {
+        if (stillCurrent()) {
+          setMessages(history);
+          showTurn(null);
+          refreshSurface();
+        }
+      })
       .catch(() => {
         // The turn ended but the history did not come back; keep what streamed rather than blanking.
         if (!stillCurrent()) return;
@@ -233,7 +371,11 @@ export function StewardConversation({
     }
     setError(null);
     const localId = `local-${Date.now()}-${attempt}`;
-    const clientTurnId = (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
+    const previous = unconfirmedPost.current;
+    const retry = previous?.sessionId === id && previous.message === body ? previous : null;
+    // Rejecting a retry does not resolve the original POST whose receipt was lost.
+    unconfirmedPost.current = retry;
+    const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${Date.now()}-${attempt}`);
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', steps: [], answer: '', error: null });
     setDraft('');
     setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: null, turnId: null }]);
@@ -242,6 +384,7 @@ export function StewardConversation({
     try {
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
+      unconfirmedPost.current = null;
       showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
@@ -256,6 +399,11 @@ export function StewardConversation({
         showTurn({ turnId, eventsPath, state: 'streaming', steps: [], answer: '', error: null });
         await runStream(id, turnId, eventsPath, attempt);
         return;
+      }
+      // A transport or gateway failure can hide a committed Core Turn. Resubmitting
+      // the restored draft must recover that receipt with its original request ID.
+      if (!(cause instanceof ManagerError) || cause.status >= 500 || cause.status === 408) {
+        unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
       }
       showTurn(null);
       const message = managerErrorText(cause);
@@ -359,12 +507,14 @@ export function StewardConversation({
     </div>;
   }
 
-  const empty = messages !== null && messages.length === 0 && !turn;
+  const { streamCards } = partitionStewardSurfaceCards(surface?.inlineCards ?? [], sessionId);
+  const hasInlineCards = streamCards.length > 0;
+  const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
+  const groupedMessages = messages ? groupStewardMessages(messages) : null;
   return <div className="steward-chat">
     {empty ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
-        <img className="loo-light" src={brandIconLight} alt="" width="44" height="44" />
-        <img className="loo-dark" src={brandIconDark} alt="" width="44" height="44" />
+        <LoopCycleIcon state="running" size={44} />
       </span>
       <h2>{t('loopx.stewardHelloTitle')}</h2>
       <div className="steward-greeting-asks" aria-label={t('loopx.stewardAskLabel')}>
@@ -374,10 +524,23 @@ export function StewardConversation({
       </div>
     </div> : null}
     <div className="steward-messages" hidden={empty}>
-      {messages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : messages.map(message => message.role === 'user'
-          ? <div key={message.id} className="row user"><div className="bubble">{message.text}</div></div>
-          : <div key={message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{message.text}</Markdown></div></div>)}
+      {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
+        : groupedMessages.map(entry => entry.kind === 'background_fold'
+          ? (
+            <details key={entry.id} className="steward-bg-fold">
+              <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
+              <div className="steward-bg-fold-body">
+                {entry.messages.map(m => (
+                  <div key={m.id} className={`row ${m.role === 'user' ? 'user' : 'assistant'}`}>
+                    <div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{m.text}</Markdown></div>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )
+          : entry.message.role === 'user'
+            ? <div key={entry.message.id} className="row user"><div className="bubble">{entry.message.text}</div></div>
+            : <div key={entry.message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{entry.message.text}</Markdown></div></div>)}
       {turn ? <>
         {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
           {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
@@ -387,55 +550,108 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
+      <StewardInlineCards
+        cards={streamCards}
+        api={api}
+        token={token}
+        onChanged={() => refreshSurface()}
+        onOpenGoal={onOpenGoal}
+        onOpenThread={onOpenThread}
+      />
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <div ref={scrollAnchor} />
     </div>
-    {/* The app's floating composer shell, with pending Goal items tucked in a quiet right-edge orb chip above it. */}
+    {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns / Ledger pills. */}
     <div className="steward-composer-slot">
       <div className="steward-composer-inner">
-        {waitingGoals.length > 0 && (
-          <div className="steward-asks" aria-label={t('loopx.needsYou')}>
-            {trayOpen && (
-              <section className="steward-tray">
-                <ul className="steward-tray-list">
-                  {waitingGoals.slice(0, 5).map(item => (
-                    <li key={item.goalId} className="steward-tray-item">
-                      <button
-                        type="button"
-                        className="steward-tray-row"
-                        onClick={() => {
-                          setTrayOpen(false);
-                          if (item.threadId && onOpenThread) onOpenThread(item.threadId);
-                          else onOpenGoal?.(item.goalId);
-                        }}
-                      >
-                        <span className="steward-tray-title">{item.title}</span>
-                        {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
-                      </button>
-                    </li>
-                  ))}
-                  {waitingGoals.length > 5 && onOpenGoalsOverview && (
-                    <li className="steward-tray-item">
-                      <button type="button" className="steward-tray-more" onClick={() => { setTrayOpen(false); onOpenGoalsOverview(); }}>
-                        <span>{t('overview.viewAll')}</span>
-                        <IconChevronRight size={12} />
-                      </button>
-                    </li>
-                  )}
-                </ul>
-              </section>
-            )}
-            <div className="steward-ask-orb-row">
-              <button type="button" className="steward-ask-orb" aria-expanded={trayOpen} onClick={() => setTrayOpen(open => !open)}>
-                <span className="steward-ask-dot" aria-hidden="true" />
-                <span>{t('loopx.needsYouCount', waitingGoals.length)}</span>
-                <IconChevron size={13} open={trayOpen} />
-              </button>
-            </div>
-          </div>
-        )}
+        <StewardStatusDock
+          waitingGoals={waitingGoals}
+          surface={surface}
+          ledger={ledger}
+          api={api}
+          token={token}
+          stewardGoalId={stewardGoalId}
+          stewardMonitorCount={stewardMonitorCount}
+          onChanged={() => refreshSurface()}
+          onOpenGoal={onOpenGoal}
+          onOpenThread={onOpenThread}
+          onPeekSession={onPeekSession}
+          onOpenGoalsOverview={onOpenGoalsOverview}
+        />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
-          <div className="composer-anchor">
+          <div className="composer-anchor" ref={composerAnchorRef}>
+            {mentionActive ? (
+              <div className="pop-panel steward-mention-popover" role="listbox" aria-label={t('loopx.stewardMentionTitle')}>
+                <div className="steward-mention-head">
+                  <span className="steward-mention-caption">{t('loopx.stewardMentionTitle')}</span>
+                  {pickerOpen && !mentionRange ? (
+                    <input
+                      type="search"
+                      className="steward-mention-filter"
+                      value={pickerQuery}
+                      placeholder={t('loopx.stewardMentionPlaceholder')}
+                      aria-label={t('loopx.stewardMentionTitle')}
+                      autoFocus
+                      onChange={ev => setPickerQuery(ev.target.value)}
+                      onKeyDown={ev => {
+                        if (ev.key === 'Escape') {
+                          ev.preventDefault();
+                          setPickerOpen(false);
+                          textareaRef.current?.focus();
+                        } else if (ev.key === 'ArrowDown' && mentionHits.length > 0) {
+                          ev.preventDefault();
+                          setMentionIndex(idx => (idx + 1) % mentionHits.length);
+                        } else if (ev.key === 'ArrowUp' && mentionHits.length > 0) {
+                          ev.preventDefault();
+                          setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
+                        } else if (ev.key === 'Enter' && mentionHits[mentionIndex]) {
+                          ev.preventDefault();
+                          selectMentionHit(mentionHits[mentionIndex]);
+                        }
+                      }}
+                    />
+                  ) : null}
+                </div>
+                <div className="steward-mention-list">
+                  {!mentionLoading && mentionIncomplete && mentionHits.length > 0 ? (
+                    <p className="steward-mention-notice" role="status">
+                      {t('loopx.stewardMentionIncompleteNotice')}
+                    </p>
+                  ) : null}
+                  {mentionHits.length > 0 ? (
+                    mentionHits.map((hit, idx) => (
+                      <button
+                        key={hit.id}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === mentionIndex}
+                        className={`steward-mention-row${idx === mentionIndex ? ' active' : ''}`}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        onClick={() => selectMentionHit(hit)}
+                      >
+                        <span className="steward-mention-row-top">
+                          <span className="steward-mention-title">{hit.title}</span>
+                          <span className={`steward-phase-tag is-${hit.phase}`}>{phaseLabel(hit.phase)}</span>
+                        </span>
+                        <span className="steward-mention-sub">
+                          {hit.agent}
+                          {hit.cwd ? ` · ${folderTail(hit.cwd)}` : ''}
+                          {hit.snippet && hit.snippet !== hit.title ? ` · ${hit.snippet}` : ''}
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <p className={mentionIncomplete && !mentionLoading ? 'steward-mention-notice' : 'steward-mention-empty'} role={mentionIncomplete && !mentionLoading ? 'status' : undefined}>
+                      {mentionLoading
+                        ? t('common.loading')
+                        : mentionIncomplete
+                          ? t('loopx.stewardMentionIncompleteEmpty')
+                          : t('loopx.stewardMentionEmpty')}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : null}
             <div
               className="composer-box"
               onPointerMove={(e) => {
@@ -453,12 +669,67 @@ export function StewardConversation({
                 placeholder={t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
                 aria-label={t('composer.message')}
-                onChange={event => setDraft(event.target.value)}
+                onChange={event => {
+                  const nextValue = event.target.value;
+                  unconfirmedPost.current = null;
+                  setDraft(nextValue);
+                  if (canLookupSessions) {
+                    const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;
+                    const end = typeof event.target.selectionEnd === 'number' ? event.target.selectionEnd : start;
+                    const found = mentionAt(nextValue, start, end);
+                    setMentionRange(found);
+                    if (found) setPickerOpen(false);
+                  }
+                }}
                 onKeyDown={event => {
+                  if (mentionActive) {
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      setMentionRange(null);
+                      setPickerOpen(false);
+                      return;
+                    }
+                    if (event.key === 'ArrowDown' && mentionHits.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(idx => (idx + 1) % mentionHits.length);
+                      return;
+                    }
+                    if (event.key === 'ArrowUp' && mentionHits.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
+                      return;
+                    }
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && mentionHits[mentionIndex]) {
+                      event.preventDefault();
+                      selectMentionHit(mentionHits[mentionIndex]);
+                      return;
+                    }
+                  }
                   if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); }
                 }}
               />
               <div className="composer-bar">
+                {canLookupSessions ? (
+                  <button
+                    type="button"
+                    className="steward-mention-btn"
+                    disabled={busy || messages === null}
+                    aria-expanded={mentionActive}
+                    aria-label={t('loopx.stewardMentionTitle')}
+                    onClick={() => {
+                      if (mentionActive) {
+                        setMentionRange(null);
+                        setPickerOpen(false);
+                      } else {
+                        setPickerQuery('');
+                        setPickerOpen(true);
+                      }
+                    }}
+                  >
+                    <span className="steward-mention-at" aria-hidden="true">@</span>
+                    <span>{t('loopx.stewardMentionButton')}</span>
+                  </button>
+                ) : null}
                 <div className="spacer" />
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
                 {!stoppable ? <button type="submit" className="send-btn" disabled={busy || !draft.trim() || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}

@@ -245,3 +245,35 @@ def test_legacy_journal_commit_keeps_the_existing_wire_shape(
 
     assert json.loads(path.read_text(encoding="utf-8")) == journal
     assert "source_admission" not in path.read_text(encoding="utf-8")
+
+
+def test_write_turn_journal_checkpoint_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver import journal_store
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    @contextmanager
+    def spy_lock(*_args: object, **_kwargs: object):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        yield
+
+    def spy_write(path: str, journal: dict[str, object], **_kwargs: object) -> None:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(journal), encoding="utf-8")
+
+    monkeypatch.setattr(journal_store, "exclusive_cross_runtime_file_lock", spy_lock)
+    monkeypatch.setattr(journal_store, "write_turn_journal", spy_write)
+
+    target = tmp_path / "goals" / "fixture-goal" / "turns" / ("a" * 64 + ".json")
+    write_turn_journal_checkpoint(target, _journal(None, TURN_A))
+    assert len(revisions) == 3
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

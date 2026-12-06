@@ -5,14 +5,17 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
-from typing import Any
+from typing import Any, cast
 
 from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..settlement_driver import decode_settlement_result
 from .accounting_admission import quota_accounting_admission
-from .error_codes import HeartbeatReceiptIdentityConflictError
+from .error_codes import (
+    HeartbeatReceiptIdentityConflictError,
+    MalformedSettlementStateError,
+)
 from .effect_program import (
     SETTLEMENT_IDENTITY_SCHEMA_VERSION,
     SETTLEMENT_PLAN_SCHEMA_VERSION,
@@ -185,12 +188,20 @@ class QuotaSettlementReadback:
     replan_execution_pending: bool = False
     admission_recorded_at: str | None = None
     admission_event_id: str | None = None
+    admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
 
 
 def render_owed_host_command(argv: list[str]) -> str:
     return render_host_cli_command(argv)
+
+
+def _absolute_command_path(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    expanded = path.expanduser()
+    return expanded if expanded.is_absolute() else expanded.resolve()
 
 
 def attach_settlement_progress(
@@ -210,17 +221,22 @@ def attach_settlement_progress(
     identity = readback.identity.value
     if payload.get("ok") is not True or identity is None:
         return
+    resolved_registry = _absolute_command_path(registry_path)
+    resolved_runtime = _absolute_command_path(runtime_root)
     if progress.get("checkpoint_recovery_required") is True:
         argv = [*loopx_cli_argv()]
-        if registry_path is not None:
-            argv.extend(["--registry", str(registry_path)])
-        if runtime_root is not None:
-            argv.extend(["--runtime-root", str(runtime_root)])
+        if resolved_registry is not None:
+            argv.extend(["--registry", str(resolved_registry)])
+        if resolved_runtime is not None:
+            argv.extend(["--runtime-root", str(resolved_runtime)])
         argv.extend([
             "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
             "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
-            "--replan-obligation-id", str(identity.replan_obligation_id),
         ])
+        if identity.todo_id:
+            argv.extend(["--todo-id", identity.todo_id])
+        else:
+            argv.extend(["--replan-obligation-id", str(identity.replan_obligation_id)])
         if goal_ref is not None:
             argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
         payload["settlement_progress"]["checkpoint_context_command"] = render_owed_host_command(argv)
@@ -229,10 +245,10 @@ def attach_settlement_progress(
         return
     route = loopx_cli_argv()
     prefix = shlex.join(route)
-    if registry_path is not None:
-        prefix += f" --registry {shlex.quote(str(registry_path))}"
-    if runtime_root is not None:
-        prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
+    if resolved_registry is not None:
+        prefix += f" --registry {shlex.quote(str(resolved_registry))}"
+    if resolved_runtime is not None:
+        prefix += f" --runtime-root {shlex.quote(str(resolved_runtime))}"
     plan = build_turn_scoped_cli_settlement_plan(
         goal_id=identity.goal_id,
         agent_id=identity.agent_id,
@@ -264,12 +280,78 @@ def attach_settlement_progress(
     payload["settlement_owed"] = owed
 
 
+def attach_auxiliary_monitor_settlement_resume(
+    result: dict[str, object],
+    *,
+    runtime_root: Path | None,
+    registry_path: Path | None,
+    goal_id: str,
+    agent_id: str | None,
+    todo_id: str | None,
+    turn_instance_id: str | None,
+    available_capabilities: object,
+    goal_ref: Mapping[str, object] | None,
+) -> None:
+    # The open-work readback may now select another Todo. Render the
+    # original receipt's closeout separately; never borrow that selection
+    # to construct this Turn's refresh/spend commands.
+    from ..agents.capability_gate import runtime_capabilities_for_cli_projection
+
+    readback = read_heartbeat_settlement(
+        cast(Path, runtime_root), goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+        turn_instance_id=turn_instance_id, registry_path=registry_path, goal_ref=goal_ref,
+    )
+    if readback is None or readback.identity.value is None or readback.progress is None:
+        raise RuntimeError("auxiliary monitor receipt lost its original settlement readback")
+    attach_settlement_progress(
+        result, readback, registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
+    )
+    identity, progress = readback.identity.value, readback.progress
+    prefix = "loopx" + (f" --registry {shlex.quote(str(registry_path))}" if registry_path is not None else "")
+    prefix += f" --runtime-root {shlex.quote(str(runtime_root))}"
+    scoped_args = "".join(
+        f" --available-capability {shlex.quote(capability)}"
+        for capability in runtime_capabilities_for_cli_projection(available_capabilities)
+    )
+    plan = build_turn_scoped_cli_settlement_plan(
+        goal_id=identity.goal_id, agent_id=identity.agent_id, todo_id=identity.todo_id,
+        turn_instance_id=identity.turn_instance_id, replan_obligation_id=identity.replan_obligation_id,
+        command_prefix=prefix, scoped_cli_args=scoped_args, lifecycle_actor_args="",
+        quota_spend_source=str(progress["quota_spend_source"]), goal_ref=goal_ref, composed_settlement=True,
+        auxiliary_monitor_poll_committed=True,
+    )
+    ordered_steps = plan.as_dict().get("ordered_steps")
+    if not isinstance(ordered_steps, list):
+        raise RuntimeError("auxiliary monitor settlement plan is missing ordered steps")
+    result["settlement_resume"] = {
+        "schema_version": "auxiliary_monitor_settlement_resume_v0",
+        "identity": identity.as_dict(),
+        "progress_ref": "$.settlement_progress",
+        "next_step": next((step for step in ordered_steps if step.get("kind") == progress["next_step"]), None),
+        "grants_new_delivery": False,
+    }
+    # A later discovery projection is not a second settlement plan. The
+    # top-level resume/readback above owns this original Turn's closeout.
+    raw_after = result.get("after")
+    after = raw_after if isinstance(raw_after, Mapping) else {}
+    contract = after.get("interaction_contract")
+    cli = contract.get("cli_channel") if isinstance(contract, Mapping) else None
+    selected = after.get("selected_todo")
+    selected_id = selected.get("todo_id") if isinstance(selected, Mapping) else None
+    if isinstance(cli, dict) and selected_id != identity.todo_id:
+        cli.pop("settlement_plan", None)
+        cli.pop("next_cli_actions", None)
+        cli.update(spend_allowed_now=False, spend_after_validation=False, settlement_resume_ref="$.settlement_resume")
+
+
 def render_settlement_progress_markdown(payload: dict[str, Any]) -> list[str]:
     recovery = payload.get("settlement_recovery")
     if isinstance(recovery, dict):
         identity = recovery["settlement_identity"]
         label = "Pending settlement" if recovery.get("settlement_progress") else "Settlement readback"
         lines = [f"- {label}: `{identity['turn_instance_id']}`", recovery["instruction"]]
+        if workspace := recovery.get("delivery_workspace_path"):
+            lines.append(f"- Run the recovery guard from `{workspace}`.")
         for command in recovery["next_cli_actions"]:
             lines.extend(["", "```sh", command, "```"])
         return lines
@@ -418,6 +500,8 @@ def _read_heartbeat_settlement_payload(
         except EffectRuntimeRejected as exc:
             if exc.diagnostic_code == "heartbeat_receipt_identity_conflict":
                 raise HeartbeatReceiptIdentityConflictError(str(exc)) from None
+            if exc.diagnostic_code == "malformed_settlement_state":
+                raise MalformedSettlementStateError(str(exc)) from None
             raise ValueError(str(exc)) from None
 
     if source_admission is not None:
@@ -607,6 +691,7 @@ def read_heartbeat_settlement(
         ),
         admission_recorded_at=_optional_readback_text(payload.get("admission_recorded_at")),
         admission_event_id=_optional_readback_text(payload.get("admission_event_id")),
+        admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
     )

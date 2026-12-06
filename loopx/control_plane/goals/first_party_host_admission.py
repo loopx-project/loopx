@@ -19,6 +19,7 @@ from ..coordination.shadow_management import runtime_artifact_lock_target
 from ..effect_runtime import (
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..projects.registry_codec import (
@@ -109,16 +110,17 @@ class FirstPartyHostTurnEffectAdmission:
         persist_journal: JournalPersist,
     ) -> None:
         try:
-            with self._runtime_artifact_lifetime(
-                operation="source_turn_effect_runtime_artifact_admit",
-            ):
-                prepare_source_turn_effect(
-                    registry_path=self.goal_admission.registry_path,
-                    goal_id=self.goal_admission.goal_id,
-                    effect=self._effect(step_kind, effect_ref),
-                    source_admission=self.goal_admission.source_journal_admission_locked,
-                    persist_journal=persist_journal,
-                )
+            with effect_runtime_request_scope():
+                with self._runtime_artifact_lifetime(
+                    operation="source_turn_effect_runtime_artifact_admit",
+                ):
+                    prepare_source_turn_effect(
+                        registry_path=self.goal_admission.registry_path,
+                        goal_id=self.goal_admission.goal_id,
+                        effect=self._effect(step_kind, effect_ref),
+                        source_admission=self.goal_admission.source_journal_admission_locked,
+                        persist_journal=persist_journal,
+                    )
         except SourceTurnEffectRejected as exc:
             raise FirstPartyHostRuntimeRejected(exc.code) from exc
 
@@ -137,16 +139,17 @@ class FirstPartyHostTurnEffectAdmission:
         persist_journal: JournalPersist,
     ) -> None:
         try:
-            with self._runtime_artifact_lifetime(
-                operation="source_turn_effect_runtime_artifact_release",
-            ):
-                release_source_turn_effect(
-                    registry_path=self.goal_admission.registry_path,
-                    goal_id=self.goal_admission.goal_id,
-                    effect=self._effect(step_kind, effect_ref),
-                    source_admission=self.goal_admission.source_journal_admission_locked,
-                    persist_journal=persist_journal,
-                )
+            with effect_runtime_request_scope():
+                with self._runtime_artifact_lifetime(
+                    operation="source_turn_effect_runtime_artifact_release",
+                ):
+                    release_source_turn_effect(
+                        registry_path=self.goal_admission.registry_path,
+                        goal_id=self.goal_admission.goal_id,
+                        effect=self._effect(step_kind, effect_ref),
+                        source_admission=self.goal_admission.source_journal_admission_locked,
+                        persist_journal=persist_journal,
+                    )
         except SourceTurnEffectRejected as exc:
             raise FirstPartyHostRuntimeRejected(exc.code) from exc
 
@@ -499,14 +502,19 @@ class FirstPartyHostGoalAdmission:
         read_state: Callable[[], T | None],
         goal_ref_of: Callable[[T], object],
         initialize_state: Callable[[dict[str, str]], T] | None = None,
+        read_only: bool = False,
     ) -> T | None:
+        """Inspect a current snapshot or select under the launch lifetime lock."""
+        if read_only and initialize_state is not None:
+            raise ValueError("read-only session inspection cannot initialize state")
         if not self.source_profile:
             state = read_state()
             return state
-        with exclusive_cross_runtime_file_lock(
+        lifetime = nullcontext() if read_only else exclusive_cross_runtime_file_lock(
             guard_path(self.registry_path, self.goal_id),
             operation="first_party_host_state_select",
-        ):
+        )
+        with lifetime:
             state = read_state()
             host_state = (
                 {"kind": "absent"}

@@ -385,6 +385,40 @@ def test_planning_batch_non_bmp_utf16_boundaries_match_real_cli(tmp_path, monkey
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_planning_batch_packet_survives_gbk_parent_locale(tmp_path, monkeypatch, provider):
+    import subprocess
+    from benchmark.runtime.planning_batch import apply_initial_plan
+
+    env, _, _, _, _ = _environment(tmp_path, monkeypatch, provider, replan="empty")
+    env["LOOPX_TASK_STAGE"] = "plan"
+    objective = "中文目标：统计并交付结果。"
+    Path(env["LOOPX_TASK_DOC"]).write_text(objective + "\n", encoding="utf-8")
+    # A cp936 host decodes an unpinned text-mode child read as gbk, while the
+    # wrapped CLI always emits UTF-8 JSON (ensure_ascii=False).
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "gbk")
+
+    packet = task_plan_packet(env, loopx_command(env))
+    todo_text = "[P0] 统计中文结果。"
+    proposal = {
+        "input_digest": packet["input_digest"],
+        "expected_provider_revision": packet["goal_acceptance"]["provider_revision"],
+        "outcome": {
+            "objective": objective,
+            "requirements": [{"id": "deliver", "description": "交付并验证中文结果。"}],
+            "source": {"ref": "checkpoint:utf8", "summary": "中文规划回执。"},
+        },
+        "todos": [{"text": todo_text, "action_kind": "implement"}],
+    }
+    ready = apply_initial_plan(env, proposal)
+    assert ready["status"] == "ready"
+    after = task_plan_packet(env, loopx_command(env))
+    stored = {item["todo_id"]: item for item in after["existing_todos"]}
+    assert stored[ready["todo_ids"][0]]["text"] == todo_text
+    outcome = after["goal_acceptance"]["goal_acceptance_contract"]["outcome_requirements"]["outcomes"][0]
+    assert outcome["objective"] == objective
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_planning_batch_target_key_boundary_real_cli_state(tmp_path, monkeypatch, provider):
     import os
     import subprocess
@@ -551,3 +585,50 @@ def test_planning_batch_cross_version_interrupted_retry_preserves_padded_ids_and
     by_id = {item["todo_id"]: item for item in after["existing_todos"]}
     assert set(by_id) == set(todo_ids)
     assert [by_id[item]["action_kind"] for item in todo_ids] == ["implement", "validate"]
+
+
+def test_planning_batch_resolves_live_task_plan_packet_after_import_time_patch(tmp_path, monkeypatch):
+    """Importing planning_batch while planning.task_plan_packet is patched must not capture the stub."""
+    import importlib
+
+    from benchmark.runtime import planning, planning_batch
+
+    real_task_plan_packet = planning.task_plan_packet
+    sentinel_called = {"real": False, "stub": False}
+
+    def _stale_stub(*_args, **_kwargs):
+        sentinel_called["stub"] = True
+        return {"result_schema": {}, "marker": "stale-stub"}
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(planning, "task_plan_packet", _stale_stub)
+        importlib.reload(planning_batch)
+
+    assert planning.task_plan_packet is real_task_plan_packet
+
+    def _live_packet(_env, _cli):
+        sentinel_called["real"] = True
+        return {
+            "ok": True,
+            "schema_version": "loopx_task_planning_v0",
+            "goal_id": "goal-1",
+            "agent_id": "agent-1",
+            "execution_handoff": {"owner": "caller"},
+            "input_digest": "digest-1",
+            "existing_todos": [],
+            "goal_waiting_on": ["waiting-gate"],
+            "blocking_todo_ids": [],
+            "goal_acceptance": {"provider_revision": "rev-1", "goal_acceptance_contract": {}},
+        }
+
+    monkeypatch.setattr(planning, "task_plan_packet", _live_packet)
+    env = {
+        "LOOPX_TASK_STAGE": "plan",
+        "LOOPX_CLI": str(tmp_path / "unused-loopx"),
+        "LOOPX_PROJECT": str(tmp_path),
+        "LOOPX_REGISTRY": str(tmp_path / "registry.json"),
+        "LOOPX_RUNTIME_ROOT": str(tmp_path / "runtime"),
+    }
+    with pytest.raises(ValueError, match="ordinary planning path for a Goal wait or blocker"):
+        planning_batch.apply_initial_plan(env, _base_proposal())
+    assert sentinel_called == {"real": True, "stub": False}

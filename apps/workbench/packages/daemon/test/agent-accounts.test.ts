@@ -174,7 +174,8 @@ test('agy account API isolates native home, copies portable settings, and keeps 
   const instance = await response.json() as any;
   assert.equal(instance.id, 'agy-2'); assert.equal(instance.account, null);
   assert.deepEqual(instance.command, command);
-  const directory = instance.env.LOOCHAT_AGY_HOME;
+  const directory = instance.env.LOOPX_WORKBENCH_AGY_HOME;
+  assert.equal(instance.env.LOOCHAT_AGY_HOME, undefined, 'legacy LOOCHAT_AGY_HOME is not carried into a fresh isolated account');
   assert.equal(directory, join(instance.env.HOME, '.gemini', 'antigravity-cli'));
   assert.notEqual(instance.env.HOME, home);
   assert.equal(statSync(instance.env.HOME).mode & 0o777, 0o700);
@@ -235,7 +236,7 @@ test('agy native login accepts a callback URL, persists identity, and uses that 
   session = await adapter.start({ cwd: root, resumeId: id });
   try { assert.equal((await session.prompt({ text: 'again', images: [] }, hooks)).stopReason, 'end_turn'); }
   finally { await session.close(); }
-  const config = saved.env.LOOCHAT_AGY_HOME;
+  const config = saved.env.LOOPX_WORKBENCH_AGY_HOME;
   const location = await adapter.sessionLocation!(id, root);
   assert.equal(location.configDir, config); assert.ok(location.sessionPath?.startsWith(config));
   assert.match(adapter.resumeCommand!(id), /env HOME=/);
@@ -265,7 +266,7 @@ test('agy login handles invalid codes, cancellation, timeout and native success 
 
 test('agy account API treats empty optional configuration as absent without changing the source', async () => {
   const source = registry.get('agy').env!;
-  const settings = join(source.LOOCHAT_AGY_HOME, 'settings.json');
+  const settings = join(source.LOOPX_WORKBENCH_AGY_HOME ?? source.LOOCHAT_AGY_HOME, 'settings.json');
   const mcp = join(source.HOME, '.gemini', 'config', 'mcp_config.json');
   const original = [readFileSync(settings, 'utf8'), readFileSync(mcp, 'utf8')];
   try {
@@ -277,8 +278,8 @@ test('agy account API treats empty optional configuration as absent without chan
       assert.equal(response.status, 201);
       const instance = await response.json() as any;
       assert.equal(instance.account, null);
-      assert.equal(existsSync(join(instance.env.LOOCHAT_AGY_HOME, 'antigravity-oauth-token')), false);
-      assert.equal(existsSync(join(instance.env.LOOCHAT_AGY_HOME, 'settings.json')), !!settingsText.trim());
+      assert.equal(existsSync(join(instance.env.LOOPX_WORKBENCH_AGY_HOME, 'antigravity-oauth-token')), false);
+      assert.equal(existsSync(join(instance.env.LOOPX_WORKBENCH_AGY_HOME, 'settings.json')), !!settingsText.trim());
       const copiedMcp = join(instance.env.HOME, '.gemini', 'config', 'mcp_config.json');
       assert.equal(existsSync(copiedMcp), !!mcpText.trim());
       if (mcpText.trim()) assert.deepEqual(JSON.parse(readFileSync(copiedMcp, 'utf8')), JSON.parse(mcpText));

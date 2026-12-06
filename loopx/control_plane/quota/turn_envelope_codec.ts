@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
+import { isDeepStrictEqual } from "node:util";
 
 import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
 import { contextSourceIdentity } from "./diagnostic_projection.ts";
@@ -35,6 +36,38 @@ export function pickOwn(source: JsonObject, fields: readonly string[]): JsonObje
     if (Object.hasOwn(source, field)) picked[field] = source[field];
   }
   return picked;
+}
+
+export const CLI_VISION_AUDIT_REFERENCE = {
+  projection_ref: "$.vision_continuation_audit", projection_view: "cli_channel", required: true,
+};
+
+/** The writer checks the entire view against the root fields before sharing
+ * them. The capture reader uses the existing interaction owner to present it. */
+export function cliVisionAuditView(owner: JsonObject): JsonObject | undefined {
+  if (owner.schema_version !== "vision_continuation_audit_v0" || owner.required !== true) return undefined;
+  const view = pickOwn(owner, ["required", "required_before_closeout", "recommended_action"]);
+  const judge = object(owner.vision_gap_judge);
+  if (Object.keys(judge).length) view.vision_gap_judge = pickOwn(judge, [
+    "done", "decision", "reason", "agent_judge_instruction", "evidence_read_instruction",
+    "registry_read_instruction", "done_only_when", "continue_when", "otherwise",
+  ]);
+  return view;
+}
+
+/** Use the same CLI view as the capture reader when estimating retained output.
+ * This copy never replaces the sealed source or changes its read addresses. */
+export function contextWithCliVisionAudit(payload: JsonObject): JsonObject {
+  if (payload.schema_version !== COMPLETE_TURN_DECISION_VERSION) return payload;
+  const interaction = object(payload.interaction_contract), cli = object(interaction.cli_channel);
+  if (!isDeepStrictEqual(cli.vision_continuation_audit, CLI_VISION_AUDIT_REFERENCE)) return payload;
+  const owner = object(payload.vision_continuation_audit), judge = object(owner.vision_gap_judge);
+  if (Object.hasOwn(owner, "projection_ref") || Object.hasOwn(owner, "projection_view") ||
+      Object.hasOwn(judge, "projection_ref")) return payload;
+  const audit = cliVisionAuditView(owner);
+  return audit ? {...payload, interaction_contract: {...interaction, cli_channel: {
+    ...cli, vision_continuation_audit: audit,
+  }}} : payload;
 }
 
 export function isNonEmptyFilePath(value: unknown): value is string {
@@ -175,9 +208,10 @@ export function coldPath(
 export function decodeTurnSource(request: JsonObject, inlineField: "payload" | "source" | "context"): JsonObject {
   const transport = requireJsonObject(request.source_transport, "Turn composition source transport");
   const { encoding, data } = transport;
-  const maxSourceBytes = 1024 * 1024;
+  const maxEncodedBytes = 2 * 1024 * 1024;
+  const maxSourceBytes = 64 * 1024 * 1024;
   if (Object.hasOwn(request, inlineField) || encoding !== "deflate-base64-json-v0" ||
-      typeof data !== "string" || data.length > maxSourceBytes ||
+      typeof data !== "string" || data.length > maxEncodedBytes ||
       data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
     throw new EffectRuntimeRequestError("invalid Turn composition source transport");
   }
@@ -191,7 +225,7 @@ export function decodeTurnSource(request: JsonObject, inlineField: "payload" | "
     if (engine.bytesWritten !== compressed.length) throw new Error("trailing compressed source data");
     source = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer));
   } catch {
-    throw new EffectRuntimeRequestError("Turn composition source must be valid compressed JSON within 1 MiB");
+    throw new EffectRuntimeRequestError("Turn composition source must be valid compressed JSON within 64 MiB");
   }
   return requireJsonObject(source, "complete Turn decision source");
 }

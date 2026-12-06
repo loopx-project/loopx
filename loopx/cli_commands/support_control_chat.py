@@ -12,8 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..chat_server import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
-from ..kiro_cli_goal_mode import KIRO_CLI_BIN
+from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
+from ..hosts.kiro_cli import KIRO_CLI_BIN
 from ..paths import default_public_scan_root
 from .support_control_agent_runtime import (
     ensure_agent_runtime_path,
@@ -53,6 +53,10 @@ def chat_server_options(
         "registry_path": chat_registry_path,
         "runtime_root_override": args.runtime_root,
         "scan_roots": scan_roots or [Path(args.scan_root).expanduser()],
+        "scan_roots_file": (
+            Path(args.scan_roots_file).expanduser()
+            if getattr(args, "scan_roots_file", None) else None
+        ),
         "limit": max(0, args.limit),
         "host": args.host,
         "port": args.port,
@@ -124,6 +128,10 @@ def register_chat_and_dashboard_commands(
         action="append",
         default=[],
         help="Specific public file or directory to scan. Repeatable.",
+    )
+    chat_parser.add_argument(
+        "--scan-roots-file",
+        help="Optional JSON file listing additional authorized project directories managed by Workbench.",
     )
     chat_parser.add_argument("--limit", type=int, default=20)
     chat_parser.add_argument(

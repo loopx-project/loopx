@@ -8,7 +8,6 @@ from operator import itemgetter
 from pathlib import Path
 
 from ..command_invocation import cli_option_args, loopx_cli_argv
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.capability_hooks import PostWritebackHookRegistration
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
@@ -40,6 +39,7 @@ from ..control_plane.goals.task_planning import (
     build_task_planning_packet,
     render_task_planning_packet,
 )
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.todos.completion_result import read_completion_result
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.markdown import render_todo_markdown
@@ -85,6 +85,8 @@ from .todo_settlement import (
     _completion_settlement_error as _completion_settlement_error,
     _read_todo_turn_settlement as _read_todo_turn_settlement,
     _todo_settlement_plan as _todo_settlement_plan,
+    _turn_completion_delivery_workspace as _turn_completion_delivery_workspace,
+    _unsettled_turn_holding_todo as _unsettled_turn_holding_todo,
     _validated_replan_successor_obligation as _validated_replan_successor_obligation,
     dispatch_todo_complete_post_writeback,
     reconcile_todo_complete_settlement,
@@ -189,8 +191,6 @@ def handle_todo_command(
         renderer = render_planning_batch_markdown
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
-    elif args.todo_command == "result-read":
-        renderer = itemgetter("text")
     goal_ref: dict[str, str] | None = None
     settlement_identity: SettlementIdentity | None = None
     try:
@@ -261,6 +261,9 @@ def handle_todo_command(
                 )
         elif args.todo_command == "receipt":
             validate_todo_receipt_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             runtime_root = resolve_runtime_root(
                 load_registry(registry_path), runtime_root_arg
             )
@@ -289,6 +292,9 @@ def handle_todo_command(
             }
         elif args.todo_command == "result-read":
             validate_todo_result_read_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
@@ -296,6 +302,7 @@ def handle_todo_command(
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
+            renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
             validate_todo_project_markdown_options(args)
             registry = load_registry(registry_path)
@@ -537,7 +544,7 @@ def handle_todo_command(
                 payload["instruction"] = (
                     "Continue the task. Use this original claim reference for progress "
                     "or completion; pass --ttl-seconds on claim (1..86400) for long "
-                    "(>45m) execution wakes or renew via `loopx task-lease renew` "
+                    "(>3h) execution wakes or renew via `loopx task-lease renew` "
                     "before lease_expires_at, and retain normal Turn settlement "
                     "(omitting --next-action on completed-Todo semantic_closeout "
                     "refresh-state)."
@@ -735,14 +742,46 @@ def handle_todo_command(
                     # yet. Bind a freshly verified current-worktree snapshot
                     # to this already-read settlement identity rather than
                     # introducing an arbitrary cwd option or a circular gate.
-                    completion_delivery_workspace = capture_delivery_workspace(
-                        Path.cwd(),
-                        peer_independent_worktree_required=True,
-                        repository_source="todo.complete.turn_settlement",
-                    )
+                    completion_delivery_workspace = _turn_completion_delivery_workspace()
             elif getattr(args, "completion_identity_key", None):
                 completion_turn_key = str(args.completion_identity_key)
                 completion_identity_source = "lifecycle_reentry"
+            elif args.agent_id and not args.dry_run and (
+                turn_runtime_root := resolve_runtime_root(
+                    load_registry(registry_path), runtime_root_arg
+                )
+            ).is_absolute():
+                # Check only where the `--turn-instance-id` retry it names can
+                # resolve the same runtime; a relative root fails that path.
+                holding = _unsettled_turn_holding_todo(
+                    args,
+                    registry_path=registry_path,
+                    runtime_root=turn_runtime_root,
+                )
+                if holding is not None:
+                    holding_turn, holding_agent, missing_receipts, workspace_blocker = holding
+                    raise ValueError(
+                        f"Todo {args.todo_id} is held by the prepared lease of Turn "
+                        f"{holding_turn}, which has not closed out (missing "
+                        f"{', '.join(missing_receipts) or 'closeout receipts'}). "
+                        "Completing it without that Turn would release the lease "
+                        "without the completion receipt the Turn's closeout needs. "
+                        + (
+                            "Its completion validation cannot run from the "
+                            f"current directory ({workspace_blocker[0]}): inside that "
+                            "Turn it runs in a clean independent git worktree of "
+                            f"{workspace_blocker[1]}. From such a worktree, rerun with "
+                            if workspace_blocker is not None
+                            else "Complete it inside that Turn: rerun with "
+                        )
+                        + f"--agent-id {holding_agent} --turn-instance-id {holding_turn}"
+                        + (
+                            ", without --no-follow-up; once the Turn has settled, rerun "
+                            "that same command with --no-follow-up for its terminal closeout"
+                            if args.no_follow_up
+                            else ""
+                        )
+                    )
             if completion_error is None:
                 complete_operation = partial(
                     complete_goal_todo,

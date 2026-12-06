@@ -9,8 +9,12 @@ import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type 
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
-import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { usePathLinks, type AskPaths } from '../path-presence';
+import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
+import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
+import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
 import { highlightLanguage, languageName } from '../code-language';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
@@ -47,6 +51,7 @@ import {
   stepStatusLabel,
   workHasFollowingOutput,
   workSections,
+  mergeWorkEntries,
   type ApprovalOption,
   type CoordinationNote,
   type DeliveredState,
@@ -72,7 +77,6 @@ interface Props {
   /** Where a matter waiting for confirmation is looked at, when not the plans page: her desk's new finds. */
   onOpenFinds?: () => void;
   beforeItems?: ReactNode;
-  chain?: boolean;
   observeOlder?: boolean;
   olderLabel?: string;
   olderError?: string;
@@ -95,8 +99,10 @@ interface Props {
   revealTurnId?: string;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
-  /** Copies the thread as it stands and opens the copy. Missing when the agent cannot fork, or there is no session yet. */
-  onFork?: (turnId: string) => void;
+  /** Codex-style 1-click native fork (omitting turnId on the latest reply), falling back to handoff while running. */
+  onFork?: (turnId?: string) => void;
+  /** Opens the "Continue in new chat" composer sheet from the reply's overflow / context menu. */
+  onHandoff?: () => void;
   onQuote?: (text: string, turnId: string, threadId?: string) => void;
   onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
@@ -154,7 +160,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -172,6 +178,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
     ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
     ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
+    ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
     { key: 'select', label: t('messageActions.select'), icon: IconRead, run: () => setSelection({ text, turnId }) },
     ...(element?.querySelector('.message-edit-btn') ? [{ key: 'edit', label: t('view.editMessage'), icon: IconEdit, run: () => element.querySelector<HTMLButtonElement>('.message-edit-btn')?.click() }] : []),
   ];
@@ -186,14 +193,18 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
   // The thread list changes as threads come and go; the index built from it keeps a stable shape,
   // so parsed messages are not parsed again for every unrelated refresh.
   const threadLinks = useMemo(() => (threads?.length ? threadLinkIndex(threads) : null), [threads]);
+  // Where the paths a message names are asked about: this machine, this conversation. The demo has no files.
+  const pathSource = useMemo(() => historyApi && historyThreadId && !historyApi.demo && !historyThreadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+    ? { scope: `${historyApi.host ?? ''}\n${historyThreadId}`, ask: (paths: string[]) => historyApi.threadPaths(historyThreadId, paths) }
+    : null, [historyApi, historyThreadId]);
   const jump = useMemo(() => (onOpenThread ? { open: onOpenThread } : null), [onOpenThread]);
   const historyClient = useMemo(() => {
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
       if (work.files) setLoadedFiles(previous => ({ client, files: new Map(previous.client === client ? previous.files : []).set(`${ref.turnId}:e${ref.id}`, work.files!) }));
-    }, chain);
+    });
     return client;
-  }, [historyApi, historyThreadId, chain]);
+  }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
   const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
   const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
@@ -265,7 +276,6 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     // A prepend or collapsing a long handover can move the scrollbar too. Only user navigation
     // may cross another segment; consume each gesture before inserting the next page.
     const reach = () => {
-      if (chain && !upward) return;
       upward = false;
       reachTop.current();
     };
@@ -274,15 +284,8 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       if (top < lastTop && top < NEAR_TOP_PX) reach();
       lastTop = top;
     };
-    const nestedScrollConsumesUp = (target: EventTarget | null) => {
-      if (!chain) return false;
-      for (let el = target instanceof Element ? target : null; el && el !== scroller; el = el.parentElement) {
-        if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) return true;
-      }
-      return false;
-    };
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0 || nestedScrollConsumesUp(e.target)) return;
+      if (e.deltaY >= 0) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -291,7 +294,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       const y = e.touches[0]?.clientY;
       if (y === undefined) return;
       if (y < touchY) { touchY = y; return; }
-      if (y <= touchY + 10 || nestedScrollConsumesUp(e.target)) return;
+      if (y <= touchY + 10) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -316,12 +319,10 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       scroller.removeEventListener('keydown', onKeyDown);
       scroller.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [chain]);
-  // A fork from the last answer copies the whole thread; it is offered while that answer is the
-  // last thing in it. Where the agent can end a copy at an earlier turn, every answer offers one.
-  // The mark a fork starts with is not part of the conversation: the answer above it is still the last.
-  const tail = [...items].reverse().find((it) => it.kind !== 'fork');
-  const lastKey = tail?.kind === 'actions' ? tail.key : null;
+  }, []);
+  // A fork from the last answer copies the whole thread (or opens handoff while a newer turn is
+  // running). Where the agent can end a copy at an earlier turn, every answer offers one.
+  const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
   const renderItems = (list: Item[]) =>
     list.map((item, idx) => {
@@ -376,7 +377,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
                   {item.fromTerminal && <span className="term-chip" title={t('view.fromTerminal')}>{t('term.title')}</span>}
                   {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                   {item.workMode === 'plan' && <span className="term-chip">{t('view.plan')}</span>}
-                  {body}
+                  <MessageText text={body} paths={pathSource} />
                 </div>
               )}
               {!body && (item.fromTerminal || item.scheduled) && (
@@ -417,7 +418,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant':
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} />;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} paths={pathSource} />;
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
@@ -442,13 +443,13 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
               <CopyButton text={item.text} label={t('view.copyAnswer')} />
               {onQuote && <button type="button" className="quiet-btn" aria-label={t('references.quote')} title={t('references.quote')} onClick={() => onQuote(item.text, item.turnId, historyThreadId)}><IconQuote size={15} /></button>}
               {actionsFor(item.text, item.turnId).filter(action => action.key === 'assistant' || action.key === 'context').map(action => <MessageActionButton key={action.key} action={action} />)}
-              {onFork && (forkAnyTurn || item.key === lastKey) && (
+              {onFork && (forkAnyTurn || item.key === lastActionsKey) && (
                 <button
                   type="button"
                   className="quiet-btn"
                   aria-label={t('sidebar.fork')}
-                  title={item.key === lastKey ? t('view.forkLast') : t('view.forkHere')}
-                  onClick={() => onFork(item.turnId)}
+                  title={item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere')}
+                  onClick={() => onFork(item.key === lastActionsKey ? undefined : item.turnId)}
                 >
                   <IconFork size={15} />
                 </button>
@@ -465,7 +466,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
           <ErrorNotice key={item.key} item={item}>
             {item.planExhausted && item === items[items.length - 1] && (takeover || resume) && <div className="exhausted-actions">
               {takeover?.go && takeover.label && <button className="exhausted-hand" onClick={takeover.go} disabled={takeover.busy}>
-                {takeover.busy ? t('view.handingOver') : t('view.handTo', takeover.label)}
+                {takeover.busy ? t('actions.forking') : t('view.forkContinueWith', takeover.label)}
                 <IconArrowRight size={14} />
               </button>}
               {takeover && <button className="exhausted-quiet" onClick={takeover.choose} disabled={takeover.busy}>{t('view.chooseOtherShort')}</button>}
@@ -1076,8 +1077,17 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   );
 }
 
-const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
-const MARKDOWN_PLUGINS = [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags];
+/** Wraps Markdown tables in a rounded hairline frame that scrolls cleanly on narrow screens. */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table-wrap">
+      <table {...props} />
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
+const MARKDOWN_PLUGINS = [remarkGfm, remarkLatexMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /**
@@ -1087,7 +1097,7 @@ const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 function quoteHtml(text: string, pointer?: string): string {
   const box = document.createElement('div');
   const root = createRoot(box);
-  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{text.trim()}</Markdown>));
+  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_SANITIZE_PLUGINS}>{text.trim()}</Markdown>));
   const html = box.innerHTML;
   root.unmount();
   const heading = document.createElement('p');
@@ -1113,20 +1123,42 @@ interface AssistantProps {
   onOpen: (url: string, name?: string) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
+  /** Where the paths it names are asked about; `null` where none can be linked. */
+  paths?: PathSource | null;
 }
+
+/** Where the paths a message names are asked about: a machine and a conversation, and the way to ask. */
+interface PathSource { scope: string; ask: AskPaths }
+
+/** A web address in plain text, as a person writes it: up to the first space or closing mark. */
+const WEB_ADDRESS = /https?:\/\/[^\s<>()\[\]{}'"`，。；！？、）】》]+/gi;
+const addressRefs = (text: string): PathRef[] =>
+  [...text.matchAll(WEB_ADDRESS)].map(match => {
+    // A sentence's stop after it is not part of the address.
+    let end = match.index! + match[0].length;
+    while (end > match.index! && /[.,;:!?]/.test(text[end - 1]!)) end--;
+    return { start: match.index!, end, path: '', text: text.slice(match.index!, end) + (match[0].endsWith(')') ? ')' : ''), url: text.slice(match.index!, end) };
+  });
 
 /**
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks }: AssistantProps) {
-  // Looked for once the message is complete: a path that is still being typed would not be found.
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, paths }: AssistantProps) {
+  // Looked for once the message is complete: a path that is still being typed would not be found, and it is
+  // an answer's own completed words that let the daemon show the files it names beyond the thread's folders.
+  const asked = useMemo(() => (done ? uniquePaths(findPathRefs(text)) : []), [done, text]);
+  const { linkable, key } = usePathLinks(paths?.scope, asked, paths?.ask, done);
   const plugins = useMemo(() => {
     const mentions = threadLinks ? threadMentions(threadLinks) : null;
     const places = done ? imagePlaces(text, roots) : [];
-    const list = mentions ? [...MARKDOWN_PLUGINS, mentions] : MARKDOWN_PLUGINS;
-    return places.length ? [...list, placeImages(places)] : list;
-  }, [done, text, roots, threadLinks]);
+    // A path that is a picture is shown, not linked. The paths left become links, each whole: a thread id
+    // inside the path of a stored attachment names a folder there, not a conversation. Mentions of other
+    // conversations come last, and leave a link's label alone.
+    const list = places.length ? [...MARKDOWN_PLUGINS, placeImages(places)] : MARKDOWN_PLUGINS;
+    const linked = key ? [...list, pathLinks(linkable)] : list;
+    return mentions ? [...linked, mentions] : linked;
+  }, [done, text, roots, threadLinks, linkable, key]);
   const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
@@ -1139,6 +1171,14 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
       </div>
     </div>
   );
+});
+
+/** A person's own words as typed, with the addresses in them, and the paths that are there, as links. */
+const MessageText = memo(function MessageText({ text, paths }: { text: string; paths: PathSource | null | undefined }) {
+  const refs = useMemo(() => [...addressRefs(text), ...findPathRefs(text)].sort((a, b) => a.start - b.start || b.end - a.end), [text]);
+  const { linkable } = usePathLinks(paths?.scope, useMemo(() => uniquePaths(refs), [refs]), paths?.ask);
+  const parts = useMemo(() => splitAtRefs(text, refs, ref => ref.url !== undefined || linkable(ref.path)), [text, refs, linkable]);
+  return <>{parts.map((part, index) => typeof part === 'string' ? part : <MarkdownLink key={index} href={part.url ?? `file://${part.path}`}>{part.text}</MarkdownLink>)}</>;
 });
 
 /** Text an agent wrote, read as Markdown, for places outside a thread's own timeline. */
@@ -1310,12 +1350,13 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
-/** A tool approval: allowed, or refused (which a cancellation amounts to here). */
+/** Keep the history of an approval aligned with the recorded outcome. */
 function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[]): Trace {
   const decision = item.decision;
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
-  const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if ('cancelled' in decision) return { icon: 'hand', text: t('trace.approvalCancelled', title) };
+  const allowed = item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 
@@ -1443,7 +1484,7 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const entries = loaded?.entries ?? local?.entries ?? item.entries;
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
   const sections = workSections(entries);
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';

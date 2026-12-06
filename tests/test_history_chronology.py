@@ -30,6 +30,15 @@ def _write_history_fixture(
     return registry_path, runtime_root
 
 
+def _collect_goal_history(registry_path, runtime_root, *, goal_id, limit):
+    return collect_history(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        limit=limit,
+    )
+
+
 def test_collect_history_orders_goal_runs_by_utc_instant(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_history_fixture(
         tmp_path,
@@ -51,12 +60,7 @@ def test_collect_history_orders_goal_runs_by_utc_instant(tmp_path: Path) -> None
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-        limit=10,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
     goal = history["goals"][0]
     assert [run["classification"] for run in goal["latest_runs"]] == [
@@ -89,12 +93,7 @@ def test_collect_history_orders_runs_across_goals_by_utc_instant(
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=1,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
     assert [run["classification"] for run in history["runs"]] == ["utc-later"]
 
@@ -123,12 +122,7 @@ def test_collect_history_does_not_resort_unbounded_global_history(
         return chronology_key(value)
 
     monkeypatch.setattr(history_module, "_chronology_key", count_chronology)
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=1,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
     assert history["run_count"] == 100
     assert len(history["runs"]) == 1
@@ -189,12 +183,7 @@ def test_collect_history_filters_stopped_goals_before_reading_run_indexes(
     assert loaded_indexes == ["goal-active"]
 
     loaded_indexes.clear()
-    full_history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=10,
-    )
+    full_history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=10)
     assert {goal["id"] for goal in full_history["goals"]} == {
         "goal-active",
         "goal-legacy-runtime",
@@ -234,12 +223,7 @@ def test_collect_history_keeps_invalid_legacy_timestamps_below_valid_runs(
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-        limit=10,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
     classifications = [
         run["classification"] for run in history["goals"][0]["latest_runs"]
@@ -302,3 +286,68 @@ def test_load_index_reuses_artifact_existence_checks_for_duplicate_rows(
     ]
     assert records[0]["json_exists"] is False
     assert records[0]["markdown_exists"] is False
+
+
+def test_load_index_snapshot_rejects_comma_multi_object_and_preserves_u2028_and_time_parity(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timezone
+    from loopx.control_plane.runtime.time import chronology_key, parse_timestamp
+
+    index_path = tmp_path / "index.jsonl"
+    # A valid row with literal UTF-8 U+2028 inside JSON string, followed by a
+    # single malformed line with comma-joined JSON objects (must count invalid=1).
+    u2028_row = json.dumps(
+        {
+            "generated_at": "2026-11-27T23:23:55.123456Z",
+            "json_path": "artifacts/u2028.json",
+            "markdown_path": "artifacts/u2028.md",
+            "note": "line\u2028break",
+        },
+        ensure_ascii=False,
+    )
+    index_path.write_text(
+        f"{u2028_row}\n"
+        + '{"generated_at":"2026-11-27T23:24:00Z"},{"generated_at":"2026-11-27T23:25:00Z"}\n',
+        encoding="utf-8",
+    )
+    snap = history_module.load_index_snapshot(index_path, include_artifact_status=False)
+    assert snap.raw_count == 2
+    assert snap.invalid_count == 1
+    assert len(snap.records) == 1
+    assert snap.records[0]["note"] == "line\u2028break"
+
+    assert parse_timestamp("2026-11-27T23:23:55Z") == datetime(
+        2026, 11, 27, 23, 23, 55, tzinfo=timezone.utc
+    )
+    assert parse_timestamp("2026-11-27T23:23:55.123456Z") == datetime(
+        2026, 11, 27, 23, 23, 55, 123456, tzinfo=timezone.utc
+    )
+    assert parse_timestamp("2026-11-27T24:00:00Z") is None
+    assert chronology_key("2026-11-27T23:23:55.000000Z")[0] == 1
+
+    split_plus_comma_path = tmp_path / "split_plus_comma.jsonl"
+    split_plus_comma_path.write_text(
+        '{"a": 1\n"b": 2}\n{"c": 3},{"d": 4}\n',
+        encoding="utf-8",
+    )
+    split_plus_comma_snap = history_module.load_index_snapshot(
+        split_plus_comma_path,
+        include_artifact_status=False,
+    )
+    assert split_plus_comma_snap.raw_count == 3
+    assert split_plus_comma_snap.invalid_count == 3
+    assert split_plus_comma_snap.records == []
+
+    braced_split_plus_comma_path = tmp_path / "braced_split_plus_comma.jsonl"
+    braced_split_plus_comma_path.write_text(
+        '{"a": {"x": 1\n"y": 2}}\n{"c": 3},{"d": 4}\n',
+        encoding="utf-8",
+    )
+    braced_split_plus_comma_snap = history_module.load_index_snapshot(
+        braced_split_plus_comma_path,
+        include_artifact_status=False,
+    )
+    assert braced_split_plus_comma_snap.raw_count == 3
+    assert braced_split_plus_comma_snap.invalid_count == 3
+    assert braced_split_plus_comma_snap.records == []

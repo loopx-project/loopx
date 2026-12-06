@@ -91,6 +91,14 @@ def _rows() -> list[dict[str, object]]:
     ]
 
 
+def _successful_check(*, name, status, conclusion):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
 def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
     if args[0] == "pr" and args[1] == "list":
         return _rows()
@@ -100,16 +108,8 @@ def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
             [{"name": "build", "status": "IN_PROGRESS", "conclusion": ""}]
             if number == "2"
             else [
-                {
-                    "name": "pytest",
-                    "status": "COMPLETED",
-                    "conclusion": "SUCCESS",
-                },
-                {
-                    "name": "lint",
-                    "status": "COMPLETED",
-                    "conclusion": "FAILURE",
-                },
+                _successful_check(name="pytest", status="COMPLETED", conclusion="SUCCESS"),
+                _successful_check(name="lint", status="COMPLETED", conclusion="FAILURE"),
             ]
         )
         return {
@@ -569,16 +569,8 @@ def _merge_ready_pr(
             }
         ],
         "statusCheckRollup": [
-            {
-                "name": "Sign-off",
-                "status": "COMPLETED",
-                "conclusion": "SUCCESS",
-            },
-            {
-                "name": "merge-gate",
-                "status": "COMPLETED",
-                "conclusion": "SUCCESS",
-            },
+            _successful_check(name="Sign-off", status="COMPLETED", conclusion="SUCCESS"),
+            _successful_check(name="merge-gate", status="COMPLETED", conclusion="SUCCESS"),
         ],
     }
 
@@ -1199,16 +1191,8 @@ def test_merge_readiness_rejects_review_text_for_pre_update_head() -> None:
 def test_merge_readiness_rejects_red_pending_and_unresolved_remote_gates() -> None:
     pr = _merge_ready_pr()
     pr["statusCheckRollup"] = [
-        {
-            "name": "Sign-off",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-        },
-        {
-            "name": "merge-gate",
-            "status": "IN_PROGRESS",
-            "conclusion": "",
-        },
+        _successful_check(name="Sign-off", status="COMPLETED", conclusion="FAILURE"),
+        _successful_check(name="merge-gate", status="IN_PROGRESS", conclusion=""),
     ]
     blocked = merge_readiness_module.build_pr_merge_readiness_packet(
         pull_request=pr,
@@ -1277,6 +1261,87 @@ def test_merge_readiness_uses_latest_check_attempt_per_workflow_job() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("scenario", "replaced"),
+    [
+        ("successful_replacement", True),
+        ("other_event", False),
+        ("competing_latest_suites", False),
+        ("newer_without_jobs", False),
+        ("incomplete_suites", False),
+        ("changed_head", False),
+        ("partial_graphql_response", False),
+        ("api_unavailable", False),
+    ],
+)
+def test_live_merge_readiness_reconciles_cancelled_workflow_suites(
+    monkeypatch, scenario, replaced
+) -> None:
+    pr = _merge_ready_pr()
+
+    def check(name, job_id, conclusion, started_at):
+        return {
+            "__typename": "CheckRun", "name": name, "workflowName": "Qualification",
+            "detailsUrl": f"https://github.com/owner/repo/actions/runs/5/job/{job_id}",
+            "status": "COMPLETED", "conclusion": conclusion, "startedAt": started_at,
+        }
+
+    old_at = "2026-09-09T11:00:00Z"
+    new_at = "2026-09-09T11:05:00Z"
+    old = check("typescript-core (${{ matrix.shard }}/3)", 71, "CANCELLED", old_at)
+    new = check("typescript-core (1/3)", 82, "SUCCESS", new_at)
+    pr["statusCheckRollup"] = [old, new]
+
+    def suite(suite_id, created_at, conclusion, *, event="pull_request", state="COMPLETED"):
+        return {
+            "databaseId": suite_id, "app": {"slug": "github-actions"},
+            "status": state, "conclusion": conclusion,
+            "workflowRun": {
+                "createdAt": created_at, "event": event, "workflow": {"databaseId": 24},
+            },
+        }
+
+    event = "push" if scenario == "other_event" else "pull_request"
+    suites = [suite(11, old_at, "CANCELLED"), suite(12, new_at, "SUCCESS", event=event)]
+    if scenario == "newer_without_jobs":
+        suites.append(suite(13, "2026-09-09T11:06:00Z", None, state="QUEUED"))
+    if scenario == "competing_latest_suites":
+        suites.append(suite(13, new_at, "FAILURE"))
+    commit = {
+        "oid": HEAD_2 if scenario == "changed_head" else HEAD_1,
+        "checkSuites": {"pageInfo": {"hasNextPage": scenario == "incomplete_suites"}, "nodes": suites},
+        "statusCheckRollup": {
+            "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {**old, "checkSuite": {"databaseId": 11}},
+                {**new, "checkSuite": {"databaseId": 12}},
+            ]},
+        },
+    }
+    response = {"data": {"repository": {"pullRequest": {"headRef": {"target": commit}}}}}
+    if scenario == "partial_graphql_response":
+        response["errors"] = [{"message": "Incomplete workflow evidence"}]
+
+    def fake_github(args, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return pr
+        assert args[:2] == ["api", "graphql"] and "number=4110" in args
+        if scenario == "api_unavailable":
+            raise OSError("GitHub check-suite metadata unavailable")
+        return response
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", fake_github)
+    received = merge_readiness_module.fetch_github_pull_request(repo="owner/repo", number=4110)
+    readiness = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=received, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(), source="fixture",
+    )
+
+    assert readiness["ready"] is replaced, readiness
+    assert readiness["checks"]["raw_total"] == 2
+    assert readiness["checks"]["superseded"] == int(replaced)
+    assert readiness["checks"]["failures"] == ([] if replaced else [old["name"]])
+
+
 def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     pr = _merge_ready_pr()
     pr["statusCheckRollup"] = [
@@ -1296,16 +1361,8 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
             "conclusion": "",
             "startedAt": "2026-09-09T11:05:00Z",
         },
-        {
-            "name": "legacy-context",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-        },
-        {
-            "name": "legacy-context",
-            "status": "COMPLETED",
-            "conclusion": "SUCCESS",
-        },
+        _successful_check(name="legacy-context", status="COMPLETED", conclusion="FAILURE"),
+        _successful_check(name="legacy-context", status="COMPLETED", conclusion="SUCCESS"),
     ]
     blocked = merge_readiness_module.build_pr_merge_readiness_packet(
         pull_request=pr,
@@ -1328,6 +1385,61 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     assert {"status_checks_failed", "status_checks_pending"}.issubset(
         blocked["blocking_reasons"]
     )
+
+
+@pytest.mark.parametrize(
+    ("old_label", "old_conclusion", "new_label"),
+    [
+        pytest.param("checks (${{ matrix.shard }}/1)", "CANCELLED", "checks (1/1)", id="cancelled-placeholder"),
+        pytest.param("checks (1/1)", "FAILURE", "checks (1/1)", id="same-label-different-job"),
+        pytest.param("checks (1/1)", "FAILURE", "Checks (1/1)", id="different-label-case"),
+        pytest.param(None, None, "checks (1/1)", id="all-checks-successful"),
+    ],
+)
+def test_merge_readiness_cli_retains_matrix_checks_without_job_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, old_label: str | None,
+    old_conclusion: str | None, new_label: str,
+) -> None:
+    pr = _merge_ready_pr()
+    newer = {
+        "__typename": "CheckRun", "workflowName": "CI",
+        "name": new_label, "status": "COMPLETED", "conclusion": "SUCCESS",
+        "startedAt": "2026-09-09T11:05:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1002",
+    }
+    checks = [newer]
+    if old_label is not None:
+        checks.insert(0, dict(
+            newer, name=old_label, conclusion=old_conclusion, startedAt="2026-09-09T11:00:00Z",
+            detailsUrl="https://github.com/owner/repo/actions/runs/101/job/1001",
+        ))
+    pr["statusCheckRollup"] = checks
+
+    def github(args, *, cwd=None):
+        if args[:2] == ["pr", "view"]:
+            return dict(pr)
+        assert args[:2] == ["api", "graphql"], args
+        return {}  # The provider did not supply complete suite provenance.
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
+    monkeypatch.setattr(
+        pr_review_cli_module, "fetch_github_review_thread_summary", lambda **_: _complete_review_threads(),
+    )
+    out: list[dict[str, object]] = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(goal_id=None),
+        runtime_root=tmp_path,
+        registry_path=_goal_registry(tmp_path),
+        output_format=lambda _args: "json",
+        print_payload=_capture_payload(out),
+    )
+
+    ready = old_label is None
+    assert result == (0 if ready else 1)
+    assert out[0]["ready"] is ready
+    assert out[0]["checks"]["superseded"] == 0
+    assert out[0]["checks"]["failures"] == ([] if ready else [old_label])
 
 
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
@@ -1561,6 +1673,17 @@ def test_community_feedback_and_aged_backlog_precede_remaining_queue(
     ]
 
 
+def _review_open_pr(row):
+    return pr_review_module.build_pr_review_packet(
+        pull_requests=[row],
+        repository="owner/repo",
+        limit=10,
+        source="fixture",
+        state_filter="open",
+        reviewer_login="maintainer",
+    )
+
+
 def test_request_changes_after_current_head_is_not_community_feedback(
     monkeypatch,
 ) -> None:
@@ -1582,14 +1705,7 @@ def test_request_changes_after_current_head_is_not_community_feedback(
         ],
     )
 
-    item = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    item = _review_open_pr(row)["pull_requests"][0]
 
     assert item["community_feedback_ready"] is False
     assert item["scheduling_lane"] == "composite_remaining"
@@ -1616,14 +1732,7 @@ def test_review_conclusion_requires_format_exact_head_and_formal_state(
         }
     ]
 
-    invalid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    invalid = _review_open_pr(row)["pull_requests"][0]
     assert invalid["review_conclusion"]["status"] == "invalid"
     assert (
         invalid["review_conclusion"]["schema_version"]
@@ -1636,39 +1745,18 @@ def test_review_conclusion_requires_format_exact_head_and_formal_state(
     assert invalid["review_action_kind"] == "review_pull_request_exact_head"
 
     row["reviews"][0]["state"] = "APPROVED"
-    valid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    valid = _review_open_pr(row)["pull_requests"][0]
     assert valid["review_conclusion"]["status"] == "valid"
     assert valid["review_action_kind"] == "qualify_pull_request_merge_readiness"
 
     row["reviews"][0]["body"] = "<!--\n" + _full_review_body(head) + "\n-->"
-    hidden = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    hidden = _review_open_pr(row)["pull_requests"][0]
     assert hidden["review_conclusion"]["status"] == "invalid"
     assert hidden["review_action_kind"] == "review_pull_request_exact_head"
 
     row["reviews"][0]["body"] = _full_review_body(head)
     row["reviews"][0]["author"] = {"login": "peer-reviewer"}
-    peer_valid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    peer_valid = _review_open_pr(row)["pull_requests"][0]
     assert peer_valid["review_conclusion"]["status"] == "valid"
     assert peer_valid["review_conclusion"]["reviewer"] == "peer-reviewer"
 
@@ -1699,25 +1787,11 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
         },
     ]
 
-    latest_invalid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    latest_invalid = _review_open_pr(row)["pull_requests"][0]
     assert latest_invalid["review_conclusion"]["status"] == "invalid"
 
     row["reviews"] = row["reviews"][:1]
-    valid_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    valid_fallback = _review_open_pr(row)["pull_requests"][0]
     assert valid_fallback["review_conclusion"]["status"] == "valid"
     # Merge readiness follows the typed verdict, not GitHub's review state: an
     # author-owned approval is COMMENTED because the platform blocks
@@ -1740,14 +1814,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T10:30:00Z",
         }
     ]
-    blocking_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    blocking_fallback = _review_open_pr(row)["pull_requests"][0]
     assert blocking_fallback["review_conclusion"]["status"] == "valid"
     assert blocking_fallback["review_conclusion"]["state"] == "COMMENTED"
     assert blocking_fallback["review_action_kind"] is None
@@ -1757,14 +1824,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
         verdict="REQUEST_CHANGES",
         author_fallback=False,
     )
-    untitled_blocking_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    untitled_blocking_fallback = _review_open_pr(row)["pull_requests"][0]
     assert untitled_blocking_fallback["review_conclusion"]["status"] == "invalid"
     assert (
         "author_owned_review_missing_titled_commented_fallback"
@@ -1780,14 +1840,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T10:45:00Z",
         }
     ]
-    mismatched_peer_verdict = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    mismatched_peer_verdict = _review_open_pr(row)["pull_requests"][0]
     assert mismatched_peer_verdict["review_conclusion"]["status"] == "invalid"
     assert (
         "review_state_verdict_mismatch"
@@ -1812,14 +1865,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T11:00:00Z",
         }
     )
-    ordinary_comment = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    ordinary_comment = _review_open_pr(row)["pull_requests"][0]
     assert ordinary_comment["review_conclusion"]["status"] == "valid"
     # The later COMMENTED note is not a conclusion, so the earlier valid
     # author-owned approval still binds the current head and still owes the
@@ -2069,14 +2115,7 @@ def test_community_author_self_review_does_not_satisfy_maintainer_queue(
         }
     ]
 
-    self_review_only = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    self_review_only = _review_open_pr(row)["pull_requests"][0]
 
     assert self_review_only["review_conclusion"]["status"] == "invalid"
     assert (
@@ -2094,14 +2133,7 @@ def test_community_author_self_review_does_not_satisfy_maintainer_queue(
             "submittedAt": "2026-08-18T10:00:00Z",
         }
     )
-    independently_reviewed = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    independently_reviewed = _review_open_pr(row)["pull_requests"][0]
 
     assert independently_reviewed["review_conclusion"]["status"] == "valid"
     assert independently_reviewed["review_conclusion"]["reviewer"] == "maintainer"

@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx.cli import main as cli_main
+from loopx.cli_commands.quota_request import QUOTA_SHOULD_RUN_DETAIL_SECTIONS
+from loopx.entrypoint import main as cli_main
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
 from loopx.control_plane.scheduler.execution_context import SchedulerRuntimeProfile
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
@@ -322,10 +323,16 @@ def _write_todo_list_limit_stress_fixture(state_file: Path) -> None:
 def _invoke_cli(args: list[str], *, read_context: bool = False) -> tuple[int, str]:
     output = io.StringIO()
     ambient_thread_id = os.environ.pop("CODEX_THREAD_ID", None)
+    ambient_usage_ping = os.environ.get("LOOPX_USAGE_PING")
+    os.environ["LOOPX_USAGE_PING"] = "0"
     try:
         with contextlib.redirect_stdout(output):
             exit_code = cli_main(args)
     finally:
+        if ambient_usage_ping is None:
+            os.environ.pop("LOOPX_USAGE_PING", None)
+        else:
+            os.environ["LOOPX_USAGE_PING"] = ambient_usage_ping
         if ambient_thread_id is not None:
             os.environ["CODEX_THREAD_ID"] = ambient_thread_id
     text = output.getvalue()
@@ -1081,14 +1088,18 @@ def test_ordinary_quota_uses_complete_contract_with_delivery_off(
     )
 
 
+def _write_second_scenario(stable_root):
+    return _write_fixture(
+        stable_root,
+        SCENARIOS[1],
+    )
+
+
 def test_quota_cli_keeps_full_agent_todo_diagnostics_on_explicit_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "quota-todo-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         default_command = _surface_commands(
             project=project,
@@ -1138,10 +1149,7 @@ def test_unmigrated_malformed_todo_state_stays_bounded_and_refuses_ordinary_read
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "malformed-todo-state") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         state_text = state_file.read_text(encoding="utf-8")
         state_file.write_text(
             state_text.replace("status=open", "status=stuck", 1),
@@ -1277,6 +1285,8 @@ def test_quota_cli_keeps_complete_vision_rules_with_reachable_duplicate_refs(
     assert detail_exit_code == 0, detail_text
     default_payload = _json_payload(default_text)
     detail_payload = _json_payload(detail_text)
+    assert "include_vision_detail" not in default_payload["contract_binding"]
+    assert detail_payload["contract_binding"]["include_vision_detail"] is True
     compact_audit = default_payload["vision_continuation_audit"]
     detailed_audit = detail_payload["vision_continuation_audit"]
     assert compact_audit["required"] is True
@@ -1579,10 +1589,7 @@ def test_quota_cli_keeps_goal_boundary_authority_on_explicit_cold_path(
     with _stable_budget_fixture_root(
         tmp_path / "quota-goal-boundary-detail"
     ) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         _write_checkpointed_boundary_authority(registry_path)
         default_command = _surface_commands(
@@ -1689,8 +1696,17 @@ def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
             state_file=state_file,
             output_format="json",
         )["quota_should_run"]
+        canonical_sections = (
+            "scheduler",
+            "agent-todos",
+            "user-todos",
+            "goal-boundary",
+            "goal_acceptance",
+            "vision",
+        )
+        assert QUOTA_SHOULD_RUN_DETAIL_SECTIONS == canonical_sections
         repeated_command = list(default_command)
-        for section in ("scheduler", "agent-todos", "user-todos", "goal-boundary"):
+        for section in canonical_sections:
             repeated_command.extend(["--include-detail", section])
         repeated_exit_code, repeated_text = _invoke_cli(repeated_command, read_context=True)
         all_exit_code, all_text = _invoke_cli(
@@ -1704,6 +1720,7 @@ def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
     assert _quota_payload_without_rollout_receipt(
         all_text
     ) == _quota_payload_without_rollout_receipt(repeated_text)
+    assert all_payload["contract_binding"]["include_vision_detail"] is True
     assert all_payload["agent_todo_summary"]["backlog_items"]
     assert all_payload["user_todo_summary"]["other_agent_bound_user_action_items"]
     assert all_payload["goal_boundary"]["checkpointed_boundary_authority"]["entries"]
@@ -1713,10 +1730,7 @@ def test_agent_scoped_status_keeps_whole_goal_todo_index_on_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "agent-status") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _surface_commands(
             project=project,
@@ -2079,6 +2093,134 @@ def test_long_path_budget_is_independent_of_runner_temp_prefix(
     test_brief_budget_retains_full_commands_on_real_long_paths()
 
 
+def test_brief_prunes_duplicate_non_command_metadata_and_smoke_isolates_host(tmp_path: Path) -> None:
+    from tests.control_plane.cli_output_fixture import isolated_probe_host_env
+
+    payload = build_heartbeat_prompt(
+        goal_id=GOAL_ID,
+        active_state=tmp_path / "ACTIVE_GOAL_STATE.md",
+        brief=True,
+        agent_id="codex-alpha",
+        registered_agents=["codex-alpha"],
+        agent_scopes=["Public CLI output qualification."],
+        agent_profile={"schema_version": "agent_profile_v1", "profile_role": "fixture"},
+        runtime_root=tmp_path / "runtime",
+        registry_path=tmp_path / "registry.json",
+        reward_memory_enabled=True,
+    )
+    for removed in (
+        "material_queue_rule",
+        "permission_rule",
+        "agent_profile",
+        "registered_agents",
+        "reward_memory_enabled",
+    ):
+        assert removed not in payload
+    for retained in (
+        "agent_model",
+        "agent_role",
+        "agent_scopes",
+        "active_state_source",
+        "resolved_active_state",
+        "cli_preflight",
+        "brief_prompt_command",
+        "quota_guard_command",
+        "quota_spend_command",
+        "refresh_state_command",
+        "progress_refresh_state_command",
+    ):
+        assert retained in payload
+
+    empty_home = tmp_path / "isolated-home"
+    with isolated_probe_host_env(empty_home):
+        assert os.environ["HOME"] == str(empty_home)
+        assert os.environ["USERPROFILE"] == str(empty_home)
+        assert os.environ["XDG_CONFIG_HOME"] == str(empty_home / ".config")
+        assert os.environ["APPDATA"] == str(empty_home / "AppData" / "Roaming")
+        for cleared in (
+            "CODEX_HOME",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "LOOPX_CHAT_CODEX_MODEL_PROVIDER",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "LOOPX_OFFLINE",
+            "LOOPX_AUTO_CAPABILITY_PROBE",
+        ):
+            assert cleared not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("auth_kind", "env_key"),
+    [
+        ("token", "GH_TOKEN"),
+        ("token", "GITHUB_TOKEN"),
+        ("token", "GITHUB_ENTERPRISE_TOKEN"),
+        ("token", "GH_ENTERPRISE_TOKEN"),
+        ("hosts_dir", "GH_CONFIG_DIR"),
+        ("xdg_hosts", "XDG_CONFIG_HOME"),
+        ("appdata_hosts", "APPDATA"),
+    ],
+)
+def test_isolated_probe_host_env_ignores_ambient_github_auth_and_keeps_brief_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_kind: str,
+    env_key: str,
+) -> None:
+    from loopx.control_plane.agents.capability_probe import probe_host_runtime_capabilities
+    from tests.control_plane.cli_output_fixture import isolated_probe_host_env
+
+    clean_home = tmp_path / "clean-home"
+    dirty_home = tmp_path / "dirty-home"
+    with isolated_probe_host_env(clean_home):
+        baseline_caps = probe_host_runtime_capabilities()
+        assert baseline_caps == []
+        test_brief_budget_retains_full_commands_on_real_long_paths()
+
+    for cleared in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+    ):
+        monkeypatch.delenv(cleared, raising=False)
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED", raising=False)
+    monkeypatch.delenv("LOOPX_OFFLINE", raising=False)
+    monkeypatch.setenv("LOOPX_AUTO_CAPABILITY_PROBE", "1")
+
+    if auth_kind == "token":
+        expected_value = "ghp_synthetic_probe_token_fixture"
+    else:
+        auth_root = tmp_path / "synthetic-auth" / env_key.lower()
+        if auth_kind == "hosts_dir":
+            hosts_path = auth_root / "hosts.yml"
+        elif auth_kind == "xdg_hosts":
+            hosts_path = auth_root / "gh" / "hosts.yml"
+        else:
+            hosts_path = auth_root / "GitHub CLI" / "hosts.yml"
+        hosts_path.parent.mkdir(parents=True, exist_ok=True)
+        hosts_path.write_text("github.com:\n  user: synthetic-fixture\n", encoding="utf-8")
+        expected_value = str(auth_root)
+    monkeypatch.setenv(env_key, expected_value)
+
+    with isolated_probe_host_env(dirty_home):
+        assert env_key not in os.environ or os.environ[env_key] in {
+            str(dirty_home / ".config"),
+            str(dirty_home / "AppData" / "Roaming"),
+        }
+        assert probe_host_runtime_capabilities() == baseline_caps
+        test_brief_budget_retains_full_commands_on_real_long_paths()
+
+    assert os.environ.get(env_key) == expected_value
+
+
 @pytest.mark.parametrize("nested_temp", [False, True])
 def test_long_path_budget_uses_native_temp_without_a_drive_root_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested_temp: bool,
@@ -2107,10 +2249,7 @@ def test_todo_list_explicit_limit_stays_bounded_and_default_path_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         limited_command = _mode_variant_commands(
             project=project,
@@ -2188,10 +2327,7 @@ def test_todo_list_thin_reduces_crowded_output_and_keeps_default_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-thin") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         thin_command = _mode_variant_commands(
             project=project,
@@ -2249,10 +2385,7 @@ def test_todo_list_explicit_limit_bounds_monitor_and_blocker_lanes(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit-lanes") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         _write_todo_list_limit_stress_fixture(state_file)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _mode_variant_commands(
@@ -2448,3 +2581,28 @@ def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
             assert payload["scheduler_hint"].get("action") != (
                 "repair_scheduler_execution_context"
             )
+
+
+@pytest.mark.parametrize("initial_ping", ["1", None])
+def test_invoke_cli_isolates_usage_ping_and_restores_ambient_env(
+    monkeypatch: pytest.MonkeyPatch, initial_ping: str | None,
+) -> None:
+    if initial_ping is None:
+        monkeypatch.delenv("LOOPX_USAGE_PING", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_USAGE_PING", initial_ping)
+    monkeypatch.setenv("CODEX_THREAD_ID", "parent-thread")
+
+    observed: list[tuple[str | None, str | None]] = []
+
+    def fake_cli_main(args: list[str]) -> int:
+        observed.append((os.environ.get("LOOPX_USAGE_PING"), os.environ.get("CODEX_THREAD_ID")))
+        print("{}")
+        return 0
+
+    monkeypatch.setitem(globals(), "cli_main", fake_cli_main)
+    code, text = _invoke_cli(["--format", "json", "quota", "should-run"])
+    assert code == 0 and text == "{}\n"
+    assert observed == [("0", None)]
+    assert os.environ.get("LOOPX_USAGE_PING") == initial_ping
+    assert os.environ.get("CODEX_THREAD_ID") == "parent-thread"

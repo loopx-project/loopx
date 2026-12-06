@@ -67,6 +67,7 @@ class ChatConfigurationRequestMixin(
 
     def _configuration_post_routes(self) -> dict[str, Callable[[], None]]:
         return {
+            goal_api.CHAT_GOAL_REMOTE_AUTHORITY_INSPECTION_PATH: self._goal_remote_authority_inspect,
             media_api.CONTENT_MEDIA_PATH: self._content_media_request,
             accounts_api.CODEX_ACCOUNTS_PATH: self._codex_accounts_write,
             f"{accounts_api.CODEX_ACCOUNTS_PATH}/keys": self._codex_api_keys_write,
@@ -84,6 +85,7 @@ class ChatConfigurationRequestMixin(
             f"{storage_api.CHAT_GOAL_STORAGE_PATH}/import/apply": lambda: self._storage_import(action="apply"),
             f"{storage_api.CHAT_GOAL_STORAGE_PATH}/import/recover": lambda: self._storage_import(action="readback"),
             f"{backup_api.CONFIGURATION_BACKUP_PATH}/export": self._configuration_backup_export,
+            f"{backup_api.CONFIGURATION_BACKUP_PATH}/compare": self._configuration_backup_compare,
             f"{backup_api.CONFIGURATION_BACKUP_PATH}/restore": self._configuration_backup_restore,
             f"{recovery_api.STATE_RECOVERY_PATH}/archive": lambda: self._state_recovery_upload("archive"),
             f"{recovery_api.STATE_RECOVERY_PATH}/manifest": lambda: self._state_recovery_upload("manifest"),

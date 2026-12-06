@@ -137,7 +137,7 @@ export function TraceTimeline({ trace, selectedKey, hoverKey, onSelect }: {
                 )}
               </button>
               {tipIndex === i && (
-                <div className="ov-tip" style={{ left: center(bar) }} role="presentation">
+                <div className={`ov-tip${i <= 2 ? ' below' : ''}`} style={{ left: center(bar) }} role="presentation">
                   <strong>{bar.title}</strong>
                   {tipText(bar).map((line) => <span key={line}>{line}</span>)}
                 </div>
