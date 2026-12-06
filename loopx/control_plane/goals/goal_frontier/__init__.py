@@ -86,8 +86,10 @@ from .replan_rules import (
     GoalFrontierReplanRuleDecision,
     select_goal_frontier_replan_rule,
 )
+from ...work_items.progress_observation import required_semantic_outcomes
 from .semantic_history import (
     _latest_runs_for_goal,
+    _semantic_agent_context_for_goal,
     acknowledged_replan_obligation_id as _acknowledged_replan_obligation_id,
     latest_agent_vision_from_runs as latest_agent_vision_from_runs,
     latest_agent_vision_from_status_payload,
@@ -573,8 +575,27 @@ def _summary_task_counts(summary: Payload | None) -> dict[str, int]:
     }
 
 
+def _monitor_streak_obligation(agent_id: str | None, monitor_no_change_trigger: Payload) -> Payload:
+    return _build_frontier_obligation(
+        agent_id=agent_id, include_agent_id=True,
+        stall_threshold=MONITOR_NO_CHANGE_STREAK_THRESHOLD, trigger_count=1,
+        triggers=[monitor_no_change_trigger],
+        guidance_actions=["set_watch_expiry", "write_blocker", "supersede_monitor", "create_successor"],
+        todo_actions=[_add_todo_action(
+            "P1",
+            "resolve the stalled monitor lane with an expiry, blocker, supersede transition, or runnable successor",
+        )],
+        stop_subject="the replan",
+        recommended_action=(
+            "resolve the current agent's stalled monitor lane before another "
+            "quiet poll: set an expiry, write a blocker, supersede the monitor, "
+            "or create runnable successor work"
+        ),
+    )
+
+
 def _monitor_no_change_streak_trigger(
-    agent_todo_summary: Payload | None, *, agent_id: str | None,
+    agent_todo_summary: Payload | None, *, agent_id: str | None, excluded: frozenset[str] = frozenset(),
 ) -> Payload | None:
     if not isinstance(agent_todo_summary, dict):
         return None
@@ -584,6 +605,7 @@ def _monitor_no_change_streak_trigger(
     eligible = [
         item for item in monitor_items
         if isinstance(item, dict)
+        and item.get("todo_id") not in excluded
         and _todo_item_is_actionable_open(item)
         and _todo_task_class(item) == TODO_TASK_CLASS_MONITOR
         and not todo_item_is_watch_only_monitor(item)
@@ -595,10 +617,8 @@ def _monitor_no_change_streak_trigger(
     # selectable. Keep its eligibility facts, but share count/expiry/winner
     # selection and the existing public trigger with the typed replan owner.
     return project_replan_history(
-        operation="frontier_monitor_streak",
-        agent_id=agent_id,
-        agent_todos={"monitor_open_items": eligible},
-        streak_threshold=MONITOR_NO_CHANGE_STREAK_THRESHOLD,
+        operation="frontier_monitor_streak", agent_id=agent_id,
+        agent_todos={"monitor_open_items": eligible}, streak_threshold=MONITOR_NO_CHANGE_STREAK_THRESHOLD,
     )
 
 
@@ -866,6 +886,7 @@ def _build_rule_obligation(
     succession_gap_items: list[Payload], long_chain_observation: LongTodoChainObservation | None,
     long_chain_ack_decision: LongTodoChainAckDecision | None, monitor_no_change_trigger: Payload | None,
     capability_obligation: Payload | None, latest_replan_ack: Payload | None, prior_rearm_ack: Payload | None,
+    monitor_replan_checkpoints: Payload | None,
 ) -> Payload | None:
     rule = decision.rule
     if rule is GoalFrontierReplanRule.CAPABILITY_EVIDENCE_GAP:
@@ -906,23 +927,24 @@ def _build_rule_obligation(
             rearmed_after_obligation_id=long_chain_ack_decision.rearmed_after_obligation_id,
         )
     if rule is GoalFrontierReplanRule.MONITOR_NO_CHANGE_STREAK:
-        assert monitor_no_change_trigger is not None
-        return _build_frontier_obligation(
-            agent_id=agent_id, include_agent_id=True,
-            stall_threshold=MONITOR_NO_CHANGE_STREAK_THRESHOLD, trigger_count=1,
-            triggers=[monitor_no_change_trigger],
-            guidance_actions=["set_watch_expiry", "write_blocker", "supersede_monitor", "create_successor"],
-            todo_actions=[_add_todo_action(
-                "P1",
-                "resolve the stalled monitor lane with an expiry, blocker, supersede transition, or runnable successor",
-            )],
-            stop_subject="the replan",
-            recommended_action=(
-                "resolve the current agent's stalled monitor lane before another "
-                "quiet poll: set an expiry, write a blocker, supersede the monitor, "
-                "or create runnable successor work"
-            ),
-        )
+        excluded: set[str] = set()
+        while monitor_no_change_trigger:
+            obligation = _monitor_streak_obligation(agent_id, monitor_no_change_trigger)
+            monitor_id = monitor_no_change_trigger.get("todo_id")
+            checkpoint = (monitor_replan_checkpoints or {}).get(monitor_id)
+            if not isinstance(monitor_id, str) or not isinstance(checkpoint, dict) or not (
+                monitor_no_change_trigger.get("frontier_revision")
+                and checkpoint.get("frontier_revision") == monitor_no_change_trigger["frontier_revision"]
+                and checkpoint.get("obligation_id") == obligation["obligation_id"]
+                and isinstance(checkpoint.get("outcomes"), list)
+                and any(outcome in checkpoint["outcomes"] for outcome in required_semantic_outcomes(obligation))
+            ):
+                return obligation
+            excluded.add(monitor_id)
+            monitor_no_change_trigger = _monitor_no_change_streak_trigger(
+                agent_todo_summary, agent_id=agent_id, excluded=frozenset(excluded),
+            )
+        return None
     assert rule is GoalFrontierReplanRule.MONITOR_FRONTIER_EXHAUSTED
     return _build_frontier_obligation(
         stall_threshold=1, trigger_count=1,
@@ -962,6 +984,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     current_transition_replan_ack: Payload | None = None,
     acceptance_gaps: list[Payload] | None = None,
     monitor_lane_semantically_valid: bool = True,
+    monitor_replan_checkpoints: Payload | None = None,
     capability_obligation: Payload | None = None,
     vision_settlement_query: bool = False,
     _frontier_counts: dict[str, int] | None = None,
@@ -1055,6 +1078,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         succession_gap_items=succession_gap_items, long_chain_observation=long_chain_observation,
         long_chain_ack_decision=long_chain_ack_decision, monitor_no_change_trigger=monitor_no_change_trigger,
         capability_obligation=capability_obligation, latest_replan_ack=latest_replan_ack, prior_rearm_ack=prior_rearm_ack,
+        monitor_replan_checkpoints=monitor_replan_checkpoints,
     )
 
 
@@ -1352,11 +1376,19 @@ def build_goal_frontier_projection_context_from_status(
         replan_scope = autonomous_replan_scope_decision(
             replan_obligation, agent_id=agent_id, registered_agent_ids=registered_agent_ids,
         )
+    _, semantic_lane = _semantic_agent_context_for_goal(status_payload, goal_id=goal_id, agent_id=agent_id)
+    monitor_checkpoints = _as_dict(_as_dict(semantic_lane).get("monitor_replan_checkpoints"))
     bounded_research = _as_dict(status_payload.get("bounded_research_frontier"))
     frontier_replan_obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
         work_lane_contract=work_lane_contract, agent_id=agent_id,
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
+        monitor_replan_checkpoints=(
+            None if receipt_bound_replan_obligation_id else {
+                key: value for key, value in monitor_checkpoints.items()
+                if isinstance(value, dict) and value.get("goal_id") == goal_id
+            }
+        ),
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
         acceptance_gaps=acceptance_gaps,

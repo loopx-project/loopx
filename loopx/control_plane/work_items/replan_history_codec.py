@@ -205,6 +205,10 @@ def _todo_facts(value: Any, *, include_resume: bool, frontier: bool = False) -> 
             "target_key": str(item.get("target_key") or "").strip() or None,
             "watch_only": normalize_todo_watch_only(item.get("watch_only")) is True,
             "no_change_count": count,
+            **({"checked_at": _timestamp(item.get("last_checked_at")),
+                "result_hash": str(item.get("result_hash") or "").strip() or None,
+                "generation": str(item.get("material_change_generation") or 0)}
+               if frontier and item.get("last_checked_at") else {}),
             "due_at": _timestamp(item.get("next_due_at")),
             "expires_at": _timestamp(item.get("expires_at")),
         })
