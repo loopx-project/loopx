@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -352,6 +352,12 @@ test('the LoopX filter keeps threads and not-yet-imported sessions that belong t
   const goalSession = externalThreadRow({ agent: 'codex', sessionId: 's1', cwd: '/w', title: 'x', updatedAt: null, loopx: { ...info, missing: true } });
   const plainSession = externalThreadRow({ agent: 'codex', sessionId: 's2', cwd: '/w', title: 'y', updatedAt: null });
   assert.deepEqual([goalThread, plainThread, goalSession, plainSession].filter(isLoopxRow).map((r) => r.id), ['t1', 'ext:codex:s1']);
+  assert.equal(threadSidebarKind('t1', [goalThread, plainThread]), 'main');
+  assert.equal(threadSidebarKind('t2', [goalThread, plainThread]), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread, plainThread] }), 'ordinary');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: null, rows: [goalThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: null, selectedKind: 'main', rows: [goalThread, plainThread] }), 'main');
+  assert.equal(resolveSidebarTabKind({ stored: 'ordinary', selectedKind: 'main', rows: [goalThread] }), 'ordinary');
 });
 
 test('a collaboration keeps only its active lead as a top-level row; retired leads and members stay out', () => {

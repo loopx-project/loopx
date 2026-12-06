@@ -1170,9 +1170,27 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     });
     const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
     assert.equal(dualBtn.props['aria-haspopup'], 'menu');
-    // Compact 2-segment toggle replaces the noisy filter strip: all 3 displayed rows show by default, and toggling "loop" shows only the loop row.
+    // Compact 2-segment toggle strictly partitions ordinary chats ("对话") and Goal loops ("loop") so no thread appears in both tabs.
     assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).length, 0);
-    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
+    assert.deepEqual(
+      new Set(
+        mergedRenderer.root
+          .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+          .map((node) => node.props['data-thread-id']),
+      ),
+      new Set(['remote-chat', 'remote-lead']),
+    );
+    await act(async () => {
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(
+      mergedRenderer.root
+        .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+        .map((node) => node.props['data-thread-id']),
+      ['local-loop'],
+    );
+    // Clicking the active "loop" segment again keeps "loop" active instead of falling back to "all".
     await act(async () => {
       mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
       await tick();
@@ -1187,7 +1205,14 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
       await tick();
     });
-    assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
+    assert.deepEqual(
+      new Set(
+        mergedRenderer.root
+          .findAll((node) => typeof node.props?.['data-thread-id'] === 'string')
+          .map((node) => node.props['data-thread-id']),
+      ),
+      new Set(['remote-chat', 'remote-lead']),
+    );
     mergedRenderer.unmount();
 
     // Default Sidebar groups: need + working + pinned (original semantics) + recent (with projects/sections/+ preserved in recent-activity order), omitting empty groups.

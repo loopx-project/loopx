@@ -3846,6 +3846,8 @@ export const ja: Messages = {
   'sidebar.statusRunningShort': '実行中',
   'sidebar.modeChat': '会話',
   'sidebar.modeLoop': 'loop',
+  'sidebar.emptyLoop': 'loop はまだありません。右上の新規作成から始めましょう。',
+  'sidebar.emptyLoopPhone': 'loop はまだありません。右上の新規作成から始めましょう。',
   'rail.label': 'コンテキストバー',
   'rail.expand': 'ツールバーを展開',
   'rail.collapse': 'ツールバーを折りたたむ',

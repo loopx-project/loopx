@@ -3848,6 +3848,8 @@ export const zh = {
   'sidebar.statusRunningShort': '运行中',
   'sidebar.modeChat': '对话',
   'sidebar.modeLoop': 'loop',
+  'sidebar.emptyLoop': '还没有 loop。点右上角“新建”开始第一个。',
+  'sidebar.emptyLoopPhone': '还没有 loop。点右上角“新建”开始第一个。',
   'rail.label': '上下文工具栏',
   'rail.expand': '展开工具栏',
   'rail.collapse': '收起工具栏',
