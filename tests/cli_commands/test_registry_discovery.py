@@ -210,3 +210,35 @@ def test_global_registry_selection_does_not_follow_source_and_keeps_duplicate_di
     assert selected["selection"]["next_offset"] == 1
     assert len(selected["goals"]) == 1
     assert selected["goal_count"] == 32
+
+
+@pytest.mark.parametrize("content", ["[]", '"registry"', "{not json", '{"goals": {"g": {}}}'])
+def test_undecodable_registry_is_reported_without_a_traceback(tmp_path, content):
+    path = tmp_path / "registry.json"
+    path.write_text(content, encoding="utf-8")
+    result, payload = read_registry(path)
+    assert result.returncode == 1 and payload["ok"] is False and payload["error"]
+    assert "Traceback" not in result.stderr
+    directory = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", "--registry", str(path), "--format", "json",
+         "agent-directory", "--goal-id", "g"],
+        text=True, capture_output=True, timeout=60, env={**os.environ, "LOOPX_USAGE_PING": "0"},
+    )
+    assert directory.returncode != 0 and "Traceback" not in directory.stderr
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_unreadable_registry_is_reported_without_a_traceback(tmp_path):
+    path = tmp_path / "registry.json"
+    path.write_text('{"goals": []}', encoding="utf-8")
+    path.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", "--registry", str(path), "--format", "json", "registry"],
+            text=True, capture_output=True, timeout=60, env={**os.environ, "LOOPX_USAGE_PING": "0"},
+        )
+    finally:
+        path.chmod(0o600)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 1 and payload["ok"] is False and payload["error"]
+    assert "Traceback" not in result.stderr
