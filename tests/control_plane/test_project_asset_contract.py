@@ -263,3 +263,43 @@ def test_paired_origin_main_behavioral_parity() -> None:
         return {"item": item, "attached": attached, "handoff": handoff_proj}
 
     assert _build_enriched(pa) == _build_enriched(baseline)
+
+
+def test_project_asset_deferred_resume_candidates_stay_claimant_fair() -> None:
+    from loopx.control_plane.work_items.project_asset_todo_summary import (
+        build_project_asset_todo_summary,
+    )
+
+    ready_candidates = [
+        {"todo_id": f"todo_ops_{idx}", "text": f"Ops {idx}", "claimed_by": "operations", "resume_ready": True}
+        for idx in range(5)
+    ] + [
+        {"todo_id": f"todo_scout_{idx}", "text": f"Scout {idx}", "claimed_by": "value-scout", "resume_ready": True}
+        for idx in range(4)
+    ] + [
+        {"todo_id": "todo_builder_1", "text": "Builder ready", "claimed_by": "personal-bots-builder", "resume_ready": True},
+        {"todo_id": "todo_unclaimed_1", "text": "Unclaimed ready", "resume_ready": True},
+    ]
+    summary = build_project_asset_todo_summary(
+        {
+            "open_count": 0,
+            "deferred_count": len(ready_candidates),
+            "deferred_items": ready_candidates,
+            "deferred_resume_candidates": ready_candidates,
+        },
+        role="agent",
+        item_limit=3,
+        deferred_item_limit=8,
+        advancement_task_class="advancement_task",
+        open_todo_items=lambda _td, limit=3, source_keys=(): [],
+        compact_todo_item=lambda x: dict(x),
+        todo_lane_items=lambda _td, _lane, limit=3: [],
+        todo_item_is_actionable_open=lambda _x: True,
+        todo_item_task_class=lambda _x: "advancement_task",
+    )
+    assert summary is not None
+    kept_ids = [row["todo_id"] for row in summary["deferred_resume_candidates"]]
+    assert "todo_builder_1" in kept_ids
+    assert "todo_unclaimed_1" in kept_ids
+    assert "todo_ops_0" in kept_ids
+    assert "todo_scout_0" in kept_ids
