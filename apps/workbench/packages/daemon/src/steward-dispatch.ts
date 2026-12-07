@@ -32,6 +32,7 @@ import {
 } from './dispatch-presets.js';
 import {
   MainConversationWakeRelay,
+  STARTUP_RECONCILED_FINGERPRINT_PREFIX,
   type MainWakeSignal,
   type SupervisionWakePolicy,
 } from './steward-main-wake.js';
@@ -283,6 +284,12 @@ export interface StewardDispatchDeps {
   loopx?: LoopxService;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
   wakeDebounceMs?: number;
+  /** Optional clock override for MainConversationWakeRelay freshness guards. */
+  wakeNow?: () => number;
+  /** Optional daemon boot boundary override (ms since epoch) for MainConversationWakeRelay. */
+  wakeStartedAtMs?: number;
+  /** Optional maximum age (ms) for settled transitions eligible to wake Main Conversation. */
+  maxWakeStaleAgeMs?: number;
 }
 
 interface StewardTaskRow {
@@ -553,6 +560,9 @@ export class StewardDispatchService {
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
       debounceMs: deps.wakeDebounceMs,
+      now: deps.wakeNow,
+      startedAtMs: deps.wakeStartedAtMs,
+      maxStaleAgeMs: deps.maxWakeStaleAgeMs,
     });
     this.reconcileOnStart();
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
@@ -592,16 +602,21 @@ export class StewardDispatchService {
   markTaskCompleted(taskId: string, opts: { summary?: string | null } = {}): StewardTaskRecord | null {
     const task = this.getTask(taskId);
     if (!task) return null;
+    const prevSettledAt = task.settledAt;
     const now = new Date().toISOString();
     task.status = 'completed';
     task.settledAt = now;
     task.updatedAt = now;
     this.updateTask(task);
-    this.mainWake.schedule(task, {
-      reason: 'completed',
-      turnId: task.lastTurnId,
-      reviewSummary: opts.summary ?? null,
-    });
+    this.mainWake.schedule(
+      task,
+      {
+        reason: 'completed',
+        turnId: task.lastTurnId,
+        reviewSummary: opts.summary ?? null,
+      },
+      { transitionAtIso: prevSettledAt },
+    );
     if (task.lockDir) {
       const lockDir = task.lockDir;
       queueMicrotask(() => {
@@ -620,6 +635,7 @@ export class StewardDispatchService {
     task.settledAt = null;
     task.updatedAt = now;
     this.updateTask(task);
+    this.mainWake.clearStartupReconciled(taskId);
     this.mainWake.cancelPendingTask(taskId);
     return task;
   }
@@ -770,9 +786,33 @@ export class StewardDispatchService {
       const thread = row.thread_id ? this.deps.store.getThread(row.thread_id) : null;
       if (!thread || thread.status !== 'running') {
         const nextStatus: StewardTaskStatus = thread?.status === 'error' ? 'failed' : 'idle';
+        // Preserve the child thread's actual terminal timestamp rather than stamping daemon boot `now`,
+        // and mark this reconciled turn so restart catch-up never wakes Main Conversation chat.
+        const lastTurnId =
+          row.last_turn_id ?? (row.thread_id ? this.deps.store.listTurns(row.thread_id).at(-1)?.turnId ?? null : null);
+        const lastTerminalTs =
+          row.thread_id && lastTurnId
+            ? this.deps.store
+                .listTurnEvents(row.thread_id, lastTurnId)
+                .filter((ev) => ev.type === 'turn.done' || ev.type === 'turn.error')
+                .at(-1)?.ts ?? null
+            : null;
+        const settledAt = lastTerminalTs ?? thread?.updatedAt ?? row.updated_at ?? row.started_at ?? row.created_at ?? now;
+        const token = lastTurnId ?? settledAt;
+        const reconciledFp = `${STARTUP_RECONCILED_FINGERPRINT_PREFIX}${token}`;
         this.deps.store.db
-          .prepare(`UPDATE steward_tasks SET status = ?, settled_at = ?, updated_at = ? WHERE id = ?`)
-          .run(nextStatus, now, now, row.id);
+          .prepare(
+            `UPDATE steward_tasks
+             SET status = ?,
+                 last_turn_id = COALESCE(?, last_turn_id),
+                 settled_at = ?,
+                 updated_at = ?,
+                 main_wake_fingerprint = COALESCE(main_wake_fingerprint, ?),
+                 main_woken_at = COALESCE(main_woken_at, ?)
+             WHERE id = ?`,
+          )
+          .run(nextStatus, lastTurnId, settledAt, now, reconciledFp, settledAt, row.id);
+        this.mainWake.markStartupReconciled(row.id, token);
         if (row.lock_dir) lockDirs.add(row.lock_dir);
       }
     }
@@ -2005,6 +2045,7 @@ export class StewardDispatchService {
       };
       // Persist running ownership before startTurn so concurrent dispatches observe the lock atomically.
       this.updateTask(task);
+      this.mainWake.clearStartupReconciled(task.id);
 
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
@@ -2944,6 +2985,10 @@ export class StewardDispatchService {
           });
         }
       } else if (settled.nextStatus === 'failed') {
+        if (isError && ev.data?.code === 'interrupted') {
+          this.mainWake.cancelPendingTask(settled.id);
+          continue;
+        }
         const willRetry = this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage) ?? false;
         if (!willRetry) {
           const haltedSiblings = updated.planId

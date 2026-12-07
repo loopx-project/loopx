@@ -995,12 +995,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     }
     return goalFetched;
   }, [events, goalFetched]);
-  const rulerTurnIds = useMemo(() => [...new Set([...historyTurnIds, ...turnPreviewMap.keys()])], [historyTurnIds, turnPreviewMap]);
+  const rulerTurnIds = useMemo(
+    () => [...new Set([...historyTurnIds, ...turnPreviewMap.keys()])].filter((id): id is string => typeof id === 'string' && id.length > 0),
+    [historyTurnIds, turnPreviewMap],
+  );
   // What the user last sent here, for a box that was reloaded mid-send to learn that its message arrived.
   const lastSent = useMemo(() => {
     for (let i = timeline.items.length - 1; i >= 0; i--) {
       const item = timeline.items[i];
-      if (item.kind === 'user' && !item.coordination && !item.optimistic && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
+      if (item.kind === 'user' && !item.coordination && !item.childTaskReport && !item.optimistic && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
     }
     return null;
   }, [timeline.items]);
@@ -4256,10 +4259,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           </div>
         ) : (
         <div key="thread" className="scroller" ref={scrollerRef} data-note-target={composerDraftKey} data-note-thread={selectedId ?? undefined} onScroll={onScroll} {...gestureProps}>
-          {selected && !controller.turn && !controller.discovering && <TurnRuler key={selected.id} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
+          {selected && !controller.turn && !controller.discovering && <TurnRuler key={`ruler:${selected.id}`} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
           {selected && (controller.discovering || (!controller.turn && eventsLoading)) && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
-          {selected ? !controller.discovering && (!controller.unavailable || controller.turn) && <ControllerConversation key={selected.id} turn={controller.turn}>
+          {selected ? !controller.discovering && (!controller.unavailable || controller.turn) && <ControllerConversation key={`conversation:${selected.id}`} turn={controller.turn}>
             <ThreadView
               key={selected.id}
               historyApi={api ?? undefined}
