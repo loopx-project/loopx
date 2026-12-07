@@ -691,17 +691,34 @@ test('default daemon path without independent reviewer holds task pending_verifi
     assert.equal(reviews[0]!.closeout?.verification, 'agent_reported');
     assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
 
-    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording.
+    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording
+    // and projects pending_verification review state so the UI can show honest status + owner decision controls.
     const surf = await h.ledger.inbox.surface(h.now());
     const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
     assert.ok(revItem);
     assert.match(revItem.summary ?? '', /Worker 自述/);
+    assert.equal(revItem.reviewStatus, 'pending_verification');
+    assert.match(revItem.reviewSummary ?? '', /保持待核/);
 
     // Subsequent tick on the same turn does not spam duplicate reviews or auto-complete.
     const tick2 = await h.ledger.supervision.tick(h.now() + 30_000);
     assert.equal(tick2.reviewsRun, 0);
     assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'idle');
     assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+
+    // Explicit owner acceptance via HTTP review endpoint completes the task and removes it from stewardReviewing.
+    const acceptRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${encodeURIComponent(taskId)}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: 'accepted' }),
+    });
+    assert.equal(acceptRes.status, 200);
+    const acceptBody = (await acceptRes.json()) as { verdict: string };
+    assert.equal(acceptBody.verdict, 'accepted');
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'completed');
+    const surfAfterAccept = await h.ledger.inbox.surface(h.now());
+    assert.equal(surfAfterAccept.stewardReviewing.some((item) => item.taskId === taskId), false);
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 1);
   } finally {
     await h.cleanup();
   }
