@@ -30,7 +30,7 @@ from .codex_cli import (
 from .decision_capture import open_regular_capture
 from .codex_sessions import codex_session_profile_digest
 from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
-from .executor import MATERIAL_HOST_RESULT_KINDS
+from .executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS
 from .host_failure import BuiltInHostError
 from .host_process_transport import HostOutputLines
 from .journal_store import remember_controller_turn, turn_journal_path, turn_runtime_artifact_mutation
@@ -38,6 +38,13 @@ from .journal_store import remember_controller_turn, turn_journal_path, turn_run
 
 def _object_schema(fields: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+
+
+def _controller_decision_schema(result: dict[str, Any]) -> dict[str, Any]:
+    return _object_schema({
+        "instruction": {"type": ["string", "null"]},
+        "result": {"anyOf": [result, {"type": "null"}]},
+    })
 
 
 _WORKER_RESULT = _object_schema({"finding": {"type": "string"},
@@ -170,8 +177,15 @@ def run_codex_roles(
 
     prompt, result_schema = prepare_codex_cli_input(request, required_write_scope=write_scope)
     options = _role_options(workspace, binary, remaining())
-    decision_schema = _object_schema({"instruction": {"type": ["string", "null"]},
-        "result": {"anyOf": [result_schema, {"type": "null"}]}})
+    # The model-facing schema follows the existing Worker-return requirement.
+    before_worker_schema = _controller_decision_schema({
+        **result_schema,
+        "properties": {
+            **result_schema["properties"],
+            "result_kind": {"type": "string", "enum": sorted(kind.value for kind in STOP_HOST_RESULT_KINDS)},
+        },
+    })
+    assessment_schema = _controller_decision_schema(result_schema)
     sessions = dict(inherited_sessions or {})
     observed_sessions: dict[str, str] = {}
     native_calls: dict[str, dict[str, Any]] = {}
@@ -365,15 +379,18 @@ def run_codex_roles(
             pass
         return returned
 
-    message = prompt + (
-        "\nYou are the Controller for this admitted Turn. Inspect the workspace and delegate its work "
-        "to the isolated Worker through instruction. Give the Worker the task and relevant success criteria, "
-        "with no private Core data, Turn credentials, or authority. Check the returned artifacts and direct "
-        "corrections if needed. Return only the typed result to close the Turn, or a scoped instruction "
-        "to continue. Set the unused field to null. Core independently validates and settles the result."
-    )
+    message = (
+        "You are the Controller for this admitted Turn. Use the following complete Turn request as "
+        "the authority for the role pair. Inspect the workspace as needed. Before a Worker return, "
+        "give the isolated Worker a scoped instruction for eligible work or return a typed stop result "
+        "when the admitted contract requires it. Include task and success criteria in the instruction "
+        "without private Core data, Turn credentials, or authority. After a Worker return, verify its "
+        "artifacts and choose a further scoped instruction or the typed Turn result. Set the unused "
+        "field to null. Core independently validates and settles the result.\n\n"
+    ) + prompt
     while True:
-        decision = send("controller", message, decision_schema)
+        schema = assessment_schema if "worker" in native_calls else before_worker_schema
+        decision = send("controller", message, schema)
         instruction, result = decision.get("instruction"), decision.get("result")
         if result is not None:
             if instruction is not None or not isinstance(result, dict):

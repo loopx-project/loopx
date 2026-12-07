@@ -77,6 +77,7 @@ elif prompt.startswith("Worker return:"):
     packet = json.loads(prompt.rsplit("\n", 1)[1])
     assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
+    Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
     final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
     final.update(schema_version="loopx_turn_result_v0", turn_key=Path(__TURN_KEY__).read_text(),
         result_kind="validated_progress", completed_phases=["host_execute", "typed_result"],
@@ -91,6 +92,8 @@ else:
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
+    schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
+    Path(__CONTROLLER_SCHEMA_DIR__, "initial.json").write_text(json.dumps(schema))
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}
 
 home = Path(os.environ["CODEX_HOME"])
@@ -121,6 +124,7 @@ print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
         "__QUEUE_PROBE__": str(queue_probe) if queue_probe else "",
         "__EXPECTED__": expected,
         "__TURN_KEY__": str(root / "fixture-turn-key.txt"),
+        "__CONTROLLER_SCHEMA_DIR__": str(root),
     }
     for name, value in replacements.items():
         source = source.replace(name, repr(value))
@@ -237,6 +241,14 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     assert not replay["effects"]["host_invoked"] and journal.read_bytes() == first
     assert [json.loads(line) for line in activity.read_text().splitlines()] == calls
     if case == "accepted":
+        from loopx.control_plane.turn_driver.executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS
+
+        def kinds(phase):
+            schema = json.loads((tmp_path / (phase + ".json")).read_bytes())
+            return set(schema["properties"]["result"]["anyOf"][0]["properties"]["result_kind"]["enum"])
+
+        assert kinds("initial") == STOP_HOST_RESULT_KINDS
+        assert kinds("assessment") == STOP_HOST_RESULT_KINDS | MATERIAL_HOST_RESULT_KINDS
         identical_code, identical = smoke["_run_cli"]([
             *argv, *preview, "--iteration-context", "fresh", "--execute",
         ])
