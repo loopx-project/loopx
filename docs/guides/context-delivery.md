@@ -167,6 +167,16 @@ response's `recovery` identifies its complete current required view;
 `context_details` can identify the original capture containing deferred evidence.
 Do not substitute one file's hash for another's.
 
+For native task-lease recovery, run the returned `readiness_command`, then use
+its digest in `ready_context_command_template`. Keep the template's native
+context directory. The readiness capture's staging directory holds the source
+file. Before claiming, the native session records the path, device, and inode
+of its journal directory. The publisher checks that reservation with the
+original claim, Turn, and capture, including when another directory contains
+a complete copy of the session or replaces the directory at the same path.
+An older reservation without the directory binding still supports receipt
+readback by the original digest.
+
 - Use known JSON Pointers directly; repeat `--select` for related fields.
 - For an unknown pointer, list the nearest known parent with
   `--list /interaction_contract --list-depth 2`. This is equivalent to
