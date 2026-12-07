@@ -29,6 +29,18 @@ test("a managed work identity is registration-bound and never chosen from the ex
     {goal_instance_id: "replaced"}, {managed_workspace_path: "/other"}, {executor_endpoint_id: "other"}]) {
     assert.throws(() => admitManagedSessionTurn({...params, session: {...session, ...changed}}));
   }
+  const source = {operation_id: "inbox." + "b".repeat(64), route: "updates"};
+  const enrolled = {...session, continue_goal: true, continuation_reply_route: source.route};
+  const read = {...request, todo_id: null, turn_instance_id: "managed-session." + source.operation_id, inbox_read: source};
+  const admitted = {...params, session: enrolled, request: read};
+  assert.deepEqual(admitManagedSessionTurn(admitted).actor, request.actor);
+  for (const changed of [
+    {...admitted, session: {...enrolled, continue_goal: false}},
+    {...admitted, request: {...read, inbox_read: {...source, route: "another"}}},
+    {...admitted, request: {...read, turn_instance_id: "another"}},
+    {...admitted, request: {...read, todo_id: "todo_other"}},
+    {...admitted, request: {...read, inbox_read: {...source, command: "outside"}}},
+  ]) assert.throws(() => admitManagedSessionTurn(changed));
   const watch = {todo_id: "todo_watch", target_key: `managed-session-watch.${session.session_id}`,
     task_class: "continuous_monitor", action_kind: "local_runtime_observe", claimed_by: "writer",
     watch_only: true, status: "open", next_due_at: "2030-01-01T00:00:00Z"};

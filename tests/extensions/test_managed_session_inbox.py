@@ -45,32 +45,38 @@ def test_source_receipt_precedes_ack_and_pending_source_does_not_starve_peer(mon
 
 
 def test_worker_admission_recognizes_own_accepted_turn_only(monkeypatch):
-    from loopx.capabilities.native_chat import steward_managed_mode
-
     service = Mock()
     actor = {"goal_id": "goal", "agent_id": "agent", "workspace_path": "/tmp", "session_id": "sid"}
     row = {"continue_goal": True, "goal_id": "goal", "managed_agent_id": "agent", "continuation_reply_route": "updates"}
+    event = {"event_id": "event", "message_id": "message", "content": "question"}
     service.store.load_session.return_value = row
     service.store.turn_for_client.return_value = None
-    event = {"event_id": "event", "message_id": "message", "content": "question"}
+    service.submit.return_value = ({"turn_id": "accepted"}, True)
     monkeypatch.setattr(inbox, "_source_items", lambda *args: [event])
-    identity = Mock()
-    monkeypatch.setattr(steward_managed_mode, "require_managed_agent_session", identity)
+    guard = {"effective_action": "lark_inbox_reply_due"}
+    assert inbox.handle_managed_inbox(service, actor, guard) == {"turn_id": "accepted"}
+    service.submit.assert_called_once_with("sid", agent_id="agent", operation_id=inbox._key(event),
+                                           _automatic=True, _inbox_route="updates")
+    service.controller.submit_turn.assert_not_called()
+    row["active_turn_id"] = "accepted"
+    request = {"actor": actor, "inbox_read": {"operation_id": inbox._key(event), "route": "updates"}}
+    plan = {"ok": True, "status": "capability_action_required", "work_contract": guard, "capability_action": {
+        "intent": {"schema_version": "operator_inbox_turn_read_v0", "goal_id": "goal", "agent_id": "agent"}}}
+    adapter = Mock()
+    adapter.session._launch_guard = None
 
-    def dispatch(**kwargs):
-        check = kwargs["_goal_commit"]
-        with check():
-            row["active_turn_id"] = "accepted"
-            service.store.turn_for_client.return_value = {"turn_id": "accepted"}
-        with check():
-            identity.assert_called_once()
-        row["active_turn_id"] = "unrelated"
-        with pytest.raises(ValueError, match="another turn"), check():
+    def start(message, sink, policy):
+        assert policy == {"type": "readOnly", "networkAccess": False}
+        with adapter.session._launch_guard():
             pass
-        return {"turn_id": "accepted"}, True
+        row["active_turn_id"] = "unrelated"
+        with pytest.raises(ValueError, match="another turn"), adapter.session._launch_guard():
+            pass
+        return {"message": "pending"}
 
-    service.controller.submit_turn.side_effect = dispatch
-    assert inbox.handle_managed_inbox(service, actor, {"effective_action": "lark_inbox_reply_due"}) == {"turn_id": "accepted"}
+    adapter.start_native_task_turn.side_effect = start
+    assert inbox.run_inbox_read(service, request, plan, adapter, None, "accepted")["message"] == "pending"
+    assert adapter.session._launch_guard is None
 
 
 def test_mixed_collector_page_requires_material_owners_pending_disposition(monkeypatch):
@@ -107,7 +113,8 @@ def test_follow_up_records_verified_todo_from_registered_actor(monkeypatch):
     monkeypatch.setattr(steward_commands, "native_command", create)
     inbox.handle_managed_inbox(service, actor, {"effective_action": "operator_inbox_material_review_due"})
     arguments = create.call_args.args[1]
-    assert arguments[arguments.index("--agent-id") + 1] == arguments[arguments.index("--claimed-by") + 1] == "worker"
+    assert "--agent-id" not in arguments
+    assert arguments[arguments.index("--claimed-by") + 1] == "worker"
     options = effect.call_args.args
     assert json.loads(options[options.index("--effect-receipt-json") + 1])["effect_id"] == "todo"
     effect.reset_mock()
@@ -115,3 +122,26 @@ def test_follow_up_records_verified_todo_from_registered_actor(monkeypatch):
     with pytest.raises(ValueError, match="no Goal Todo receipt"):
         inbox.handle_managed_inbox(service, actor, {"effective_action": "operator_inbox_material_review_due"})
     effect.assert_not_called()
+
+
+def test_attachment_only_material_uses_the_original_capture(tmp_path, monkeypatch):
+    from tests.extensions.test_operator_inbox_material_review import _config, _ingest
+    from loopx.extensions.lark.routed_inbox import inspect_routed_lark_event_inbox, read_routed_material_review
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+
+    def provider(controller, actor, operation, *args):
+        if operation == "drain":
+            return inspect_routed_lark_event_inbox(project=tmp_path, config_path=config)
+        assert operation == "material-read"
+        return read_routed_material_review(project=tmp_path, config_path=config, message_id=args[-1])
+
+    monkeypatch.setattr(inbox, "_inbox", provider)
+    guard = {"effective_action": "operator_inbox_material_review_due", "work_lane_contract": {
+        "obligation": "drain_operator_inbox_material_review_due", "must_attempt_work": True}}
+    text, attachment = inbox._source_items(Mock(), {}, guard, None)
+    assert text["message_id"] == "om_material_text" and "attachment_count" not in text
+    assert attachment["message_id"] == "om_material_attachment"
+    assert attachment["event_id"] == "evt_material_attachment" and attachment["content"] == ""
+    assert attachment["attachment_count"] == 1

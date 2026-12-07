@@ -277,6 +277,11 @@ def execute_steward_turn(
         }
 
     def prepare_native_task(decision: Mapping[str, object]) -> str | None:
+        if request.get("inbox_read"):
+            from ...extensions.lark.managed_session_inbox import require_inbox_lane
+
+            require_inbox_lane(decision)
+            return None
         nonlocal managed_lease, managed_lease_request, preparation_status
         from ...control_plane.turn_driver.codex_execution_preparation import compact_execution_preparation_request
 
@@ -311,6 +316,8 @@ def execute_steward_turn(
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer
         current(None)
+        if request.get("inbox_read"):
+            raise ValueError("the original Inbox source cannot execute another lane")
         authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
@@ -663,6 +670,10 @@ def execute_steward_turn(
             )
 
         run_primary_turn()
+        if request.get("inbox_read"):
+            from ...extensions.lark.managed_session_inbox import run_inbox_read
+
+            return run_inbox_read(managed_turn, request, result, adapter, event_sink, turn_id)
         if (
             (steward_advancement or managed_native)
             and request.get("todo_id")

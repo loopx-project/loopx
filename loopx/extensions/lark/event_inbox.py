@@ -508,7 +508,10 @@ def _event_from_file(path: Path) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    return _event_from_payload(payload)
+    event = _event_from_payload(payload)
+    if event and type(stamp := payload.get("live_mention_received_at_ms")) is int and stamp > 0:
+        event["live_mention_received_at_ms"] = stamp
+    return event
 
 
 def _pending_events(config: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
@@ -791,6 +794,7 @@ def ingest_lark_event_inbox(
     project: str | Path,
     config_path: str | Path,
     events: Sequence[object],
+    live_received_at_ms: int | None = None,
     execute: bool = False,
 ) -> dict[str, Any]:
     """Persist canonical compact events supplied by a host collector or backfill."""
@@ -823,6 +827,14 @@ def ingest_lark_event_inbox(
         if event is None:
             invalid_count += 1
             continue
+        # Only the live receiver stamps an exact provider Bot mention. Public
+        # ingest and history import cannot supply freshness through event JSON.
+        if (type(live_received_at_ms) is int and live_received_at_ms > 0
+                and not event.get("historical_context_only") and event.get("sender_type") == "user"
+                and event.get("target_mention_count") == 1 and isinstance(payload, Mapping)
+                and isinstance(payload.get("mentions"), list)
+                and (config["reply"].get("bot_app_id") or config["reply"].get("bot_open_id"))):
+            event["live_mention_received_at_ms"] = live_received_at_ms
         message_id = event["message_id"]
         if message_id in existing_message_ids or message_id in candidates:
             duplicate_count += 1

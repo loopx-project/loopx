@@ -22,6 +22,32 @@ The protocol is host-neutral. A Codex CLI adapter is the first target, but the
 driver lifecycle must not depend on Codex-specific session files, transcript
 formats, or benchmark task schemas.
 
+### Inbox and active Turn delivery
+
+At Turn start, the native driver observes the original Goal and agent's local
+Inbox hook. A due Lark reply or material review can produce a scoped
+`capability_action_required` result from `turn run-once` with no selected Todo.
+An enrolled Workbench employee consumes that read on its original session.
+The provider checks the selected source again before starting the read-only
+model Turn. A verified reply or a recorded material disposition settles that
+source. Normal Goal work can then resume.
+
+For an already running Turn, Workbench and Lark can use
+`steer_active_turn` with the ingress ID and captured Turn ID. A retry uses the
+delivery receipt. If the captured Turn has ended, the receiver can report the
+mismatch without sending to its successor. For an enrolled employee, the live
+collector stamps verified Bot mentions on receipt. While the original business
+Turn is running, its worker checks the enrolled Inbox for new plain-text
+mentions and steers that Turn. History imports and attachment reviews keep
+their Inbox handling. The delivery receipt records that the model received
+the message. The Inbox provider separately verifies a reply on the original post.
+Stopping execution is a distinct
+operation, `interrupt_turn(session_id, turn_id)`.
+
+原生 Turn 在启动时读取原 Goal 和员工的 Inbox。有待处理群消息时，员工可在原会话内
+领取原帖，无需先创建 Todo。回复回读成功或材料处理结果落盘后，原目标可继续推进。
+运行中追加指令用 steer 绑定具体回合，明确要求停止时用 interrupt。
+
 The [controller/executor RFC](../../architecture/rfcs/controller-executor-unified-contract-v0.md)
 proposes reusing this governed lifecycle across managed, attached heartbeat and
 external-worker paths. A Turn remains the admitted work/settlement unit, not one
