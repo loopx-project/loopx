@@ -22,29 +22,16 @@ import {
 import {sqliteAuthorityRuntime, type SqliteRuntimeInfo} from "./sqlite_runtime.ts";
 
 async function cleanupReservedBackup(destination: string, reservedId: VerifiedFileId | null): Promise<void> {
+  if (!reservedId) return;
   try {
-    if (process.platform !== "win32" && reservedId) {
-      const current = lstatSync(destination, {bigint: true, throwIfNoEntry: false});
-      if (current && !current.isSymbolicLink() && current.isFile() &&
-          current.dev === reservedId.dev && current.ino === reservedId.ino) {
-        await unlink(destination);
-      }
-    } else {
+    const current = lstatSync(destination, {bigint: true, throwIfNoEntry: false});
+    if (current?.isFile() && current.dev === reservedId.dev && current.ino === reservedId.ino) {
       await unlink(destination);
     }
+    // Only SQLite owns its journal files. A sibling pathname may already belong
+    // to a different backup or a replacement database.
   } catch {
     // Preserve the primary failure.
-  }
-  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-    try {
-      const sidecar = `${destination}${suffix}`;
-      const st = lstatSync(sidecar, {bigint: true, throwIfNoEntry: false});
-      if (st && !st.isSymbolicLink() && st.isFile()) {
-        await unlink(sidecar);
-      }
-    } catch {
-      // Preserve the primary failure.
-    }
   }
 }
 
@@ -60,7 +47,6 @@ export async function snapshotSqliteDatabase(source: string, destination: string
   const {driver, info} = sqliteAuthorityRuntime();
   const sourceStat = assertRegularSqliteFile(resolvedSource, "SQLite backup source");
   const db = new driver.DatabaseSync(resolvedSource, {readOnly: true, allowExtension: false});
-  let created = false;
   let reservedId: VerifiedFileId | null = null;
   try {
     verifyOpenedSqliteTarget(db, resolvedSource, sourceStat, "SQLite backup source");
@@ -70,7 +56,6 @@ export async function snapshotSqliteDatabase(source: string, destination: string
     // Never replace a caller's existing file, including a symlink or source alias.
     const openFlags = process.platform !== "win32" ? posixExclusiveCreateFlags() : "wx";
     const reserved = await open(resolvedDestination, openFlags, 0o600);
-    created = true;
     try {
       const reservedStat = await reserved.stat({bigint: true});
       reservedId = {dev: reservedStat.dev, ino: reservedStat.ino};
@@ -154,7 +139,7 @@ export async function snapshotSqliteDatabase(source: string, destination: string
     } finally { await handle.close(); }
     return info;
   } catch (error) {
-    if (created) await cleanupReservedBackup(resolvedDestination, reservedId);
+    await cleanupReservedBackup(resolvedDestination, reservedId);
     throw error;
   } finally { db.close(); }
 }
