@@ -76,11 +76,27 @@ def _read_git(args: list[str], *, cwd: Path) -> bytes:
     ).stdout
 
 
+def _matches_git_type_change(
+    rows: list[dict[str, Any]], status: str | None, totals: dict[str, Any] | None,
+) -> bool:
+    if status != "T" or totals is None or len(rows) != 2:
+        return False
+    if any(not row["line_counts_known"] or row.get("previous_filename") is not None for row in rows):
+        return False
+    added = next((row for row in rows if row["status"] == "added"), None)
+    removed = next((row for row in rows if row["status"] == "removed"), None)
+    return (
+        added is not None and removed is not None
+        and (added["additions"], added["deletions"]) == (totals["additions"], 0)
+        and (removed["additions"], removed["deletions"]) == (0, totals["deletions"])
+    )
+
+
 def _recover_git_pr_files(
     *, repository: str, snapshot: dict[str, Any], observed: list[dict[str, Any]],
     cwd: Path | None,
 ) -> list[dict[str, Any]] | None:
-    """Reconcile local immutable objects with API-confirmed rename pairs."""
+    """Reconcile local immutable objects with API renames and split type changes."""
     cwd = cwd if cwd is not None else Path.cwd()
     head, base = snapshot.get("headRefOid"), snapshot.get("baseRefOid")
     if any(not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid)
@@ -124,13 +140,16 @@ def _recover_git_pr_files(
                     tokens[i].decode("ascii") for i in range(0, len(tokens), 2)}
         if len(statuses) != len(inventory) or statuses.keys() != inventory.keys():
             return None
-        api_paths: set[str] = set()
-        rename_endpoints: set[str] = set()
+        rows_by_path: dict[str, list[dict[str, Any]]] = {}
         for item in observed:
-            path = item["path"]
-            if path in api_paths:
-                return None
-            api_paths.add(path)
+            rows_by_path.setdefault(item["path"], []).append(item)
+        rename_endpoints: set[str] = set()
+        for path, rows in rows_by_path.items():
+            if len(rows) > 1:
+                if not _matches_git_type_change(rows, statuses.get(path), inventory.get(path)):
+                    return None
+                continue
+            item = rows[0]
             if item.get("status") != "renamed":
                 continue
             old = item.get("previous_filename")
@@ -142,7 +161,7 @@ def _recover_git_pr_files(
             del inventory[old]
             inventory[path] = {"path": path, "additions": item["additions"],
                                "deletions": item["deletions"], "source": "github"}
-        if not api_paths <= inventory.keys():
+        if not rows_by_path.keys() <= inventory.keys():
             return None
         # Verify Git whole-diff totals with only API-confirmed rename folding.
         # Ordinary API rows may report 0/0 for generated/omitted diffs: replacing
@@ -153,9 +172,10 @@ def _recover_git_pr_files(
                 or sum(row["additions"] or 0 for row in inventory.values()) != snapshot["additions"]
                 or sum(row["deletions"] or 0 for row in inventory.values()) != snapshot["deletions"]):
             return None
-        for item in observed:
-            inventory[item["path"]] = {key: item[key] for key in
-                                      ("path", "additions", "deletions")} | {"source": "github"}
+        for path, rows in rows_by_path.items():
+            if len(rows) == 1:
+                inventory[path] = {key: rows[0][key] for key in
+                                   ("path", "additions", "deletions")} | {"source": "github"}
         return [inventory[path] for path in sorted(inventory)]
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError, KeyError):
         return None
@@ -170,8 +190,8 @@ def _fetch_complete_pr_files(
     run_gh_json: GitHubJsonRunner,
     snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]] | None:
-    # The ordinary REST path and closeout callers retain their existing contract.
-    # Only a declared API-cap-sized PR with a versioned snapshot may use Git.
+    # The ordinary REST and closeout routes stay on the API. A versioned
+    # snapshot can also reconcile a capped result or an exact split type change.
     recover = snapshot is not None and expected_count > 3000
     version_fields = ("headRefOid", "baseRefOid", "changedFiles", "additions", "deletions")
 
@@ -182,9 +202,14 @@ def _fetch_complete_pr_files(
             current.get(key) == cast(dict[str, Any], snapshot).get(key) for key in version_fields
         )
 
+    def verified_snapshot() -> bool:
+        return snapshot is not None and all(
+            type(snapshot.get(key)) is int and snapshot[key] >= 0
+            for key in version_fields[2:]
+        ) and same_snapshot()
+
     try:
-        if recover and (any(type(cast(dict[str, Any], snapshot).get(key)) is not int or cast(dict[str, Any], snapshot)[key] < 0
-                            for key in version_fields[2:]) or not same_snapshot()):
+        if recover and not verified_snapshot():
             return None
         payload = run_gh_json(
             ["api", "--paginate", "--slurp",
@@ -201,10 +226,11 @@ def _fetch_complete_pr_files(
                 if not isinstance(item, dict):
                     return None
                 path = item.get("filename") or item.get("path")
-                if not isinstance(path, str) or not path or path in paths:
+                if not isinstance(path, str) or not path or (path in paths and snapshot is None):
                     return None
                 paths.add(path)
-                if recover and any(type(item.get(key)) is not int for key in ("additions", "deletions")):
+                line_counts_known = all(type(item.get(key)) is int for key in ("additions", "deletions"))
+                if recover and not line_counts_known:
                     return None
                 additions = int(item.get("additions") or 0)
                 deletions = int(item.get("deletions") or 0)
@@ -212,13 +238,16 @@ def _fetch_complete_pr_files(
                     return None
                 row = {"path": path, "additions": additions, "deletions": deletions}
                 files.append(row)
-                observed.append(row | {"status": item.get("status"),
+                observed.append(row | {"status": item.get("status"), "line_counts_known": line_counts_known,
                                        "previous_filename": item.get("previous_filename")})
-        if len(files) == expected_count:
+        if len(paths) != len(files):
+            if len(paths) != expected_count or (not recover and not verified_snapshot()):
+                return None
+        elif len(files) == expected_count:
             # REST pages are not pinned to the GraphQL detail's revision. Even
             # an ordinary PR can change without changing its file count.
             return files if snapshot is None or same_snapshot() else None
-        if not recover or not files or len(files) > expected_count:
+        elif not recover or not files or len(files) > expected_count:
             return None
         recovered = _recover_git_pr_files(
             repository=repository, snapshot=cast(dict[str, Any], snapshot), observed=observed, cwd=cwd,
