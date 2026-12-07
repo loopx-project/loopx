@@ -35,9 +35,33 @@ export function GoalLifecycle({ token, goal, onChanged }: {
     setError(null);
     setPreviewing(operation);
     try {
-      const proposal = await previewLifecycle(token, goal.goalId, operation, {
-        summary: t('loopx.lifecycle.summary', operationWord(operation), goal.title),
-      });
+      const summary = t('loopx.lifecycle.summary', operationWord(operation), goal.title);
+      if (operation !== 'delete') {
+        // Stop and resume are reversible; apply directly in one menu click (retrying once on 409 stale).
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const proposal = await previewLifecycle(token, goal.goalId, operation, { summary });
+          if (proposal.status !== 'preview_ready') {
+            setError(t('loopx.lifecycle.notReady', proposal.error ?? proposal.status));
+            return;
+          }
+          try {
+            const applied = await applyLifecycle(token, proposal.proposalId);
+            if (applied.stale && attempt === 0) continue;
+            if (applied.status !== 'applied') {
+              setError(t('loopx.lifecycle.notReady', applied.error ?? applied.status));
+              return;
+            }
+            onChanged();
+            return;
+          } catch (cause) {
+            if (attempt === 0 && cause instanceof ActionError && cause.isStale) continue;
+            throw cause;
+          }
+        }
+        return;
+      }
+      // Delete is irreversible: keep explicit danger confirmation dialog.
+      const proposal = await previewLifecycle(token, goal.goalId, operation, { summary });
       if (proposal.status !== 'preview_ready') {
         setError(t('loopx.lifecycle.notReady', proposal.error ?? proposal.status));
         return;

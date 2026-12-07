@@ -14,8 +14,8 @@ export class HandoverReader {
     if (!this.store.getThread(id)) return undefined;
     let key = this.credentials.get(id);
     if (!key) { key = randomUUID(); this.credentials.set(id, key); }
-    return { LOOCHAT_HANDOVER_SOCKET: this.socket, LOOCHAT_HANDOVER_KEY: key,
-      LOOCHAT_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
+    return { LOOPX_WORKBENCH_HANDOVER_SOCKET: this.socket, LOOPX_WORKBENCH_HANDOVER_KEY: key,
+      LOOPX_WORKBENCH_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
 
   async command(key: string, input: Record<string, unknown>) {

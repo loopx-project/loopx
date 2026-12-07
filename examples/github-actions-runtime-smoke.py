@@ -19,11 +19,11 @@ NODE24_ACTION_MAJORS = {
 }
 
 PRIMARY_NODE_VERSION = "24"
-MINIMUM_NODE_VERSION = "22.22.3"
+MINIMUM_NODE_VERSION = "24.21.0"
 MINIMUM_NODE_ACTION_VERSION = MINIMUM_NODE_VERSION
 FORWARD_NODE_VERSION = "26"
-# SQLite needs both synchronous statement finalization and the WAL-reset fix.
-SQLITE_NODE_VERSION = "22.22.3"
+# SQLite and OAR runtime qualification align on Node 24.21.0.
+SQLITE_NODE_VERSION = "24.21.0"
 
 
 def declared_major(reference: str) -> str:
@@ -84,8 +84,12 @@ def main() -> int:
         r"^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
         python_workflow, re.MULTILINE | re.DOTALL,
     ))
-    for name in ("typescript-core", "node-minimum-compatibility", "dashboard-acceptance", "windows-powershell"):
+    for name in ("typescript-core", "dashboard-acceptance", "windows-powershell"):
         assert SQLITE_NODE_VERSION in node_version_pattern.findall(jobs[name]), name
+    assert (
+        MINIMUM_NODE_ACTION_VERSION
+        in node_version_pattern.findall(jobs["node-minimum-compatibility"])
+    ), "node-minimum-compatibility"
     assert "node-forward-compatibility:" in python_workflow
     assert "continue-on-error: true" in python_workflow
     assert "needs: [changes, checks, pytest, node-minimum-compatibility," in python_workflow
@@ -95,7 +99,7 @@ def main() -> int:
 
     print(
         "github-actions-runtime-smoke ok: Node 24 primary, "
-        "22.22.3 minimum and SQLite/authority reference, 26 forward"
+        "24.21.0 minimum and SQLite/OAR authority reference, 26 forward"
     )
     return 0
 

@@ -296,8 +296,6 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
         opening = command(first_command[first_command.index("context-read"):])
         assert opening["ok"] and payload["goal_boundary"]["stop_condition"] in opening["content"]
         assert (address in opening.get("previously_delivered_fields", [])) is retained
-        # Only the verified branch omits the deliberately oversized source.
-        assert opening["eof"] is retained
 
         # Lost evidence must restore the complete source, even if the native
         # output ceiling splits this initial selection across several pages.

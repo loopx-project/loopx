@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as pause } from 'node:timers/promises';
+import { crc32, deflateSync } from 'node:zlib';
 import { startDaemon, api } from '../harness.mjs';
 
 const firstText = 'journey-first-request';
@@ -13,6 +14,19 @@ const firstAnswer = 'Initial result recorded.';
 const retryAnswer = 'Retried result recorded.';
 const self = fileURLToPath(import.meta.url);
 const fakeCodex = fileURLToPath(new URL('../../daemon/test/fixtures/fake-codex.mjs', import.meta.url));
+
+/** A 1×1 PNG as the composer sends a picture: bare base64. */
+const picture = () => {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const size = Buffer.alloc(4); size.writeUInt32BE(data.length);
+    const sum = Buffer.alloc(4); sum.writeUInt32BE(crc32(body));
+    return Buffer.concat([size, body, sum]);
+  };
+  const head = Buffer.alloc(13); head.writeUInt32BE(1); head.writeUInt32BE(1, 4); head[8] = 8; head[9] = 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', head),
+    chunk('IDAT', deflateSync(Buffer.from([0, 232, 98, 44]))), chunk('IEND', Buffer.alloc(0))]).toString('base64');
+};
 
 if (process.argv[2] === '--model') {
   // Only the model is scripted: hold the first attempt at the second request;
@@ -41,6 +55,8 @@ if (process.argv[2] === '--model') {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   const options = JSON.parse(input);
+  // With a picture, the Goal starts the way the composer sends one: the picture rides on its launch.
+  const withPicture = Boolean(options.withPicture);
   // Remove enclosing agent-session wiring before the harness constructs its own environment.
   for (const key of Object.keys(process.env)) if (/^(LOOCHAT_|CALLI_|RAH_|LIMI_|ANTHROPIC_|CLAUDE_CODE_)/.test(key)) delete process.env[key];
   const dataDir = join(options.root, 'workbench');
@@ -49,11 +65,11 @@ if (process.argv[2] === '--model') {
   const env = {
     FAKE_CODEX_RPC_LOG: rpcLog,
     HOME: options.home, CODEX_HOME: join(options.home, '.codex'),
-    LOOCHAT_DATA_DIR: dataDir, LOOCHAT_SOCKET: join(dataDir, 'daemon.sock'),
-    LOOCHAT_WORKDIRS: options.project, LOOCHAT_ENV_FILE: join(options.root, 'no-env-file'),
-    LOOCHAT_LOOPX_CORE_URL: options.core, LOOCHAT_LOOPX_REGISTRY: options.registry,
-    LOOCHAT_LOOPX_CMD: `${options.python} -m loopx.cli`, LOOCHAT_LOOPX_CWD: options.repository,
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex',
+    LOOPX_WORKBENCH_DATA_DIR: dataDir, LOOPX_WORKBENCH_SOCKET: join(dataDir, 'daemon.sock'),
+    LOOPX_WORKBENCH_WORKDIRS: options.project, LOOPX_WORKBENCH_ENV_FILE: join(options.root, 'no-env-file'),
+    LOOPX_WORKBENCH_LOOPX_CORE_URL: options.core, LOOPX_WORKBENCH_LOOPX_REGISTRY: options.registry,
+    LOOPX_WORKBENCH_LOOPX_CMD: `${options.python} -m loopx.cli`, LOOPX_WORKBENCH_LOOPX_CWD: options.repository,
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'codex', adapter: 'codex',
       command: [process.execPath, self, '--model', join(dataDir, 'model-second-attempt')] }] }),
   };
   let daemon;
@@ -92,7 +108,8 @@ if (process.argv[2] === '--model') {
     });
     assert.equal(preview.status, 'preview_ready');
     assert.equal(core('registry').goals.length, 0, 'preview must not create a Goal');
-    const launched = await json('/api/loopx/launch/apply', { proposalId: preview.proposalId, text: firstText });
+    const launched = await json('/api/loopx/launch/apply', { proposalId: preview.proposalId, text: firstText,
+      ...(withPicture ? { images: [{ data: picture(), mimeType: 'image/png' }] } : {}) });
     const { goalId, threadId, turnId: firstTurn } = launched;
     assert.equal(goalId, preview.goalId);
     assert.ok(threadId && firstTurn);
@@ -102,7 +119,9 @@ if (process.argv[2] === '--model') {
     assert.equal(core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0].id, goalId);
     const history = () => json(`/api/threads/${threadId}/history`);
     const first = await until(history, (value) => done(value, firstTurn));
-    assert.equal(answer(first, firstTurn), firstAnswer);
+    // With a picture the model names it before it answers; the answer itself is the same.
+    if (withPicture) assert.ok(answer(first, firstTurn).endsWith(firstAnswer), answer(first, firstTurn));
+    else assert.equal(answer(first, firstTurn), firstAnswer);
     const session = await json(`/api/threads/${threadId}`);
     assert.ok(session.agentSessionId);
     assert.equal(session.loopx.goalId, goalId);
@@ -119,7 +138,7 @@ if (process.argv[2] === '--model') {
     const retained = await json(`/api/threads/${threadId}`);
     assert.equal(retained.agentSessionId, session.agentSessionId);
     assert.deepEqual(retained.loopx, session.loopx);
-    assert.equal(answer(await history(), firstTurn), firstAnswer);
+    assert.equal(answer(await history(), firstTurn), answer(first, firstTurn));
     const retry = await json(`/api/threads/${threadId}/turns`, { text: secondText }, 202);
     assert.notEqual(retry.turnId, second.turnId);
     const retried = await until(history, (value) => done(value, retry.turnId));
@@ -162,11 +181,17 @@ if (process.argv[2] === '--model') {
     for (const [index, request] of [firstText, secondText, secondText].entries()) {
       assert.ok(starts[index].params.input.some(part => part.type === 'text' && part.text.includes(request)));
     }
+    if (withPicture) {
+      // The launch's picture was stored with the conversation and reached the model as a file of its own.
+      const image = starts[0].params.input.find(part => part.type === 'localImage');
+      assert.ok(image && image.path.startsWith(join(dataDir, 'attachments')) && existsSync(image.path), JSON.stringify(starts[0].params.input));
+      assert.ok(answer(first, firstTurn).startsWith(`images:${image.path}`), answer(first, firstTurn));
+    }
     const finalGoal = core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0];
     assert.equal(finalGoal.id, goalId);
     assert.equal(finalGoal.registry_member, true);
     process.stdout.write(JSON.stringify({ goalId, threadId, sessionId: session.agentSessionId,
-      completedResults: 2, interruptedTurns: 1, restarts: 2 }));
+      completedResults: 2, interruptedTurns: 1, restarts: 2, withPicture }));
   } catch (error) {
     console.error(daemon?.log());
     throw error;

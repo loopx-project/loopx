@@ -86,7 +86,12 @@ function deriveCoreActionRisk(
   return 'medium';
 }
 
-function parseCoreActionCard(raw: unknown): Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null {
+const AUTO_FILTERED_STALE_REASONS = new Set(['proposal_expired', 'target_todo_updated']);
+
+function parseCoreActionCard(
+  raw: unknown,
+  nowMs: number = Date.now(),
+): Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const proposalId = typeof r.proposal_id === 'string' ? r.proposal_id.trim() : '';
@@ -99,12 +104,35 @@ function parseCoreActionCard(raw: unknown): Extract<StewardInlineCard, { kind: '
   const context = r.context && typeof r.context === 'object' && !Array.isArray(r.context)
     ? (r.context as Record<string, unknown>)
     : {};
+  const expiresAt = typeof context.expires_at === 'string' && context.expires_at.trim()
+    ? context.expires_at.trim()
+    : null;
+  if (expiresAt) {
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isNaN(expiresMs) && expiresMs <= nowMs) {
+      return null;
+    }
+  }
+  const staleReason =
+    r.stale && typeof r.stale === 'object' && !Array.isArray(r.stale) && typeof (r.stale as Record<string, unknown>).reason === 'string'
+      ? String((r.stale as Record<string, unknown>).reason).trim()
+      : null;
+  if (staleReason && AUTO_FILTERED_STALE_REASONS.has(staleReason)) {
+    return null;
+  }
+
   const rawParams = r.normalized_parameters ?? r.parameters;
   const parameters = sanitizeCoreActionParams(rawParams);
   const rawGoalId =
     (typeof context.goal_id === 'string' && context.goal_id.trim()) ||
     (typeof parameters.goal_id === 'string' && parameters.goal_id.trim()) ||
     (typeof r.goal_id === 'string' && r.goal_id.trim()) ||
+    null;
+  const contextKind =
+    typeof context.kind === 'string' && context.kind.trim() ? context.kind.trim() : null;
+  const sourceSessionId =
+    (typeof context.session_id === 'string' && context.session_id.trim()) ||
+    (typeof parameters.session_id === 'string' && parameters.session_id.trim()) ||
     null;
 
   const evidence = Array.isArray(r.validation_evidence)
@@ -173,6 +201,8 @@ function parseCoreActionCard(raw: unknown): Extract<StewardInlineCard, { kind: '
     summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : actionKind,
     status,
     goalId: rawGoalId,
+    contextKind,
+    sourceSessionId,
     parameters,
     evidence,
     availableTransitions,
@@ -322,6 +352,8 @@ export type StewardInlineCard =
       summary: string;
       status: string;
       goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
       parameters: Record<string, unknown>;
       evidence: string[];
       availableTransitions: string[];
@@ -361,6 +393,7 @@ export interface StewardSurfaceSourceHealth {
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
   counts: {
     needsYou: number;
     coreActions: number;
@@ -874,6 +907,7 @@ export class StewardInboxService {
   private async fetchCoreActionCards(
     core: URL | null | undefined,
     timeoutMs: number,
+    nowMs: number,
   ): Promise<{
     cards: Array<Extract<StewardInlineCard, { kind: 'core_action_proposal' }>>;
     health: StewardSurfaceSourceHealth;
@@ -897,7 +931,7 @@ export class StewardInboxService {
       const dismissedIds = this.listDismissedCoreActionIds();
       const cards: Array<Extract<StewardInlineCard, { kind: 'core_action_proposal' }>> = [];
       for (const item of rawList) {
-        const card = parseCoreActionCard(item);
+        const card = parseCoreActionCard(item, nowMs);
         if (!card) continue;
         // Skip proposals (stale/failed/gated) already superseded by a regenerated proposal.
         if (supersededIds.has(card.proposalId)) continue;
@@ -943,7 +977,7 @@ export class StewardInboxService {
     const nowIso = new Date(nowMs).toISOString();
     const inlineCards: StewardInlineCard[] = [];
 
-    const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs);
+    const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs, nowMs);
     const coreCards = scoped
       ? coreResult.cards.filter((card) => scopedGoalId !== null && card.goalId === scopedGoalId)
       : coreResult.cards;
@@ -1007,9 +1041,11 @@ export class StewardInboxService {
       });
     }
 
-    // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set)
+    // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set).
+    // Exclude the active main conversation itself (`scopedParentThreadId`): its own native approval sheet is already visible in-thread.
     for (const approval of this.deps.manager.listPendingApprovals()) {
       if (scoped && !scopedThreadIds.has(approval.threadId)) continue;
+      if (scopedParentThreadId && approval.threadId === scopedParentThreadId) continue;
       const thread = this.deps.store.getThread(approval.threadId);
       inlineCards.push({
         id: `approval:${approval.approvalId}`,
@@ -1022,9 +1058,11 @@ export class StewardInboxService {
       });
     }
 
-    // 3. Live thread user questions / plan prompts
+    // 3. Live thread user questions / plan prompts.
+    // Exclude the active main conversation itself (`scopedParentThreadId`): its own native input sheet is already visible in-thread.
     for (const pending of this.deps.manager.inputs.listPending()) {
       if (scoped && !scopedThreadIds.has(pending.threadId)) continue;
+      if (scopedParentThreadId && pending.threadId === scopedParentThreadId) continue;
       const thread = this.deps.store.getThread(pending.threadId);
       inlineCards.push({
         id: `input:${pending.inputId}`,
@@ -1084,6 +1122,8 @@ export class StewardInboxService {
     if (this.deps.supervision) {
       for (const q of this.deps.supervision.getPendingFreeTextQuestions()) {
         if (scoped && !scopedThreadIds.has(q.threadId)) continue;
+        // Never project the active main conversation's own reply back into its own bottom dock as a jump card.
+        if (scopedParentThreadId && q.threadId === scopedParentThreadId) continue;
         supervisionThreadsInNeedsYou.add(q.threadId);
         inlineCards.push({
           id: q.id,
@@ -1258,6 +1298,15 @@ export class StewardInboxService {
     return {
       generatedAt: nowIso,
       supervisionEnabled: this.deps.supervision?.isEnabled() ?? false,
+      ...(scope.scoped
+        ? {
+            loopSupervisionPaused:
+              this.deps.supervision?.isLoopAutoSupervisionPaused({
+                goalId: scope.goalId,
+                parentThreadId: scope.parentThreadId,
+              }) ?? false,
+          }
+        : {}),
       counts: {
         needsYou: inlineCards.length,
         coreActions: coreCards.length,

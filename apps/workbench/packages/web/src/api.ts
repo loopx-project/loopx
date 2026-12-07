@@ -321,6 +321,8 @@ export type StewardInlineCard =
       summary: string;
       status: string;
       goalId: string | null;
+      contextKind?: string | null;
+      sourceSessionId?: string | null;
       parameters: Record<string, unknown>;
       evidence: string[];
       availableTransitions: string[];
@@ -494,6 +496,43 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
+export interface StewardPlanTaskOverride {
+  taskId: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: StewardTaskPermissionMode;
+  readonly?: boolean;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+}
+
+export interface StewardTaskPlanItemInput {
+  title: string;
+  objective: string;
+  doneWhen?: string[];
+  cwd?: string;
+  agent?: string;
+  model?: string | null;
+  effort?: string | null;
+  readonly?: boolean;
+  permissionMode?: StewardTaskPermissionMode;
+  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
+  clientRequestId?: string;
+}
+
+export interface StewardTaskPlanInput {
+  tasks: StewardTaskPlanItemInput[];
+  requireApproval?: boolean;
+  returnRoute?: StewardReturnRoute | null;
+}
+
+export interface StewardTaskPlanResult {
+  planId: string;
+  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
+  requiresApproval: boolean;
+  tasks: StewardTaskRecord[];
+}
+
 export interface StewardSessionHandoffInput {
   mode: 'spawn' | 'continue';
   title?: string;
@@ -531,6 +570,7 @@ export interface StewardSessionHandoffResult {
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
+  loopSupervisionPaused?: boolean;
   counts: {
     needsYou: number;
     coreActions?: number;
@@ -550,6 +590,9 @@ export interface StewardSurfaceSnapshot {
 }
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
+import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
+export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -561,6 +604,7 @@ import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
+import type { PathKind } from './path-presence';
 
 /** Where threads may work: the project roots, and whether one can start outside any project. */
 export interface FolderEntry {
@@ -1046,7 +1090,7 @@ export interface ExploreStatus {
   finishedAt?: string;
 }
 
-export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loochat-threads';
+export type ExploreSourceId = 'lark-profile' | 'lark-chats' | 'lark-messages' | 'lark-calendar' | 'loopx-threads';
 export interface ExploreSource { id: ExploreSourceId; available: boolean; reason?: string }
 
 export interface PersonalSettings { routerThreadId?: string | null; directoryIsDefault?: boolean; defaultDirectory?: string; defaultDirectoryDisplay?: string; directoryDisplay?: string | null; directory: string | null; agent: string | null; model: string | null }
@@ -1367,6 +1411,7 @@ export interface AgentInfo {
   activeLogin?: AgentLogin;
   streamBridgeEnabled?: boolean;
   capabilities: {
+    oarSessionStatus?: boolean;
     workModes?: WorkMode[];
     speed?: boolean;
     coordination?: boolean;
@@ -1378,6 +1423,10 @@ export interface AgentInfo {
     defaultPermissionMode?: string;
     /** False when native model discovery is unavailable; no model picker is offered. */
     modelCatalog?: boolean;
+    /** Installation guidance from the owning machine, including the command for its platform. */
+    cliInstall?:
+      | { name: string; install: string; verify: string; docs: string }
+      | { name: string; configuredExecutable: string };
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
@@ -1555,9 +1604,9 @@ export interface SkillLocation {
   agents: string[];
 }
 
-/** One skill as it stands in one folder. */
+/** One skill as it stands in one folder, or in a runtime's read-only inventory. */
 export interface SkillPlace {
-  /** The folder the skill sits in, not the skill's own folder. */
+  /** The folder the skill sits in, or the runtime's read-only path/source label. */
   path: string;
   mtime: string;
   sizeBytes: number;
@@ -1565,6 +1614,12 @@ export interface SkillPlace {
   /** sha256 of the layout plus the SKILL.md: how two machines tell they hold the same. */
   digest: string;
   agents: string[];
+  readOnly?: boolean;
+  description?: string;
+  scope?: string;
+  source?: string;
+  plugin?: string;
+  enabled?: boolean;
 }
 
 /** A skill merged across the folders it sits in, newest first. */
@@ -1579,6 +1634,7 @@ export interface SkillEntry extends SkillPlace {
 export interface SkillsListing {
   locations: SkillLocation[];
   skills: SkillEntry[];
+  issues?: Array<{ agent: string; error: string } | { agent: string; partial: true }>;
 }
 
 export interface SkillDetail extends SkillEntry {
@@ -1609,6 +1665,7 @@ export interface McpServer {
   name: string;
   config: Record<string, unknown>;
   sourcePath: string;
+  readOnly?: boolean;
 }
 
 /** One agent instance's MCP servers, as the machine this client is for reads them. */
@@ -1616,6 +1673,7 @@ export interface McpAgentListing {
   agent: string;
   writable: boolean;
   servers: McpServer[];
+  partial?: boolean;
   error?: string;
 }
 
@@ -1722,7 +1780,7 @@ export type VoiceEvent =
       role?: 'user' | 'assistant'; at?: string; afterSeq?: number; order?: number };
 
 /**
- * Random UUID per browser tab session, sent in X-LooChat-Voice-Owner header.
+ * Random UUID per browser tab session, sent in X-LoopX-Voice-Owner header.
  * Generated in memory; never saved to storage and never exposed to extensions.
  */
 const TAB_VOICE_OWNER =
@@ -1914,8 +1972,30 @@ export class Api {
   stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
     return this.request('POST', '/api/steward/handoff', input);
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
+    return this.request('POST', '/api/steward/tasks/plan', input);
+  }
+  stewardApprovePlan(
+    planId: string,
+    overrides?: readonly StewardPlanTaskOverride[],
+    opts?: {
+      rememberScope?: StewardPlanRememberScope;
+      rememberPresetId?: string | null;
+      rememberPresetName?: string | null;
+    },
+  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
+    const body: Record<string, unknown> = {};
+    if (overrides?.length) body.overrides = overrides;
+    if (opts?.rememberScope && opts.rememberScope !== 'none') {
+      body.rememberScope = opts.rememberScope;
+      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
+      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
+    }
+    return this.request(
+      'POST',
+      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
+      body,
+    );
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
@@ -1971,12 +2051,23 @@ export class Api {
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
   }
+  stewardSetLoopSupervision(body: {
+    goalId?: string;
+    parentThreadId?: string;
+    enabled: boolean;
+    reason?: string;
+  }): Promise<{ scopeKey: string; enabled: boolean; pausedReason: string | null; updatedAt: string }> {
+    return this.request('POST', '/api/steward/supervision/loop', body);
+  }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
   exploreStatus(): Promise<ExploreStatus | null> { return this.request('GET', '/api/personal/explore'); }
   cancelExplore(): Promise<{ cancelled: boolean }> { return this.request('DELETE', '/api/personal/explore'); }
   draftModelPreferences(): Promise<Record<string, DraftModelPreference>> { return this.request('GET', '/api/draft-model-preferences'); }
   patchDraftModelPreference(agent: string, patch: ModelPreferencePatch): Promise<DraftModelPreference> { return this.request('PATCH', '/api/draft-model-preferences', { agent, ...patch }, { keepalive: true }); }
+  dispatchPresets(signal?: AbortSignal): Promise<DispatchPresetSettings> { return this.request('GET', '/api/dispatch-presets', undefined, { signal }); }
+  saveDispatchPresets(settings: DispatchPresetSettings): Promise<DispatchPresetSettings> { return this.request('PUT', '/api/dispatch-presets', settings); }
+  patchDispatchPresets(patch: DispatchPresetPatch): Promise<DispatchPresetSettings> { return this.request('PATCH', '/api/dispatch-presets', patch); }
   personalSettings(): Promise<PersonalSettings> { return this.request('GET', '/api/personal/settings'); }
   /** Switches her agent in place; a conversation under way is handed over to the new one. */
   switchPersonalAgent(agent: string): Promise<{ threadId: string | null; settings: PersonalSettings }> { return this.request('POST', '/api/personal/agent', { agent }); }
@@ -2254,6 +2345,10 @@ export class Api {
     return this.request('GET', `/api/threads/${threadId}/outputs`);
   }
 
+  threadOarStatus(threadId: string, signal: AbortSignal): Promise<unknown> {
+    return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/oar-status`, undefined, { signal });
+  }
+
   /** The thread's session statistics: summary numbers only, timing from per-turn storage. */
   stats(threadId: string): Promise<ThreadStats> {
     return this.request('GET', `/api/threads/${threadId}/stats`);
@@ -2380,6 +2475,12 @@ export class Api {
   /** A text file in the thread's directory. A binary one comes back with `text: null`. */
   threadText(threadId: string, path: string): Promise<TextFile> {
     return this.request('GET', `/api/threads/${threadId}/text?path=${encodeURIComponent(path)}`);
+  }
+
+  /** What the paths a message names are on this machine: a picture, a file, a folder, missing, or one the thread may not read. */
+  threadPaths(threadId: string, paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', `/api/threads/${threadId}/paths`, { paths });
+    return answer.then(res => res.paths);
   }
 
   /** Starts writing mode, or moves it to another stage. */
@@ -2985,7 +3086,7 @@ export class Api {
   // ---------------------------------------------------------------- Realtime Voice
 
   private voiceHeaders(extra: Record<string, string> = {}): Record<string, string> {
-    return this.headers({ 'X-LooChat-Voice-Owner': TAB_VOICE_OWNER, ...extra });
+    return this.headers({ 'X-LoopX-Voice-Owner': TAB_VOICE_OWNER, ...extra });
   }
 
   protected async sendVoice<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -3040,7 +3141,7 @@ export class Api {
 
   /**
    * Opens an SSE stream for voice session events using fetch so the Authorization
-   * and X-LooChat-Voice-Owner headers are passed.
+   * and X-LoopX-Voice-Owner headers are passed.
    */
   async streamVoiceEvents(sessionId: string, onEvent: (ev: VoiceEvent) => void, signal: AbortSignal): Promise<void> {
     const res = await fetch(this.url(`/api/voice/${encodeURIComponent(sessionId)}/events`), {

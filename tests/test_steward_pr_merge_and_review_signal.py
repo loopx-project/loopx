@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any
 
@@ -348,13 +349,83 @@ def test_observe_github_repository_prs_fails_closed_on_page_error(monkeypatch) -
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", fake_run)
     observed = _observe_github_repository_prs("org/repo")
     assert observed == {"status": "unavailable", "repository": "org/repo"}
-    assert calls == 2
+    assert calls == 5
+
+    non_transient_calls = 0
+
+    def forbidden_run(cmd, **_kwargs):
+        nonlocal non_transient_calls
+        non_transient_calls += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: HTTP 403\n")
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", forbidden_run)
+    assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
+    assert non_transient_calls == 1
 
     def graphql_errors_run(cmd, **_kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"errors": [{"message": "timeout"}]}), stderr="")
 
     monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor.subprocess.run", graphql_errors_run)
     assert _observe_github_repository_prs("org/repo") == {"status": "unavailable", "repository": "org/repo"}
+
+
+@pytest.mark.parametrize("coverage", ["missing", "invalid", "missing_number", "cursor_cycle"])
+def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> None:
+    first = _graphql_page([_graphql_node(_sample_pr(number=10))], has_next_page=True, end_cursor="p2")
+    last = _graphql_page([_graphql_node(_sample_pr(number=11))])
+    connection = last["data"]["repository"]["pullRequests"]
+    if coverage == "missing":
+        connection.pop("pageInfo")
+    elif coverage == "invalid":
+        connection["pageInfo"]["hasNextPage"] = "false"
+    elif coverage == "missing_number":
+        connection["nodes"][0].pop("number")
+    elif coverage == "cursor_cycle":
+        connection["pageInfo"].update(hasNextPage=True, endCursor="p2")
+    pages = iter([first, last])
+
+    def run(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(next(pages)), stderr="")
+
+    assert observe_github_repository_prs("org/repo", runner=run) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
+def test_observe_github_repository_prs_steps_down_page_size_on_transient_gateway_errors() -> None:
+    attempts: list[tuple[int, str | None]] = []
+
+    def step_down_run(cmd, **_kwargs):
+        query_arg = next(arg for arg in cmd if arg.startswith("query="))
+        cursor_args = [arg.split("=", 1)[1] for arg in cmd if arg.startswith("cursor=")]
+        cursor = cursor_args[0] if cursor_args else None
+        page_match = re.search(r"first:\s*(\d+),", query_arg)
+        assert page_match is not None
+        page_size = int(page_match.group(1))
+        attempts.append((page_size, cursor))
+        if page_size == 50:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: HTTP 502\n")
+        if page_size == 25:
+            raise subprocess.TimeoutExpired(cmd, timeout=20)
+        if cursor is None:
+            body = _graphql_page(
+                [_graphql_node(_sample_pr(number=201))],
+                has_next_page=True,
+                end_cursor="cursor-page-2",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+        assert cursor == "cursor-page-2"
+        body = _graphql_page(
+            [_graphql_node(_sample_pr(number=202))],
+            has_next_page=False,
+            end_cursor=None,
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(body), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=step_down_run)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [201, 202]
+    assert attempts == [(50, None), (25, None), (15, None), (15, "cursor-page-2")]
 
 
 def test_observe_github_repository_prs_paginates_beyond_top_100_and_marks_truncation(monkeypatch) -> None:

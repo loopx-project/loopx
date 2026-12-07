@@ -13,9 +13,9 @@ test('TRAE model load and weekly quota appear in existing controls in both theme
     const fixtures = fileURLToPath(new URL('../../daemon/test/fixtures/', import.meta.url));
     const fakeCodex = join(home, 'fake-codex');
     writeFileSync(fakeCodex, `#!/bin/sh\nexec '${process.execPath}' '${join(fixtures, 'fake-codex.mjs')}' "$@"\n`, { mode: 0o755 });
-    daemon = await startDaemon({ LOOCHAT_CODEX_BIN: fakeCodex, LOOCHAT_CLAUDE_QUOTA_BIN: join(fixtures, 'fake-claude-usage.sh'), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODEX_HOME: join(home, '.codex'), LOOCHAT_TRAEX_BIN: 'fake-claude', FAKE_ACP_FLAVOR: 'traex' });
+    daemon = await startDaemon({ LOOPX_WORKBENCH_CODEX_BIN: fakeCodex, LOOPX_WORKBENCH_CLAUDE_QUOTA_BIN: join(fixtures, 'fake-claude-usage.sh'), HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CODEX_HOME: join(home, '.codex'), LOOPX_WORKBENCH_TRAEX_BIN: 'fake-claude', FAKE_ACP_FLAVOR: 'traex' });
     browser = await launchBrowser();
-    const shots = process.env.LOOCHAT_TRAEX_SHOTS;
+    const shots = process.env.LOOPX_WORKBENCH_TRAEX_SHOTS;
     if (shots) mkdirSync(shots, { recursive: true });
     for (const phone of [false, true]) for (const theme of ['light', 'dark']) {
       const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: phone, hasTouch: phone, colorScheme: theme });

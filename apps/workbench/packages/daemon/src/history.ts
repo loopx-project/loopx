@@ -38,10 +38,63 @@ const hasOutput = (output: unknown, content: unknown): boolean => {
     || p?.type === 'content' && p.content?.type === 'text' && String(p.content.text ?? '').length > 0);
 };
 
+const IMAGE_PATH_TOKEN_RE = /(?<![A-Za-z0-9_.:/])(?:file:\/\/\/?|\/(?!\/)|\.{1,2}\/|[A-Za-z0-9_.-]+\/)[^\s"'`<>()[\]{},;]+?\.(?:png|jpe?g|gif|webp|avif|svg)(?=$|[\s"'`<>()[\]{},;?:!])/gi;
+const ATTACHMENT_IMG_RE = /\/attachments\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.(?:png|jpe?g|gif|webp)$/i;
+const REMOTE_IMG_RE = /^(?:https?:|data:|blob:|\/\/)/i;
+const MAX_TOOL_IMAGES = 16;
+
+function extractToolImagePaths(data: Record<string, any>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    if (out.length >= MAX_TOOL_IMAGES) return;
+    let p = raw.trim().replace(/^["'`(<]+|["'`)>,.;:!?]+$/g, '');
+    if (!p || REMOTE_IMG_RE.test(p)) return;
+    if (/^file:\/\//i.test(p)) {
+      try { p = decodeURIComponent(p.slice('file://'.length)); } catch { p = p.slice('file://'.length); }
+    }
+    p = p.replace(/[?#].*$/, '').trim();
+    if (!p || !/\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(p) || ATTACHMENT_IMG_RE.test(p)) return;
+    if (seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  const scanString = (text: string) => {
+    if (!text || text.length > 8000) return;
+    if (!/\.(?:png|jpe?g|gif|webp|avif|svg)\b/i.test(text)) return;
+    IMAGE_PATH_TOKEN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = IMAGE_PATH_TOKEN_RE.exec(text))) {
+      push(m[0]);
+      if (out.length >= MAX_TOOL_IMAGES) break;
+    }
+  };
+  const scanUnknown = (value: unknown, depth = 0) => {
+    if (depth > 4 || value === null || value === undefined || out.length >= MAX_TOOL_IMAGES) return;
+    if (typeof value === 'string') { scanString(value); return; }
+    if (Array.isArray(value)) { for (const item of value.slice(0, 40)) scanUnknown(item, depth + 1); return; }
+    if (typeof value === 'object') { for (const val of Object.values(value as Record<string, unknown>).slice(0, 40)) scanUnknown(val, depth + 1); }
+  };
+  if (typeof data.title === 'string') scanString(data.title);
+  if (data.input !== undefined) scanUnknown(data.input);
+  if (data.output !== undefined) scanUnknown(data.output);
+  if (Array.isArray(data.content)) scanUnknown(data.content);
+  return out;
+}
+
 /** Partition with the same work/answer boundaries as the timeline; no translated UI strings. */
 export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEvent[]; blocks: Map<number, HistoryEvent[]> } {
   const summary: HistoryEvent[] = [];
   const blocks = new Map<number, HistoryEvent[]>();
+  const blockImages = new Map<number, string[]>();
+  const recordBlockImages = (seq: number, imgs: unknown) => {
+    if (!Array.isArray(imgs) || imgs.length === 0) return;
+    const list = blockImages.get(seq) ?? [];
+    for (const item of imgs) {
+      if (typeof item === 'string' && item && !list.includes(item) && list.length < MAX_TOOL_IMAGES) list.push(item);
+    }
+    if (list.length) blockImages.set(seq, list);
+  };
   let block: HistoryEvent | undefined;
   let answer: HistoryEvent[] = [];
   let lastNote: HistoryEvent[] = [];
@@ -76,6 +129,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       if (ev.type === 'history.tool.start') {
         block.data.count = Number(block.data.count) + 1;
         tools.set(String(ev.data.id), { block, data: { ...ev.data } });
+        recordBlockImages(block.seq, ev.data.images);
       }
       continue;
     }
@@ -86,6 +140,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
         Object.assign(tool.data, ev.data);
         tool.block.data.version = ev.seq;
         tool.block.data.endedAt = ev.ts;
+        recordBlockImages(tool.block.seq, ev.data.images);
       }
       continue;
     }
@@ -103,6 +158,11 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
   for (const { block: owner, data } of tools.values()) {
     if (data.status !== 'completed') continue;
     (owner.data.files as unknown[]).push(...(data.files ?? []));
+  }
+  for (const ev of summary) {
+    if (ev.type !== 'history.work') continue;
+    const imgs = blockImages.get(ev.seq);
+    if (imgs && imgs.length) ev.data.images = imgs;
   }
   return { summary, blocks };
 }
@@ -198,6 +258,8 @@ export class HistoryStore {
       const projected: Record<string, unknown> = { id: data.id, detail: { turnId, id: detail.id, version: seq } };
       for (const field of ['kind', 'status', 'title']) if (data[field]) projected[field] = String(data[field]).slice(0, 240);
       if (diffs.length) projected.files = diffs.map(p => ({ path: String(p.path ?? ''), created: typeof p.oldText !== 'string', ...diffStats(typeof p.oldText === 'string' ? p.oldText : null, typeof p.newText === 'string' ? p.newText : ''), detail: { turnId, id: detail!.id, version: seq } }));
+      const images = extractToolImagePaths(data);
+      if (images.length) projected.images = images;
       view = { ...ev, type: `history.${ev.type}`, data: projected };
     } else if (ev.type === 'reasoning.delta' && turnId) {
       const prior = this.db.prepare("SELECT * FROM history_details WHERE thread_id=? AND turn_id=? AND kind='thought' AND end_seq=?")

@@ -23,8 +23,11 @@ import type { ThreadManager } from './threads.js';
 import { SummaryService } from './summary.js';
 
 // Keep the default location in one place so its final component can change independently.
-// `~/.loochat/personal`, or `~/.limi/personal` where only the directory from before the rename exists.
-const personalDirectory = () => [basename(homeDirectory(realpathSync(homedir()))), 'personal'];
+// `~/.loopx/workbench/personal`, or legacy `~/.loopx/loochat/personal` / `~/.calli/personal` / `~/.limi/personal`.
+const personalDirectory = () => {
+  const home = realpathSync(homedir());
+  return [...relative(home, homeDirectory(home)).split(sep).filter(Boolean), 'personal'];
+};
 export function defaultPersonalDirectory(): string {
   let path = realpathSync(homedir());
   for (const part of personalDirectory()) {
@@ -66,10 +69,10 @@ const time = (value: unknown): string | null => {
 function delegationPrompt(todo: TodoRecord, note: string, personal: boolean): string {
   const clarify = '只有目标笼统、看不出要交付什么时，这一轮才只做澄清：在回复中用 1～3 个具体问题问人，每个问题给出你建议的默认选项，不要自己猜着开工。';
   const workflow = personal
-    ? `先用 loochat todo show ${todo.id} 读取事项与最新 rev。${clarify}
-澄清时用 loochat todo update ${todo.id} --rev N --state waiting --waiting-on "等你说明目标" --note-file FILE，把事项设为等待，并写一版接续说明：用「## 欠谁什么」写已知部分，「## 定了什么」「## 做到哪」只写已知事实，「## 下一步」写「等回答后……」。
-再用 loochat notify --text-file FILE 发一句话提醒人来回答，然后结束本轮。人回复后再按回答推进。
-目标清楚时直接推进：有接续说明就按说明的「下一步」推进；没有说明也直接推进，并在结束前写第一版接续说明，已有说明则更新。需要人确认完成时用 loochat todo propose-done。`
+    ? `先用 loopx-context todo show ${todo.id} 读取事项与最新 rev。${clarify}
+澄清时用 loopx-context todo update ${todo.id} --rev N --state waiting --waiting-on "等你说明目标" --note-file FILE，把事项设为等待，并写一版接续说明：用「## 欠谁什么」写已知部分，「## 定了什么」「## 做到哪」只写已知事实，「## 下一步」写「等回答后……」。
+再用 loopx-context notify --text-file FILE 发一句话提醒人来回答，然后结束本轮。人回复后再按回答推进。
+目标清楚时直接推进：有接续说明就按说明的「下一步」推进；没有说明也直接推进，并在结束前写第一版接续说明，已有说明则更新。需要人确认完成时用 loopx-context todo propose-done。`
     : `${clarify}
 本对话没有事项管理凭证：需要澄清时只在回复中提问并结束本轮，人回复后再按回答推进。
 目标清楚时直接推进：有接续说明就按说明的「下一步」推进；没有说明也直接推进，并在结束前于回复中写进展和第一版接续说明，已有说明则更新。需要人确认完成时向人提议确认。`;
@@ -301,7 +304,7 @@ export class PersonalService {
     if (!this.socket || !this.allowed(threadId)) return undefined;
     let key = this.credentials.get(threadId);
     if (!key) { key = randomUUID(); this.credentials.set(threadId, key); }
-    return { LOOCHAT_TODO_SOCKET: this.socket, LOOCHAT_TODO_KEY: key, LOOCHAT_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
+    return { LOOPX_WORKBENCH_TODO_SOCKET: this.socket, LOOPX_WORKBENCH_TODO_KEY: key, LOOPX_WORKBENCH_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
   caller(key: string): string {
     for (const [id, secret] of this.credentials) if (key === secret) { this.require(id); return id; }
@@ -309,7 +312,7 @@ export class PersonalService {
   }
   instructions(threadId: string, text: string, gate?: InjectionGate): string {
     if (!this.allowed(threadId)) return text;
-    const block = '<loochat-todo>由 LoopX 附加：事项和跟进用 loochat todo，用法 loochat todo --help。改了事项的这一轮结束前，请写接续说明。</loochat-todo>';
+    const block = '<loopx-context kind="todo">由 LoopX 附加：事项和跟进用 loopx-context todo，用法 loopx-context todo --help。改了事项的这一轮结束前，请写接续说明。</loopx-context>';
     return gate?.('todo', block) === false ? text : `${text}\n\n${block}`;
   }
   note(id: string) {
@@ -359,7 +362,7 @@ export class PersonalService {
 
   /**
    * What the person wrote about themselves, for the Router's trigger message: the first 1500
-   * characters plus a pointer to `loochat profile show`. Empty when there is nothing personal to
+   * characters plus a pointer to `loopx-context profile show`. Empty when there is nothing personal to
    * say yet — the untouched template carries no information worth injecting.
    */
   profileDigest(limit = 1500): string {
@@ -368,8 +371,8 @@ export class PersonalService {
     if (!text.trim() || text === PROFILE_TEMPLATE) return '';
     const whole = [...text.trim()];
     const digest = whole.slice(0, limit).join('');
-    const more = whole.length > limit ? '\n（以上是摘要，用 loochat profile show 读全文。）' : '';
-    return `\n\n<loochat-personal-profile>由 LoopX 附加：这个人写下的是「你在意什么」——判断「重要」时引用这里的依据，并把依据写进理由：\n${digest}${more}</loochat-personal-profile>`;
+    const more = whole.length > limit ? '\n（以上是摘要，用 loopx-context profile show 读全文。）' : '';
+    return `\n\n<loopx-context kind="personal-profile">由 LoopX 附加：这个人写下的是「你在意什么」——判断「重要」时引用这里的依据，并把依据写进理由：\n${digest}${more}</loopx-context>`;
   }
   /**
    * A channel source: must name its kind and an origin ref; only https links; every string
@@ -469,7 +472,7 @@ export class PersonalService {
   private threadList(value: unknown, name: string): string[] {
     if (value === undefined) return [];
     if (!Array.isArray(value) || value.length > 20 || value.some(id => typeof id !== 'string')) throw new HttpError(400, `${name} must list at most 20 thread IDs`);
-    for (const id of value) if (!this.store.getThread(id)) throw new HttpError(404, `thread ${id} not found; use IDs from loochat threads`);
+    for (const id of value) if (!this.store.getThread(id)) throw new HttpError(404, `thread ${id} not found; use IDs from loopx-context threads`);
     return [...new Set(value as string[])];
   }
   /** The agent's own thread is linked as a work record, except when it names the threads that did the work, or only summarizes. */
@@ -565,7 +568,7 @@ export class PersonalService {
     }
     const patch = this.patch(signal ? {} : input, current.subscriptions);
     if (actor && patch.owner !== undefined && patch.owner !== current.owner) throw new HttpError(403, 'agents cannot change ownership');
-    if (actor && current.owner === 'me' && (patch.done === true || patch.state === 'done' || patch.owner === 'agent')) throw new HttpError(403, 'use loochat todo propose-done for your personal commitments');
+    if (actor && current.owner === 'me' && (patch.done === true || patch.state === 'done' || patch.owner === 'agent')) throw new HttpError(403, 'use loopx-context todo propose-done for your personal commitments');
     if ((patch.state ?? current.state) === 'waiting' && !(patch.waitingOn ?? current.waitingOn)) throw new HttpError(400, 'waitingOn is required for waiting');
     const note = input.note !== undefined ? personalText(input.note, 4000, true) : undefined;
     const links = actor ? this.threadList(input.threads, 'threads') : [], unlinks = actor ? this.threadList(input.unlink, 'unlink') : [];
@@ -690,7 +693,7 @@ export class PersonalService {
       case 'profile.show': return this.profile();
       case 'settings.list': return this.settingsSummary();
       case 'settings.set': return this.setSetting(String(input.key ?? ''), input.value);
-      default: throw new HttpError(400, 'unknown personal command; see loochat todo --help');
+      default: throw new HttpError(400, 'unknown personal command; see loopx-context todo --help');
     }
   }
 
@@ -810,7 +813,7 @@ export class PersonalService {
         await this.proactive.save({ repos: [...current.repos, ...adds] }); return echo();
       }
       default:
-        throw new HttpError(400, `未知或不可改的设置项：${key}；用 loochat settings 查看可以改哪些`);
+        throw new HttpError(400, `未知或不可改的设置项：${key}；用 loopx-context settings 查看可以改哪些`);
     }
   }
 }

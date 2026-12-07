@@ -83,6 +83,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     admits work or treats saved bytes as retained model input.
     """
     from ..control_plane.turn_driver.decision_capture import write_decision_capture
+    from ..control_plane.turn_driver.native_selection_layout import native_opening_prefix_threshold
 
     if max_page_output_bytes is not None and max_page_output_bytes <= 0:
         raise QuotaDecisionTransportError("Native context output limit must be positive.")
@@ -118,10 +119,14 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     raw = _native_output_bytes(wire_payload) if publish_wire else b""
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
+    from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
+
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
     if typed or captured_recovery is not None:
         try:
-            verified_path, current_raw, current_document = read_context_capture_file(current["path"], current["sha256"])
+            verified_path, current_raw, current_document = read_context_capture_file(
+                current["path"], current["sha256"], allow_oversized=(typed and mode == "delta"),
+            )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
                 "Current context capture is unreadable; restore its original bytes without rerunning admission."
@@ -146,14 +151,16 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     # when the optional pinned selection cannot be published.
     stateless_first_read = progressive_enabled and page_attached and captured_recovery is not None
 
-    def pin_initial_selection(plan: dict[str, Any], *, opening_context_instruction: str | None = None) -> None:
+    def pin_initial_selection(plan: dict[str, Any], *, opening_context_instruction: str | None = None,
+                              prefix_layout_minimum_bytes: int | None = None) -> None:
         nonlocal initial_read_pointers, initial_read_reference, initial_read_content
         selections = plan["selections"]
         initial_read_pointers = [item["pointer"] for item in selections]
         try:
             initial_read_reference, initial_read_content = write_initial_context_read_reference(
                 Path(current["path"]), current["sha256"], current_document, selections,
-                opening_context_instruction=opening_context_instruction)
+                opening_context_instruction=opening_context_instruction,
+                prefix_layout_minimum_bytes=prefix_layout_minimum_bytes)
         except OSError:
             # Read-only capture roots keep the existing initial recipe;
             # metadata is optional and never a read/authority receipt.
@@ -187,7 +194,16 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
         try:
             initial, plan = initial_read_plan["initial"], initial_read_plan["plan"]
             if initial:
-                pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"))
+                # A linked opening compares the literal flat control rows and
+                # keeps its existing encoding, as do explicit and stateless reads.
+                use_prefix_layout = (
+                    context_directory is not None and include_work_opening and not page_attached
+                    and current_document.get("normal_delivery_allowed") is True
+                    and not include_vision_detail
+                )
+                pin_initial_selection(plan, opening_context_instruction=initial_read_plan.get("opening_context_instruction"),
+                    prefix_layout_minimum_bytes=native_opening_prefix_threshold(initial_read_plan, first_output_bytes)
+                    if use_prefix_layout else None)
             else:
                 field_index = _context_index_fields(current_document, plan["selections"][0]["children"])
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
@@ -222,18 +238,19 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                 page_bytes=page_bytes, output_bytes=output_bytes, reader_argv=reader_argv)
         except (QuotaDecisionTransportError, ValueError) as exc:
             result, delta_error = None, exc
-        try:
-            full = view("full", current, current_raw)
-            # Every full page contains the original bytes plus JSON framing.
-            # This lower bound avoids paging a large body when delta wins already.
-            if delta_cost is None or len(_native_output_bytes(full)) + len(current_raw) <= delta_cost:
-                full_cost = _native_context_read_bytes(full, current_raw,
-                    page_bytes=page_bytes, output_bytes=output_bytes, stop_after=delta_cost,
-                    reader_argv=reader_argv)
-                if delta_cost is None or full_cost <= delta_cost:
-                    result, publish_wire, ancestry = full, False, 0
-        except (QuotaDecisionTransportError, ValueError):
-            pass  # An optional full alternative cannot break a readable delta.
+        if len(current_raw) <= MAX_REQUEST_BYTES:
+            try:
+                full = view("full", current, current_raw)
+                # Every full page contains the original bytes plus JSON framing.
+                # This lower bound avoids paging a large body when delta wins already.
+                if delta_cost is None or len(_native_output_bytes(full)) + len(current_raw) <= delta_cost:
+                    full_cost = _native_context_read_bytes(full, current_raw,
+                        page_bytes=page_bytes, output_bytes=output_bytes, stop_after=delta_cost,
+                        reader_argv=reader_argv)
+                    if delta_cost is None or full_cost <= delta_cost:
+                        result, publish_wire, ancestry = full, False, 0
+            except (QuotaDecisionTransportError, ValueError):
+                pass  # An optional full alternative cannot break a readable delta.
         if result is None:
             assert delta_error is not None
             raise delta_error
@@ -282,8 +299,10 @@ def _present_work_opening(view: dict[str, Any], *, reader_argv: list[str] | None
     reference = model_context_reference(view, reader_argv=reader_argv)
     if detail and reference.get("schema_version") == "context_capture_navigation_v1":
         candidate = {**reference, "settlement_detail_command": detail, "instruction": reference["instruction"] + (
-            " After the required work reads, use settlement_detail_command for Vision authoring, optional attachment "
-            "details and the matching scheduler hint. Keep the ordered settlement steps from the initial read.")}
+            " After the required work reads, use settlement_detail_command for Vision authoring and "
+            "the current scheduler action with any required acknowledgement. Keep the initial ordered settlement steps. "
+            "Before using a deferred attachment, read its complete details from its supporting_material_pointer "
+            "through context_details, or from its original plan field when no pointer is given.")}
         _, budget = native_context_page_budget()
         if len(_native_output_bytes(candidate)) <= min(budget, output_limit if output_limit is not None else budget):
             return candidate
@@ -411,6 +430,7 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         surface=quota_context_surface(payload),
         capture_id=capture_id, continuity_generation=getattr(args, "_context_delivery_generation", None),
         captured_file_session=captured_file_session,
+        include_work_opening=getattr(args, "quota_command", None) == "should-run" and captured_file_host is None,
         progressive_enabled=progressive_enabled,
         captured_decision=decision_ref,
         max_page_output_bytes=getattr(args, "max_page_output_bytes", None),

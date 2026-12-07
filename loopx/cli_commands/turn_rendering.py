@@ -85,17 +85,20 @@ def read_turn_journal_readback(
     agent_id: str,
     turn_key: str,
     inspect_journal: Callable[..., Mapping[str, Any] | None],
+    retry_failed: bool = False,
 ) -> Mapping[str, Any] | None:
     """Safely inspect an original Turn journal, returning None when unavailable."""
     if not turn_key:
         return None
     try:
-        return inspect_journal(
-            runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            turn_key=turn_key,
-        )
+        kwargs: dict[str, Any] = {
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "turn_key": turn_key,
+        }
+        if retry_failed:
+            kwargs["retry_failed"] = True
+        return inspect_journal(runtime_root, **kwargs)
     except Exception:  # noqa: BLE001 - retain original error and unknown effects
         return None
 
@@ -108,6 +111,7 @@ def attach_failed_turn_journal_observation(
     goal_id: str,
     agent_id: str,
     inspect_journal: Callable[..., Mapping[str, Any] | None],
+    retry_failed: bool = False,
 ) -> None:
     """Ensure normal failed Turn execution payloads carry canonical `journal_observation`."""
     if result.get("ok") is False and "journal_observation" not in result:
@@ -120,6 +124,7 @@ def attach_failed_turn_journal_observation(
             agent_id=agent_id,
             turn_key=turn_key,
             inspect_journal=inspect_journal,
+            retry_failed=retry_failed,
         )
         result["journal_observation"] = format_turn_journal_observation(readback)
 
@@ -198,6 +203,40 @@ def build_turn_error_payload(
         **({"recovery_decision": exc.decision}
            if isinstance(exc, TurnRecoveryBlockedError) else {}),
     }
+
+
+def attach_bound_turn_recovery_locator(
+    err_payload: dict[str, Any],
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    turn_instance_id: str | None,
+    goal_ref: Mapping[str, object] | None,
+) -> None:
+    """Offer replay only for a unique journal bound to the current receipt."""
+    recovery = err_payload.get("unsettled_host_turn_recovery")
+    if not (turn_instance_id and isinstance(recovery, Mapping) and recovery.get("scope") == "current_turn"
+            and recovery.get("turn_instance_id") == turn_instance_id and recovery.get("binding_kind") == "todo"
+            and isinstance(recovery.get("binding_id"), str) and recovery["binding_id"]):
+        return
+    from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
+
+    # An instance alone is not a stable journal locator. Preserve the bound
+    # recovery actions if the original journal is missing or ambiguous.
+    err_payload.pop("resume_turn_instance_id", None)
+    err_payload.pop("resume_turn_key", None)
+    try:
+        original = find_loopx_turn_key_by_instance(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_instance_id,
+            receipt_todo_id=recovery["binding_id"], receipt_goal_ref=goal_ref,
+        )
+    except Exception:  # noqa: BLE001 - preserve the bounded recovery action and original error
+        return
+    if original is not None:
+        err_payload["resume_turn_instance_id"] = turn_instance_id
+        err_payload["resume_turn_key"] = original
+        err_payload["error"] += f". Use --resume-turn-key {original} to read the original Turn journal."
 
 
 def _turn_plan_readback_lines(payload: Mapping[str, object]) -> list[str]:
@@ -377,7 +416,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
             *_turn_start_observation_lines(payload),
             *([f"- error: {payload['error']}"] if payload.get("error") else []),
             *([f"- resume original Turn with `--resume-turn-instance-id {shlex.quote(prior_instance)}`"]
-              if isinstance(prior_instance, str) and prior_instance else []),
+              if isinstance(prior_instance, str) and prior_instance and not payload.get("resume_turn_key") else []),
             *([f"- {action}" for action in next_actions if isinstance(action, str)]
               if isinstance(next_actions, list) else []),
             *(

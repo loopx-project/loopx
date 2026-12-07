@@ -5,11 +5,14 @@ Exercises shipped production owners without fake stores or persistence mocks:
 2. Stale `task-lease` generation isolation (`acquire` -> `renew`/`transfer` CAS) with clean historical readback.
 3. Basis-consistency context folding guard (`Stage-then-Swap` TS/Python owner + `VerifiedClose` basis digests -> `KeepRaw`).
 4. Turn settlement and `quota_spend` idempotent replay under identical effect identity on File + SQLite.
+5. Multi-agent deferred-resume presentation-budget independence (no peer starvation) on File + SQLite.
+6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +53,7 @@ from loopx.todos import complete_goal_todo, list_goal_todos, update_goal_todo
 from tests.capabilities.test_pr_wait_observation import _invoke_turn
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
+    initialize_canonical_source_fixture,
     isolate_sqlite_runtime,
     read_fixture_todos,
 )
@@ -580,7 +584,7 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
-    output_stmt = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    output_stmt = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
     executable.write_text(
         executable.read_text().replace(
             output_stmt,
@@ -690,3 +694,164 @@ def test_verify_tree_turn_settlement_and_quota_spend_idempotent_replay(
     )
     assert mismatch_replay["ok"] is False
     assert sum(e["event_kind"] == "quota_spend" for e in load_rollout_events(events_path)) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 5: presentation caps must never drop a peer's ready deferred todo."""
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state = fixture(tmp_path)
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+
+    deferred_rows: list[str] = []
+    # Other peers occupy the first 10 overdue ready deferred slots (exceeding limit=8).
+    for idx in range(5):
+        deferred_rows.append(
+            f"- [ ] [P1] Operations deferred task {idx}.\n"
+            + format_todo_metadata_line(
+                todo_id=f"todo_ops_ready_{idx}",
+                status="deferred",
+                task_class="advancement_task",
+                claimed_by="operations",
+                resume_when="resume_at:2026-01-01T00:00:00Z",
+            )
+        )
+    for idx in range(5):
+        deferred_rows.append(
+            f"- [ ] [P1] Value-scout deferred task {idx}.\n"
+            + format_todo_metadata_line(
+                todo_id=f"todo_scout_ready_{idx}",
+                status="deferred",
+                task_class="advancement_task",
+                claimed_by="value-scout",
+                resume_when="resume_at:2026-01-01T00:00:00Z",
+            )
+        )
+    # Target peer sits at slot #11 (past the global display cap of 8).
+    deferred_rows.append(
+        "- [ ] [P1] Target peer overdue deferred task.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_target_peer_ready",
+            status="deferred",
+            task_class="advancement_task",
+            claimed_by=AGENT,
+            resume_when="resume_at:2026-01-01T00:00:00Z",
+        )
+    )
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "\n".join(deferred_rows)
+        + "\n\n## Completed Work Archive\n",
+        encoding="utf-8",
+    )
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    rc, guard = cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--turn-instance-id",
+        f"verifytree-deferred-fairness-{provider}",
+    )
+    assert rc == 0, guard
+    assert guard["should_run"] is True, guard
+    assert guard["effective_action"] == "successor_replan_required", guard
+    summary = guard["agent_todo_summary"]
+    assert summary["deferred_work_counts"]["ready_by_agent"][AGENT] == 1
+    assert summary["current_agent_deferred_resume_count"] == 1
+    assert any(
+        row["todo_id"] == "todo_target_peer_ready"
+        for row in guard["agent_scope_frontier"]["deferred_resume_candidates"]
+    )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
+def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_agents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Invariant 6: unclaimed deferred work waiting on peer B must not park peer A."""
+    from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state = fixture(tmp_path)
+    prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
+    state.write_text(
+        prefix
+        + "## Agent Todo\n\n"
+        + "- [ ] [P1] Peer-owned prerequisite C1.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_peer_c1",
+            status="open",
+            task_class="advancement_task",
+            claimed_by="value-scout",
+        )
+        + "\n- [ ] [P1] Unclaimed historical C4 waiting on peer C1.\n"
+        + format_todo_metadata_line(
+            todo_id="todo_unclaimed_c4",
+            status="deferred",
+            task_class="advancement_task",
+            resume_when="todo_done:todo_peer_c1",
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+
+    rc, guard = cli(
+        registry,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--turn-instance-id",
+        f"verifytree-cross-peer-unclaimed-{provider}",
+    )
+    assert rc == 0, guard
+    assert guard["should_run"] is True, guard
+    assert guard["effective_action"] == "autonomous_replan_required", guard
+    assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
+    assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+
+
+def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
+    """Invariant 7: executable TypeScript VerifyTree spine has zero orphan suites, ledgers, or RFC drift."""
+    smoke = REPO_ROOT / "examples" / "control_plane" / "verify-tree-drift-smoke.py"
+    env = dict(os.environ)
+    env["LOOPX_PRIVATE_VERIFY_TREES_DIR"] = ""
+    completed = subprocess.run(
+        [sys.executable, str(smoke), "--offline", "--format", "json"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["ok"] is True, report
+    assert report["packId"] == "loopx-self-host"
+    assert report["findings"] == []
+    bindings = {b["pack_id"]: b for b in report["externalPackBindings"]}
+    assert bindings["loopx-core-deep"]["status"] == "skipped_unmounted_public_contributor"

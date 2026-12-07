@@ -2381,14 +2381,15 @@ def test_codex_runner_enforces_single_arm_deadline_across_setup_and_subprocess(
     assert out_exhausted.error_code == "codex_budget_exhausted"
     assert out_exhausted.verdict is None
 
-    # Subcase B: prepare_codex_home consumes 0.35s of 1.00s budget -> subprocess receives ~0.65s remaining timeout.
+    # Subcase B: prepare_codex_home consumes 1.75s of 5.00s budget -> subprocess receives ~3.25s remaining timeout.
+    # Use a >3s remaining window so spawning CPython under parallel shard load never flakes as codex_timeout.
     clock_b = {"t": 200.0}
     monkeypatch.setattr(std_time, "monotonic", lambda: clock_b["t"])
     seen_timeouts: list[float | None] = []
     real_sub_run = subprocess.run
 
     def _slow_prepare_partial(*args: Any, **kwargs: Any) -> Any:
-        clock_b["t"] += 0.35
+        clock_b["t"] += 1.75
         return real_prepare(*args, **kwargs)
 
     def _spy_codex_sub_run(*args: Any, **kwargs: Any) -> Any:
@@ -2404,21 +2405,21 @@ def test_codex_runner_enforces_single_arm_deadline_across_setup_and_subprocess(
         prompt_text="Read fixture/m1-proof.json",
         trial_root=trial_root,
         project_root=project_root,
-        timeout_seconds=1.00,
+        timeout_seconds=5.00,
     )
     assert out_partial.status == "ok", out_partial
     assert marker_file.exists() is True
-    assert seen_timeouts == [pytest.approx(0.65, abs=0.02)]
+    assert seen_timeouts == [pytest.approx(3.25, abs=0.05)]
 
     # Subcase C: child process exceeding remaining timeout fails as codex_timeout.
     monkeypatch.undo()
-    monkeypatch.setenv("FAKE_CODEX_SLEEP_SECONDS", "0.25")
+    monkeypatch.setenv("FAKE_CODEX_SLEEP_SECONDS", "2.0")
     out_timeout = runner.run_case(
         scenario_id="m1_envelope_scoped_recovery",
         prompt_text="Read fixture/m1-proof.json",
         trial_root=trial_root,
         project_root=project_root,
-        timeout_seconds=0.05,
+        timeout_seconds=0.25,
     )
     assert out_timeout.status == "error"
     assert out_timeout.error_code == "codex_timeout"
@@ -2460,7 +2461,7 @@ def test_tier1_stops_git_base_resolution_and_export_stages_after_deadline(
         runners=[_NeverDispatchedRunner()],
         scenarios=("m1_envelope_scoped_recovery",),
         base_ref="HEAD~1",
-        main_ref="origin/main",
+        main_ref="HEAD~1",
         max_total_seconds=1.25,
         per_call_timeout_seconds=10.0,
     )

@@ -321,9 +321,9 @@ child.on('exit', (code) => process.exit(code ?? 0));
   );
   daemon = await startDaemon(
     {
-      LOOCHAT_LOOPX_CORE_URL: fakeCore.url,
-      LOOCHAT_LOOPX_CMD: `${process.execPath} ${fakeLoopxCli}`,
-      LOOCHAT_CLAUDE_ACP_BIN: naturalAcpShim,
+      LOOPX_WORKBENCH_LOOPX_CORE_URL: fakeCore.url,
+      LOOPX_WORKBENCH_LOOPX_CMD: `${process.execPath} ${fakeLoopxCli}`,
+      LOOPX_WORKBENCH_CLAUDE_ACP_BIN: naturalAcpShim,
       FAKE_ACP_VISIBLE_ECHO: '1',
     },
     { workdir },
@@ -388,33 +388,32 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   const restoredFocusLabel = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '');
   assert.equal(restoredFocusLabel, '新建', 'Escape must close create menu and restore focus to 新建');
 
-  // 2. Open 「新 loop」 via unified 新建 menu and verify Core failure shows original error without silent downgrade.
+  // 2. Open 「新 loop」 via unified 新建 menu and verify Core failure is said in place, the words kept, without silent downgrade.
   await pickFromNewMenu(page, sidebar, '新 loop');
   await page.locator('.topbar-title').filter({ hasText: '新 loop' }).waitFor({ timeout: 5_000 });
-  await page.locator('.composer-goal-permission').waitFor({ timeout: 5_000 });
+  await page.locator('.wb-composer-foot').waitFor({ timeout: 5_000 });
 
   fakeCore.state.simulateDown = true;
   await page.locator('.composer textarea').fill('Core 离线防降级校验');
   await page.locator('.composer textarea').press('Enter');
+  // The agent, permission and directory chosen in the composer are the submission: no dialog asks again, the failure is said where the person is.
   const confirmDialog = page.locator('.goal-confirm');
-  await confirmDialog.waitFor({ timeout: 10_000 });
-  await confirmDialog.locator('.goal-confirm-error').waitFor({ timeout: 10_000 });
+  const outage = page.locator('.banner[role="alert"]');
+  await outage.waitFor({ timeout: 10_000 });
+  assert.match(await outage.innerText(), /LoopX 核心没有响应/, 'the outage is said in place');
+  assert.equal(await confirmDialog.count(), 0, 'no confirmation dialog for what was already chosen');
+  assert.equal(await page.locator('.composer textarea').inputValue(), 'Core 离线防降级校验', 'the words stay for the next try');
   const threadsAfterOutage = await (await api(daemon, '/api/threads')).json();
   assert.equal(threadsAfterOutage.length, 0, 'must NOT silently downgrade to ordinary chat on Core failure');
-  await confirmDialog.getByRole('button', { name: '取消' }).click();
-  await confirmDialog.waitFor({ state: 'detached', timeout: 5_000 });
+  await outage.locator('.icon-btn').click();
   fakeCore.state.simulateDown = false;
 
-  // 3. Create Loop A through real launch/preview -> GoalConfirm -> launch/apply.
+  // 3. Create Loop A at once: real launch/preview -> launch/apply, the words sent as typed.
   await page.locator('.composer textarea').fill('支付风控校验');
   await page.locator('.composer textarea').press('Enter');
-  await confirmDialog.waitFor({ timeout: 10_000 });
-  await confirmDialog.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
-  await confirmDialog.getByRole('button', { name: '创建 Goal 并开始' }).click();
-  await confirmDialog.waitFor({ state: 'detached', timeout: 10_000 });
-
   const dock = page.locator('.main-dock');
-  await dock.waitFor({ timeout: 10_000 });
+  await dock.waitFor({ timeout: 15_000 });
+  assert.equal(await confirmDialog.count(), 0, 'created without the dialog');
   const goalIdA = await dock.getAttribute('data-goal-id');
   const threadIdA = await dock.getAttribute('data-thread-id');
   assert.ok(goalIdA && threadIdA, `expected real goalIdA & threadIdA, got ${goalIdA} / ${threadIdA}`);
@@ -432,14 +431,10 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await superviseBar.waitFor({ timeout: 5_000 });
   assert.equal(await superviseBar.getAttribute('data-global-supervision'), 'off');
 
-  // 4. Create Loop B via unified 新建 -> 「新 loop」 AND dispatch one UNGRANTED task in Loop B to test strict A/B supervision isolation.
+  // 4. Create Loop B via unified 新建 -> 「新 loop」, at once too, AND dispatch one UNGRANTED task in Loop B to test strict A/B supervision isolation.
   await pickFromNewMenu(page, sidebar, '新 loop');
   await page.locator('.composer textarea').fill('周报指标核对');
   await page.locator('.composer textarea').press('Enter');
-  await confirmDialog.waitFor({ timeout: 10_000 });
-  await confirmDialog.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
-  await confirmDialog.getByRole('button', { name: '创建 Goal 并开始' }).click();
-  await confirmDialog.waitFor({ state: 'detached', timeout: 10_000 });
   await page.waitForFunction((prev) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') !== prev, goalIdA);
   const goalIdB = await dock.getAttribute('data-goal-id');
   const threadIdB = await dock.getAttribute('data-thread-id');
@@ -542,7 +537,7 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   assert.deepEqual(supStatusAfterClick.activeGrants.map((g) => g.taskId), [taskIdA1], 'grant must be strictly scoped to Loop A, never Loop B');
 
   const bodyText = await page.locator('main.main').innerText();
-  assert.ok(!bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw </loochat-loopx> protocol tags');
+  assert.ok(!bodyText.includes('</loopx-context>') && !bodyText.includes('</loochat-loopx>'), 'visible conversation must not contain raw protocol tags');
   assert.ok(!bodyText.includes('goal_not_found'), 'visible Goal card must not show goal_not_found when Core status is available');
 
   // Real-data sidebar status grouping: ALL THREE groups visible simultaneously in a real populated state:
@@ -833,7 +828,7 @@ test('full loop journey: lowercase loop UI, scoped per-loop supervision (no glob
   await page.locator(`[data-testid="main-dock-tray-done"] [data-child-thread-id="${childThreadIdA}"] .main-dock-task-summary`, { hasText: '已按批准结果完成风控依赖安装与回归校验。' }).waitFor({ timeout: 10_000 });
   await page.locator('.main-dock-close').click();
 
-  // 10. Model-driven dispatch from Loop A via real LOOCHAT_MAIN_SOCKET + LOOCHAT_MAIN_TOKEN!
+  // 10. Model-driven dispatch from Loop A via real LOOPX_WORKBENCH_MAIN_SOCKET + LOOPX_WORKBENCH_MAIN_TOKEN!
   await page.locator('.composer textarea').fill('请帮我派一个子 Agent 做接口时延巡检');
   await page.locator('.composer textarea').press('Enter');
   await page.getByText('已为你派出「接口时延巡检」子任务，结果与审批会直接回到当前 loop。').waitFor({ timeout: 15_000 });
@@ -1075,30 +1070,21 @@ test('zero-subtask supervision lifecycle: arm at 0 tasks -> same-loop bridging (
   try {
     await openUi(page2, daemon);
     const sidebar2 = page2.locator('.sidebar');
-    const confirmDialog2 = page2.locator('.goal-confirm');
     const dock2 = page2.locator('.main-dock');
 
-    // Create Loop C (starts with 0 subtasks).
+    // Create Loop C (starts with 0 subtasks), at once.
     await pickFromNewMenu(page2, sidebar2, '新 loop');
     await page2.locator('.composer textarea').fill('零子任务督办验证');
     await page2.locator('.composer textarea').press('Enter');
-    await confirmDialog2.waitFor({ timeout: 10_000 });
-    await confirmDialog2.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
-    await confirmDialog2.getByRole('button', { name: '创建 Goal 并开始' }).click();
-    await confirmDialog2.waitFor({ state: 'detached', timeout: 10_000 });
-    await dock2.waitFor({ timeout: 10_000 });
+    await dock2.waitFor({ timeout: 15_000 });
     const goalIdC = await dock2.getAttribute('data-goal-id');
     const threadIdC = await dock2.getAttribute('data-thread-id');
     assert.ok(goalIdC && threadIdC, 'expected goalIdC & threadIdC');
 
-    // Create Loop D (isolated control loop, also starts with 0 subtasks).
+    // Create Loop D (isolated control loop, also starts with 0 subtasks), at once.
     await pickFromNewMenu(page2, sidebar2, '新 loop');
     await page2.locator('.composer textarea').fill('隔离对照事项');
     await page2.locator('.composer textarea').press('Enter');
-    await confirmDialog2.waitFor({ timeout: 10_000 });
-    await confirmDialog2.locator('.goal-confirm-note.ok').waitFor({ timeout: 10_000 });
-    await confirmDialog2.getByRole('button', { name: '创建 Goal 并开始' }).click();
-    await confirmDialog2.waitFor({ state: 'detached', timeout: 10_000 });
     await page2.waitForFunction((prev) => document.querySelector('.main-dock')?.getAttribute('data-goal-id') !== prev, goalIdC);
     const goalIdD = await dock2.getAttribute('data-goal-id');
     const threadIdD = await dock2.getAttribute('data-thread-id');

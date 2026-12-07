@@ -38,7 +38,6 @@ from .command_validation import (
     normalize_reward_memory_reflection_validation,
     reward_memory_reflection_digest,
 )
-from ..quota.turn_envelope import turn_plan_host_source
 from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
@@ -68,6 +67,14 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
+from .host_candidate import (
+    HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
+    LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+    TurnHostReplayRequest,
+    _assemble_loopx_turn_host_request,
+    _complete_loopx_turn_host_request,
+    build_loopx_turn_host_request as build_loopx_turn_host_request,
+)
 from .host_binding import (
     HostResultWithSessionCandidate,
     managed_executor_unavailable_payload,
@@ -81,7 +88,6 @@ from .host_failure import (
 )
 from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
-    TURN_KEY_RE,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
     record_host_attempt_runtime,
@@ -91,6 +97,8 @@ from .journal_store import (
 )
 from .lane_fence import single_executor_per_turn_lane
 from .recovery import (
+    CLI_START_REPLAY_GUIDANCE,
+    CliStartReplay,
     assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
@@ -135,7 +143,6 @@ __all__ = [
     "reward_memory_reflection_digest",
 ]
 
-LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION = "loopx_turn_host_request_v0"
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
@@ -149,10 +156,6 @@ HOST_RESULT_TEXT_LIMITS = (
     ("vision_unchanged_reason", 240),
     ("summary", 400),
 )
-HOST_RESULT_EVIDENCE_LIMITS = {
-    "work_evidence": (8, 240, 1_200),
-    "validation_evidence": (8, 240, 1_200),
-}
 MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
     LoopXTurnResultKind.VALIDATED_COMPLETION,
@@ -212,64 +215,6 @@ class JournaledRoleHostRunner:
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
-
-
-def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
-    """Deliver the plan's original source; decode saved v0 plans as recorded."""
-    return _complete_loopx_turn_host_request(_assemble_loopx_turn_host_request(plan))
-
-
-def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
-    boundary = plan.get("boundary")
-    if isinstance(boundary, Mapping) and boundary.get("inspection_only") is True:
-        raise ValueError("LoopX Turn CLI inspection requires the explicit run-once execution surface")
-    transaction = (
-        plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
-    )
-    turn_key = str(transaction.get("turn_key") or "")
-    if not TURN_KEY_RE.fullmatch(turn_key):
-        raise ValueError("LoopX Turn plan has no valid transaction turn_key")
-    route = plan.get("route") if isinstance(plan.get("route"), dict) else {}
-    if route.get("would_invoke_host") is not True:
-        raise ValueError(str(plan.get("error") or "LoopX Turn route is not host executable"))
-    request = {
-        "schema_version": LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
-        "turn_key": turn_key,
-        "route": route.get("kind"),
-        "session": plan.get("session"),
-        "turn_envelope": plan.get("turn_envelope"),
-        "result_contract": {
-            "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
-            "completed_phases": list(TRANSACTION_PHASES[:2]),
-            "stdout": "one public-safe JSON object",
-        },
-    }
-    if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-        request.pop("turn_envelope")
-        request.update(turn_plan_host_source(plan))
-    if "work_contract" in plan:
-        # Presence selects the current reader, including malformed values.
-        # The checked source below must refuse them, never select legacy input.
-        contract = plan["work_contract"]
-        request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
-    goal_ref = plan.get("goal_ref")
-    if isinstance(goal_ref, Mapping):
-        request["goal_ref"] = dict(goal_ref)
-    request.update(project_turn_context(plan))
-    request.update(subagent.subagent_host_request_projection(plan))
-    from ...extensions.codex_native_child import configured_native_child_limit
-
-    if configured_native_child_limit(request) is not None:
-        request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
-    return request
-
-
-def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
-    if "work_contract" in request:
-        from .host_candidate import complete_host_input
-
-        return complete_host_input(request)
-    return request
 
 
 def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -1602,6 +1547,33 @@ def _admit_host_start(
     )
 
 
+def _read_retained_turn_result(
+    plan: Mapping[str, Any], journal: Mapping[str, Any], *,
+    request: Mapping[str, Any],
+    journal_path: Path,
+    goal_id: str,
+    agent_id: str,
+    turn_key: str,
+    project: Path,
+    quiet_options: Mapping[str, Any],
+    empty_effects: dict[str, bool],
+    recovery_decision: Mapping[str, Any],
+    post_settlement: PostSettlement | None,
+) -> dict[str, Any]:
+    """Return the terminal receipt and read back any owed capability result under the journal lock."""
+    payload = attach_turn_replay_epoch_metadata(
+        execution_payload(plan, journal, execute=True, replayed=True, effects=empty_effects),
+        plan=plan, request=request, journal_path=journal_path,
+        goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, project=project,
+        options=quiet_options, existing_journal=journal,
+    )
+    payload.update(recover_post_settlement(plan=plan, post_settlement=post_settlement, journal=journal))
+    payload["recovery"] = build_turn_recovery_audit(
+        recovery_decision, journal, status="finished", host_invoked=False,
+    )
+    return payload
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1618,6 +1590,8 @@ def run_loopx_turn_once(
     execute: bool,
     retry_failed: bool = False,
     resume_existing_turn: bool = False,
+    explicit_replay: bool = False,
+    cli_start_replay: CliStartReplay | None = None,
     decision_capture_payload: Mapping[str, Any] | None = None,
     require_decision_capture: bool = False,
     task_validator: TaskValidator | None = None,
@@ -1653,11 +1627,12 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
+    request_builder = TurnHostReplayRequest(explicit_replay=execute and explicit_replay)
     request, turn_key = resolve_turn_request_or_quiet_wait(
         plan=plan, transaction_plan=transaction_plan, execute=execute,
         runtime_root=runtime_root, goal_id=goal_id, quiet_turn=quiet_turn,
         decision_capture_payload=decision_capture_payload,
-        journal_path_fn=turn_journal_path, request_builder=build_loopx_turn_host_request,
+        journal_path_fn=turn_journal_path, request_builder=request_builder.initial,
     )
     empty_effects = {
         "host_invoked": False,
@@ -1733,6 +1708,8 @@ def run_loopx_turn_once(
 
     with exclusive_file_lock(journal_path):
         journal = _load_journal(journal_path)
+        if cli_start_replay is not None:
+            cli_start_replay.require_plan(journal.get("plan") if journal is not None else None)
         # Settlement recovery uses its cached host result and must not reserve
         # another interval. A new host attempt, including failed-result retry,
         # goes through admission before any host or journal attempt mutation.
@@ -1749,7 +1726,7 @@ def run_loopx_turn_once(
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
-                plan, request = recorded_plan, build_loopx_turn_host_request(recorded_plan)
+                plan, request = recorded_plan, request_builder.recorded(recorded_plan, stopped=journal.get("status") == "stopped")
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
             agent_id = effective_turn_agent_id(plan, settlement_lineage)
@@ -1764,7 +1741,7 @@ def run_loopx_turn_once(
                 turn_key=turn_key,
                 retry_failed=retry_failed,
                 session_binding_resolver=session_binding_resolver,
-                recover_original_result=partial(
+                recover_original_result=(lambda: False) if cli_start_replay is not None else partial(
                     _recover_original_role_result, journal, plan, request, runner=host_runner,
                     resume_existing_turn=resume_existing_turn, task_validator=task_validator,
                     completion_lifecycle_configured=completion_lifecycle_configured,
@@ -1774,22 +1751,15 @@ def run_loopx_turn_once(
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
             action = recovery_decision.get("action")
+            if cli_start_replay is not None and action != "return_existing":
+                raise ValueError(f"The original dispatch has no replayable terminal result. {CLI_START_REPLAY_GUIDANCE}")
             if action == "return_existing":
-                payload = attach_turn_replay_epoch_metadata(
-                    execution_payload(
-                        plan, journal, execute=True, replayed=True, effects=empty_effects,
-                    ),
-                    plan=plan, request=request, journal_path=journal_path,
+                return _read_retained_turn_result(
+                    plan, journal, request=request, journal_path=journal_path,
                     goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, project=project,
-                    options=quiet_options, existing_journal=journal,
+                    quiet_options=quiet_options, empty_effects=empty_effects,
+                    recovery_decision=recovery_decision, post_settlement=post_settlement,
                 )
-                payload.update(recover_post_settlement(
-                    plan=plan, post_settlement=post_settlement, journal=journal,
-                ))
-                payload["recovery"] = build_turn_recovery_audit(
-                    recovery_decision, journal, status="finished", host_invoked=False,
-                )
-                return payload
             request = require_turn_recovery_continuation(assessment)
         else:
             quiet_early, request = resolve_quiet_wait_or_replay_before_admission(

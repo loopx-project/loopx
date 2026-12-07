@@ -13,6 +13,7 @@ import { gunzipSync } from 'node:zlib';
 import { AgentRegistry, defaultInstances } from '../src/agents.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { DshAcpAdapter } from '../src/adapters/dsh.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
@@ -62,7 +63,7 @@ before(async () => {
   // Sessions the fake agents claim to have already. Tests fill these in; they start out empty.
   process.env.FAKE_ACP_SESSIONS_FILE = join(dataDir, 'acp-sessions.json');
   process.env.PI_CODING_AGENT_DIR = join(dataDir, 'pi-agent');
-  process.env.LOOCHAT_AGY_HOME = join(dataDir, 'agy-home');
+  process.env.LOOPX_WORKBENCH_AGY_HOME = join(dataDir, 'agy-home');
   workdir = mkdtempSync(join(tmpdir(), 'loochat-test-work-'));
   const adapters = new Map<string, AgentAdapter>();
   adapters.set('claude', new ClaudeAcpAdapter([process.execPath, join(here, 'fixtures', 'fake-acp.mjs')]));
@@ -157,11 +158,11 @@ test('general settings default to a new thread and persist across clients and st
   const path = '/api/general-settings';
   assert.equal((await api(path, {}, false)).status, 401);
   assert.equal((await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread' }) }, false)).status, 401);
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true, ledgerCapture: true, supervisionEnabled: false });
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true, ledgerCapture: true, supervisionEnabled: true });
   for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }]) {
     assert.equal((await api(path, { method: 'PUT', body: JSON.stringify(value) })).status, 400);
   }
-  const savedSettings = { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true, ledgerCapture: false, supervisionEnabled: true };
+  const savedSettings = { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true, ledgerCapture: false, supervisionEnabled: false };
   const saved = await api(path, { method: 'PUT', body: JSON.stringify(savedSettings) });
   assert.equal(saved.status, 200);
   assert.deepEqual(await saved.json(), savedSettings);
@@ -1504,17 +1505,67 @@ test('fork works for pi too, and agents say whether they can import and fork', a
   assert.equal(((await res.json()) as { agentSessionId: string }).agentSessionId, 'pi-session-1-clone');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { history: boolean; fork: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, true], ['claude', true, true], ['pi', true, true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', true, true], ['claude', true, true], ['pi', true, true]]);
 
   const agyThread = await newThread({ agent: 'agy' });
   await api(`/api/threads/${agyThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await finishedEvents(agyThread.id);
+  // Syncing a live-created agy thread without a transcript file settles cleanly without failing.
+  assert.equal((await api(`/api/threads/${agyThread.id}/sync`, { method: 'POST' })).status, 200);
   const agyFork = await api(`/api/threads/${agyThread.id}/fork`, { method: 'POST' });
   assert.equal(agyFork.status, 201);
   const agyCopy = (await agyFork.json()) as { id: string; agentSessionId: string; forkedFrom: string };
   assert.equal(agyCopy.forkedFrom, agyThread.id);
   assert.notEqual(agyCopy.agentSessionId, 'agy-conv-1');
   assert.match(agyCopy.agentSessionId, /^[0-9a-f-]{36}$/i);
+
+  // Importing an existing Antigravity conversation brings over its turns and serves full tool output.
+  const agyHome = process.env.LOOPX_WORKBENCH_AGY_HOME!;
+  const importedConv = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+  const { DatabaseSync } = await import('node:sqlite');
+  const { pathToFileURL } = await import('node:url');
+  mkdirSync(join(agyHome, 'brain', importedConv, '.system_generated', 'logs'), { recursive: true });
+  const sumDb = new DatabaseSync(join(agyHome, 'conversation_summaries.db'));
+  try {
+    sumDb.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed NUMERIC NOT NULL DEFAULT 0
+      )
+    `);
+    sumDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, 3, ?, ?, \'\', 0, 0)')
+      .run(importedConv, 'Imported Agy Session', '', '2026-12-05 14:00:00+00:00', JSON.stringify([pathToFileURL(workdir).href]));
+  } finally {
+    sumDb.close();
+  }
+  const bigOutput = 'line-output\n'.repeat(600);
+  writeFileSync(
+    join(agyHome, 'brain', importedConv, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\ninspect agy import\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'cat log' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Created At: 2026-12-05T14:00:01Z\n${bigOutput}` }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All good.' }),
+    ].join('\n') + '\n',
+  );
+  const agySessions = (await (await api('/api/agents/agy/sessions')).json()) as Array<{ id: string; title: string; threadId: string | null }>;
+  assert.ok(agySessions.some((s) => s.id === importedConv && s.title === 'Imported Agy Session' && s.threadId === null));
+  const importRes = await api('/api/threads/import', { method: 'POST', body: JSON.stringify({ agent: 'agy', sessionId: importedConv }) });
+  assert.equal(importRes.status, 201);
+  const importedThread = (await importRes.json()) as { id: string; agentSessionId: string; title: string };
+  assert.equal(importedThread.agentSessionId, importedConv);
+  assert.equal(importedThread.title, 'Imported Agy Session');
+  const importedEvents = await events(importedThread.id);
+  assert.ok(importedEvents.some((e) => e.type === 'turn.started' && e.data.text === 'inspect agy import'));
+  assert.ok(importedEvents.some((e) => e.type === 'message.delta' && e.data.text === 'All good.'));
+  assert.equal((await api(`/api/threads/${importedThread.id}/sync`, { method: 'POST' })).status, 200);
 });
 
 test('fork at a turn: the copy ends where that turn ended, on the hub and on the agent', async () => {
@@ -1664,8 +1715,8 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   const name = thread.id.slice(0, 8);
   const root = join(repo, '.worktrees', name);
   assert.equal(thread.cwd, join(root, 'web'));
-  assert.deepEqual(thread.worktree, { root, branch: `loochat/${name}`, of: join(repo, 'web'), ofReal: realpathSync(join(repo, 'web')) });
-  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `loochat/${name}`);
+  assert.deepEqual(thread.worktree, { root, branch: `loopx-workbench/${name}`, of: join(repo, 'web'), ofReal: realpathSync(join(repo, 'web')) });
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `loopx-workbench/${name}`);
   assert.equal(readFileSync(join(root, 'draft.md'), 'utf8'), 'work in progress\n', 'uncommitted work comes along, as with a fork');
   assert.equal(git(repo, 'status', '--porcelain'), '?? draft.md', 'the repository itself is as it was');
 
@@ -1720,7 +1771,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const name = copy.id.slice(0, 8);
   const root = join(repo, '.worktrees', name);
   assert.equal(copy.cwd, root);
-  assert.deepEqual(copy.worktree, { root, branch: `loochat/${name}`, of: repo, ofReal: realpathSync(repo) });
+  assert.deepEqual(copy.worktree, { root, branch: `loopx-workbench/${name}`, of: repo, ofReal: realpathSync(repo) });
   assert.equal(copy.forkedFrom, thread.id);
   // The agent made the copy for that directory.
   assert.equal(copy.agentSessionId, `${source.agentSessionId}-fork-in-${name}`);
@@ -1728,10 +1779,10 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'edited by the agent\n');
   assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'new\n');
   assert.equal(existsSync(join(root, 'node_modules')), false);
-  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `loochat/${name}`);
+  assert.equal(git(root, 'symbolic-ref', '--short', 'HEAD'), `loopx-workbench/${name}`);
   assert.equal(git(repo, 'status', '--porcelain'), 'M README.md\n?? notes.md');
   // The log ends with the note the page draws its line from, and it names the branch.
-  assert.deepEqual((await events(copy.id)).at(-1)!.data, { forkedFrom: thread.id, worktree: { branch: `loochat/${name}` } });
+  assert.deepEqual((await events(copy.id)).at(-1)!.data, { forkedFrom: thread.id, worktree: { branch: `loopx-workbench/${name}` } });
 
   // The copy runs there.
   await api(`/api/threads/${copy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'in the worktree' }) });
@@ -1765,7 +1816,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal((await api(`/api/threads/${copy.id}`)).status, 200, 'nothing was deleted');
   assert.equal((await remove(copy.id, '?worktree=1&force=1')).status, 204);
   assert.equal(existsSync(root), false);
-  assert.equal(git(repo, 'branch', '--list', `loochat/${name}`), '');
+  assert.equal(git(repo, 'branch', '--list', `loopx-workbench/${name}`), '');
 
   // A clean worktree needs no second confirmation; commits only its branch has count as work.
   git(third.cwd, 'add', '.');
@@ -1773,7 +1824,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const unmerged = await remove(third.id, '?worktree=1');
   assert.deepEqual([unmerged.status, ((await unmerged.json()) as any).commits], [409, 1]);
   git(repo, 'stash', '--include-untracked', '--quiet');
-  git(repo, 'merge', '--quiet', `loochat/${third.id.slice(0, 8)}`);
+  git(repo, 'merge', '--quiet', `loopx-workbench/${third.id.slice(0, 8)}`);
   assert.equal((await remove(third.id, '?worktree=1')).status, 204);
   assert.equal(existsSync(third.cwd), false);
 
@@ -1816,7 +1867,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   const trees = git(repo, 'worktree', 'list').split('\n').length;
   assert.equal((await forkInto(stuck.id)).status, 502);
   assert.equal(git(repo, 'worktree', 'list').split('\n').length, trees);
-  assert.equal(git(repo, 'branch', '--list', 'loochat/*').split('\n').filter(Boolean).length, trees - 1);
+  assert.equal(git(repo, 'branch', '--list', 'loopx-workbench/*').split('\n').filter(Boolean).length, trees - 1);
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkInto: boolean } }>;
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', true], ['claude', true], ['pi', true]]);
@@ -1920,9 +1971,9 @@ test('agy: ACP approvals, images, compact and per-session settings', async () =>
   const said = withPicture.filter((e) => e.turnId === picturedTurn && e.type === 'message.delta').map((e) => e.data.text).join('');
   assert.ok(said.includes(';image:embedded;'), said);
 
-  // What it cannot do is refused up front (per-turn fork and native session listing).
+  // What it cannot do is refused up front (per-turn fork; native session listing is supported).
   assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST', body: JSON.stringify({ turnId: first.turnId }) })).status, 400);
-  assert.equal((await api('/api/agents/agy/sessions')).status, 400);
+  assert.equal((await api('/api/agents/agy/sessions')).status, 200);
 });
 
 test('agy: stopping a turn leaves the thread idle and usable', async () => {
@@ -2417,8 +2468,46 @@ test('files: files outside the thread are readable once this thread’s complete
   }
 });
 
+test('paths: what the paths a message names are, in one batch: a picture, a file, a folder, missing, or one the thread may not read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-paths-'));
+  const thread = await newThread({ agent: 'claude' });
+  mkdirSync(join(workdir, 'out'), { recursive: true });
+  writeFileSync(join(workdir, 'out', 'kinds.png'), Buffer.from(PNG, 'base64'));
+  writeFileSync(join(workdir, 'out', 'kinds.txt'), 'notes\n');
+  writeFileSync(join(dir, 'report.md'), '# Report\n');
+  const report = `file://${dir}/report.md`;
+  const ask = async (id: string, paths: unknown) => {
+    const res = await api(`/api/threads/${id}/paths`, { method: 'POST', body: JSON.stringify({ paths }) });
+    return { status: res.status, body: await res.json() as { paths?: Array<{ path: string; kind: string }>; error?: string } };
+  };
+  try {
+    const before = await ask(thread.id, ['out/kinds.png', 'out', 'src/missing.ts', report, 'out/kinds.txt']);
+    assert.equal(before.status, 200);
+    assert.deepEqual(before.body, { paths: [
+      { path: 'out/kinds.png', kind: 'image' }, { path: 'out', kind: 'directory' }, { path: 'src/missing.ts', kind: 'missing' },
+      { path: report, kind: 'denied' }, { path: 'out/kinds.txt', kind: 'file' },
+    ] });
+    // Once this thread's completed answer names the report it is readable, as the file routes say too.
+    store.appendEvent(thread.id, 'named', 'turn.started', { text: 'report' });
+    store.appendEvent(thread.id, 'named', 'message.delta', { text: `[报告](file://${dir}/report.md)` });
+    store.appendEvent(thread.id, 'named', 'turn.done', {});
+    assert.deepEqual((await ask(thread.id, [report])).body, { paths: [{ path: report, kind: 'file' }] });
+    // A folder outside the roots is never granted: named or not, it is not linkable.
+    assert.equal((await ask(thread.id, [dir])).body?.paths?.[0]?.kind, 'missing');
+    // Anything that is not a short list of paths is refused whole, and only with the token.
+    for (const paths of ['out/kinds.png', [''], [42], Array.from({ length: 51 }, (_, i) => `out/${i}.ts`)]) assert.equal((await ask(thread.id, paths)).status, 400, JSON.stringify(paths));
+    const res = await api(`/api/threads/${thread.id}/paths`, { method: 'POST', body: JSON.stringify({ paths: ['out/kinds.png'] }) }, false);
+    assert.equal(res.status, 401);
+    assert.equal((await ask('nope', ['out/kinds.png'])).status, 404);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(join(workdir, 'out', 'kinds.png'), { force: true });
+    rmSync(join(workdir, 'out', 'kinds.txt'), { force: true });
+  }
+});
+
 test("files: an agent's own folder for the session is served too, and only that session's", async () => {
-  const brain = join(process.env.LOOCHAT_AGY_HOME!, 'brain');
+  const brain = join(process.env.LOOPX_WORKBENCH_AGY_HOME!, 'brain');
   mkdirSync(join(brain, 'abcdef12-0001'), { recursive: true });
   mkdirSync(join(brain, 'abcdef12-0002'), { recursive: true });
   writeFileSync(join(brain, 'abcdef12-0001', 'made.png'), Buffer.from(PNG, 'base64'));
@@ -2839,10 +2928,34 @@ test('sync: histories that truly disagree append nothing rather than something w
 test('sync: threads without a session, or with an agent that cannot read history, are refused', async () => {
   const thread = await newThread({ agent: 'pi', cwd: workdir });
   assert.equal((await api(`/api/threads/${thread.id}/sync`, { method: 'POST' })).status, 400);
-  const agy = await newThread({ agent: 'agy', cwd: workdir });
-  await post(`/api/threads/${agy.id}/turns`, { text: 'hi' });
-  await untilIdle(agy.id);
-  assert.equal((await api(`/api/threads/${agy.id}/sync`, { method: 'POST' })).status, 400);
+  const dshAdapter = new DshAcpAdapter(
+    [process.execPath, join(here, 'fixtures', 'fake-acp.mjs')],
+    { FAKE_ACP_FLAVOR: 'dsh' },
+  );
+  const m = new ThreadManager(store, new Map([['dsh', dshAdapter]]), [workdir], new AttachmentStore(dataDir));
+  const srv = createHttpServer({ manager: m, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const root = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const created = await fetch(`${root}/api/threads`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: 'dsh', cwd: workdir }),
+    });
+    assert.equal(created.status, 201);
+    const dsh = (await created.json()) as { id: string };
+    await fetch(`${root}/api/threads/${dsh.id}/turns`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hi' }),
+    });
+    await waitFor(async () => {
+      const t = (await (await fetch(`${root}/api/threads/${dsh.id}`, { headers: auth })).json()) as { status: string };
+      return t.status === 'idle' ? t : null;
+    });
+    assert.equal((await fetch(`${root}/api/threads/${dsh.id}/sync`, { method: 'POST', headers: auth })).status, 400);
+  } finally {
+    srv.close();
+    await m.shutdown();
+  }
 });
 
 test('sync: unknown upstream Codex thread (-32602 and real app-server -32600) returns 200 added=0 while persisted-rollout and RPC failures stay 500', async () => {
@@ -2988,9 +3101,9 @@ test('agents: instances beyond the built-ins are listed, and PATH discovery offe
   mkdirSync(join(home, '.claude-2'), { recursive: true });
   const claudeBin = join(home, 'claude');
   writeFileSync(claudeBin, '#!/bin/sh\necho \'{"loggedIn":true,"email":"second@example.com"}\'\n', { mode: 0o755 });
-  const oldBin = process.env.LOOCHAT_CLAUDE_BIN;
+  const oldBin = process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
   const oldHome = process.env.HOME;
-  process.env.LOOCHAT_CLAUDE_BIN = claudeBin;
+  process.env.LOOPX_WORKBENCH_CLAUDE_BIN = claudeBin;
   process.env.HOME = home;
   try {
     const accounts = (await (await regApi('/api/agents/accounts/discover')).json()) as Array<{
@@ -3015,8 +3128,8 @@ test('agents: instances beyond the built-ins are listed, and PATH discovery offe
     const empty = (await (await regApi('/api/agents/accounts/discover')).json()) as unknown[];
     assert.deepEqual(empty, []);
   } finally {
-    if (oldBin === undefined) delete process.env.LOOCHAT_CLAUDE_BIN;
-    else process.env.LOOCHAT_CLAUDE_BIN = oldBin;
+    if (oldBin === undefined) delete process.env.LOOPX_WORKBENCH_CLAUDE_BIN;
+    else process.env.LOOPX_WORKBENCH_CLAUDE_BIN = oldBin;
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
   }
@@ -3344,7 +3457,7 @@ test('handover GET builds a 0-token brief from the log without running an agent 
   const synthesized = (await (await api(`/api/threads/${thread.id}/handover`)).json()) as { summary: string; source: string };
   assert.equal(synthesized.source, 'log');
   assert.match(synthesized.summary, /最近的要求：hello/);
-  assert.ok(synthesized.summary.includes(`loochat history ${thread.id}`));
+  assert.ok(synthesized.summary.includes(`loopx-context history ${thread.id}`));
 });
 
 test('the sidebar preview line shows the newest user ask', async () => {
@@ -3508,9 +3621,9 @@ test('outputs gather what a thread changed and the pictures and files its answer
 
 test('outputs ignore closing tags when the fake agent echoes injected instructions', async () => {
   const thread = await newThread({ agent: 'claude' });
-  await post(`/api/threads/${thread.id}/turns`, { text: 'hello\n<loochat-tools>Use loochat tools search.</loochat-tools>' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'hello\n<loopx-context kind="tools">Use loopx-context tools search.</loopx-context>' });
   await untilIdle(thread.id);
-  assert.ok(store.listEventsOfType(thread.id, 'message.delta').some(ev => String(ev.data.text).includes('</loochat-tools>')));
+  assert.ok(store.listEventsOfType(thread.id, 'message.delta').some(ev => String(ev.data.text).includes('</loopx-context>')));
   const response = await api(`/api/threads/${thread.id}/outputs`);
   assert.equal(response.status, 200);
   const outputs = await response.json() as ThreadOutputs;

@@ -64,7 +64,7 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
         await body.evaluate(el => { el.scrollTop = 0; });
         assert.equal(await main.locator('.scroller').evaluate(el => el.scrollTop), scrollTop, 'each reader owns its scroll');
       }
-      const shots = process.env.LOOCHAT_E2E_SHOTS_DIR ?? '/tmp/loochat-collaboration-preview';
+      const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR ?? '/tmp/loochat-collaboration-preview';
       mkdirSync(shots, { recursive: true });
       await page.screenshot({ path: join(shots, `${phone ? 'phone' : 'desktop'}-${colorScheme}-reference.png`) });
       await panel.getByRole('button', { name: '返回对话', exact: true }).click();

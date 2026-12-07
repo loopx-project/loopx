@@ -104,6 +104,12 @@ inline task and existing recovery reference available. Omit
 the flag to return to the existing reader. The original contract governs Turn
 and tool authority.
 
+When OAR verifies a resumed native DSH session, the same flag can expose a
+saved-file delta. Read the baseline and delta in full to reconstruct the new
+capture, or read the current capture through its recovery command. A missing
+baseline falls back to the original Turn pages. This gives the host a file
+reader independent of the model's retained conversation context.
+
 With native pages enabled, EpochReset selects KeepRaw because the admitted
 attempt creates its page reference after the preflight measurement.
 
@@ -114,6 +120,10 @@ attempt creates its page reference after the preflight measurement.
 目录，保留仍在运行的尝试所用分页。清理范围仅限临时副本。分页不可用时，仍可使用
 已校验的内联任务和原有恢复引用。
 省略开关即可恢复原读取方式。读取只提供证据，执行权限仍由原契约约束。
+OAR 核对恢复的 DSH 原生会话后，同一个开关也可提供文件增量。完整读取基线和
+增量即可重建当前捕获，也可通过恢复命令直接读取当前捕获。基线不可用时，继续使用
+原 Turn 的分页。文件续读独立于模型保留的会话上下文。
+
 原生分页在预检计量之后才创建引用。同时启用 EpochReset 时会选择 KeepRaw。
 
 ### Output budget semantics / 输出预算语义

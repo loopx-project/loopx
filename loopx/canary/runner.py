@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from ..extensions.process_runtime import remove_owned_tree, terminate_process_tree
+from ..extensions.process_runtime import force_terminate_process, remove_owned_tree
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -59,6 +59,10 @@ SERIAL_SMOKE_SCRIPTS = {
     "issue-fix-workflow-e2e-smoke.py": (
         "creates a temporary git repository and can race host git cleanup when "
         "run beside other git-heavy smokes"
+    ),
+    "control-plane-integrated-canary-smoke.py": (
+        "enforces a strict <= 60s wall-clock latency budget across real File+SQLite "
+        "loops and false-fails under parallel CPU contention"
     ),
 }
 PYTHON_BINARIES = {"python", "python3"}
@@ -502,6 +506,7 @@ def _run_check(
     started = time.monotonic()
     launch_error: OSError | None = None
     cleanup_error: str | None = None
+    retain_fixture = False
     root = Path(tempfile.mkdtemp(prefix="loopx-smoke-"))
     try:
         try:
@@ -540,25 +545,38 @@ def _run_check(
             except OSError as exc:
                 launch_error = exc
             else:
-                with process:
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout_seconds)
+                except BaseException as interrupted:
+                    # A failed or interrupted shutdown leaves the fixture
+                    # available to any children whose exit is still uncertain.
+                    retain_fixture = True
                     try:
-                        stdout, stderr = process.communicate(timeout=timeout_seconds)
-                    except BaseException:
-                        # Deadline/cancellation must stop the owned children
-                        # before deleting their fixture, even after leader exit.
-                        # Reuse OS transport; keep the caller's existing budget.
-                        terminate_process_tree(process, grace_seconds=0)
-                        raise
+                        force_terminate_process(process, process_tree_owned=True)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                        cleanup_error = f"command cleanup failed; retained {root}: {error}"
+                        interrupted.add_note(cleanup_error)
+                    else:
+                        retain_fixture = False
+                    raise
+                else:
                     completed = subprocess.CompletedProcess(
                         normalized["argv"], process.returncode, stdout, stderr,
                     )
+                finally:
+                    # The Popen context manager also waits for the process.
+                    # After uncertain shutdown, a pipe reader can still own
+                    # its stream. Leave that stream to its process.
+                    if not retain_fixture:
+                        for pipe in (process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
         finally:
-            try:
-                _remove_fixture_root(root)
-            except (OSError, RuntimeError, ValueError) as error:
-                # Retain the owned namespace if shutdown cannot be proved.
-                # Do not mask the check with unconditional second deletion.
-                cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
+            if not retain_fixture:
+                try:
+                    _remove_fixture_root(root)
+                except (OSError, RuntimeError, ValueError) as error:
+                    cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
 
     except subprocess.TimeoutExpired as exc:
         result.update(

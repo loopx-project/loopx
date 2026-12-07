@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
@@ -36,16 +37,18 @@ export function tooWide(dir: string): boolean {
  */
 export class Workdirs {
   private extra: string[] = [];
+  private readonly admission = new AsyncLocalStorage<{ roots: string[] }>();
   /** The effective personal directory is allowed without becoming a listed project root. */
   personalDirectory: (() => string) | null = null;
 
   constructor(
-    /** From LOOCHAT_WORKDIRS: always allowed, never removed from the page. */
+    /** From LOOPX_WORKBENCH_WORKDIRS: always allowed, never removed from the page. */
     private readonly base: string[],
     /** Where added directories are kept; null keeps them in memory only (tests). */
     private readonly file: string | null = null,
     /** Where threads that are in no project work. Allowed, but not offered as a project root. */
     readonly scratchRoot: string | null = null,
+    private readonly loadCurrentRoots?: () => Promise<string[]>,
   ) {
     if (file && existsSync(file)) {
       try {
@@ -57,6 +60,17 @@ export class Workdirs {
     }
   }
 
+  /** Each admission reads Core once. Detached callbacks cannot inherit that permission after return. */
+  async withCurrentRoots<T>(operation: () => Promise<T>): Promise<T> {
+    if (!this.loadCurrentRoots) return operation();
+    const snapshot = { roots: await this.loadCurrentRoots() };
+    try {
+      return await this.admission.run(snapshot, operation);
+    } finally {
+      snapshot.roots = [];
+    }
+  }
+
   /** Every directory a thread may work in, the scratch area included. */
   all(): string[] {
     return [...this.roots(), ...(this.scratchRoot ? [this.scratchRoot] : []), ...(this.personalDirectory ? [this.personalDirectory()] : [])];
@@ -64,12 +78,14 @@ export class Workdirs {
 
   /** The roots offered to people: the fixed ones first, then the added ones. */
   roots(): string[] {
-    return [...this.base, ...this.extra.filter((p) => !this.base.includes(p))];
+    const roots = [...new Set([...this.base, ...(this.admission.getStore()?.roots ?? []), ...this.extra])];
+    if (!roots.length && this.loadCurrentRoots && this.scratchRoot) return [this.scratchRoot];
+    return roots;
   }
 
   /** Each root and whether it can be removed from the page. */
   describe(): Array<{ path: string; removable: boolean }> {
-    return this.roots().map((path) => ({ path, removable: !this.base.includes(path) }));
+    return this.roots().map((path) => ({ path, removable: this.extra.includes(path) && !this.base.includes(path) }));
   }
 
   /** Why {@link add} would refuse `input`, or null when it would take it; changes nothing. */

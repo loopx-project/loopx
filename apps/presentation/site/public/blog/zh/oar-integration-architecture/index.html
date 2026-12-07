@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fafafa">
+  <title>LoopX 如何深度集成 OAR：能力边界、架构取舍与 Workbench 对接实践 · LoopX</title>
+  <meta name="description" content="系统梳理 @botiverse/oar 的六大能力域与客观边界，拆解 LoopX 以共享常驻多路复用 TS Session Host 为核心的深度集成架构、8 项关键工程取舍，以及 Workbench 从三跳桥接到纯 Node 直连与 9+7 Agent 渐进收敛的完整路线。">
+  <link rel="canonical" href="https://loopx-project.github.io/loopx/blog/zh/oar-integration-architecture/">
+  <link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/oar-integration-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/oar-integration-architecture/">
+  <link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/oar-integration-architecture/">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="LoopX">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:title" content="LoopX 如何深度集成 OAR：能力边界、架构取舍与 Workbench 对接实践">
+  <meta property="og:description" content="系统梳理 @botiverse/oar 的六大能力域与客观边界，拆解 LoopX 共享多路复用 TS Session Host 架构、8 项关键工程取舍，以及 Workbench 三阶段对接与 9+7 Agent 渐进收敛路线。">
+  <meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/oar-integration-architecture/">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../../../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../blog.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳至正文</a>
+<header class="site-header">
+  <a class="brand" href="../../../?lang=zh" aria-label="LoopX 首页"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a>
+  <nav aria-label="主导航"><a href="../" aria-current="true">Blog</a><a href="../../../docs/book/">文档</a></nav>
+  <div class="header-actions"><a class="language" href="../../../blog/oar-integration-architecture/" lang="en" hreflang="en" aria-label="Read in English">EN</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub <span aria-hidden="true">↗</span></a></div>
+</header>
+<main id="main">
+<div class="article-heading">
+  <a class="back" href="../">← 全部文章</a>
+  <p class="eyebrow">运行时底座 · 架构与工程实践</p>
+  <h1>LoopX 如何深度集成 OAR：<span class="keep-together">能力边界</span>、架构取舍与 Workbench 对接实践</h1>
+  <p class="lead">截至 2026 年 12 月 7 日主干 <a href="https://github.com/loopx-project/loopx/commit/6eddb07006a35f92e35acb7c6216516200e52f3c"><code>6eddb0700</code></a>，OAR 深度集成与合入后的生产级加固波次均已落地 <code>main</code>：Workbench 托管会话通过多路复用 Node TCP 直连共享 TS Session Host（<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>、<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>、<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>），Python/Codex 历史双轨已下线（<a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a>），Desktop 随附的 Node <code>v24.23.0</code> Sidecar 改为通过 Fail-Closed 的 <code>LOOPX_NODE_BIN</code> 直传（<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>、<a href="https://github.com/loopx-project/loopx/pull/10368">#10368</a>），帧协议、策略门禁、SQLite 与 Turn Driver 的关键不变量已闭环加固（<a href="https://github.com/loopx-project/loopx/pull/10275">#10275</a>–<a href="https://github.com/loopx-project/loopx/pull/10339">#10339</a>、<a href="https://github.com/loopx-project/loopx/pull/10366">#10366</a>）。</p>
+  <p>第 1–5 节与架构图以 <code>main@6eddb0700</code> 上的已合入形态为准介绍整套架构与取舍，<a href="#rollout">第 6 节</a>汇总完整合入脉络、当前依赖版本锁定与 1–2 个月验收尺子。</p>
+  <div class="byline"><a href="https://github.com/songoow">Song (@songoow)</a><span aria-hidden="true">·</span><time datetime="2026-12-06">2026 年 12 月 6 日</time> · <span>2026 年 12 月 7 日更新</span></div>
+</div>
+<div class="article-layout">
+  <aside class="toc"><details open><summary>本文目录</summary><nav aria-label="文章目录">
+    <a href="#overview">三层职责与演进脉络</a>
+    <a href="#oar-capabilities">一、OAR 提供的六大能力域</a>
+    <a href="#oar-boundaries">二、OAR 的客观能力边界</a>
+    <a href="#loopx-integration">三、LoopX 深度集成架构</a>
+    <a href="#tradeoffs">四、8 项核心架构取舍</a>
+    <a href="#workbench">五、Workbench 三阶段对接</a>
+    <a href="#rollout">六、PR 进展与长期验收尺子</a>
+  </nav></details></aside>
+  <article class="prose">
+    <section id="overview">
+      <h2>三层职责与演进脉络</h2>
+      <p>在多运行时 Coding Agent 生态里，每家 CLI 的启动参数、事件帧、中断语义、模型目录和登录协议都在高频迭代。过去在 LoopX 中手写一家原生适配器的成本通常在 500 至 1,500 行以上（例如 <code>claude.ts</code> 528 行、<code>agy.ts</code> 635 行、<code>pi.ts</code> 1,077 行、<code>codex.ts</code> 1,532 行），还要在 Python Core 与 Node Workbench 两端重复承接版本破窗。</p>
+      <p>引入 <a href="https://github.com/botiverse/oar"><code>@botiverse/oar</code></a>（Open Agent Runtime）之后，LoopX 将整个技术栈收敛为清晰的三层分工：</p>
+      <ul>
+        <li><strong>OAR（<code>@botiverse/oar</code>）</strong>：负责<strong>多 Agent 运行时的执行与观测抽象</strong>，屏蔽 16+ 异构 CLI/SDK 的协议破碎、版本门禁、无终端登录与事件归一化；</li>
+        <li><strong>LoopX Control Plane</strong>：负责<strong>治理权威、安全隔离边界与控制面状态机</strong>，包括 Fail-Closed 策略网关、Turn 级 MCP 写授权、Hard Lease 租约仲裁、配额与持久归档；</li>
+        <li><strong>Workbench</strong>：负责面向用户的工作台。托管模式下 OAR 会话经由纯 Node 多路复用客户端直连共享宿主（<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>、<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>），独立模式下无 Python 依赖本地运行，七家已有主力 Agent 继续保留各自的原生适配器。</li>
+      </ul>
+      <p>整套基础集成与日落栈——共享宿主（<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>）、纯 Node 多路复用直连（<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>）、9 家运行时能力对齐（<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>）、Node 24 基线与 Desktop Sidecar（<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>）、单轨切换与旧路径清理（<a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a>）以及合入后的十项对抗加固（<a href="https://github.com/loopx-project/loopx/pull/10275">#10275</a>–<a href="https://github.com/loopx-project/loopx/pull/10368">#10368</a>）——均已合入 <code>main</code>；六项通用上游修复亦已在 <code>botiverse/oar</code> 随 <code>v0.145.0</code> 发布（<code>#1335–#1337</code>、<code>#1341–#1343</code>）。</p>
+    </section>
+
+    <section id="oar-capabilities">
+      <h2>一、OAR（<code>@botiverse/oar</code>）提供的能力体系</h2>
+      <p><code>@botiverse/oar</code>（要求 <code>Node &gt;= 24.0.0</code>）是一套厂商无关的 TypeScript 契约与适配器集合。它的工程亮点在于用细粒度 subpath exports 严格隔离 <strong>Node 进程驱动层</strong> 与 <strong>浏览器安全纯推导层</strong>：根入口一次性拉入全部内置适配器约占 ~50 MB 堆内存，而按需加载单个 <code>@botiverse/oar/runtimes/&lt;id&gt;</code> 仅需 1–2.5 MB，<code>@botiverse/oar/observe</code> 与 <code>@botiverse/oar/capabilities</code> 则做到零 Node 依赖、零适配器依赖，可直接打进 Web 或 Electron 渲染端。</p>
+      <figure><div class="architecture-viewport" tabindex="0" role="region" aria-label="OAR 能力体系、16+3 运行时矩阵与 LoopX 架构红线示意图"><a href="../../images/oar-integration-architecture/oar-capability-boundary-zh.svg" target="_blank" rel="noopener" aria-label="打开高清矢量图：OAR 能力体系与 LoopX 架构红线"><img src="../../images/oar-integration-architecture/oar-capability-boundary-zh.svg" alt="OAR 六大能力域、16+3 运行时矩阵与 LoopX 架构红线对比图" loading="lazy" width="1440" height="686"></a></div><figcaption>图 1 · <code>@botiverse/oar</code> 的六大核心能力域、16+3 运行时生态矩阵，以及“交给 OAR 托管”与“留在 LoopX 原生侧”的架构红线。<span class="architecture-hint">窄屏可横向滚动，点击图片可查看全尺寸矢量原图。</span></figcaption></figure>
+      <h3>六大核心能力域</h3>
+      <div class="table-scroll"><table><caption><code>@botiverse/oar</code> 核心能力域与代表性契约原语</caption><thead><tr><th>能力域</th><th>核心 API / 契约</th><th>关键工程保证</th></tr></thead><tbody>
+        <tr><td><strong>1. 发现、登录、升级与额度</strong></td><td><code>installation()</code>、<code>orient(depth)</code>、<code>listModels()</code>、<code>login()</code>/<code>logout()</code>、<code>installPlan()</code>/<code>upgrade()</code>、<code>accountUsage()</code></td><td>强制执行 <code>minVersion</code>；登录不依赖 TTY；安装与升级以二次探测版本为准而不迷信退出码；<code>authStatus()</code> 绝不暴露密文。</td></tr>
+        <tr><td><strong>2. 声明式能力协商</strong></td><td><code>refusedSessionOptions</code>、<code>installedSessionCapabilities()</code>、<code>resumedSessionOptions</code></td><td><strong>不支持必拒绝、绝不静默丢弃</strong>：无法兑现的选项抛 <code>UnsupportedOptionError</code> / <code>ResumeCwdError</code> / <code>ModelConfirmationError</code> / <code>SessionNotFoundError</code> / <code>SessionUnavailableError</code>。</td></tr>
+        <tr><td><strong>3. 统一会话控制原语</strong></td><td><code>promptAndWait()</code>、<code>deliver(when, origin)</code>、<code>steerOrQueue()</code>、<code>withdraw()</code>、<code>abort()</code>、<code>stopTask()</code>、<code>compact()</code>、<code>fork(through)</code>、<code>outputSchema</code></td><td>用 <code>inputId</code> 精确绑定回合终态；空闲唤醒与忙时插话/排队自动降级；隔离 Codex/Grok 支持 <code>endTurnProcessesOnAbort</code> 清理孤儿进程。</td></tr>
+        <tr><td><strong>4. 双层事件流与纯归约层</strong></td><td><code>rawEvents()</code>、<code>events()</code>、<code>@botiverse/oar/observe</code>、<code>openVoyage()</code>（Node 记录器）</td><td>原帧受 <code>retainedBytes</code> 限界，扁平事件自带 <code>seq</code> 与 <code>agentPath</code>；纯函数归约出 <code>SessionView</code>、<code>ConversationState</code>、<code>AgentStatus</code>、<code>TaskState</code>、<code>observeStalls</code>、<code>failureAdvice</code> 与 <code>redactRecord</code>。</td></tr>
+        <tr><td><strong>5. 宿主 MCP 注入与只读清点</strong></td><td><code>serveMcpTools()</code>、<code>setTools()</code>、<code>skills()</code>、<code>commands()</code>、<code>mcpServers()</code>、<code>tools()</code></td><td>进程内 <code>127.0.0.1</code> 随机 Bearer HTTP MCP（上游 <a href="https://github.com/botiverse/oar/pull/1336">#1336</a> 提供轻量 <code>./mcp</code> 导出）；清点接口明确区分 <code>ok</code>/<code>unsupported</code>/<code>unavailable</code>，绝不拿空数组冒充不支持。</td></tr>
+        <tr><td><strong>6. SPI、子代理与测试底座</strong></td><td><code>createSessionKernel</code>、<code>sealSession</code>、<code>defineRuntime</code>、<code>createSubagents()</code>、<code>scriptedRuntime</code></td><td>让宿主低成本封装自定义运行时，并以跑在真实 Kernel SPI 上的脚本化运行时完成离线集成测试。</td></tr>
+      </tbody></table></div>
+      <p>在运行时矩阵方面，OAR 当前覆盖 <strong>16 个内置运行时 + 3 个社区运行时</strong>：8 个独立协议/SDK 核心运行时（<code>codex</code>、<code>claude</code>、<code>dsh</code>、<code>pi</code>、<code>factory</code>、<code>qwen</code>、<code>qoder</code>、<code>bottega</code>）、6 个共享内部 ACP v1 的具名运行时（<code>antigravity</code>、<code>codebuddy</code>、<code>devin</code>、<code>grok</code>、<code>kimi</code>、<code>opencode</code>，刻意不暴露通用 <code>acp</code>）、2 个可选内置 Peer（<code>cursor</code>、<code>pi-durable</code>）以及 3 个社区运行时（<code>morph</code>、<code>cybion</code>、<code>dim</code>）。所有进程型内置运行时在 <code>auto</code> 下强制执行 <code>placement: "isolated"</code>（单会话单隔离进程）；由宿主注册的 Pi Durable SDK 在宿主进程内执行。</p>
+    </section>
+
+    <section id="oar-boundaries">
+      <h2>二、OAR 的客观能力边界（明确“不能替代”的部分）</h2>
+      <p>架构集成最容易犯的错误，是假设通用运行时抽象可以无痛覆盖一切。经过对 <code>@botiverse/oar</code> 契约与 LoopX 全部宿主的逐项核对，有五类能力明确位于 OAR 当前边界之外：</p>
+      <ol>
+        <li><strong>未内置宿主与桌面/IDE 原生附着形态</strong>：ZCode、Trae/TraeX、Kiro CLI、Ferry 及用户任意自定义 stdio ACP 不在 OAR 内置列表中；Codex Desktop IPC/Rollout 磁盘游标、Antigravity Desktop Language Server 附着与 Stop Hook、OpenCode/Pi 内置 Goal 扩展属于“附着已有桌面态”，而非 OAR 的子进程拉起模型。</li>
+        <li><strong>安全默认 YOLO 与交互审批缺失</strong>：OAR 默认面向无人值守执行（Codex <code>danger-full-access</code>、Claude <code>--dangerously-skip-permissions</code>、DSH <code>danger-full-access</code>），16 家内置运行时中仅 Codex 接受 <code>nativePermissions: "inherit"</code>；且 OAR 契约明确声明<strong>不支持逐项工具审批回调（<code>requestApproval</code>）</strong>，也不提供 Linux <code>setpriv</code> <code>uid/gid</code> 隔离或单目录断网写沙箱（<code>writeDirectory</code>）。</li>
+        <li><strong>底层会话协议缺口</strong>：Codex <code>app-server</code> 专属钩子（<code>dynamic_tools</code>、短时外部 Token 桥、后台终端盘点强停、自定义 <code>CODEX_HOME</code> 冷恢复读回与合成历史注入，上游由 Issue <a href="https://github.com/botiverse/oar/issues/631">#631</a> 跟踪）尚未进入 OAR；会话内不支持热切模型/推理强度/权限/模式（<code>setModel</code> 等均须重建会话）；<code>fork</code> 仅支持 <code>through</code> 截断而不支持 <code>forkBefore</code> 与跨 cwd 的 <code>forkInto</code>。</li>
+        <li><strong>Workbench 产品面独有能力</strong>：无本地历史会话库 CRUD（<code>listSessions</code>/<code>loadHistory</code>/<code>deleteSession</code>/<code>importSession</code>）、无多账号发现与目录克隆、无 MCP/Skill 反向写回、无 Codex Realtime 语音、无跨 Agent Borrowed Tools、无第三方网关额度与全机离线转录用量统计。</li>
+        <li><strong>控制面治理权威（架构分工，非 OAR 缺口）</strong>：多控制器 Hard Lease 租约仲裁、Goal/Todo/Gate/Quota 权威状态机、Turn Journal 幂等收据与崩溃恢复、IM/Lark 防循环与 Git Worktree 编排永远属于 LoopX Control Plane。</li>
+      </ol>
+    </section>
+
+    <section id="loopx-integration">
+      <h2>三、LoopX 深度集成架构与生产级加固</h2>
+      <p>Core 托管的执行与观测由 <code>loopx/control_plane/oar/</code> 下常驻的 TypeScript 会话宿主负责。独立 Workbench 通过 <code>LocalOarBackend</code> 在 daemon 内直接打开 OAR 会话。</p>
+      <figure><div class="architecture-viewport" tabindex="0" role="region" aria-label="LoopX 深度集成 OAR 分层架构与核心取舍图"><a href="../../images/oar-integration-architecture/loopx-oar-integration-arch-zh.svg" target="_blank" rel="noopener" aria-label="打开高清矢量图：LoopX 深度集成 OAR 分层架构"><img src="../../images/oar-integration-architecture/loopx-oar-integration-arch-zh.svg" alt="main@6eddb0700 上已合入的共享 OAR 宿主、安全网关、Turn 级 MCP 授权、Workbench 直连与 Fail-Closed LOOPX_NODE_BIN 分层架构" loading="lazy" width="1440" height="718"></a></div><figcaption>图 2 · <code>main@6eddb0700</code> 上已落地的 LoopX OAR 分层架构：共享宿主与 Turn 级 MCP 授权（<code>#9854</code>）、Workbench TCP 直连与父进程配额通道（<code>#10241</code>）、旧路径清理（<code>#10251</code>）、<code>LOOPX_NODE_BIN</code> 直传 Sidecar（<code>#10244</code>、<code>#10368</code>）及生产级加固波次（<code>#10275</code>–<code>#10366</code>）。<span class="architecture-hint">窄屏可横向滚动，点击图片可查看全尺寸矢量原图。</span></figcaption></figure>
+
+      <h3>核心模块与关键工程保障</h3>
+      <ul>
+        <li><strong>常驻多路复用 Session Host（<code>session_host_server.ts</code> + <code>session_hub.ts</code>）</strong>：暴露 22 个 <code>oar.*</code> RPC 动词。Python <code>loopx/hosts/oar_client.py</code> 与 Node <code>oar-host-client.ts</code> 共享字节级一致的源码 SHA-256 指纹，在 <code>0700/0600 + O_NOFOLLOW</code> 私有目录下通过原子启动锁复用同一宿主。PR <a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a> 已移除早期单连接 <code>inFlight + socket.pause()</code> 队头阻塞，改为按 <code>request_id</code> 并发派发（<code>MAX_INFLIGHT = 64</code>、5s 关停排空），并用 <code>WeakMap&lt;Socket, { pendingOpens, sessions }&gt;</code> 在连接断开时回收以 <code>closeOnDisconnect</code> 打开的会话。</li>
+        <li><strong>Core 托管会话的安全网关（<code>session_policy.ts</code>）</strong>：收口 OAR 默认 YOLO 风险，统一映射 <code>read_only</code> / <code>workspace_write</code> / <code>inherit</code> / <code>unrestricted_explicit</code> 四档权限，对无法验证只读边界的运行时、非 Codex 的 <code>writeDirectory</code> 与未落地的 <code>toolScope</code> 严格 <strong>Fail-Closed</strong>。同时，宿主启动即从 <code>process.env</code> 删除 <code>LOOPX_OAR_HOST_TOKEN</code> 并以 <code>timingSafeEqual</code> 校验，所有 Agent 子进程无条件叠加 <code>oarSecretDenyOverlay</code> 剥离宿主/Hub 令牌。</li>
+        <li><strong>进程内 Control Plane MCP 与 Turn 级写隔离（<code>control_plane_mcp.ts</code>）</strong>：借助 <code>serveMcpTools</code> 在 TS 宿主进程内直连 <code>SqliteAuthorityStore</code>，暴露 6 个权威工具（<code>loopx_turn_grant_status</code>、<code>loopx_authority_status</code>、<code>loopx_session_usage</code>、<code>loopx_authority_claim_todo</code>、<code>loopx_authority_acquire_task_lease</code>、<code>loopx_authority_settle_todo_terminal</code>），彻底省去逐工具 fork Python CLI。核心不变量是<strong>复用会话绝不复用上轮授权</strong>：仅当请求携带授权参数且会话已连接 MCP bridge 时，才为本轮签发绑定 <code>{ goalId, turnId, actorId, leaseEpoch, allowWrite }</code> 的 <code>ActiveTurnGrant</code>，并在 <code>sendPrompt</code> 超时触发瞬间<strong>先撤销 Grant，再发 <code>abort()</code></strong>（配 5s <code>dispose()</code> 兜底），封堵超时排空窗口内的幽灵写。</li>
+        <li><strong>Python 桥接硬化与四条业务链路收敛（<code>loopx/hosts/oar_client.py</code> / <code>#10251</code>）</strong>：用脱敏环境启动共享宿主，以未链接 <code>tempfile.TemporaryFile()</code> 取代 <code>stderr=PIPE</code> 根治管道关闭触发 Node <code>EPIPE</code> 击穿共享宿主；用单一 <code>OarSessionClient.run_guarded_turn()</code>（预分配 <code>turn_id</code> + 透传 <code>expected_turn_id</code> + 存活期重试 <code>no_active_turn</code>）替换 4 处竞态 watcher。PR <a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a> 已完成单轨切换：拆除 Claude/DSH 生产 legacy 路径、整文件删除 607 行 <code>_codex_legacy_exec.py</code> 并下线 <code>LOOPX_EXECUTION_ENGINE=legacy</code>；同时将 Codex Chat 显式拆分为 <code>CodexChatSecurityShellRequirements</code> 与 <code>OarCodexChatBackend</code>。</li>
+        <li><strong>持久化、Goal Worker 与 <code>LOOPX_NODE_BIN</code> 直传底座（<code>#10241</code> / <code>#10244</code> / <code>#10368</code>）</strong>：<code>session_sqlite_store.ts</code> 用 SQLite WAL 维护 <code>oar_sessions</code> / <code>oar_records</code> 并上报 <code>persistence_degraded</code>；<code>goal_worker.ts</code> 通过父进程 <code>_GoalQuotaLoopbackBridge</code>（<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>）消除每轮冷启动 <code>loopx quota should-run</code> 子进程；<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a> 将 OAR 与 Core 统一到 <code>Node 24.21.0+</code>（同时满足 OAR <code>&gt;= 24.0</code> 与内置 SQLite <code>3.53.4</code> WAL-reset 修复），<a href="https://github.com/loopx-project/loopx/pull/10328">#10328</a> 在 <code>apps/workbench/install.sh</code> 保留原生适配器的 Node 22+ 兼容；随后 <a href="https://github.com/loopx-project/loopx/pull/10368">#10368</a> 彻底移除 <code>PATH[0]</code> 劫持与 Windows 90 MB <code>node.exe</code> shim，改为在可执行文件规范目录旁定位随附 <code>v24.23.0</code> <code>loopx-node</code> 并以 Fail-Closed <code>LOOPX_NODE_BIN</code> 直传。</li>
+      </ul>
+
+      <h3>合入后的生产级加固波次（<code>#10275</code>–<code>#10368</code>）</h3>
+      <p>基础栈合入后，主干又连续合入 10 个专项 PR，围绕“隐式不变量、删减冗余层、热路径性能、属性测试”关闭了多类对抗反例：</p>
+      <ul>
+        <li><strong>多路复用帧校验、控制槽保留与流水线走私防护（<code>#10275</code>、<code>#10334</code>、<code>#10336</code>）</strong>：增量排空完整换行帧并按帧与未终结尾部执行 <code>MAX_REQUEST_BYTES</code>（8 MiB）/ <code>MAX_RESPONSE_BYTES</code> 校验（Workbench 客户端在写入前即本地拒绝）；为 <code>oar.abort</code> 保留独立控制槽，防止高频 <code>prompt_stream</code> 与自有会话关闭占满配额；在鉴权失败、<code>keep_alive: false</code> 或 <code>oar.shutdown</code> 时同步标记 socket 关闭并在 <code>handleMethod</code> 前二次检查，阻止同 TCP 分包内的流水线帧走私（配 2s <code>unref</code> 强关定时器处理半开连接）；并在未授权响应后清除端点缓存，保证同端口令牌轮转自愈。</li>
+        <li><strong>Fail-Closed 策略与恢复边界收口（<code>#10277</code>、<code>#10336</code>）</strong>：封堵 Codex <code>mcp_servers.*</code> 配置注入（同时保留 <code>mcp_servers.&lt;name&gt;.enabled=false</code> 显式禁用能力），屏蔽 Claude <code>--mcp-config</code> / <code>--strict-mcp-config</code> / <code>--plugin-dir</code> 参数；禁止 <code>writeDirectory</code> 与 <code>read_only</code>、相对/穿越路径或 <code>additionalDirectories</code> 组合；在 <code>assertCodexResumePermissions</code> 中规范化符号链接并拒绝 <code>networkAccess: true</code>。</li>
+        <li><strong>Hub 环形缓冲与 SQLite 持久性加固（<code>#10330</code>、<code>#10336</code>、<code>#10366</code>）</strong>：在 <code>session_hub.ts</code> 用均摊 <code>O(1)</code> 的头指针缓冲取代 <code>O(N*W)</code> <code>records.splice(0, ...)</code>，让 <code>abortGraceTimer</code> 统一走 <code>closeSession</code> 收尾；在 <code>session_sqlite_store.ts</code> 强制 <code>PRAGMA journal_size_limit=64MiB</code>、<code>temp_store=MEMORY</code>、<code>allowExtension=false</code>、删除冗余主键索引并保留 <code>0400</code> 只读权限；并通过 <code>sqlite_file_hardening.ts</code> 将“打开前采集 inode 防原子替换污染连接池、两阶段 <code>O_NOFOLLOW + fstat + fchmod</code> 原子收紧权限、<code>wal_autocheckpoint</code> 自收敛与 WeakMap 预编译语句缓存”同步到全部协调面同级 SQLite 模块。</li>
+        <li><strong>Turn Driver 前缀确定性与 DSH 缺失恢复（<code>#10325</code>、<code>#10339</code>）</strong>：规范化 TS <code>capability_context.ts</code> 与 KeepRaw hook 的输出排序并补齐前缀属性测试，按 <code>HOST_FAILURE_KINDS</code> 归一化 OAR 失败类型同时保留评测调用方依赖的 <code>CodexFailureObservation</code>，并在 <a href="https://github.com/loopx-project/loopx/pull/10339">#10339</a> 中保留 DSH on OAR 的类型化缺失会话恢复。</li>
+        <li><strong><code>LOOPX_NODE_BIN</code> Fail-Closed 直传（<code>#10368</code>、<code>#10328</code>）</strong>：Tauri Desktop 通过 <code>fs::canonicalize(app_executable)?.parent()</code> 严格定位随附 <code>loopx-node</code>（防符号链接目录劫持），校验常规可执行权限并由 <code>OnceLock</code> 缓存、剥离 <code>NODE_OPTIONS</code>，全链路（<code>node_probe.py</code>、<code>workbench.ts</code>、<code>loopx-context</code>、<code>scripts/loopx</code>、<code>dsh</code>、<code>agy</code>）对显式 <code>LOOPX_NODE_BIN</code> 均执行 <code>&gt;= 24.21.0</code> 校验且 Fail-Closed，绝不静默回退系统 <code>PATH</code>。</li>
+      </ul>
+    </section>
+
+    <section id="tradeoffs">
+      <h2>四、集成过程中的 8 项核心架构取舍</h2>
+      <p>决定 OAR 集成最终成为“长期杠杆”还是“双倍维护债”的，不是接入速度，而是每一次面对矛盾时的工程取舍。</p>
+      <div class="table-scroll"><table><caption>LoopX 集成 OAR 的 8 项关键架构取舍矩阵</caption><thead><tr><th>取舍维度</th><th>面临的工程矛盾</th><th>最终决策</th><th>代价与后续演进条件</th></tr></thead><tbody>
+        <tr><td><strong>1. 架构红线</strong></td><td>强迁所有宿主进 OAR 导致 18 个排除条件混杂且高隔离无法验证</td><td>通用无头/多运行时归 OAR；<code>setpriv</code>/<code>writeDirectory</code>/<code>dynamic_tools</code> 与桌面附着永久留 LoopX</td><td>放弃表面上的单一路径，换取安全壳与普通会话彻底解耦</td></tr>
+        <tr><td><strong>2. 安全策略</strong></td><td>OAR 默认 YOLO 且多数运行时无原生只读边界</td><td>Core 托管会话统一过 <code>session_policy.ts</code> 网关，未验证只读隔离一律 <strong>Fail-Closed</strong> 拒绝</td><td>10+ 新运行时暂不可用于只读受限任务，待上游补统一只读开关再放开</td></tr>
+        <tr><td><strong>3. 跨语言乒乓</strong></td><td>Workbench 与 Goal Worker 均存在 3–4 跳 <code>Node → Python → Node</code> 回环</td><td><strong>区别对待</strong>：<code>#10241</code> 让 Workbench 删除 <code>workbench_oar.py</code> 改纯 Node 直连；Goal Worker 保留 6,000+ 行 Python Quota 单一权威，改父进程 loopback 长连接</td><td>避免在 TS 重写近似 Quota 造成控制面脑裂；待控制面主体迁 TS 后再拆桥</td></tr>
+        <tr><td><strong>4. 减法悖论</strong></td><td><code>#9854</code> 零回归建桥但净增 +9K 行、四条链路长期养双轨会吃光红利</td><td>执行明确日落：<code>#10251</code> 已删除 <code>_codex_legacy_exec.py</code> 与 Claude/DSH legacy；普通 Codex Chat 暂留 opt-in 不带病强切</td><td>待上游 Issue <a href="https://github.com/botiverse/oar/issues/631">#631</a> 补齐 Codex 读回与 <code>implicit_codex_home</code> 冷恢复后再切默认</td></tr>
+        <tr><td><strong>5. 缺口治理</strong></td><td>在 <code>session_hub.ts</code> 堆 DSH 壳脚本、偷读私有帧、硬拼 CLI 参数高度脆弱</td><td>将 6 项通用缺口反哺上游并随 <code>v0.145.0</code> 发布（<code>#1335–#1337</code>、<code>#1341–#1343</code>）；本地仅做最小隔离 shim</td><td>严格在锁文件升至 <code>0.145.0+</code> 的同一提交中原子删壳，防 <code>0.144.0</code> 静默回落 YOLO</td></tr>
+        <tr><td><strong>6. Node 门槛与传递</strong></td><td><code>22.22.3</code> 与 <code>24.21.0</code> 双基线及 <code>PATH[0]</code> shim 带来兼容性与包装维护债</td><td>Core/OAR 统一 <code>24.21.0+</code>（<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>），Workbench 原生适配器保留 Node 22+（<a href="https://github.com/loopx-project/loopx/pull/10328">#10328</a>），Desktop 改由 Fail-Closed <code>LOOPX_NODE_BIN</code> 直传随附 Sidecar（<a href="https://github.com/loopx-project/loopx/pull/10368">#10368</a>）</td><td>永久消灭 <code>PATH[0]</code> 劫持与 90 MB Windows shim，且禁止版本不足时静默降级</td></tr>
+        <tr><td><strong>7. 持久化热路径</strong></td><td>每条流式 token 同步写 SQLite、<code>O(N*W)</code> 数组切片与缺失 <code>stream_epoch</code></td><td>已将 hub 缓冲改为均摊 <code>O(1)</code> 并限制 WAL 为 64 MiB（<a href="https://github.com/loopx-project/loopx/pull/10336">#10336</code>、<a href="https://github.com/loopx-project/loopx/pull/10330">#10330</a>）；<code>openVoyage</code> JSONL / 25–50ms 批量事务排为下一独立切片</td><td>短期不阻塞主干，中期按上游 <code>harbor</code> 范式彻底解耦写入</td></tr>
+        <tr><td><strong>8. 长期 ROI 判断</strong></td><td>引入 OAR + TS Host 本身带来数千行基础设施成本</td><td>以“承载 10+ 异构 Coding Agent 并长期跟进厂商破窗”为前提，坚持减法纪律；否则仅服务两家时直连更轻</td><td>用 4 条硬指标在合并 1–2 个月后复盘净收益（见第六节）</td></tr>
+      </tbody></table></div>
+    </section>
+
+    <section id="workbench">
+      <h2>五、Workbench 如何对接 OAR（三阶段演进与双模机制）</h2>
+      <p>Workbench 对接 OAR 的核心难点在于同时满足三个约束：<strong>托管模式下复用 Core 的共享宿主与持久化观测、独立模式下脱离 Python Core 单独运行、且对既有 7 家主力原生适配器做到零回归</strong>。</p>
+      <figure><div class="architecture-viewport" tabindex="0" role="region" aria-label="Workbench 对接 OAR 的三阶段演进、双模后端与 9+7 Agent 收口路线图"><a href="../../images/oar-integration-architecture/workbench-oar-evolution-zh.svg" target="_blank" rel="noopener" aria-label="打开高清矢量图：Workbench 对接 OAR 三阶段演进"><img src="../../images/oar-integration-architecture/workbench-oar-evolution-zh.svg" alt="main@6eddb0700 上 Workbench 对接 OAR 的三阶段演进：已退役的三跳桥接、已合入的纯 Node 多路复用直连与加固、前端观测与 9+7 收敛图" loading="lazy" width="1440" height="690"></a></div><figcaption>图 3 · <code>main@6eddb0700</code> 上 Workbench 对接 OAR 收敛形态：阶段一 Python 桥接（<code>#9854</code>，已退役）、阶段二纯 Node 多路复用直连（<code>#10241</code>）、阶段三九家运行时能力对齐（<code>#10242</code>）及帧校验/缓存加固（<code>#10334</code>）。<span class="architecture-hint">窄屏可横向滚动，点击图片可查看全尺寸矢量原图。</span></figcaption></figure>
+
+      <h3>1. 拓扑演进：从三跳桥接到统一 <code>OarSessionBackend</code></h3>
+      <ul>
+        <li><strong>阶段一（<code>#9854</code>，已由 <code>#10241</code> 退役）</strong>：托管模式下曾为每个 OAR 线程启动一个 <code>python -I workbench_oar.py</code> 桥接进程，最多向 <code>session_host_server.ts</code> 建立四条队头阻塞的单槽 TCP 连接。</li>
+        <li><strong>阶段二（<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>，已合入 <code>main</code>）</strong>：整文件删除 <code>workbench_oar.py</code>，新增纯 Node 多路复用客户端 <code>oar-host-client.ts</code>（加固后 956 行，含字节级一致 SHA-256 指纹与 <code>onLateResult</code> 迟到 open 防泄漏），在 <code>oar-core.ts</code> 中将托管与独立模式统一到 <code>OarSessionBackend</code>：
+          <ul>
+            <li><strong>托管模式（<code>CoreOarHostBackend</code>）</strong>：由 <code>workbench.ts</code> 下发绝对路径 <code>LOOPX_WORKBENCH_OAR_CORE_ROOT</code> + <code>LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY</code> + 脱敏 <code>LOOPX_WORKBENCH_OAR_CORE_ENV</code>（保留 <code>LOOCHAT_OAR_CORE_*</code> 仅作旧兼容别名；若检测到旧版 <code>PYTHON</code>/<code>ENTRY</code> 或路径不全，直接 Fail-Closed 拒启），所有 OAR 线程共享 <strong>1 条多路复用 TCP 长连接</strong> 直连共享宿主，自动过 <code>session_policy.ts</code> 并写 <code>sessions.sqlite</code>。</li>
+            <li><strong>独立模式（<code>LocalOarBackend</code>）</strong>：未配置 Core 环境变量时自动切换，直调 Daemon 本地 <code>@botiverse/oar</code>，支持零 Core 依赖开发调试。</li>
+          </ul>
+        </li>
+        <li><strong>阶段三与加固（<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a> + <a href="https://github.com/loopx-project/loopx/pull/10334">#10334</a>，已合入 <code>main</code>）</strong>：为 9 家 OAR 运行时补齐 <code>commands(cwd)</code> 与只读 <code>listSkills()</code> / <code>listMcpServers()</code>（贯通 Daemon → HTTP → 前端只读态 <code>SkillsPage</code> / <code>McpPage</code>，绝不伪造写路径，并在 <code>readReadOnlyDoc</code> 封堵符号链接逃逸）；按能力动态开放 <code>factory</code>/<code>grok</code>/<code>kimi</code> 的 <code>quota</code>、<code>opencode</code> v2 的 <code>fork</code> 与 5 家的 <code>checkUpdate</code>；抽出共享 <code>OarSessionDriver</code>（位于 <code>oar-events.ts</code>）统一回合锁、<code>assertOarAbortConfirmed</code> 与关闭驱逐。随后 <a href="https://github.com/loopx-project/loopx/pull/10334">#10334</a> 补齐了写入前 8 MiB 帧长校验、致命 <code>request_id: null</code> 错误即断、<code>O(K*N)</code> 增量解析消除、<code>listAgents()</code> 并行化与 30s <code>models()</code> / 3s <code>McpManager</code> 合并缓存。</li>
+      </ul>
+
+      <h3>2. 9+7 家 Agent 分工、事件投影与剩余缺口</h3>
+      <p>在 <code>main</code> 上，9 家增量运行时（<code>cursor</code>、<code>codebuddy</code>、<code>devin</code>、<code>factory</code>、<code>grok</code>、<code>kimi</code>、<code>opencode</code>、<code>qoder</code>、<code>qwen</code>）统一走 <code>OarAdapter</code>，7 家原有主力（<code>claude</code>、<code>codex</code>、<code>pi</code>、<code>agy</code>、<code>traex</code>、<code>zcode</code>、<code>dsh</code>）原封不动保留各自原生适配器。实时流通过 <code>oar-events.ts</code> 映射根会话文本、推理、复合 ID 工具时间线与上下文占用；状态观测通过 <code>GET /api/threads/:id/oar-status</code>（5s 超时、已释放会话返回 <code>200 null</code>）与中/英/日三语 <code>OarSessionStatus.tsx</code> 呈现运行阶段、上轮结果、模型/档位及持久化降级告警。</p>
+      <p>在 <a href="https://github.com/loopx-project/loopx/pull/10334">#10334</a> 已经闭环增量 <code>JSON.parse()</code> 退化与探测缓存瓶颈后，Workbench 下一阶段剩余四项明确收敛项：① 将托管模式下的 <code>installation()</code>/<code>models()</code>/<code>startLogin()</code> 收敛进 <code>OarSessionBackend</code>，消除两份 <code>@botiverse/oar</code> 漂移；② 将 <code>OarSessionObservation</code> 接入现有 SSE 实时推送，并补全 <code>oar-events.ts</code> 尚未映射的其余 OAR 事件；③ 暴露 Core 已实现的 <code>steer_or_queue</code>、<code>compact</code>、<code>answer_question</code>、<code>stop_task</code> 及 <code>workspace_write</code>/<code>read_only</code> 档位；④ 等上游补齐 <code>requestApproval</code> 与本地历史 CRUD + 热切参数后，按 <code>dsh → claude → agy → pi → codex</code> 渐进迁移 7 家老适配器的底层传输。</p>
+    </section>
+
+    <section id="rollout">
+      <h2>六、PR 进展、上游联动与长期验收指标</h2>
+      <p>截至 2026 年 12 月 7 日主干 <a href="https://github.com/loopx-project/loopx/commit/6eddb07006a35f92e35acb7c6216516200e52f3c"><code>6eddb0700</code></a>，基础集成栈、Workbench 收敛、旧路径日落与后续十项生产级加固已全部合入 <code>main</code>：</p>
+      <ul>
+        <li><strong>基础集成与 Workbench 收敛（<code>#9854</code>、<code>#10241</code>、<code>#10242</code>、<code>#10251</code>）</strong>：落地共享 TS Session Host；整文件删除 <code>workbench_oar.py</code> 并切换为纯 Node 多路复用客户端（<code>OarHostClient</code> / <code>OarSessionBackend</code>，采用时需重建 <code>apps/workbench</code>）；贯通九家 OAR 运行时能力发现与共享 <code>OarSessionDriver</code>；清理 Claude/DSH/Codex 历史双轨路径。</li>
+        <li><strong>Node 24 基线与 <code>LOOPX_NODE_BIN</code> 直传 Sidecar（<code>#10244</code>、<code>#10328</code>、<code>#10368</code>）</strong>：Core/OAR 统一 <code>Node &gt;= 24.21.0</code>（并在 <code>apps/workbench/install.sh</code> 保留原生适配器的 Node 22+ 兼容）；随 Desktop 分发经校验的 <code>v24.23.0</code> <code>loopx-node</code> Sidecar，并用规范路径定位的 Fail-Closed <code>LOOPX_NODE_BIN</code> 直传取代 <code>PATH[0]</code> 劫持与 90 MB Windows shim。</li>
+        <li><strong>对抗加固与热路径优化（<code>#10275</code>、<code>#10277</code>、<code>#10325</code>、<code>#10330</code>、<code>#10334</code>、<code>#10336</code>、<code>#10339</code>、<code>#10366</code>）</strong>：加固帧校验、<code>oar.abort</code> 保留槽与流水线走私防护；收紧 Codex/Claude 策略与恢复边界；以均摊 <code>O(1)</code> 缓冲、64 MiB WAL 上限和两阶段原子 <code>0600</code> 权限收敛加固 OAR 与协调面 SQLite；补齐 Turn Driver 前缀属性测试、DSH 缺失会话恢复以及 Workbench <code>O(K*N)</code> 增量解析与探测缓存。</li>
+      </ul>
+      <p>托管启动器设置 <code>LOOPX_WORKBENCH_OAR_CORE_ROOT</code>、<code>LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY</code> 和 <code>LOOPX_WORKBENCH_OAR_CORE_ENV</code>。<a href="https://github.com/loopx-project/loopx/blob/6eddb07006a35f92e35acb7c6216516200e52f3c/apps/workbench/packages/daemon/src/adapters/oar-core.ts">CoreOarHostBackend</a> 校验配置（仅保留 <code>LOOCHAT_OAR_CORE_*</code> 作兼容性回退别名）；配置不完整会直接 Fail-Closed 报错。完全没有 Core 配置时，独立后端才调用本地 <code>runtime.session()</code>。</p>
+      <p>上游已于 12 月 6 日发布 <a href="https://github.com/botiverse/oar/releases/tag/v0.145.0">v0.145.0</a>。在 <code>main@6eddb0700</code> 中，根 <code>package.json</code> 仍锁定 <code>0.144.0</code>，Workbench daemon 锁定 <code>0.142.0</code>，且 Core 仍从包根入口加载 <code>serveMcpTools</code>。升级各自依赖至 <code>0.145.0+</code> 并完成兼容性验证后，即可在同一提交中原子删除对应的本地 shim。</p>
+
+      <p><strong>如何客观检验这次集成值不值？</strong>合并跑满 1–2 个月后，直接对照四条硬指标：① 累计净删旧双轨与补丁壳 ≥ 1,500 行；② 下次接入新运行时或跟进厂商 CLI 破窗，LoopX 侧仅需升级 <code>@botiverse/oar</code> 加不到 50 行配置；③ 新增跨 Agent 观测字段变成 OAR 单点改动；④ Desktop 内置 <code>LOOPX_NODE_BIN</code> Sidecar 后不再出现双版本环境报错。</p>
+      <p class="edition">本文架构图采用纯矢量 SVG 绘制，内容对应 2026 年 12 月 7 日 <code>main@6eddb0700</code> 上的 LoopX OAR PR 栈（<a href="https://github.com/loopx-project/loopx/pull/9854">#9854</a>、<a href="https://github.com/loopx-project/loopx/pull/10241">#10241</a>、<a href="https://github.com/loopx-project/loopx/pull/10242">#10242</a>、<a href="https://github.com/loopx-project/loopx/pull/10244">#10244</a>、<a href="https://github.com/loopx-project/loopx/pull/10251">#10251</a>、<a href="https://github.com/loopx-project/loopx/pull/10275">#10275</a>、<a href="https://github.com/loopx-project/loopx/pull/10277">#10277</a>、<a href="https://github.com/loopx-project/loopx/pull/10325">#10325</a>、<a href="https://github.com/loopx-project/loopx/pull/10328">#10328</a>、<a href="https://github.com/loopx-project/loopx/pull/10330">#10330</a>、<a href="https://github.com/loopx-project/loopx/pull/10334">#10334</a>、<a href="https://github.com/loopx-project/loopx/pull/10336">#10336</a>、<a href="https://github.com/loopx-project/loopx/pull/10339">#10339</a>、<a href="https://github.com/loopx-project/loopx/pull/10366">#10366</a>、<a href="https://github.com/loopx-project/loopx/pull/10368">#10368</a>）及上游 <code>botiverse/oar</code> PR（<a href="https://github.com/botiverse/oar/pull/1335">#1335</a>–<a href="https://github.com/botiverse/oar/pull/1337">#1337</a>、<a href="https://github.com/botiverse/oar/pull/1341">#1341</a>–<a href="https://github.com/botiverse/oar/pull/1343">#1343</a>）。</p>
+    </section>
+    <nav class="article-route" aria-label="延伸阅读"><p>本文聚焦多运行时底座集成。控制面事务内核见 <a href="../typescript-control-plane-refactor/">TypeScript 语义控制面</a>，系统分工见 <a href="../from-one-shot-agents-to-long-horizon-control/">核心架构</a>。<a href="../#reading-routes">全部阅读路线</a></p></nav>
+  </article>
+</div>
+</main>
+<footer class="site-footer"><a class="brand" href="../../../?lang=zh">LoopX</a><p>让工作持续推进，让判断由人掌握。</p><a href="../">全部文章 ↑</a></footer>
+</body>
+</html>
