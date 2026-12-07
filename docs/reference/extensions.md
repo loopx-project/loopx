@@ -696,8 +696,8 @@ selects the intended provider during migration. Domain config may add bounded
 provider arguments, but cannot replace the manifest entrypoint, timeout,
 protocol, or permission contract.
 
-Compatibility delegates use the same revision-bound readiness rule. Every
-configured `loopx lark-inbox` operation resolves the enabled `loopx-lark`
+The standalone Core and ordinary LoopX installations both ship
+`loopx lark-inbox`. Every configured operation resolves the enabled `loopx-lark`
 provider, its current doctor proof, and the permission needed by that operation
 before entering the in-process provider code. Disabling the extension therefore
 blocks new collector starts, drain, ingest, reply, and acknowledge operations;

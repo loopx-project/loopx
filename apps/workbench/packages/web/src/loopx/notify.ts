@@ -28,7 +28,7 @@ const asResult = (raw: RawOperation): NotifyResult => ({ ok: raw.ok === true, me
 
 /** Bind a Goal to a group. `execute: false` only previews; the core answers with what it would do. */
 export const setupGoalChannel = (token: string | undefined, goalId: string, target: string, execute: boolean) =>
-  call<RawOperation>(token, 'setup', { goal_id: goalId, target, execute }).then(asResult);
+  call<RawOperation>(token, 'setup', { goal_id: goalId, target, execute, notifications_only: true }).then(asResult);
 
 export const configureAutoNotify = (token: string | undefined, goalId: string, kind: 'human_gate' | 'blocked_notice', on: boolean) =>
   call<RawOperation>(token, 'configure', { goal_id: goalId, ...(kind === 'blocked_notice' ? { auto_notify_blocked_notices: on } : { auto_notify_human_gates: on }) }).then(asResult);
