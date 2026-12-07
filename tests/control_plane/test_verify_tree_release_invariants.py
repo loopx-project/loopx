@@ -9,6 +9,7 @@ Exercises shipped production owners without fake stores or persistence mocks:
 6. Multi-agent peer-lane isolation against cross-peer unclaimed blocked successors on File + SQLite.
 7. Executable TypeScript VerifyTree spine and anti-drift guard.
 8. Canonical-checkout workspace_guard replan precedence and consecutive agent_workspace_repair bounce escalation on File + SQLite.
+9. Bounded review of an unbound Vision without breaking causal waits or original Turn replay.
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
+from math import ceil
 from pathlib import Path
 from typing import Any
 
@@ -834,6 +837,129 @@ def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_
     assert guard["effective_action"] == "autonomous_replan_required", guard
     assert guard.get("agent_scope_frontier", {}).get("blocked_successor_wait_candidates", []) == []
     assert guard["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("policy", ["as_needed", None], ids=["explicit", "omitted"])
+@pytest.mark.parametrize("scenario", ["cooldown", "elapsed", "independent_monitor", "typed_wait", "newer_evidence"])
+def test_verify_tree_unbound_vision_ack_does_not_permanently_cover_the_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, scenario: str, policy: str | None,
+) -> None:
+    from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture, _guard
+
+    linked_todo_id = "todo_scheduled_validation"
+    waiting = {
+        "schema_version": "todo_item_v0", "todo_id": linked_todo_id,
+        "status": "deferred", "role": "agent", "done": False, "archive_state": "active",
+        "source_section": "Agent Todo", "task_class": "advancement_task", "claimed_by": AGENT,
+        "text": "Validate the evidence when it becomes available.",
+        "resume_when": "resume_at:2099-01-01T00:00:00Z",
+    }
+    call, runtime, index = _fixture(
+        tmp_path, monkeypatch, provider, later_vision=True,
+        future_monitor=scenario in {"independent_monitor", "newer_evidence"},
+        initial_todos=[waiting] if scenario == "typed_wait" else None,
+    )
+    age = timedelta(minutes=5) if scenario in {"cooldown", "newer_evidence"} else timedelta(hours=2)
+    acknowledgement_at = datetime.now(timezone.utc).replace(microsecond=0) - age
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    for row in rows:
+        row["generated_at"] = acknowledgement_at.isoformat()
+        if vision := row.get("agent_vision"):
+            if policy is None:
+                del vision["vision_patch"]["advancement_policy"]
+            else:
+                vision["vision_patch"]["advancement_policy"] = policy
+            if scenario == "newer_evidence":
+                row["generated_at"] = (acknowledgement_at + timedelta(seconds=1)).isoformat()
+            vision["todo_delta"] = [f"retain:{linked_todo_id}"] if scenario == "typed_wait" else []
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    turn = f"verifytree-unbound-vision-{provider}-{scenario}-{policy or 'omitted'}"
+
+    first = call(
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL,
+        "--agent-id", AGENT, "--turn-instance-id", turn, "--include-detail", "scheduler",
+    )
+    replay = _guard(call, turn)
+    frontier = first["goal_frontier_projection"]
+    if scenario == "cooldown":
+        assert first["should_run"] is False and replay["should_run"] is False
+        assert first["interaction_contract"]["agent_channel"]["must_attempt"] is False
+        assert "settlement_identity" not in first["heartbeat_receipt"]
+        due = datetime.fromisoformat(frontier["vision_recheck_deadline"]["next_due_at"])
+        assert due == acknowledgement_at + timedelta(hours=1)
+        hint = first["scheduler_hint"]
+        recheck = hint["cold_path_detail"]["frontier_recheck"]
+        assert recheck["frontier_recheck_source"] == "vision_acceptance_gap"
+        assert hint["app_automation"]["recommended_interval_minutes"] == ceil(recheck["frontier_recheck_after_seconds"] / 60)
+        from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+        for directory in ("native", "captures"):
+            (tmp_path / directory).mkdir(mode=0o700)
+        presented = call(
+            "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--turn-instance-id", turn + "-next", "--context-delivery", "on",
+            "--codex-context-dir", str(tmp_path / "native"),
+            "--decision-output-root", str(tmp_path / "captures"),
+        )
+        assert presented["schema_version"] == "context_capture_navigation_v1"
+        next_policy = read_cli_policy_payload(json.dumps(presented), returncode=0)
+        assert next_policy["should_run"] is False
+        assert next_policy["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == hint["app_automation"]["recommended_interval_minutes"]
+    elif scenario == "typed_wait":
+        assert first["should_run"] is False and replay["should_run"] is False
+        assert first["vision_wait_state"]["resume_when"] == waiting["resume_when"]
+        assert "vision_recheck_deadline" not in frontier
+    else:
+        assert first["effective_action"] == "autonomous_replan_required"
+        assert first["autonomous_replan_obligation"]["triggers"][0]["kind"] == "vision_acceptance_gap"
+        assert first["autonomous_replan_obligation"]["obligation_id"] != "replan-1111111111111111"
+        assert first["heartbeat_receipt"]["settlement_identity"] == replay["heartbeat_receipt"]["settlement_identity"]
+        assert "vision_recheck_deadline" not in frontier
+    assert not any(
+        event["event_kind"] == "quota_spend"
+        for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
+    )
+    if scenario != "elapsed":
+        return
+
+    identity = first["heartbeat_receipt"]["settlement_identity"]
+    added = call(
+        "todo", "add", "--goal-id", GOAL, "--claimed-by", AGENT, "--role", "agent",
+        "--task-class", "advancement_task", "--action-kind", "validate",
+        "--target-key", "verify-unresolved-evidence", "--text", "Verify the uncovered evidence.",
+        "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", turn,
+    )
+    assert added["replan_transition"]["outcome"] == "new_runnable_successor"
+    packet = next(row["agent_vision"] for row in rows if "agent_vision" in row)
+    packet["todo_delta"] = [f"create:{added['todo_id']}"]
+    packet["path_delta"] = {
+        "schema_version": "goal_path_delta_v0", "outcome": "replan",
+        "prior_assumption": "The previously acknowledged evidence might cover the gap.",
+        "observed_reality": "The open acceptance has an independently verifiable next step.",
+        "changed": ["Validate the uncovered evidence."], "evidence_refs": ["evidence:uncovered-fixture"],
+    }
+    packet["stride_decision"] = first["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision_path = tmp_path / "accepted-recheck-vision.json"
+    vision_path.write_text(json.dumps(packet), encoding="utf-8")
+    settled = call(
+        "refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--turn-instance-id", turn, "--replan-obligation-id", identity["replan_obligation_id"],
+        "--classification", "Read the outstanding acceptance evidence",
+        "--progress-scope", "agent_lane", "--delivery-boundary", "semantic_closeout",
+        "--delivery-batch-scale", "single_surface", "--delivery-outcome", "outcome_progress",
+        "--agent-vision-json", str(vision_path), "--settle-turn", "--settlement-receipt",
+        "--progress-result-class", "advanced", "--progress-work-item-id", identity["replan_obligation_id"],
+        "--progress-evidence-id", "evidence:uncovered-fixture", "--no-global-sync", "--suppress-external-sinks",
+    )
+    assert settled["settlement_identity"] == identity
+    assert settled["settlement_progress"]["state"] == "settled"
+    assert _guard(call, turn)["should_run"] is False
+    assert sum(
+        event["event_kind"] == "quota_spend"
+        for event in load_rollout_events(rollout_event_log_path(runtime, GOAL))
+    ) == 1
+    assert _guard(call, turn + "-next")["selected_todo"]["todo_id"] == added["todo_id"]
 
 
 def test_invariant_7_verify_tree_typescript_spine_and_anti_drift_guard() -> None:
