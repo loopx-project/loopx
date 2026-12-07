@@ -518,13 +518,13 @@ diagnose this Mac App's local bootstrap; only the App's own diagnostics do.
 
 Packaged Desktop builds bundle a checksum-verified Node 24 LTS sidecar
 (`loopx-node`, staged via `scripts/desktop_node_sidecar.py` and verified to
-meet the unified Node.js 24.21.0+ floor). Desktop resolves its bundled sidecar
-first via a private `node` shim directory at the front of `PATH`. The installer
-and owned services can still find CLIs such as Codex and Claude in host
-version-manager directories. Desktop only probes host Node versions in unpackaged
-dev runs or when the bundled sidecar is absent or fails verification. With the
-bundled runtime selected, Desktop removes host-specific `NODE_OPTIONS` from
-both version probes and child services. Host fallback preserves those options.
+meet the unified Node.js 24.21.0+ floor). Desktop passes the regular
+executable beside the canonical app binary to its children as `LOOPX_NODE_BIN`.
+Core verifies the selected executable before starting its Effect or OAR runtime.
+The host search path remains available for tools such as Codex and Claude.
+An absent sidecar selects host Node discovery. A selected sidecar that fails
+Core's version check reports a runtime error. Desktop removes host-specific
+`NODE_OPTIONS` for the bundled executable and keeps them during host fallback.
 
 In unpackaged development builds (or if the bundled sidecar is unavailable),
 the App's automatic runtime installation can still fail with

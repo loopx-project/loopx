@@ -258,6 +258,20 @@ def test_real_node_passthrough_works_with_empty_path_across_core_usage_entrypoin
     assert effect_runtime._node_executable() == str(bundled_node)
     assert usage_ping._command()[0] == str(bundled_node)
 
+    from loopx.extensions.lark.event_collector import _executable_prefix
+
+    lark_cli = tmp_path / "lark-cli"
+    lark_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    assert _executable_prefix(str(lark_cli)) == [str(bundled_node), str(lark_cli)]
+
+    provider_src = REPO_ROOT / "packages/loopx-codex-provider-routing/src"
+    monkeypatch.syspath_prepend(str(provider_src))
+    from loopx_codex_provider_routing.native import policy
+    from loopx_codex_provider_routing.openai_keys import api_policy
+
+    assert policy({"operation": "api-role", "consumer": "worker"}) == {"role": "disabled"}
+    assert api_policy({"operation": "candidates", "now": 1, "model": "sample", "keys": []}) == []
+
     native_argv = entrypoint._native_scheduler_followup_argv(
         [
             "quota",
