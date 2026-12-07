@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,11 @@ def main() -> int:
         print("pytest-smoke-suite-facade-smoke skipped: pytest or uvx is unavailable")
         return 0
 
+    # Pytest reads PYTEST_ADDOPTS in order so the caller's explicit floor wins.
+    pytest_env = os.environ.copy()
+    caller_options = pytest_env.get("PYTEST_ADDOPTS", "")
+    pytest_env["PYTEST_ADDOPTS"] = f"--loopx-min-free-tmp-mib=0 {caller_options}"
+
     with tempfile.TemporaryDirectory(prefix="loopx-pytest-smoke-suite-") as tmp_dir:
         junit_path = Path(tmp_dir) / "smoke-suite.xml"
         completed = subprocess.run(
@@ -59,12 +65,11 @@ def main() -> int:
                 "1",
                 "--loopx-smoke-timeout",
                 "60",
-                # This single catalog fixture only needs space for its fixture and JUnit report.
-                "--loopx-min-free-tmp-mib=0",
                 "--junitxml",
                 str(junit_path),
             ],
             cwd=REPO_ROOT,
+            env=pytest_env,
             check=False,
             text=True,
             stdout=subprocess.PIPE,
