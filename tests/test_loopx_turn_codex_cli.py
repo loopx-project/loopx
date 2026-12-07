@@ -461,6 +461,23 @@ def _capture_fake_codex_failure(
     return exc_info.value, runtime_root
 
 
+def test_codex_cli_reads_final_turn_result_after_structured_commentary(tmp_path, monkeypatch):
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    monkeypatch.setenv("FAKE_CODEX_TURN_EVENTS", json.dumps([{
+        "type": "item.completed",
+        "item": {"id": "commentary-1", "type": "agentMessage", "phase": "commentary",
+                 "text": json.dumps({"summary": "This draft is not the Turn result."})},
+    }]))
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = _run_fixture_codex(_request(), tmp_path / "runtime", project, executable)
+
+    assert result["result_kind"] == "validated_progress"
+    assert result["summary"] == "One public fixture advanced."
+
+
 @pytest.mark.parametrize("kind", ["wait", "user_action_required", "iteration_failed"])
 @pytest.mark.parametrize("with_profile", [False, True])
 def test_codex_cli_stop_null_evidence_reaches_executor(tmp_path, monkeypatch, kind, with_profile):
