@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -194,6 +194,16 @@ function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
+function getErrnoCode(err: unknown): string | undefined {
+  const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
+  return typeof errCode === "string" && errCode.length > 0 ? errCode : undefined;
+}
+
+function formatErrnoSuffix(err: unknown): string {
+  const errCode = getErrnoCode(err);
+  return errCode ? ` (${errCode})` : "";
+}
+
 function evaluateSingleExternalPackBinding(
   binding: ExternalPackBinding,
   shouldCheckMounts: boolean,
@@ -215,12 +225,36 @@ function evaluateSingleExternalPackBinding(
   }
 
   const mountDir = path.resolve(rawMountDir);
-  if (!existsSync(mountDir)) {
+  try {
+    const mountStat = statSync(mountDir);
+    if (!mountStat.isDirectory()) {
+      findings.push({
+        code: "EXTERNAL_PACK_MOUNT_ERROR",
+        severity: "error",
+        subject: binding.pack_id,
+        message: `Mounted external pack '${binding.pack_id}' path via ${binding.mount_env_var} is not a directory.`,
+      });
+      return {
+        pack_id: binding.pack_id,
+        repository: binding.repository,
+        tier: binding.tier,
+        mount_env_var: binding.mount_env_var,
+        pinned_revision: binding.pinned_revision,
+        manifest_sha256: binding.manifest_sha256,
+        status: "failed",
+        detail: `External pack '${binding.pack_id}' mount path via ${binding.mount_env_var} is not a directory.`,
+      };
+    }
+  } catch (err) {
+    const isMissing = getErrnoCode(err) === "ENOENT";
+    const suffix = formatErrnoSuffix(err);
     findings.push({
       code: "EXTERNAL_PACK_MOUNT_ERROR",
       severity: "error",
       subject: binding.pack_id,
-      message: `Mounted external pack '${binding.pack_id}' directory via ${binding.mount_env_var} does not exist.`,
+      message: isMissing
+        ? `Mounted external pack '${binding.pack_id}' directory via ${binding.mount_env_var} does not exist.`
+        : `Mounted external pack '${binding.pack_id}' directory via ${binding.mount_env_var} could not be accessed${suffix}.`,
     });
     return {
       pack_id: binding.pack_id,
@@ -230,7 +264,9 @@ function evaluateSingleExternalPackBinding(
       pinned_revision: binding.pinned_revision,
       manifest_sha256: binding.manifest_sha256,
       status: "failed",
-      detail: `External pack '${binding.pack_id}' mount directory via ${binding.mount_env_var} does not exist.`,
+      detail: isMissing
+        ? `External pack '${binding.pack_id}' mount directory via ${binding.mount_env_var} does not exist.`
+        : `External pack '${binding.pack_id}' mount directory via ${binding.mount_env_var} could not be accessed${suffix}.`,
     };
   }
 
@@ -278,16 +314,34 @@ function evaluateSingleExternalPackBinding(
     });
   } else {
     const manifestAbs = path.join(mountDir, manifestRel);
-    if (!existsSync(manifestAbs)) {
+    let manifestBytes: Buffer | undefined;
+    try {
+      const manifestStat = statSync(manifestAbs);
+      if (!manifestStat.isFile()) {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: manifestRel,
+          message: `External pack '${binding.pack_id}' manifest '${manifestRel}' is not a regular file in mounted checkout.`,
+        });
+      } else {
+        manifestBytes = readFileSync(manifestAbs);
+      }
+    } catch (err) {
       failed = true;
+      const isMissing = getErrnoCode(err) === "ENOENT";
       findings.push({
         code: "EXTERNAL_PACK_MOUNT_ERROR",
         severity: "error",
         subject: manifestRel,
-        message: `External pack '${binding.pack_id}' manifest '${manifestRel}' is missing in mounted checkout.`,
+        message: isMissing
+          ? `External pack '${binding.pack_id}' manifest '${manifestRel}' is missing in mounted checkout.`
+          : `External pack '${binding.pack_id}' manifest '${manifestRel}' could not be read in mounted checkout${formatErrnoSuffix(err)}.`,
       });
-    } else {
-      const manifestBytes = readFileSync(manifestAbs);
+    }
+
+    if (manifestBytes !== undefined) {
       actualManifestSha256 = sha256Hex(manifestBytes);
       if (actualManifestSha256 !== binding.manifest_sha256) {
         failed = true;
@@ -299,12 +353,41 @@ function evaluateSingleExternalPackBinding(
         });
       }
 
+      let parsed:
+        | {
+            pack_id?: unknown;
+            tier?: unknown;
+            suites?: unknown;
+          }
+        | undefined;
       try {
-        const parsed = JSON.parse(manifestBytes.toString("utf-8")) as {
-          pack_id?: unknown;
-          tier?: unknown;
-          suites?: unknown;
-        };
+        const rawParsed: unknown = JSON.parse(manifestBytes.toString("utf-8"));
+        if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+          failed = true;
+          findings.push({
+            code: "EXTERNAL_PACK_MOUNT_ERROR",
+            severity: "error",
+            subject: manifestRel,
+            message: `External pack '${binding.pack_id}' manifest '${manifestRel}' must be a JSON object.`,
+          });
+        } else {
+          parsed = rawParsed as {
+            pack_id?: unknown;
+            tier?: unknown;
+            suites?: unknown;
+          };
+        }
+      } catch {
+        failed = true;
+        findings.push({
+          code: "EXTERNAL_PACK_MOUNT_ERROR",
+          severity: "error",
+          subject: manifestRel,
+          message: `External pack '${binding.pack_id}' manifest '${manifestRel}' is not valid JSON.`,
+        });
+      }
+
+      if (parsed) {
         if (parsed.pack_id !== binding.pack_id || parsed.tier !== binding.tier) {
           failed = true;
           findings.push({
@@ -333,18 +416,43 @@ function evaluateSingleExternalPackBinding(
               continue;
             }
             const suiteAbs = path.join(packDir, normalizeRelPath(suite.path));
-            if (!existsSync(suiteAbs)) {
+            let suiteBytes: Buffer | undefined;
+            try {
+              const suiteStat = statSync(suiteAbs);
+              if (!suiteStat.isFile()) {
+                failed = true;
+                findings.push({
+                  code: "EXTERNAL_PACK_MOUNT_ERROR",
+                  severity: "error",
+                  subject: suite.path,
+                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is not a regular file.`,
+                });
+                continue;
+              }
+              if (typeof suite.sha256 === "string" && suite.sha256.length > 0) {
+                suiteBytes = readFileSync(suiteAbs);
+              }
+            } catch (err) {
               failed = true;
-              findings.push({
-                code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-                severity: "error",
-                subject: suite.path,
-                message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is missing.`,
-              });
+              if (getErrnoCode(err) === "ENOENT") {
+                findings.push({
+                  code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
+                  severity: "error",
+                  subject: suite.path,
+                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' is missing.`,
+                });
+              } else {
+                findings.push({
+                  code: "EXTERNAL_PACK_MOUNT_ERROR",
+                  severity: "error",
+                  subject: suite.path,
+                  message: `External pack '${binding.pack_id}' suite '${suite.path}' declared in '${manifestRel}' could not be read${formatErrnoSuffix(err)}.`,
+                });
+              }
               continue;
             }
-            if (typeof suite.sha256 === "string" && suite.sha256.length > 0) {
-              const actualSuiteHash = sha256Hex(readFileSync(suiteAbs));
+            if (suiteBytes !== undefined) {
+              const actualSuiteHash = sha256Hex(suiteBytes);
               if (actualSuiteHash !== suite.sha256) {
                 failed = true;
                 findings.push({
@@ -357,14 +465,6 @@ function evaluateSingleExternalPackBinding(
             }
           }
         }
-      } catch {
-        failed = true;
-        findings.push({
-          code: "EXTERNAL_PACK_MANIFEST_MISMATCH",
-          severity: "error",
-          subject: manifestRel,
-          message: `External pack '${binding.pack_id}' manifest '${manifestRel}' is not valid JSON.`,
-        });
       }
     }
   }

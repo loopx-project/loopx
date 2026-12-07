@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   evaluateVerifyTreeDrift,
   LOOPX_VERIFY_TREE_PACK,
@@ -564,5 +565,232 @@ test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fa
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(extDir, { recursive: true, force: true });
+  }
+});
+
+test("externalPackBindings returns structured EXTERNAL_PACK_MOUNT_ERROR when manifest or suite is a directory or invalid JSON", () => {
+  const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  const dirManifestMount = mkdtempSync(
+    path.join(os.tmpdir(), "verify-tree-ext-dir-manifest-"),
+  );
+  const badJsonMount = mkdtempSync(
+    path.join(os.tmpdir(), "verify-tree-ext-bad-json-"),
+  );
+  const dirSuiteMount = mkdtempSync(
+    path.join(os.tmpdir(), "verify-tree-ext-dir-suite-"),
+  );
+
+  const initGitRepo = (dir: string): string => {
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@example.com"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "CI"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init mount fixture"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf-8",
+    }).trim();
+  };
+
+  try {
+    // 1. manifest.json exists on disk as a directory (EISDIR / non-file).
+    const manifestDirPath = path.join(
+      dirManifestMount,
+      "packs/loopx-core-deep/manifest.json",
+    );
+    mkdirSync(manifestDirPath, { recursive: true });
+    writeFileSync(path.join(manifestDirPath, ".keep"), "keep\n", "utf-8");
+    const dirManifestRev = initGitRepo(dirManifestMount);
+    const dirManifestPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          pinned_revision: dirManifestRev,
+          manifest_sha256: "a".repeat(64),
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const dirManifestReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: dirManifestPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: dirManifestMount },
+    });
+    assert.equal(dirManifestReport.ok, false);
+    assert.equal(dirManifestReport.packId, "loopx-self-host");
+    assert.ok(dirManifestReport.activeLeafCount >= 14);
+    assert.equal(dirManifestReport.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      dirManifestReport.findings.some(
+        (f) => f.code === "EXTERNAL_PACK_MOUNT_ERROR",
+      ),
+      JSON.stringify(dirManifestReport.findings),
+    );
+
+    // 2. manifest.json exists as a regular file with invalid JSON.
+    const badJsonPackDir = path.join(badJsonMount, "packs/loopx-core-deep");
+    mkdirSync(badJsonPackDir, { recursive: true });
+    const badJsonContent = "{ not valid json";
+    writeFileSync(
+      path.join(badJsonPackDir, "manifest.json"),
+      badJsonContent,
+      "utf-8",
+    );
+    const badJsonSha = createHash("sha256").update(badJsonContent).digest("hex");
+    const badJsonRev = initGitRepo(badJsonMount);
+    const badJsonPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          pinned_revision: badJsonRev,
+          manifest_sha256: badJsonSha,
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const badJsonReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: badJsonPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: badJsonMount },
+    });
+    assert.equal(badJsonReport.ok, false);
+    assert.equal(badJsonReport.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      badJsonReport.findings.some((f) => f.code === "EXTERNAL_PACK_MOUNT_ERROR"),
+      JSON.stringify(badJsonReport.findings),
+    );
+
+    // 3. Listed suite file exists on disk as a directory (EISDIR / non-file).
+    const dirSuitePackDir = path.join(dirSuiteMount, "packs/loopx-core-deep");
+    const suiteRel = "suites/test_private_l2_suite.py";
+    mkdirSync(path.join(dirSuitePackDir, suiteRel), { recursive: true });
+    writeFileSync(
+      path.join(dirSuitePackDir, suiteRel, ".keep"),
+      "keep\n",
+      "utf-8",
+    );
+    const dirSuiteManifest = JSON.stringify(
+      {
+        schema_version: "domain_verify_tree_pack_manifest_v1",
+        pack_id: "loopx-core-deep",
+        tier: "L2_private_deep",
+        suites: [
+          {
+            id: "private_l2_suite",
+            path: suiteRel,
+            sha256: "b".repeat(64),
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    writeFileSync(
+      path.join(dirSuitePackDir, "manifest.json"),
+      dirSuiteManifest,
+      "utf-8",
+    );
+    const dirSuiteManifestSha = createHash("sha256")
+      .update(dirSuiteManifest)
+      .digest("hex");
+    const dirSuiteRev = initGitRepo(dirSuiteMount);
+    const dirSuitePack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          pinned_revision: dirSuiteRev,
+          manifest_sha256: dirSuiteManifestSha,
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const dirSuiteReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: dirSuitePack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: dirSuiteMount },
+    });
+    assert.equal(dirSuiteReport.ok, false);
+    assert.equal(dirSuiteReport.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      dirSuiteReport.findings.some(
+        (f) => f.code === "EXTERNAL_PACK_MOUNT_ERROR" && f.subject === suiteRel,
+      ),
+      JSON.stringify(dirSuiteReport.findings),
+    );
+    assert.equal(
+      dirSuiteReport.findings.some((f) => f.message.includes("not valid JSON")),
+      false,
+      JSON.stringify(dirSuiteReport.findings),
+    );
+
+    // 4. Offline CLI --json retains complete structured JSON report when manifest.json is a directory.
+    const driftGuardCli = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../loopx/control_plane/verify_tree/drift_guard.ts",
+    );
+    const cliRun = spawnSync(
+      process.execPath,
+      [
+        "--no-warnings",
+        "--experimental-strip-types",
+        driftGuardCli,
+        "--repo-root",
+        tempRepo,
+        "--offline",
+        "--json",
+      ],
+      {
+        encoding: "utf-8",
+        env: {
+          ...process.env,
+          LOOPX_PRIVATE_VERIFY_TREES_DIR: dirManifestMount,
+        },
+      },
+    );
+    assert.equal(cliRun.status, 1, cliRun.stderr);
+    assert.ok(cliRun.stdout.trim().length > 0, "CLI --json stdout must not be empty");
+    const parsedCliReport = JSON.parse(cliRun.stdout) as {
+      ok: boolean;
+      packId: string;
+      activeLeafCount: number;
+      externalPackBindings: { status: string }[];
+      findings: { code: string }[];
+    };
+    assert.equal(parsedCliReport.ok, false);
+    assert.equal(parsedCliReport.packId, "loopx-self-host");
+    assert.ok(parsedCliReport.activeLeafCount >= 14);
+    assert.equal(parsedCliReport.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      parsedCliReport.findings.some(
+        (f) => f.code === "EXTERNAL_PACK_MOUNT_ERROR",
+      ),
+      JSON.stringify(parsedCliReport.findings),
+    );
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    rmSync(dirManifestMount, { recursive: true, force: true });
+    rmSync(badJsonMount, { recursive: true, force: true });
+    rmSync(dirSuiteMount, { recursive: true, force: true });
   }
 });
