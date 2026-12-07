@@ -99,7 +99,11 @@ def _reply_runner(replies: dict[str, Any]):
     return run
 
 
-def _seed_shared_chat_steward_and_worker(tmp_path: Path) -> dict[str, Any]:
+def _seed_shared_chat_steward_and_worker(
+    tmp_path: Path,
+    *,
+    worker_ingress_mode: str = IngressMode.SESSION_QUEUE.value,
+) -> dict[str, Any]:
     """Create one shared Lark group chat with a Steward manager and a Worker topic."""
 
     target_path = tmp_path / "targets.json"
@@ -205,7 +209,7 @@ def _seed_shared_chat_steward_and_worker(tmp_path: Path) -> dict[str, Any]:
         execute=True,
         agent_id="agent-worker",
         session_id="worker-session",
-        ingress_mode=IngressMode.SESSION_QUEUE.value,
+        ingress_mode=worker_ingress_mode,
         capture_scope=CaptureScope.ADDRESSED_ONLY.value,
     )
     assert worker_result["ok"] is True
@@ -1022,3 +1026,356 @@ def test_property_parent_id_quote_chains_sender_parity_and_concurrent_burst(
     )
     assert human_on_rpc_err["allowed"] is True
     assert human_on_rpc_err["reason"] == "guard_state_unavailable"
+
+
+def test_async_inbox_requires_admission_receipt_for_collector_items_and_survives_eviction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collector-ingested items without an admission receipt must still evaluate the guard."""
+    import loopx.extensions.lark.goal_topic_connections as connections
+    from loopx.extensions.lark.bot_loop_guard import bot_loop_recipient_key
+    from loopx.extensions.lark.event_inbox import (
+        ingest_lark_event_inbox,
+        is_lark_event_inbox_bot_loop_admitted,
+    )
+
+    monkeypatch.setattr(
+        connections,
+        "configure_goal_with_global_sync",
+        lambda **_kwargs: {"ok": True},
+    )
+    fixture = _seed_shared_chat_steward_and_worker(
+        tmp_path,
+        worker_ingress_mode=IngressMode.ASYNC_INBOX.value,
+    )
+    repo_dir = tmp_path / "repo"
+    runtime_root = tmp_path / "runtime"
+    worker_bindings = fixture["worker_bindings"]
+    t_base = datetime(2026, 12, 5, 13, 0, 0, tzinfo=UTC)
+
+    def _worker_ev(msg_id: str, offset_sec: int, *, sender_type: str = "app", sender_id: str = STEWARD_APP_ID) -> dict[str, Any]:
+        return _event(
+            message_id=msg_id,
+            sender_type=sender_type,
+            sender_id=sender_id,
+            mentions=[{"id": WORKER_APP_ID, "name": "LoopX Worker"}],
+            content=f"@LoopX Worker task {msg_id}",
+            root_id=TOPIC_ROOT_A,
+            create_time=(t_base + timedelta(seconds=offset_sec)).isoformat().replace("+00:00", "Z"),
+        )
+
+    runner = _reply_runner({})
+
+    def _process(ev: dict[str, Any]) -> dict[str, Any]:
+        return runtime.process_lark_goal_topic_event(
+            target_payload=fixture["targets"],
+            binding_payloads=worker_bindings,
+            event=ev,
+            runtime_root=runtime_root,
+            goal_contexts={"goal-alpha": {"work_dir": str(repo_dir)}},
+            answer=lambda _ctx: "unused",
+            reply_runner=runner,
+        )
+
+    # 1. Admit two hops on async_inbox worker route -> both receive durable admission receipts.
+    hop1_ev = _worker_ev("om_async_admit_1", 1)
+    hop1 = _process(hop1_ev)
+    assert hop1["status"] == "queued_for_agent", hop1
+    inbox_cfg = Path(str(hop1["inbox_config_ref"]))
+
+    decision1 = runtime.decide_lark_topic_event(
+        target_payload=fixture["targets"],
+        binding_payloads=worker_bindings,
+        event=hop1_ev,
+        runtime_root=runtime_root,
+    )
+    worker_rk = bot_loop_recipient_key(decision1["route"])
+    assert worker_rk is not None
+    assert is_lark_event_inbox_bot_loop_admitted(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        message_id="om_async_admit_1",
+        recipient_key=worker_rk,
+    )
+    assert not is_lark_event_inbox_bot_loop_admitted(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        message_id="om_async_admit_1",
+        recipient_key="r_0000000000000000",
+    )
+
+    hop2 = _process(_worker_ev("om_async_admit_2", 3))
+    assert hop2["status"] == "queued_for_agent", hop2
+
+    # 2. Trip hop limit / cooldown on hop 3.
+    hop3 = _process(_worker_ev("om_async_trip_3", 5))
+    assert hop3["status"] == "ignored"
+    assert hop3["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_HOP_LIMIT.value
+
+    # 3. Collector ingests a brand-new bot message directly into the inbox WITHOUT evaluating
+    #    the guard; processing the async route during cooldown MUST reject & terminally ACK it.
+    unadmitted_ev = _worker_ev("om_collector_unadmitted_4", 7)
+    raw_ingest = ingest_lark_event_inbox(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        events=[runtime._canonical_topic_event(unadmitted_ev)],
+        execute=True,
+    )
+    assert raw_ingest["accepted_count"] == 1
+    assert not is_lark_event_inbox_bot_loop_admitted(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        message_id="om_collector_unadmitted_4",
+        recipient_key=worker_rk,
+    )
+    rejected = _process(unadmitted_ev)
+    assert rejected["status"] == "ignored", rejected
+    assert rejected["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert is_lark_event_inbox_processed(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        message_id="om_collector_unadmitted_4",
+    )
+
+    # 4. Evict guard decision history while cooldown stays active: previously admitted hop1
+    #    MUST remain queued_for_agent thanks to its durable per-binding admission receipt.
+    state_file = bot_loop_state_path(
+        runtime_root,
+        chat_id=CHAT_ID,
+        thread_scope=resolve_bot_loop_thread_scope({"root_id": TOPIC_ROOT_A}),
+    )
+    assert state_file is not None
+    state_payload = json.loads(state_file.read_text(encoding="utf-8"))
+    state_payload["decisions"] = []
+    state_file.write_text(json.dumps(state_payload), encoding="utf-8")
+
+    redelivered_hop1 = _process(hop1_ev)
+    assert redelivered_hop1["status"] == "queued_for_agent", redelivered_hop1
+
+    # 5. Reset cooldown via live human, pre-ingest a fresh bot event via collector, then process:
+    #    guard admits it and stamps bot_loop_admitted onto the existing file.
+    human_reset_ev = _worker_ev("om_human_reset_async", 12, sender_type="user", sender_id="ou_owner_human")
+    assert _process(human_reset_ev)["status"] == "queued_for_agent"
+
+    precollected_ev = _worker_ev("om_collector_then_admitted", 15)
+    pre_res = ingest_lark_event_inbox(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        events=[runtime._canonical_topic_event(precollected_ev)],
+        execute=True,
+    )
+    assert pre_res["accepted_count"] == 1
+    admitted_pre = _process(precollected_ev)
+    assert admitted_pre["status"] == "queued_for_agent", admitted_pre
+    assert is_lark_event_inbox_bot_loop_admitted(
+        project=repo_dir,
+        config_path=inbox_cfg,
+        message_id="om_collector_then_admitted",
+        recipient_key=worker_rk,
+    )
+
+
+def test_pruner_serializes_with_writer_lock_rechecks_freshness_and_retains_lock_inode(
+    tmp_path: Path,
+) -> None:
+    """Pruning must never delete a locked or freshly updated state file or unlink its .lock inode."""
+    from loopx.extensions.lark.bot_loop_guard import _prune_stale_state_files
+    from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    stale_path = state_dir / "aaaa1111222233334444555566667777.json"
+    current_path = state_dir / "ffff1111222233334444555566667777.json"
+    stale_path.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
+    current_path.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
+
+    now_epoch = datetime(2026, 12, 5, 14, 0, 0, tzinfo=UTC).timestamp()
+    stale_epoch = now_epoch - (9 * 24 * 3600)
+    os.utime(stale_path, (stale_epoch, stale_epoch))
+
+    # 1. While writer holds exclusive_file_lock(stale_path), pruning MUST skip it and keep the lock intact.
+    with exclusive_file_lock(stale_path, operation="test_writer") as lock_path:
+        lock_inode = lock_path.stat().st_ino
+        pruned = _prune_stale_state_files(
+            state_dir,
+            current_path=current_path,
+            now_epoch=now_epoch,
+            interval_seconds=0.0,
+        )
+        assert pruned == 0
+        assert stale_path.is_file()
+        assert lock_path.is_file()
+        assert lock_path.stat().st_ino == lock_inode
+        # A concurrent writer still cannot acquire a second lock while the first holds it.
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_file_lock(stale_path, operation="test_rival", timeout_seconds=0.0):
+                pass
+
+    # 2. If freshness changed before deletion, rechecking under lock preserves the file.
+    os.utime(stale_path, (now_epoch, now_epoch))
+    pruned_fresh = _prune_stale_state_files(
+        state_dir,
+        current_path=current_path,
+        now_epoch=now_epoch + 1.0,
+        interval_seconds=0.0,
+    )
+    assert pruned_fresh == 0
+    assert stale_path.is_file()
+
+    # 3. Once unlocked and stale, pruning deletes ONLY the JSON file and retains the .lock inode.
+    os.utime(stale_path, (stale_epoch, stale_epoch))
+    pruned_stale = _prune_stale_state_files(
+        state_dir,
+        current_path=current_path,
+        now_epoch=now_epoch + 2.0,
+        interval_seconds=0.0,
+    )
+    assert pruned_stale == 1
+    assert not stale_path.exists()
+    assert lock_path.is_file()
+    assert lock_path.stat().st_ino == lock_inode
+
+
+def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal updates on 136 recent state files stay O(1) and never scan inside the per-event lock."""
+    from contextlib import contextmanager
+
+    from loopx.extensions.lark import bot_loop_guard as guard_module
+    from loopx.extensions.lark.bot_loop_guard import (
+        BOT_LOOP_STATE_DIR,
+        _PRUNE_BUDGET_ENTRIES,
+        _PRUNE_INTERVAL_SECONDS,
+    )
+
+    runtime_root = tmp_path / "runtime"
+    state_dir = runtime_root / BOT_LOOP_STATE_DIR
+    state_dir.mkdir(parents=True)
+    t0 = datetime(2026, 12, 5, 15, 0, 0, tzinfo=UTC)
+    now_ts = t0.timestamp()
+    for i in range(136):
+        p = state_dir / f"{i:032x}.json"
+        p.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
+        os.utime(p, (now_ts, now_ts))
+
+    event_lock_depth = 0
+    scandir_calls = 0
+    scandir_inside_event_lock = 0
+    stat_calls_in_scandir = 0
+    real_lock = guard_module.exclusive_file_lock
+    real_scandir = guard_module.os.scandir
+
+    @contextmanager
+    def _tracking_lock(path: Path, *args: Any, **kwargs: Any):
+        nonlocal event_lock_depth
+        is_event = kwargs.get("operation") == "lark_bot_loop_guard"
+        if is_event:
+            event_lock_depth += 1
+        try:
+            with real_lock(path, *args, **kwargs) as locked:
+                yield locked
+        finally:
+            if is_event:
+                event_lock_depth -= 1
+
+    class _CountingEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def stat(self, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal stat_calls_in_scandir
+            stat_calls_in_scandir += 1
+            return self._inner.stat(*args, **kwargs)
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self._inner, attr)
+
+    class _CountingScandir:
+        def __init__(self, target: Any) -> None:
+            self._cm = real_scandir(target)
+            self._it = self._cm
+
+        def __enter__(self):
+            self._it = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any):
+            return self._cm.__exit__(*exc)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return _CountingEntry(next(self._it))
+
+    def _tracking_scandir(target: Any):
+        nonlocal scandir_calls, scandir_inside_event_lock
+        if not isinstance(target, (str, os.PathLike)) or Path(target) != state_dir:
+            return real_scandir(target)
+        scandir_calls += 1
+        if event_lock_depth > 0:
+            scandir_inside_event_lock += 1
+        return _CountingScandir(target)
+
+    monkeypatch.setattr(guard_module, "exclusive_file_lock", _tracking_lock)
+    monkeypatch.setattr(guard_module.os, "scandir", _tracking_scandir)
+
+    for step in range(5):
+        res = evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=_event(
+                message_id=f"om_hot_{step}",
+                sender_type="user",
+                sender_id="ou_owner_human",
+                mentions=[],
+                content=f"human {step}",
+                thread_id="omt_hot_perf",
+                create_time=(t0 + timedelta(seconds=step * 2)).isoformat().replace("+00:00", "Z"),
+            ),
+            message_id=f"om_hot_{step}",
+            turn_authorized=True,
+            now=t0 + timedelta(seconds=step * 2),
+        )
+        assert res["allowed"] is True
+
+    assert scandir_inside_event_lock == 0
+    # Rate-limited: only the first update triggers one bounded sweep; updates 2..5 do 0 scans.
+    assert scandir_calls == 1
+    assert stat_calls_in_scandir <= _PRUNE_BUDGET_ENTRIES
+
+    # Incremental cursor advancement: mark 5 arbitrary files stale and sweep across intervals
+    # until all 5 are reclaimed while never exceeding the per-sweep stat budget.
+    stale_targets = [state_dir / f"{idx:032x}.json" for idx in (5, 40, 75, 110, 130)]
+    stale_mtime = now_ts - (9 * 24 * 3600)
+    for target in stale_targets:
+        os.utime(target, (stale_mtime, stale_mtime))
+
+    sweep_time = t0
+    for step in range(6):
+        sweep_time = sweep_time + timedelta(seconds=_PRUNE_INTERVAL_SECONDS + 1)
+        before_stats = stat_calls_in_scandir
+        evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=_event(
+                message_id=f"om_cursor_{step}",
+                sender_type="user",
+                sender_id="ou_owner_human",
+                mentions=[],
+                content=f"cursor {step}",
+                thread_id="omt_hot_perf",
+                create_time=sweep_time.isoformat().replace("+00:00", "Z"),
+            ),
+            message_id=f"om_cursor_{step}",
+            turn_authorized=True,
+            now=sweep_time,
+        )
+        assert (stat_calls_in_scandir - before_stats) <= _PRUNE_BUDGET_ENTRIES
+
+    assert all(not target.exists() for target in stale_targets)
+    # Recent files remain untouched.
+    assert (state_dir / f"{0:032x}.json").is_file()

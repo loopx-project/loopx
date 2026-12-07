@@ -45,8 +45,9 @@ from .event_inbox import (
     existing_lark_event_inbox_bot_loop_guard,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
+    is_lark_event_inbox_bot_loop_admitted,
     is_lark_event_inbox_processed,
-    is_lark_event_inbox_queued,
+    mark_lark_event_inbox_bot_loop_admitted,
     mark_lark_event_inbox_bot_loop_guarded,
     promote_lark_event_inbox_co_addressed_item,
 )
@@ -1204,10 +1205,15 @@ def _process_lark_goal_topic_event(
                 "goal_id": goal_id,
                 "inbox_config_ref": config_ref,
             }
-        # An async_inbox message already admitted into the inbox awaiting drain
-        # must stay queued across redeliveries even if guard decision history evicts it.
-        if ingress_mode == "async_inbox" and is_lark_event_inbox_queued(
-            project=root, config_path=config_path, message_id=source_message_id
+        # An async_inbox message with a durable per-binding loop-guard admission
+        # receipt stays queued across redeliveries even if guard decision history
+        # evicts it; raw collector/backfill items without a receipt still evaluate
+        # the loop guard.
+        if ingress_mode == "async_inbox" and is_lark_event_inbox_bot_loop_admitted(
+            project=root,
+            config_path=config_path,
+            message_id=source_message_id,
+            recipient_key=recipient_key,
         ):
             return {
                 "ok": True,
@@ -1244,6 +1250,10 @@ def _process_lark_goal_topic_event(
                 "model_invoked": False,
                 "external_write_performed": False,
             }
+        if ingress_mode == "async_inbox":
+            canonical["bot_loop_admitted"] = True
+            if recipient_key is not None:
+                canonical["bot_loop_admitted_recipient"] = recipient_key
 
     if manager and trigger_reason == co_addressed:
         canonical[co_addressed] = True
@@ -1256,6 +1266,18 @@ def _process_lark_goal_topic_event(
         mark_lark_event_inbox_bot_loop_guarded(
             project=root, config_path=config_path, message_id=source_message_id,
             reason=str(canonical.get("bot_loop_guard_reason") or trigger_reason or ""),
+        )
+    if (
+        not manager
+        and ingress_mode == "async_inbox"
+        and canonical.get("bot_loop_admitted") is True
+        and not _int_field(ingest, "accepted_count")
+    ):
+        mark_lark_event_inbox_bot_loop_admitted(
+            project=root,
+            config_path=config_path,
+            message_id=source_message_id,
+            recipient_key=recipient_key,
         )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(

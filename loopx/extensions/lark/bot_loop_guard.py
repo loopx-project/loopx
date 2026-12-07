@@ -22,7 +22,7 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
 )
-from ...file_lock import exclusive_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from .goal_channel_contracts import LarkTopicEventDecisionReason
 from .identity_shapes import (
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
@@ -35,8 +35,11 @@ from .private_json import write_private_json_atomic
 BOT_LOOP_STATE_DIR = ".loopx/state/lark-goal-topic-bot-loops"
 _THREAD_ID_PATTERN = re.compile(r"omt_[A-Za-z0-9_-]{1,120}")
 _MAX_MESSAGE_ID_LEN = 200
-_PRUNE_THRESHOLD_FILES = 128
+_PRUNE_INTERVAL_SECONDS = 300.0
+_PRUNE_BUDGET_ENTRIES = 32
 _PRUNE_STALE_AGE_SECONDS = 7 * 24 * 3600
+_PRUNE_META_FILENAME = ".prune-meta"
+_PRUNE_SWEEP_LOCK_NAME = ".prune-sweep"
 
 
 def resolve_bot_loop_thread_scope(event: Mapping[str, object]) -> str:
@@ -209,27 +212,109 @@ def _blocked_cooldown_result() -> dict[str, object]:
     )
 
 
-def _prune_stale_state_files(state_dir: Path, *, current_path: Path, now_epoch: float) -> None:
-    """Opportunistically garbage-collect expired guard files when directory grows large."""
-
+def _read_prune_meta(meta_path: Path) -> tuple[float | None, int]:
     try:
-        entries = [entry for entry in os.scandir(state_dir) if entry.name.endswith(".json")]
-    except OSError:
-        return
-    if len(entries) <= _PRUNE_THRESHOLD_FILES:
-        return
-    cutoff = now_epoch - _PRUNE_STALE_AGE_SECONDS
-    for entry in entries:
-        entry_path = Path(entry.path)
-        if entry_path == current_path:
-            continue
-        try:
-            if entry.stat().st_mtime >= cutoff:
-                continue
-            entry_path.unlink(missing_ok=True)
-            Path(f"{entry.path}.lock").unlink(missing_ok=True)
-        except OSError:
-            continue
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None, 0
+    if not isinstance(raw, dict):
+        return None, 0
+    last_sweep = raw.get("last_sweep_epoch")
+    offset = raw.get("offset")
+    last_sweep_val = (
+        float(last_sweep)
+        if isinstance(last_sweep, (int, float)) and not isinstance(last_sweep, bool)
+        else None
+    )
+    offset_val = (
+        offset
+        if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0
+        else 0
+    )
+    return last_sweep_val, offset_val
+
+
+def _prune_stale_state_files(
+    state_dir: Path,
+    *,
+    current_path: Path,
+    now_epoch: float,
+    budget: int = _PRUNE_BUDGET_ENTRIES,
+    interval_seconds: float = _PRUNE_INTERVAL_SECONDS,
+) -> int:
+    """Rate-limited, fixed-budget maintenance sweep outside the per-event lock.
+
+    Acquires each candidate target's exclusive lock non-blockingly and rechecks
+    freshness before unlinking the JSON state file, retaining sibling `.lock`
+    inodes so concurrent writers never split locks.
+    """
+
+    meta_path = state_dir / _PRUNE_META_FILENAME
+    last_sweep, _ = _read_prune_meta(meta_path)
+    if last_sweep is not None and 0.0 <= (now_epoch - last_sweep) < interval_seconds:
+        return 0
+    try:
+        with exclusive_file_lock(
+            state_dir / _PRUNE_SWEEP_LOCK_NAME,
+            operation="lark_bot_loop_guard_prune_sweep",
+            timeout_seconds=0.0,
+        ):
+            last_sweep, offset = _read_prune_meta(meta_path)
+            if last_sweep is not None and 0.0 <= (now_epoch - last_sweep) < interval_seconds:
+                return 0
+            cutoff = now_epoch - _PRUNE_STALE_AGE_SECONDS
+            seen_json = 0
+            inspected = 0
+            pruned = 0
+            exhausted = True
+            try:
+                with os.scandir(state_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".json"):
+                            continue
+                        seen_json += 1
+                        if seen_json <= offset:
+                            continue
+                        if inspected >= budget:
+                            exhausted = False
+                            break
+                        inspected += 1
+                        entry_path = Path(entry.path)
+                        if entry_path == current_path:
+                            continue
+                        try:
+                            if entry.stat().st_mtime >= cutoff:
+                                continue
+                        except OSError:
+                            continue
+                        try:
+                            with exclusive_file_lock(
+                                entry_path,
+                                operation="lark_bot_loop_guard_prune",
+                                timeout_seconds=0.0,
+                            ):
+                                try:
+                                    if entry_path.stat().st_mtime >= cutoff:
+                                        continue
+                                except OSError:
+                                    continue
+                                entry_path.unlink(missing_ok=True)
+                                pruned += 1
+                        except (LockAcquireTimeoutError, OSError):
+                            continue
+            except OSError:
+                return pruned
+            next_offset = 0 if exhausted else (offset + inspected)
+            try:
+                write_private_json_atomic(
+                    meta_path,
+                    {"last_sweep_epoch": now_epoch, "offset": next_offset},
+                )
+            except OSError:
+                pass
+            return pruned
+    except (LockAcquireTimeoutError, OSError):
+        return 0
 
 
 def _validate_policy_bounds(
@@ -307,6 +392,7 @@ def evaluate_lark_bot_loop_guard(
         if sender_kind == "bot" and turn_trigger in {"addressed", "human_messages"}
         else None
     )
+    should_prune = False
     try:
         with exclusive_file_lock(path, operation="lark_bot_loop_guard"):
             # Sample wall clock inside the lock so concurrent writers preserve
@@ -356,10 +442,12 @@ def evaluate_lark_bot_loop_guard(
                 return _blocked_cooldown_result()
             if evaluated.get("mutated") is True or (corrupted and sender_kind == "human"):
                 write_private_json_atomic(path, evaluated["state"])
-                now_dt = datetime.now(UTC) if now is None else (now if now.tzinfo else now.replace(tzinfo=UTC))
-                _prune_stale_state_files(path.parent, current_path=path, now_epoch=now_dt.timestamp())
-    except (OSError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+                should_prune = True
+    except (LockAcquireTimeoutError, OSError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         return unavailable
+    if should_prune:
+        now_dt = datetime.now(UTC) if now is None else (now if now.tzinfo else now.replace(tzinfo=UTC))
+        _prune_stale_state_files(path.parent, current_path=path, now_epoch=now_dt.timestamp())
     return _guard_result(
         allowed=bool(evaluated.get("allowed")),
         reason=str(evaluated.get("reason") or ""),
