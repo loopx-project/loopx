@@ -632,14 +632,17 @@
 }
 
 /* Mobile bottom sheet for workspace selection. */
-.sidebar-ws-sheet-backdrop {
-  position: fixed; inset: 0; z-index: 80; display: flex; align-items: flex-end; background: rgba(0, 0, 0, 0.36);
+.sidebar-ws-sheet-layer > .dialog-scrim {
+  z-index: 80; display: flex; align-items: flex-end; justify-content: stretch; padding: 0;
+  background: rgba(0, 0, 0, 0.36);
 }
-.sidebar-ws-sheet {
-  width: 100%; max-height: 72dvh; display: flex; flex-direction: column;
-  background: var(--surface); border-top: 1px solid var(--border);
+.dialog.sidebar-ws-sheet {
+  width: 100%; max-width: none; max-height: 72dvh; display: flex; flex-direction: column;
+  background: var(--surface); border: none; border-top: 1px solid var(--border);
   border-radius: 18px 18px 0 0; padding: 8px 0 calc(14px + var(--safe-bottom));
+  animation: sheet-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+.dialog.sidebar-ws-sheet:focus { outline: none; }
 .sidebar-ws-sheet-handle { width: 36px; height: 4px; border-radius: 999px; background: var(--border-strong); margin: 0 auto 6px; flex: none; }
 .sidebar-ws-sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 14px 8px 18px; }
 .sidebar-ws-sheet-title { font-size: 14.5px; font-weight: 600; color: var(--text); }
@@ -649,7 +652,8 @@
   border: none; border-radius: 10px; background: transparent; color: var(--text);
   font: inherit; font-size: 14px; text-align: left; cursor: pointer;
 }
-.sidebar-ws-sheet-row:hover, .sidebar-ws-sheet-toggle:hover { background: var(--hover); }
+.sidebar-ws-sheet-row:hover, .sidebar-ws-sheet-toggle:hover,
+.sidebar-ws-sheet-row:focus-visible, .sidebar-ws-sheet-toggle:focus-visible { background: var(--hover); outline-offset: -2px; }
 .sidebar-ws-sheet-row.active { background: var(--active); font-weight: 550; }
 .sidebar-ws-sheet-row.is-secondary { min-height: 40px; padding-left: 20px; font-size: 13px; color: var(--muted); }
 .sidebar-ws-sheet-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

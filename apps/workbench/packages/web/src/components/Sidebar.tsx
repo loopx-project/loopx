@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
@@ -10,6 +10,7 @@ import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
 import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, withExternalSessions, type ForkSubchatItem, type HostSource, type SidebarKindFilter } from '../sidebar';
 import { timeAgo } from '../sessions';
+import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
@@ -281,12 +282,7 @@ export function Sidebar({
   const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
   const [wsSheetOpen, setWsSheetOpen] = useState(false);
   const [wsSecOpen, setWsSecOpen] = useState(false);
-  useEffect(() => {
-    if (!wsSheetOpen) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setWsSheetOpen(false); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [wsSheetOpen]);
+  const wsSheetTitleId = useId();
   const withExternal = activeWsFilter
     ? kindFilteredRows.filter((thread) => !thread.scratch && (projectDir(thread).real || projectDir(thread).cwd).replace(/\/+$/, '') === activeWsFilter)
     : kindFilteredRows;
@@ -1209,16 +1205,16 @@ export function Sidebar({
                 />
               )}
               {compact && wsSheetOpen && typeof document !== 'undefined' && createPortal(
-                <div className="sidebar-ws-sheet-backdrop" data-testid="sidebar-ws-sheet-backdrop" onClick={() => setWsSheetOpen(false)}>
-                  <div className="sidebar-ws-sheet" role="dialog" aria-modal="true" aria-label={t('sidebar.workspaces')} data-testid="sidebar-ws-sheet" onClick={(e) => e.stopPropagation()}>
+                <div className="sidebar-ws-sheet-layer" data-testid="sidebar-ws-sheet-backdrop">
+                  <DialogSurface className="sidebar-ws-sheet" labelledBy={wsSheetTitleId} onClose={() => setWsSheetOpen(false)}>
                     <div className="sidebar-ws-sheet-handle" aria-hidden="true" />
                     <div className="sidebar-ws-sheet-head">
-                      <span className="sidebar-ws-sheet-title">{t('sidebar.workspaces')}</span>
+                      <span id={wsSheetTitleId} className="sidebar-ws-sheet-title">{t('sidebar.workspaces')}</span>
                       <button type="button" className="round-btn" aria-label={t('common.close')} onClick={() => setWsSheetOpen(false)}>
                         <IconClose size={16} />
                       </button>
                     </div>
-                    <div className="sidebar-ws-sheet-list">
+                    <div className="sidebar-ws-sheet-list" data-testid="sidebar-ws-sheet">
                       <button type="button" className={`sidebar-ws-sheet-row${activeWsFilter === null ? ' active' : ''}`} onClick={() => { setWorkspaceFilter(null); setWsSheetOpen(false); }}>
                         <span className="sidebar-ws-sheet-name">{t('sidebar.workspacesAll')}</span>
                         <span className="sidebar-ws-sheet-trail">{activeWsFilter === null && <IconCheck size={15} />}</span>
@@ -1252,7 +1248,7 @@ export function Sidebar({
                         </>
                       )}
                     </div>
-                  </div>
+                  </DialogSurface>
                 </div>,
                 document.body,
               )}
