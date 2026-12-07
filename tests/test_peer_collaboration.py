@@ -2639,7 +2639,7 @@ def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scen
     assert not second["has_more"]
 
 
-@pytest.mark.parametrize("damage", ["result", "consumption", "linked_evidence"])
+@pytest.mark.parametrize("damage", ["result", "consumption", "linked_evidence", "delivery"])
 def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scenario, damage, monkeypatch):
     import sqlite3
     from contextlib import closing
@@ -2708,8 +2708,30 @@ def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scen
     assert item("builder")["step"] == "consume_peer_result"
     consume(final["result_key"], "sha256:" + "d" * 64)
     assert item("builder") is None and item("reviewer") is None
+
+    def bound_attention():
+        view = read_inbox(root, registry, "delivery", "reviewer", turn_instance_id="reviewer-main-turn",
+                          attention_only=True)
+        return next((row for row in view["items"] if row["request_id"] == rid), None)
+
     with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as db:
         assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
+        if damage == "delivery":
+            assert bound_attention() is None
+            key = final["result_key"]
+            original, = db.execute("SELECT delivery FROM results WHERE request_id=? AND result_key=?", (rid, key)).fetchone()
+            assert json.loads(original)["status"] == "delivered"
+            with db:
+                db.execute("UPDATE results SET delivery=? WHERE request_id=? AND result_key=?",
+                           (json.dumps({"status": "verification_required", "error": "provider_delivery_unverified"}), rid, key))
+            assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (0,)
+            observed = bound_attention()
+            assert observed["inbox_state"] == "settled"
+            assert observed["return_replies"][0]["status"] == "verification_required"
+            with db:
+                db.execute("UPDATE results SET delivery=? WHERE request_id=? AND result_key=?", (original, rid, key))
+            assert bound_attention() is None
+            return
         if damage == "linked_evidence":
             from shutil import copytree
 

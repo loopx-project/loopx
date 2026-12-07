@@ -479,6 +479,98 @@ test("an incoming scan yields when its work interval expires before the item lim
   assert.equal((page.items as JsonObject[])[0].message, nextMessage);
 });
 
+for (const profile of ["legacy", "exact"] as const) {
+  test(`${profile}: bound attention uses prior read receipts and preserves exact source reads`, async t => {
+    const f = fixture(t, profile);
+    const message = "Original evidence 來源 " + "😀".repeat(3000);
+    const rows = Array.from({length: 12}, (_, index) => f.publish(index + 1, {message}));
+    const [seen, queued, unread, conflictingRead, badDelivery, queuedDecision, unverifiedDecision, unverifiedConclusion, unverifiedFinal, deliveredFinal, queuedFinal, fresh] = rows;
+    for (const folder of ["roundtrips", "decisions"]) {
+      mkdirSync(join(f.base, folder), {recursive: true});
+    }
+    for (const row of rows.slice(0, -1)) {
+      const {request_id, goal_id, agent_id, source_id} = row;
+      const identity = {request_id, goal_id, agent_id, source_id,
+        ...(profile === "exact" ? {goal_ref: ref} : {})};
+      writeFileSync(join(f.base, "roundtrips", request_id + ".json"), JSON.stringify(identity));
+      writeFileSync(join(f.base, "decisions", request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+      if (row !== unread) await f.call("receiver_read", {request_id});
+      const interim = row === queuedDecision || row === unverifiedDecision;
+      const unverified = row === unverifiedDecision || row === unverifiedConclusion || row === unverifiedFinal;
+      const terminal = row === unverifiedFinal || row === deliveredFinal || row === queuedFinal;
+      if (!interim && !unverified && !terminal && row !== queued && row !== badDelivery) continue;
+      const replies = join(f.base, "replies", request_id);
+      const phase = interim ? "decision" : "conclusion";
+      mkdirSync(replies, {recursive: true});
+      writeFileSync(join(replies, phase + ".json"), JSON.stringify({...identity, phase,
+        decision: "adopt", text: "Verified the first check", created_at: "2026-10-19T00:00:00Z",
+        ...(interim || terminal ? {} : {remaining_work: {summary: "One check remains", resume_when: "Package ready"}})}));
+      if (unverified) writeFileSync(join(replies, phase + ".delivery.json"),
+        JSON.stringify({status: "verification_required", error: "provider_delivery_unverified"}));
+      if (row === deliveredFinal) writeFileSync(join(replies, "conclusion.delivery.json"),
+        JSON.stringify(deliveredMessage(request_id, "conclusion")));
+      if (row === badDelivery) writeFileSync(join(replies, phase + ".delivery.json"), "{malformed");
+    }
+    const inconsistent = join(f.base, "reads", conflictingRead.request_id + ".json");
+    const badReceipt = JSON.parse(readFileSync(inconsistent, "utf8"));
+    writeFileSync(inconsistent, JSON.stringify({...badReceipt, agent_id: "another-agent"}));
+    const seenReceipt = join(f.base, "reads", seen.request_id + ".json");
+    const recorded = readFileSync(seenReceipt);
+    const baseline = (await f.call("pending", {attention_only: true})).result as JsonObject;
+    const finalFolder = join(f.base, "replies", unverifiedFinal.request_id);
+    const finalBefore = sourceBytes(finalFolder);
+    const bound = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "turn-one"})).result as JsonObject;
+    const summaries = bound.open_request_summaries as JsonObject[];
+    assert.deepEqual(summaries.map(item => item.request_id), [seen.request_id, queued.request_id, queuedDecision.request_id]);
+    assert.equal(summaries[0].decision, "adopt");
+    assert.equal(summaries[0].step, "review_request_work");
+    assert.equal(summaries[1].pending_return_count, 1);
+    assert.equal((summaries[1].returns as JsonObject[])[0].status, "queued");
+    assert.deepEqual(summaries[1].remaining_work, {summary: "One check remains", resume_when: "Package ready"});
+    const full = bound.items as JsonObject[];
+    assert.deepEqual(full.map(item => item.request_id), [unread.request_id, conflictingRead.request_id,
+      badDelivery.request_id, unverifiedDecision.request_id, unverifiedConclusion.request_id, unverifiedFinal.request_id,
+      fresh.request_id]);
+    for (const [row, phase] of [[unverifiedDecision, "decision"], [unverifiedConclusion, "conclusion"], [unverifiedFinal, "conclusion"]] as const) {
+      const item = full.find(candidate => candidate.request_id === row.request_id)!;
+      assert.equal(item.message, message);
+      const [delivery] = item.return_replies as JsonObject[];
+      assert.equal(delivery.phase, phase);
+      assert.equal(delivery.status, "verification_required");
+      assert.match(String(delivery.next_action), /manager-inbox status/);
+      const status = (await f.call("receipt_states", {rows: [row], return_statuses_only: true})).return_items as JsonObject[][];
+      assert.equal(status[0][0].status, delivery.status);
+    }
+    const final = full.find(item => item.request_id === unverifiedFinal.request_id)!;
+    assert.equal(final.inbox_state, "settled");
+    assert.equal(final.remaining_work, undefined);
+    assert.match(String(final.next_action), /manager-inbox status/);
+    assert.equal((bound.open_request_summaries as JsonObject[]).some(item => item.request_id === deliveredFinal.request_id), false);
+    assert.deepEqual(sourceBytes(finalFolder), finalBefore);
+    assert.equal((baseline.items as JsonObject[]).length, rows.length - 3);
+    const unbound = (await f.call("receiver_read", {attention_only: true})).result as JsonObject;
+    assert.equal((unbound.items as JsonObject[]).length, rows.length - 3);
+    assert.equal((unbound.items as JsonObject[]).find(item => item.request_id === unverifiedDecision.request_id)!.return_replies, undefined);
+    assert.deepEqual(readFileSync(seenReceipt), recorded);
+    assert.equal(readFileSync(inconsistent, "utf8"), JSON.stringify({...badReceipt, agent_id: "another-agent"}));
+    const exact = (await f.call("receiver_read", {request_id: queued.request_id, turn_instance_id: "turn-one"})).result as JsonObject;
+    assert.equal((exact.items as JsonObject[])[0].message, message);
+    assert.deepEqual((exact.items as JsonObject[])[0].remaining_work, summaries[1].remaining_work);
+
+    writeFileSync(join(finalFolder, "conclusion.delivery.json"),
+      JSON.stringify(deliveredMessage(unverifiedFinal.request_id, "conclusion")));
+    writeFileSync(join(f.base, "replies", queuedFinal.request_id, "conclusion.delivery.json"),
+      JSON.stringify({status: "verification_required", error: "provider_delivery_unverified"}));
+    const freshView = (await f.call("receiver_read", {attention_only: true, turn_instance_id: "turn-two"})).result as JsonObject;
+    const freshItems = freshView.items as JsonObject[];
+    assert.equal(freshItems.some(item => item.request_id === unverifiedFinal.request_id), false);
+    const late = freshItems.find(item => item.request_id === queuedFinal.request_id)!;
+    assert.equal(late.inbox_state, "settled");
+    assert.equal(late.message, message);
+    assert.equal((late.return_replies as JsonObject[])[0].status, "verification_required");
+  });
+}
+
 test("a large private agenda lets another runtime request finish before the scan completes", async t => {
   const large = fixture(t), other = fixture(t);
   for (let n = 1; n <= 256; n++) large.publish(n);

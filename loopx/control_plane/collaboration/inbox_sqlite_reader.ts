@@ -196,20 +196,20 @@ export function* peerReturnCandidates(folder: string, after: string, fileIds: st
 
 /** Merge unverified File addresses with a SQLite keyset scan of the requested view. */
 export function* peerRequestCandidates(folder: string, after: string, fileIds: string[],
-    view: "inbox" | "agenda"): Generator<string> {
+    view: "inbox" | "agenda" | "attention"): Generator<string> {
   const reader = readers.getStore();
   if (!reader) { yield* fileIds; return; }
   const {db, version} = reader;
   const scope = basename(folder), outgoing = basename(dirname(folder)) === "peer-operations";
   const key = outgoing ? "operation" : "request_id";
   const address = outgoing ? "sender_scope" : "receiver_scope";
-  const settled = view === "agenda" ? (version >= 2 ? "agenda_settled" : null)
-    : version >= 1 ? "receiver_settled" : null;
+  const settled = view === "inbox" ? (version >= 1 ? "receiver_settled" : null)
+    : version >= (view === "attention" ? 3 : 2) ? "agenda_settled" : null;
   const pending = db.prepare(`SELECT ${key} AS id FROM requests WHERE ${address}=? AND ${key}>?
     ${settled ? `AND ${settled}=0` : ""} ORDER BY ${key} LIMIT ?`);
   // Probe legacy filenames by their addresses. Repeatedly scanning the whole
   // receiver/sender history here would defeat the pending index.
-  const hidden = settled ? db.prepare(`SELECT ${key} AS id FROM json_each(?) CROSS JOIN requests
+  const hidden = settled && view !== "attention" ? db.prepare(`SELECT ${key} AS id FROM json_each(?) CROSS JOIN requests
     ON ${key}=json_each.value WHERE ${address}=? AND ${settled}=1`) : null;
 
   function* legacy(): Generator<string> {

@@ -515,17 +515,32 @@ def _record_agenda_settlement(db: sqlite3.Connection, root: Path, request_id: st
         if (request.get("source_kind") != "peer" or request.get("request_id") != request_id
                 or not request.get("goal_ref") or "request_control" in request or "recipient" in request):
             return
-        results = db.execute("SELECT result_key, body, consumed FROM results WHERE request_id=?", (request_id,))
+        deliveries = db.execute("PRAGMA user_version").fetchone()[0] >= 3
+        results = db.execute(
+            f"SELECT result_key, body, consumed, {'delivery' if deliveries else 'NULL'} FROM results WHERE request_id=?",
+            (request_id,),
+        )
         seen = False
-        for key, body, consumed in results:
+        for key, body, consumed, delivery in results:
             reply, receipt = _verified_agenda_record(body), _verified_agenda_record(consumed)
             if "result_key" in reply and receipt.get("result_key") != key:
                 return
             validate_consumption_identity(receipt, request, key)
+            if delivery is None:
+                # A legacy File delivery can change without invalidating the SQLite index.
+                path = root / "replies" / request_id / (key + ".delivery.json")
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return
+            elif _verified_agenda_record(delivery).get("status") != "delivered":
+                return
             seen = True
         if not seen:
             return
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OSError, TypeError, ValueError):
         # The current acknowledgement can still succeed. The agenda must read
         # and report any damage it finds on the earlier result or receipt.
         return

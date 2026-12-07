@@ -74,6 +74,8 @@ For a local peer request bound to an exact Goal instance, the agenda can omit hi
 
 New databases create the agenda indexes with the mailbox. Readers use the existing scan on older layouts. The cold converter can rebuild the indexes on a fresh destination after checking the retained receiver and result chain, and leaves the original store available for rollback. Upgrade the processes that publish mail, consume results and link evidence together before putting the converted copy into service. Compatibility filenames remain part of discovery. SQLite keysets avoid decoding verified closed messages and their receipt bodies.
 
+An Inbox read bound to a Turn also uses the agenda index for v3 peer requests. A receiver can still see a concluded request whose result delivery needs reconciliation. SQLite keeps those requests visible until their receipts are verified, and changes to a stored delivery invalidate the index entry. File requests and legacy delivery sidecars continue through receipt checks.
+
 ### Local result read receipts
 
 New mailboxes use schema v3. On an exact Goal, a result page commits its SQLite delivery receipts in one short transaction before returning any read token. The receipt belongs to the requesting Agent, result key and Turn. A replay in that Turn returns the same token. A later Turn may refresh the receipt. A terminal acknowledgement checks the observed receipt in the same transaction that records consumption. A transport-only read can record delivery but grants no new bound read token.
