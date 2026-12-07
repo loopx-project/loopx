@@ -19,9 +19,9 @@ from ..control_plane.runtime.runtime_projection_route import resolve_goal_comman
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
+from ..control_plane.turn_driver.journal_store import load_loopx_turn_resume_source
 from ..control_plane.turn_driver import (
     build_loopx_turn_plan,
-    load_loopx_turn_plan_from_journal,
     resolve_turn_session_scope,
 )
 from .turn_dsh_options import validate_dsh_turn_options
@@ -29,6 +29,7 @@ from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
 from .turn_registration import turn_cli_execution_mode
 from .turn_rendering import (
+    attach_bound_turn_recovery_locator,
     build_turn_error_payload,
     project_turn_plan_inspection,
     render_loopx_turn_execution_markdown as _render_loopx_turn_execution_markdown,
@@ -122,6 +123,10 @@ def _handle_turn_command_scoped(
             effects["state_written"] = preparation_state_written
     try:
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
+        if args.host == "oar":
+            from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
+
+            args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
             args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
         ):
@@ -211,7 +216,20 @@ def _handle_turn_command_scoped(
                         raise refusal
                 return prepared_todo
 
+        goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id)
         resume_instance = getattr(args, "resume_turn_instance_id", None)
+        cli_start_sha256 = None
+        cli_start_replay = None
+        if (args.turn_command == "run-once" and args.execute and args.turn_instance_id
+                and not args.resume_turn_key and resume_instance is None and native_host_runner is None):
+            from .turn_replay import read_cli_start_replay
+
+            cli_start_sha256, cli_start_replay = read_cli_start_replay(
+                args, runtime_root=runtime_root, goal_ref=goal_ref,
+            )
+            if cli_start_replay is not None:
+                args.resume_turn_key = cli_start_replay.turn_key
+                args.turn_instance_id = None
         if resume_instance is not None:
             from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
 
@@ -223,13 +241,29 @@ def _handle_turn_command_scoped(
             )
             if args.resume_turn_key is None:
                 raise ValueError("No confirmed journal for the original Turn instance; reconcile before retrying")
-        if getattr(args, "todo_id", None) is not None and (
+        if cli_start_replay is None and getattr(args, "todo_id", None) is not None and (
             getattr(args, "resume_turn_key", None)
             or any(getattr(args, key, None) for key in ("resume_goal_id", "resume_agent_id", "resume_todo_id"))
         ):
             raise ValueError("--todo-id selects fresh work and cannot retarget a resumed Turn or session")
+        if (
+            args.host == "codex-cli"
+            and getattr(args, "codex_controller_worker_preview", None) is not None
+            and not getattr(args, "resume_turn_key", None)
+        ):
+            # A fresh request with a known incompatible policy must stop
+            # before the start hooks, context freeze, or execution claim.
+            from ..capabilities.context_strategy import resolve_context_strategy_config
+            from .turn_host_request import require_codex_role_preview_context_strategy
+
+            require_codex_role_preview_context_strategy(resolve_context_strategy_config(
+                cli_mode=args.context_strategy_mode,
+                cli_json=args.context_strategy_json,
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+            ))
         delegated_context = None
-        if getattr(args, "delegation_context_json", None) is not None:
+        if cli_start_replay is None and getattr(args, "delegation_context_json", None) is not None:
             if getattr(args, "resume_turn_key", None):
                 raise ValueError("--delegation-context-json supplies fresh input; resume uses its original captured context")
             from ..control_plane.collaboration.delegation_context import delegated_turn_context
@@ -240,10 +274,6 @@ def _handle_turn_command_scoped(
                 turn_instance_id=args.turn_instance_id, workspace=Path(args.project),
                 preview=not getattr(args, "execute", False),
             )
-        goal_ref = capture_first_party_host_goal_ref(
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-        )
         goal_admission = FirstPartyHostGoalAdmission.for_plan(
             registry_path=registry_path,
             goal_id=args.goal_id,
@@ -280,6 +310,7 @@ def _handle_turn_command_scoped(
                 "--operation-source-route-json requires --codex-operation-tools for codex-cli or --dsh-operation-module for dsh"
             )
         decision: dict[str, Any] | None = None
+        recorded_execution_context = None
         # A resumed Turn already chose its transaction. New work and context
         # belong to the next Turn, not to recovery of this journal.
         if args.turn_command == "run-once" and args.resume_turn_key:
@@ -288,16 +319,16 @@ def _handle_turn_command_scoped(
                 raise ValueError(
                     "--resume-turn-key cannot be combined with --turn-instance-id"
                 )
-            if resume_requested:
+            if resume_requested and cli_start_replay is None:
                 raise ValueError(
                     "--resume-turn-key cannot be combined with host session identity flags"
                 )
-            payload = load_loopx_turn_plan_from_journal(
-                runtime_root,
-                goal_id=args.goal_id,
-                turn_key=args.resume_turn_key,
-                agent_id=args.agent_id,
+            payload, recorded_execution_context = load_loopx_turn_resume_source(
+                runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
+                agent_id=args.agent_id, prepare_execution=bool(args.execute),
             )
+            if cli_start_replay is not None:
+                cli_start_replay.require_plan(payload)
             goal_admission = FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
@@ -324,7 +355,7 @@ def _handle_turn_command_scoped(
             # Only an executing wake may sync inboxes or reserve a calendar window.
             turn_start_hook_dispatch = {}
             if args.turn_command == "run-once" and args.execute:
-                from ..capabilities.periodic_report.cadence_runtime import extend_cadence_turn_start_dispatch
+                from ..capabilities.periodic_report.runtime_hooks import extend_cadence_turn_start_dispatch
                 from ..control_plane.turn_driver.replan_successor_publication import (
                     reconcile_settled_replan_successors,
                 )
@@ -460,10 +491,23 @@ def _handle_turn_command_scoped(
                     and isinstance(progress, Mapping)
                     and progress.get("state") == "settled"
                 ):
-                    raise ValueError(
-                        "This Turn is already settled; use --resume-turn-instance-id "
-                        f"{exact_instance_id} to read its confirmed journal before new work"
+                    # Refuse before building a fresh execution plan. Keep the
+                    # canonical receipt recovery action and only advertise a
+                    # replay key after checking the original Todo/Goal binding.
+                    payload = build_turn_error_payload(
+                        payload, ValueError("This Turn is already settled; recover its original receipt before new work"),
+                        turn_command="run-once", prior_decision=decision,
                     )
+                    attach_bound_turn_recovery_locator(
+                        payload, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+                        turn_instance_id=exact_instance_id, goal_ref=goal_ref,
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(payload, output_format(args), _render_loopx_turn_execution_markdown)
+                    return 1
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             session_scope = resolve_turn_session_scope(
@@ -515,6 +559,16 @@ def _handle_turn_command_scoped(
                 resolved_binding = session_binding
                 if native_session_binding_resolver is not None:
                     resolved_binding = native_session_binding_resolver(decision)
+                if (args.host == "oar" and not resume_requested
+                        and not getattr(args, "resume_turn_key", None) and iter_ctx != "fresh"
+                        and decision.get("selected_todo")
+                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
+                    from ..control_plane.turn_driver.oar_turn_host import oar_turn_session_binding
+
+                    resolved_binding = oar_turn_session_binding(
+                        runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
+                        goal_admission=strict_goal_admission, read_only=args.turn_command == "plan",
+                    )
                 if (
                     (
                         inspect_codex_binding
@@ -563,6 +617,8 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
+                if cli_start_sha256 is not None:
+                    target_payload["cli_start_sha256"] = cli_start_sha256
                 if delegated_context is not None and (
                     getattr(args, "execute", False) or delegated_context.get("request_subject") is not None
                 ):
@@ -692,7 +748,9 @@ def _handle_turn_command_scoped(
                 native_host_runner=native_host_runner,
                 native_session_binding_resolver=native_session_binding_resolver,
                 native_completion_lease_resolver=native_completion_lease_resolver,
+                recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,
+                cli_start_replay=cli_start_replay,
             )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")

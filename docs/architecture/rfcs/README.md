@@ -225,13 +225,39 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Defines `VerifiedClose` (`KeepRaw -> FoldToReceipt -> EpochReset`), out-of-tree Oracle vs. Yardstick separation, and L0–L2 capability tiers. Opt-in Todo-unit folding shipped in [#9503](https://github.com/loopx-project/loopx/pull/9503). The first live slice connects one verified child return to the history working-set reader and covers original receipt readback, missing evidence, native recovery and exact C1 settlement replay. Default enablement, additional hosts and broader end-to-end qualification remain open.
 - [Recoverable History Working Sets and Context Policy Extensions v0](history-working-set-context-policy-v0.md)
   ([中文版](history-working-set-context-policy-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#8450](https://github.com/loopx-project/loopx/issues/8450).
-  - **Current boundary:** A bounded T02 continuation design informed by
-    billion-context. Reuses complete sources, shared TypeScript presentation
-    and exact delivery; first qualifies one real model-input consumer, then
-    source-bound historical views and optional provider extensions. Source
-    retention, original readback, actual adoption and complete-cost evidence
-    remain unqualified; no runtime, default or experiment change.
+  - **Delivery on `main`:** Opt-in (`default-off`) deterministic receipt-gated
+    slices landed on `main` — Stage-then-Swap `EpochReset` prefetch,
+    `Quiet-Turn`, and KV/operator telemetry ([#9213](https://github.com/loopx-project/loopx/pull/9213)),
+    Todo settlement semantic-unit folding on Codex CLI and DSH ([#9503](https://github.com/loopx-project/loopx/pull/9503))
+    consolidated into a single TypeScript owner (`semantic_unit_fold_core.ts`,
+    [#9947](https://github.com/loopx-project/loopx/pull/9947)), Agent-proposed
+    context strategy (`--context-strategy-mode auto`, zero extra LLM calls,
+    [#9864](https://github.com/loopx-project/loopx/pull/9864),
+    [#9963](https://github.com/loopx-project/loopx/pull/9963)), plus
+    source-digest proof, native Codex resume anti-phantom-savings guards,
+    offline token metering, and `KeepRaw` prefix determinism
+    ([#9672](https://github.com/loopx-project/loopx/pull/9672),
+    [#9676](https://github.com/loopx-project/loopx/pull/9676),
+    [#9711](https://github.com/loopx-project/loopx/pull/9711),
+    [#9714](https://github.com/loopx-project/loopx/pull/9714),
+    [#10066](https://github.com/loopx-project/loopx/pull/10066),
+    [#10140](https://github.com/loopx-project/loopx/pull/10140),
+    [#10210](https://github.com/loopx-project/loopx/pull/10210)). Design
+    discussion [#8450](https://github.com/loopx-project/loopx/issues/8450) is
+    closed; ongoing convergence and qualification are tracked under
+    [#9852](https://github.com/loopx-project/loopx/issues/9852) (P1-1 Track E)
+    and [#4391](https://github.com/loopx-project/loopx/issues/4391) (T02).
+  - **Current boundary:** All shipped slices remain strictly `default-off` with
+    no default behavior change. Production `VerifierScopeReceipt` fold-gate
+    wiring, end-to-end M1–M3 / EdgeBench full-cost qualification, and any
+    default promotion remain open. Asynchronous LLM summarization
+    (`HistorySummaryProvider`), external `HistoryViewPolicy` extension ports
+    (`extensions/manifest.py` remains `capability_action`-only), multi-level
+    recursive summaries (M4), and product UI switches are unimplemented and
+    deferred unless deterministic receipt-gated folding shows measured
+    bottlenecks on the converged OAR host foundation
+    ([#9854](https://github.com/loopx-project/loopx/pull/9854),
+    [#10260](https://github.com/loopx-project/loopx/issues/10260)).
 - [Sparse Working Memory at Context Compaction v0](sparse-compaction-working-memory-v0.md)
   ([中文版](sparse-compaction-working-memory-v0.zh-CN.md))
   - **Retired:** Kernel execution and Workbench activation removed after the
@@ -285,6 +311,21 @@ Paired diffs do not certify translation accuracy.
     governed commit policy/verifier, lease-impact handling and Stage 3+
     qualification remain unshipped. Manager handoff consumes these boundaries;
     it does not provide another amendment writer.
+- [Goal-Oriented Multi-Agent Peer Coordination v0](goal-oriented-multi-agent-coordination-v0.md)
+  ([中文版](goal-oriented-multi-agent-coordination-v0.zh-CN.md))
+  - **Delivery on `main`:** M0 read-only peer frontier and collaboration
+    opportunity projection (`peer_coordination.ts`) and M1 conditional
+    default-on `<=300 B` Turn-envelope digest (`peer_coordination_digest.ts`)
+    implemented; M2–M3 remain unshipped.
+  - **Current boundary:** Projects bounded `peer_frontiers` and deterministic
+    `collaboration_opportunities` (`shared_target_collision_risk`,
+    `peer_verification_needed`, `peer_unleased_lane_attention`,
+    `shared_domain_synergy`, all with `grants_authority: false`) onto
+    `shared_goal_alignment_v0`, and automatically injects cursor-deduplicated
+    `peer_coordination_digest` (`<=300 B` including field key; omitted at `0 B`
+    when single-agent, unchanged, or opted out) into `TurnEnvelope` on
+    `loopx quota should-run`. Cooldown-gated bilateral `manager-inbox`
+    handshakes (M2) and host-neutral live route observers (M3) remain open.
 - [Goal contract evolution and bounded working context v0](goal-contract-evolution-v0.md)
   ([中文版](goal-contract-evolution-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; existing objective revision and additive

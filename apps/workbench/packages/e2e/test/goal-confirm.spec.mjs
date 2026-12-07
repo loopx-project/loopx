@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { api, launchBrowser, openUi, repoRoot, startDaemon } from '../harness.mjs';
 
 test('a Goal from the composer is created at once: a directory the core refuses opens the dialog, where cancelling keeps the draft; a failed creation is said in place and the next send confirms the same proposal', async () => {
-  const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{
+  const daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{
     id: 'codex', adapter: 'codex', command: [process.execPath, join(repoRoot, 'daemon/test/fixtures/fake-codex.mjs')],
   }] }) });
   let browser, goals = 0;

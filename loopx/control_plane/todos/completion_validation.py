@@ -237,6 +237,30 @@ def _resolve_completion_validation_workspace(
     return candidate, None
 
 
+def completion_validation_workspace_status(
+    *,
+    registry_path: Path,
+    goal_id: str,
+    task_repository: str | None,
+    delivery_workspace: Mapping[str, Any] | None,
+    validation_workspace_path: Path | None = None,
+) -> str | None:
+    """Report why declared validation could not run here, without running it.
+
+    Returns the path-free receipt status the validation effect would record
+    for this workspace, or None when the workspace qualifies.
+    """
+    _, failure = _resolve_completion_validation_workspace(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        task_repository=task_repository,
+        delivery_workspace=delivery_workspace,
+        validation_workspace_path=validation_workspace_path,
+        label="todo completion validation",
+    )
+    return None if failure is None else str(failure["status"])
+
+
 def _materialized_todo_item(
     *, state_file: Path, todo_id: str, role: str | None
 ) -> dict[str, Any] | None:

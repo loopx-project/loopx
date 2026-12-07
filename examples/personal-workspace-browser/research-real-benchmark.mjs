@@ -3,7 +3,9 @@ import {readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
-import {readRealUsage} from "../../apps/presentation/dashboard/smoke/research-usage-real.ts";
+import {pathToFileURL} from "node:url";
+import {legacyDashboardPath} from "../legacy-dashboard-paths.mjs";
+const {readRealUsage} = await import(pathToFileURL(legacyDashboardPath(repoRoot, "smoke/research-usage-real.ts")).href);
 
 async function readNativeResults(page, history, capture, language) {
   const pack = capture.analysis_readbacks.original.response.pack;
@@ -122,7 +124,7 @@ async function readOriginalNativeSnapshot(page, history, capture, language) {
 async function readUnanalyzedNativeResults(browser, collectCoverage) {
   const coverageEntries = [];
   for (const name of ["portfolio", "ad"]) {
-    const path = resolve(repoRoot, `apps/presentation/dashboard/src/data/fixtures/edgebench-${name}-native-results.json`);
+    const path = legacyDashboardPath(repoRoot, `src/data/fixtures/edgebench-${name}-native-results.json`);
     const capture = JSON.parse(await readFile(path, "utf8"));
     const owner = await startHistoryOwner(path);
     let page;
@@ -147,7 +149,7 @@ async function readUnanalyzedNativeResults(browser, collectCoverage) {
 }
 
 async function readSavedGraphAnalysis(browser, collectCoverage) {
-  const path = resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/edgebench-graph-saved-analysis.json");
+  const path = legacyDashboardPath(repoRoot, "src/data/fixtures/edgebench-graph-saved-analysis.json");
   const capture = JSON.parse(await readFile(path, "utf8"));
   const saved = capture.analysis_readbacks.original.response.pack;
   const owner = await startHistoryOwner(path);
@@ -276,7 +278,7 @@ export const researchRealBenchmarkScenario = {
       ["ad", "edgebench-ad-20261023-history.json", 254],
       ["schema", "edgebench-schema-20261025-history.json", 92],
     ]) {
-      const path = resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures", fixture);
+      const path = legacyDashboardPath(repoRoot, "src/data/fixtures", fixture);
       const capture = JSON.parse(await readFile(path, "utf8"));
       const owner = await startHistoryOwner(path);
       let page;

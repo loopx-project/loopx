@@ -529,7 +529,11 @@ physical subdirectory must match the admitted Goal and Todo write scopes.
 Both roles use that directory. The Controller receives the complete C1 input;
 the Worker receives the scoped instruction and returns findings and relative
 artifact references. The existing project permission profile limits both roles
-and disables native MCP tools for the preview.
+and disables native MCP tools for the preview. An automatic context strategy
+from the CLI or Goal policy is incompatible with a new role preview. The CLI
+rejects that combination before the Turn's start hooks. Use
+`--context-strategy-mode off` for a role preview on a Goal with automatic
+strategy configured.
 
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
@@ -583,6 +587,8 @@ input with the same operation ID and content returns its original receipt.
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
+新的双角色预览与 CLI 或 Goal 配置的自动上下文策略互斥，CLI 在 Turn 启动钩子前拒绝。
+Goal 已配置自动策略时，可用 `--context-strategy-mode off` 启动双角色预览。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
 读回尝试序号与角色，省略会话 ID。执行者持有修改锁期间，查看命令可读最近一次原子提交的
 检查点。`--watch` 会在同一阶段内发出 `codex_role_preview.native_calls` 的变化，各角色仅
@@ -1373,15 +1379,16 @@ policy independently from the Todo and Goal lifecycle:
   normally replaces the binding for the selected scope, including on timeout.
   It implies no new Todo, successor, retry, progress or Goal.
 
-When an opt-in `EpochReset` supplies the fresh Codex exec context, the observed
-session remains a candidate until independent validation passes and the original
-Turn settles. A failed Turn keeps the previous binding. The final write compares
-that binding with the original snapshot. If a newer binding exists, it wins.
-`session_binding_updated` reports the result of this adoption when attempted.
+When a qualified `EpochReset` supplies fresh context for a Codex exec or an
+ordinary OAR-backed DSH Turn, the observed session remains a candidate until
+independent validation passes and the original Turn settles. A failed Turn keeps
+the previous binding. The final write compares that binding with the original
+snapshot. If a newer binding exists, it wins. `session_binding_updated` reports
+the result of an attempted adoption.
 
-显式启用的 `EpochReset` 为新的 Codex exec 会话提供上下文时，独立验收通过并完成
-原 Turn 结算后才采用候选会话。失败时保留原绑定。写入时对比原绑定快照，已有更新
-的绑定优先。`session_binding_updated` 回报实际尝试采用的结果。
+经核验的 `EpochReset` 为 Codex exec 或使用 OAR 的普通 DSH Turn 提供新会话上下文时，
+独立验收通过并完成原 Turn 结算后才采用候选会话。失败时保留原绑定。写入时对比原绑定
+快照，已有更新的绑定优先。`session_binding_updated` 回报采用尝试的结果。
 
 The Codex exec binding includes the exact Goal lifetime where available and a
 profile digest for agent scope: workspace, Codex home/settings, executable,
@@ -1455,11 +1462,22 @@ the unique journal for the original Goal, Agent and instance before entering
 that same path. Missing, unreadable or ambiguous history stops recovery before
 Host invocation. Use a fresh instance ID for a new admission.
 
+Resending an executing CLI command that includes the original Turn instance ID
+can return its recorded terminal result through the same recovery path. The
+dispatch receipt, original start arguments and journal settlement identity
+must agree. Contradictory terminal receipts stop recovery before a capability
+callback. Use explicit resume for older journals without start evidence or
+for an unfinished dispatched Turn.
+
 中文：显式 resume 先读原计划，不为恢复另建一次选任务、TurnEnvelope 或 Turn-start
 上下文、inbox 同步和 recall。原身份／Goal 生命周期、journal／Session 恢复、provider
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
+
+带原轮次 ID 的执行命令按原参数重发时，可沿同一恢复路径取回已终结结果。派发回执、
+原启动参数和 journal 结算身份必须一致。终态回执矛盾时在能力回调前停止。旧 journal
+缺少启动参数证据，或已派发轮次尚未终结时，使用显式 resume。
 
 When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
 from the CLI or benchmark worker overrides any Goal-level policy), the

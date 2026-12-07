@@ -3,6 +3,8 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { open, readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+
 import {
   settlementIdentityFromPlan,
   settlementIdentityPayload,
@@ -152,7 +154,7 @@ export function readDispatchJournalEvidence(
   runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
   goalRefValue: unknown,
 ): JournalEvidence | null {
-  const digest = /^sha256:([a-f0-9]{64})$/u.exec(turnKey)?.[1];
+  const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
       [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
   try {
@@ -243,7 +245,17 @@ export async function findTurnJournalByInstance(params: JsonObject): Promise<{ t
     agent_id: requireNonEmptyString(params.agent_id, "agent_id"),
     turn_instance_id: requireNonEmptyString(params.turn_instance_id, "turn_instance_id"),
   };
-  const evidence = await queryTurnJournal(params.runtime_root, address, null);
+  const runtimeRoot = requireNonEmptyString(params.runtime_root, "runtime_root");
+  const evidence = await queryTurnJournal(runtimeRoot, address, null);
+  if (evidence && params.receipt_todo_id !== undefined) {
+    // Keep the same uniqueness rule as --resume-turn-instance-id, then
+    // confirm the one surviving journal against the receipt's full binding.
+    const identity = decodeIdentity(settlementIdentityPayload({
+      ...address, todo_id: requireNonEmptyString(params.receipt_todo_id, "receipt_todo_id"),
+    }));
+    const original = readDispatchJournalEvidence(runtimeRoot, evidence.turn_key, identity, params.receipt_goal_ref);
+    return { turn_key: original?.turn_key ?? null };
+  }
   return { turn_key: evidence?.turn_key ?? null };
 }
 

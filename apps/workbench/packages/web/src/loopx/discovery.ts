@@ -1,6 +1,6 @@
 import { t } from '../i18n';
 
-export type LoopDiscoverySourceId = 'lark-calendar' | 'loochat-threads' | 'git-activity' | 'lark-messages';
+export type LoopDiscoverySourceId = 'lark-calendar' | 'loopx-threads' | 'git-activity' | 'lark-messages';
 export interface LoopDiscoveryStep {
   source: LoopDiscoverySourceId; state: 'pending' | 'running' | 'done' | 'skipped' | 'failed';
   /** How many candidates the source found, worded here rather than by the daemon. */

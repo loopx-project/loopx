@@ -475,6 +475,24 @@
 .steward-card-source {
   color: var(--muted);
 }
+.steward-card-provenance {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.steward-tray-cards-item {
+  padding: 8px 10px;
+}
+.steward-inline-cards.is-compact {
+  margin: 0;
+  gap: 8px;
+}
+.steward-inline-cards.is-compact .steward-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+}
 .steward-card-title {
   font-size: 13.5px;
   font-weight: 600;
@@ -560,6 +578,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  padding-right: 10px;
+}
+.steward-tray-with-action > .steward-tray-row {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+.steward-tray-with-action > .steward-tray-stop {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .steward-tray-stop {
   padding: 3px 8px;
@@ -1574,191 +1602,6 @@
   flex-wrap: wrap;
   gap: 6px;
 }
-
-/* Lighter frameless inline conversation task rows */
-.loop-inline-tasks {
-  max-width: var(--content-w, 780px);
-  margin: 12px auto 10px;
-  display: flex;
-  flex-direction: column;
-}
-.loop-inline-task-card {
-  position: relative;
-  display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
-  column-gap: 10px;
-  align-items: start;
-  width: 100%;
-  min-height: 54px;
-  padding: 11px 12px;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
-  transition: background-color 0.12s ease;
-}
-.loop-inline-task-card + .loop-inline-task-card {
-  margin-top: 3px;
-}
-.loop-inline-task-card:not(.is-waiting):not(.is-reviewing):not(.is-error)
-  + .loop-inline-task-card:not(.is-waiting):not(.is-reviewing):not(.is-error)::before {
-  content: '';
-  position: absolute;
-  top: -2px;
-  left: 36px;
-  right: 12px;
-  height: 1px;
-  background: var(--border);
-  pointer-events: none;
-}
-.loop-inline-task-card:hover {
-  background: var(--hover);
-}
-.loop-inline-task-card.is-waiting {
-  background: color-mix(in srgb, var(--loop-pill-mist-bg) 55%, var(--bg));
-}
-.loop-inline-task-card.is-waiting:hover {
-  background: color-mix(in srgb, var(--loop-pill-mist-bg) 80%, var(--bg));
-}
-.loop-inline-task-card.is-reviewing {
-  background: color-mix(in srgb, var(--loopx-blue) 6%, var(--bg));
-}
-.loop-inline-task-card.is-reviewing:hover {
-  background: color-mix(in srgb, var(--loopx-blue) 10%, var(--bg));
-}
-.loop-inline-task-card.is-error {
-  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
-}
-:root[data-theme='dark'] .loop-inline-task-card.is-reviewing {
-  background: color-mix(in srgb, var(--loopx-blue) 10%, var(--bg));
-}
-:root[data-theme='dark'] .loop-inline-task-card.is-error {
-  background: color-mix(in srgb, var(--danger) 11%, var(--bg));
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .loop-inline-task-card.is-reviewing {
-    background: color-mix(in srgb, var(--loopx-blue) 10%, var(--bg));
-  }
-  :root:not([data-theme='light']) .loop-inline-task-card.is-error {
-    background: color-mix(in srgb, var(--danger) 11%, var(--bg));
-  }
-}
-.loop-inline-task-dot-col {
-  padding-top: 6px;
-  display: flex;
-  justify-content: center;
-}
-.loop-inline-task-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--faint);
-  flex: none;
-}
-.loop-inline-task-dot.is-waiting { background: var(--loop-pill-mist-dot); }
-.loop-inline-task-dot.is-running { background: var(--positive); }
-.loop-inline-task-dot.is-reviewing { background: var(--loopx-blue); }
-.loop-inline-task-dot.is-done { background: var(--faint); }
-.loop-inline-task-dot.is-muted { background: var(--faint); }
-.loop-inline-task-body {
-  min-width: 0;
-  display: grid;
-  gap: 3px;
-}
-.loop-inline-task-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-.loop-inline-task-title {
-  font-size: 14px;
-  line-height: 1.35;
-  font-weight: 500;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.loop-inline-task-card.is-waiting .loop-inline-task-title,
-.loop-inline-task-card.is-reviewing .loop-inline-task-title {
-  font-weight: 600;
-}
-.loop-inline-task-src {
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--faint);
-  font-weight: 400;
-  white-space: nowrap;
-}
-.loop-inline-task-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  min-width: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--muted);
-}
-.loop-inline-task-meta time {
-  flex: none;
-  white-space: nowrap;
-  color: var(--faint);
-  font-size: 12px;
-}
-.loop-inline-task-status {
-  font-weight: 600;
-  flex: none;
-  white-space: nowrap;
-}
-.loop-inline-task-sup-note {
-  color: var(--loopx-blue);
-  font-weight: 500;
-  white-space: nowrap;
-  flex: none;
-}
-.loop-inline-task-card.is-waiting .loop-inline-task-sup-note {
-  color: var(--muted);
-  font-weight: 400;
-}
-.loop-inline-task-alert-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 999px;
-  background: var(--danger-bg);
-  color: var(--danger);
-  font-size: 10px;
-  font-weight: 700;
-  flex: none;
-}
-.loop-inline-task-status.is-waiting { color: var(--loop-pill-mist-fg); }
-.loop-inline-task-status.is-running { color: var(--positive); }
-.loop-inline-task-status.is-reviewing { color: var(--loopx-blue); }
-.loop-inline-task-status.is-error { color: var(--danger); }
-.loop-inline-task-status.is-done { color: var(--muted); font-weight: 500; }
-.loop-inline-task-status.is-muted { color: var(--muted); font-weight: 500; }
-.loop-inline-task-detail {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-}
-.loop-inline-task-arrow {
-  align-self: center;
-  flex: none;
-  color: var(--faint);
-  font-size: 14px;
-  line-height: 1;
-  padding-left: 4px;
-}
-.loop-inline-task-card.is-waiting .loop-inline-task-arrow { color: var(--loop-pill-mist-dot); }
-.loop-inline-task-card.is-reviewing .loop-inline-task-arrow { color: var(--loopx-blue); }
 
 .main-dock-tray-head-actions {
   display: inline-flex;

@@ -6,11 +6,11 @@ const found = (text: string) => findPathRefs(text).map(ref => [text.slice(ref.st
 
 test('the paths a message names: absolute, home, or relative with a folder and an extension, behind a `file:` label, with a line, in any script', () => {
   // The report that started this: three pictures, each behind a `file:` label, across soft line breaks.
-  const shot = '图标做好了：\nfile: /home/me/proj/icons.png file:\n/srv/me/site/favicon.svg file:\n/srv/me/loochat-icon.png\n拿去。';
+  const shot = '图标做好了：\nfile: /home/me/proj/icons.png file:\n/srv/me/site/favicon.svg file:\n/srv/me/loopx-icon.png\n拿去。';
   assert.deepEqual(found(shot), [
     ['file: /home/me/proj/icons.png', '/home/me/proj/icons.png', '/home/me/proj/icons.png', null],
     ['file:\n/srv/me/site/favicon.svg', '/srv/me/site/favicon.svg', '/srv/me/site/favicon.svg', null],
-    ['file:\n/srv/me/loochat-icon.png', '/srv/me/loochat-icon.png', '/srv/me/loochat-icon.png', null],
+    ['file:\n/srv/me/loopx-icon.png', '/srv/me/loopx-icon.png', '/srv/me/loopx-icon.png', null],
   ]);
   // The URL forms of the label; an address has its escapes read, and is shown as written.
   assert.deepEqual(found('file:///home/me/a%20b.png, file:/home/me/c.png，file:d/e.png'), [

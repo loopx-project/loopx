@@ -825,6 +825,18 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
     assert "signal_scope" not in snap
     assert snap["repository_snapshot"]["items"] == [{"number": 11}, {"number": 12}]
 
+    original_snapshot = snap_path.read_bytes()
+
+    def unreadable_inbox(*_args, **_kwargs):
+        raise OSError("fixture read failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("loopx.control_plane.collaboration.inbox.pending", unreadable_inbox)
+        with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
+            monitor._collect_signal_monitor(actor, {}, todo)
+        assert snap_path.read_bytes() == original_snapshot
+        assert todo_read_count == 0
+
     saved_scope = write_steward_monitor_scope(
         controller.coordination_runtime_root, "steward-agent-b2", "repo-prs",
         {"schema_version": "steward_signal_monitor_scope_v0"},

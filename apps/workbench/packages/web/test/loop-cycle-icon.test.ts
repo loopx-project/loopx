@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { createElement, Fragment } from 'react';
@@ -10,6 +11,7 @@ import { LoopInlineTaskCards } from '../src/components/LoopInlineTaskCards';
 import { LoopPatrolCard, MainConversationDock } from '../src/components/MainConversationDock';
 import {
   EMPTY_SCOPED_SUPERVISION_STATE,
+  executeLoopSupervision,
   useLoopMatterState,
   type LoopMatterState,
   type LoopSupervisionOutcome,
@@ -433,13 +435,16 @@ test('MainConversationDock inlineDecision supports multi-option list, dismiss me
   });
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-row' }).length, 4);
 
-  // Switching to "In progress" pill renders running subtasks, auto-supervision button, and collapsible done list.
+  // Switching to "In progress" pill renders running subtasks with unified metadata, auto-supervision button,
+  // collapsible done list, and zero dropdown dispatch forms in inlineDecision mode.
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'wb-pill-in-progress' }).props.onClick();
     await tick();
   });
   assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-progress-card' }));
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-task-row' }).length, 2);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-dispatch-btn' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
 
   await act(async () => {
     renderer.root.findByProps({ 'data-testid': 'wb-sup-toggle-btn' }).props.onClick();
@@ -455,7 +460,7 @@ test('MainConversationDock inlineDecision supports multi-option list, dismiss me
 
   renderer.unmount();
 
-  // Brand-new / completely idle loop hides the entire supervision dock cleanly.
+  // Brand-new / completely idle loop stays 100% clean (returns null; zero buttons, forms, or pills).
   const idleState: LoopMatterState = {
     ...makeState([]),
     classifiedTasks: [],
@@ -851,7 +856,7 @@ test('MainConversationDock surfaces approval-succeeded / supervision-failed part
   assert.match(alertText, /supervision failed/);
   assert.ok(renderer.root.findByProps({ 'data-testid': 'wb-sup-retry-supervision' }));
 
-  // Switching to idle Loop B must NOT show Loop A's partial failure card or any dock chrome.
+  // Switching to idle Loop B must render completely empty (zero partial failure, cards, pills, or forms).
   await act(async () => {
     renderer.update(createElement(Harness, { activeLoop: 'b' }));
     await tick();
@@ -1080,7 +1085,7 @@ test('MainConversationDock with real useLoopMatterState preserves standalone par
   const errorEl = renderer.root.findByProps({ 'data-testid': 'wb-sup-partial-error' });
   assert.equal(textOfNode(errorEl.children), '503 grant service unavailable');
 
-  // Switch to idle Loop B -> renders nothing.
+  // Switch to idle Loop B -> renders completely empty (zero leak from Loop A and zero empty-loop forms).
   await act(async () => {
     renderer.update(createElement(RealHookHarness, { active: 'b' }));
     await tick();
@@ -1287,4 +1292,344 @@ test('MainConversationDock supports dismissing partial failure, auto-clearing af
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-partial-failure' }).length, 0);
 
   renderer.unmount();
+});
+
+test('executeLoopSupervision persists loop pause on revoke and resumes on supervise via stewardSetLoopSupervision', async () => {
+  const loopPolicyCalls: Array<{ goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string }> = [];
+  const api = {
+    stewardSupervisionStatus: async () => ({
+      enabled: true,
+      intervalMs: 30_000,
+      maxTransientRetries: 4,
+      maxReviewReworkRounds: 2,
+      noProgressThreshold: 5,
+      activeGrants: [],
+      activeAlerts: [],
+      pendingQuestions: [],
+      escalatedReviews: [],
+      scheduledRetries: [],
+      recentEvents: [],
+    }),
+    stewardSurface: async () => ({
+      generatedAt: '2026-12-06T00:00:00Z',
+      supervisionEnabled: true,
+      counts: { needsYou: 0, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+      inlineCards: [],
+      inProgress: [],
+      stewardReviewing: [],
+      concerns: [],
+      followups: [],
+    }),
+    stewardTasks: async () => ({ tasks: [] }),
+    stewardSupervisionGrants: async () => ({ grants: [] }),
+    stewardSetLoopSupervision: async (body: { goalId?: string; parentThreadId?: string; enabled: boolean; reason?: string }) => {
+      loopPolicyCalls.push(body);
+      return { scopeKey: `goal:${body.goalId}`, enabled: body.enabled, pausedReason: body.enabled ? null : (body.reason ?? 'paused'), updatedAt: '2026-12-06T00:00:00Z' };
+    },
+  } as unknown as Api;
+
+  await executeLoopSupervision({ api, goalId: 'goal-1', parentThreadId: 'th-1', mode: 'revoke', source: 'top_bar' });
+  await executeLoopSupervision({ api, goalId: 'goal-1', parentThreadId: 'th-1', mode: 'supervise', source: 'top_bar' });
+  assert.deepEqual(loopPolicyCalls, [
+    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: false, reason: 'owner_revoked_in_loop' },
+    { goalId: 'goal-1', parentThreadId: 'th-1', enabled: true },
+  ]);
+});
+
+test('file links and markdown links use light and dark brand-blue highlight tokens', () => {
+  const styles = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const surface = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.markdown a\s*\{[^}]*color:\s*var\(--wb-link/);
+  assert.match(styles, /\.markdown a:hover\s*\{[^}]*color:\s*var\(--wb-link-hover/);
+  assert.match(styles, /\.markdown a\.file-link code\s*\{[^}]*color:\s*inherit/);
+  assert.match(styles, /\.bubble a\.file-link\s*\{[^}]*color:\s*var\(--wb-link/);
+  assert.match(styles, /\.bubble a\.file-link:hover\s*\{[^}]*color:\s*var\(--wb-link-hover/);
+  assert.match(surface, /--wb-link:\s*#2563eb;/);
+  assert.match(surface, /--wb-link:\s*#6ea8fe;/);
+});
+
+test('LoopInlineTaskCards renders flat dispatched cards, folds past 3 items, hides when dock panel is open, and opens child threads directly', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const openedThreads: string[] = [];
+  let openedApprovals = 0;
+
+  const agents: AgentInfo[] = [
+    { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
+    { id: 'claude', label: 'Claude Code', icon: 'M12 2l9 18H3z', available: true } as AgentInfo,
+  ];
+
+  const makeClassified = (
+    id: string,
+    title: string,
+    opts: {
+      agent?: string;
+      threadId?: string | null;
+      readonly?: boolean;
+      permissionMode?: 'read_only' | 'auto_edit' | 'ask' | 'full_access';
+      cwd?: string;
+      objective?: string;
+      resultSummary?: string | null;
+      stateKey?: 'running' | 'waiting' | 'completed';
+      tone?: 'running' | 'waiting' | 'done';
+      supervised?: boolean;
+    } = {},
+  ) => ({
+    task: {
+      id,
+      title,
+      objective: opts.objective ?? title,
+      readonly: opts.readonly ?? false,
+      permissionMode: opts.permissionMode ?? (opts.readonly ? 'read_only' : 'auto_edit'),
+      agent: opts.agent ?? 'codex',
+      sourceCwd: opts.cwd ?? '/work/demo-repo',
+      resolvedCwd: opts.readonly ? (opts.cwd ?? '/work/demo-repo') : '/tmp/worktrees/steward-wt-9f2a',
+      threadId: opts.threadId === undefined ? `child-${id}` : opts.threadId,
+      status: opts.stateKey === 'completed' ? 'completed' : opts.stateKey === 'waiting' ? 'awaiting_approval' : 'running',
+      resultSummary: opts.resultSummary ?? null,
+      errorMessage: null,
+    } as never,
+    stateKey: opts.stateKey ?? ('running' as const),
+    bucket: opts.stateKey === 'completed' ? ('done' as const) : opts.stateKey === 'waiting' ? ('needs_you' as const) : ('in_progress' as const),
+    tone: opts.tone ?? ('running' as const),
+    isWaiting: opts.stateKey === 'waiting',
+    isReviewing: false,
+    activeGrant: opts.supervised ? ({ taskId: id, revokedAt: null } as never) : null,
+    supervisable: opts.stateKey !== 'completed',
+  });
+
+  const tasks = [
+    makeClassified('t1', 'Fix retry race', {
+      agent: 'codex',
+      permissionMode: 'auto_edit',
+      cwd: '/work/payment-service',
+      objective: 'Audit websocket reconnect backoff and add regression coverage',
+      supervised: true,
+    }),
+    makeClassified('t2', 'Inspect error logs', {
+      agent: 'claude',
+      readonly: true,
+      permissionMode: 'read_only',
+      cwd: '/work/edge-gateway',
+      objective: 'Inspect error logs',
+      supervised: false,
+    }),
+    makeClassified('t3', 'Approve schema plan', {
+      agent: 'codex',
+      threadId: null,
+      stateKey: 'waiting',
+      tone: 'waiting',
+      resultSummary: 'Awaiting owner approval for migration step',
+    }),
+    makeClassified('t4', 'Benchmark query index', {
+      agent: 'claude',
+      stateKey: 'completed',
+      tone: 'done',
+      resultSummary: 'P99 dropped from 420ms to 38ms',
+    }),
+    makeClassified('t5', 'Clean stale fixtures', {
+      agent: 'codex',
+      stateKey: 'completed',
+      tone: 'done',
+    }),
+  ];
+
+  // Hidden when the anchored bottom "In progress" panel is open -> renders nothing (no duplication).
+  assert.equal(
+    renderToStaticMarkup(
+      createElement(LoopInlineTaskCards, {
+        tasks,
+        agents,
+        hidden: true,
+        onOpenThread: () => undefined,
+        onOpenApprovals: () => undefined,
+      }),
+    ),
+    '',
+  );
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(LoopInlineTaskCards, {
+        tasks,
+        agents,
+        onOpenThread: (tid) => openedThreads.push(tid),
+        onOpenApprovals: () => { openedApprovals += 1; },
+      }),
+    );
+    await tick();
+  });
+
+  // Defaults to 3 visible cards with collapse toggle showing remaining count (2).
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' }).length, 3);
+  const toggle = renderer.root.findByProps({ 'data-testid': 'loop-inline-tasks-toggle' });
+  assert.equal(toggle.props['aria-expanded'], false);
+  assert.match(textOfNode(toggle.children), /2/);
+
+  // Card 1 renders agent label + SVG mark, permission semantics, workspace basename, supervised badge, and distinct summary.
+  const firstCard = renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' })[0]!;
+  const firstText = textOfNode(firstCard.children);
+  assert.match(firstText, /Fix retry race/);
+  assert.match(firstText, /Codex/);
+  assert.match(firstText, /payment-service/);
+  assert.doesNotMatch(firstText, /steward-wt-9f2a/);
+  assert.match(firstText, /Audit websocket reconnect backoff/);
+  assert.equal(firstCard.findAllByProps({ 'data-testid': 'loop-inline-task-supervised' }).length, 1);
+  assert.ok(firstCard.findAllByType('svg').length >= 2, 'renders agent mark and check icon');
+
+  // Card 2 has objective === title and no resultSummary, so detail line is omitted to avoid redundant height.
+  const secondCard = renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' })[1]!;
+  assert.equal(secondCard.findAllByProps({ className: 'loop-inline-task-detail' }).length, 0);
+  assert.match(textOfNode(secondCard.children), /Claude Code/);
+  assert.match(textOfNode(secondCard.children), /edge-gateway/);
+
+  // Clicking a card with threadId jumps directly to the child thread; without threadId opens approvals.
+  firstCard.props.onClick();
+  const thirdCard = renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' })[2]!;
+  thirdCard.props.onClick();
+  assert.deepEqual(openedThreads, ['child-t1']);
+  assert.equal(openedApprovals, 1);
+
+  // Expanding reveals all 5 cards; collapsing folds back to 3.
+  await act(async () => {
+    toggle.props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' }).length, 5);
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-inline-tasks-toggle' }).props['aria-expanded'], true);
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'loop-inline-tasks-toggle' }).props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' }).length, 3);
+
+  // Excluding tasks already displayed in an open bottom approvals panel prevents duplication.
+  await act(async () => {
+    renderer.update(
+      createElement(LoopInlineTaskCards, {
+        tasks: tasks.slice(0, 3),
+        agents,
+        excludeTaskIds: new Set(['t3']),
+        excludeThreadIds: new Set(['child-t2']),
+        onOpenThread: (tid) => openedThreads.push(tid),
+        onOpenApprovals: () => { openedApprovals += 1; },
+      }),
+    );
+    await tick();
+  });
+  const remaining = renderer.root.findAllByProps({ 'data-testid': 'loop-inline-task-card' });
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0]!.props['data-task-id'], 't1');
+  renderer.unmount();
+});
+
+test('MainConversationDock reports active inline panel changes and App wires timeline overlays instead of bottom-sticky cards', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const reportedPanels: Array<'approvals' | 'in_progress' | 'unseen_done' | 'done' | null> = [];
+  const agents: AgentInfo[] = [
+    { id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z', available: true } as AgentInfo,
+  ];
+  const thread = {
+    id: 'main-panel-sync',
+    title: 'Sync Loop',
+    agent: 'claude',
+    cwd: '/work/sync-repo',
+    cwdReal: '/work/sync-repo',
+    status: 'idle',
+    queued: [],
+    createdAt: '2026-12-06T00:00:00Z',
+    updatedAt: '2026-12-06T00:00:00Z',
+  } as unknown as Thread;
+
+  const sharedState: LoopMatterState = {
+    scopeKey: 'main-panel-sync:goal-sync',
+    surface: null,
+    tasks: [],
+    supervisionStatus: null,
+    globalSupervisionEnabled: true,
+    approvalCards: [],
+    approvalThreadIds: new Set(),
+    classifiedTasks: [
+      {
+        task: {
+          id: 't-sync-1',
+          title: 'Run backend verification',
+          objective: 'Run full daemon suite',
+          agent: 'codex',
+          readonly: false,
+          permissionMode: 'auto_edit',
+          resolvedCwd: '/work/sync-repo',
+          sourceCwd: '/work/sync-repo',
+          status: 'running',
+          threadId: 'ch-sync-1',
+        } as never,
+        bucket: 'in_progress',
+        stateKey: 'running',
+        tone: 'running',
+        isWaiting: false,
+        isReviewing: false,
+        activeGrant: { taskId: 't-sync-1', revokedAt: null } as never,
+        supervisable: true,
+      },
+    ],
+    activeGrantsByTaskId: new Map([['t-sync-1', { taskId: 't-sync-1', revokedAt: null } as never]]),
+    hasAnyLoopGrant: true,
+    standingIntent: null,
+    eligibleTaskCount: 1,
+    loopRecentEvents: [],
+    supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
+    setSupervisionPanelOpen: () => undefined,
+    runSupervision: async () => null,
+    reloadNow: () => undefined,
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      createElement(MainConversationDock, {
+        api: {} as Api,
+        token: 'tok',
+        thread,
+        goalId: 'goal-sync',
+        agents,
+        threads: [thread],
+        goal: undefined,
+        attention: undefined,
+        refreshTick: 0,
+        sharedState,
+        inlineDecision: true,
+        onActivePanelChange: (panel) => reportedPanels.push(panel),
+        onOpenThread: () => undefined,
+        onChanged: () => undefined,
+      }),
+    );
+    await tick();
+  });
+
+  assert.equal(reportedPanels.at(-1), null);
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-pill-in-progress' }).props.onClick();
+    await tick();
+  });
+  assert.equal(reportedPanels.at(-1), 'in_progress');
+  const progressRow = renderer.root.findByProps({ 'data-testid': 'wb-sup-task-row' });
+  const rowText = textOfNode(progressRow.children);
+  assert.match(rowText, /Codex/);
+  assert.match(rowText, /sync-repo/);
+  assert.equal(progressRow.findAllByProps({ 'data-testid': 'wb-sup-task-supervised' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'wb-sup-dispatch-btn' }).length, 0);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'main-dock-dispatch-form' }).length, 0);
+
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'wb-sup-close' }).props.onClick();
+    await tick();
+  });
+  assert.equal(reportedPanels.at(-1), null);
+  renderer.unmount();
+
+  const appSrc = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(appSrc, /<LoopInlineTaskCards\b/);
+  assert.doesNotMatch(appSrc, /<LoopPatrolCard\b/);
+  assert.match(appSrc, /loopOverlays=\{/);
 });

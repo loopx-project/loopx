@@ -90,6 +90,7 @@ def test_unavailable_callback_retains_confirmation_then_starts_original_once(ser
         if lane != "live":
             record = json.loads(holder.read_text())
             record["host"] = "different-fixture-host"
+            record["machine_id"] = "different-fixture-machine-id"
             holder.write_text(json.dumps(record) if lane == "foreign_host" else "{unreadable")
         retained = holder.read_bytes()
         for _ in range(2):

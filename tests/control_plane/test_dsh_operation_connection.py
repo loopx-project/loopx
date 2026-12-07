@@ -13,7 +13,7 @@ from loopx.control_plane.turn_driver.codex_sessions import (
     _store_codex_cli_session,
     load_codex_cli_session,
 )
-from loopx.control_plane.turn_driver.dsh_operation_connection import (
+from loopx.hosts.dsh.operation_connection import (
     DshOperationConnection,
 )
 

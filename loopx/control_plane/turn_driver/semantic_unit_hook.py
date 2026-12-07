@@ -119,7 +119,7 @@ def _run_semantic_unit_obs_command(
     obs["truncated"] = run_result["truncated"]
     obs["output"] = run_result.get("prefetched_output", "")
     obs["latency_ms"] = run_result["latency_ms"]
-    return obs, True
+    return obs, run_result.get("executed") is not False
 
 
 def _format_semantic_unit_hook_output(
@@ -131,8 +131,8 @@ def _format_semantic_unit_hook_output(
     if receipt.get("operator") == "FoldToReceipt" and isinstance(receipt.get("replacement_text"), str):
         additional_context = str(receipt["replacement_text"])
     else:
-        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False)
-        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False)
+        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
+        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         reason_note = str(
             receipt.get("error_observation") or "Semantic-unit fold kept raw context intact (KeepRaw)."
         )

@@ -21,7 +21,7 @@ import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
 import {
   PREVIEW_COOKIE,
-  LEGACY_PREVIEW_COOKIE,
+  LEGACY_PREVIEW_COOKIES,
   REPORT_PREVIEW_CSP,
   checkGrant,
   cookieValue,
@@ -320,6 +320,8 @@ function serveDownload(
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const pets = deps.pets ?? new PetService();
+  const withCurrentRoots = <T>(operation: () => Promise<T>) =>
+    manager.dirs ? manager.dirs.withCurrentRoots(operation) : operation();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -382,6 +384,45 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, { revoked });
     }
 
+
+    // Local agent discovery uses the daemon registry and needs no Core workspace snapshot.
+    // GET /api/agents
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
+
+    // GET /api/agents/supported: all agent types supported by the hub
+    if (method === 'GET' && path === '/api/agents/supported') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, registry.supported());
+    }
+
+    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
+    if (method === 'GET' && path === '/api/agents/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discover());
+    }
+
+    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
+    if (method === 'GET' && path === '/api/agents/accounts/discover') {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      return sendJson(res, 200, await registry.discoverAccounts());
+    }
+
+    const route = () => dispatch(req, res, url, bearer, signedReportPreviewRoute);
+    // Signed previews validate their own scope before touching files or Core.
+    // Downloads acquire current project roots at the point their signature has been checked.
+    const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
+    if (signedFileRoute || signedReportPreviewRoute || download ||
+        ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
+    return withCurrentRoots(route);
+  };
+
+  const dispatch = async (req: IncomingMessage, res: ServerResponse, url: URL, bearer: string | undefined,
+    signedReportPreviewRoute: boolean): Promise<void> => {
+    const path = url.pathname;
+    const method = req.method ?? 'GET';
 
     // Local, read-only discovery works even when LoopX Core is unavailable.
     if (path === '/api/loopx/discover' || path === '/api/loopx/discover/dismiss') {
@@ -450,7 +491,8 @@ export function createHttpServer(deps: HttpDeps): Server {
       checkGrant(
         token,
         reportPreviewScope(goalId, todoId),
-        cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE),
+        cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+          ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
       );
       const targetCore = deps.coreUrl ?? deps.loopx?.coreEndpoint ?? coreUrl();
       let payload: unknown;
@@ -509,6 +551,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
       if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));
       if (method === 'PATCH') return sendJson(res, 200, await manager.patchDraftModelPreference(await readJson(req)));
+    }
+    if (path === '/api/dispatch-presets') {
+      if (method === 'GET') return sendJson(res, 200, manager.dispatchPresets());
+      if (method === 'PUT') return sendJson(res, 200, manager.saveDispatchPresets(await readJson(req)));
+      if (method === 'PATCH') return sendJson(res, 200, manager.patchDispatchPresets(await readJson(req)));
     }
     if (path === '/api/personal/plan' && method === 'GET') return sendJson(res, 200, await manager.personal.plan.get(url.searchParams.get('range') ?? 'day'));
     // POST /api/personal/agent: switch her agent in place; a conversation under way is handed over.
@@ -692,7 +739,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       // Separate browser ownership from the shared Hub bearer. Never accept it from a URL or body.
       // Pages loaded before the rename to LoopX still send the old header.
-      const ownerId = req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
+      const ownerId = req.headers['x-loopx-voice-owner'] ?? req.headers['x-loochat-voice-owner'] ?? req.headers['x-rah-voice-owner'];
       if (typeof ownerId !== 'string' || !/^[a-zA-Z0-9_-]{20,128}$/.test(ownerId)) {
         throw new HttpError(400, 'voice_owner_required');
       }
@@ -757,30 +804,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'diagnostics' && !parts[4]) {
       return sendJson(res, 200, await manager.agentDiagnostic(parts[2], url.searchParams.get('refresh') === '1'));
-    }
-
-    // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') {
-      res.setHeader('Cache-Control', 'no-store');
-      return sendJson(res, 200, await manager.listAgents());
-    }
-
-    // GET /api/agents/supported: all agent types supported by the hub
-    if (method === 'GET' && path === '/api/agents/supported') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, registry.supported());
-    }
-
-    // GET /api/agents/discover: CLIs on PATH that look like another copy of a known agent
-    if (method === 'GET' && path === '/api/agents/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discover());
-    }
-
-    // GET /api/agents/accounts/discover: signed-in accounts of multi-account agents, ready to link
-    if (method === 'GET' && path === '/api/agents/accounts/discover') {
-      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
-      return sendJson(res, 200, await registry.discoverAccounts());
     }
 
     // POST /api/agents: add an instance (another CLI, another account)
@@ -902,10 +925,18 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await manager.listModels(parts[2], url.searchParams.get('refresh') === '1'));
     }
 
+    const optionalInventoryCwd = (): string | undefined => {
+      const raw = url.searchParams.get('cwd');
+      if (!raw) return undefined;
+      const dir = resolve(raw);
+      if (!isWithinWorkdirs(dir, manager.dirs.all())) throw new HttpError(400, 'cwd is not in the allowed workdirs');
+      return dir;
+    };
+
     // Skills: what each agent instance has, where it came from, and how a copy moves between
     // agents and machines. The page drives cross-machine sync itself, through these same routes.
     if (parts[1] === 'skills' && !parts[2]) {
-      if (method === 'GET') return sendJson(res, 200, manager.skills.listing());
+      if (method === 'GET') return sendJson(res, 200, await manager.skills.listing(optionalInventoryCwd()));
       if (method === 'DELETE') {
         manager.skills.remove(url.searchParams.get('name') ?? '', url.searchParams.get('path'));
         res.writeHead(204).end();
@@ -914,7 +945,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
     // GET /api/skills/detail?name=&path=: one skill and its SKILL.md, for the page to read
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'detail' && !parts[3]) {
-      return sendJson(res, 200, manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path')));
+      return sendJson(res, 200, await manager.skills.detail(url.searchParams.get('name') ?? '', url.searchParams.get('path'), optionalInventoryCwd()));
     }
     // GET /api/skills/export?name=&path=: a skill packed to carry to another machine
     if (method === 'GET' && parts[1] === 'skills' && parts[2] === 'export' && !parts[3]) {
@@ -928,7 +959,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     // MCP: what each agent instance's own config says, plus the one-entry writes the page asks
     // for. Cross-machine installs are driven by the page, machine by machine, like skill sync.
     // GET /api/mcp: this machine's scan
-    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, manager.mcp.listing());
+    if (method === 'GET' && parts[1] === 'mcp' && !parts[2]) return sendJson(res, 200, await manager.mcp.listing(optionalInventoryCwd()));
     // DELETE /api/mcp?agent=&name=: take one server out of one instance's config
     if (method === 'DELETE' && parts[1] === 'mcp' && !parts[2]) {
       await manager.mcp.remove(url.searchParams.get('agent') ?? '', url.searchParams.get('name') ?? '');
@@ -1143,7 +1174,22 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
       if (stewardPlanMatch[2] === 'approve') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.approvePlan(planId));
+        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+        const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
+        const rememberScope = body.rememberScope !== undefined
+          ? (body.rememberScope as 'none' | 'thread' | 'global')
+          : undefined;
+        const rememberPresetId = typeof body.rememberPresetId === 'string' ? body.rememberPresetId : undefined;
+        const rememberPresetName = typeof body.rememberPresetName === 'string' ? body.rememberPresetName : undefined;
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            rememberScope,
+            rememberPresetId,
+            rememberPresetName,
+          }),
+        );
       }
       const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
       return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
@@ -1167,7 +1213,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         permissionMode: typeof body.permissionMode === 'string' ? body.permissionMode : undefined,
         workspace: body.workspace,
         ownerStep: body.ownerStep ?? null,
-        requireApproval: body.requireApproval === true,
+        requireApproval: typeof body.requireApproval === 'boolean' ? body.requireApproval : undefined,
         targetKind: body.targetKind,
         targetId: typeof body.targetId === 'string' ? body.targetId : undefined,
         expectedLastTurnId: body.expectedLastTurnId,
@@ -1316,6 +1362,22 @@ export function createHttpServer(deps: HttpDeps): Server {
         deps.stewardLedger.supervision.grantTaskSupervision(taskId, {
           actions: Array.isArray(body.actions) ? body.actions : undefined,
           scopeCwd: typeof body.scopeCwd === 'string' ? body.scopeCwd : undefined,
+        }),
+      );
+    }
+
+    if (method === 'POST' && path === '/api/steward/supervision/loop') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const body = await readJson(req);
+      if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'invalid_loop_supervision_enabled');
+      return sendJson(
+        res,
+        200,
+        deps.stewardLedger.supervision.setLoopAutoSupervision({
+          goalId: typeof body.goalId === 'string' ? body.goalId : null,
+          parentThreadId: typeof body.parentThreadId === 'string' ? body.parentThreadId : null,
+          enabled: body.enabled,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
         }),
       );
     }
@@ -1745,6 +1807,9 @@ export function createHttpServer(deps: HttpDeps): Server {
           return sendJson(res, 200, await collaboration.enable(threadId, body));
         }
       }
+      if (method === 'GET' && sub === 'oar-status' && parts.length === 4) {
+        return sendJson(res, 200, { ok: true, thread_id: threadId, observation: await manager.threadOarStatus(threadId) });
+      }
       if (method === 'GET' && !sub) return sendJson(res, 200, manager.threadView(threadId));
 
       if (method === 'DELETE' && !sub) {
@@ -1990,7 +2055,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (!tokenMatches(bearer, token)) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
-        const file = manager.getThreadDownload(threadId, path);
+        const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path));
         serveDownload(req, res, file, url.searchParams.get('dl') === '1');
         return;
       }
@@ -2087,7 +2152,12 @@ export function createHttpServer(deps: HttpDeps): Server {
             }
           })
           .join('/');
-        checkGrant(token, threadId, cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE));
+        checkGrant(
+          token,
+          threadId,
+          cookieValue(req.headers.cookie, PREVIEW_COOKIE)
+            ?? LEGACY_PREVIEW_COOKIES.map((name) => cookieValue(req.headers.cookie, name)).find(Boolean),
+        );
         const { real } = manager.threadFile(threadId, rel);
         const file = readPreviewFile(real);
         let body = file.body;

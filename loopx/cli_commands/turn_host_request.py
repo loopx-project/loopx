@@ -84,6 +84,7 @@ def prepare_turn_host_request(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
     validator_builder: Callable[..., Callable[..., Mapping[str, Any]]],
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> tuple[Path, list[str] | None, Callable[..., Mapping[str, Any]] | None, dict[str, Any]]:
     planned_host = (
         cast(dict[str, Any], payload.get("host")) if isinstance(payload.get("host"), dict) else {}
@@ -97,7 +98,8 @@ def prepare_turn_host_request(
     )
     from ..control_plane.turn_driver.driver import read_turn_execution_context
 
-    return project, raw_argv, task_validator, read_turn_execution_context(payload)
+    context = recorded_execution_context if recorded_execution_context is not None else read_turn_execution_context(payload)
+    return project, raw_argv, task_validator, context
 
 
 def bind_codex_role_preview(
@@ -197,6 +199,11 @@ def bind_codex_role_preview(
         **({"operator_input_root": runtime_root} if operator_input else {}), **options}
 
 
+def require_codex_role_preview_context_strategy(strategy: Mapping[str, object]) -> None:
+    if strategy.get("mode") != "off":
+        raise ValueError("Codex role preview cannot adopt an automatic context strategy")
+
+
 def build_codex_role_host_runner(
     options: dict[str, Any], admission: FirstPartyHostGoalAdmission, *, runtime_root: Path,
 ) -> JournaledRoleHostRunner:
@@ -282,12 +289,28 @@ def build_codex_cli_host_runner(
             )
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
-        callbacks = {
+        optional_options = {
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,
         }
-        if any(callback is not None for callback in callbacks.values()):
+        strategy = request.get("context_strategy_contract") or {}
+        handoff = strategy.get("handoff_receipt") or {}
+        if handoff.get("adopted_operator") == "EpochReset":
+            from ..capabilities.context_strategy import read_context_strategy_state
+            from ..control_plane.turn_driver.driver import turn_host_lineage
+
+            lineage = turn_host_lineage(request)
+            session = request.get("session") or {}
+            policy = session.get("context_policy") or {}
+            if policy.get("mode") == "fresh":
+                state = read_context_strategy_state(
+                    runtime_root, **lineage, session_scope=str(policy.get("binding_scope") or "todo"),
+                )
+                backup = state.get("prior_session_binding_backup") or {}
+                if backup and backup.get("candidate_turn_key") == request.get("turn_key"):
+                    optional_options["epoch_binding_backup"] = backup
+        if any(option is not None for option in optional_options.values()):
             import inspect
 
             try:
@@ -296,9 +319,9 @@ def build_codex_cli_host_runner(
             except (TypeError, ValueError):
                 parameters = {"finalize_request": None}
                 accepts_keywords = False
-            for name, callback in callbacks.items():
-                if callback is not None and (name in parameters or accepts_keywords):
-                    options[name] = callback
+            for name, option in optional_options.items():
+                if option is not None and (name in parameters or accepts_keywords):
+                    options[name] = option
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
     return run_built_in_host if operation_tools else LaunchFinalizingHostRunner(run_built_in_host)

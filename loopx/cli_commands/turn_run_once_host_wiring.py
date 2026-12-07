@@ -26,9 +26,11 @@ from .turn_cadence import uses_effect_bound_start_identity
 from .turn_host_request import (
     build_codex_cli_host_runner,
     build_codex_role_host_runner,
+    require_codex_role_preview_context_strategy,
 )
 from .turn_post_writeback import drain_committed_turn_post_writeback_hooks
 from .turn_rendering import (
+    attach_bound_turn_recovery_locator,
     attach_failed_turn_journal_observation,
     build_turn_error_payload,
     read_turn_journal_readback,
@@ -98,8 +100,8 @@ def resolve_turn_host_execution_binding(
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
-            if role_preview["digest"] is not None and strategy_config.get("mode") != "off":
-                raise ValueError("Codex role preview cannot adopt an automatic context strategy")
+            if role_preview["digest"] is not None:
+                require_codex_role_preview_context_strategy(strategy_config)
             preview_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref, agent_id=args.agent_id,
             )).with_launch_decision(current_launch_decision)
@@ -163,6 +165,32 @@ def resolve_turn_host_execution_binding(
                 ))
 
             session_binding_resolver = resolve_dsh_session
+    elif args.host == "oar":
+        from ..control_plane.turn_driver.oar_turn_host import (
+            build_oar_turn_host_runner,
+            oar_turn_session_file,
+        )
+
+        host_runner = build_oar_turn_host_runner(
+            args,
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            project=project,
+            goal_ref=goal_ref,
+            goal_admission=goal_admission,
+            current_launch_decision=current_launch_decision,
+        )
+
+        def resolve_oar_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            return cast(dict[str, str] | None, run_once_module.codex_cli_session_binding(
+                runtime_root, goal_admission=goal_admission, host="oar",
+                session_file=oar_turn_session_file(args.oar_runtime),
+                include_native_session_digest=True,
+                **({"work_contract": payload["work_contract"]} if "work_contract" in payload
+                   else {"turn_envelope": envelope}),
+            ))
+
+        session_binding_resolver = resolve_oar_session
 
     return host_runner, session_binding_resolver, dispatch_operation
 
@@ -502,6 +530,10 @@ def build_turn_run_once_exception_payload(
         turn_command="run-once",
         execution_started=execution_started,
         journal_readback=journal_readback,
+    )
+    attach_bound_turn_recovery_locator(
+        err_payload, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+        turn_instance_id=getattr(args, "turn_instance_id", None), goal_ref=payload.get("goal_ref"),
     )
     if "staged_replan_successor" in writeback_abort_metadata:
         err_payload["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]

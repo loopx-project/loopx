@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 from email.parser import HeaderParser
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -614,6 +615,11 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _GITHUB_PR_LIST_PAGE_SIZE = 50
+_GITHUB_OPEN_PRS_PAGE_SIZES = (50, 25, 15, 10)
+_TRANSIENT_GITHUB_GATEWAY_RE = re.compile(
+    r"(?:HTTP\s+50[234]\b|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)",
+    re.IGNORECASE,
+)
 _GITHUB_PR_LIST_MAX_PAGES = 25
 _GITHUB_PR_COMMENT_MAX_BACKFILL_PAGES = 3
 _GITHUB_PR_REVIEW_MAX_BACKFILL_PAGES = 3
@@ -1052,6 +1058,16 @@ def _backfill_pr_comments_if_needed(
     return summary
 
 
+def _is_transient_github_graphql_gateway_error(completed: Any) -> bool:
+    if getattr(completed, "returncode", 0) == 0:
+        return False
+    diagnostic = (
+        f"{getattr(completed, 'stderr', '') or ''}\n"
+        f"{getattr(completed, 'stdout', '') or ''}"
+    )
+    return bool(_TRANSIENT_GITHUB_GATEWAY_RE.search(diagnostic))
+
+
 def observe_github_repository_prs(
     repo_slug: str,
     *,
@@ -1067,16 +1083,36 @@ def observe_github_repository_prs(
         return {"status": "unavailable", "repository": repo_slug}
     owner, name = normalized.split("/", 1)
     raw_nodes_by_number: dict[int, Mapping[str, Any]] = {}
+    seen_cursors: set[str] = set()
     cursor: str | None = None
     truncated = False
+    size_index = 0
+    pages_fetched = 0
     try:
-        for page_index in range(max_pages):
+        while True:
+            page_size = _GITHUB_OPEN_PRS_PAGE_SIZES[size_index]
+            effective_max_pages = (
+                max_pages
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else min(
+                    max_pages * 5,
+                    math.ceil(max_pages * (_GITHUB_PR_LIST_PAGE_SIZE / page_size)),
+                )
+            )
+            if pages_fetched >= effective_max_pages:
+                truncated = True
+                break
+            query = (
+                _GITHUB_OPEN_PRS_GRAPHQL_QUERY
+                if page_size == _GITHUB_PR_LIST_PAGE_SIZE
+                else _GITHUB_OPEN_PRS_GRAPHQL_QUERY.replace("first: 50,", f"first: {page_size},", 1)
+            )
             cmd = [
                 "gh",
                 "api",
                 "graphql",
                 "-f",
-                f"query={_GITHUB_OPEN_PRS_GRAPHQL_QUERY}",
+                f"query={query}",
                 "-f",
                 f"owner={owner}",
                 "-f",
@@ -1084,14 +1120,26 @@ def observe_github_repository_prs(
             ]
             if cursor is not None:
                 cmd.extend(["-f", f"cursor={cursor}"])
-            completed = runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
+            try:
+                completed = runner(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=20,
+                )
+            except subprocess.TimeoutExpired:
+                if size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES):
+                    size_index += 1
+                    continue
+                return {"status": "unavailable", "repository": repo_slug}
             if completed.returncode != 0:
+                if (
+                    _is_transient_github_graphql_gateway_error(completed)
+                    and size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES)
+                ):
+                    size_index += 1
+                    continue
                 return {"status": "unavailable", "repository": repo_slug}
             payload = json.loads(completed.stdout or "{}")
             if not isinstance(payload, Mapping) or payload.get("errors"):
@@ -1102,24 +1150,25 @@ def observe_github_repository_prs(
             nodes = pull_requests.get("nodes") if isinstance(pull_requests, Mapping) else None
             if not isinstance(nodes, list):
                 return {"status": "unavailable", "repository": repo_slug}
-            for node in nodes:
-                if not isinstance(node, Mapping):
-                    continue
-                number = int(node.get("number") or 0)
-                if number > 0:
-                    raw_nodes_by_number[number] = node
             page_info = pull_requests.get("pageInfo")
-            if not isinstance(page_info, Mapping) or page_info.get("hasNextPage") is not True:
-                break
-            next_cursor = str(page_info.get("endCursor") or "").strip()
-            if not next_cursor or next_cursor == cursor:
-                if page_index < max_pages - 1:
+            has_next_page = page_info.get("hasNextPage") if isinstance(page_info, Mapping) else None
+            if not isinstance(has_next_page, bool):
+                return {"status": "unavailable", "repository": repo_slug}
+            for node in nodes:
+                number = node.get("number") if isinstance(node, Mapping) else None
+                if type(number) is not int or number <= 0:
                     return {"status": "unavailable", "repository": repo_slug}
+                raw_nodes_by_number[number] = node
+            pages_fetched += 1
+            if not has_next_page:
+                break
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
+                return {"status": "unavailable", "repository": repo_slug}
+            if pages_fetched >= effective_max_pages:
                 truncated = True
                 break
-            if page_index == max_pages - 1:
-                truncated = True
-                break
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
         items: list[dict[str, Any]] = []
         for number in sorted(raw_nodes_by_number):

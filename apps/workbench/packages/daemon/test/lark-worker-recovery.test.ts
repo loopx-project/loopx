@@ -166,7 +166,7 @@ for (const original of ['queue-cut', 'normal'] as const) {
     h.run(original, original === 'queue-cut' ? 74 : 0);
     const atCut = h.calls();
     const source = 'lark-message:' + a;
-    const cursor = JSON.parse(readFileSync(join(h.root, 'personal', '.loochat', 'lark-cursors.json'), 'utf8'));
+    const cursor = JSON.parse(readFileSync(join(h.root, 'personal', '.loopx-workbench', 'lark-cursors.json'), 'utf8'));
     assert.ok(cursor.seen.includes(source));
     const archived = h.db(db => db.prepare('SELECT * FROM signals WHERE key = ?').get(source)!);
     h.db(db => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'));
