@@ -27,6 +27,8 @@ watchdog、Goal Inbox 和绑定轮次的结果列表会隔离不可读的已发 
 
 安装后的 Core 2.4.2 候选版让两个 Agent 在关联的 Git 工作树中跑了两轮脚本化审查。两轮里，Inbox 都识别出接收方工作树中的旧版本产物。接收方分别通过 CLI 和 MCP 各回传一次。请求方进程重启后，MCP 读回了原轮次的读取令牌，并拒绝了两次跨轮次确认。SQLite 为每条结果保留一条终态回执，完整性和外键检查通过。[安装版对照与工作树修复](https://github.com/loopx-project/loopx/pull/10430)
 
+当前组合安装版在 Goal 工作区仍有正确副本时核验了接收方工作树。只修改接收方的文件后，Inbox 报告 `changed`，并标明来源为接收方工作树。恢复文件后，同一请求继续完成。此校验取决于计算摘要前先选定获授权的接收方工作区。[工作树选择](https://github.com/loopx-project/loopx/pull/10430)
+
 两轮安装版 Core 接管演练都用 SQLite mailbox，Goal provider 分别为 File 和 SQLite。原接收方采纳请求并取得 12 秒租约，随后其 MCP 进程被终止。到期前无法接管。到期后，接手者取得同一 Todo 的新租约并核对原产物。旧租约无法完成 Todo，接手者也要通过产物校验才能完成。原接收方重连后仍能回报交接。请求方在原轮次消费了交接和审查结论，SQLite 为每条结果各保留一条终态回执。[租约接管契约](https://github.com/loopx-project/loopx/pull/9918)
 
 安装版 Antigravity watchdog 使用声明了隔离 runtime 的注册表，对回环 Language Server 演练。端点离线时请求保留待处理状态，恢复后 watchdog 向绑定会话发送一次唤醒。发送响应丢失时，watchdog 等待原 Host 回执，没有重复发送。两种情形都采纳了原请求并消费一次结果。已登录的桌面 Host 和实际模型仍需验收。[Watchdog 恢复提案](https://github.com/loopx-project/loopx/pull/9920)
