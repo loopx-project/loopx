@@ -48,7 +48,7 @@ import {
 } from './api';
 import { StewardExternalPeek, type ExternalPeekTarget } from './components/StewardExternalPeek';
 import type { HubAction } from './commands';
-import { buildProjectOptions } from './projects';
+import { buildProjectOptions, threadProjectName } from './projects';
 import { rootRows, withWorkdirs } from './workdirs';
 import { isBounce, useAppHistory } from './appHistory';
 import { useAppearance, useInTitlebar, useIsCompact, useListSwipe, useMinWidth, useStoredFlag } from './hooks';
@@ -59,6 +59,7 @@ import { restoreVideos, type PreparedVideo } from './videos';
 import { attentionCount, pageTitle } from './notices';
 import { folderName } from './paths';
 import { ThreadPlace } from './components/ThreadPlace';
+import { BackStrip } from './components/BackStrip';
 import { PERMISSION_LABELS, PERMISSION_ORDER, permissionHint, startingPermission } from './permissions';
 import { buildTimeline, toMarkdown, turnPreviews, type StoredEvent, type Timeline } from './timeline';
 import { newerBuildAvailable } from './version';
@@ -151,7 +152,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -1953,11 +1954,35 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const entityOrigin = useRef<{ focus: HTMLElement | null; top: number } | null>(null);
   const referenceOverlay = !useMinWidth(901);
   const openReference = (id: string) => {
+    const targetId = id.trim();
+    if (!targetId) return;
+    const exact = threads.find((item) => item.id === targetId);
+    const resolvedId = exact
+      ? exact.id
+      : (() => {
+          const ref = targetId.toLowerCase();
+          const prefixed = threads.filter((item) => item.id.toLowerCase().startsWith(ref));
+          return prefixed.length === 1 ? prefixed[0]!.id : targetId;
+        })();
+    if (resolvedId === selectedId && !onPage) {
+      focusCurrentThread();
+      return;
+    }
+    const matchedTask = loopMatterRef.current.tasks.find((item) => item.threadId === resolvedId);
+    if (matchedTask) {
+      recordLoopTaskSeen({
+        taskId: matchedTask.id,
+        threadId: resolvedId,
+        settledAt: matchedTask.settledAt ?? matchedTask.updatedAt ?? null,
+      });
+    }
     const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    referenceOrigin.current ??= { focus, top: scrollerRef.current?.scrollTop ?? 0, offset: focus?.getBoundingClientRect().top ?? 0 };
+    if (!referenceOrigin.current || (focus && mainRef.current?.contains(focus))) {
+      referenceOrigin.current = { focus, top: scrollerRef.current?.scrollTop ?? 0, offset: focus?.getBoundingClientRect().top ?? 0 };
+    }
     stickToBottom.current = false;
-    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setExternalPeek(null); setEntityDetail(null);
-    setReferenceId(id);
+    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setPreview(null); setDiffFile(null); setPicture(null); setTermOpen(false); setExternalPeek(null); setEntityDetail(null);
+    setReferenceId(resolvedId);
   };
   const openEntityDetail = useCallback((target: EntityTarget) => {
     const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1997,11 +2022,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const origin = referenceOrigin.current;
     if (!origin || !scrollerRef.current) return;
     if (referenceId) {
-      if (origin.focus?.isConnected) scrollerRef.current.scrollTop += origin.focus.getBoundingClientRect().top - origin.offset;
+      if (origin.focus?.isConnected && scrollerRef.current.contains(origin.focus)) scrollerRef.current.scrollTop += origin.focus.getBoundingClientRect().top - origin.offset;
     } else {
       stickToBottom.current = false;
       scrollerRef.current.scrollTop = origin.top;
-      origin.focus?.focus({ preventScroll: true });
+      if (origin.focus?.isConnected) origin.focus.focus({ preventScroll: true });
       referenceOrigin.current = null;
     }
   }, [referenceId]);
@@ -3329,6 +3354,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // A member's own thread: it was sent from the lead's, which is where its way back goes.
   const atMember = Boolean(teamShown && selected!.coordination!.rootId !== selected!.id && !selected!.coordination!.retired);
   const dispatchedParent = selected && !atMember ? dispatchedParentByChild.get(selected.id) ?? null : null;
+  const [backStripDismissed, setBackStripDismissed] = useState(false);
+  useEffect(() => { setBackStripDismissed(false); }, [selectedId]);
   const controllerSuppressed = suppressOrdinaryActionSheet(controller);
   const selectedMainGoalId = useMemo(() => {
     if (!selected || isOptimisticThreadId(selected.id) || api?.demo) return null;
@@ -3533,6 +3560,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
+  const backStrip = !onPage && !(host && !hostUp) && selected && !backStripDismissed
+    ? atMember
+      ? { parentId: selected.coordination!.rootId, title: leadTitle, label: t('app.backStripLead', leadTitle) }
+      : dispatchedParent
+        ? { parentId: dispatchedParent.id, title: dispatchedParent.title, label: t('mainConv.backStrip', dispatchedParent.title) }
+        : null
+    : null;
 
   // Older daemons advertise /compact before they expose the dedicated capability.
   const canCompact = activeCaps?.compact ?? (commandsByKey[commandsKey] ?? []).some((command) => command.name === 'compact' && command.kind !== 'skill');
@@ -3892,7 +3926,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             <div className="topbar-title-pill">
               {placeShown && !compact && selected?.cwd && (
                 <span className="topbar-breadcrumb-wrap">
-                  <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{folderName(selected.cwd)}</span>} />
+                  <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{threadProjectName(selected)}</span>} />
                   <span className="topbar-breadcrumb-sep" aria-hidden="true">/</span>
                 </span>
               )}
@@ -3910,16 +3944,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               )}
               {selected?.coordination?.team && <div className={`topbar-chip team-task-status${['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) ? ' attention' : ''}`}><span className="team-task-name">{selected.coordination.team.name}</span><span> · {t(`teams.${selected.coordination.team.status}`)}</span></div>}
               {busyLine && busyLine.threadId === selected?.id && <div className="topbar-chip topbar-sub topbar-busy">{busyLine.message}</div>}
-              {atMember && (
-                <button className="topbar-chip topbar-sub topbar-lead-link" title={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
-                  {agentLabel(selected!.agent)} · {t('app.leadThread', leadTitle)}
-                </button>
-              )}
-              {dispatchedParent && (
-                <button className="topbar-chip topbar-sub topbar-lead-link" data-testid="back-to-main-conversation" title={t('mainConv.backToMain')} onClick={() => pick(dispatchedParent.id)}>
-                  ← {t('mainConv.parentChip', dispatchedParent.title)}
-                </button>
-              )}
             </div>
           </div>
           {/* On wide desktop (>= 1240px) the overview lives in the right rail so the top bar never
@@ -4000,6 +4024,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             </div>
           )}
         </header>}
+
+        {backStrip && (
+          <BackStrip
+            label={backStrip.label}
+            title={backStrip.title}
+            dismissLabel={t('app.dismissBackStrip')}
+            onBack={() => pick(backStrip.parentId)}
+            onDismiss={() => setBackStripDismissed(true)}
+          />
+        )}
 
         {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
             build to load, a just-archived thread to bring back. */}
@@ -4273,7 +4307,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                       modelsByAgent,
                       dispatchPresets,
                       draftPlan: draftPlan && draftPlan.threadId === selected.id ? draftPlan : null,
-                      onOpenChildThread: openThreadById,
+                      onOpenChildThread: openReference,
                       onOpenApprovals: () => setMainDockTab('approvals'),
                       onNeedModels: (agentId) => needModels(agentId),
                       onConfirmPlan: handlePlanCardConfirm,
@@ -4380,7 +4414,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             onOpenDispatchDialog={() => openSettings('dispatch')}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenGeneralSettings={() => openSettings('general')}
-            onOpenThread={openThreadById}
+            onOpenThread={openReference}
             onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}
             onChanged={goalsChanged}
@@ -4652,10 +4686,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />
       )}
 
-      {referenceId && <ThreadPeek key={`${hostId ?? 'local'}:${referenceId}`} side api={api} initial={referenceId} agents={agents}
+      {referenceId && <ThreadPeek key={`${hostId ?? 'local'}:${referenceId}`} side api={api}
+        initial={threads.find((item) => item.id === referenceId) ?? referenceId} agents={agents}
         draftKey={hostId ? `host:${hostId}:${referenceId}` : referenceId} returnFocus={null}
         noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor}
-        onClose={() => setReferenceId(null)} onOpen={() => { setReferenceId(null); openThreadById(referenceId); }}
+        onClose={() => setReferenceId(null)} onOpen={() => { referenceOrigin.current = null; setReferenceId(null); openThreadById(referenceId); }}
         onChange={() => { void refreshThreads(); }} />}
       {entityDetail && api && (
         <EntityDetailDrawer

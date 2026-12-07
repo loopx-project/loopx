@@ -18,6 +18,11 @@ export const projectPath = (path: string): string => path.replace(/\/+$/, '') ||
  */
 export const projectRoot = (path: string): string => path.replace(/\/\.worktrees(\/|$).*/, '') || '/';
 
+/** Project name shown for a thread, resolving git worktrees back to their repository directory. */
+export function threadProjectName(t: Pick<Thread, 'cwd' | 'cwdReal' | 'worktree'>): string {
+  return folderName(projectRoot(projectDir(t).cwd));
+}
+
 type ProjectThread = Pick<Thread, 'cwd' | 'cwdReal' | 'worktree' | 'scratch' | 'archivedAt' | 'updatedAt'>;
 
 /** One machine's recent projects. Roots and drafts use the same identity as thread directories. */
