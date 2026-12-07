@@ -47,6 +47,10 @@ def locked_release(tmp_path, monkeypatch):
             module.mkdir(parents=True, exist_ok=True)
             (module / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
             (module / "index.js").write_text(f"export default '{version}';\n", encoding="utf-8")
+        fixtures = cwd / "node_modules" / "@botiverse" / "oar" / "examples"
+        fixtures.mkdir()
+        (fixtures / "node_modules").write_text("excluded", encoding="utf-8")
+        (fixtures / "README.md").write_text("retained", encoding="utf-8")
         (cwd / "node_modules" / ".package-lock.json").write_text("{}", encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -55,7 +59,7 @@ def locked_release(tmp_path, monkeypatch):
     return source, release, npm_calls
 
 
-def test_source_stage_reuses_the_verified_tree_without_a_second_copy(locked_release, monkeypatch):
+def test_source_stage_assembles_fresh_packages_without_a_copy(locked_release, monkeypatch):
     source, release, npm_calls = locked_release
     target = release / oar_distribution.OAR_DIRECTORY
     copied_to = []
@@ -68,7 +72,7 @@ def test_source_stage_reuses_the_verified_tree_without_a_second_copy(locked_rele
     monkeypatch.setattr(oar_distribution.shutil, "copytree", track_copy)
     oar_distribution.stage_installed_oar(source, release, prebuilt=False)
 
-    assert target / "node_modules" not in copied_to
+    assert not copied_to
     assert oar_distribution.validate_oar_bundle(release) == target
     outer_module = target / "node_modules" / "@botiverse" / "oar"
     assert (outer_module / "index.js").read_text(encoding="utf-8") == "export default '1.0.0';\n"
@@ -76,12 +80,34 @@ def test_source_stage_reuses_the_verified_tree_without_a_second_copy(locked_rele
         encoding="utf-8",
     ) == "export default '2.0.0';\n"
     assert not (target / "node_modules" / ".package-lock.json").exists()
+    assert not (outer_module / "examples" / "node_modules").exists()
+    assert (outer_module / "examples" / "README.md").read_text(encoding="utf-8") == "retained"
     assert {entry.name for entry in target.iterdir()} == {
         oar_distribution.BUNDLE_MANIFEST, "node_modules", "session_host_server.ts",
     }
 
     oar_distribution.stage_installed_oar(source, release, prebuilt=True)
     assert len(npm_calls) == 1
+
+
+def test_moving_locked_packages_keeps_hardlinked_files_independent(tmp_path):
+    install = tmp_path / "install"
+    name = "node_modules/fixture"
+    package = install / name
+    package.mkdir(parents=True)
+    (package / "package.json").write_text('{"version": "1.0.0"}', encoding="utf-8")
+    content = package / "entry.js"
+    content.write_text("original", encoding="utf-8")
+    try:
+        (package / "alias.js").hardlink_to(content)
+    except OSError:
+        pytest.skip("hard links are unavailable in this test filesystem")
+    bundle = tmp_path / "bundle"
+
+    oar_distribution._move_locked_packages(install, bundle, {name: {"version": "1.0.0"}})
+
+    (bundle / name / "entry.js").write_text("edited", encoding="utf-8")
+    assert (bundle / name / "alias.js").read_text(encoding="utf-8") == "original"
 
 
 def test_source_stage_retries_after_manifest_move_failure(locked_release, monkeypatch):
