@@ -1399,17 +1399,20 @@ test("a prior committed monitor poll never blocks a later unbound Turn rebind", 
   }
 });
 
-test("a readiness upgrade retains the original work admission's Next Action basis", async () => {
+test("a readiness upgrade retains the original work admission's Next Action basis and Inbox directory", async () => {
   const root = await fixture({});
   try {
     const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
     const guard = JSON.parse((await readFile(log, "utf8")).trim());
     const basis = `sha256:${"a".repeat(64)}`;
+    const originalDirectory = "c".repeat(64);
+    const laterDirectory = "d".repeat(64);
     guard.details.admission_next_action_basis = basis;
+    guard.details.admitted_directory_sha256 = originalDirectory;
     const readiness = {...guard, event_id: "readiness-upgrade",
       causality: {source_event_id: guard.event_id, caused_by: guard.event_id},
       details: {...guard.details, settlement_receipt_revision: "lease_readiness",
-        admission_next_action_basis: `sha256:${"b".repeat(64)}`}};
+        admission_next_action_basis: `sha256:${"b".repeat(64)}`, admitted_directory_sha256: laterDirectory}};
     await writeFile(log, [guard, readiness].map(event => JSON.stringify(event)).join("\n") + "\n");
     const retry = {vision: null, unchanged_reason: null, merge_patch: false, workspace_requested: false,
       mutation: {next_action: "Inspect the next artifact."}, delivery_outcome: "outcome_progress",
@@ -1419,6 +1422,15 @@ test("a readiness upgrade retains the original work admission's Next Action basi
     assert.equal(result.admission_next_action_basis, basis);
     const ordinary = await readQuotaSettlement(request(root));
     assert.equal(ordinary.admission_next_action_basis, undefined);
+    assert.equal(ordinary.native_inbox_directory_matches, undefined);
+    for (const [directory, expected] of [[originalDirectory, true], [laterDirectory, false]]) {
+      const inbox = await readQuotaSettlement(request(root, {inbox_observed_directory_sha256: directory}));
+      assert.equal(inbox.native_inbox_directory_matches, expected);
+    }
+    delete guard.details.admitted_directory_sha256;
+    await writeFile(log, [guard, readiness].map(event => JSON.stringify(event)).join("\n") + "\n");
+    const legacy = await readQuotaSettlement(request(root, {inbox_observed_directory_sha256: laterDirectory}));
+    assert.equal(legacy.native_inbox_directory_matches, undefined);
   } finally {
     await rm(root, {recursive: true, force: true});
   }
