@@ -751,6 +751,34 @@ test("stride format is unconditional across plain and historical off contexts an
   }
 });
 
+test("a scoped ACK gives an unbound vision with as-needed or omitted policy a bounded recheck", () => {
+  const at = "2026-08-13T01:00:00.000001Z";
+  const request = {
+    operation: "vision_ack",
+    ack: {agent_id: "agent-a", recorded: true, generated_at: at, semantic_delta: {
+      accepted: true, outcomes: ["fresh_vision_path_outcome"], satisfying_outcomes: ["fresh_vision_path_outcome"],
+      obligation_id: "replan-1111111111111111",
+    }},
+  };
+  const gap = {kind: "vision_acceptance_gap", source: "latest_agent_vision",
+    agent_id: "agent-a", generated_at: at};
+  const deadline = "2026-08-13T02:00:00.000001Z";
+  for (const acceptanceGap of [gap, {...gap, advancement_policy: null}, {...gap, advancement_policy: "as_needed"}]) {
+    const scoped = {...request, acceptance_gaps: [acceptanceGap]};
+    assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {
+      acknowledged: true, recheck_deadline: {source: "vision_acceptance_gap", identity: "replan-1111111111111111",
+        next_due_at: "2026-08-13T02:00:00.001Z", candidate_count: 1},
+    });
+    assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: deadline}), {acknowledged: false});
+    // The caller only supplies a clock once it has ruled out a causal wait.
+    assert.deepEqual(projectReplanSemantics(scoped), {acknowledged: true});
+    assert.deepEqual(projectReplanSemantics({...scoped, ack: {...request.ack, agent_id: "other-agent"},
+      unbound_vision_observed_at: deadline}), {acknowledged: false});
+  }
+  assert.deepEqual(projectReplanSemantics({...request, unbound_vision_observed_at: deadline,
+    acceptance_gaps: [{...gap, advancement_policy: "repeat_until_closed"}]}), {acknowledged: true});
+});
+
 test("vision ACK freshness covers its durable run, never later gaps or unknown timestamps", () => {
   const at = "2026-08-13T09:00:00+08:00";
   const ack = {recorded: true, generated_at: at,

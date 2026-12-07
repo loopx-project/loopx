@@ -213,6 +213,9 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 ]
 
 [tool.pytest.ini_options]
+# Keep the per-test exit above the 120-second CI stall snapshot.
+faulthandler_timeout = 180
+faulthandler_exit_on_timeout = true
 markers = ["stage2c_e2e: real process Stage 2C correctness and recovery acceptance"]
 # Private snapshots and packaging copies are not source tests; optional provider suites have dedicated workflows.
 norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecate", "node_modules", "venv", "packages/loopx-ark-turn", "packages/loopx-memt-turn"]
