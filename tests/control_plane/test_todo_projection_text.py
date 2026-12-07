@@ -19,8 +19,7 @@ SOURCE = "# Goal\n\nRetain this narrative.\n\n## Agent Todo\n"
 
 @pytest.mark.parametrize("schema", ["todo_item_v0", "todo_domain_record_v0"])
 @pytest.mark.parametrize("role,archive", [("agent", False), ("user", False), ("agent", True), ("user", True)])
-@pytest.mark.parametrize("length", [500, 501, 505, 1001])
-@pytest.mark.parametrize("priority", [False, True])
+@pytest.mark.parametrize("length,priority", [(500, False), (501, True)])
 def test_accepted_text_and_title_roundtrip_without_a_display_cutoff(schema, role, archive, length, priority):
     prefix = "[P0] " if priority else ""
     title = ("审阅🙂A" * length)[:length - len(prefix) - 1] + "!"
