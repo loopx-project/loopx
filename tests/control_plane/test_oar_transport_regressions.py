@@ -136,6 +136,46 @@ def test_oar_dsh_session_profile_rejects_legacy_engine_and_preserves_native_bind
     assert exc.value.code == "oar_legacy_engine_removed"
 
 
+@pytest.mark.parametrize(
+    ("provider_code", "reason", "kind"),
+    [
+        ("oar_session_not_found", "dsh_session_history_missing", "session_missing"),
+        ("oar_resume_cwd_mismatch", "dsh_session_restore_failed", "contract_rejected"),
+    ],
+)
+def test_dsh_resume_keeps_the_bound_session_when_oar_cannot_restore_it(
+    tmp_path, monkeypatch, provider_code, reason, kind,
+):
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    runtime = tmp_path / "runtime"
+    lineage = {"goal_id": "fixture-goal", "agent_id": "fixture-agent", "todo_id": "todo_fixture"}
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
+    arguments = dict(provider="deepseek-official", model="fixture-model", reasoning_effort="high", max_tokens=2048,
+                     workspace=tmp_path, session_root=tmp_path / "dsh", session_id="fixture-lineage", env={})
+    created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+    created.store_created("fixture-native")
+    request["session"]["action"] = "resume"
+    restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments)
+    calls = []
+
+    def missing(params):
+        calls.append(params)
+        raise OarHostError(provider_code, "fixture restore unavailable")
+
+    client = ResultClient({"kind": "ended", "outcome": {"kind": "completed"}, "text": ANSWER})
+    monkeypatch.setattr(client, "open_session", missing)
+    with pytest.raises(BuiltInHostError, match=reason) as failed:
+        turn_host_adapter.run_dsh_turn(
+            **{**arguments, "session_id": restored.session_id}, prompt="Continue", cordis=None,
+            runtime_bin=None, request_timeout_seconds=10, resume_existing=True,
+            confirm_resume=restored.confirm_resume, oar_client=client,
+            before_prompt=lambda: pytest.fail("restore failure must stop before prompt"),
+        )
+    assert failed.value.failure_kind == kind
+    assert len(calls) == 1 and calls[0]["resume"] == "fixture-native"
+    assert turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, arguments).session_id == "fixture-native"
+
+
 def test_dsh_chat_and_binding_reject_retired_legacy_engine(tmp_path, monkeypatch):
     monkeypatch.setenv("LOOPX_EXECUTION_ENGINE", "legacy")
     adapter = dsh.DshChatAdapter(objective="Status", work_dir=tmp_path, provider="deepseek-official",

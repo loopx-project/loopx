@@ -8,10 +8,10 @@
  */
 import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { RawEvent } from "@botiverse/oar";
 
-import { OAR_RESPONSE_BUDGET, oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
+import { OAR_RESPONSE_BUDGET, oarRecordPageWithBytes, remainingOarRecordBytes } from "./session_wire.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { sqliteAuthorityRuntime } from "../coordination/sqlite_runtime.ts";
 
@@ -82,7 +82,9 @@ function preparePrivateDatabase(filePath: string): void {
       if (!info.isFile() || info.uid !== parent.uid || info.nlink !== 1) {
         throw new Error("OAR session database files must be private regular files");
       }
-      if ((info.mode & 0o777) !== 0o600) chmodSync(file, 0o600);
+      const curMode = info.mode & 0o7777;
+      const targetMode = curMode & 0o600;
+      if (targetMode !== curMode) chmodSync(file, targetMode);
     }
   }
 }
@@ -115,7 +117,6 @@ CREATE TABLE IF NOT EXISTS oar_records (
   recorded_at_ms INTEGER NOT NULL,
   PRIMARY KEY (session_key, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_oar_records_session_seq ON oar_records(session_key, seq);
 `;
 
 function safeOpaqueSessionId(sessionKey: string): boolean {
@@ -192,20 +193,32 @@ function readLegacyPage(filePath: string, offset: number, limit: number, respons
 export class OarSessionSqliteStore {
   readonly dbPath: string;
   private db: DatabaseSync | null = null;
+  private readonly stmtCache = new Map<string, StatementSync>();
   private ownerLease: { slot: number; lock: DatabaseSync } | null = null;
 
   constructor(dbPath: string) {
     this.dbPath = path.resolve(dbPath);
   }
 
+  private stmt(db: DatabaseSync, sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql);
+    if (!cached) {
+      cached = db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
+
   private ensureOpen(): DatabaseSync {
     if (this.db !== null) return this.db;
     const { driver } = sqliteAuthorityRuntime();
     preparePrivateDatabase(this.dbPath);
-    const db = new driver.DatabaseSync(this.dbPath);
+    const db = new driver.DatabaseSync(this.dbPath, { allowExtension: false });
     try {
       db.exec("PRAGMA busy_timeout = 5000;");
       db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA journal_size_limit = 67108864;");
+      db.exec("PRAGMA temp_store = MEMORY;");
       db.exec("PRAGMA synchronous = NORMAL;");
       db.exec("PRAGMA foreign_keys = ON;");
       db.exec("BEGIN IMMEDIATE;");
@@ -256,7 +269,7 @@ export class OarSessionSqliteStore {
     const file = `${this.dbPath}.owner-${slot}`;
     preparePrivateDatabase(file);
     const { driver } = sqliteAuthorityRuntime();
-    const lock = new driver.DatabaseSync(file);
+    const lock = new driver.DatabaseSync(file, { allowExtension: false });
     try {
       lock.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
     } catch (error) {
@@ -296,6 +309,7 @@ export class OarSessionSqliteStore {
   }
 
   close(): void {
+    this.stmtCache.clear();
     try {
       this.db?.close();
     } finally {
@@ -399,23 +413,38 @@ export class OarSessionSqliteStore {
     const db = this.ensureOpen();
     const now = Date.now();
     const encoded = JSON.stringify(record);
-    const inserted = db.prepare(
+    const insertStmt = this.stmt(
+      db,
       `INSERT INTO oar_records (session_key, seq, native_session_id, kind, record_json, recorded_at_ms)
        SELECT session_key, ?, native_session_id, ?, ?, ? FROM oar_sessions
        WHERE session_key = ? AND native_session_id = ?
        ON CONFLICT(session_key, seq) DO NOTHING`,
-    ).run(record.seq, record.kind, encoded, now, sessionKey, nativeSessionId);
-    if (!inserted.changes) {
-      const existing = db.prepare(
-        "SELECT record_json FROM oar_records WHERE session_key = ? AND seq = ? AND native_session_id = ?",
-      ).get(sessionKey, record.seq, nativeSessionId);
-      if (existing?.record_json === encoded) return;
-      throw new Error("OAR record conflicts with the persisted stream");
-    }
-    db.prepare(`UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?`).run(
-      now,
-      sessionKey,
     );
+    const existingStmt = this.stmt(
+      db,
+      "SELECT record_json FROM oar_records WHERE session_key = ? AND seq = ? AND native_session_id = ?",
+    );
+    const touchStmt = this.stmt(
+      db,
+      "UPDATE oar_sessions SET updated_at_ms = ? WHERE session_key = ?",
+    );
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const inserted = insertStmt.run(record.seq, record.kind, encoded, now, sessionKey, nativeSessionId);
+      if (!inserted.changes) {
+        const existing = existingStmt.get(sessionKey, record.seq, nativeSessionId);
+        if (existing?.record_json === encoded) {
+          db.exec("ROLLBACK");
+          return;
+        }
+        throw new Error("OAR record conflicts with the persisted stream");
+      }
+      touchStmt.run(now, sessionKey);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   getSession(sessionKey: string): PersistedOarSession | null {
@@ -473,7 +502,8 @@ export class OarSessionSqliteStore {
     const lastSeq = this.lastRecordSeq(sessionKey);
     const rows = this.recordJsonBetween(sessionKey, options.afterSeq ?? -1, lastSeq);
     const limit = Math.max(1, Math.min(2_000, options.limit ?? 500));
-    return { lastSeq, ...oarRecordPage(rows, lastSeq, limit, options.maxBytes) };
+    const { page, usedBytes } = oarRecordPageWithBytes(rows, lastSeq, limit, options.maxBytes);
+    return { lastSeq, ...page, usedBytes };
   }
 
   *recordsThrough(sessionKey: string, lastSeq: number): Iterable<RawEvent> {
@@ -540,15 +570,17 @@ export class OarSessionSqliteStore {
       ...(sqlite && options.persistence ? { persistence: options.persistence } : {}),
     } as const;
     const budget = remainingOarRecordBytes(base);
-    const { records, next_after_seq } = sqlite && legacyOffset === undefined
-      ? this.readRecords(sessionKey, { ...options, maxBytes: budget }) : { records: [], next_after_seq: null };
+    const paged = sqlite && legacyOffset === undefined
+      ? this.readRecords(sessionKey, { ...options, maxBytes: budget })
+      : { records: [] as RawEvent[], next_after_seq: null, usedBytes: 2 };
+    const { records, next_after_seq, usedBytes } = paged;
     // Only the initial mixed page carries both histories. Each cursor then
     // advances its own stream without replaying the other stream's first page.
     const includeLegacy = !sqlite || legacyOffset !== undefined || (options.afterSeq ?? -1) < 0;
     const legacy = includeLegacy && legacyRoot && legacyId && safeOpaqueSessionId(legacyId)
       ? readLegacyPage(path.join(legacyRoot, legacyId, "messages.jsonl"), offset,
         Math.max(1, Math.min(2000, options.limit ?? 500)),
-        budget - Buffer.byteLength(JSON.stringify(records)), records.length > 0)
+        Math.max(0, budget - usedBytes), records.length > 0)
       : { legacy_messages: [], next_legacy_offset: null };
     return { ...base, records, next_after_seq, ...legacy };
   }

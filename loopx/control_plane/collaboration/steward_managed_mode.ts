@@ -1418,7 +1418,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   };
   const signalScope = normalizeStewardSignalMonitorScope(params.signal_scope);
   const repo = params.repository_snapshot == null ? null : requireJsonObject(params.repository_snapshot, "repository signal");
-  if (repo !== null && (repo.status === "unavailable" || repo.truncated === true)) {
+  if (repo !== null && (repo.status === "unavailable" || repo.truncated === true || !Array.isArray(repo.items))) {
     return incompleteObservation;
   }
   const portfolio = params.portfolio_observation == null ? null

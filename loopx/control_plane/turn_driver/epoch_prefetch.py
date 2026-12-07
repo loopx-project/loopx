@@ -1475,6 +1475,21 @@ def resolve_codex_context_epoch_prefetch_hook(
             save_state_fn(root, current_state)
     if receipt is None:
         return None
+    return _format_epoch_prefetch_hook_output(
+        hook_name,
+        receipt,
+        continuation_text=continuation_text,
+        raw_guidance_text=raw_guidance_text,
+    )
+
+
+def _format_epoch_prefetch_hook_output(
+    hook_name: str,
+    receipt: Mapping[str, Any],
+    *,
+    continuation_text: str,
+    raw_guidance_text: str,
+) -> dict[str, Any]:
     epoch_meta = {
         "schema_version": receipt["schema_version"],
         "operator": receipt["operator"],
@@ -1497,8 +1512,8 @@ def resolve_codex_context_epoch_prefetch_hook(
             + continuation_text
         )
     else:
-        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False)
-        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False)
+        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
+        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         additional_context = (
             "LoopX model-context baseline invalidated. Saved files remain available. "
             + continuation_text

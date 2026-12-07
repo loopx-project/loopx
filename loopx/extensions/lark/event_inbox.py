@@ -264,6 +264,10 @@ def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
     }
 
 
+BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown", "historical_context_only"})
+_BOT_LOOP_RECIPIENT_PATTERN = re.compile(r"r_[0-9a-f]{16}")
+
+
 def _event_from_payload(
     payload: object,
     *,
@@ -484,11 +488,18 @@ def _event_from_payload(
         # context so subsequent authorized Turns can read it without reply urgency.
         event["bot_loop_guarded"] = True
         guard_reason = str(payload.get("bot_loop_guard_reason") or "").strip()
-        if guard_reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}:
+        if guard_reason in BOT_LOOP_GUARD_REASONS:
             event["bot_loop_guard_reason"] = guard_reason
         event["addressed_to_bot"] = False
         event["reply_to_bot"] = False
         event["reply_context_verified"] = False
+    elif not historical_context_only and payload.get("bot_loop_admitted") is True:
+        # Durable per-binding receipt proving this inbox item passed the cross-bot
+        # loop guard before queuing (as opposed to raw collector/backfill ingest).
+        event["bot_loop_admitted"] = True
+        admitted_recipient = str(payload.get("bot_loop_admitted_recipient") or "").strip()
+        if _BOT_LOOP_RECIPIENT_PATTERN.fullmatch(admitted_recipient):
+            event["bot_loop_admitted_recipient"] = admitted_recipient
     return event
 
 
@@ -917,18 +928,86 @@ def mark_lark_event_inbox_bot_loop_guarded(
             return False
         guard_reason = (
             reason
-            if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
+            if reason in BOT_LOOP_GUARD_REASONS
             else "bot_loop_cooldown"
         )
         if (
             payload.get("bot_loop_guarded") is True
             and payload.get("bot_loop_guard_reason") == guard_reason
             and payload.get("addressed_to_bot") is False
+            and "bot_loop_admitted" not in payload
+            and "bot_loop_admitted_recipient" not in payload
         ):
             return False
         updated = dict(payload)
+        updated.pop("bot_loop_admitted", None)
+        updated.pop("bot_loop_admitted_recipient", None)
         updated["bot_loop_guarded"] = True
         updated["bot_loop_guard_reason"] = guard_reason
+        normalized = _event_from_payload(
+            updated,
+            bot_display_name=str(config["reply"].get("bot_display_name") or ""),
+            bot_app_id=str(config["reply"].get("bot_app_id") or ""),
+            bot_open_id=str(config["reply"].get("bot_open_id") or ""),
+            allow_text_addressing=config["capture_scope"] == "addressed_only",
+        )
+        if normalized is None:
+            return False
+        write_private_json_atomic(
+            path, {"schema_version": EVENT_SCHEMA_VERSION, **normalized}
+        )
+        return True
+
+
+def mark_lark_event_inbox_bot_loop_admitted(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    recipient_key: str | None = None,
+) -> bool:
+    """Persist a durable per-binding loop-guard admission receipt onto a captured inbox item."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    normalized_recipient = (
+        recipient_key.strip()
+        if isinstance(recipient_key, str) and _BOT_LOOP_RECIPIENT_PATTERN.fullmatch(recipient_key.strip())
+        else None
+    )
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    if not config["enabled"]:
+        return False
+    inbox = Path(config["inbox_path"])
+    path = inbox / f"{message_id}.json"
+    if not path.is_file():
+        return False
+    with exclusive_file_lock(
+        inbox / ".state" / "settlement",
+        operation="mark_lark_event_inbox_bot_loop_admitted",
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if (
+            payload.get("bot_loop_guarded") is True
+            or payload.get("historical_context_only") is True
+        ):
+            return False
+        if (
+            payload.get("bot_loop_admitted") is True
+            and payload.get("bot_loop_admitted_recipient") == normalized_recipient
+        ):
+            return False
+        updated = dict(payload)
+        updated["bot_loop_admitted"] = True
+        if normalized_recipient is not None:
+            updated["bot_loop_admitted_recipient"] = normalized_recipient
+        else:
+            updated.pop("bot_loop_admitted_recipient", None)
         normalized = _event_from_payload(
             updated,
             bot_display_name=str(config["reply"].get("bot_display_name") or ""),
@@ -1377,6 +1456,36 @@ def is_lark_event_inbox_processed(
     return message_id in _load_processed(inbox / "processed.json")
 
 
+def is_lark_event_inbox_bot_loop_admitted(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    recipient_key: str | None = None,
+) -> bool:
+    """Return True when ``message_id`` carries a durable per-binding loop-guard admission receipt."""
+
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        return False
+    try:
+        config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return False
+    inbox = config.get("inbox_path")
+    if config.get("enabled") is not True or not isinstance(inbox, Path):
+        return False
+    event = _event_from_file(inbox / f"{message_id}.json")
+    if (
+        event is None
+        or event.get("bot_loop_guarded") is True
+        or event.get("bot_loop_admitted") is not True
+    ):
+        return False
+    if recipient_key is not None:
+        return event.get("bot_loop_admitted_recipient") == recipient_key.strip()
+    return True
+
+
 def existing_lark_event_inbox_bot_loop_guard(
     *,
     project: str | Path,
@@ -1398,11 +1507,7 @@ def existing_lark_event_inbox_bot_loop_guard(
     if event is None or event.get("bot_loop_guarded") is not True:
         return None
     reason = str(event.get("bot_loop_guard_reason") or "").strip()
-    return (
-        reason
-        if reason in {"bot_loop_hop_limit", "bot_loop_cooldown"}
-        else "bot_loop_cooldown"
-    )
+    return reason if reason in BOT_LOOP_GUARD_REASONS else "bot_loop_cooldown"
 
 
 def acknowledge_lark_event_inbox(

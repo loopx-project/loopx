@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -91,6 +92,7 @@ def _saved_context_transport_failure(
 def project_saved_context_capture(
     args: argparse.Namespace, *, hook_session: str | None = None,
     registry_path: Path | None = None, runtime_root_arg: str | None = None,
+    delivery_proof: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Present an immutable already-decided quota capture.
 
@@ -228,7 +230,10 @@ def project_saved_context_capture(
                 if saved_page:
                     return _saved_context_read_page(args, navigation, initial_reference=stateless_initial_reference,
                         initial_read_plan=None, output_limit=output_limit, reader_argv=reader_argv,
-                        include_vision_detail=stateless_vision_detail, fallback_capture=full_reference)
+                        include_vision_detail=stateless_vision_detail, fallback_capture=full_reference,
+                        delivery_proof=delivery_proof)
+                if delivery_proof is not None and isinstance(navigation, dict):
+                    delivery_proof["captured_payload"] = payload
                 return navigation
         except NativeRecoveryLeaseUnavailable as exc:
             return authority_refusal(exc)
@@ -238,7 +243,9 @@ def project_saved_context_capture(
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
     try:
-        from ..control_plane.turn_driver.codex_context import codex_context_directory, prepare_codex_context
+        from ..control_plane.turn_driver.codex_context import (
+            NativePreparedSource, codex_context_directory, prepare_codex_context,
+        )
 
         if not activation["enabled"]:
             raise ValueError("context delivery is off")
@@ -294,9 +301,16 @@ def project_saved_context_capture(
                 and not include_vision_detail
                 and (args.initial_read or "sha256" in captured_decision) else None,
             hook_session=hook_session, saved_capture=True, publication_guard=publication_guard,
+            prepared_source=NativePreparedSource(prepared_claim, path) if prepared_claim is not None else None,
             include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)
+        if prepared_claim is not None and not prepared.published_natively:
+            return _saved_context_transport_failure(
+                QuotaDecisionTransportError("Ready context was not published to the original native session. "
+                    "Use the native context directory from ready_context_command_template."),
+                args=args, receipt=receipt, recovery=full_reference, reader_argv=reader_argv,
+            )
         projected = prepared.delivery
         initial_read_plan = prepared.initial_read_plan
         native_prepared = True
@@ -354,7 +368,9 @@ def project_saved_context_capture(
             if saved_page:
                 return _saved_context_read_page(args, navigation, initial_reference=initial_reference,
                     initial_read_plan=initial_read_plan, output_limit=output_limit, reader_argv=reader_argv,
-                    include_vision_detail=include_vision_detail, fallback_capture=full_reference)
+                    include_vision_detail=include_vision_detail, fallback_capture=full_reference, delivery_proof=delivery_proof)
+            if delivery_proof is not None and isinstance(navigation, dict):
+                delivery_proof["captured_payload"] = payload
             return navigation
     except NativeRecoveryLeaseUnavailable as exc:
         return authority_refusal(exc)
@@ -628,16 +644,58 @@ def handle_native_context_command(args: argparse.Namespace, *, print_payload: Ca
             )
         return _handle_context_hook(args, activation=activation)
     if args.quota_command == "context-project":
-        payload = project_saved_context_capture(args, registry_path=registry_path, runtime_root_arg=runtime_root_arg)
+        from ..control_plane.goals.peer_coordination_digest_source import (
+            maybe_commit_captured_peer_coordination_cursor,
+        )
+
+        delivery_proof: dict[str, Any] = {}
+        payload = project_saved_context_capture(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            delivery_proof=delivery_proof,
+        )
         print_payload(payload, args.format, lambda value: str(value.get("command", value.get("reason", ""))))
+        sys.stdout.flush()
+        if payload.get("ok") is True:
+            try:
+                maybe_commit_captured_peer_coordination_cursor(
+                    args,
+                    emitted_payload=payload,
+                    delivery_proof=delivery_proof,
+                    registry_path=registry_path,
+                    runtime_root_arg=runtime_root_arg,
+                )
+            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered projection.
+                pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "context-read":
         from ..command_invocation import current_loopx_cli_argv
+        from ..control_plane.goals.peer_coordination_digest_source import (
+            maybe_commit_captured_peer_coordination_cursor,
+        )
 
         # Presentation recovery reads the original capture, never current Goal
         # state. In particular it must not evaluate a guard or append a receipt.
-        payload = quota_capture.read_context_capture(args, reader_argv=current_loopx_cli_argv())
+        delivery_proof = {}
+        payload = quota_capture.read_context_capture(
+            args,
+            reader_argv=current_loopx_cli_argv(),
+            delivery_proof=delivery_proof,
+        )
         print_payload(payload, args.format, lambda value: str(value.get("content", value.get("reason", ""))))
+        sys.stdout.flush()
+        if payload.get("ok") is True:
+            try:
+                maybe_commit_captured_peer_coordination_cursor(
+                    args,
+                    emitted_payload=payload,
+                    delivery_proof=delivery_proof,
+                    registry_path=registry_path,
+                    runtime_root_arg=runtime_root_arg,
+                )
+            except Exception:  # noqa: BLE001 - best-effort cursor commit never blocks delivered readback.
+                pass
         return 0 if payload["ok"] else 1
     if args.quota_command == "replan-view":
         return handle_replan_view(args, print_payload)

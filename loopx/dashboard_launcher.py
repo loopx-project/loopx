@@ -12,6 +12,7 @@ import time
 from urllib.parse import quote
 import webbrowser
 
+from .chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
 from .cli_commands.support_control_agent_runtime import ensure_agent_runtime_path
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .release_manifest import release_runtime_identity
@@ -211,8 +212,8 @@ def launch_dashboard(
     runtime_root_override: Path | None = None,
     scan_roots: list[Path] | None = None,
     limit: int = 20,
-    host: str = "127.0.0.1",
-    port: int = 8767,
+    host: str = DEFAULT_CHAT_HOST,
+    port: int = DEFAULT_CHAT_PORT,
     goal_id: str | None = None,
     codex_bin: str = "codex",
     claude_bin: str = "claude",

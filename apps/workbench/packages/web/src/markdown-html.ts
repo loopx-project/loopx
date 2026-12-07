@@ -28,7 +28,7 @@ export const MARKDOWN_HTML_SCHEMA: Schema = {
   },
   protocols: {
     ...defaultSchema.protocols,
-    href: [...(defaultSchema.protocols?.href ?? []), 'file', 'thread'],
+    href: [...(defaultSchema.protocols?.href ?? []), 'file', 'thread', 'goal', 'todo', 'task'],
     src: [...(defaultSchema.protocols?.src ?? []), 'file'],
   },
 };

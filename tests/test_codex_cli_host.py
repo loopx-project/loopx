@@ -9,6 +9,7 @@ import pytest
 from loopx.control_plane.turn_driver.codex_cli import (
     _OAR_CODEX_BINARY_CACHE,
     CodexFailureObservation,
+    _codex_binary_cache_key,
     _codex_binary_supports_oar,
     _codex_error_info_category,
     _require_codex_oar_binary,
@@ -203,6 +204,117 @@ def test_codex_failure_observation_classifies_structured_and_incomplete_streams(
     assert diag.failure_kind(complete=False) == "unknown"
 
 
+def test_codex_failure_observation_preserves_benchmark_consumers_and_heartbeat_adapter(
+    tmp_path: Path,
+) -> None:
+    import importlib
+
+    microbench_models = importlib.import_module("benchmark.microbench.models")
+    assert microbench_models.CodexFailureObservation is CodexFailureObservation
+
+    from benchmark.runtime.worker import heartbeat_host_failure
+
+    wake_structured = tmp_path / "wake_structured"
+    wake_structured.mkdir()
+    (wake_structured / "stdout.jsonl").write_text(
+        '{"type":"turn.failed","error":{"code":"model_at_capacity"}}\n',
+        encoding="utf-8",
+    )
+    (wake_structured / "stderr.log").write_text("", encoding="utf-8")
+    structured = heartbeat_host_failure(wake_structured, {"ok": False})
+    assert structured["schema_version"] == "loopx_turn_host_failure_v0"
+    assert structured["kind"] == "provider_capacity"
+    assert structured["attempt"] == 1
+
+    wake_truncated = tmp_path / "wake_truncated"
+    wake_truncated.mkdir()
+    (wake_truncated / "stdout.jsonl").write_text("{truncated\n", encoding="utf-8")
+    (wake_truncated / "stderr.log").write_text("Server overloaded; please retry.\n", encoding="utf-8")
+    truncated = heartbeat_host_failure(wake_truncated, {"ok": False})
+    assert truncated["kind"] == "unknown"
+    assert truncated["attempt"] == 1
+
+
+def test_run_codex_cli_host_normalizes_unrecognized_oar_failure_kind(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    runtime = tmp_path / "rt"
+    runtime.mkdir()
+    fake_bin = tmp_path / "codex"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    class _BadFailureKindClient:
+        def open_session(self, params, *, timeout=None):
+            return {"session_key": "sk-bad", "native_session_id": "thread-bad"}
+
+        def prompt_stream(self, params, *, on_event=None, timeout=None, launch_guard=None, **kwargs):
+            raise OarHostError("custom_code", "weird error", failure_kind="unrecognized_vendor_kind")
+
+        def close_session(self, session_key, *, timeout=None):
+            return {"closed": True}
+
+    with pytest.raises(BuiltInHostError) as raised:
+        run_codex_cli_host(
+            _minimal_request(),
+            runtime_root=runtime,
+            project=project,
+            codex_bin=str(fake_bin),
+            oar_client=_BadFailureKindClient(),  # type: ignore[arg-type]
+            timeout_seconds=10,
+        )
+    assert raised.value.reason == "codex_cli_custom_code"
+    assert raised.value.failure_kind == "unknown"
+
+
+def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+    probes: list[dict[str, str] | None] = []
+
+    class _FakeProbeClient:
+        def probe_runtime(
+            self,
+            runtime_id: str,
+            *,
+            executable_path: str | None = None,
+            client_environment: dict[str, str] | None = None,
+            timeout: float | None = None,
+        ) -> dict[str, object]:
+            probes.append(dict(client_environment) if client_environment else None)
+            return {"available": True}
+
+    _OAR_CODEX_BINARY_CACHE.clear()
+    try:
+        client = _FakeProbeClient()
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/a"}, oar_client=client)  # type: ignore[arg-type]
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/a"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 1
+        # Different client_environment must not reuse cached probe from /a.
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/b"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 2
+        # Preserving mtime while changing file content size must also miss cache.
+        old_stat = codex_bin.stat()
+        codex_bin.write_text("#!/bin/sh\necho version-two-longer\n", encoding="utf-8")
+        import os
+
+        os.utime(codex_bin, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+        _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/b"}, oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 3
+        monkeypatch.setenv("LANG", "first")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        monkeypatch.setenv("LANG", "second")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        _require_codex_oar_binary(str(codex_bin), client_environment={}, oar_client=client)  # type: ignore[arg-type]
+        assert [env.get("LANG") if env else None for env in probes[3:]] == ["first", "second", None]
+        monkeypatch.setenv("LOOPX_WORKBENCH_TOKEN", "excluded-from-runtime")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 6
+    finally:
+        _OAR_CODEX_BINARY_CACHE.clear()
+
+
 @pytest.mark.parametrize(
     ("probe_action", "expected_reason", "expected_kind", "expected_retryable", "expected_max_attempts"),
     [
@@ -323,7 +435,7 @@ def test_codex_probe_error_kind_retry_and_cache_non_poisoning_matrix(
     codex = tmp_path / "codex-matrix"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = (str(codex), codex.stat().st_mtime_ns)
+    cache_key = _codex_binary_cache_key(str(codex), _client_environment())
     _OAR_CODEX_BINARY_CACHE.pop(cache_key, None)
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
 
@@ -373,7 +485,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
     codex = tmp_path / "codex-recover"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = (str(codex), codex.stat().st_mtime_ns)
+    cache_key = _codex_binary_cache_key(str(codex), _client_environment())
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
     # Even if a caller pre-seeds False, _require_codex_oar_binary must still re-probe.
     monkeypatch.setitem(_OAR_CODEX_BINARY_CACHE, cache_key, False)
@@ -404,7 +516,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
         lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("probe hung")),
     )
     assert _codex_binary_supports_oar(str(codex_timeout)) is False
-    assert (str(codex_timeout), codex_timeout.stat().st_mtime_ns) not in _OAR_CODEX_BINARY_CACHE
+    assert _codex_binary_cache_key(str(codex_timeout), _client_environment()) not in _OAR_CODEX_BINARY_CACHE
 
 
 @pytest.mark.parametrize(

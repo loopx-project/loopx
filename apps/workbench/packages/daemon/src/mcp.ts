@@ -99,6 +99,8 @@ export class McpRegistry {
 }
 
 export class McpManager {
+  private readonly cache = new Map<string, { at: number; pending: boolean; value: Promise<McpListing> }>();
+
   constructor(
     private readonly adapters: Map<string, AgentAdapter>,
     readonly entries: McpRegistry,
@@ -106,8 +108,35 @@ export class McpManager {
   ) {}
 
   /** Every instance whose adapter exposes either a config-backed or read-only MCP inventory. */
-  async listing(cwd?: string): Promise<McpListing> {
+  listing(cwd?: string): Promise<McpListing> {
     const effectiveCwd = cwd ? resolve(cwd) : this.defaultCwd?.();
+    const cacheKey = effectiveCwd ?? '';
+    // Match SkillsManager's short TTL + in-flight coalescing so concurrent polls do not
+    // stampede read-only OAR inventory probes. Mutating install/remove clears the cache.
+    const now = Date.now();
+    for (const [key, entry] of this.cache) {
+      if (!entry.pending && now - entry.at >= 3_000) this.cache.delete(key);
+    }
+    const hit = this.cache.get(cacheKey);
+    if (hit) return hit.value;
+    const entry = { at: now, pending: true, value: null as unknown as Promise<McpListing> };
+    const value = this.computeListing(effectiveCwd).then(
+      (result) => {
+        entry.pending = false;
+        entry.at = Date.now();
+        return result;
+      },
+      (err) => {
+        if (this.cache.get(cacheKey) === entry) this.cache.delete(cacheKey);
+        throw err;
+      },
+    );
+    entry.value = value;
+    this.cache.set(cacheKey, entry);
+    return value;
+  }
+
+  private async computeListing(effectiveCwd?: string): Promise<McpListing> {
     const results = await Promise.all(
       [...this.adapters.entries()].map(async ([id, adapter]): Promise<McpAgentListing | null> => {
         if (adapter.mcpServers) {
@@ -167,6 +196,7 @@ export class McpManager {
         outcomes.push({ agent: target, status: 'error', error: e instanceof Error ? e.message : String(e) });
       }
     }
+    this.cache.clear();
     return outcomes;
   }
 
@@ -177,5 +207,6 @@ export class McpManager {
     if (!adapter?.mcpServers || !adapter.mcpRemove) throw new HttpError(400, '此 agent 的 MCP 配置不支持写入');
     if (!adapter.mcpServers().some((s) => s.name === name)) throw new HttpError(404, `${agent} 没有名为 ${name} 的 MCP 服务`);
     adapter.mcpRemove(name);
+    this.cache.clear();
   }
 }
