@@ -915,6 +915,7 @@ export class OarSessionHub {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly pendingSessionKeys = new Set<string>();
   private pendingOpenScope = new AbortController();
+  private activeDisposeAllCount = 0;
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly degradedPersistenceBySession = new Map<string, PersistenceHealth>();
   private readonly resolveRuntime: RuntimeResolver;
@@ -1070,9 +1071,15 @@ export class OarSessionHub {
     if (!sessionKey) {
       throw new EffectRuntimeRequestError("sessionKey must be non-empty", "invalid_request");
     }
+    if (openSignal.aborted) {
+      throw normalizeOarError(openSignal.reason);
+    }
     const inflightClose = this.closingSessions.get(sessionKey);
     if (inflightClose) {
       await inflightClose.catch(() => {});
+    }
+    if (openSignal.aborted) {
+      throw normalizeOarError(openSignal.reason);
     }
     if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
@@ -1095,6 +1102,7 @@ export class OarSessionHub {
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
     let openedSession: Session | null = null;
     let unsubscribeOnFailure: (() => void) | undefined;
+    let observerActive = true;
     let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     let persistedOpenHealth: PersistenceHealth | null = null;
     let legacySessionId: string | null = null;
@@ -1124,6 +1132,7 @@ export class OarSessionHub {
         : params.cursorSdkModule
           ? await loadWorkbenchCursorRuntime(params.cursorSdkModule)
           : await this.resolveRuntime(params.runtimeId, params.clientEnvironment);
+      openSignal.throwIfAborted();
       const snapshot = params.workbenchEnvironment ? params.env : params.clientEnvironment;
       const processEnv = runtime.execution === "process"
         ? snapshot
@@ -1132,6 +1141,7 @@ export class OarSessionHub {
         : undefined;
       const sessionEnv = processEnv ?? (params.env ? { ...params.env, ...oarSecretDenyOverlay(params.env) } : undefined);
       const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
+      openSignal.throwIfAborted();
 
       if (installation.kind !== "available") {
         throw new EffectRuntimeRequestError(
@@ -1152,6 +1162,7 @@ export class OarSessionHub {
           const served = await mcpBridge.start();
           mcpServers.push(served.server);
           mcpAttached = true;
+          openSignal.throwIfAborted();
         } else if (callbackHostTools.length > 0) {
           throw new EffectRuntimeRequestError(
             `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
@@ -1296,6 +1307,7 @@ export class OarSessionHub {
       let failureNeedsFlush = false;
       const unsub = session.rawEvents(
         (record: RawEvent) => {
+          if (!observerActive) return;
           entry.lastActivityMs = Date.now();
           // A long turn may evict its native request header before settlement.
           if (entry.activeTurnAbort && entry.expectedMaxTokens !== undefined && !entry.turnBudgetError) {
@@ -1351,6 +1363,7 @@ export class OarSessionHub {
       };
       owner?.addEventListener("abort", release, { once: true });
       (entry as { unsubscribe: () => void }).unsubscribe = () => {
+        observerActive = false;
         owner?.removeEventListener("abort", release);
         unsub();
       };
@@ -1364,6 +1377,7 @@ export class OarSessionHub {
           : {}),
       };
     } catch (error) {
+      observerActive = false;
       try { unsubscribeOnFailure?.(); } catch { /* continue native cleanup */ }
       // Each resource gets its own cleanup attempt, including when a provider
       // throws synchronously. The caller must receive the original open error.
@@ -2061,17 +2075,27 @@ export class OarSessionHub {
   }
 
   async disposeAll(): Promise<number> {
-    // Native session startup has no cancellation API. Fence in-flight opens
-    // so a late provider result is disposed before it can publish a session.
-    this.pendingOpenScope.abort(new EffectRuntimeRequestError("OAR session hub was disposed during open", "oar_host_unavailable"));
-    this.pendingOpenScope = new AbortController();
-    const keys = [...this.sessions.keys()];
-    for (const key of keys) {
-      await this.closeSession(key).catch(() => {});
+    // Native session startup has no cancellation API. Fence in-flight and
+    // concurrent opens across the full disposal drain so a late provider result
+    // is disposed before it can publish a session.
+    this.activeDisposeAllCount += 1;
+    this.pendingOpenScope.abort(
+      new EffectRuntimeRequestError("OAR session hub was disposed during open", "oar_host_unavailable"),
+    );
+    try {
+      const keys = [...this.sessions.keys()];
+      for (const key of keys) {
+        await this.closeSession(key).catch(() => {});
+      }
+      if (this.closingSessions.size > 0) {
+        await Promise.allSettled([...this.closingSessions.values()]);
+      }
+      return keys.length;
+    } finally {
+      this.activeDisposeAllCount -= 1;
+      if (this.activeDisposeAllCount === 0) {
+        this.pendingOpenScope = new AbortController();
+      }
     }
-    if (this.closingSessions.size > 0) {
-      await Promise.allSettled([...this.closingSessions.values()]);
-    }
-    return keys.length;
   }
 }
