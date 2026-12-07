@@ -21,7 +21,7 @@ For named PRs, resolve heads and run repeatable `--target-exact-head NUMBER@HEAD
 
 Translate only explicit filters:
 
-- `--repo owner/repo`
+- `--repo owner/repo` (only for single-repository filtering, standalone non-Goal runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`; omit on Goal-managed scans when the Goal configures `pull_request_review.repositories`)
 - `--since ISO`
 - `--state open|merged|all`
 - `--limit N`; `--target-exact-head NUMBER@HEAD_OID` (repeatable direct read)
@@ -168,10 +168,12 @@ Do not approve from a passing smoke or a public-safe artifact alone.
 
 ## Autonomous Queue
 
-For recurring observation, keep one ignored checkpoint and use `loopx --format
-json pr-review --repo owner/repo --state open --autonomous-observation
---observation-state-file .local/pr-review-monitor.json` with the projected or handled
-exact-head flags when those durable receipts exist.
+For Goal-managed recurring observation (`--goal-id GOAL`), keep one ignored checkpoint and
+omit `--repo` when the Goal configures `pull_request_review.repositories` so multi-repository
+priority tiers (e.g., private VerifyTree pack repo ahead of public core repo) are scanned and
+ordered automatically: `loopx --format json pr-review --goal-id GOAL --state open --autonomous-observation --observation-state-file .local/pr-review-monitor.json`
+with the projected or handled exact-head flags when those durable receipts exist. Pass `--repo owner/repo`
+only for single-repository filtering, standalone (non-Goal) runs, or disambiguating `--target-exact-head` / `--check-merge-readiness`.
 
 Treat `candidate` as a preview, not a durable projection. Follow this order: durable
 Todo target-key readback -> `--projected-exact-head` -> exact-head review/comment

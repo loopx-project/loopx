@@ -686,6 +686,46 @@ def test_pr_review_skill_tracks_the_capability_policy_revision() -> None:
     assert re.search(r"policy_revision\s*==\s*\d+", skill) is None, skill
 
 
+def test_pr_review_autonomous_queue_guidance_preserves_goal_multirepo_tiers() -> None:
+    """Autonomous queue guidance must not tell Goal-managed callers to pass --repo.
+
+    Passing --repo owner/repo overrides Goal-configured pull_request_review.repositories
+    and silently bypasses multi-repository priority tiers on recurring observation.
+    """
+    from loopx.capabilities.pr_review_queue.catalog_entry import PR_REVIEW_CATALOG_ENTRY
+
+    repo_root = Path(__file__).resolve().parents[2]
+    skill = (repo_root / "skills/loopx-pr-review/SKILL.md").read_text(encoding="utf-8")
+    readme = (repo_root / "loopx/capabilities/pr_review_queue/README.md").read_text(encoding="utf-8")
+
+    autonomous_section = skill.split("## Autonomous Queue", 1)[1].split("## Failure", 1)[0]
+    normalized_section = " ".join(autonomous_section.split())
+    assert "pull_request_review.repositories" in normalized_section
+    assert "omit `--repo`" in normalized_section
+    assert "--goal-id GOAL" in normalized_section
+    assert "single-repository filtering" in normalized_section
+    assert "disambiguating `--target-exact-head` / `--check-merge-readiness`" in normalized_section
+    assert re.search(r"--repo\s+owner/repo[^\n`]*--autonomous-observation", skill) is None
+
+    normalized_readme = " ".join(readme.split())
+    assert "pull_request_review.repositories" in normalized_readme
+    assert "omit `--repo`" in normalized_readme
+    assert re.search(r"--repo\s+owner/repo[^`]*--autonomous-observation", readme) is None
+
+    autonomous_commands = [
+        PR_REVIEW_CATALOG_ENTRY["entry_command"],
+        *(
+            entry["command"]
+            for entry in PR_REVIEW_CATALOG_ENTRY["commands"]
+            if "--autonomous-observation" in entry["command"]
+        ),
+    ]
+    assert autonomous_commands
+    for command in autonomous_commands:
+        assert "[--repo <owner/repo>]" in command, command
+        assert re.search(r"(?<!\[)--repo\s+<owner/repo>", command) is None, command
+
+
 def test_motivation_publishes_existing_problem_context_before_implementation():
     contract = build_review_execution_contract()
     context = next(row for row in contract["evidence_requirements"]
