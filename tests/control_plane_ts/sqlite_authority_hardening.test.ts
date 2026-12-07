@@ -1298,52 +1298,93 @@ test("property: pool open-time swap eviction, atomic two-phase tightening, speci
   assert.equal(spSeed.status, "applied");
   if (spSeed.status !== "applied") return;
   closeSqliteAuthorityHandles(specialStore.path);
+  let setgidApplied = false;
   try {
     chmodSync(specialStore.path, 0o2600);
-    if ((statSync(specialStore.path).mode & 0o7777) === 0o2600) {
-      const spNext = await specialStore.commitAuthority(
-        authorityStoreCommitFixture(spSeed.provider_revision, "sp-2", 2, 2),
-      );
-      assert.equal(spNext.status, "applied");
-      assert.equal(statSync(specialStore.path).mode & 0o7777, 0o600);
-    }
+    setgidApplied = (statSync(specialStore.path).mode & 0o7777) === 0o2600;
   } catch {
     // Some container filesystems disallow setgid bit; skip only if chmod(0o2600) itself fails.
   }
+  if (setgidApplied) {
+    const spNext = await specialStore.commitAuthority(
+      authorityStoreCommitFixture(spSeed.provider_revision, "sp-2", 2, 2),
+    );
+    assert.equal(spNext.status, "applied");
+    assert.equal(statSync(specialStore.path).mode & 0o7777, 0o600);
+  }
 
-  // 4. Float journalSizeLimitBytes rejected; pool NaN / overflow config clamped safely.
+  // 4. Float journalSizeLimitBytes rejected; pool NaN / overflow config clamped safely; idleTtlMs: 0 evicts idle handles.
   assert.throws(() => new SqliteAuthorityStore(dir, "float-limit", { journalSizeLimitBytes: 0.5 }), RangeError);
   assert.throws(() => new SqliteAuthorityStore(dir, "float-limit-2", { journalSizeLimitBytes: 1024.75 }), RangeError);
   const safePool = configureSqliteAuthorityPool({ maxEntries: Number.NaN, idleTtlMs: 9_999_999_999 });
   assert.equal(Number.isInteger(safePool.maxEntries), true);
   assert.ok(safePool.idleTtlMs <= 2_147_483_647);
+  await specialStore.loadAuthority();
+  assert.ok(sqliteAuthorityPoolStats().idleCount >= 1);
+  configureSqliteAuthorityPool({ idleTtlMs: 0 });
+  assert.equal(sqliteAuthorityPoolStats().idleCount, 0, "idleTtlMs: 0 must immediately evict idle handles");
 
-  // 5. Small journalSizeLimitBytes (64 KiB) converges WAL size purely via SqliteAuthorityStore commits (NO manual PRAGMA wal_checkpoint!).
+  // 5. Small journalSizeLimitBytes (64 KiB) converges WAL size purely via SqliteAuthorityStore commits (NO manual PRAGMA wal_checkpoint!)
+  //    for BOTH default 4 KiB pages AND 16 KiB pages (proving wal_autocheckpoint derives from PRAGMA page_size).
   resetSqliteAuthorityPool();
   configureSqliteAuthorityPool({ enabled: true, maxEntries: 8, idleTtlMs: 30_000 });
   const walLimit = 64 * 1024;
-  const boundedStore = new SqliteAuthorityStore(dir, "auto-converge-wal-goal", {
-    journalSizeLimitBytes: walLimit,
-  });
-  let prevRev: string | null = null;
-  for (let step = 1; step <= 20; step += 1) {
-    const commit = authorityStoreCommitFixture(prevRev, `ac-${step}`, step, 1);
-    commit.next_projection = { ...commit.next_projection, payload: "x".repeat(16 * 1024), step };
-    const applied = await boundedStore.commitAuthority(commit);
-    assert.equal(applied.status, "applied");
-    if (applied.status !== "applied") return;
-    prevRev = applied.provider_revision;
+  for (const [goalName, preconfigurePageSize] of [
+    ["auto-converge-wal-4k-goal", null],
+    ["auto-converge-wal-16k-goal", 16_384],
+  ] as const) {
+    const pageBytes = preconfigurePageSize ?? 4096;
+    const boundedStore = new SqliteAuthorityStore(dir, goalName, {
+      journalSizeLimitBytes: walLimit,
+    });
+    if (preconfigurePageSize !== null) {
+      // Pre-create an empty 16 KiB page database (user_version = 0, no user tables) with private mode.
+      const prep = new driver.DatabaseSync(boundedStore.path, { allowExtension: false });
+      try {
+        prep.exec(`PRAGMA page_size = ${preconfigurePageSize}; PRAGMA journal_mode = WAL;`);
+      } finally {
+        prep.close();
+      }
+      chmodSync(boundedStore.path, 0o600);
+    }
+    let prevRev: string | null = null;
+    const steadyWalSizes: number[] = [];
+    for (let step = 1; step <= 20; step += 1) {
+      const commit = authorityStoreCommitFixture(prevRev, `ac-${goalName}-${step}`, step, 1);
+      commit.next_projection = { ...commit.next_projection, payload: "x".repeat(16 * 1024), step };
+      const applied = await boundedStore.commitAuthority(commit);
+      assert.equal(applied.status, "applied");
+      if (applied.status !== "applied") return;
+      prevRev = applied.provider_revision;
+      if (step >= 11 && existsSync(`${boundedStore.path}-wal`)) {
+        steadyWalSizes.push(statSync(`${boundedStore.path}-wal`).size);
+      }
+    }
+    // Two small tail commits clear the 16 KiB payload and then trigger a WAL reset with minimal frames,
+    // truncating -wal down to <= walLimit + one-commit slack (far below the ~262 KiB bug when assuming 4 KiB pages).
+    for (const tailIdx of [21, 22]) {
+      const tailCommit = authorityStoreCommitFixture(prevRev, `ac-${goalName}-tail-${tailIdx}`, tailIdx, 1);
+      const tailApplied = await boundedStore.commitAuthority(tailCommit);
+      assert.equal(tailApplied.status, "applied");
+      if (tailApplied.status !== "applied") return;
+      prevRev = tailApplied.provider_revision;
+    }
+    const walPath = `${boundedStore.path}-wal`;
+    if (existsSync(walPath)) {
+      const walBytes = statSync(walPath).size;
+      assert.ok(
+        walBytes <= walLimit + pageBytes + 4096,
+        `expected autocheckpointed WAL near ${walLimit} for ${goalName}, got ${walBytes}`,
+      );
+    }
+    for (const sample of steadyWalSizes) {
+      assert.ok(
+        sample <= walLimit + Math.max(32 * 1024, 4 * pageBytes),
+        `expected steady-state WAL for ${goalName} to stay bounded near ${walLimit}, got ${sample}`,
+      );
+    }
+    const audit = await boundedStore.verifyAuthorityHistory();
+    assert.equal(audit.status, "verified");
+    closeSqliteAuthorityHandles(boundedStore.path);
   }
-  // Subsequent small commit triggers WAL log restart after autocheckpoint and truncates -wal to <= walLimit.
-  const tailCommit = authorityStoreCommitFixture(prevRev, "ac-tail", 21, 1);
-  const tailApplied = await boundedStore.commitAuthority(tailCommit);
-  assert.equal(tailApplied.status, "applied");
-  const walPath = `${boundedStore.path}-wal`;
-  if (existsSync(walPath)) {
-    const walBytes = statSync(walPath).size;
-    assert.ok(walBytes <= walLimit + 32 * 1024, `expected autocheckpointed WAL near ${walLimit}, got ${walBytes}`);
-  }
-  const audit = await boundedStore.verifyAuthorityHistory();
-  assert.equal(audit.status, "verified");
-  closeSqliteAuthorityHandles(boundedStore.path);
 });

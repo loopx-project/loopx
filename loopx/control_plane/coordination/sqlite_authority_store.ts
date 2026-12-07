@@ -853,9 +853,11 @@ const SQLITE_DEFAULT_PAGE_BYTES = 4096;
 
 function ensureJournalSizeLimit(db: DatabaseSync, limitBytes: number): void {
   if (journalSizeLimitByHandle.get(db) === limitBytes) return;
+  const pageSizeRaw = Number(db.prepare("PRAGMA page_size").get()?.page_size ?? SQLITE_DEFAULT_PAGE_BYTES);
+  const pageBytes = Number.isInteger(pageSizeRaw) && pageSizeRaw >= 512 ? pageSizeRaw : SQLITE_DEFAULT_PAGE_BYTES;
   const targetPages =
-    limitBytes < DEFAULT_WAL_AUTOCHECKPOINT_PAGES * SQLITE_DEFAULT_PAGE_BYTES
-      ? Math.max(1, Math.floor(limitBytes / SQLITE_DEFAULT_PAGE_BYTES))
+    limitBytes < DEFAULT_WAL_AUTOCHECKPOINT_PAGES * pageBytes
+      ? Math.max(1, Math.floor(limitBytes / pageBytes))
       : DEFAULT_WAL_AUTOCHECKPOINT_PAGES;
   db.exec(`PRAGMA journal_size_limit = ${limitBytes}; PRAGMA wal_autocheckpoint = ${targetPages};`);
   journalSizeLimitByHandle.set(db, limitBytes);

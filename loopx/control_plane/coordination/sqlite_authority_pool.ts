@@ -109,7 +109,7 @@ export function configureSqliteAuthorityPool(
   };
   if (config.enabled) {
     ensureExitHook();
-    trimToCapacity(config.maxEntries);
+    trimToCapacity(config.idleTtlMs <= 0 ? 0 : config.maxEntries);
   } else {
     closeAllSqliteAuthorityHandles();
   }
