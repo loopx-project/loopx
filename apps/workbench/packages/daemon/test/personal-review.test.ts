@@ -61,7 +61,7 @@ async function setup(options: { fake?: 'notify' | 'quiet'; startError?: boolean 
   const thread = await manager.createThread({ agent: 'pi', cwd });
   const save = (patch: Partial<ReviewState>) => store.saveHubSetting('personalReview', { ...review.status(), ...patch });
   const due = () => { review.command(thread.id, 'review.on'); save({ nextReviewAt: iso(Date.now() - 1000), quietHours: { start: '00:00', end: '00:00' } }); };
-  const cli = async (args: string[], owner = thread.id) => JSON.parse((await exec(process.execPath, [resolve('bin/loochat'), ...args], {
+  const cli = async (args: string[], owner = thread.id) => JSON.parse((await exec(process.execPath, [resolve('bin/loopx-context'), ...args], {
     env: { ...process.env, ...service.environment(owner), ...borrowing.environment(owner) },
   })).stdout);
   return { dir, cwd, outside, store, manager, service, review, scheduler, adapters, thread, push, save, due, cli,
@@ -138,12 +138,12 @@ test('due review launches one dated private thread with summary only, clears nex
     h.due(); await Promise.all([h.scheduler.reviews(), h.scheduler.reviews(), h.scheduler.tick()]);
     const state = h.review.status(), thread = h.store.getThread(state.lastThreadId!)!;
     assert.equal(state.nextReviewAt, null); assert.equal(state.runsToday, 1); assert.ok(state.active);
-    assert.equal(thread.title, '盘点 · 2030-03-12'); assert.equal(thread.cwd, h.cwd);
+    assert.equal(thread.title, '03-12 盘点'); assert.equal(thread.cwd, h.cwd);
     assert.equal(thread.agent, 'pi'); assert.equal(thread.model, 'fake/think');
     assert.equal(thread.permissionMode, h.adapters.get('pi')!.capabilities.defaultPermissionMode ?? 'auto_edit');
     const started = h.store.listEventsOfType(thread.id, 'turn.started')[0]; assert.equal(started.data.review, true);
     const prompt = String(started.data.text);
-    for (const phrase of ['只读、只问', '一条 loochat notify', 'loochat quiet', 'loochat review next', 'loochat todo delegate', 'Useful preview', 'followUpPaused', '"running": false']) assert.ok(prompt.includes(phrase), phrase);
+    for (const phrase of ['只读、只问', '一条 loopx-context notify', 'loopx-context quiet', 'loopx-context review next', 'loopx-context todo delegate', 'Useful preview', 'followUpPaused', '"running": false']) assert.ok(prompt.includes(phrase), phrase);
     assert.ok(!prompt.includes('Full detail not to load'));
     assert.equal(h.store.listThreads().length, 2);
     h.release(); await wait(() => !h.review.status().active);

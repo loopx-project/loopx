@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import errno
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -13,6 +14,8 @@ from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import importlib
@@ -298,7 +301,7 @@ def _identity(
     operation: str | None,
     policy: LockAcquisitionPolicy,
 ) -> dict[str, object]:
-    return {
+    record: dict[str, object] = {
         "pid": os.getpid(),
         # A pid is only meaningful on the machine that wrote this record. Two
         # hosts sharing one runtime root can both read the holder, so the record
@@ -311,6 +314,10 @@ def _identity(
         ),
         "operation": _safe_label(operation or policy.value, fallback=policy.value),
     }
+    machine_id = lock_holder_machine_id()
+    if machine_id is not None:
+        record["machine_id"] = machine_id
+    return record
 
 
 def _holder_record(
@@ -423,6 +430,7 @@ _HOLDER_RECORD_FIELDS = frozenset(
         "lock_id",
         "policy",
         "host",
+        "machine_id",
         "pid",
         "agent_id",
         "operation",
@@ -471,6 +479,70 @@ def lock_holder_host_label() -> str:
     return _safe_label(socket.gethostname(), fallback="unknown")
 
 
+@lru_cache(maxsize=1)
+def lock_holder_machine_id() -> str | None:
+    """Return a stable opaque machine identifier digest across DHCP hostname shifts."""
+
+    raw_id = ""
+    if sys.platform == "darwin":
+        try:
+            completed = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=2,
+            )
+            if completed.returncode == 0:
+                match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', completed.stdout or "")
+                if match:
+                    raw_id = match.group(1).strip()
+        except (OSError, subprocess.SubprocessError):
+            raw_id = ""
+    elif os.name == "nt":
+        try:
+            winreg = importlib.import_module("winreg")
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "MachineGuid")
+                if isinstance(value, str):
+                    raw_id = value.strip()
+        except OSError:
+            raw_id = ""
+    else:
+        for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if text:
+                raw_id = text
+                break
+    if not raw_id:
+        return None
+    return hashlib.sha256(f"loopx-lock-machine-v1:{raw_id}".encode("utf-8")).hexdigest()[:24]
+
+
+def lock_holder_matches_local_machine(record: Mapping[str, object]) -> bool:
+    """Return whether a holder record was written by this local machine.
+
+    Prefer the opaque ``machine_id`` digest when recorded so macOS DHCP
+    hostname changes across reboots do not misclassify local crashed locks as
+    ``foreign_host``. Legacy records without ``machine_id`` keep fail-closed
+    hostname comparison.
+    """
+
+    record_mid = record.get("machine_id")
+    if isinstance(record_mid, str) and record_mid:
+        local_mid = lock_holder_machine_id()
+        return bool(local_mid and record_mid == local_mid)
+    return record.get("host") == lock_holder_host_label()
+
+
 # Liveness of a lock's last holder, read from its record alone. The kernel lock
 # is never probed: a probe would hold the lock for an instant, and a real
 # single-flight acquisition racing that instant would be refused for nothing.
@@ -510,7 +582,7 @@ def lock_holder_liveness(path: Path) -> tuple[str, dict[str, object]]:
     released_at = record.get("released_at")
     if isinstance(released_at, str) and released_at:
         return LOCK_HOLDER_RELEASED, record
-    if record.get("host") != lock_holder_host_label():
+    if not lock_holder_matches_local_machine(record):
         return LOCK_HOLDER_FOREIGN_HOST, record
     pid = record.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int):

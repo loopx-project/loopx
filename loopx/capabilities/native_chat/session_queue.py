@@ -1,7 +1,10 @@
 """The existing same-Session FIFO, preparation and recovery consumer."""
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
+import logging
+import math
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -10,6 +13,9 @@ import threading
 from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
 
 STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 12
+STEWARD_FAST_LANE_RESERVED_DEFAULT = 4
+
+LaneClass = Literal["fast", "slow"]
 
 
 def _resolve_steward_max_concurrent_lanes(controller: Any) -> int:
@@ -24,6 +30,46 @@ def _resolve_steward_max_concurrent_lanes(controller: Any) -> int:
     return STEWARD_MAX_CONCURRENT_LANES_DEFAULT
 
 
+def _resolve_steward_fast_lane_reserved_slots(controller: Any, limit: int) -> int:
+    if limit <= 1:
+        return 0
+    max_reservable = limit - 1
+    configured = getattr(controller, "steward_fast_lane_reserved_slots", None)
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 0:
+        return min(configured, max_reservable)
+    raw_env = os.environ.get("LOOPX_STEWARD_FAST_LANE_RESERVED_SLOTS", "").strip()
+    if raw_env.isdigit():
+        return min(int(raw_env), max_reservable)
+    return min(STEWARD_FAST_LANE_RESERVED_DEFAULT, max_reservable, max(1, limit // 3))
+
+
+def _resolve_steward_foreground_soft_timeout_sec(controller: Any) -> float | None:
+    configured = getattr(controller, "steward_foreground_soft_timeout_sec", None)
+    if configured is not None:
+        if isinstance(configured, bool) or not isinstance(configured, (int, float)):
+            return None
+        val = float(configured)
+        return val if math.isfinite(val) and val > 0 else None
+    raw_env = os.environ.get("LOOPX_STEWARD_FOREGROUND_SOFT_TIMEOUT_SECONDS", "").strip()
+    if raw_env:
+        try:
+            val = float(raw_env)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) and val > 0 else None
+    return None
+
+
+@dataclass(slots=True)
+class _StewardSlotLease:
+    """Single-use ownership handle for an acquired Steward lane concurrency slot."""
+
+    ticket: int
+    lane: LaneClass
+    released: bool = False
+    handed_off: bool = False
+
+
 class _StewardLaneWaitAborted(Exception):
     """Signal that a waiting Steward Topic Lane was closed or cancelled."""
 
@@ -33,45 +79,86 @@ class _StewardLaneWaitAborted(Exception):
 
 
 class _StewardLaneLimiter:
-    """FIFO concurrency gate for active upstream Steward Topic Lanes."""
+    """FIFO fast/slow-isolated concurrency gate for active upstream Steward lanes."""
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._waiters: deque[int] = deque()
+        self._waiter_lanes: dict[int, LaneClass] = {}
         self._next_ticket = 0
         self._active_count = 0
+        self._fast_active = 0
+        self._slow_active = 0
 
     def notify_all(self) -> None:
         """Wake queued Steward Topic Lanes after limit or cancellation changes."""
         with self._condition:
             self._condition.notify_all()
 
+    def _slot_available_locked(self, lane: LaneClass, limit: int, reserved_fast: int) -> bool:
+        if self._active_count >= limit:
+            return False
+        if lane == "fast":
+            return True
+        slow_limit = max(0, limit - reserved_fast)
+        return self._slow_active < slow_limit
+
+    def _can_acquire_locked(self, ticket: int, lane: LaneClass, limit: int, reserved_fast: int) -> bool:
+        if not self._slot_available_locked(lane, limit, reserved_fast):
+            return False
+        # Strict FIFO across all waiters whose lane currently has runnable capacity.
+        # Blocked slow waiters cannot starve an eligible fast interactive waiter behind them.
+        for queued_ticket in self._waiters:
+            if queued_ticket == ticket:
+                return True
+            queued_lane = self._waiter_lanes.get(queued_ticket, "fast")
+            if self._slot_available_locked(queued_lane, limit, reserved_fast):
+                return False
+        return False
+
+    def _decrement_active_locked(self, lane: LaneClass) -> None:
+        if self._active_count > 0:
+            self._active_count -= 1
+        if lane == "fast":
+            if self._fast_active > 0:
+                self._fast_active -= 1
+        elif self._slow_active > 0:
+            self._slow_active -= 1
+
     def acquire(
         self,
         controller: Any,
         *,
+        lane: LaneClass = "fast",
         is_cancelled: Callable[[], bool],
-    ) -> Literal["acquired", "closed", "cancelled"]:
-        """Wait in FIFO order for an active lane slot unless closed or cancelled."""
+    ) -> _StewardSlotLease:
+        """Wait in FIFO order for a lane slot unless closed or cancelled."""
         with self._condition:
             ticket = self._next_ticket
             self._next_ticket += 1
             self._waiters.append(ticket)
+            self._waiter_lanes[ticket] = lane
             acquired = False
             try:
                 while True:
                     if controller.closed.is_set():
-                        return "closed"
+                        raise _StewardLaneWaitAborted("closed")
                     if is_cancelled():
-                        return "cancelled"
+                        raise _StewardLaneWaitAborted("cancelled")
                     limit = _resolve_steward_max_concurrent_lanes(controller)
-                    if self._waiters and self._waiters[0] == ticket and self._active_count < limit:
-                        self._waiters.popleft()
+                    reserved_fast = _resolve_steward_fast_lane_reserved_slots(controller, limit)
+                    if self._can_acquire_locked(ticket, lane, limit, reserved_fast):
+                        self._waiters.remove(ticket)
+                        self._waiter_lanes.pop(ticket, None)
                         self._active_count += 1
+                        if lane == "fast":
+                            self._fast_active += 1
+                        else:
+                            self._slow_active += 1
                         acquired = True
                         if self._waiters and self._active_count < limit:
                             self._condition.notify_all()
-                        return "acquired"
+                        return _StewardSlotLease(ticket=ticket, lane=lane)
                     self._condition.wait(timeout=0.5)
             finally:
                 if not acquired:
@@ -79,14 +166,33 @@ class _StewardLaneLimiter:
                         self._waiters.remove(ticket)
                     except ValueError:
                         pass
+                    self._waiter_lanes.pop(ticket, None)
                     self._condition.notify_all()
 
-    def release(self) -> None:
-        """Release one active lane slot and wake waiting lanes."""
+    def release(self, lease: _StewardSlotLease | None = None) -> None:
+        """Release one active lane slot idempotently and wake waiting lanes."""
         with self._condition:
-            if self._active_count > 0:
-                self._active_count -= 1
+            if lease is None:
+                if self._active_count > 0:
+                    self._active_count -= 1
+                self._condition.notify_all()
+                return
+            if lease.released:
+                return
+            lease.released = True
+            self._decrement_active_locked(lease.lane)
             self._condition.notify_all()
+
+    def handoff(self, lease: _StewardSlotLease) -> bool:
+        """Release a soft-timed-out foreground slot once so waiting lanes proceed."""
+        with self._condition:
+            if lease.released:
+                return False
+            lease.released = True
+            lease.handed_off = True
+            self._decrement_active_locked(lease.lane)
+            self._condition.notify_all()
+            return True
 
 
 def _steward_lane_limiter(controller: Any) -> _StewardLaneLimiter:
@@ -110,6 +216,87 @@ def _turn_cancelled(controller: Any, session_id: str, turn_id: str) -> bool:
         return (session_id, turn_id) in getattr(controller, "cancelled_turns", ())
 
 
+def _classify_steward_turn_lane(
+    session: Mapping[str, Any] | None,
+    turn: Mapping[str, Any] | None,
+) -> LaneClass:
+    """Classify a Steward turn into 'fast' (interactive foreground) or 'slow' (heavy/background)."""
+    if isinstance(session, Mapping) and isinstance(session.get("steward_background_context"), Mapping):
+        return "slow"
+    if not isinstance(turn, Mapping):
+        return "fast"
+    explicit = turn.get("lane_class")
+    if explicit in ("fast", "slow"):
+        return explicit
+    request = turn.get("loopx_request")
+    if isinstance(request, Mapping):
+        req_lane = request.get("lane_class")
+        if req_lane in ("fast", "slow"):
+            return req_lane
+        if request.get("work_kind") in {"report", "native_turn", "scheduled_task"}:
+            return "slow"
+    if turn.get("loopx_execution") is True:
+        return "slow"
+    if turn.get("origin") in {"native_loopx", "peer", "scheduler", "background"}:
+        return "slow"
+    return "fast"
+
+
+def _emit_foreground_soft_timeout_handoff(
+    controller: Any,
+    *,
+    session_id: str,
+    turn_id: str,
+    lane: LaneClass,
+    soft_timeout_sec: float,
+) -> None:
+    payload = {
+        "lane": lane,
+        "soft_timeout_sec": soft_timeout_sec,
+        "slot_released": True,
+    }
+    with controller.lock:
+        event_buffer = getattr(controller, "turn_event_buffers", {}).get((session_id, turn_id))
+    store = getattr(controller, "store", None)
+    if event_buffer is not None:
+        try:
+            event_buffer.emit("turn.soft_timeout_handoff", payload)
+            if store is not None:
+                store.flush_events(session_id, turn_id)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Failed emitting turn.soft_timeout_handoff event", exc_info=True
+            )
+    elif store is not None:
+        try:
+            store.append_event(
+                session_id,
+                turn_id,
+                kind="turn.soft_timeout_handoff",
+                payload=payload,
+            )
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Failed appending turn.soft_timeout_handoff event", exc_info=True
+            )
+    hook = getattr(controller, "steward_foreground_soft_timeout_hook", None)
+    if callable(hook):
+        try:
+            hook(
+                session_id=session_id,
+                turn_id=turn_id,
+                lane=lane,
+                soft_timeout_sec=soft_timeout_sec,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Steward foreground soft-timeout hook failed: session=%s turn=%s",
+                session_id,
+                turn_id,
+                exc_info=True,
+            )
+
+
 @contextmanager
 def _acquire_steward_lane_slot(
     controller: Any,
@@ -121,25 +308,60 @@ def _acquire_steward_lane_slot(
 ) -> Iterator[None]:
     """Bound concurrent active upstream model Turns across Steward Topic Lanes."""
     channel_id = str((session or {}).get("channel_id") or "")
+    has_steward_ctx = isinstance(
+        (session or {}).get("steward_context") or (session or {}).get("steward_background_context"),
+        Mapping,
+    )
     if (
         not session
-        or not isinstance(session.get("steward_context"), dict)
+        or not has_steward_ctx
         or not channel_id.startswith("manager.external.native.")
         or _is_observation_only_monitor_turn(turn)
     ):
         yield
         return
     limiter = _steward_lane_limiter(controller)
-    outcome = limiter.acquire(
+    lane = _classify_steward_turn_lane(session, turn)
+    lease = limiter.acquire(
         controller,
+        lane=lane,
         is_cancelled=lambda: _turn_cancelled(controller, session_id, turn_id),
     )
-    if outcome != "acquired":
-        raise _StewardLaneWaitAborted(outcome)
+    timer: threading.Timer | None = None
     try:
+        soft_timeout_sec = _resolve_steward_foreground_soft_timeout_sec(controller) if lane == "fast" else None
+        if soft_timeout_sec is not None:
+            def _on_soft_timeout() -> None:
+                if controller.closed.is_set() or _turn_cancelled(controller, session_id, turn_id):
+                    return
+                if not limiter.handoff(lease):
+                    return
+                _emit_foreground_soft_timeout_handoff(
+                    controller,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    lane=lane,
+                    soft_timeout_sec=soft_timeout_sec,
+                )
+
+            candidate_timer = threading.Timer(soft_timeout_sec, _on_soft_timeout)
+            candidate_timer.daemon = True
+            try:
+                candidate_timer.start()
+            except RuntimeError:
+                logging.getLogger(__name__).warning(
+                    "Steward foreground soft-timeout timer start failed; proceeding without soft timeout: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                )
+            else:
+                timer = candidate_timer
         yield
     finally:
-        limiter.release()
+        if timer is not None:
+            timer.cancel()
+        limiter.release(lease)
 
 
 def _is_observation_only_monitor_turn(turn: dict[str, Any] | None) -> bool:
@@ -250,7 +472,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                                 continue
                     active = controller.store.load_turn(session_id, active_turn_id)
                     if active and active.get("status") not in TERMINAL_TURN_STATES:
-                        controller.closed.wait(0.05)
+                        wakeup.wait(timeout=0.05)
                         continue
                     controller.store.release_active_turn(session_id, active_turn_id)
             refreshed = controller.store.load_session(session_id)
@@ -357,6 +579,18 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 # A failed error checkpoint must not kill this queue worker;
                 # the next iteration reconciles the original durable state.
                 controller.closed.wait(0.25)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Steward lane setup failed before turn execution: session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                )
+                try:
+                    controller._fail_queue_preparation(session_id, turn_id, exc)
+                finally:
+                    controller._release_done_event((session_id, turn_id), done_event, drop_event=True)
+                continue
     finally:
         with controller.lock:
             worker = controller.session_queue_threads.get(session_id)

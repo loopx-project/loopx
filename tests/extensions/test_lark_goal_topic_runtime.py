@@ -202,7 +202,8 @@ def _reply_runner(state: dict[str, Any]):
             if "--dry-run" not in args:
                 mid = payload["data"]["message_id"]
                 state.setdefault("messages", {})[mid] = {
-                    "message_id": mid, "msg_type": state["reply_type"],
+                    "message_id": mid, "chat_id": "oc_public_fixture",
+                    "msg_type": state["reply_type"],
                     "body": {"content": state["reply_content"]},
                 }
         elif "+messages-mget" in args:
@@ -214,6 +215,7 @@ def _reply_runner(state: dict[str, Any]):
                     "items": [
                         {
                             "message_id": "om_reply_fixture",
+                            "chat_id": "oc_public_fixture",
                             "msg_type": state["reply_type"],
                             "body": {"content": state["reply_content"]},
                         }
@@ -2096,8 +2098,17 @@ def test_profile_poll_scopes_chat_wide_capture_to_the_consuming_bot_target(
     assert state["reply_text"] == "routed to goal-alpha"
 
 
+@pytest.mark.parametrize(
+    ("lineage", "command"),
+    [
+        ({}, "+messages-send"),
+        ({"root_id": "om_topic_alpha"}, "+messages-reply"),
+        ({"parent_id": "om_parent"}, "+messages-reply"),
+        ({"thread_id": "omt_thread"}, "+messages-reply"),
+    ],
+)
 def test_profile_poll_routes_the_only_goal_in_a_chat_without_querying_message_history(
-    tmp_path: Path,
+    tmp_path: Path, lineage: dict[str, str], command: str,
 ) -> None:
     from loopx.extensions.lark.goal_topic_runtime import (
         poll_lark_goal_topic_profile_once,
@@ -2140,6 +2151,8 @@ def test_profile_poll_routes_the_only_goal_in_a_chat_without_querying_message_hi
         "message_id": "om_incoming",
         "chat_id": "oc_public_fixture",
         "content": "hello",
+        "mentions": [{"id": "cli_public_fixture"}, {"id": "cli_other_fixture"}],
+        **lineage,
     }
 
     def provider_runner(
@@ -2147,27 +2160,46 @@ def test_profile_poll_routes_the_only_goal_in_a_chat_without_querying_message_hi
     ) -> subprocess.CompletedProcess[str]:
         raise AssertionError(f"event routing must not query message history: {args}")
 
-    result = poll_lark_goal_topic_profile_once(
-        profile="mew",
-        snapshot=snapshot,
-        runtime_root=tmp_path / "runtime",
-        answer=lambda route, text: (
-            "goal-alpha received hello"
-            if route.get("goal_id") == "goal-alpha" and text == "hello"
-            else "unexpected route"
-        ),
-        consume_runner=lambda _args: {
-            "returncode": 0,
-            "stdout": json.dumps(event) + "\n",
-            "stderr": "",
-        },
-        provider_runner=provider_runner,
-        reply_runner=_reply_runner({}),
-    )
+    state: dict[str, Any] = {}
+    answers = []
 
+    def answer(route: Mapping[str, Any], text: str) -> str:
+        answers.append((route["goal_id"], route["topic_root_message_id"], text))
+        return "received hello"
+
+    def poll() -> dict[str, object]:
+        return poll_lark_goal_topic_profile_once(
+            profile="mew",
+            snapshot=snapshot,
+            runtime_root=tmp_path / "runtime",
+            answer=answer,
+            consume_runner=lambda _args: {
+                "returncode": 0,
+                "stdout": json.dumps(event) + "\n",
+                "stderr": "",
+            },
+            provider_runner=provider_runner,
+            reply_runner=_reply_runner(state),
+        )
+
+    result = poll()
     assert result["event_count"] == 1
     assert result["replied_count"] == 1, result
     assert result["event_statuses"] == ["replied_and_acknowledged"]
+    assert poll()["event_statuses"] == ["already_acknowledged"]
+    assert answers == [("goal-alpha", "om_topic_alpha", "hello")]
+    sends = [
+        args
+        for args in state["calls"]
+        if "--dry-run" not in args and ("+messages-reply" in args or "+messages-send" in args)
+    ]
+    assert len(sends) == 1
+    assert command in sends[0]
+    if command == "+messages-send":
+        assert sends[0][sends[0].index("--chat-id") + 1] == event["chat_id"]
+    else:
+        assert sends[0][sends[0].index("--message-id") + 1] == event["message_id"]
+        assert "--reply-in-thread" in sends[0]
 
 
 def test_profile_poll_reports_ambiguous_topic_context_without_querying_message_history(

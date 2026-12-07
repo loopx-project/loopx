@@ -11,6 +11,19 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def selected_context_rows(content):
+    """Decode either native layout while keeping presentation metadata."""
+    view = json.loads(content)
+    if view.get("schema_version") != "context_capture_selection_v2":
+        return view["selections"]
+    prefixes = view["pointer_prefixes"]
+    return [
+        {"pointer": prefixes[prefix] + suffix, "value": value,
+         **(presentation[0] if presentation else {})}
+        for prefix, suffix, value, *presentation in view["selections"]
+    ]
+
+
 def selected_context_values(content):
     """Address selected facts independently of complete parent packaging."""
     values = {}
@@ -22,7 +35,7 @@ def selected_context_values(content):
             for key, child in children:
                 visit(pointer + "/" + str(key).replace("~", "~0").replace("/", "~1"), child)
 
-    for item in json.loads(content)["selections"]:
+    for item in selected_context_rows(content):
         visit(item["pointer"], item["value"])
     return values
 

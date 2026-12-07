@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.goals.activation import GoalActivationState, goal_activation_state
 from ..control_plane.goals.activation_service import set_goal_activation_state
 from ..control_plane.goals.deletion_service import (
@@ -68,6 +69,8 @@ class ChatGoalLifecycleActionMixin:
                     or "Goal lifecycle source identity is unavailable"
                 )
             )
+        if (expected := parameters.get("expected_state_fingerprint")) and fingerprint != expected:
+            raise ValueError("Goal source or state changed; refresh the original Goal and retry")
         return {
             "state_fingerprint": fingerprint,
             "source_basis": {
@@ -83,7 +86,7 @@ class ChatGoalLifecycleActionMixin:
 
         values = self._allowed_parameters(
             parameters,
-            allowed={"goal_id", "operation", "reason"},
+            allowed={"goal_id", "operation", "reason", "expected_state_fingerprint"},
         )
         goal_id = _opaque(values.get("goal_id"), field="goal_id")
         self._goal(goal_id)
@@ -95,6 +98,11 @@ class ChatGoalLifecycleActionMixin:
         result = {"goal_id": goal_id, "operation": operation}
         if values.get("reason"):
             result["reason"] = _text(values["reason"], field="reason", limit=600)
+        if "expected_state_fingerprint" in values:
+            fingerprint = values["expected_state_fingerprint"]
+            if operation != "stop" or not isinstance(fingerprint, str) or not BARE_SHA256_PATTERN.fullmatch(fingerprint):
+                raise ValueError("expected_state_fingerprint must be a SHA-256 digest for Goal Stop")
+            result["expected_state_fingerprint"] = fingerprint
         return result
 
     def _apply_goal_delete(
@@ -255,7 +263,8 @@ class ChatGoalLifecycleActionMixin:
             and expected_source_identity == current.get("source_identity")
         )
         idempotent_reapply = (
-            source_route_matches
+            "expected_state_fingerprint" not in parameters
+            and source_route_matches
             and current_state is target_state
             and current.get("changed") is False
             and current_fingerprint != expected_fingerprint

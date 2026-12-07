@@ -7,6 +7,7 @@ from collections.abc import Mapping
 
 from ...control_plane.runtime.public_safety import public_safe_compact_text
 from ..context_providers.base import ContextProvider
+from . import _SCOPED_FEEDBACK_ADAPTER
 from .candidate_review import build_reward_memory_candidate
 from .ingestion import (
     ingest_reward_memory_candidate,
@@ -14,7 +15,7 @@ from .ingestion import (
 )
 
 
-SCOPED_FEEDBACK_ADAPTER = "scoped_feedback"
+SCOPED_FEEDBACK_ADAPTER = _SCOPED_FEEDBACK_ADAPTER
 SCOPED_FEEDBACK_EVENT_SCHEMA_VERSION = "scoped_feedback_reward_memory_event_v0"
 SCOPED_FEEDBACK_ADAPTER_SCHEMA_VERSION = (
     "scoped_feedback_reward_memory_candidate_adapter_v0"

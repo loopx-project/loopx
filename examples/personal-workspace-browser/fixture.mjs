@@ -4,10 +4,11 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startViteDashboardServer } from "../dashboard-browser-smoke-support.mjs";
 import { testPythonCommand } from "../../scripts/test-python.mjs";
+import { legacyDashboardDir } from "../legacy-dashboard-paths.mjs";
 
 const require = createRequire(import.meta.url);
 export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+export const dashboardDir = legacyDashboardDir(repoRoot);
 export const outputDir = resolve(repoRoot, "output/playwright/personal-workspace");
 export const port = Number(process.env.LOOPX_PERSONAL_WORKSPACE_PORT ?? "5196");
 export const packaged = process.env.LOOPX_PERSONAL_WORKSPACE_PACKAGED === "1";

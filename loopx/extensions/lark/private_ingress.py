@@ -271,6 +271,13 @@ def _project_capture(_path: Path, row: Any) -> dict[str, Any]:
     return row
 
 
+def _base_private_source(source: object) -> dict[str, Any]:
+    """Compare private p2p source identity across top-level and topic/auto-topic lanes."""
+    if not isinstance(source, Mapping):
+        return {}
+    return {key: value for key, value in source.items() if key != "topic_ref"}
+
+
 class PrivateIngressObserver:
     def __init__(self, transport: Any) -> None:
         self.transport = transport
@@ -575,12 +582,14 @@ class PrivateIngressObserver:
                    and row.get("sender", {}).get("id") in bot_ids}
         # Live admission can complete while the provider read is in flight.
         # Re-read journals before declaring a gap, not the earlier snapshot.
+        carrier_base_source = _base_private_source(carrier["source"])
         captured = set()
         for row in self._records():
             # A prior context binding can have captured this same provider
             # source. Receipt existence is not current execution authority.
             original = row["event"]
-            if (row.get("profile") == profile and row.get("source") == carrier["source"]
+            if (row.get("profile") == profile
+                    and _base_private_source(row.get("source")) == carrier_base_source
                     and original.get("chat_type") == "p2p"
                     and original.get("chat_id") == chat and original.get("sender_id") == owner):
                 captured.add(row["event"]["message_id"])

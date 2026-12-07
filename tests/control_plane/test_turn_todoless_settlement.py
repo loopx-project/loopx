@@ -64,9 +64,41 @@ def _host(tmp_path, *, observation=True, changed=True, fail_once=False, stride_d
     # actual native prompt and produces an independently validated artifact.
     stride_json = json.dumps(stride_decision)
     source = f'''
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 args = sys.argv[1:]
-prompt = sys.stdin.read()
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "bound-planning-session"
+prompt = ""
+turn_started = False
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
+    if method == "initialize":
+        _send({{"id": req_id, "result": {{"userAgent": "codex-cli/0.169.1"}}}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_id = params.get("threadId") or thread_id
+        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
+        turn_started = True
+        break
+    elif req_id is not None:
+        _send({{"id": req_id, "result": {{}}}})
+if not turn_started:
+    raise SystemExit(0)
 root = pathlib.Path.cwd()
 counter = root / "host-count.txt"
 counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))
@@ -97,11 +129,13 @@ candidate = {{"schema_version": "loopx_turn_result_v0",
         "hypothesis_id": "hypothesis-existing", "probe_kind": "probe-existing",
         "evidence_ids": ["fixture:validated-plan"]}}),
     "work_evidence": ["artifact:plan.json"], "validation_evidence": ["check:plan-inputs"]}}
-pathlib.Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(candidate))
-print(json.dumps({{"type": "thread.started", "thread_id": "bound-planning-session"}}), flush=True)
+_send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": "turn-1", "item": {{"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(candidate)}}}}}})
+_send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "completed", "items": [], "error": None}}}}}})
+for _ in sys.stdin:
+    pass
 '''
     if not observation:
-        source = source.replace('pathlib.Path(args[args.index', 'candidate.pop("progress_observation_json")\npathlib.Path(args[args.index')
+        source = source.replace('_send({"method": "item/completed"', 'candidate.pop("progress_observation_json")\n_send({"method": "item/completed"')
     elif not changed:
         source = source.replace("surface-validated-plan", "surface-existing")
     if fail_once:
@@ -109,9 +143,10 @@ print(json.dumps({{"type": "thread.started", "thread_id": "bound-planning-sessio
 failed = root / "failed-once"
 if not failed.exists():
     failed.touch()
-    print(json.dumps({"type": "thread.started", "thread_id": "bound-planning-session"}), flush=True)
-    print(json.dumps({"type": "error", "error": {"code": "rate_limit_exceeded"}}), flush=True)
-    raise SystemExit(9)
+    _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "rate_limit_exceeded", "codexErrorInfo": "rateLimitExceeded"}}}})
+    for _ in sys.stdin:
+        pass
+    raise SystemExit(0)
 (root / "plan.json").write_text''')
     return write_python_host_fixture(tmp_path / "fixture-codex", f"#!{sys.executable}\n" + source.lstrip())
 
@@ -156,12 +191,17 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     detail = request["detail_ref"]
     reader = assert_host_capture_readback(detail, journal["plan"]["detail_ref"])
     if reader is not None:
-        pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
-        result_page = subprocess.run([*reader, "--select", pointer], capture_output=True, check=True, timeout=15)
+        hash_pointer = "/contract_binding/content_hash"
+        identity_pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+        result_page = subprocess.run([*reader, "--select", hash_pointer, "--select", identity_pointer],
+                                     capture_output=True, check=True, timeout=15)
         assert len(result_page.stdout) <= 12_000
         page = json.loads(result_page.stdout)
         assert page["eof"] and page["sha256"] == detail["captured_decision"]["sha256"]
-        assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": identity}]
+        assert json.loads(page["content"])["selections"] == [
+            {"pointer": hash_pointer, "value": request["source_decision_hash"]},
+            {"pointer": identity_pointer, "value": identity},
+        ]
     # Recover the original signed source from the compatible full reader,
     # without re-entering quota or requiring the model to carry a second copy.
     full_reader = (

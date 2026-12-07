@@ -1207,3 +1207,283 @@ def test_capability_show_teaches_agents_to_use_the_board() -> None:
     assert "experiment-board-reconcile" in usage["board_commands"]["reconcile"]
     assert "## Agent Usage" in rendered
     assert "read_experiment_board_before_launch_or_case_selection" in rendered
+
+
+def test_experiment_board_reexport_identity_parity() -> None:
+    import loopx.capabilities.benchmark_toolkit as toolkit
+    from loopx.capabilities.benchmark_toolkit import (
+        experiment_board,
+        experiment_identity,
+        public_trajectory,
+        runtime_observation,
+    )
+
+    identity_symbols = (
+        "_INSIGHT_STATUSES",
+        "_as_map",
+        "_as_list",
+        "_strip_domain_state_key",
+        "_reject_unknown_fields",
+        "_optional_token",
+        "_artifact_ref",
+        "_finite_number",
+        "_non_negative_int",
+        "_timestamp",
+        "_metric_map",
+        "_countability",
+        "_insight",
+        "_orchestrator_runtime",
+        "_orchestrator_runtime_key",
+    )
+    for name in identity_symbols:
+        assert getattr(experiment_board, name) is getattr(experiment_identity, name), name
+
+    runtime_symbols = (
+        "BenchmarkExperimentBoardValidationError",
+        "_RUN_STATUSES",
+        "_RUN_STATUS_TRANSITIONS",
+        "_TERMINAL_RUN_STATUSES",
+        "benchmark_run_status_is_terminal",
+        "_validate_benchmark_run_status_transition",
+        "_benchmark_experiment_board_observed_at",
+        "_advance_reconciled_benchmark_experiment_board_row",
+        "_select_reconciled_benchmark_experiment_board_row",
+    )
+    for name in runtime_symbols:
+        assert getattr(experiment_board, name) is getattr(runtime_observation, name), name
+
+    markdown_symbols = (
+        "_format_metric",
+        "_format_orchestrator_runtime",
+        "_join_codes",
+        "_render_table_section",
+        "render_benchmark_experiment_board_markdown",
+    )
+    for name in markdown_symbols:
+        assert getattr(experiment_board, name) is getattr(public_trajectory, name), name
+
+    assert (
+        toolkit.BenchmarkExperimentBoardValidationError
+        is runtime_observation.BenchmarkExperimentBoardValidationError
+    )
+    assert (
+        toolkit.render_benchmark_experiment_board_markdown
+        is public_trajectory.render_benchmark_experiment_board_markdown
+    )
+
+
+def test_moved_experiment_identity_field_validators_characterization() -> None:
+    from types import MappingProxyType
+
+    from loopx.capabilities.benchmark_toolkit import experiment_identity as ei
+
+    assert ei._as_map(MappingProxyType({"a": 1})) == {"a": 1}
+    assert ei._as_map("not-a-map") == {}
+    assert ei._as_list(["x", 1]) == ["x", 1]
+    assert ei._as_list("not-a-list") == []
+
+    original = {"run_id": "run-1", "domain_state_key": {"run_id": "run-1"}}
+    stripped = ei._strip_domain_state_key(original)
+    assert stripped == {"run_id": "run-1"}
+    assert "domain_state_key" in original
+
+    ei._reject_unknown_fields({"a": 1}, allowed={"a", "b"}, field="row")
+    with pytest.raises(ValueError, match="row contains unsupported fields: extra"):
+        ei._reject_unknown_fields({"a": 1, "extra": 2}, allowed={"a"}, field="row")
+
+    assert ei._optional_token(None, field="version") is None
+    assert ei._optional_token("", field="version") is None
+    with pytest.raises(ValueError, match="compact public-safe token"):
+        ei._optional_token("  ", field="version")
+    assert ei._optional_token(" v1.0 ", field="version") == "v1.0"
+    assert ei._artifact_ref("case-1.json", field="artifact_ref") == "case-1.json"
+    with pytest.raises(ValueError, match="compact public-safe token"):
+        ei._artifact_ref("dir/case-1.json", field="artifact_ref")
+
+    assert ei._finite_number(3, field="val", non_negative=True) == 3
+    with pytest.raises(TypeError, match="val must be numeric"):
+        ei._finite_number(True, field="val")
+    with pytest.raises(ValueError, match="val must be finite"):
+        ei._finite_number(float("inf"), field="val")
+    with pytest.raises(ValueError, match="val must be non-negative"):
+        ei._finite_number(-1, field="val", non_negative=True)
+
+    assert ei._non_negative_int(0, field="attempt") == 0
+    with pytest.raises(ValueError, match="attempt must be a non-negative integer"):
+        ei._non_negative_int(True, field="attempt")
+    with pytest.raises(ValueError, match="attempt must be a non-negative integer"):
+        ei._non_negative_int(-1, field="attempt")
+
+    assert ei._timestamp("2026-08-18T00:00:00+00:00", field="observed_at") == (
+        "2026-08-18T00:00:00+00:00"
+    )
+    with pytest.raises(ValueError, match="observed_at must be an ISO-8601 timestamp"):
+        ei._timestamp("not-a-ts", field="observed_at")
+    with pytest.raises(ValueError, match="observed_at must include a timezone"):
+        ei._timestamp("2026-08-18T00:00:00", field="observed_at")
+
+    metrics = ei._metric_map(
+        {
+            "zeta": {"value": 2, "total": 4, "unit": "cases", "higher_is_better": True},
+            "alpha": {"value": 1},
+        }
+    )
+    assert list(metrics) == ["alpha", "zeta"]
+    with pytest.raises(ValueError, match="at most 16 entries"):
+        ei._metric_map({f"m{i}": {"value": i} for i in range(17)})
+    with pytest.raises(ValueError, match="metrics.alpha.value is required"):
+        ei._metric_map({"alpha": {}})
+    with pytest.raises(ValueError, match="higher_is_better must be boolean"):
+        ei._metric_map({"alpha": {"value": 1, "higher_is_better": "yes"}})
+
+    assert ei._countability(
+        {
+            "score_countable": True,
+            "integrity_qualified": True,
+            "official_result_present": True,
+        }
+    ) == {
+        "integrity_qualified": True,
+        "official_result_present": True,
+        "score_countable": True,
+    }
+    with pytest.raises(TypeError, match="countability.score_countable must be boolean"):
+        ei._countability(
+            {
+                "integrity_qualified": True,
+                "official_result_present": True,
+                "score_countable": "yes",
+            }
+        )
+
+    assert ei._insight(None) == {"status": "pending"}
+    assert ei._insight({"status": "complete", "artifact_ref": "note.json"}) == {
+        "status": "complete",
+        "artifact_ref": "note.json",
+    }
+    with pytest.raises(ValueError, match="insight.status is unsupported"):
+        ei._insight({"status": "bogus"})
+
+    assert ei._orchestrator_runtime({}) is None
+    runtime = ei._orchestrator_runtime(
+        {"provider_id": "loopx", "version": "0.5.2", "revision": "abc123"}
+    )
+    assert runtime == {"provider_id": "loopx", "revision": "abc123", "version": "0.5.2"}
+    assert ei._orchestrator_runtime_key({}) == "none"
+    assert ei._orchestrator_runtime_key({"orchestrator_runtime": runtime}) == (
+        "loopx@0.5.2@abc123"
+    )
+
+
+def test_moved_runtime_observation_lifecycle_and_reconcile_characterization() -> None:
+    from loopx.capabilities.benchmark_toolkit import runtime_observation as ro
+
+    for status in ("completed", "runner_invalid", "cancelled"):
+        assert ro.benchmark_run_status_is_terminal(status) is True
+    for status in ("planned", "running", "unknown", None, 1):
+        assert ro.benchmark_run_status_is_terminal(status) is False
+
+    ro._validate_benchmark_run_status_transition(
+        {"status": "runner_invalid"}, {"status": "completed"}
+    )
+    with pytest.raises(
+        ro.BenchmarkExperimentBoardValidationError,
+        match="cannot move from completed to running",
+    ):
+        ro._validate_benchmark_run_status_transition(
+            {"status": "completed"}, {"status": "running"}
+        )
+
+    running = normalize_benchmark_experiment_board_row(
+        _running_baseline(observed_at="2026-08-18T00:10:00+00:00")
+    )
+    completed = normalize_benchmark_experiment_board_row(
+        _baseline(observed_at="2026-08-18T00:20:00+00:00")
+    )
+    assert ro._benchmark_experiment_board_observed_at(running).year == 2026
+
+    assert ro._advance_reconciled_benchmark_experiment_board_row(running, running) == (
+        running,
+        False,
+    )
+    older_completed = normalize_benchmark_experiment_board_row(
+        _baseline(observed_at="2026-08-18T00:05:00+00:00")
+    )
+    assert ro._advance_reconciled_benchmark_experiment_board_row(
+        completed, older_completed
+    ) == (completed, True)
+
+    same_ts_other = normalize_benchmark_experiment_board_row(
+        _running_baseline(observed_at="2026-08-18T00:10:00+00:00", arm_id="alt-arm")
+    )
+    with pytest.raises(ValueError, match="same observed_at timestamp"):
+        ro._advance_reconciled_benchmark_experiment_board_row(running, same_ts_other)
+
+    cancelled = normalize_benchmark_experiment_board_row(
+        _running_baseline(status="cancelled", observed_at="2026-08-18T00:30:00+00:00")
+    )
+    with pytest.raises(ValueError, match="conflicting terminal states"):
+        ro._advance_reconciled_benchmark_experiment_board_row(completed, cancelled)
+
+    with pytest.raises(ValueError, match="requires source rows"):
+        ro._select_reconciled_benchmark_experiment_board_row(None, [])
+    with pytest.raises(ValueError, match="requires source rows"):
+        ro.reconcile_normalized_benchmark_experiment_board_rows([running], [])
+
+    new_case = normalize_benchmark_experiment_board_row(
+        _baseline(case_id="case-99", run_id="run-99", observed_at="2026-08-18T00:25:00+00:00")
+    )
+    merged, counts = ro.reconcile_normalized_benchmark_experiment_board_rows(
+        [running], [completed, new_case]
+    )
+    assert [row["case_id"] for row in merged] == ["case-12", "case-99"]
+    assert merged[0]["status"] == "completed"
+    assert counts == {
+        "source_row_count": 2,
+        "candidate_run_count": 2,
+        "inserted": 1,
+        "updated": 1,
+        "unchanged": 0,
+        "stale_skipped": 0,
+    }
+
+
+def test_moved_public_trajectory_markdown_rendering_characterization() -> None:
+    from loopx.capabilities.benchmark_toolkit import public_trajectory as pt
+
+    assert pt._format_metric(None) == "n/a"
+    assert pt._format_metric({}) == "n/a"
+    assert pt._format_metric({"value": 3}) == "3"
+    assert pt._format_metric({"value": 3, "total": 10}) == "3/10"
+
+    assert pt._format_orchestrator_runtime(None) == "n/a"
+    assert pt._format_orchestrator_runtime(
+        {"provider_id": "loopx", "revision": "0123456789abcdef"}
+    ) == "loopx:0123456789ab"
+    assert pt._format_orchestrator_runtime(
+        {"provider_id": "loopx", "version": "1.2", "revision": "0123456789abcdef"}
+    ) == "loopx@1.2:0123456789ab"
+
+    assert pt._join_codes([]) == "none"
+    assert pt._join_codes("not-a-list") == "none"
+    assert pt._join_codes(["a", "b"]) == "a, b"
+
+    empty_table = pt._render_table_section("Empty", ["ColA", "ColB"], ["---", "---"], [])
+    assert empty_table[-1] == "| n/a | n/a |"
+
+    empty_rendered = pt.render_benchmark_experiment_board_markdown(
+        build_benchmark_experiment_board([])
+    )
+    assert "- Runs: `0`" in empty_rendered
+    assert "- next: `upsert_first_run_row`" in empty_rendered
+
+    four_arm_rendered = pt.render_benchmark_experiment_board_markdown(
+        build_benchmark_experiment_board(
+            _four_arm_rows(), four_arm_contract=_four_arm_contract()
+        )
+    )
+    assert "pp |" in four_arm_rendered
+    assert "## Runs" in four_arm_rendered
+    assert "## Comparisons" in four_arm_rendered
+    assert "## Factorial Contrasts" in four_arm_rendered
+    assert "## Agent Lifecycle" in four_arm_rendered

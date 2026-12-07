@@ -304,6 +304,7 @@ def test_steward_action_tools_fail_closed_outside_private_owner_scope(monkeypatc
 
 def test_offline_workbench_action_fails_closed_and_invalid_arguments_report_repairs(monkeypatch, tmp_path):
     monkeypatch.delenv(WORKBENCH_STEWARD_CREDENTIAL_ENV, raising=False)
+    monkeypatch.delenv("LOOPX_WORKBENCH_DATA_DIR", raising=False)
     monkeypatch.delenv("LOOCHAT_DATA_DIR", raising=False)
     monkeypatch.delenv("WORKBENCH_STATE_DIR", raising=False)
     inspector, records = _make_inspector(tmp_path, owner_scope=True, scope="owner_portfolio")

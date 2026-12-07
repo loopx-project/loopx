@@ -923,6 +923,7 @@ def test_verified_managed_session_construction_binds_direct_read_default_without
         )
         assert not reused
         adapter = fixture.runtime.adapters[session["session_id"]]
+    assert starts[-1]["requires_native_turn_options"] is True
     assert adapter.session._managed_goal_read_default is True
     assert adapter.session._native_task_policy_used is False
     wire = _capture_native_dispatch(

@@ -1254,6 +1254,7 @@ def build_host_loop_activation_packet(
     available_capabilities: list[str] | None = None,
     fresh_agent_default: bool = False,
     thread_binding: dict[str, Any] | None = None,
+    resolve_local_executable: bool = False,
 ) -> dict[str, Any]:
     canonical = normalize_agent_type(agent_type)
     identity = _identity_state(
@@ -1339,6 +1340,7 @@ def build_host_loop_activation_packet(
             agent_id=str(selected_agent_id) if selected_agent_id else None,
             runtime_root=runtime_root,
             registry=registry,
+            resolve_local_executable=resolve_local_executable,
         )
     elif canonical == "kiro-cli":
         surface = kiro_cli_activation(commands, cli_bin)

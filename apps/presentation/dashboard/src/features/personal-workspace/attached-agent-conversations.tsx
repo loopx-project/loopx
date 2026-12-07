@@ -92,8 +92,11 @@ async function readVisiblePage(params: URLSearchParams, current: () => boolean):
   return forward ? page : {...page, after: newestBoundary, has_more: newerAvailable};
 }
 
+export type AttachedFeedback = {sessionId: string; text: string; onApplied: () => void};
+
 /** Remount on binding changes so history, live readers and pending input cannot cross Sessions. */
-export function AttachedConversation({goalId, binding, agentLabel, hostSurfaces, zh, reconnect}: {
+export function AttachedConversation({goalId, binding, agentLabel, hostSurfaces, zh, reconnect, feedback}: {
+  feedback?: AttachedFeedback;
   goalId: string; binding: Binding; agentLabel?: string; hostSurfaces?: readonly string[]; zh: boolean; reconnect: () => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -492,6 +495,12 @@ export function AttachedConversation({goalId, binding, agentLabel, hostSurfaces,
     try {sessionStorage.setItem(`${cacheKey}:draft`, text);}
     catch {setRecoveryError(zh ? "草稿无法保存在此浏览器，请复制保留后重试。" : "This browser cannot retain the draft; copy it before retrying.");}
   }
+  // The native binding owns its draft and any pending delivery receipt.
+  useEffect(() => {
+    if (!feedback || feedback.sessionId !== binding.binding_ref || !snapshot || awaitingReceipt || sending || recoveryError || bindingReadRejected) return;
+    editDraft(draft ? `${draft}\n${feedback.text}` : feedback.text);
+    feedback.onApplied();
+  }, [feedback, binding.binding_ref, snapshot, awaitingReceipt, sending, recoveryError, bindingReadRejected, draft]);
   function nextReply() {
     try {sessionStorage.removeItem(cacheKey); sessionStorage.removeItem(`${cacheKey}:draft`); receiptGeneration.current++; setSubmission(null); setDraft(""); setError(""); setRecoveryError("");}
     catch {setError(zh ? "无法清理回复回执。" : "Reply recovery could not be cleared.");}

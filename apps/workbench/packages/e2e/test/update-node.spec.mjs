@@ -19,7 +19,7 @@ function git(cwd, ...args) {
 }
 
 function makeFixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'loochat-update-node-'));
+  const root = mkdtempSync(join(tmpdir(), 'loopx-workbench-update-node-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -44,7 +44,7 @@ function makeFixture(t) {
     }, null, 2),
   );
   writeFileSync(join(upstream, 'apps/workbench/start.mjs'), "console.log('fixture service started');\n");
-  const restartScript = '#!/usr/bin/env sh\necho "restart $*" >> "$LOOCHAT_TEST_STATE/restart.log"\n[ ! -e "$LOOCHAT_TEST_STATE/restart-fails" ] || exit 1\ncd "$(dirname "$0")/.." && npm start --silent\n';
+  const restartScript = '#!/usr/bin/env sh\necho "restart $*" >> "$LOOPX_WORKBENCH_TEST_STATE/restart.log"\n[ ! -e "$LOOPX_WORKBENCH_TEST_STATE/restart-fails" ] || exit 1\ncd "$(dirname "$0")/.." && npm start --silent\n';
   writeFileSync(join(upstream, 'apps/workbench/scripts/restart.sh'), restartScript);
   chmodSync(join(upstream, 'apps/workbench/scripts/restart.sh'), 0o755);
 
@@ -56,9 +56,9 @@ function makeFixture(t) {
   // npm skips network install while delegating `npm run build` to the real npm binary.
   const systemctlShim = `#!/usr/bin/env bash
 set -euo pipefail
-UNIT="$HOME/.config/systemd/user/loochat.service"
-DROP_DIR="$HOME/.config/systemd/user/loochat.service.d"
-echo "$*" >> "$LOOCHAT_TEST_STATE/systemctl.log"
+UNIT="$HOME/.config/systemd/user/loopx-workbench.service"
+DROP_DIR="$HOME/.config/systemd/user/loopx-workbench.service.d"
+echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/systemctl.log"
 if [[ " $* " == *" show -p FragmentPath "* ]]; then
   [[ -f "$UNIT" ]] && echo "$UNIT"
   exit 0
@@ -84,7 +84,7 @@ case "$*" in
 esac
 `;
   const npmShim = `#!/usr/bin/env sh
-echo "$*" >> "$LOOCHAT_TEST_STATE/npm.log"
+echo "$*" >> "$LOOPX_WORKBENCH_TEST_STATE/npm.log"
 if [ "$1" = "install" ]; then exit 0; fi
 exec "${realNpm}" "$@"
 `;
@@ -98,7 +98,7 @@ exec "${realNpm}" "$@"
   git(root, 'clone', '-q', upstream, clone);
   const unitDir = join(home, '.config/systemd/user');
   mkdirSync(unitDir, { recursive: true });
-  writeFileSync(join(unitDir, 'loochat.service'), `[Service]\nWorkingDirectory=${join(clone, 'apps/workbench')}\n`);
+  writeFileSync(join(unitDir, 'loopx-workbench.service'), `[Service]\nWorkingDirectory=${join(clone, 'apps/workbench')}\n`);
 
   const advanceUpstream = (label) => {
     writeFileSync(join(upstream, 'apps/workbench/revision.txt'), label);
@@ -108,8 +108,8 @@ exec "${realNpm}" "$@"
   };
 
   const runUpdater = (repoArg, dry = '0') =>
-    spawnSync('sh', [updateScript, 'loochat', join(home, 'daemon.sock'), repoArg, dry, '0'], {
-      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, LOOCHAT_TEST_STATE: state },
+    spawnSync('sh', [updateScript, 'loopx-workbench', join(home, 'daemon.sock'), repoArg, dry, '0'], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, LOOPX_WORKBENCH_TEST_STATE: state },
       encoding: 'utf8',
     });
 
@@ -130,11 +130,11 @@ for (const mode of ['branch', 'installed-detached', 'detached']) {
     if (mode !== 'branch') git(clone, 'checkout', '--detach', '-q', 'HEAD');
     if (mode === 'installed-detached') {
       git(clone, 'sparse-checkout', 'set', 'apps/workbench');
-      writeFileSync(join(clone, '.git/loochat-installed-revision'), `${git(clone, 'rev-parse', 'HEAD')}\n`);
+      writeFileSync(join(clone, '.git/loopx-workbench-installed-revision'), `${git(clone, 'rev-parse', 'HEAD')}\n`);
     }
     const oldWorkdir = join(clone, 'apps/workbench');
     writeFileSync(join(oldWorkdir, 'runtime-local.txt'), 'keep the installed runtime bytes\n');
-    const marker = join(clone, '.git/loochat-installed-revision');
+    const marker = join(clone, '.git/loopx-workbench-installed-revision');
     const before = {
       head: git(clone, 'rev-parse', 'HEAD'),
       marker: existsSync(marker) ? readFileSync(marker, 'utf8') : null,
@@ -149,11 +149,11 @@ for (const mode of ['branch', 'installed-detached', 'detached']) {
     const failed = runUpdater(clone);
     assert.equal(failed.status, 0, failed.stdout + failed.stderr);
     assert.match(failed.stdout, /^fail build failed; the running daemon was left alone$/m);
-    assert.equal(existsSync(join(home, `.local/share/loochat-${candidate}`)), false);
-    assert.equal(existsSync(join(home, '.config/systemd/user/loochat.service.d')), false, 'no service switch before a successful build');
+    assert.equal(existsSync(join(home, `.local/share/loopx-workbench-${candidate}`)), false);
+    assert.equal(existsSync(join(home, '.config/systemd/user/loopx-workbench.service.d')), false, 'no service switch before a successful build');
     assert.equal(existsSync(join(state, 'restart.log')), false, 'the updater did not restart the active service');
     const restarted = spawnSync(join(oldWorkdir, 'scripts/restart.sh'), ['--no-build'], {
-      env: { ...process.env, HOME: home, LOOCHAT_TEST_STATE: state }, encoding: 'utf8',
+      env: { ...process.env, HOME: home, LOOPX_WORKBENCH_TEST_STATE: state }, encoding: 'utf8',
     });
     assert.deepEqual({
       head: git(clone, 'rev-parse', 'HEAD'),
@@ -172,33 +172,33 @@ test('update-node builds apps/workbench when given either monorepo root or apps/
   writeFileSync(join(clone, 'apps/workbench/runtime-local.txt'), 'not release source');
   const rev2 = advanceUpstream('v2');
   const check = runUpdater(clone, '1');
-  assert.match(check.stdout, new RegExp(`would update: .* -> loochat-${rev2}`));
+  assert.match(check.stdout, new RegExp(`would update: .* -> loopx-workbench-${rev2}`));
   assert.equal(git(clone, 'rev-parse', 'HEAD'), originalHead);
 
   const res2 = runUpdater(clone, '0');
   assert.equal(res2.status, 0, res2.stdout + res2.stderr);
-  assert.match(res2.stdout, new RegExp(`done: the service runs loochat-${rev2}`));
-  const snap2 = join(home, `.local/share/loochat-${rev2}`);
+  assert.match(res2.stdout, new RegExp(`done: the service runs loopx-workbench-${rev2}`));
+  const snap2 = join(home, `.local/share/loopx-workbench-${rev2}`);
   assert.equal(readFileSync(join(snap2, 'dist/built.txt'), 'utf8'), 'ok');
   assert.equal(readFileSync(join(snap2, 'revision.txt'), 'utf8'), 'v2', 'build the fetched tree, not the original checkout');
   assert.equal(existsSync(join(snap2, 'runtime-local.txt')), false, 'untracked runtime data does not enter a release');
   assert.equal(git(clone, 'rev-parse', 'HEAD'), originalHead, 'the old startup directory remains restartable after switching too');
   assert.equal(existsSync(join(snap2, 'unrelated')), false, 'snapshot contains workbench app root, not monorepo extras');
-  const pinPath = join(home, '.config/systemd/user/loochat.service.d/90-loochat-release.conf');
+  const pinPath = join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf');
   assert.match(readFileSync(pinPath, 'utf8'), new RegExp(`^WorkingDirectory=${snap2}$`, 'm'));
   assert.match(readFileSync(join(state, 'restart.log'), 'utf8'), /restart --no-build/);
 
   // Re-running on an already-switched snapshot reports current without rebuilding.
   const same = runUpdater(clone, '0');
   assert.equal(same.status, 0);
-  assert.match(same.stdout, new RegExp(`^current: the service already runs loochat-${rev2}$`, 'm'));
+  assert.match(same.stdout, new RegExp(`^current: the service already runs loopx-workbench-${rev2}$`, 'm'));
 
   // Advance again and pass <clone>/apps/workbench directly.
   const rev3 = advanceUpstream('v3');
   const res3 = runUpdater(join(clone, 'apps/workbench'), '0');
   assert.equal(res3.status, 0, res3.stdout + res3.stderr);
-  assert.match(res3.stdout, new RegExp(`done: the service runs loochat-${rev3}`));
-  assert.match(readFileSync(pinPath, 'utf8'), new RegExp(`^WorkingDirectory=${join(home, `.local/share/loochat-${rev3}`)}$`, 'm'));
+  assert.match(res3.stdout, new RegExp(`done: the service runs loopx-workbench-${rev3}`));
+  assert.match(readFileSync(pinPath, 'utf8'), new RegExp(`^WorkingDirectory=${join(home, `.local/share/loopx-workbench-${rev3}`)}$`, 'm'));
 
   // Unrelated subdirectories inside the monorepo still fail closed.
   const bad = runUpdater(join(clone, 'unrelated'), '0');
@@ -208,24 +208,24 @@ test('update-node builds apps/workbench when given either monorepo root or apps/
 test('update-node leaves the active service untouched when build fails and supports detached install.sh clones', (t) => {
   const { home, upstream, advanceUpstream, runUpdater } = makeFixture(t);
 
-  // Simulate an install.sh sparse detached checkout at ~/.local/share/loochat with default empty repo arg.
-  const sparseClone = join(home, '.local/share/loochat');
+  // Simulate an install.sh sparse detached checkout at ~/.local/share/loopx-workbench with default empty repo arg.
+  const sparseClone = join(home, '.local/share/loopx-workbench');
   mkdirSync(dirname(sparseClone), { recursive: true });
   git(home, 'clone', '--filter=blob:none', '--depth', '1', '--no-checkout', `file://${upstream}`, sparseClone);
   git(sparseClone, 'sparse-checkout', 'set', 'apps/workbench');
   git(sparseClone, 'fetch', '--depth', '1', 'origin', 'main');
   git(sparseClone, 'checkout', '--detach', '-q', 'FETCH_HEAD');
-  writeFileSync(join(sparseClone, '.git/loochat-installed-revision'), `${git(sparseClone, 'rev-parse', 'HEAD')}\n`);
-  const installed = readFileSync(join(sparseClone, '.git/loochat-installed-revision'), 'utf8');
-  writeFileSync(join(home, '.config/systemd/user/loochat.service'), `[Service]\nWorkingDirectory=${join(sparseClone, 'apps/workbench')}\n`);
+  writeFileSync(join(sparseClone, '.git/loopx-workbench-installed-revision'), `${git(sparseClone, 'rev-parse', 'HEAD')}\n`);
+  const installed = readFileSync(join(sparseClone, '.git/loopx-workbench-installed-revision'), 'utf8');
+  writeFileSync(join(home, '.config/systemd/user/loopx-workbench.service'), `[Service]\nWorkingDirectory=${join(sparseClone, 'apps/workbench')}\n`);
 
   const rev2 = advanceUpstream('v2-sparse');
   const ok = runUpdater('', '0');
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
-  assert.match(ok.stdout, new RegExp(`done: the service runs loochat-${rev2}`));
+  assert.match(ok.stdout, new RegExp(`done: the service runs loopx-workbench-${rev2}`));
   assert.equal(git(sparseClone, 'rev-parse', 'HEAD'), installed.trim());
-  assert.equal(readFileSync(join(sparseClone, '.git/loochat-installed-revision'), 'utf8'), installed);
-  assert.equal(readFileSync(join(home, `.local/share/loochat-${rev2}/revision.txt`), 'utf8'), 'v2-sparse');
+  assert.equal(readFileSync(join(sparseClone, '.git/loopx-workbench-installed-revision'), 'utf8'), installed);
+  assert.equal(readFileSync(join(home, `.local/share/loopx-workbench-${rev2}/revision.txt`), 'utf8'), 'v2-sparse');
 
   // Break the workbench build on upstream and verify active WorkingDirectory stays on rev2.
   writeFileSync(
@@ -238,9 +238,9 @@ test('update-node leaves the active service untouched when build fails and suppo
 
   const failed = runUpdater('', '0');
   assert.match(failed.stdout, /^fail build failed; the running daemon was left alone$/m);
-  assert.equal(existsSync(join(home, `.local/share/loochat-${revBroken}`)), false);
-  const pinPath = join(home, '.config/systemd/user/loochat.service.d/90-loochat-release.conf');
-  assert.match(readFileSync(pinPath, 'utf8'), new RegExp(`^WorkingDirectory=${join(home, `.local/share/loochat-${rev2}`)}$`, 'm'));
+  assert.equal(existsSync(join(home, `.local/share/loopx-workbench-${revBroken}`)), false);
+  const pinPath = join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf');
+  assert.match(readFileSync(pinPath, 'utf8'), new RegExp(`^WorkingDirectory=${join(home, `.local/share/loopx-workbench-${rev2}`)}$`, 'm'));
 });
 
 test('a failed first service switch can restart the untouched original checkout', t => {
@@ -255,7 +255,7 @@ test('a failed first service switch can restart the untouched original checkout'
   assert.match(failed.stdout, /fixture service started/, 'rollback executed the original npm start');
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   assert.deepEqual(checkoutBytes(clone), bytes);
-  assert.match(readFileSync(join(home, '.config/systemd/user/loochat.service.d/90-loochat-release.conf'), 'utf8'),
+  assert.match(readFileSync(join(home, '.config/systemd/user/loopx-workbench.service.d/90-loopx-workbench-release.conf'), 'utf8'),
     new RegExp(`^WorkingDirectory=${oldWorkdir}$`, 'm'));
   assert.match(readFileSync(join(state, 'restart.log'), 'utf8'), /restart --no-build/);
 });
@@ -267,11 +267,11 @@ test('branch selection preserves local-ahead releases and refuses divergent upst
   git(clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'local-ahead');
   const head = git(clone, 'rev-parse', 'HEAD'), short = git(clone, 'rev-parse', '--short', 'HEAD');
   const ok = runUpdater(clone);
-  assert.match(ok.stdout, new RegExp(`done: the service runs loochat-${short}`));
-  assert.equal(readFileSync(join(home, `.local/share/loochat-${short}/local.txt`), 'utf8'), 'local-ahead revision');
+  assert.match(ok.stdout, new RegExp(`done: the service runs loopx-workbench-${short}`));
+  assert.equal(readFileSync(join(home, `.local/share/loopx-workbench-${short}/local.txt`), 'utf8'), 'local-ahead revision');
   const divergent = advanceUpstream('upstream-diverged');
   const refused = runUpdater(clone);
   assert.match(refused.stdout, /^fail the clone has moved away from origin\/main; it needs a person$/m);
   assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
-  assert.equal(existsSync(join(home, `.local/share/loochat-${divergent}`)), false);
+  assert.equal(existsSync(join(home, `.local/share/loopx-workbench-${divergent}`)), false);
 });

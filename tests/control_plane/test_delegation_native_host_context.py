@@ -69,10 +69,8 @@ def test_original_material_reaches_capture_and_actual_codex_stdin(saved_handoff,
     # Turn, a paid model or a claim that a model adopted the material.
     executable, log = _fake_codex(root)
     prompt_file = root / "native-prompt.txt"
-    executable.write_text(executable.read_text().replace("prompt = sys.stdin.read()",
-        "prompt = sys.stdin.read()\npathlib.Path(os.environ['FAKE_CODEX_PROMPT']).write_text(prompt)"))
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-    monkeypatch.setenv("FAKE_CODEX_PROMPT", str(prompt_file))
+    monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt_file))
     result = run_codex_cli_host(host_request, runtime_root=worker.root,
         project=Path(binding["workspace"]), codex_bin=str(executable), registry_path=worker.registry,
         timeout_seconds=10)
