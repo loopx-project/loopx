@@ -1026,14 +1026,18 @@ export function Sidebar({
                   data-testid="sidebar-order-btn"
                   aria-label={byActivity ? t('sidebar.byProject') : t('sidebar.byActivity')}
                   aria-pressed={byActivity}
-                  title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
+                  title={
+                    byActivity
+                      ? (waitingOnYou > 0 ? t('sidebar.byProjectUrgent', waitingOnYou) : t('sidebar.byProjectHint'))
+                      : (waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivityHint'))
+                  }
                   onClick={toggleActivity}
                 >
                   <IconBell size={compact ? 19 : 16} />
                   {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
                 </button>
               )}
-              <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
+              <button className="round-btn" aria-label={t('sidebar.search')} title={onSearch ? t('sidebar.searchAll') : t('sidebar.search')} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
               {!down && (
@@ -1042,7 +1046,7 @@ export function Sidebar({
                   className={`round-btn sidebar-new-btn${newMenu !== null || mainDraftActive ? ' on' : ''}`}
                   data-testid="sidebar-new-btn"
                   aria-label={t('sidebar.new')}
-                  title={t('sidebar.new')}
+                  title={onNewMain ? t('sidebar.newHint') : t('sidebar.newThread')}
                   aria-haspopup={onNewMain ? 'menu' : undefined}
                   aria-expanded={onNewMain ? newMenu !== null : undefined}
                   onMouseDown={(e) => {
@@ -1155,6 +1159,7 @@ export function Sidebar({
                       aria-haspopup="menu"
                       aria-expanded={wsMenu !== null}
                       aria-label={t('sidebar.workspacesMore', wsHidden.length)}
+                      title={t('sidebar.workspacesMore', wsHidden.length)}
                       onClick={(e) => {
                         if (wsMenu !== null) { setWsMenu(null); return; }
                         const rect = e.currentTarget.getBoundingClientRect();

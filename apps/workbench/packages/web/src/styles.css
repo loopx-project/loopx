@@ -15837,3 +15837,33 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .loopx-group:has(.goal-details) .loopx-group-name,
 .overview-goal:has(.goal-details) .overview-goal-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* Floating hover/focus tooltip for icon-only controls across bars, rails and drawers. */
+.icon-tooltip {
+  position: fixed;
+  z-index: 90;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .icon-tooltip {
+    animation: icon-tooltip-in 110ms ease-out;
+  }
+}
+
+@keyframes icon-tooltip-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
