@@ -440,6 +440,42 @@ def test_active_managed_claim_stays_with_its_original_worktree(
     assert (gate_code, blocked["normal_delivery_allowed"], new_code, replay_code) == (0, False, 1, 1)
     assert blocked["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
     assert not blocked["interaction_contract"]["agent_channel"]["delivery_allowed"]
+    turn_id = "workspace-mismatch-explicit"
+    bound_guard = [*guard, "--codex-app", "--turn-instance-id", turn_id, "--todo-id", TODO]
+    bound_code, refused = cli(sibling, *bound_guard)
+    assert bound_code == 1 and not refused["should_run"], refused
+    assert refused["heartbeat_receipt"]["status"] == "not_committed"
+    disagreement = refused["action_selection_conflict"]
+    assert disagreement["kind"] == "not_admitted"
+    assert disagreement["execution_preparation"]["reason_code"] == "lease_workspace_divergence"
+    assert "original worktree" in refused["recommended_action"]
+    inspect = shlex.split(disagreement["lease_inspect_command"])
+    assert inspect[-6:] == ["task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO]
+    inspected_code, inspected = cli(sibling, *inspect[-6:])
+    assert inspected_code == 0 and inspected["active"], inspected
+    assert inspected["lease"]["owner"] == AGENT
+    assert inspected["lease"]["lease_epoch"] == before["leases"][0]["lease_epoch"]
+
+    capture_root = tmp_path / "explicit-captures"
+    capture_root.mkdir(mode=0o700)
+    capture_code, compact = cli(sibling, *bound_guard, "--context-delivery", "on",
+                                "--decision-output-root", str(capture_root))
+    assert capture_code == 1 and compact.get("action_selection_conflict") == disagreement, compact
+    captured = compact["captured_decision"]
+    detail_code, detail = cli(sibling, "quota", "context-read", "--capture-file", captured["path"],
+                             "--capture-sha256", captured["sha256"], "--select", "/action_selection_conflict",
+                             "--select", "/heartbeat_receipt")
+    assert detail_code == 0 and detail["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(detail["content"])["selections"]}
+    assert selected["/action_selection_conflict"] == disagreement
+    assert selected["/heartbeat_receipt"] == refused["heartbeat_receipt"]
+
+    lookup = ["quota", "receipt", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", turn_id]
+    receipt_code, missing = cli(sibling, *lookup)
+    assert receipt_code == 0 and missing["heartbeat_receipt"] is None
+    admitted_code, admitted = cli(child, *bound_guard)
+    assert admitted_code == 0 and admitted["execution_preparation"]["state"] == "ready", admitted
+    assert admitted["normal_delivery_allowed"] is True and admitted["heartbeat_receipt"]["turn_instance_id"] == turn_id
     assert new_claim["error_code"] == replay["error_code"] == "lease_workspace_divergence"
     code, unavailable = cli(tmp_path, *claim, "original-claim")
     assert code == 1 and unavailable["error_code"] == "lease_workspace_divergence"

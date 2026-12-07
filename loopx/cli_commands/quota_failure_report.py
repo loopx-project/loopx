@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -251,6 +252,17 @@ def quota_failure_payload(
                 "agent_must_attempt": error.admission_must_attempt,
                 "delivery_allowed": error.admission_delivery_allowed,
             }
+        preparation = error.execution_preparation
+        if preparation is not None:
+            selection_conflict["execution_preparation"] = preparation
+            if preparation["reason_code"] == "lease_workspace_divergence" and error.requested_todo_id:
+                inspect_argv = [*current_loopx_cli_argv(), "--registry", str(registry_path), "--format", "json"]
+                inspect_root = resolved_runtime_root or runtime_root_arg
+                if inspect_root is not None:
+                    inspect_argv.extend(["--runtime-root", str(inspect_root)])
+                inspect_argv.extend(["task-lease", "inspect", "--goal-id", args.goal_id,
+                                     "--todo-id", error.requested_todo_id])
+                selection_conflict["lease_inspect_command"] = shlex.join(inspect_argv)
         if error.retained_selection:
             selection_conflict["retained_selection"] = True
             selection_conflict["retained_selection_todo_id"] = error.selected_todo_id
