@@ -591,6 +591,18 @@ def _process_managed_session(
                 return
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
+    goal_fail_key = _failure_key("continuation.session", session_id)
+    if session.get("continue_goal") is True and not wctx.active(goal_fail_key):
+        from .managed_goal_continuation import advance_idle_session
+
+        try:
+            accepted = advance_idle_session(service, monitor, request["actor"])
+            wctx.clear(goal_fail_key)
+            if accepted is not None:
+                changed.append(_coerce_dict(accepted))
+                return
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            wctx.fail(goal_fail_key, "The original employee could not continue its Goal", exc, stage="managed_continuation")
     watch_fail_key, watch_target_key = _failure_key("watch.session", session_id), "managed-session-watch." + session_id
     if wctx.active(watch_fail_key, target_key=watch_target_key):
         return

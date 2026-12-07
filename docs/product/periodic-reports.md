@@ -1175,6 +1175,23 @@ withdrawn Agent registration, late dispatch and three distinct calendar windows
 in one File/SQLite journey. Paused and withdrawn stages must add no model call
 or reply; each admitted window must have exactly one original Core result.
 
+### Continuing an original managed employee’s Goal
+
+An owner can enable ongoing work on an existing, registered managed employee.
+Send `{"agent_id":"worker","continue_goal":true}` to
+`POST /api/chat/sessions/<original-session-id>/native-turn`. Use the registered
+Agent ID. The idle worker consults Core about the next eligible action and
+records each turn in the existing conversation. A blocked Todo stays open while
+other eligible work can continue. The existing admission policy bounds retries
+and preserves accepted attempts across restarts.
+
+To allow an employee to answer questions in one configured group, include its
+exact route key as `reply_route` when enabling continuation. The Inbox owner
+checks the original event and verifies delivery before acknowledging the question.
+Inspect the saved setting with `GET` on the same endpoint and `?agent_id=worker`.
+Send `{"agent_id":"worker","continue_goal":false}` to stop future turns and
+clear the reply route. An already running turn retains its lifecycle.
+
 Callers can discover eligible references on demand with
 `GET /api/chat/sessions/<original-session-id>/native-turn?calendar_task_sources=true`.
 The `calendar_task_sources` view reads the original Goal's canonical completed

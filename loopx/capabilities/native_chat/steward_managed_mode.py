@@ -560,6 +560,22 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
+    def configure_continuation(self, session_id: str, *, agent_id: str, continue_goal: bool,
+                               reply_route: str | None = None) -> dict[str, Any]:
+        if reply_route is not None and (not isinstance(reply_route, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", reply_route) or not continue_goal):
+            raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
+        if type(continue_goal) is not bool:
+            raise ValueError("continue_goal must be a boolean")
+        with self.controller._session_adapter_lock(session_id):
+            row = self.store.load_session(session_id)
+            if not row or not agent_id or row.get("managed_agent_id") != agent_id:
+                raise ValueError("the original managed Agent Session is required")
+            if continue_goal and (row.get("continue_goal") is not True or row.get("continuation_reply_route") != reply_route):
+                self.admit(self._request(session_id, agent_id, "continuation"))
+            self.store.update_session(session_id, continue_goal=continue_goal, continuation_reply_route=reply_route)
+        return {"ok": True, "session_id": session_id, "managed_agent_id": agent_id, "continue_goal": continue_goal, "reply_route": reply_route}
+
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
@@ -570,6 +586,8 @@ class ManagedSessionTurn:
         agents = goal["registered_agents"] if goal else []
         result: dict[str, Any] = {"ok": True, "session_id": session_id, "registered_agents": agents,
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
+        if session.get("continue_goal") is True and agent_id == session.get("managed_agent_id"):
+            result.update(continue_goal=True, reply_route=session.get("continuation_reply_route"))
         if operation_id is not None:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
@@ -673,12 +691,16 @@ class ManagedSessionTurn:
                todo_id: str | None = None, monitor_deadline: str | None = None,
                report_window: dict[str, Any] | None = None,
                scheduled_window: dict[str, Any] | None = None,
-               _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
+               _automatic: bool = False, _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
         with controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
+            if _automatic:
+                row = self.store.load_session(session_id)
+                if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
+                    raise ValueError("the original managed Session is unavailable for automatic continuation")
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:

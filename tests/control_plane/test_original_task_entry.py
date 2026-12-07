@@ -233,3 +233,24 @@ def test_original_http_task_reuses_requested_checker_and_session(environment, ca
         check_run = subprocess.run([sys.executable, "-I", "checks.py"], cwd=project, capture_output=True, text=True, timeout=10)
         assert check_run.returncode == 0 and "Ran 6 tests" in check_run.stderr
         assert hashlib.sha256((project / "checks.py").read_bytes()).hexdigest() == checker_hash
+
+
+def test_original_employee_continuation_survives_store_reopen(cart_host):
+    _, request, _, _, _, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    path = f"/api/chat/sessions/{sid}/native-turn"
+    store = ChatSessionStore(runtime / "chat")
+    assert not store.load_session(sid).get("continue_goal")
+    settings = {"agent_id": "codex", "continue_goal": True, "reply_route": "updates"}
+    status, observed = request(path, settings)
+    assert status == 200 and observed["continue_goal"], observed
+    status, observed = request(path + "?agent_id=codex")
+    assert status == 200 and observed["reply_route"] == "updates", observed
+    assert ChatSessionStore(runtime / "chat").load_session(sid)["continue_goal"]
+    status, _ = request(path, {**settings, "agent_id": "another"})
+    assert status >= 400
+    assert request(path, settings)[0] == 200
+    assert request(path, {"agent_id": "codex", "continue_goal": False})[0] == 200
+    row = store.load_session(sid)
+    assert not row["continue_goal"] and row["continuation_reply_route"] is None
