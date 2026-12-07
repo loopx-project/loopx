@@ -6,11 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..control_plane.runtime.public_safety import public_safe_compact_text
-from ..control_plane.testing.release_commit_qualification import (
-    EXACT_RELEASE_COMMIT_RECEIPT_SCHEMA_VERSION,
-    build_exact_release_commit_qualification,
-    collect_release_source_identity,
-)
 
 
 def register_canary_release_qualification_command(
@@ -69,6 +64,12 @@ def register_canary_release_qualification_command(
 
 
 def build_canary_release_qualification_payload(args: argparse.Namespace) -> dict[str, object]:
+    from ..control_plane.testing.release_commit_qualification import (
+        EXACT_RELEASE_COMMIT_RECEIPT_SCHEMA_VERSION,
+        build_exact_release_commit_qualification,
+        collect_release_source_identity,
+    )
+
     try:
         raw = json.loads(args.manifest_json.expanduser().read_text(encoding="utf-8"))
         if not isinstance(raw, dict):

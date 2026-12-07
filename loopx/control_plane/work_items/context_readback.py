@@ -119,9 +119,28 @@ def _attach_stride_meta_goal_context(
         return
     from .replan_context_codec import read_todo_stride_meta_goal
 
+    # Forward only the existing Explore cue projection. The typed owner
+    # matches it to the same question before looking up a settled proof.
+    yardstick_sources = []
+    sources = context.get("sources")
+    for source in sources if isinstance(sources, list) else []:
+        if not isinstance(source, dict) or source.get("kind") != "explore_turn_context":
+            continue
+        view = source.get("content")
+        graph = view.get("graph") if isinstance(view, dict) else None
+        if not isinstance(graph, dict) or "work_yardstick_capture" not in graph:
+            continue
+        yardstick_sources.append({
+            "kind": source["kind"], "capability_id": source.get("capability_id"),
+            "content": {
+                **{key: view[key] for key in ("ok", "graph_enabled", "goal_id", "agent_id", "todo_id") if key in view},
+                "graph": {key: graph[key] for key in ("work_yardstick_capture", "work_yardsticks") if key in graph},
+            },
+        })
     try:
         record = read_todo_stride_meta_goal(runtime_root=runtime_root, goal_id=goal_id,
-            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification")
+            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification",
+            yardstick_sources=yardstick_sources)
     except (ValueError, OSError, RuntimeError):
         context["stride_meta_goal"] = {"unavailable": True}
         return

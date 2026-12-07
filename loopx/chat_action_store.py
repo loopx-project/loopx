@@ -38,6 +38,7 @@ from .control_plane.collaboration.action_store_common import (
     store_idempotency,
     store_proposals,
 )
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .file_lock import exclusive_file_lock
 from .public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
 from .registry import atomic_write_json
@@ -93,9 +94,10 @@ __all__ = [
 class ChatActionStore:
     """Persist typed action previews and receipts in an explicit local root."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, operation_delivery_journal: OperationDeliveryJournal | None = None) -> None:
         self.root = Path(root).expanduser().resolve()
         self.path = self.root / "actions.json"
+        self.operation_delivery_journal = operation_delivery_journal
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
         if not self.path.exists():
@@ -107,6 +109,14 @@ class ChatActionStore:
                 if not self.path.exists():
                     atomic_write_json(self.path, self._empty_payload())
         os.chmod(self.path, 0o600)
+
+    @classmethod
+    def for_runtime(cls, runtime_root: Path) -> ChatActionStore:
+        """Open a runtime's action store with its independently retained delivery journal."""
+        return cls(
+            runtime_root / "chat" / "actions",
+            operation_delivery_journal=OperationDeliveryJournal(runtime_root),
+        )
 
     @staticmethod
     def _empty_payload() -> JsonDict:
@@ -198,6 +208,8 @@ class ChatActionStore:
                     raise ValueError(
                         "typed Chat action idempotency index is inconsistent"
                     )
+                if selected_kind == "operation.execute" and self.operation_delivery_journal is not None:
+                    self.operation_delivery_journal.bind_route()
                 return existing
 
             now = _utc_now()
@@ -224,6 +236,12 @@ class ChatActionStore:
                 "deferred_at": None,
                 "applied_at": None,
             }
+            if selected_kind == "operation.execute" and self.operation_delivery_journal is not None:
+                proposal_id, created_at = self.operation_delivery_journal.enroll(proposal)
+                if proposal_id in proposals:
+                    raise ActionConflictError("operation delivery journal conflicts with the local proposal index")
+                proposal["proposal_id"] = proposal_id
+                proposal["created_at"] = created_at
             proposals[proposal_id] = proposal
             idempotency[key] = {
                 "proposal_id": proposal_id,
@@ -313,6 +331,16 @@ class ChatActionStore:
     def arm_operation(self, proposal_id: str) -> JsonDict:
         """Turn one provider-neutral preview into the canonical confirmation gate."""
         return _operations.arm_operation(self, proposal_id)
+
+    def start_operation_delivery(
+        self, proposal_id: str, *, confirmation_digest: str, binding: Mapping[str, object],
+    ) -> str:
+        return _operations.start_operation_delivery(
+            self, proposal_id, confirmation_digest=confirmation_digest, binding=binding,
+        )
+
+    def operation_delivery_dispatch(self, proposal: Mapping[str, object]) -> object:
+        return _operations.operation_delivery_dispatch(self, proposal)
 
     def record_operation_delivery(
         self, proposal_id: str, *, delivery: Mapping[str, object]

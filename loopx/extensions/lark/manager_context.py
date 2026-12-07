@@ -102,8 +102,10 @@ def manager_failure_reply(
         )
         for event in events
     )
+    has_attachments = isinstance(error, Mapping) and bool(error.get("attachments"))
+    can_prepare_recover = bool(preparation_recovery) and not has_attachments
     if code == "resume_failed" and native_active:
-        if preparation_recovery:
+        if can_prepare_recover:
             return code, (
                 "已收到你的消息，但原 Antigravity 会话仍在处理其他任务，暂未注入本条输入。"
                 "请求已保留；待原会话空闲且没有后续重交时，原队列会自动按顺序接续回复"
@@ -113,13 +115,13 @@ def manager_failure_reply(
             "已收到你的消息，但原 Antigravity 会话仍在处理其他任务，本次未能注入。"
             "请等待该会话空闲或在 Antigravity 中手动停止后重试。可用 /status 查看状态。"
         )
-    if code == "manager_authorization_unavailable" and preparation_recovery:
+    if code == "manager_authorization_unavailable" and can_prepare_recover:
         return code, ("已收到你的消息，但本轮在准备授权上下文时失败。请求已保留；只有核验为模型调用前失败、"
                       "连接恢复且没有后续重交时，原队列才会限次接续。可用 /status 查看状态。")
-    if code in {"model_auth_unavailable", "resume_failed"} and preparation_recovery:
+    if code in {"model_auth_unavailable", "resume_failed"} and can_prepare_recover:
         return code, ("已收到你的消息，但本轮准备执行器连接时失败。请求已保留；只有核验为模型调用前失败、"
                       "连接恢复且没有后续重交时，原队列才会按剩余次数接续。可用 /status 查看状态。")
-    if code == "execution_worker_exited_before_dispatch" and preparation_recovery:
+    if code == "execution_worker_exited_before_dispatch" and can_prepare_recover:
         return code, ("管家在请求交给执行器前中断，原请求已保留。系统会重新核验原消息和当前权限；"
                       "请求未被停止或替换时，原队列会限次接续。可用 /status 查看状态。")
     if code == "server_restarted":

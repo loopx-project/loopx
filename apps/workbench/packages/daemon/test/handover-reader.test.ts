@@ -15,7 +15,7 @@ import { ThreadManager } from '../src/threads.js';
 import { sessionEnvironment } from '../src/adapters/types.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cli = join(here, '../bin/loochat');
+const cli = join(here, '../bin/loopx-context');
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-handover-reader-'));
   const registry = new AgentRegistry(['pi', 'claude', 'codex', 'agy', 'traex', 'zcode'].map(adapter => ({
@@ -83,10 +83,10 @@ test('handover CLI reads ancestors without collaboration, pages safely and rejec
     const unrelated = await h.manager.createThread({ agent: 'pi', cwd: h.dir });
     h.store.updateThread(source.id, { agentSessionId: 'source-session', archivedAt: new Date().toISOString() });
     const env = h.coordination.environment(last.id)!;
-    assert.equal(env.LOOCHAT_TEAM_SOCKET, undefined);
-    assert.equal(env.LOOCHAT_TEAM_KEY, undefined);
+    assert.equal(env.LOOPX_WORKBENCH_TEAM_SOCKET, undefined);
+    assert.equal(env.LOOPX_WORKBENCH_TEAM_KEY, undefined);
     assert.equal(h.coordination.metadata(last.id), undefined);
-    assert.ok(h.coordination.environment(unrelated.id)?.LOOCHAT_HANDOVER_SOCKET);
+    assert.ok(h.coordination.environment(unrelated.id)?.LOOPX_WORKBENCH_HANDOVER_SOCKET);
     const overview = await runCli(['handover'], env);
     assert.equal(overview.code, 0);
     assert.deepEqual(overview.value.segments.map((s: any) => s.threadId), [source.id, middle.id, last.id]);
@@ -144,25 +144,25 @@ test('handover CLI reads ancestors without collaboration, pages safely and rejec
     }
     assert.equal(await post(h.socket, '/handover', 'wrong', { op: 'handover' }), 401);
     for (const op of ['send', 'spawn', 'stop', 'team', 'agents']) {
-      assert.equal(await post(h.socket, '/handover', env.LOOCHAT_HANDOVER_KEY, { op }), 403);
-      assert.equal(await post(h.socket, '/command', env.LOOCHAT_HANDOVER_KEY, { op }), 401);
+      assert.equal(await post(h.socket, '/handover', env.LOOPX_WORKBENCH_HANDOVER_KEY, { op }), 403);
+      assert.equal(await post(h.socket, '/command', env.LOOPX_WORKBENCH_HANDOVER_KEY, { op }), 401);
     }
     assert.deepEqual(h.store.listEvents(source.id, 0, -1), before, 'reads do not append events');
     const summary = await h.manager.handoverSummary(source.id, { carryFailed: true });
     assert.ok('summary' in summary);
     // The same clean brief the auto handover sends: where to look, a few lines of progress.
     assert.match(summary.summary, /# 接手/);
-    assert.match(summary.summary, /loochat history /);
+    assert.match(summary.summary, /loopx-context history /);
     assert.match(summary.summary, /看不到原对话/);
     assert.match(summary.summary, /git status、git diff 对齐现状再继续/);
-    assert.doesNotMatch(summary.summary, new RegExp(env.LOOCHAT_HANDOVER_KEY));
+    assert.doesNotMatch(summary.summary, new RegExp(env.LOOPX_WORKBENCH_HANDOVER_KEY));
     h.store.deleteThread(source.id);
     const pruned = await runCli(['handover'], env);
     assert.equal(pruned.code, 0);
     assert.deepEqual(pruned.value.segments.map((s: any) => s.threadId), [middle.id, last.id]);
     assert.equal((await runCli(['history', source.id], env)).code, 1);
     h.store.deleteThread(last.id);
-    assert.equal(await post(h.socket, '/handover', env.LOOCHAT_HANDOVER_KEY, { op: 'handover' }), 404);
+    assert.equal(await post(h.socket, '/handover', env.LOOPX_WORKBENCH_HANDOVER_KEY, { op: 'handover' }), 404);
   } finally { await h.close(); }
 });
 
@@ -313,12 +313,17 @@ test('all adapters inject handover credentials and run loochat in their fake age
     const combined = await h.manager.forkThread(source.id, { agent: 'pi', lightweight: true });
     await h.coordination.enable(combined.id);
     const env = h.coordination.environment(combined.id)!;
-    assert.ok(env.LOOCHAT_TEAM_KEY && env.LOOCHAT_HANDOVER_KEY);
-    assert.notEqual(env.LOOCHAT_TEAM_KEY, env.LOOCHAT_HANDOVER_KEY);
-    assert.equal(await post(h.socket, '/handover', env.LOOCHAT_TEAM_KEY, { op: 'handover' }), 401);
-    assert.equal(await post(h.socket, '/command', env.LOOCHAT_HANDOVER_KEY, { op: 'status' }), 401);
+    assert.ok(env.LOOPX_WORKBENCH_TEAM_KEY && env.LOOPX_WORKBENCH_HANDOVER_KEY);
+    assert.notEqual(env.LOOPX_WORKBENCH_TEAM_KEY, env.LOOPX_WORKBENCH_HANDOVER_KEY);
+    assert.equal(await post(h.socket, '/handover', env.LOOPX_WORKBENCH_TEAM_KEY, { op: 'handover' }), 401);
+    assert.equal(await post(h.socket, '/command', env.LOOPX_WORKBENCH_HANDOVER_KEY, { op: 'status' }), 401);
     assert.equal((await runCli(['handover'], env)).code, 0);
-    const normal = sessionEnvironment({ LOOCHAT_HANDOVER_KEY: 'inherited-key', LOOCHAT_HANDOVER_SOCKET: 'inherited-socket' });
+    const normal = sessionEnvironment({
+      LOOPX_WORKBENCH_HANDOVER_KEY: 'inherited-key', LOOPX_WORKBENCH_HANDOVER_SOCKET: 'inherited-socket',
+      LOOCHAT_HANDOVER_KEY: 'legacy-key', LOOCHAT_HANDOVER_SOCKET: 'legacy-socket',
+    });
+    assert.equal(normal.LOOPX_WORKBENCH_HANDOVER_KEY, undefined);
+    assert.equal(normal.LOOPX_WORKBENCH_HANDOVER_SOCKET, undefined);
     assert.equal(normal.LOOCHAT_HANDOVER_KEY, undefined);
     assert.equal(normal.LOOCHAT_HANDOVER_SOCKET, undefined);
   } finally { await h.close(); }

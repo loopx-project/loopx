@@ -58,6 +58,8 @@ helper delivery neither launches trials nor changes frozen historical arms.
 
 ## Current work
 
+- [Cross-Benchmark Golden Cases Portfolio](golden-cases/README.md) (`golden-cases/catalog.v0.json`) maintains a diversified, anti-cherry-picked selection of tasks across `edgebench`, `frontiercs2`, `lhtb`, `swe-marathon`, `deepswe`, `widesearch`, and `microbench`, pairing `uplift_discriminator` and `capability_probe` cases with `regression_sentinel` cases via `loopx benchmark golden-cases-{validate,curate,select}`.
+
 - [Dual-Model `Behavior Constraint × Efficiency` Microbenchmark (M1/M2/M3)](microbench/README.md) provides a bounded Tier-0 (`<15s` deterministic differential) and Tier-1 (1–3m Base vs Head `Codex GPT` + `DeepSeek V4.1 Flash` suite) for M1 scoped envelope recovery (`#9498`/`#9504`), M2 Stage-then-Swap / semantic-unit fold (`#9503`), and M3 basic claim/block/settle invariants, keeping long-horizon M4/M5 studies in `edgebench/`.
 
 - [Compare a local proxy with released scores](../docs/reference/benchmark-behavior-findings.md#compare-a-local-proxy-with-released-scores) covers source matching, missing feedback and the later-submission control for an offline study.

@@ -20,6 +20,20 @@ DECISION_FRESHNESS_CLASSIFICATION_PREFIXES = (
     "human_reward",
     "reward_overlay",
 )
+# Closed vocabularies for the values this module emits. Agent-facing
+# projections validate caller-supplied input against them instead of copying
+# arbitrary strings into a prompt.
+DECISION_EVENT_KINDS = (
+    "human_reward",
+    "operator_gate",
+    "operator_gate_resume_contract",
+    "decision_classification",
+)
+DECISION_FRESHNESS_STATES = (
+    "stale_rebase_required",
+    "rebase_required",
+    "fresh",
+)
 
 ParseTimestamp = Callable[[Any], Any]
 DecisionKinds = Callable[[dict[str, Any]], list[str]]
@@ -33,20 +47,23 @@ def decision_event_kinds(
     decision_classifications: set[str],
     classification_prefixes: tuple[str, ...] = DECISION_FRESHNESS_CLASSIFICATION_PREFIXES,
 ) -> list[str]:
+    human_reward, operator_gate, operator_gate_resume, decision_classification = (
+        DECISION_EVENT_KINDS
+    )
     kinds: list[str] = []
     if isinstance(run.get("human_reward"), dict):
-        kinds.append("human_reward")
+        kinds.append(human_reward)
     if isinstance(run.get("operator_gate"), dict):
-        kinds.append("operator_gate")
+        kinds.append(operator_gate)
     if isinstance(run.get("operator_gate_resume_contract"), dict):
-        kinds.append("operator_gate_resume_contract")
+        kinds.append(operator_gate_resume)
 
     classification = str(run.get("classification") or "").lower()
     if not kinds and (
         classification in decision_classifications
         or classification.startswith(classification_prefixes)
     ):
-        kinds.append("decision_classification")
+        kinds.append(decision_classification)
     return kinds
 
 
@@ -104,12 +121,13 @@ def build_decision_freshness_summary(
                 rebase_required_count += 1
             else:
                 fresh_count += 1
+            stale_rebase_required, rebase_required, fresh = DECISION_FRESHNESS_STATES
             if stale_by_age:
-                freshness_state = "stale_rebase_required"
+                freshness_state = stale_rebase_required
             elif newer_event_count:
-                freshness_state = "rebase_required"
+                freshness_state = rebase_required
             else:
-                freshness_state = "fresh"
+                freshness_state = fresh
 
             items.append(
                 {

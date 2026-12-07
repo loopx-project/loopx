@@ -832,3 +832,232 @@ def test_cli_rejects_explicit_empty_or_null_reducer_version(tmp_path: Path) -> N
         payload = json.loads(completed.stdout)
         assert payload["status"] == "invalid_request"
         assert "reducer_version" in payload["error"]
+
+
+def test_reexport_identity_parity_between_reducer_and_validation() -> None:
+    import loopx.capabilities.reward_memory as reward_memory_pkg
+    from loopx.capabilities.reward_memory import (
+        memory_utility,
+        utility_projection_validation,
+        utility_reducer,
+    )
+
+    moved_symbols = (
+        "MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION",
+        "MEMORY_UTILITY_REDUCER_VERSION",
+        "UTILITY_MIN",
+        "UTILITY_MAX",
+        "MAX_PROJECTION_SUBJECTS",
+        "MAX_PROJECTION_HISTORY",
+        "MAX_PROJECTION_REJECTIONS",
+        "MAX_PROJECTION_OBSERVATIONS",
+        "MAX_CONFLICT_FINGERPRINTS",
+        "MAX_REVIEW_REASON_CODES",
+        "MAX_HISTORY_EVIDENCE_REFS",
+        "_REF_RE",
+        "_MEMORY_DIGEST_RE",
+        "_OBSERVATION_ID_RE",
+        "_CONFLICT_FINGERPRINT_RE",
+        "_EVIDENCE_ORDER",
+        "_EVIDENCE_RANK",
+        "_LABEL_DIRECTIONS",
+        "_UTILITY_LABEL_ORDER",
+        "_PROJECTION_STATUSES",
+        "_REVIEW_STATES",
+        "_REVIEW_ACTIONS",
+        "_PROJECTION_BOOL_FIELDS",
+        "_PROJECTION_FALSE_FIELDS",
+        "_PROJECTION_COUNT_FIELDS",
+        "_REJECTED_ZERO_COUNT_FIELDS",
+        "_PROJECTION_FIELDS",
+        "_SUBJECT_PARITY_FIELDS",
+        "_CONFLICT_REJECTION_FIELDS",
+        "_REVIEW_PROPOSAL_FIELDS",
+        "_ReducerContext",
+        "_object",
+        "_enum",
+        "_exact_fields",
+        "_non_negative_int",
+        "_str_list",
+        "_assert_canonical_list",
+        "_ref",
+        "_observation_ref",
+        "_memory_digests",
+        "_opaque_refs",
+        "_scope",
+        "_timestamp",
+        "_bounded",
+        "_finite_float",
+        "_observation_from_history",
+        "_validate_projection_header",
+        "_validate_projection_status",
+        "_validate_projection_history",
+        "_validate_projection_rejections",
+        "_validate_projection_review_proposals",
+        "validate_reward_memory_utility_projection",
+    )
+    for name in moved_symbols:
+        assert getattr(utility_reducer, name) is getattr(
+            utility_projection_validation, name
+        ), name
+
+    assert utility_reducer._SCOPE_FIELDS is memory_utility._SCOPE_FIELDS
+    assert utility_reducer.ATTRIBUTION_LEVELS is memory_utility.ATTRIBUTION_LEVELS
+    for pkg_name in (
+        "MEMORY_UTILITY_PROJECTION_SCHEMA_VERSION",
+        "MEMORY_UTILITY_REDUCER_VERSION",
+        "UTILITY_MIN",
+        "UTILITY_MAX",
+        "validate_reward_memory_utility_projection",
+    ):
+        assert getattr(reward_memory_pkg, pkg_name) is getattr(
+            utility_projection_validation, pkg_name
+        ), pkg_name
+
+
+def test_moved_primitive_validators_characterization() -> None:
+    from loopx.capabilities.reward_memory import utility_projection_validation as upv
+
+    assert upv._object({"a": 1}, "obj") == {"a": 1}
+    with pytest.raises(ValueError, match="must be an object"):
+        upv._object(["a"], "obj")
+
+    assert upv._enum("ready", upv._PROJECTION_STATUSES, "status") == "ready"
+    with pytest.raises(ValueError, match="status is invalid"):
+        upv._enum("bogus", upv._PROJECTION_STATUSES, "status")
+
+    upv._exact_fields({"a": 1, "b": 2}, frozenset({"a", "b"}), "rec")
+    with pytest.raises(ValueError, match="missing=\\['b'\\], unknown=\\['c'\\]"):
+        upv._exact_fields({"a": 1, "c": 3}, frozenset({"a", "b"}), "rec")
+
+    assert upv._non_negative_int(0, "n") == 0
+    for bad_int in (True, -1, "0"):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            upv._non_negative_int(bad_int, "n")
+
+    assert upv._str_list(["a", "b"], "items") == ["a", "b"]
+    for bad_list in ("ab", [1]):
+        with pytest.raises(ValueError, match="list of strings"):
+            upv._str_list(bad_list, "items")
+
+    assert upv._assert_canonical_list(["a", "b"], ["a", "b"], "items") == ["a", "b"]
+    with pytest.raises(ValueError, match="sorted, unique, and canonical"):
+        upv._assert_canonical_list(["b", "a"], ["b", "a"], "items")
+
+    assert upv._ref("agent:stage2", "ref") == "agent:stage2"
+    for bad_ref in (" agent:stage2", "https://example.com", "/abs/path", "C:\\abs"):
+        with pytest.raises(ValueError, match="opaque public-safe reference"):
+            upv._ref(bad_ref, "ref")
+
+    obs_id = "muo_" + "a" * 64
+    assert upv._observation_ref(obs_id, "obs") == obs_id
+    with pytest.raises(ValueError, match="canonical observation id"):
+        upv._observation_ref("bad_" + "a" * 64, "obs")
+
+    assert upv._memory_digests([MEMORY_A, MEMORY_B], "digests") == [MEMORY_A, MEMORY_B]
+    with pytest.raises(ValueError, match="between 1 and 16"):
+        upv._memory_digests([], "digests")
+    with pytest.raises(ValueError, match="canonical memory digests"):
+        upv._memory_digests(["not-a-digest"], "digests")
+
+    assert upv._opaque_refs(["r1", "r2"], "refs", maximum=2, minimum=1) == ["r1", "r2"]
+    with pytest.raises(ValueError, match="between 1 and 2"):
+        upv._opaque_refs([], "refs", maximum=2, minimum=1)
+
+    scope = _context()["scope"]
+    assert upv._scope(scope, "scope") == scope
+    with pytest.raises(ValueError, match="invalid fields"):
+        upv._scope({"agent_id": "a"}, "scope")
+
+    assert upv._timestamp("2026-08-15T00:00:00+02:00", "ts") == "2026-08-15T00:00:00+02:00"
+    with pytest.raises(ValueError, match="include a timezone"):
+        upv._timestamp("2026-08-15T00:00:00", "ts")
+
+    assert upv._bounded(1.25, -1.0, 1.0) == 1.0
+    assert upv._finite_float(0.25, "x") == 0.25
+    for bad_float in (True, float("nan"), float("inf"), 10**1000):
+        with pytest.raises(ValueError, match="finite number"):
+            upv._finite_float(bad_float, "x")
+
+
+def test_moved_projection_validation_helpers_characterization() -> None:
+    from loopx.capabilities.reward_memory import utility_projection_validation as upv
+
+    obs = _observation(
+        proposal=_proposal(
+            label="harmful",
+            basis="deterministic_effect",
+            confidence=0.8,
+            evidence_refs=["effect:harmful"],
+        )
+    )
+    projection = _reduce([obs])
+    status, context, counts = upv._validate_projection_header(projection)
+    assert status == "ready"
+    assert counts["accepted_observation_count"] == 1
+
+    rebuilt = upv._observation_from_history(projection["observation_history"][0], context)
+    assert rebuilt == obs
+    bad_entry = deepcopy(projection["observation_history"][0])
+    bad_entry["observation_id"] = "muo_" + "f" * 64
+    with pytest.raises(ValueError, match="observation_id"):
+        upv._observation_from_history(bad_entry, context)
+
+    bad_header = deepcopy(projection)
+    bad_header["read_only"] = False
+    with pytest.raises(ValueError, match="read_only must be true"):
+        upv._validate_projection_header(bad_header)
+
+    subjects = projection["subjects"]
+    subject_by_id = {s["subject_id"]: s for s in subjects}
+    upv._validate_projection_status(projection, counts, subjects, status)
+    bad_status_counts = dict(counts)
+    bad_status_counts["accepted_observation_count"] = 0
+    with pytest.raises(ValueError, match="ready projection"):
+        upv._validate_projection_status(
+            {**projection, "projection_ready": True}, bad_status_counts, subjects, "ready"
+        )
+
+    upv._validate_projection_history(projection, counts, context, status, subject_by_id)
+    bad_history = deepcopy(projection)
+    bad_history["observation_history"][0]["observation_fingerprint"] = "muof_" + "0" * 64
+    with pytest.raises(ValueError, match="observation_fingerprint is invalid"):
+        upv._validate_projection_history(bad_history, counts, context, status, subject_by_id)
+
+    upv._validate_projection_rejections(projection, counts, status)
+    rejected = _reduce([{**obs, "schema_version": "memory_utility_observation_v99"}])
+    _, _, rejected_counts = upv._validate_projection_header(rejected)
+    upv._validate_projection_rejections(rejected, rejected_counts, "rejected")
+    bad_rejected = deepcopy(rejected)
+    bad_rejected["rejections"] = [{"reason_codes": ["x"], "observation_id": obs["observation_id"]}]
+    with pytest.raises(ValueError, match="delivery details"):
+        upv._validate_projection_rejections(bad_rejected, rejected_counts, "rejected")
+
+    upv._validate_projection_review_proposals(projection, status, subjects, subject_by_id)
+    missing_proposal = deepcopy(projection)
+    missing_proposal["review_proposals"] = []
+    with pytest.raises(ValueError, match="do not match subject review state"):
+        upv._validate_projection_review_proposals(
+            missing_proposal, status, subjects, subject_by_id
+        )
+
+
+def test_cold_direct_validation_module_validates_without_prior_reducer_import() -> None:
+    projection = _reduce([_observation()])
+    script = (
+        "import json, sys; "
+        "from loopx.capabilities.reward_memory.utility_projection_validation import ("
+        "validate_reward_memory_utility_projection); "
+        "data = json.loads(sys.stdin.read()); "
+        "out = validate_reward_memory_utility_projection(data); "
+        "assert out == data"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps(projection),
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr

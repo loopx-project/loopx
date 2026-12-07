@@ -22,7 +22,7 @@ before(async () => {
   await json(`/api/threads/${thread.id}/turns`, { text: 'edit file make outputs plan' }); await idle(thread.id);
 });
 after(async () => { await browser?.close(); await hub?.stop(); });
-const shots = process.env.LOOCHAT_E2E_SHOTS_DIR;
+const shots = process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR;
 const capture = async (page, name) => { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, name + '.png'), animations: 'disabled' }); } };
 const openGroup = async (page, name) => {
   const trigger = page.locator('.topbar-overview');

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Any
 
-from .session_recovery import native_session_digest, require_host_recovery_kind
+from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
 
 
+PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
+    {"goal_launch_not_allowed", "current_turn_selection_changed"}
+)
 HOST_FAILURE_SCHEMA_VERSION = "loopx_turn_host_failure_v0"
 HOST_FAILURE_KINDS = frozenset(
     {
@@ -151,6 +154,69 @@ def record_host_failure(
     journal["host_failure"] = build_host_failure_record(
         kind,
         attempt=int(journal["host_attempt_count"]),
+    )
+
+
+def record_failed_host_stage_journal(
+    journal: dict[str, Any],
+    *,
+    reason: str,
+    receipt: Mapping[str, Any],
+    result_kind: str,
+    failure_kind: str = "unknown",
+    recovery_kind: str | None = None,
+    native_session_sha256: str | None = None,
+    persist_journal: Callable[[dict[str, Any]], None],
+) -> None:
+    """Settle and persist a failed host_execute Turn journal snapshot."""
+    journal.update(
+        status="failed",
+        reason=reason,
+        receipt=dict(receipt),
+        completed_phases=[],
+        result_kind=result_kind,
+    )
+    record_host_failure(journal, kind=failure_kind)
+    if recovery_kind is not None:
+        journal["host_recovery"] = build_host_recovery_record(
+            recovery_kind, native_session_sha256=native_session_sha256,
+        )
+    else:
+        journal.pop("host_recovery", None)
+    persist_journal(journal)
+
+
+def record_predispatch_launch_rejection(
+    exc: BaseException,
+    journal: dict[str, Any],
+    *,
+    reason: str,
+    receipt: Mapping[str, Any],
+    result_kind: str,
+    native_session_sha256: str | None = None,
+    persist_journal: Callable[[dict[str, Any]], None],
+) -> None:
+    """Settle journal for pre-dispatch launch rejection and stamp non-invoked effects."""
+    record_failed_host_stage_journal(
+        journal,
+        reason=reason,
+        receipt=receipt,
+        result_kind=result_kind,
+        failure_kind="contract_rejected",
+        recovery_kind="resume_session" if native_session_sha256 is not None else None,
+        native_session_sha256=native_session_sha256,
+        persist_journal=persist_journal,
+    )
+    existing = getattr(exc, "execution_effects", None)
+    setattr(
+        exc,
+        "execution_effects",
+        {
+            **(dict(existing) if isinstance(existing, Mapping) else {}),
+            "host_invoked": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
     )
 
 

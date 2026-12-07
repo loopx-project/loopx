@@ -71,8 +71,9 @@ test('progress lines are read leniently and only the last one counts', () => {
   assert.equal(parseProgress('引用 [进度] 待验收 的写法'), null, 'only a line of its own counts');
   assert.equal(parseProgress(`[进度] 待验收：${'长'.repeat(300)}`)?.note.length, 200);
   const once = progressInstructions('hi');
-  assert.ok(once.startsWith('hi\n\n<loochat-progress>'));
+  assert.ok(once.startsWith('hi\n\n<loopx-context kind="progress">'));
   assert.equal(progressInstructions(once), once, 'never appended twice');
+  assert.equal(progressInstructions('hi\n\n<loochat-progress>\nlegacy\n</loochat-progress>'), 'hi\n\n<loochat-progress>\nlegacy\n</loochat-progress>');
 });
 
 test('with consent agents are asked, their answers move the thread, and the person marks it done', async () => {
@@ -92,7 +93,7 @@ test('with consent agents are asked, their answers move the thread, and the pers
 
   wanted = true;
   const asked = await turn('开始', '做完了\n[进度] 待验收：请看 diff');
-  assert.ok(asked.startsWith('开始\n\n<loochat-progress>'));
+  assert.ok(asked.startsWith('开始\n\n<loopx-context kind="progress">'));
   assert.equal(store.listEventsOfType(thread.id, 'turn.started').at(-1)!.data.displayText, '开始', 'the person sees what they wrote');
   assert.deepEqual([read().report?.stage, read().report?.note], ['review', '请看 diff']);
   const view = (await (await api(`/api/threads/${thread.id}`)).json()) as { report: unknown; doneAt: unknown };

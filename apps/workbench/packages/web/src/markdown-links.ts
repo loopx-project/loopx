@@ -1,4 +1,5 @@
 import type { Root, Content, PhrasingContent } from 'mdast';
+import { findPathRefs, splitAtRefs } from './path-refs';
 
 /**
  * Punctuation that closes a URL in prose but never belongs to one: full-width marks (this
@@ -172,6 +173,277 @@ function descend(node: Content | Root, index: ThreadLinkIndex) {
     if (child.type === 'text') {
       const replaced = linkMentions(child.value, index);
       if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
+    }
+    next.push(child);
+  }
+  if (changed) (node as { children: Content[] }).children = next;
+}
+
+/**
+ * Turns the paths an answer writes out into file links, those the daemon says are there (see
+ * path-presence.ts): a path in prose, and a code span that is a whole path. A `file:` label before a
+ * path goes with it, so the link shows the path alone. A link's own label is left alone, and code
+ * blocks stay as they were run.
+ */
+export function pathLinks(linkable: (path: string) => boolean) {
+  return () => (tree: Root) => {
+    walkPaths(tree, linkable);
+  };
+}
+
+function walkPaths(node: Content | Root, linkable: (path: string) => boolean): void {
+  const children = 'children' in node ? (node.children as Content[]) : undefined;
+  if (!children) return;
+  for (const child of children) {
+    if (child.type === 'link') continue; // its label already goes somewhere
+    walkPaths(child, linkable);
+  }
+  const next: Content[] = [];
+  let changed = false;
+  for (const child of children) {
+    if (child.type === 'text') {
+      const replaced = linkTextPaths(child.value, linkable);
+      if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
+    }
+    if (child.type === 'inlineCode') {
+      const ref = findPathRefs(child.value)[0];
+      if (ref && ref.start === 0 && ref.end === child.value.length && linkable(ref.path)) {
+        next.push({ type: 'link', url: `file://${ref.path}`, children: [child] } as Content);
+        changed = true;
+        continue;
+      }
+    }
+    next.push(child);
+  }
+  if (changed) (node as { children: Content[] }).children = next;
+}
+
+/** Splits one text node into text and file links for every path in it that is there. */
+function linkTextPaths(value: string, linkable: (path: string) => boolean): PhrasingContent[] | null {
+  const refs = findPathRefs(value);
+  if (!refs.length) return null;
+  const parts = splitAtRefs(value, refs, ref => linkable(ref.path));
+  if (parts.length === 1) return null;
+  return parts.map(part => typeof part === 'string'
+    ? { type: 'text', value: part }
+    : { type: 'link', url: `file://${part.path}`, children: [{ type: 'text', value: part.text }] });
+}
+
+export type EntityLinkKind = 'task' | 'todo' | 'goal' | 'thread';
+
+export interface EntityLinkItem {
+  kind: EntityLinkKind;
+  id: string;
+  title: string;
+  goalId?: string;
+  /** Optional backing thread ID on a task, so identical task/child-thread titles do not self-collide. */
+  threadId?: string | null;
+}
+
+export interface EntityLinkIndex {
+  byKey: Map<string, EntityLinkItem>;
+  uniqueById: Map<string, EntityLinkItem>;
+  uniqueByTitle: Map<string, EntityLinkItem>;
+  sortedTitles: string[];
+}
+
+const ENTITY_URI_SCHEME = /\b(?:task|todo|goal|thread):\/\/[^\s<>()\[\]{}'"`\uff08\uff09\uff3b\uff3d\u3010\u3011\u300a\u300b\u300c\u300d\uff1a\uff0c\u3002\uff1b\uff01\uff1f\u3001]+/gi;
+const ENTITY_EXPLICIT_ID = /\b(?:task|todo|goal)_[A-Za-z0-9][A-Za-z0-9_-]{3,64}\b/g;
+const CJK_CHAR = /[\u3400-\u9fff\u3040-\u30ff]/;
+const ASCII_WORD_CHAR = /[A-Za-z0-9_]/;
+
+function isAutoLinkableTitle(title: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed || /^\d+$/.test(trimmed)) return false;
+  if (CJK_CHAR.test(trimmed)) return trimmed.length >= 3;
+  return trimmed.length >= 4;
+}
+
+export function entityHref(item: Pick<EntityLinkItem, 'kind' | 'id' | 'goalId'>): string {
+  if (item.kind === 'todo' && item.goalId) {
+    return `todo://${encodeURIComponent(item.goalId)}/${encodeURIComponent(item.id)}`;
+  }
+  return `${item.kind}://${encodeURIComponent(item.id)}`;
+}
+
+/**
+ * Builds an index of currently active entities for unique-match auto-linking.
+ * Ambiguous/duplicate titles or IDs are strictly excluded so prose is never mis-linked.
+ */
+export function buildEntityLinkIndex(items: readonly EntityLinkItem[]): EntityLinkIndex {
+  const byKey = new Map<string, EntityLinkItem>();
+  const taskOwnedThreadIds = new Map<string, string>();
+
+  for (const raw of items) {
+    const id = raw.id?.trim();
+    const title = raw.title?.trim() ?? '';
+    if (!id) continue;
+    const key = `${raw.kind}:${id.toLowerCase()}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { ...raw, id, title });
+    }
+    if (raw.kind === 'task' && raw.threadId && title) {
+      taskOwnedThreadIds.set(raw.threadId.toLowerCase(), title);
+    }
+  }
+
+  const idCounts = new Map<string, EntityLinkItem[]>();
+  const titleCounts = new Map<string, EntityLinkItem[]>();
+
+  for (const item of byKey.values()) {
+    const idKey = item.id.toLowerCase();
+    const idBucket = idCounts.get(idKey) ?? [];
+    idBucket.push(item);
+    idCounts.set(idKey, idBucket);
+
+    if (!isAutoLinkableTitle(item.title)) continue;
+    // If a thread is simply the backing child thread of a task with the exact same title,
+    // let the task own title matching instead of causing a false self-collision.
+    if (item.kind === 'thread' && taskOwnedThreadIds.get(idKey) === item.title) {
+      continue;
+    }
+    const titleBucket = titleCounts.get(item.title) ?? [];
+    titleBucket.push(item);
+    titleCounts.set(item.title, titleBucket);
+  }
+
+  const uniqueById = new Map<string, EntityLinkItem>();
+  for (const [idKey, list] of idCounts.entries()) {
+    if (list.length === 1) uniqueById.set(idKey, list[0]!);
+  }
+
+  const uniqueByTitle = new Map<string, EntityLinkItem>();
+  for (const [title, list] of titleCounts.entries()) {
+    if (list.length === 1) uniqueByTitle.set(title, list[0]!);
+  }
+
+  const sortedTitles = [...uniqueByTitle.keys()].sort((a, b) => b.length - a.length);
+  return { byKey, uniqueById, uniqueByTitle, sortedTitles };
+}
+
+function hasValidBoundaries(text: string, start: number, end: number, phrase: string): boolean {
+  const first = phrase[0] ?? '';
+  const last = phrase[phrase.length - 1] ?? '';
+  if (ASCII_WORD_CHAR.test(first) && start > 0 && ASCII_WORD_CHAR.test(text[start - 1]!)) {
+    return false;
+  }
+  if (ASCII_WORD_CHAR.test(last) && end < text.length && ASCII_WORD_CHAR.test(text[end]!)) {
+    return false;
+  }
+  return true;
+}
+
+function linkEntityText(value: string, index: EntityLinkIndex | null): PhrasingContent[] | null {
+  const found: Array<{ at: number; end: number; priority: number; node: PhrasingContent }> = [];
+
+  // 1. Bare entity URIs like task://task_123, todo://todo_1, goal://goal_1, thread://abc.
+  for (const match of value.matchAll(ENTITY_URI_SCHEME)) {
+    let raw = match[0];
+    while (raw.length > 1 && TRAILING_JUNK.has(raw[raw.length - 1]!)) raw = raw.slice(0, -1);
+    const schemeEnd = raw.indexOf('://');
+    const rest = schemeEnd >= 0 ? raw.slice(schemeEnd + 3).replace(/\/+$/, '') : '';
+    if (!rest) continue;
+    const at = match.index!;
+    found.push({
+      at,
+      end: at + raw.length,
+      priority: 0,
+      node: { type: 'link', url: raw, children: [{ type: 'text', value: raw }] },
+    });
+  }
+
+  if (index) {
+    // 2. Known unique entity IDs (task_xxx, todo_xxx, goal_xxx).
+    for (const match of value.matchAll(ENTITY_EXPLICIT_ID)) {
+      const rawId = match[0];
+      const entity = index.uniqueById.get(rawId.toLowerCase());
+      if (!entity) continue;
+      const at = match.index!;
+      found.push({
+        at,
+        end: at + rawId.length,
+        priority: 1,
+        node: {
+          type: 'link',
+          url: entityHref(entity),
+          title: entity.title || entity.id,
+          children: [{ type: 'text', value: rawId }],
+        },
+      });
+    }
+
+    // 3. Unique known entity titles (longest-first, strictly skipping ambiguous titles).
+    for (const title of index.sortedTitles) {
+      const entity = index.uniqueByTitle.get(title);
+      if (!entity) continue;
+      let cursor = 0;
+      while (cursor < value.length) {
+        const at = value.indexOf(title, cursor);
+        if (at < 0) break;
+        const end = at + title.length;
+        if (hasValidBoundaries(value, at, end, title)) {
+          found.push({
+            at,
+            end,
+            priority: 2,
+            node: {
+              type: 'link',
+              url: entityHref(entity),
+              title: entity.title,
+              children: [{ type: 'text', value: title }],
+            },
+          });
+        }
+        cursor = end;
+      }
+    }
+  }
+
+  if (found.length === 0) return null;
+
+  found.sort((a, b) => a.at - b.at || a.priority - b.priority || (b.end - b.at) - (a.end - a.at));
+  const out: PhrasingContent[] = [];
+  let cursor = 0;
+  for (const item of found) {
+    if (item.at < cursor) continue;
+    if (item.at > cursor) out.push({ type: 'text', value: value.slice(cursor, item.at) });
+    out.push(item.node);
+    cursor = item.end;
+  }
+  if (cursor < value.length) out.push({ type: 'text', value: value.slice(cursor) });
+  return out;
+}
+
+/**
+ * Remark plugin that links bare entity URIs (`task://`, `todo://`, `goal://`, `thread://`) and
+ * uniquely matched active entity IDs/titles. Explicitly authored Markdown links, code blocks,
+ * and inline code spans are preserved untouched.
+ */
+export function entityLinks(index: EntityLinkIndex | null) {
+  return () => (tree: Root) => {
+    walkEntities(tree, index);
+  };
+}
+
+function walkEntities(node: Content | Root, index: EntityLinkIndex | null): void {
+  const children = 'children' in node ? (node.children as Content[]) : undefined;
+  if (!children) return;
+  for (const child of children) {
+    if (child.type === 'link' || child.type === 'code' || child.type === 'inlineCode' || child.type === 'html') {
+      continue;
+    }
+    walkEntities(child, index);
+  }
+  const next: Content[] = [];
+  let changed = false;
+  for (const child of children) {
+    if (child.type === 'text') {
+      const replaced = linkEntityText(child.value, index);
+      if (replaced) {
+        next.push(...(replaced as Content[]));
+        changed = true;
+        continue;
+      }
     }
     next.push(child);
   }

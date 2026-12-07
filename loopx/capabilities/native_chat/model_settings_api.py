@@ -8,23 +8,32 @@ from .model_settings import normalize_agent_model_id
 
 class ChatModelSettingsRequestMixin:
     def _agent_model_options(self) -> None:
-        from ...chat_server import _compact_text
+        from ...chat_server import _compact_text, _goal_public_context
         try:
             body = self._read_json()
-            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "agent_model_id"}:
+            if "agent_id" not in body or set(body) - {"agent_id", "goal_id", "project_ref", "agent_model_id"}:
                 raise ValueError("agent_id is required")
             agent_id = _compact_text(body.get("agent_id"), limit=80)
             if not agent_id:
                 raise ValueError("agent_id is required")
             goal_id = _compact_text(body.get("goal_id"), limit=160) or None
-            if goal_id:
-                self._registry_and_goal(goal_id)
+            project_ref = _compact_text(body.get("project_ref"), limit=80) or None
+            work_dir = Path.cwd()
+            if project_ref:
+                if goal_id:
+                    raise ValueError("ordinary project conversations cannot carry a Goal")
+                selected = self.server.runtime_controller.project_contexts.resolve(project_ref)
+                work_dir = Path(selected["context"]["workspace_path"])
+            elif goal_id:
+                registry, goal = self._registry_and_goal(goal_id)
+                if agent_id == "grok":
+                    work_dir = _goal_public_context(registry, goal)["project"]
             requested_model = normalize_agent_model_id(body["agent_model_id"]) if body.get("agent_model_id") is not None else None
             # Discovery is deliberately bounded to a selected, known endpoint.
             # It opens no persisted LoopX Chat session and exposes no command or
             # local workspace data to the browser.
             result = self.server.runtime_controller.inspect_agent_model_options(
-                agent_id, work_dir=Path.cwd(), **({"goal_id": goal_id} if goal_id else {}),
+                agent_id, work_dir=work_dir, **({"goal_id": goal_id} if goal_id else {}),
                 **({"agent_model_id": requested_model} if requested_model else {}),
             )
         except CodexChatAgentError as exc:

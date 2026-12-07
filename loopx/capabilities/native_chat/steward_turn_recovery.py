@@ -21,13 +21,12 @@ from .steward_turn_common import (
     MonitorRestartCarrier,
     StewardStoreProtocol,
     StewardTurnHostProtocol,
-    _FILE_LOCK_TIMEOUT_ERROR_RE,
-    _POST_CONTEXT_WATCH_ERRORS,
     as_dict,
     as_dict_list,
     as_mapping,
     as_optional_dict,
     as_optional_str,
+    is_post_context_watch_error,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -189,12 +188,10 @@ def monitor_restart_request(
         return None
     if prior.get("monitor_restart_recovery") is not None and error != "server_restarted":
         msg = original.get("error")
-        post_context_error = error in {"runtime_unavailable", LOCK_ACQUIRE_TIMEOUT_ERROR_CODE} or (
-            error == "runtime_error"
-            and (
-                msg in _POST_CONTEXT_WATCH_ERRORS
-                or (isinstance(msg, str) and _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(msg) is not None)
-            )
+        post_context_error = is_post_context_watch_error(
+            error,
+            msg,
+            lock_timeout_code=LOCK_ACQUIRE_TIMEOUT_ERROR_CODE,
         )
         if not post_context_error or not timestamp_age_at_least(
             original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
