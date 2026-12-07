@@ -70,7 +70,7 @@ test('GoalDetails deep-link section=research opens and reads only Explore histor
       await tick();
     });
     const toggles = renderer!.root.findAllByProps({ className: 'goal-detail-toggle' });
-    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true, false]);
+    assert.deepEqual(toggles.map(button => button.props['aria-expanded']), [false, false, false, false, false, true, false, false]);
     assert.equal(requests.length, 1);
     assert.equal(requests[0].method, 'GET');
     assert.ok(requests[0].url.includes('explore-results?goal_id=g-res&view=history'));
