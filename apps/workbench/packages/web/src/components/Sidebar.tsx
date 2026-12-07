@@ -1095,7 +1095,7 @@ export function Sidebar({
         ) : (
           <>
             <span className="brand">
-              <span className="brand-mobius" aria-hidden="true"><LoopCycleIcon state={brandLoopState} size={18} /></span>
+              <span className="brand-orbital" aria-hidden="true"><LoopCycleIcon state={brandLoopState} size={18} /></span>
               <span>{t('app.name')}</span>
             </span>
             <span className="sidebar-top-actions">
