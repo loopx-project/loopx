@@ -5,7 +5,9 @@ import type { ExploreFindingSections } from "./explore_timeline.ts";
 /** Optional current-language display projection used only to broaden search matching. */
 export type ResearchRecordDisplay = {
   events?: ReadonlyMap<string, Pick<ExploreHistoryEvent, "title" | "summary" | "blocked_reason"> & {
-    execution_observation?: { change_reason?: string };
+    execution_observation?: {
+      change_reason?: NonNullable<ExploreHistoryEvent["execution_observation"]>["change_reason"];
+    };
   }>;
   sections?: ReadonlyMap<string, ExploreFindingSections | null>;
 };
