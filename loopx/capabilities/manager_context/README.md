@@ -49,8 +49,10 @@ verified delivered partial answer for its current revision stays on the compact
 agenda, with its remaining work and the unfiltered read command. Requests
 without that proof, including queued or unreadable returns, still supply the
 full brief before work. Read a request's full current brief with `--request-id`
-before resuming it or returning an answer. Peer returns, native child results
-and operation handoffs use their usual readers.
+before resuming it or returning an answer. The unfinished-delegation agenda is
+on the opening attention page. Incoming page cursors read the next requests
+and their current receipts. Restart without a cursor for a fresh agenda.
+Peer returns, native child results and operation handoffs use their usual readers.
 
 The rule calls for a useful outcome first, explained terms and comparisons with
 units and direction. Full evidence, negative results, unknown costs and remaining
