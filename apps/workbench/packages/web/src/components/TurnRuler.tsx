@@ -62,10 +62,11 @@ export function TurnRuler({ threadId, scrollerRef, previews, turnIds, onJump }: 
       const scroller = scrollerRef.current;
       if (host && scroller) {
         const thread = scroller.querySelector<HTMLElement>('.thread');
+        const contentW = parseFloat(getComputedStyle(host).getPropertyValue('--content-w')) || 840;
         const gutter = thread
           ? thread.getBoundingClientRect().left - host.getBoundingClientRect().left + (parseFloat(getComputedStyle(thread).paddingLeft) || 0)
-          : host.clientWidth >= 840 ? 48 : 0;
-        setFits(gutter >= 34);
+          : host.clientWidth >= contentW + 88 ? 48 : 0;
+        setFits(gutter >= 44);
       }
     };
     const raf = requestAnimationFrame(measure);

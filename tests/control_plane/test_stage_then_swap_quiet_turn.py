@@ -106,6 +106,70 @@ def _switch_fixture_to_idle_monitor(registry: Path, runtime: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_default_off_turn_and_hook_have_zero_behavior_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    seen_log = tmp_path / "host_seen.json"
+    runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+
+    code, payload = _invoke_cli(
+        route,
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--host",
+            "generic-cli",
+            "--project",
+            str(project),
+            "--host-adapter-request-schema",
+            "loopx_turn_host_request_v1",
+            "--host-adapter-command-json",
+            json.dumps([sys.executable, str(runner)]),
+            "--validation-command-json",
+            json.dumps([sys.executable, str(validator)]),
+            "--no-global-sync",
+            "--execute",
+        ],
+    )
+    assert code == 0, payload
+    assert payload["status"] == "committed"
+    assert "epoch_prefetch" not in payload
+    assert "quiet_turn" not in payload
+    assert not (runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch_state.sqlite").exists()
+    seen = json.loads(seen_log.read_text())
+    assert len(seen) == 1 and seen[0]["epoch_prefetch"] is None
+
+    # Codex context hook default-off check.
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    capture_file = tmp_path / "capture.json"
+    capture_sha = write_decision_capture(capture_file, {"summary": "keep default behavior"})
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s-default",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-1",
+            "recovery": {"path": str(capture_file), "sha256": capture_sha, "command": f"read {capture_file}"},
+        },
+    )
+    hook_res = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {"session_id": "s-default", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "compact"},
+    )
+    assert "epochPrefetch" not in hook_res.get("hookSpecificOutput", {})
+    assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
+
+
 @pytest.mark.parametrize(
     ("provider", "source_change", "inline"),
     [

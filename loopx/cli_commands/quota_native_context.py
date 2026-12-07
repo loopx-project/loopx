@@ -160,6 +160,21 @@ def project_saved_context_capture(
         return _saved_context_transport_failure(error, args=args, receipt=receipt,
             recovery=full_reference, reader_argv=reader_argv, authority_unverified=True)
 
+    try:
+        if not complete and not is_legacy_saved_quota_decision(payload):
+            if activation["enabled"]:
+                from ..control_plane.turn_driver.codex_context import retire_rejected_saved_context
+
+                retire_rejected_saved_context(directory=args.codex_context_dir, context_root=args.codex_context_root,
+                    goal_id=args.goal_id, agent_id=args.agent_id, capture_sha256=args.capture_sha256,
+                    hook_session=hook_session)
+            raise QuotaDecisionTransportError("Unsupported saved quota decision version or mixed Turn binding.")
+        if complete and prepared_claim is None and not activation["enabled"] and not activation["progressive_enabled"]:
+            assert_complete_turn_decision(payload)
+    except (QuotaDecisionTransportError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
+        return _saved_context_transport_failure(exc, args=args, receipt=receipt,
+            recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
+
     if prepared_claim is not None:
         from ..history import load_registry
         from ..paths import resolve_runtime_root
@@ -176,20 +191,6 @@ def project_saved_context_capture(
             return authority_refusal(exc)
         publication_guard = partial(guard_native_recovery_publication, payload,
             claim_operation_id=prepared_claim, registry_path=registry_path, runtime_root=runtime_root)
-    try:
-        if not complete and not is_legacy_saved_quota_decision(payload):
-            if activation["enabled"]:
-                from ..control_plane.turn_driver.codex_context import retire_rejected_saved_context
-
-                retire_rejected_saved_context(directory=args.codex_context_dir, context_root=args.codex_context_root,
-                    goal_id=args.goal_id, agent_id=args.agent_id, capture_sha256=args.capture_sha256,
-                    hook_session=hook_session)
-            raise QuotaDecisionTransportError("Unsupported saved quota decision version or mixed Turn binding.")
-        if complete and prepared_claim is None and not activation["enabled"] and not activation["progressive_enabled"]:
-            assert_complete_turn_decision(payload)
-    except (QuotaDecisionTransportError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
-        return _saved_context_transport_failure(exc, args=args, receipt=receipt,
-            recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
 
     captured_decision = {"path": str(path)}
     if complete and activation["progressive_enabled"]:
@@ -243,7 +244,9 @@ def project_saved_context_capture(
                     recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
             # Historical readers keep their original fallback below.
     try:
-        from ..control_plane.turn_driver.codex_context import codex_context_directory, prepare_codex_context
+        from ..control_plane.turn_driver.codex_context import (
+            NativePreparedSource, codex_context_directory, prepare_codex_context,
+        )
 
         if not activation["enabled"]:
             raise ValueError("context delivery is off")
@@ -299,9 +302,16 @@ def project_saved_context_capture(
                 and not include_vision_detail
                 and (args.initial_read or "sha256" in captured_decision) else None,
             hook_session=hook_session, saved_capture=True, publication_guard=publication_guard,
+            prepared_source=NativePreparedSource(prepared_claim, path) if prepared_claim is not None else None,
             include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)
+        if prepared_claim is not None and not prepared.published_natively:
+            return _saved_context_transport_failure(
+                QuotaDecisionTransportError("Ready context was not published to the original native session. "
+                    "Use the native context directory from ready_context_command_template."),
+                args=args, receipt=receipt, recovery=full_reference, reader_argv=reader_argv,
+            )
         projected = prepared.delivery
         initial_read_plan = prepared.initial_read_plan
         native_prepared = True
@@ -433,6 +443,7 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
         codex_execution_preparation_context,
         codex_execution_preparation_readback_context,
         execute_codex_execution_preparation,
+        native_preparation_turn_is_settled,
     )
 
     # Context transport remains read-only.  An exact typed Host preparation
@@ -463,10 +474,11 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                     if "claim_source_sha256" not in request or not request.get("turn_instance_id"):
                         raise LegacyNativePreparationCapture()
                     if request.get("readback_only") is True:
-                        preparation_context = codex_execution_preparation_readback_context(
-                            request, scenario=scenario, context_directory=directory,
-                            progressive_enabled=progressive_enabled,
-                        ) or ""
+                        if not native_preparation_turn_is_settled(request):
+                            preparation_context = codex_execution_preparation_readback_context(
+                                request, scenario=scenario, context_directory=directory,
+                                progressive_enabled=progressive_enabled,
+                            ) or ""
                     else:
                         capture = Path(tempfile.mkdtemp(prefix="prepared-", dir=directory)) / "ready"
                         receipt = execute_codex_execution_preparation(
@@ -487,18 +499,21 @@ def _handle_context_hook(args: argparse.Namespace, *, activation: dict[str, Any]
                         # a model must not need a second guard to obtain its
                         # Goal, task, requirements and settlement contract.
                         source = capture / "decision.json"
-                        # The saved-capture reader never rereads authority or admits work.
                         digest = receipt.pop("capture_sha256")
                         receipt.pop("capture_path")
+                        route = request["authority_route"]
                         receipt["context"] = project_saved_context_capture(argparse.Namespace(**{
                             **vars(args), "quota_command": "context-project",
                             "capture_file": str(source),
                             "capture_sha256": digest,
                             "goal_id": request["goal_id"], "agent_id": request["agent_id"],
                             "turn_instance_id": request["turn_instance_id"],
-                        }), hook_session=event["session_id"])
+                            "prepared_claim_operation_id": receipt["claim_operation_id"],
+                        }), hook_session=event["session_id"],
+                            registry_path=Path(route["registry_path"]), runtime_root_arg=route["runtime_root"])
                         context = receipt["context"]
                         if context.get("ok") is False:
+                            receipt["normal_delivery_allowed"] = False
                             recovery = context.get("recovery")
                             if isinstance(recovery, dict) and isinstance(recovery.get("command"), str):
                                 context["recovery_command"] = recovery["command"]

@@ -45,6 +45,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
+from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
@@ -117,6 +118,7 @@ def execute_turn_run_once(
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
+    cli_start_replay: CliStartReplay | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -333,6 +335,7 @@ def execute_turn_run_once(
                 completion_turn_key=completion_turn_key,
                 staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
+                retain_pending_completion=isinstance(payload.get("delegation_operation_locator"), Mapping),
             )
         if (
             args.host == "generic-cli"
@@ -916,10 +919,11 @@ def execute_turn_run_once(
             goal_id=args.goal_id,
             timeout_seconds=args.timeout_seconds,
             execute=bool(args.execute),
-            retry_failed=bool(args.retry_failed_turn),
+            retry_failed=bool(args.retry_failed_turn) and cli_start_replay is None,
             resume_existing_turn=(args.host == "generic-cli" or role_preview is not None)
             and bool(getattr(args, "resume_turn_key", None)),
             explicit_replay=bool(getattr(args, "resume_turn_key", None)),
+            cli_start_replay=cli_start_replay,
             task_validator=task_validator,
             settlement_admission=wiring.settlement_admission,
             defer_progress_settlement=wiring.defer_progress_settlement,
