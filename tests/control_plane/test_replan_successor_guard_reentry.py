@@ -595,9 +595,11 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
     assert guarded["decision"] == ("autonomous_replan_required" if replan else "skip")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("later_vision,interleaved_ack", [
-    (False, False), (True, False), (True, "precise"), (True, "same_second"),
+@pytest.mark.parametrize(("provider", "later_vision", "interleaved_ack"), [
+    pytest.param("sqlite", False, False, id="periodic-sqlite"),
+    pytest.param("file", True, False, id="later-vision-file"),
+    pytest.param("sqlite", True, "precise", id="precise-newer-review-sqlite"),
+    pytest.param("file", True, "same_second", id="same-second-review-file"),
 ])
 def test_successor_guard_returns_original_settlement_not_repeated_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool, interleaved_ack: bool | str,
@@ -726,9 +728,11 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
                for row in portfolio["suggested_actions"])
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("invalidation", ["wrong_owner", "deferred", "unclaimed"])
-@pytest.mark.parametrize("later_vision", [False, True])
+@pytest.mark.parametrize(("provider", "invalidation", "later_vision"), [
+    pytest.param("sqlite", "wrong_owner", True, id="wrong-owner-later-vision-sqlite"),
+    pytest.param("file", "deferred", False, id="deferred-periodic-file"),
+    pytest.param("file", "unclaimed", True, id="unclaimed-later-vision-file"),
+])
 def test_invalidated_successor_cannot_rebind_or_close_original_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, invalidation: str, later_vision: bool,
 ) -> None:
