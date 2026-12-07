@@ -367,12 +367,23 @@ jobs:
           loopx/control_plane/todos/markdown.py
 
       - name: Qualify agent-facing CLI output
+        shell: bash
         env:
-          # Compare the tested revision to its event base, even after main moves
-          # while this run is queued. Pin the selector's main ref as well.
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           LOOPX_CLI_OUTPUT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
           LOOPX_CLI_OUTPUT_MAIN_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
-        run: python examples/control_plane/cli-output-budget-regression-smoke.py
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The synthetic merge can use a newer base than the queued event.
+            if ! merged_head=$(git rev-parse --verify HEAD^2) || [[ "$merged_head" != "$PR_HEAD_SHA" ]]; then
+              echo "::error::The checkout does not merge the expected pull request head."
+              exit 1
+            fi
+            checkout_base=$(git rev-parse --verify HEAD^1)
+            export LOOPX_CLI_OUTPUT_BASE_REF="$checkout_base"
+            export LOOPX_CLI_OUTPUT_MAIN_REF="$checkout_base"
+          fi
+          python examples/control_plane/cli-output-budget-regression-smoke.py
 
   typescript-core:
     name: typescript-core (${{ matrix.shard }}/3)
