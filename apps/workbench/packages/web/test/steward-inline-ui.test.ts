@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
@@ -675,4 +676,148 @@ test('GeneralSettingsDialog toggles supervisionEnabled and StewardStatusDock gra
       dockRenderer?.unmount();
     });
   }
+});
+
+test('StewardStatusDock reviewing tray surfaces pending_verification outcome and in-place accept/rework decisions', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const reviewCalls: Array<{ taskId: string; body: Record<string, unknown> }> = [];
+  let failReview = false;
+  let changedCount = 0;
+
+  const dockApi = {
+    async stewardReviewTask(taskId: string, body: Record<string, unknown> = {}) {
+      reviewCalls.push({ taskId, body });
+      if (failReview) throw new Error('review_service_unavailable');
+      if (body.verdict === 'accepted') {
+        return { id: 'rev_accept', taskId, verdict: 'accepted', summary: '验收通过' };
+      }
+      if (body.action === 'rework') {
+        return { id: 'rev_rework', taskId, verdict: 'rework', summary: '第 1/2 轮自动打回：补齐验证' };
+      }
+      return {
+        id: 'rev_pending',
+        taskId,
+        verdict: 'pending_verification',
+        summary: '已保留 Worker 自述（agent_reported）：缺少逐项独立验收证据，保持待核',
+      };
+    },
+  } as unknown as Api;
+
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-07T10:00:00Z',
+    supervisionEnabled: false,
+    counts: { needsYou: 0, coreActions: 0, inProgress: 0, stewardReviewing: 2, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [],
+    inProgress: [],
+    stewardReviewing: [
+      {
+        id: 'task:t_rev_1',
+        kind: 'task',
+        taskId: 't_rev_1',
+        threadId: 'th_rev_1',
+        title: 'Task awaiting review',
+        agent: 'codex',
+        cwd: 'demo/workspace',
+        status: 'steward_reviewing',
+        summary: 'Worker 自述（待核验）：示例完成',
+        doneWhen: ['tests pass'],
+        queuedBehindTaskId: null,
+        supervisionGrant: null,
+        updatedAt: '2026-12-07T10:00:00Z',
+      },
+      {
+        id: 'task:t_rev_2',
+        kind: 'task',
+        taskId: 't_rev_2',
+        threadId: 'th_rev_2',
+        title: 'Task already pending verification',
+        agent: 'codex',
+        cwd: 'demo/workspace',
+        status: 'steward_reviewing',
+        summary: 'Worker 自述（待核验）：已输出报告',
+        doneWhen: ['report exists'],
+        queuedBehindTaskId: null,
+        supervisionGrant: null,
+        reviewStatus: 'pending_verification',
+        reviewSummary: '已保留 Worker 自述（agent_reported）：等待老板确认',
+        updatedAt: '2026-12-07T10:00:00Z',
+      },
+    ],
+    concerns: [],
+    followups: [],
+  };
+
+  let dockRenderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      dockRenderer = create(
+        createElement(StewardStatusDock, {
+          waitingGoals: [],
+          surface,
+          api: dockApi,
+          onChanged: () => { changedCount += 1; },
+        }),
+      );
+      await tick();
+    });
+
+    await act(async () => {
+      dockRenderer!.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
+      await tick();
+    });
+
+    const items = dockRenderer!.root.findAllByProps({ className: 'steward-tray-item steward-tray-with-action' });
+    assert.equal(items.length, 2);
+
+    // Item 2 already has persisted reviewStatus=pending_verification -> shows status + accept/rework immediately.
+    const persistedStatus = items[1]!.findByProps({ role: 'status' });
+    assert.match(String(persistedStatus.props.children), /等待老板确认/);
+    await act(async () => {
+      items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { action: 'rework' } });
+
+    // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
+    failReview = true;
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
+      await tick();
+    });
+    assert.match(String(items[0]!.findByProps({ role: 'alert' }).props.children), /review_service_unavailable/);
+
+    failReview = false;
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: {} });
+    const statusNote = items[0]!.findByProps({ role: 'status' });
+    assert.equal(statusNote.props['data-review-status'], 'pending_verification');
+    assert.match(String(statusNote.props.children), /保持待核/);
+
+    // Owner confirms acceptance in place -> calls review with verdict=accepted and triggers surface refresh.
+    await act(async () => {
+      items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { verdict: 'accepted' } });
+    assert.equal(changedCount, 3);
+  } finally {
+    await act(async () => {
+      dockRenderer?.unmount();
+    });
+  }
+});
+
+test('steward tray keeps a single scroll container on .steward-tray-body without nested overscroll trap on .steward-tray-list', () => {
+  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const bodyBlock = css.match(/\.steward-tray-body\s*\{([^}]*)\}/)?.[1] ?? '';
+  const listBlock = css.match(/\.steward-tray-list\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(bodyBlock, /overflow-y:\s*auto/);
+  assert.match(bodyBlock, /overscroll-behavior:\s*contain/);
+  assert.match(bodyBlock, /scrollbar-width:\s*thin/);
+  assert.doesNotMatch(listBlock, /overflow-y:\s*auto/);
+  assert.doesNotMatch(listBlock, /overscroll-behavior:\s*contain/);
 });

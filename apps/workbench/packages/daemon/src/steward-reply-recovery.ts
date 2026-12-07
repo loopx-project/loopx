@@ -244,12 +244,13 @@ export class StewardReplyRecoveryService {
     const started = turnEvents.find((ev) => ev.type === 'turn.started');
     if (!started) return null;
 
-    // Skip background, terminal-imported, or control-only turns.
+    // Skip background, terminal-imported, control-only, or child-task-report system turns.
     if (
       started.data.background === true ||
       started.data.imported === true ||
       started.data.fromTerminal === true ||
-      started.data.control === true
+      started.data.control === true ||
+      Boolean(started.data.childTaskReport)
     ) {
       return null;
     }
@@ -583,6 +584,7 @@ export class StewardReplyRecoveryService {
     if (this.disposed || !ev.threadId || !ev.turnId) return;
 
     if (ev.type === 'turn.started') {
+      if (ev.data.childTaskReport) return;
       const text = String(ev.data.text ?? '');
       if (text.includes(RECOVERY_CONTEXT_TAG)) return;
       // A new non-recovery turn started by the user supersedes any still-pending recovery on this thread.
