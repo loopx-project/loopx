@@ -1476,9 +1476,9 @@ def test_owed_command_checks_child_receipts_or_recovers_without_another_debit(tm
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("persistent_conflict", [False, True], ids=["once", "persistent"])
+@pytest.mark.parametrize("interleaving", ["once", "persistent", "other_settles_before_readback"])
 def test_combined_settlement_recovers_only_one_rejected_index_write(
-    tmp_path, monkeypatch, provider, persistent_conflict,
+    tmp_path, monkeypatch, provider, interleaving,
 ):
     from contextlib import redirect_stdout
     from io import StringIO
@@ -1489,6 +1489,10 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
+    if interleaving == "other_settles_before_readback":
+        configuration = json.loads(registry.read_text())
+        configuration["goals"][0]["quota"]["allowed_slots"] = 4
+        registry.write_text(json.dumps(configuration))
     _initialize_fixture_authority(project, runtime, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
@@ -1500,7 +1504,9 @@ def test_combined_settlement_recovers_only_one_rejected_index_write(
 
     def concurrent_child(argv, **kwargs):
         attempts.append(argv)
-        if persistent_conflict or len(attempts) == 1:
+        original_argv = argv
+        reject = interleaving != "once" or len(attempts) == 1
+        if reject:
             competing = [*argv[:5], *route, "quota", "spend-slot", "--execute",
                          "--source", "controller", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID]
             # Inject another real CLI debit after the original preview.
@@ -1519,10 +1525,17 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
             entry = argv[3].replace("import runpy;", interleave + "\nimport runpy;", 1)
             argv = [*argv[:3], entry, *argv[4:]]
         result = subprocess.run(argv, **kwargs)
-        if persistent_conflict or len(attempts) == 1:
+        if reject:
             failure = json.loads(result.stdout)
             assert result.returncode == 1, failure
             assert failure["error_code"] == "index_digest_conflict" and not failure["appended"]
+        if interleaving == "other_settles_before_readback" and len(attempts) == 2:
+            # The second child has definitively lost its own CAS. A separate
+            # invocation now pays the same original Turn before the parent's
+            # authoritative receipt readback.
+            concurrent = subprocess.run(original_argv, **kwargs)
+            recovered = json.loads(concurrent.stdout)
+            assert concurrent.returncode == 0 and recovered["appended"] and recovered["settlement_identity"] == identity
         return result
 
     refresh = ["refresh-state", *binding, "--classification", "verified",
@@ -1539,10 +1552,11 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     assert len(attempts) == 2 and attempts[0] == attempts[1], outcome
     assert outcome["settlement_identity"] == identity and outcome["appended"]
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1
-    assert _spend_run_count(runtime) == 2  # One original plus one competitor, or two competitors.
+    expected_spends = 3 if interleaving == "other_settles_before_readback" else 2
+    assert _spend_run_count(runtime) == expected_spends
     receipts = outcome["settlement_result"]["receipts"]
     assert all(row["effect_id"] == identity["effect_id"] for row in receipts)
-    if persistent_conflict:
+    if interleaving == "persistent":
         assert rc == 1 and outcome["settlement_progress"]["state"] == "spend_required", outcome
         assert outcome["quota_spend"]["error_code"] == "index_digest_conflict"
         assert [row["step_kind"] for row in receipts] == ["validation", "durable_writeback"]
@@ -1551,9 +1565,13 @@ slot_accounting.record_quota_slot_spend_from_preview = commit_after_competitor
     else:
         assert rc == 0 and outcome["settlement_progress"]["state"] == "settled", outcome
         assert [row["step_kind"] for row in receipts] == ["validation", "durable_writeback", "quota_spend"]
+        if interleaving == "other_settles_before_readback":
+            assert outcome.get("settlement_owed") is None
+            assert outcome["quota_spend"]["ok"] and outcome["quota_spend"]["idempotent_replay"]
+            assert outcome["quota_spend"]["appended"] is False
         rc, replay = _run_cli(registry, runtime, *refresh, cwd=project)
         assert rc == 0 and replay["idempotent_replay"] and replay["settlement_result"]["receipts"] == receipts
-        assert _spend_run_count(runtime) == 2
+        assert _spend_run_count(runtime) == expected_spends
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

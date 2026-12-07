@@ -879,7 +879,7 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
         || (!completedText && !completedMetadata && (failed.status !== "failed" || failed.response != null
           || !["response_timeout", "antigravity_rpc_error", "antigravity_transport_error",
             "upstream_transport_failure", "server_restarted"].includes(String(failed.error_code))))
-        || recovery.attachments_present !== false || recovery.steering_observed !== false
+        || typeof recovery.attachments_present !== "boolean" || recovery.steering_observed !== false
         || recovery.stop_observed !== false) return NO_RECOVERY;
     const adopted = row.native_result_recovery == null ? null : requireJsonObject(row.native_result_recovery, "adopted native result");
     // The original prose was already delivered. Review only its unsubmitted
@@ -1001,6 +1001,7 @@ function textualBrief(value: unknown, depth = 0): boolean {
 
 function planNativeMetadataReview(recovery: JsonObject, row: JsonObject, current: JsonObject,
   failed: JsonObject, adopted: JsonObject | null, version: number): JsonObject {
+  if (recovery.attachments_present !== false) return NO_RECOVERY;
   const client = `${recoveryClientBase(row, version)}-metadata-1`;
   const previous = row.context_recovery == null ? null : requireJsonObject(row.context_recovery, "metadata review reservation");
   if (previous !== null && (previous.metadata_review !== true || !matchesReservation(previous, version, failed.turn_id, client))) return NO_RECOVERY;

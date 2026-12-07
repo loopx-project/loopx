@@ -219,6 +219,34 @@ CORE_DOMAIN_PROFILES: tuple[Mapping[str, object], ...] = (
             },
         ],
     },
+    {
+        "id": "verify-tree-governance",
+        "title": "VerifyTree TypeScript spine and anti-drift guard",
+        "purpose": (
+            "Enforce Ref-DAG integrity, M1 behavior-before-efficiency prerequisites, "
+            "zero orphan tests/verify_tree or ledger/verify-tree-v0 files, and bilingual "
+            "RFC canonical node-ID parity."
+        ),
+        "catalog_families": ["Planning Governance", "State And Boundary", "Evidence Lifecycle"],
+        "trigger_hints": (
+            "verify_tree",
+            "verify-tree",
+            "verify-tree-v0",
+            "tests/verify_tree/",
+            "ledger/verify-tree-v0/",
+            "loopx/control_plane/verify_tree/",
+        ),
+        "checks": [
+            {
+                "command": "python3 examples/control_plane/verify-tree-drift-smoke.py",
+                "tier": "default",
+                "reason": (
+                    "fails on orphaned VerifyTree suites or ledgers, broken Ref-DAG or "
+                    "M1 EfficiencyGateSpec prerequisites, or bilingual RFC node-ID drift"
+                ),
+            },
+        ],
+    },
     *CONTROL_PLANE_QUALIFICATION_PROFILES,
     {
         "id": "status-read-path",

@@ -56,6 +56,43 @@ export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'work
 /** `mixed`: several arrivals folded into one Router turn, in order; `parts` keeps them apart for display. */
 export interface TurnChannel { kind: 'lark' | 'worker' | 'meeting-prep' | 'mixed'; count: number; parts?: TurnPart[] }
 
+/** Exact sentinel the Main Conversation agent emits to silently acknowledge a routine child-task report. */
+export const CHILD_TASK_REPORT_SILENT_SENTINEL = 'NO_REPLY';
+
+export type ChildTaskReportStatus = 'completed' | 'idle' | 'failed' | 'needs_user';
+
+export interface ChildTaskReportEntry {
+  taskId: string;
+  title: string;
+  status: ChildTaskReportStatus;
+  reason?: string;
+  threadId?: string | null;
+}
+
+/** Structured system-origin metadata for Main Conversation turns woken by background child tasks. */
+export interface ChildTaskReport {
+  count: number;
+  items: ChildTaskReportEntry[];
+}
+
+/** Exact match for the child-task-report silent acknowledgment sentinel (trimmed). */
+export function isExactChildTaskSilentReply(text: string): boolean {
+  return text.trim() === CHILD_TASK_REPORT_SILENT_SENTINEL;
+}
+
+/**
+ * True while streamed text for a child-task-report turn could still resolve to exact `NO_REPLY`.
+ * Used to hold the initial few characters during streaming so `NO_REPLY` never flickers in the UI.
+ */
+export function isPendingChildTaskSilentPrefix(text: string): boolean {
+  const trimmedStart = text.trimStart();
+  if (trimmedStart.length === 0) return true;
+  if (trimmedStart.length <= CHILD_TASK_REPORT_SILENT_SENTINEL.length) {
+    return CHILD_TASK_REPORT_SILENT_SENTINEL.startsWith(trimmedStart);
+  }
+  return trimmedStart.trimEnd() === CHILD_TASK_REPORT_SILENT_SENTINEL;
+}
+
 export interface StoredEvent {
   threadId: string;
   seq: number;

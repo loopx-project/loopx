@@ -493,6 +493,14 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
     reset, _ = invoke({"scope": {**scope, "context_epoch": "compacted"}, "baseline": cold,
         "retained": {"complete": True, "target": cold["target"]}})
     assert reset["mode"] == "full"
+    no_retention, directory = invoke({"scope": scope, "baseline": cold, "retained": []})
+    assert no_retention["schema_version"] == "context_delivery_v1"
+    assert no_retention["mode"] == "full"
+    current_capture = directory / "projection.json"
+    current_bytes = current_capture.read_bytes()
+    assert no_retention["context"] == json.loads(current_bytes)
+    assert no_retention["recovery"]["path"] == str(current_capture)
+    assert no_retention["recovery"]["sha256"] == hashlib.sha256(current_bytes).hexdigest()
     unobserved, directory = invoke({"scope": scope, "baseline": cold,
         "retained": {"complete": True, "target": cold["target"]}, "native_input": {}})
     assert unobserved["mode"] == "full" and unobserved["reason"] == "baseline_unavailable"
@@ -1151,3 +1159,31 @@ def test_file_delta_requires_a_different_source_even_for_identical_content():
     legacy = {**warm, "base": current["target"]}
     recovered = restore_context_delivery(legacy, baseline=current, current=current)
     assert recovered["mode"] == "full" and recovered["context"] == body
+
+
+def test_project_captured_context_preserves_full_view_and_recovery_when_retained_empty(tmp_path):
+    from loopx.control_plane.turn_driver.decision_capture import project_captured_context
+
+    scope = {"goal_id": "fixture", "agent_id": "agent", "session_id": "session", "context_epoch": "epoch"}
+    payload = {"ok": True, "goal_id": "fixture", "requirements": "Keep full recovery view."}
+    cold_dir = tmp_path / "cold"
+    cold_dir.mkdir()
+    cold = project_captured_context(payload, directory=cold_dir, request={"scope": scope},
+        goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id="capture-1")
+    assert cold["schema_version"] == "context_delivery_v1" and cold["mode"] == "full"
+    assert cold["context"] == payload
+    assert cold["recovery"]["path"] == str(cold_dir / "projection.json")
+
+    for index, request in enumerate((
+        {"scope": scope, "retained": []},
+        {"scope": scope, "baseline": cold, "retained": []},
+    )):
+        req_dir = tmp_path / f"req-{index}"
+        req_dir.mkdir()
+        projected = project_captured_context(payload, directory=req_dir, request=request,
+            goal_id="fixture", agent_id="agent", surface="quota_packet", capture_id=f"capture-{index + 2}")
+        assert projected["schema_version"] == "context_delivery_v1"
+        assert projected["mode"] == "full"
+        assert projected["context"] == payload
+        assert projected["recovery"]["path"] == str(req_dir / "projection.json")
+        assert projected["recovery"]["sha256"] == hashlib.sha256((req_dir / "projection.json").read_bytes()).hexdigest()

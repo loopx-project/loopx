@@ -80,26 +80,42 @@ def render_quota_slot_preview_markdown(payload: dict[str, Any]) -> str:
         if isinstance(after.get("quota"), dict)
         else after
     )
+    failed = payload.get("ok") is False
+    classification = payload.get("classification")
+    if not classification and not failed:
+        classification = QUOTA_SLOT_SPENT_CLASSIFICATION
     lines = [
         "# LoopX Quota Slot Preview",
         "",
         f"- ok: `{payload.get('ok')}`",
         f"- dry_run: `{payload.get('dry_run')}`",
         f"- goal_id: `{payload.get('goal_id')}`",
-        f"- classification: `{payload.get('classification') or QUOTA_SLOT_SPENT_CLASSIFICATION}`",
+    ]
+    if classification:
+        lines.append(f"- classification: `{classification}`")
+    lines.extend([
         f"- agent_id: `{payload.get('agent_id') or ''}`",
         f"- slots: `{payload.get('slots')}`",
         f"- appended: `{payload.get('appended')}`",
         f"- registry_mutated: `{payload.get('registry_mutated')}`",
         f"- would_throttle: `{payload.get('would_throttle')}`",
-    ]
-    lines.extend(render_settlement_progress_markdown(payload))
+    ])
+    if failed and (error_code := payload.get("error_code")):
+        lines.append(f"- error_code: `{error_code}`")
+    settlement_lines = render_settlement_progress_markdown(payload)
+    if failed and not settlement_lines:
+        identity = as_dict(payload.get("settlement_identity"))
+        if turn_instance_id := identity.get("turn_instance_id"):
+            lines.append(f"- turn_instance_id: `{turn_instance_id}`")
+    lines.extend(settlement_lines)
     if payload.get("json_path"):
         lines.append(f"- json_path: `{payload.get('json_path')}`")
     if payload.get("index_path"):
         lines.append(f"- index_path: `{payload.get('index_path')}`")
     if payload.get("reason"):
         lines.append(f"- reason: {payload.get('reason')}")
+    if failed and not payload.get("settlement_recovery") and (recommended_action := payload.get("recommended_action")):
+        lines.append(f"- recommended_action: {recommended_action}")
     if before:
         lines.append(
             "- before: "
