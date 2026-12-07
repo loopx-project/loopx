@@ -1207,7 +1207,7 @@ fn owned_children_ignore_host_node_options_only_with_the_bundled_sidecar() {
             ])
             .env(CASE, case)
             .env("NODE_OPTIONS", HOST_OPTIONS)
-            .env_remove(BUNDLED_NODE_ENV_VAR)
+            .env(BUNDLED_NODE_ENV_VAR, root.path().join("stale-node-override"))
             .env("HOME", root.path())
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .env("PATH", &host)
@@ -1291,9 +1291,9 @@ fn missing_or_invalid_bundled_node_sidecar_falls_back_to_host_discovery() {
         let mut command = Command::new("synthetic-loopx");
         fallback_env.apply(&mut command);
         assert!(
-            !command
+            command
                 .get_envs()
-                .any(|(key, _)| key == BUNDLED_NODE_ENV_VAR),
+                .any(|(key, value)| key == BUNDLED_NODE_ENV_VAR && value.is_none()),
             "{label}: fallback command must not set LOOPX_NODE_BIN"
         );
         assert!(
@@ -1608,9 +1608,9 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
                         "{case}: invalid/missing sidecar must never populate bundled_node"
                     );
                     assert!(
-                        !command
+                        command
                             .get_envs()
-                            .any(|(key, _)| key == BUNDLED_NODE_ENV_VAR),
+                            .any(|(key, value)| key == BUNDLED_NODE_ENV_VAR && value.is_none()),
                         "{case}: invalid/missing sidecar must not inject LOOPX_NODE_BIN"
                     );
                     assert!(
@@ -1718,9 +1718,9 @@ fn windows_bundled_node_uses_direct_env_passthrough_without_shims() {
     );
     let mut fallback_command = Command::new("synthetic-loopx");
     fallback.apply(&mut fallback_command);
-    assert!(!fallback_command
+    assert!(fallback_command
         .get_envs()
-        .any(|(key, _)| key == BUNDLED_NODE_ENV_VAR));
+        .any(|(key, value)| key == BUNDLED_NODE_ENV_VAR && value.is_none()));
     assert!(!fallback_command
         .get_envs()
         .any(|(key, _)| key == "NODE_OPTIONS"));

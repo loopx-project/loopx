@@ -1766,6 +1766,9 @@ impl RuntimeEnvironment {
         if let Some(bundled_node) = &self.bundled_node {
             command.env(BUNDLED_NODE_ENV_VAR, bundled_node);
             configure_node_options(command, true);
+        } else {
+            // Keep child selection consistent with Desktop's qualified host PATH.
+            command.env_remove(BUNDLED_NODE_ENV_VAR);
         }
     }
 }
@@ -1934,12 +1937,13 @@ fn node_environment_for(environment: &RuntimeEnvironment) -> (bool, Option<Strin
 }
 
 fn probe_node_environment_executable(executable: &Path, bundled: bool) -> (bool, Option<String>) {
-    let version = probe_node_executable_banner(executable, bundled)
-        .and_then(|banner| parse_node_version_parts(&banner))
-        .map(|((major, minor, patch), prerelease)| match prerelease {
+    let version = probe_node_executable_banner(executable, bundled).and_then(|banner| {
+        let ((major, minor, patch), prerelease) = parse_node_version_parts(&banner)?;
+        Some(match prerelease {
             Some(tag) => format!("{major}.{minor}.{patch}-{tag}"),
             None => format!("{major}.{minor}.{patch}"),
-        });
+        })
+    });
     (true, version)
 }
 

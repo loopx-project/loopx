@@ -522,7 +522,9 @@ meet the unified Node.js 24.21.0+ floor). Desktop passes the regular
 executable beside the canonical app binary to its children as `LOOPX_NODE_BIN`.
 Core verifies the selected executable before starting its Effect or OAR runtime.
 The host search path remains available for tools such as Codex and Claude.
-An absent sidecar selects host Node discovery. A selected sidecar that fails
+An absent sidecar selects host Node discovery. Desktop clears any inherited
+`LOOPX_NODE_BIN` for its children on this path so they use the same host Node
+as Desktop diagnostics. A selected sidecar that fails
 Core's version check reports a runtime error. Desktop removes host-specific
 `NODE_OPTIONS` for the bundled executable and keeps them during host fallback.
 
