@@ -509,8 +509,9 @@ def test_secondary_python_callers_honor_loopx_node_bin_and_fail_closed(
     monkeypatch.setattr(native_operation.importlib.metadata, "distribution", lambda _name: _FakeDist())
     monkeypatch.setenv("PATH", "")
     monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
-    pin = native_operation._sdk_runtime_pin(dsh_bin)
+    pin, launch = native_operation._sdk_runtime_pin(dsh_bin)
     assert str(bundled_node.resolve()) in pin["launch_files"]
+    assert launch == (str(bundled_node.resolve()), str(dsh_bin))
 
     monkeypatch.setenv("PATH", str(host_dir))
     monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
