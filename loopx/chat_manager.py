@@ -17,7 +17,6 @@ from .control_plane.operator_provider import (
     operator_provider_host_credential,
 )
 from .control_plane.turn_driver.execution_profile import managed_execution_profile
-from .control_plane.turn_driver.host_binding import managed_executor_binding
 from .reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from .capabilities.steward_executor.machine_defaults import (  # noqa: F401
@@ -805,9 +804,8 @@ def manager_channel_binding(
     ``available`` is ``False`` only when LoopX can prove the selected endpoint
     cannot serve this channel, which is what a caller fails closed on, and
     ``None`` when this projection makes no claim rather than an unproven ``True``.
-    A managed endpoint quotes the governed Turn surface's own executor readback
-    for that verdict instead of deriving a second one, so the channel can never
-    advertise an executor the Turn driver would refuse.
+    The managed endpoint checks the installation for its selected Chat engine
+    after the shared Turn profile and credential admit the request.
 
     ``session`` is the channel's public Session projection, when the caller has
     one. Its mode and status are quoted so a frontend can show which execution
@@ -842,7 +840,9 @@ def manager_channel_binding(
     output_token_budget: dict[str, Any] | None = None
     runtime_probe: dict[str, Any] | None = None
     if executor_kind == MANAGER_EXECUTOR_KIND_MANAGED:
-        managed = managed_executor_binding(endpoint, environ=environ, module_probe=module_probe)
+        from .chat.dsh import managed_dsh_chat_binding
+
+        managed = managed_dsh_chat_binding(environ, verify_installation=True, module_probe=module_probe)
         credential_env = str(managed.get("credential_env") or "")
         execution_profile = managed.get("execution_profile")
         if isinstance(managed.get("output_token_budget"), Mapping):
@@ -1328,6 +1328,9 @@ MANAGED_FOLLOWTHROUGH_CURRENT_MARKER = MANAGED_FOLLOWTHROUGH_MARKER_V1
 
 _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "\n## Workspace companion specifications\n\n"
+    "- Read `.agents/skills/loopx-manager/SKILL.md` in this workspace when preparing a multi-lane team plan preview "
+    "(`steward_team_plan_preview`), resolving peer directories or peer routes (`agent-directory` / `resolve-peer-route`), "
+    "or prioritizing multiple PRs.\n"
     "- When the user asks for a report (such as “汇报” or a date-, project-, or decision-scoped variant), "
     "read and execute `REPORTING.md` in this workspace within existing source and action authority; "
     "it defines a one-time report and installs no schedule.\n"
@@ -1337,6 +1340,25 @@ _MANAGER_WORKSPACE_COMPANION_INSTRUCTIONS = (
     "links (never bare `#123` identifiers), and split multi-PR lists across bounded `periodic-report` `details` "
     "entries rather than stripping URLs.\n"
 )
+
+
+def has_managed_manager_workspace(work_dir: Path) -> bool:
+    """Return True iff `work_dir` carries LoopX-managed manager AGENTS.md and SKILL.md."""
+    try:
+        agents_path = work_dir / "AGENTS.md"
+        skill_path = work_dir / ".agents/skills/loopx-manager/SKILL.md"
+        if (
+            agents_path.is_symlink()
+            or skill_path.is_symlink()
+            or not agents_path.is_file()
+            or not skill_path.is_file()
+        ):
+            return False
+        with agents_path.open(encoding="utf-8") as handle:
+            header = handle.readline()
+        return header == "# LoopX managed manager instructions\n"
+    except OSError:
+        return False
 
 
 def manager_skill_text() -> str:

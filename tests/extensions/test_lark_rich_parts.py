@@ -63,6 +63,7 @@ class RichProvider(ReplyRunner):
             self.sent.append(content)
             self.messages[mid] = {
                 "message_id": mid,
+                "chat_id": "oc_project_review",
                 "msg_type": "post",
                 "body": {"content": content},
             }

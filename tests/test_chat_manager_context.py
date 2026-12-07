@@ -14,6 +14,7 @@ from loopx.chat_manager import (
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_CONTEXT_VERSION,
     manager_model_config,
+    manager_skill_text,
     manager_workspace,
 )
 from loopx.chat_agent import CodexChatAgentError
@@ -933,8 +934,11 @@ def test_trusted_manager_profile_drives_host_and_session_readback(
     assert resumed is False
     assert starts[0]["runtime_profile"] == "trusted_owner"
     assert starts[0]["sandbox"] == "danger-full-access"
-    assert "normal tools and skills" in starts[0]["objective"]
-    assert "Do not inspect arbitrary repositories" not in starts[0]["objective"]
+    assert starts[0]["workspace_instructions_loaded"] is True
+    assert starts[0]["objective"] == ""
+    agents_text = starts[0]["work_dir"].joinpath("AGENTS.md").read_text(encoding="utf-8")
+    assert "normal tools and skills" in agents_text
+    assert "Do not inspect arbitrary repositories" not in agents_text
     readback = store.public_session(session)["manager_runtime"]
     assert readback["runtime_profile"] == "trusted_owner"
     assert readback["sandbox"] == "danger-full-access"
@@ -984,7 +988,11 @@ def test_external_manager_channel_remains_restricted_without_scoped_host_grant(
 
     assert starts[0]["runtime_profile"] == "restricted"
     assert starts[0]["sandbox"] == "read-only"
-    assert "Do not inspect arbitrary repositories" in starts[0]["objective"]
+    assert starts[0]["workspace_instructions_loaded"] is True
+    assert starts[0]["objective"] == manager_skill_text()
+    agents_text = starts[0]["work_dir"].joinpath("AGENTS.md").read_text(encoding="utf-8")
+    assert "Do not inspect arbitrary repositories" in agents_text
+    assert "normal tools and skills" not in agents_text
     readback = store.public_session(session)["manager_runtime"]
     assert readback["runtime_profile"] == "restricted"
     assert readback["status"] == "external_audience_restricted"

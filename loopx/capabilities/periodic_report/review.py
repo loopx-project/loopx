@@ -109,10 +109,10 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
         "review_decision_recorded": False, "model_invoked": False, "external_writes_performed": False}
 
 
-def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id: str) -> list[dict[str, Any]]:
+def report_review_inventory(*, registry_path: Path, runtime_root: Path, goal_id: str, query: str = "") -> list[dict[str, Any]]:
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
-    return effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": _review_facts(source["todos"])},
+    return effect_runtime_result("presentation.report_review.project", {"goal_id": goal_id, "todos": _review_facts(source["todos"]), "query": query},
                                  large_local_snapshot=True)["items"]
 
 

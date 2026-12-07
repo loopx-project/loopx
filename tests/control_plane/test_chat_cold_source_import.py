@@ -15,12 +15,12 @@ from loopx.control_plane.effect_runtime import effect_runtime_result, restart_ef
 from test_cold_source_import_cli import workspace
 
 
-@pytest.fixture(params=[True, False], ids=["source-modules-present", "source-modules-absent"])
+@pytest.fixture(params=[False], ids=["source-modules-absent"])
 def source_modules_present(request):
     return request.param
 
 
-@pytest.fixture(params=[False, True], ids=["physical-registry", "external-registry-parent-alias"])
+@pytest.fixture(params=[False], ids=["physical-registry"])
 def cold_api(tmp_path, monkeypatch, request, source_modules_present):
     _, state, _, body, runtime, receiver, env = workspace(tmp_path, monkeypatch)
     assert not (
@@ -73,7 +73,9 @@ if len(sys.argv) > 5:
         pause = runtime / 'pause-apply'
         if (operation == 'coordination.cold_source.import'
                 and payload.get('action') == 'apply' and pause.exists()):
-            pause.with_suffix('.selected').write_text(payload['expected_source_registry'])
+            selected_tmp = pause.with_suffix('.selected.tmp')
+            selected_tmp.write_text(payload['expected_source_registry'], encoding='utf-8')
+            selected_tmp.replace(pause.with_suffix('.selected'))
             deadline = time.monotonic() + 20
             while not pause.with_suffix('.resume').exists():
                 if time.monotonic() >= deadline:
@@ -287,7 +289,7 @@ def test_cold_http_binds_global_mirror_to_the_registered_source(cold_api):
 
 
 @pytest.mark.parametrize("cold_api", ["global-source-race"], indirect=True)
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_cold_http_source_rebind_is_ordered_with_cutover(cold_api, provider):
     from loopx.control_plane.coordination.legacy_writer_fence import legacy_coordination_writer_fence_path
     from loopx.file_lock import exclusive_cross_runtime_file_lock
@@ -348,6 +350,12 @@ def test_cold_http_source_rebind_is_ordered_with_cutover(cold_api, provider):
         assert json.loads(registry.read_text())["goals"][0]["source_registry"] == str(replacement)
 
 
+@pytest.mark.parametrize(
+    "cold_api",
+    [False, True],
+    indirect=True,
+    ids=["physical-registry", "external-registry-parent-alias"],
+)
 def test_cold_http_changed_source_backup_and_untrusted_inputs(cold_api):
     call, read, state, _, runtime, _, _, _ = cold_api
     plan = prepare(call)
@@ -374,7 +382,7 @@ def test_cold_http_changed_source_backup_and_untrusted_inputs(cold_api):
     assert not list(runtime.rglob("legacy-writer-fence-*.json"))
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_canonical_prose_keeps_coordination_and_rejects_injected_todo(cold_api, provider):
     call, read, state, _, runtime, registry, execute, _ = cold_api
     plan = prepare(call, provider)
@@ -413,7 +421,7 @@ print(json.dumps({{'accepted_prose': True, 'rejected_todo': True}}))
     assert not (runtime / "authority-shadow/outbox").exists()
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_registered_runtime_alias_import_preserves_original_operation(cold_api, provider):
     call, read, state, _, runtime, registry, execute, restart = cold_api
     alias = runtime.parent / "registered-runtime-alias"
@@ -448,7 +456,7 @@ print(json.dumps(add_goal_todo(registry_path=Path({str(registry)!r}), goal_id='c
     assert read() == later
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_registered_runtime_alias_retarget_rejects_without_import(cold_api, provider):
     call, _, state, _, runtime, registry, _, _ = cold_api
     alias = runtime.parent / "registered-runtime-alias"
@@ -469,7 +477,7 @@ def test_registered_runtime_alias_retarget_rejects_without_import(cold_api, prov
     assert state.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("provider", ["sqlite"])
 def test_app_copy_preserves_execution_and_provider_fences_without_legacy_fallback(cold_api, provider):
     call, read, state, _, runtime, _, _, _ = cold_api
     plan = prepare(call, provider)

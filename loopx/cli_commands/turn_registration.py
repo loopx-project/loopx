@@ -14,13 +14,17 @@ from ..control_plane.turn_driver.host_binding import (
     MANAGED_TURN_HOST,
     resolve_default_turn_host,
 )
-from ..control_plane.turn_driver.execution_profile import REASONING_EFFORTS
+from ..control_plane.turn_driver.execution_profile import (
+    OAR_TURN_RUNTIME_CHOICES,
+    REASONING_EFFORTS,
+)
 from .turn_dsh_options import register_dsh_turn_options
 
 # Explicit host choices stay per-command: planning may name any host the Turn
-# driver routes, while run-once only ships built-in adapters for these three.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "generic-cli"]
+# driver routes, while run-once ships built-in adapters for codex-cli, dsh,
+# unified OAR runtimes, and generic-cli.
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -28,7 +32,7 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     """Resolve the mode from the selected public host before planning."""
     if requested is None:
-        return "isolated-headless" if host in (MANAGED_TURN_HOST, "generic-cli") else "interactive-visible"
+        return "isolated-headless" if host in (MANAGED_TURN_HOST, "oar", "generic-cli") else "interactive-visible"
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
             and host not in RUN_ONCE_TURN_HOST_CHOICES):
         raise ValueError(
@@ -53,9 +57,13 @@ def register_turn_commands(
         help="Inspect one canonical fenced Turn journal without executing effects.",
     )
     add_subcommand_format(inspect_journal)
-    inspect_journal.add_argument("--goal-id", required=True)
-    inspect_journal.add_argument("--agent-id", required=True)
-    inspect_journal.add_argument("--turn-key", required=True)
+    inspect_journal.add_argument("--goal-id")
+    inspect_journal.add_argument("--agent-id")
+    inspect_journal.add_argument("--turn-key")
+    inspect_journal.add_argument(
+        "--match-codex-controller-session",
+        help="Read the exact Turn, or discover it from its original Controller session.",
+    )
     inspect_journal.add_argument(
         "--retry-failed-turn",
         action="store_true",
@@ -79,6 +87,18 @@ def register_turn_commands(
         default=1.0,
         help="Seconds between journal reads while --watch is active (default: 1).",
     )
+
+    controller_input = command_sub.add_parser(
+        "submit-controller-input", help="Queue one operator input for the original C1 Worker call.",
+    )
+    add_subcommand_format(controller_input)
+    controller_input.add_argument("--goal-id", required=True)
+    controller_input.add_argument("--agent-id", required=True)
+    controller_input.add_argument("--turn-key", required=True)
+    controller_input.add_argument("--match-codex-controller-session", required=True)
+    controller_input.add_argument("--worker-sequence", type=int, required=True)
+    controller_input.add_argument("--operation-id", required=True)
+    controller_input.add_argument("--execute", action="store_true", required=True, help="Queue UTF-8 input from stdin.")
 
     plan = command_sub.add_parser(
         "plan",
@@ -239,6 +259,16 @@ def register_turn_commands(
         default="codex",
         help="Codex CLI executable used by the built-in codex-cli host.",
     )
+    run_once.add_argument(
+        "--oar-executable",
+        help="Optional explicit CLI executable path passed to the selected OAR runtime.",
+    )
+    run_once.add_argument(
+        "--oar-sandbox",
+        choices=["read-only", "workspace-write"],
+        default="workspace-write",
+        help="Permission posture enforced by LoopX session policy for --host oar (default: workspace-write).",
+    )
     run_once.add_argument("--codex-model")
     run_once.add_argument(
         "--codex-operation-tools",
@@ -332,6 +362,10 @@ def register_turn_commands(
         help="Admit a new preview Turn using the verified role sessions of this committed Turn.",
     )
     run_once.add_argument(
+        "--codex-controller-input", action="store_true",
+        help="Allow one bounded operator exchange in this original Controller session.",
+    )
+    run_once.add_argument(
         "--epoch-prefetch-json",
         type=json.loads,
         default=None,
@@ -364,8 +398,22 @@ def _add_turn_decision_arguments(
     parser.add_argument("--agent-id", required=True)
     parser.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
         default=default_host,
+    )
+    parser.add_argument(
+        "--oar-runtime",
+        choices=list(OAR_TURN_RUNTIME_CHOICES),
+        help="OAR built-in runtime ID to execute when --host oar is selected.",
+    )
+    parser.add_argument(
+        "--oar-model",
+        help="Optional explicit model identifier passed to the selected OAR runtime.",
+    )
+    parser.add_argument(
+        "--oar-reasoning-effort",
+        choices=list(REASONING_EFFORTS),
+        help="Optional reasoning effort passed to the selected OAR runtime.",
     )
     parser.add_argument(
         "--execution-mode",

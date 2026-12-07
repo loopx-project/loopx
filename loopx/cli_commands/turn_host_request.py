@@ -84,6 +84,7 @@ def prepare_turn_host_request(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
     validator_builder: Callable[..., Callable[..., Mapping[str, Any]]],
+    recorded_execution_context: dict[str, Any] | None = None,
 ) -> tuple[Path, list[str] | None, Callable[..., Mapping[str, Any]] | None, dict[str, Any]]:
     planned_host = (
         cast(dict[str, Any], payload.get("host")) if isinstance(payload.get("host"), dict) else {}
@@ -97,7 +98,8 @@ def prepare_turn_host_request(
     )
     from ..control_plane.turn_driver.driver import read_turn_execution_context
 
-    return project, raw_argv, task_validator, read_turn_execution_context(payload)
+    context = recorded_execution_context if recorded_execution_context is not None else read_turn_execution_context(payload)
+    return project, raw_argv, task_validator, context
 
 
 def bind_codex_role_preview(
@@ -109,9 +111,10 @@ def bind_codex_role_preview(
     pinned = host.get("codex_role_preview")
     directory = getattr(args, "codex_controller_worker_preview", None)
     predecessor = getattr(args, "codex_controller_worker_continue_from", None)
+    operator_input = getattr(args, "codex_controller_input", False)
     if directory is None:
-        if predecessor is not None:
-            raise ValueError("Continuing native roles requires the original preview workspace")
+        if predecessor is not None or operator_input:
+            raise ValueError("Native role continuity and input require the original preview workspace")
         return {"digest": None} if pinned is not None else None
     if getattr(args, "resume_turn_key", None):
         if pinned is None:
@@ -119,6 +122,9 @@ def bind_codex_role_preview(
         if predecessor is not None and predecessor != host.get("codex_role_predecessor"):
             raise ValueError("cannot change the original native role predecessor")
         predecessor = host.get("codex_role_predecessor")
+        if operator_input and host.get("codex_role_operator_input") is not True:
+            raise ValueError("Cannot enable operator input on the original Turn")
+        operator_input = host.get("codex_role_operator_input") is True
     from ..control_plane.turn_driver.journal_store import TURN_KEY_RE
 
     if predecessor is not None and not TURN_KEY_RE.fullmatch(predecessor):
@@ -177,11 +183,20 @@ def bind_codex_role_preview(
         creation_binding = current_binding
         if predecessor is not None and creation_binding is None and plan.get("goal_ref") is None:
             raise ValueError("Native role continuation requires the original canonical Goal creation")
+    if operator_input:
+        from ..control_plane.turn_driver.host_process_transport import HOST_PROCESS_RECORD_ENV
+
+        if creation_binding is None and plan.get("goal_ref") is None:
+            raise ValueError("Native role input requires the original canonical Goal creation")
+        if os.environ.get(HOST_PROCESS_RECORD_ENV):
+            raise ValueError("Native role input requires separately supervised local Host calls")
     if pinned is None:
         plan["host"] = {**host, "codex_role_preview": digest, "codex_role_native_profile": native_profile,
             **({"codex_role_creation_binding": creation_binding} if creation_binding is not None else {}),
+            **({"codex_role_operator_input": True} if operator_input else {}),
             **({"codex_role_predecessor": predecessor} if predecessor is not None else {})}
-    return {"digest": digest, "predecessor": predecessor, "creation_binding": creation_binding, **options}
+    return {"digest": digest, "predecessor": predecessor, "creation_binding": creation_binding,
+        **({"operator_input_root": runtime_root} if operator_input else {}), **options}
 
 
 def build_codex_role_host_runner(

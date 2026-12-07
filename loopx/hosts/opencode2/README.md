@@ -92,3 +92,13 @@ worker that died mid-wait is visible instead of silently stalling.
 
 The OpenCode 2 API is in beta; the worker uses only the stable JSON session,
 message, prompt, and synthetic endpoints through `opencode2 api`.
+
+### OAR Goal Worker
+
+`loopx opencode2-goal-worker` uses the OpenCode 2 API by default. With
+`--engine oar`, a new worker uses Codex and its native workspace-write sandbox.
+Install Codex on the execution machine or select a runtime that can enforce the
+worker's permissions with `--runtime`. The pinned OpenCode OAR adapter cannot
+enforce workspace-write. Use the default API engine for OpenCode 2 sessions.
+When resuming a saved OAR session, the worker uses the recorded runtime. To
+attach a native session ID without a saved binding, specify its runtime.

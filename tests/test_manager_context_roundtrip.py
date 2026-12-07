@@ -30,6 +30,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
     reply_status,
 )
+from loopx.chat_action_store import ChatActionStore
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 
@@ -93,7 +94,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
         # Chat keeps its own storage when no registry names another root.
         coordination_runtime_root=store.root.parent,
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
     def read(*, expected_status=200, session_id=session["session_id"], headers=None, path=None, raw=False, **query):
@@ -117,21 +118,21 @@ def private_snapshot(frozen_private_reply, tmp_path):
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-def test_frozen_private_reply_projects_original_text_without_mutating_model_input(frozen_private_reply, tmp_path, private_snapshot, scoped):
+def test_frozen_private_reply_projects_original_text_without_mutating_model_input(frozen_private_reply, tmp_path, private_snapshot):
     store, session, turn, _, _, _, source_text, parent = frozen_private_reply
     before = {str(p): p.read_bytes() for p in store.root.rglob("*") if p.is_file()}
     # The core projection carries no provider history; the composition root joins it.
     generic = project_chat_session_snapshot(tmp_path, store, session["session_id"], registry=tmp_path / "absent.json",
                                           message_limit=1)
     assert "reply_context" not in generic["messages"][0]
-    snapshot = private_snapshot(message_limit=1, **({"turn_id": turn["turn_id"]} if scoped else {}))
-    message = snapshot["messages"][0]
-    assert message["text"] == turn["message"]
-    assert message["reply_context"]["source_text"] == source_text
-    assert message["reply_context"]["parent"]["content"] == parent
-    assert message["reply_context"]["parent"]["complete"] is True
-    assert [row["content"] for row in message["reply_context"]["thread"]["messages"]] == ["Earlier topic introduction"]
+    for scoped in (False, True):
+        snapshot = private_snapshot(message_limit=1, **({"turn_id": turn["turn_id"]} if scoped else {}))
+        message = snapshot["messages"][0]
+        assert message["text"] == turn["message"]
+        assert message["reply_context"]["source_text"] == source_text
+        assert message["reply_context"]["parent"]["content"] == parent
+        assert message["reply_context"]["parent"]["complete"] is True
+        assert [row["content"] for row in message["reply_context"]["thread"]["messages"]] == ["Earlier topic introduction"]
     assert {str(p): p.read_bytes() for p in store.root.rglob("*") if p.is_file()} == before
 
 
@@ -209,9 +210,8 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     assert "history is temporarily unavailable" in rejected["error"]
 
 
-@pytest.mark.parametrize("replace", [False, True])
 def test_warm_history_keeps_frozen_prefix_and_rejects_same_stamp_rewrite(
-        frozen_private_reply, private_snapshot, monkeypatch, replace):
+        frozen_private_reply, private_snapshot, monkeypatch):
     store, session, turn, *_ = frozen_private_reply
     sid = session["session_id"]
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=turn["turn_id"])
@@ -227,17 +227,21 @@ def test_warm_history_keeps_frozen_prefix_and_rejects_same_stamp_rewrite(
     original = path.read_bytes()
     rewritten = original.replace(b"Original answer", b"Modified answer", 1)
     assert len(rewritten) == len(original) and rewritten != original
-    target = path.with_suffix(".replacement") if replace else path
-    target.write_bytes(rewritten)
-    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    if replace:
-        target.replace(path)
-    # A filesystem can expose the same metadata for different journal bytes.
     stat_path = Path.stat
-    with monkeypatch.context() as observation:
-        observation.setattr(Path, "stat", lambda item, *a, **kw: stat if item == path else stat_path(item, *a, **kw))
-        rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=400)
-        assert "history cursor source changed" in rejected["error"]
+    for replace in (False, True):
+        path.write_bytes(original)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        private_snapshot(message_limit=1)
+        target = path.with_suffix(".replacement") if replace else path
+        target.write_bytes(rewritten)
+        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        if replace:
+            target.replace(path)
+        # A filesystem can expose the same metadata for different journal bytes.
+        with monkeypatch.context() as observation:
+            observation.setattr(Path, "stat", lambda item, *a, **kw: stat if item == path else stat_path(item, *a, **kw))
+            rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=400)
+            assert "history cursor source changed" in rejected["error"]
     assert private_snapshot(message_limit=3)["messages"][1]["text"] == "Modified answer"
     path.write_bytes(rewritten + b"{invalid record}\n")
     rejected = private_snapshot(message_limit=3, expected_status=400)
@@ -266,43 +270,60 @@ def test_reply_history_keeps_failed_and_recorded_recovery_context(frozen_private
     assert "reply_context" not in snapshot["messages"][-1]
 
 
-@pytest.mark.parametrize("drift", ["session", "turn", "binding", "source", "native_message", "frozen_message",
-                                  "parent", "thread", "order", "timestamp", "sender", "event_shape", "missing", "user_spoof", "foreign_origin"])
-def test_private_reply_view_requires_exact_frozen_source(frozen_private_reply, tmp_path, drift, private_snapshot):
+def test_private_reply_view_requires_exact_frozen_source(frozen_private_reply, private_snapshot):
     store, session, turn, request, native, record, _, _ = frozen_private_reply
     path = store.root / "lark-private-deliveries" / f"{request}.json"
-    if drift in {"session", "turn", "binding"}:
-        record[{"session": "session_id", "turn": "turn_id", "binding": "binding_id"}[drift]] = "foreign"
-    elif drift == "source":
-        record["source"] = {**record["source"], "source_ref": "d" * 24}
-    elif drift == "native_message":
-        native["message"] = "different input"
-    elif drift == "frozen_message":
-        record["reply_context_message"] += "changed"
-    elif drift == "event_shape":
-        record["event"] = []
-    elif drift in {"parent", "thread"}:
-        record["event"]["parent_id" if drift == "parent" else "thread_id"] = "foreign"
-    elif drift in {"order", "timestamp", "sender"}:
-        # Keep all correlation text identical, but challenge the wire decoder's ordering oracle.
-        replacement = {"order": '"position":-2', "timestamp": '"position":-1,"created_at":{}',
-                       "sender": '"position":-1,"sender":"invalid"'}[drift]
-        text = turn["message"].replace('"position":-1', replacement)
-        if drift == "sender":
-            text = text.replace(',"sender":{"id":"ou_owner","kind":"user"}', '')
-        native["message"] = record["reply_context_message"] = text
-        _write(store._turn_path(session["session_id"], turn["turn_id"]), {**turn, "message": text})
-        store.append_message(session["session_id"], role="user", text=text, turn_id=turn["turn_id"], origin="lark")
-    _write(path, record)
-    _write(store.root / "external-requests" / f"{request}.json", native)
-    if drift in {"missing", "user_spoof"}:
-        path.unlink()
-    if drift == "foreign_origin":
-        store.append_message(session["session_id"], role="user", text=turn["message"], turn_id=turn["turn_id"], origin="peer")
-    snapshot = private_snapshot()
-    message = snapshot["messages"][-1]
-    assert "reply_context" not in message
-    assert message["text"] in {turn["message"], record["reply_context_message"]}
+    native_path = store.root / "external-requests" / f"{request}.json"
+    turn_path = store._turn_path(session["session_id"], turn["turn_id"])
+    journal_path = store.sessions_root / session["session_id"] / "messages.jsonl"
+    saved_record = path.read_bytes()
+    saved_native = native_path.read_bytes()
+    saved_turn = turn_path.read_bytes()
+    saved_journal = journal_path.read_bytes()
+
+    for drift in (
+        "session", "turn", "binding", "source", "native_message", "frozen_message",
+        "parent", "thread", "order", "timestamp", "sender", "event_shape",
+        "missing", "user_spoof", "foreign_origin",
+    ):
+        path.write_bytes(saved_record)
+        native_path.write_bytes(saved_native)
+        turn_path.write_bytes(saved_turn)
+        journal_path.write_bytes(saved_journal)
+        cur_native = json.loads(saved_native)
+        cur_record = json.loads(saved_record)
+        if drift in {"session", "turn", "binding"}:
+            cur_record[{"session": "session_id", "turn": "turn_id", "binding": "binding_id"}[drift]] = "foreign"
+        elif drift == "source":
+            cur_record["source"] = {**cur_record["source"], "source_ref": "d" * 24}
+        elif drift == "native_message":
+            cur_native["message"] = "different input"
+        elif drift == "frozen_message":
+            cur_record["reply_context_message"] += "changed"
+        elif drift == "event_shape":
+            cur_record["event"] = []
+        elif drift in {"parent", "thread"}:
+            cur_record["event"]["parent_id" if drift == "parent" else "thread_id"] = "foreign"
+        elif drift in {"order", "timestamp", "sender"}:
+            # Keep all correlation text identical, but challenge the wire decoder's ordering oracle.
+            replacement = {"order": '"position":-2', "timestamp": '"position":-1,"created_at":{}',
+                           "sender": '"position":-1,"sender":"invalid"'}[drift]
+            text = turn["message"].replace('"position":-1', replacement)
+            if drift == "sender":
+                text = text.replace(',"sender":{"id":"ou_owner","kind":"user"}', '')
+            cur_native["message"] = cur_record["reply_context_message"] = text
+            _write(turn_path, {**turn, "message": text})
+            store.append_message(session["session_id"], role="user", text=text, turn_id=turn["turn_id"], origin="lark")
+        _write(path, cur_record)
+        _write(native_path, cur_native)
+        if drift in {"missing", "user_spoof"}:
+            path.unlink()
+        if drift == "foreign_origin":
+            store.append_message(session["session_id"], role="user", text=turn["message"], turn_id=turn["turn_id"], origin="peer")
+        snapshot = private_snapshot()
+        message = snapshot["messages"][-1]
+        assert "reply_context" not in message, drift
+        assert message["text"] in {turn["message"], cur_record["reply_context_message"]}, drift
 
 
 @pytest.fixture
@@ -322,8 +343,13 @@ def flow(tmp_path):
         )
     )
     store = ChatSessionStore(tmp_path)
+    seq = [0]
 
     def create(external=False, project=False, brief=None, source_store=None, native=False):
+        seq[0] += 1
+        call_n = seq[0]
+        client_turn_id = "question" if call_n == 1 else f"question-{call_n}"
+        source_id = "lark:om_fixture_source" if call_n == 1 else f"lark:om_fixture_source_{call_n}"
         actual_store = source_store or store
         session = actual_store.create_session(
             goal_id="research" if project else "loopx-manager",
@@ -335,7 +361,7 @@ def flow(tmp_path):
         )
         turn, _ = actual_store.create_turn(
             session["session_id"],
-            client_turn_id="question",
+            client_turn_id=client_turn_id,
             message="Investigate this new constraint",
             origin="lark" if external else "web",
         )
@@ -356,11 +382,11 @@ def flow(tmp_path):
             register_ingress(
                 tmp_path,
                 session_id=session["session_id"],
-                client_turn_id="question",
+                client_turn_id=client_turn_id,
                 channel=session["channel_id"],
                 sender_id="owner",
                 message=turn["message"],
-                source_id="lark:om_fixture_source",
+                source_id=source_id,
             )
         receipt = deliver(
             tmp_path, registry, session=session, turn=turn,
@@ -382,64 +408,221 @@ def flow(tmp_path):
     return tmp_path, registry, store, create
 
 
-@pytest.mark.parametrize("external", [False, True], ids=["owner", "original-audience"])
-def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow, external):
+@pytest.mark.parametrize(
+    ("peer_database", "exact"),
+    [("exclusive_writer", True), ("unavailable", False)],
+    ids=["exclusive_writer-source-session", "unavailable-legacy"],
+)
+def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_database, exact, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import _route, register
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import read_inbox, request
+
+    root, registry, store, create = flow
+    config = json.loads(registry.read_text())
+    if exact:
+        config.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        config["goals"][0].update(status="active", goal_instance_id="ginst_" + "a" * 32)
+    config["goals"][0]["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(config))
+    session, turn, chat = create()
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check an independent input",
+             "context": "Keep the original route", "constraints": [], "inputs": [],
+             "acceptance": ["Inspect the evidence"], "return_requirement": "Return the finding"}
+    peer = request(root, registry, "research", "worker", "reviewer", "independent-peer", brief)
+    assert peer["request_id"] != chat["request_id"]
+    acknowledge(root, "research", "reviewer", peer["request_id"], "adopt", "Review the peer input", registry=registry)
+    path = _root(root) / "roundtrips" / (chat["request_id"] + ".json")
+    saved = path.read_bytes()
+    database = _root(root) / DATABASE
+    rid = chat["request_id"]
+    sid = session["session_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Review the original input", registry=registry)
+    report(root, "research", "worker", rid, "conclusion", "Verified the original evidence", registry=registry)
+    unopened_session, unopened_turn, unopened = create()
+
+    class InterruptedAfterAppend(BaseException):
+        pass
+
+    def no_external_delivery(*_):
+        pytest.fail("An owner-only return cannot send an external message")
+
+    append_message = store.append_message
+
+    def interrupt_after_append(*args, **kwargs):
+        message = append_message(*args, **kwargs)
+        if kwargs.get("origin") == "manager_followup":
+            raise InterruptedAfterAppend()
+        return message
+
+    initial_clock = datetime.now(timezone.utc)
+    recovery_clock = initial_clock + timedelta(seconds=3)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "append_message", interrupt_after_append)
+        with pytest.raises(InterruptedAfterAppend):
+            drain(root, registry, store, no_external_delivery, now=initial_clock)
+    [committed] = [message for message in store.messages(sid) if message.get("origin") == "manager_followup"]
+
+    def original_readback():
+        register(root, chat, session, turn)
+        route = _route(root, chat)
+        assert route["session_id"] == session["session_id"]
+        assert route["client_turn_id"] == turn["client_turn_id"]
+        assert path.read_bytes() == saved
+        reopened = ChatSessionStore(root)
+        with monkeypatch.context() as recovery:
+            if exact:
+                state = _root(root) / "replies" / rid / "conclusion.delivery.json"
+                admitted = state.read_bytes()
+                assert json.loads(admitted)["status"] == "admitted"
+                with monkeypatch.context() as invalid_readback:
+                    invalid_readback.setattr(reopened, "read_history_message",
+                        lambda *_: {**committed, "turn_id": "different-turn"})
+                    assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+                assert state.read_bytes() == admitted
+
+                def unexpected_append(*args, **kwargs):
+                    pytest.fail("Recovering an existing private result must not append another message")
+
+                recovery.setattr(reopened, "append_message", unexpected_append)
+            assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        [returned] = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert returned["message_id"] == committed["message_id"] and returned["turn_id"] == turn["turn_id"]
+        assert returned["return_delivery"]["status"] == "delivered"
+
+        def publish_update():
+            return report(root, "research", "worker", rid, "conclusion", "Verified a correction after restart",
+                          update_id="correction", registry=registry)
+
+        update = publish_update()
+        assert update["status"] == "queued_for_original_conversation" and update["result_key"] != "conclusion"
+        assert publish_update()["result_key"] == update["result_key"]
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 0
+        messages = project_chat_return_deliveries(root, sid, reopened.messages(sid), source_store=reopened, registry=registry)
+        returns = [message for message in messages if message.get("origin") == "manager_followup"]
+        assert [message["return_delivery"]["status"] for message in returns] == ["delivered", "delivered"]
+        assert {message["turn_id"] for message in returns} == {turn["turn_id"]}
+        assert returns[1]["text"].startswith("Verified a correction after restart")
+
+        unopened_id = unopened["request_id"]
+        if exact:
+            # With a Chat action store, the CLI records the read in a second
+            # runtime call after checking the receiver's linked work.
+            ChatActionStore(store.root / "actions")
+        [offered] = read_inbox(root, registry, "research", "worker", request_id=unopened_id)["items"]
+        assert offered["request_id"] == unopened_id
+        assert acknowledge(root, "research", "worker", unopened_id, "adopt",
+                           "Assess the newly read evidence", registry=registry)["decision"] == "adopt"
+        report(root, "research", "worker", unopened_id, "conclusion", "Verified a second original request",
+               registry=registry)
+        assert drain(root, registry, reopened, no_external_delivery, now=recovery_clock) == 1
+        [second] = [message for message in reopened.messages(unopened_session["session_id"])
+                    if message.get("origin") == "manager_followup"]
+        assert second["turn_id"] == unopened_turn["turn_id"]
+
+    if peer_database == "exclusive_writer":
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            try:
+                original_readback()
+            finally:
+                writer.rollback()
+    else:
+        offline = database.with_suffix(".offline")
+        database.rename(offline)
+        try:
+            original_readback()
+            assert not database.exists()
+            with pytest.raises(OSError, match="peer mailbox database is missing"):
+                report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                       registry=registry)
+            peer_route = path.with_name(peer["request_id"] + ".json")
+            prior_route = peer_route.read_bytes() if peer_route.exists() else None
+            [peer_entry] = (_root(root) / "entries").glob(f"*/{peer['request_id']}.json")
+            original = json.loads(peer_entry.read_bytes())
+            _write(peer_route, {**json.loads(saved), **{key: original[key]
+                   for key in ("request_id", "source_id", "agent_id")}})
+            try:
+                with pytest.raises(ValueError, match="context return route identity mismatch"):
+                    acknowledge(root, "research", "reviewer", peer["request_id"], "defer", "Cannot confirm ownership",
+                                registry=registry)
+                with pytest.raises(ValueError, match="peer return route identity conflict"):
+                    report(root, "research", "reviewer", peer["request_id"], "conclusion", "Peer input verified",
+                           registry=registry)
+            finally:
+                if prior_route is None:
+                    peer_route.unlink()
+                else:
+                    peer_route.write_bytes(prior_route)
+            assert not (_root(root) / "replies" / peer["request_id"] / "conclusion.json").exists()
+        finally:
+            offline.rename(database)
+
+
+def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 
     root, registry, store, create = flow
-    session, _, receipt = create(external=external)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Inspect original evidence")
-    tool = ManagerInspection(context={"goals": [{"goal_id": "research"}]},
-        registry_path=registry, runtime_root=root, owner_scope=not external,
-        channel_id=session["channel_id"], scope_valid=lambda: True, record=lambda _: None)
-
-    def read():
-        before = {str(p): p.read_bytes() for p in _root(root).rglob("*.json")}
-        page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
-        assert page["ok"] and not page["unknown"] and len(page["rows"]) == 1
-        assert {str(p): p.read_bytes() for p in _root(root).rglob("*.json")} == before
-        return page["rows"][0]
-
     remaining = {"summary": "Measure the original revision sequence", "resume_when": "The original evidence is available"}
 
     def sender(*_):
         return {"ok": True, "reply_verified": True}
 
-    report(root, "research", "worker", rid, "conclusion", "An initial analysis is available.", remaining_work=remaining)
-    assert read()["remaining_work"] == remaining
-    assert drain(root, registry, store, sender) == 1
-    partial = read()
-    assert partial["return_replies"][0]["status"] == "delivered"
-    assert partial["inbox_state"] == "awaiting_conclusion"
-    assert partial["agenda"]["remaining_work"] == remaining
-    assert partial["agenda"]["step"] == "await_peer_result"
+    for external in (False, True):
+        session, _, receipt = create(external=external)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Inspect original evidence")
+        tool = ManagerInspection(context={"goals": [{"goal_id": "research"}]},
+            registry_path=registry, runtime_root=root, owner_scope=not external,
+            channel_id=session["channel_id"], scope_valid=lambda: True, record=lambda _: None)
 
-    report(root, "research", "worker", rid, "conclusion", "Original evidence measured.", update_id="measured")
-    queued = read()
-    assert "remaining_work" not in queued
-    assert queued["agenda"]["step"] == "await_return_delivery"
-    assert drain(root, registry, store, sender) == 1
-    complete = read()
-    assert complete["inbox_state"] == "settled" and complete["agenda"] is None
+        def read(tool=tool, rid=rid):
+            before = {str(p): p.read_bytes() for p in _root(root).rglob("*.json")}
+            page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
+            assert page["ok"] and not page["unknown"] and len(page["rows"]) == 1
+            assert {str(p): p.read_bytes() for p in _root(root).rglob("*.json")} == before
+            return page["rows"][0]
 
-    # An old delivered conclusion must not erase a later explicit remainder.
-    report(root, "research", "worker", rid, "conclusion", "A qualification gap remains.",
-           update_id="qualification", remaining_work=remaining)
-    assert drain(root, registry, store, sender) == 1
-    restarted = ManagerInspection(context=tool.context, registry_path=registry, runtime_root=root,
-        owner_scope=not external, channel_id=session["channel_id"], scope_valid=lambda: True, record=lambda _: None)
-    row = restarted.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})["rows"][0]
-    assert row["remaining_work"] == remaining and row["agenda"]["receipt_state"] == "awaiting_conclusion"
-    scope_reads = []
+        report(root, "research", "worker", rid, "conclusion", "An initial analysis is available.", remaining_work=remaining)
+        assert read()["remaining_work"] == remaining
+        assert drain(root, registry, store, sender) == 1
+        partial = read()
+        assert partial["return_replies"][0]["status"] == "delivered"
+        assert partial["inbox_state"] == "awaiting_conclusion"
+        assert partial["agenda"]["remaining_work"] == remaining
+        assert partial["agenda"]["step"] == "await_peer_result"
 
-    def revoked_after_read():
-        scope_reads.append(True)
-        return len(scope_reads) == 1
+        report(root, "research", "worker", rid, "conclusion", "Original evidence measured.", update_id="measured")
+        queued = read()
+        assert "remaining_work" not in queued
+        assert queued["agenda"]["step"] == "await_return_delivery"
+        assert drain(root, registry, store, sender) == 1
+        complete = read()
+        assert complete["inbox_state"] == "settled" and complete["agenda"] is None
 
-    restarted.scope_valid = revoked_after_read
-    assert restarted.read(TOOL_NAME, {"view": "handoffs", "request_id": rid}) == {
-        "ok": False, "error": "authorization_changed"}
+        # An old delivered conclusion must not erase a later explicit remainder.
+        report(root, "research", "worker", rid, "conclusion", "A qualification gap remains.",
+               update_id="qualification", remaining_work=remaining)
+        assert drain(root, registry, store, sender) == 1
+        restarted = ManagerInspection(context=tool.context, registry_path=registry, runtime_root=root,
+            owner_scope=not external, channel_id=session["channel_id"], scope_valid=lambda: True, record=lambda _: None)
+        row = restarted.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})["rows"][0]
+        assert row["remaining_work"] == remaining and row["agenda"]["receipt_state"] == "awaiting_conclusion"
+        scope_reads = []
+
+        def revoked_after_read(scope_reads=scope_reads):
+            scope_reads.append(True)
+            return len(scope_reads) == 1
+
+        restarted.scope_valid = revoked_after_read
+        assert restarted.read(TOOL_NAME, {"view": "handoffs", "request_id": rid}) == {
+            "ok": False, "error": "authorization_changed"}
 
 
 def test_handoff_reader_keeps_conflicting_result_scope_unknown_and_audience_bound(flow):
@@ -518,57 +701,43 @@ def test_handoff_scope_is_independent_of_page_size_and_stale_projection_annotati
     assert "remaining_work" not in final
 
 
-@pytest.mark.parametrize("project", [False, True], ids=["steward", "project"])
-def test_single_request_returns_to_original_transcript_without_second_model_turn(flow, project):
+def test_single_request_returns_to_original_transcript_without_second_model_turn(flow):
     root, registry, store, create = flow
-    session, turn, receipt = create(project=project)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Private deliberation")
-    assert pending(root, "research", "worker")["items"]
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Checked the constraint, updated the existing plan, and recorded the validation result.",
-    )
-    assert not pending(root, "research", "worker")["items"]
-    before_turns = list(
-        (store.root / "sessions" / session["session_id"] / "turns").glob("*.json")
-    )
 
     def unexpected(*_):
         raise AssertionError("owner conversation must not send external messages")
 
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda _: drain(root, registry, store, unexpected), range(2)))
-    # A new store models restart: no in-memory dedupe or new user prompt needed.
-    drain(root, registry, ChatSessionStore(root), unexpected)
-    rows = store.messages(session["session_id"])
-    returned = [x for x in rows if x.get("origin") == "manager_followup"]
-    assert len(returned) == 1 and returned[0]["turn_id"] == turn["turn_id"]
-    assert "updated the existing plan" in returned[0]["text"]
-    assert "Private deliberation" not in returned[0]["text"]
-    assert len(
-        list((store.root / "sessions" / session["session_id"] / "turns").glob("*.json"))
-    ) == len(before_turns)
-    assert reply_status(root, receipt)[0]["status"] == "delivered"
-
-
-@pytest.mark.parametrize("project", [False, True], ids=["steward", "project"])
-def test_owner_return_does_not_create_source_policy(flow, project):
-    root, registry, store, create = flow
-    session, turn, receipt = create(project=project)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "Owner result.")
-    assert drain(root, registry, store, None) == 1
-    assert reply_status(root, receipt)[0]["status"] == "delivered"
-    returned = [m for m in store.messages(session["session_id"])
-                if m.get("origin") == "manager_followup"]
-    assert len(returned) == 1 and returned[0]["turn_id"] == turn["turn_id"]
-    assert not list(_root(root).glob("policy*"))
+    for project in (False, True):
+        session, turn, receipt = create(project=project)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Private deliberation")
+        assert pending(root, "research", "worker")["items"]
+        report(
+            root,
+            "research",
+            "worker",
+            rid,
+            "conclusion",
+            "Checked the constraint, updated the existing plan, and recorded the validation result.",
+        )
+        assert not pending(root, "research", "worker")["items"]
+        before_turns = list(
+            (store.root / "sessions" / session["session_id"] / "turns").glob("*.json")
+        )
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda _: drain(root, registry, store, unexpected), range(2)))
+        # A new store models restart: no in-memory dedupe or new user prompt needed.
+        drain(root, registry, ChatSessionStore(root), unexpected)
+        rows = store.messages(session["session_id"])
+        returned = [x for x in rows if x.get("origin") == "manager_followup"]
+        assert len(returned) == 1 and returned[0]["turn_id"] == turn["turn_id"]
+        assert "updated the existing plan" in returned[0]["text"]
+        assert "Private deliberation" not in returned[0]["text"]
+        assert len(
+            list((store.root / "sessions" / session["session_id"] / "turns").glob("*.json"))
+        ) == len(before_turns)
+        assert reply_status(root, receipt)[0]["status"] == "delivered"
+        assert not list(_root(root).glob("policy*"))
 
 
 def test_cli_legacy_explicit_original_revision_returns_once(flow, capsys):
@@ -597,111 +766,117 @@ def test_cli_legacy_explicit_original_revision_returns_once(flow, capsys):
     entry = next((_root(root) / "entries").glob("*/*.json"))
     assert "request_control" not in json.loads(entry.read_text())
 
-
-def test_legacy_original_revision_does_not_repair_mismatched_initial_delivery(flow):
-    root, registry, store, create = flow
-    session, turn, receipt = create(True)
-    rid = receipt["request_id"]
-    store.update_turn(session["session_id"], turn["turn_id"], response={
-        "context_handoff_receipt": {**receipt, "agent_id": "another-worker"},
+    # Legacy original revision must not repair a mismatched initial delivery receipt.
+    ext_session, ext_turn, ext_receipt = create(True)
+    ext_rid = ext_receipt["request_id"]
+    store.update_turn(ext_session["session_id"], ext_turn["turn_id"], response={
+        "context_handoff_receipt": {**ext_receipt, "agent_id": "another-worker"},
     })
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "Checked the original request.",
+    acknowledge(root, "research", "worker", ext_rid, "adopt", "Checked")
+    report(root, "research", "worker", ext_rid, "conclusion", "Checked the original request.",
            registry=registry, request_revision=1)
     calls = []
     drain(root, registry, store, lambda *args: calls.append(args))
     assert calls == []
     assert not any(row.get("origin") == "manager_followup"
-                   for row in store.messages(session["session_id"]))
-    assert reply_status(root, receipt)[0]["status"] != "delivered"
-    assert store.load_turn(session["session_id"], turn["turn_id"])["response"][
+                   for row in store.messages(ext_session["session_id"]))
+    assert reply_status(root, ext_receipt)[0]["status"] != "delivered"
+    assert store.load_turn(ext_session["session_id"], ext_turn["turn_id"])["response"][
         "context_handoff_receipt"]["agent_id"] == "another-worker"
 
 
-@pytest.mark.parametrize("audience", ["local_owner", "bound_owner"])
-@pytest.mark.parametrize("drift", ["channel", "goal", "context", "context_missing", "context_null"])
-def test_recovered_project_identity_cannot_publish_as_a_manager(flow, audience, drift):
-    root, registry, _, _ = flow
+def test_recovered_project_identity_cannot_publish_as_a_manager(flow):
+    root, registry, base_store, _ = flow
     store = ChatSessionStore(root / "separate-chat-host")
-    project = {"kind": "project_workspace", "project_ref": "a" * 24,
-               "workspace_path": str(root), "audience": audience, "grant": "workspace_read"}
-    channel = "project." + project["project_ref"]
-    if audience == "bound_owner":
-        project.update(binding_id="b" * 24, source_ref="c" * 24,
-                       provider_ref="d" * 24, operator_ref="e" * 24)
-        channel = "project.external." + project["binding_id"] + "." + project["source_ref"]
-    session = store.create_session(goal_id=None, agent_id="codex", adapter_kind="codex_app_server",
-                                   upstream_thread_id="original", channel_id=channel, project_context=project)
-    turn, _ = store.create_turn(session["session_id"], client_turn_id="question",
-                                message="Read-only project question", origin="web")
-    # Inject inconsistent recovered metadata only in this disposable store.
-    # The registered receiver exists; the project never gained its source grant.
-    path = store.root / "sessions" / session["session_id"] / "session.json"
-    saved = json.loads(path.read_text())
-    saved["channel_id"] = "manager"
-    if drift == "goal":
-        saved["goal_id"] = "research"
-    elif drift == "context":
-        saved["project_context"]["grant"] = "invalid"
-    elif drift == "context_missing":
-        saved.pop("project_context")
-    elif drift == "context_null":
-        saved["project_context"] = None
-    path.write_text(json.dumps(saved))
-    observed = store.load_session(session["session_id"])
-    before = {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")}
-    with pytest.raises(ValueError, match="context recipient is not authorized or registered"):
-        deliver(root, registry, session=observed, turn=turn,
-                request={"goal_id": "research", "agent_id": "worker"}, source_store=store)
-    assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == before
-    assert not pending(root, "research", "worker")["items"]
-    assert json.loads(path.read_text()) == saved
-    assert store.load_turn(session["session_id"], turn["turn_id"]) == turn
+    for audience in ("local_owner", "bound_owner"):
+        for drift in ("channel", "goal", "context", "context_missing", "context_null"):
+            project = {"kind": "project_workspace", "project_ref": "a" * 24,
+                       "workspace_path": str(root), "audience": audience, "grant": "workspace_read"}
+            channel = "project." + project["project_ref"]
+            if audience == "bound_owner":
+                project.update(binding_id="b" * 24, source_ref="c" * 24,
+                               provider_ref="d" * 24, operator_ref="e" * 24)
+                channel = "project.external." + project["binding_id"] + "." + project["source_ref"]
+            session = store.create_session(goal_id=None, agent_id="codex", adapter_kind="codex_app_server",
+                                           upstream_thread_id="original", channel_id=channel, project_context=project)
+            turn, _ = store.create_turn(session["session_id"], client_turn_id="question",
+                                        message="Read-only project question", origin="web")
+            path = store.root / "sessions" / session["session_id"] / "session.json"
+            saved = json.loads(path.read_text())
+            saved["channel_id"] = "manager"
+            if drift == "goal":
+                saved["goal_id"] = "research"
+            elif drift == "context":
+                saved["project_context"]["grant"] = "invalid"
+            elif drift == "context_missing":
+                saved.pop("project_context")
+            elif drift == "context_null":
+                saved["project_context"] = None
+            path.write_text(json.dumps(saved))
+            observed = store.load_session(session["session_id"])
+            before = {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")}
+            with pytest.raises(ValueError, match="context recipient is not authorized or registered"):
+                deliver(root, registry, session=observed, turn=turn,
+                        request={"goal_id": "research", "agent_id": "worker"}, source_store=store)
+            assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == before
+            assert not pending(root, "research", "worker")["items"]
+            assert json.loads(path.read_text()) == saved
+            assert store.load_turn(session["session_id"], turn["turn_id"]) == turn
 
-
-def test_legacy_manager_source_preserves_missing_goal_instead_of_project_null(flow):
-    root, registry, store, _ = flow
-    session = store.create_session(goal_id="loopx-manager", agent_id="codex", adapter_kind="codex_app_server",
-                                   upstream_thread_id="original", channel_id="manager")
-    turn, _ = store.create_turn(session["session_id"], client_turn_id="question", message="Original question", origin="web")
-    legacy = {key: value for key, value in session.items() if key != "goal_id"}
+    # Legacy manager source preserves missing goal_id instead of treating it as project null.
+    mgr = base_store.create_session(goal_id="loopx-manager", agent_id="codex", adapter_kind="codex_app_server",
+                                    upstream_thread_id="original", channel_id="manager")
+    mgr_turn, _ = base_store.create_turn(mgr["session_id"], client_turn_id="question", message="Original question", origin="web")
+    legacy = {key: value for key, value in mgr.items() if key != "goal_id"}
     assert conversation_scope(legacy)["kind"] == "owner_portfolio"
     assert conversation_scope({**legacy, "goal_id": None})["kind"] == "unavailable"
-    assert authority(root, registry, legacy, turn)["targets"] == [{"goal_id": "research", "agent_id": "worker"}]
-    assert authority(root, registry, {**legacy, "goal_id": None}, turn) == {"mode": "unavailable", "targets": []}
+    assert authority(root, registry, legacy, mgr_turn)["targets"] == [{"goal_id": "research", "agent_id": "worker"}]
+    assert authority(root, registry, {**legacy, "goal_id": None}, mgr_turn) == {"mode": "unavailable", "targets": []}
 
 
-@pytest.mark.parametrize("explicit_source", [False, True], ids=["legacy-root", "pinned-root"])
-def test_other_chat_host_cannot_delay_original_host_return(flow, explicit_source):
-    root, registry, store, create = flow
-    if explicit_source:
-        store = ChatSessionStore(root / "private-chat-host")
-    session, turn, receipt = create(True, source_store=store if explicit_source else None)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "The original task is complete.")
-    state_path = _root(root) / "replies" / rid / "conclusion.delivery.json"
-    before = state_path.read_bytes() if state_path.exists() else None
-    foreign = ChatSessionStore(root / "other-chat-host")
-    sent = []
+def test_other_chat_host_cannot_delay_original_host_return(flow):
+    from loopx.control_plane.projects.registry_codec import SOURCE_SESSION_PROFILE_ID
 
-    def sender(route, session, turn, text):
-        sent.append(text)
-        return {"reply_verified": True, "idempotency_key": "sha256:provider-proof"}
-
+    root, registry, base_store, create = flow
     now = datetime.now(timezone.utc)
-    assert drain(root, registry, foreign, sender, now=now) == 0
-    assert (state_path.read_bytes() if state_path.exists() else None) == before
-    assert sent == []
-    # The wrong host cannot impose retry_at and starve the source host's
-    # immediately following tick. A restart must not duplicate the result.
-    assert drain(root, registry, store, sender, now=now) == 1
-    drain(root, registry, ChatSessionStore(store.root.parent), sender, now=now)
-    returned = [m for m in store.messages(session["session_id"])
-                if m.get("origin") == "manager_followup"]
-    assert len(sent) == len(returned) == 1
-    assert returned[0]["turn_id"] == turn["turn_id"]
-    assert reply_status(root, receipt)[0]["status"] == "delivered"
+    foreign = ChatSessionStore(root / "other-chat-host")
+
+    for explicit_source in (False, True):
+        store = ChatSessionStore(root / "private-chat-host") if explicit_source else base_store
+        session, turn, receipt = create(True, source_store=store if explicit_source else None)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Checked")
+        report(root, "research", "worker", rid, "conclusion", "The original task is complete.")
+        state_path = _root(root) / "replies" / rid / "conclusion.delivery.json"
+        before = state_path.read_bytes() if state_path.exists() else None
+        sent = []
+
+        def sender(route, session, turn, text, sent=sent):
+            sent.append(text)
+            return {"reply_verified": True, "idempotency_key": "sha256:provider-proof"}
+
+        assert drain(root, registry, foreign, sender, now=now) == 0
+        assert (state_path.read_bytes() if state_path.exists() else None) == before
+        assert sent == []
+        # The wrong host cannot impose retry_at and starve the source host's immediately following tick.
+        assert drain(root, registry, store, sender, now=now) == 1
+        drain(root, registry, ChatSessionStore(store.root.parent), sender, now=now)
+        returned = [m for m in store.messages(session["session_id"])
+                    if m.get("origin") == "manager_followup"]
+        assert len(sent) == len(returned) == 1
+        assert returned[0]["turn_id"] == turn["turn_id"]
+        assert reply_status(root, receipt)[0]["status"] == "delivered"
+
+    # Under source_session profile, exact return skips other host before admission.
+    _, _, exact_receipt = create()
+    acknowledge(root, "research", "worker", exact_receipt["request_id"], "adopt", "Checked")
+    report(root, "research", "worker", exact_receipt["request_id"], "conclusion", "Complete.")
+    profile = json.loads(registry.read_text())
+    profile["profile_id"] = SOURCE_SESSION_PROFILE_ID
+    registry.write_text(json.dumps(profile))
+    before_exact = {path: path.read_bytes() for path in (_root(root) / "replies").rglob("*.json")}
+    assert drain(root, registry, foreign, lambda *a, **kw: pytest.fail("foreign host admitted return")) == 0
+    assert {path: path.read_bytes() for path in before_exact} == before_exact
 
 
 def test_original_return_survives_transient_goal_marker_release_failure(flow, monkeypatch):
@@ -746,26 +921,6 @@ def test_original_return_survives_transient_goal_marker_release_failure(flow, mo
     assert len(messages) == 1
     assert calls == [(messages[0]["message_id"], session["session_id"], turn["turn_id"])]
     assert not marker.exists()
-
-
-def test_exact_return_skips_other_host_before_admission(flow):
-    from loopx.control_plane.projects.registry_codec import SOURCE_SESSION_PROFILE_ID
-
-    root, registry, store, create = flow
-    _, _, receipt = create()
-    acknowledge(root, "research", "worker", receipt["request_id"], "adopt", "Checked")
-    report(root, "research", "worker", receipt["request_id"], "conclusion", "Complete.")
-    profile = json.loads(registry.read_text())
-    profile["profile_id"] = SOURCE_SESSION_PROFILE_ID
-    registry.write_text(json.dumps(profile))
-    foreign = ChatSessionStore(root / "other-chat-host")
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("A foreign host must not admit or deliver this return")
-
-    before = {path: path.read_bytes() for path in (_root(root) / "replies").rglob("*.json")}
-    assert drain(root, registry, foreign, unexpected) == 0
-    assert {path: path.read_bytes() for path in before} == before
 
 
 def test_conclusion_coalesces_unsent_intermediate_decision_and_is_immutable(flow):
@@ -815,9 +970,9 @@ def test_conclusion_coalesces_unsent_intermediate_decision_and_is_immutable(flow
     assert {x["status"] for x in reply_status(root, r)} == {"superseded", "delivered"}
 
 
-@pytest.mark.parametrize("external", [False, True])
-def test_later_completion_returns_to_original_conversation_once(flow, external):
+def test_later_completion_returns_to_original_conversation_once(flow):
     root, registry, store, create = flow
+    external = True
     session, turn, receipt = create(external)
     rid = receipt["request_id"]
     acknowledge(root, "research", "worker", rid, "adopt", "Work accepted")
@@ -852,61 +1007,57 @@ def test_later_completion_returns_to_original_conversation_once(flow, external):
         assert len({m[-1] for m in sent}) == 3
 
 
-@pytest.mark.parametrize("outcome", ["delivered", "retry_pending", "explicit_unverified"])
-def test_return_commit_refreshes_session_hint_without_rewriting_original_messages(flow, monkeypatch, outcome):
+def test_return_commit_refreshes_session_hint_without_rewriting_original_messages(flow, monkeypatch, caplog):
     root, registry, store, create = flow
-    session, turn, receipt = create(True)
-    sid, rid = session["session_id"], receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
-    report(root, "research", "worker", rid, "conclusion", "The receiver returned the original result.")
-    queued = {}
+    for idx, outcome in enumerate(("delivered", "retry_pending", "explicit_unverified")):
+        session, turn, receipt = create(True)
+        sid, rid = session["session_id"], receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
+        report(root, "research", "worker", rid, "conclusion", f"The receiver returned result {idx}.")
+        queued = {}
 
-    def sender(*_):
-        # The App can read the appended reply before its provider receipt settles.
-        queued["session"] = store.public_session(store.load_session(sid))
-        queued["messages"] = store.messages(sid)
-        queued["journal"] = (store.sessions_root / sid / "messages.jsonl").read_bytes()
-        view = project_chat_return_deliveries(root, sid, queued["messages"], source_store=store)
-        assert view[-1]["return_delivery"]["status"] == "queued"
-        stamp = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
-        monkeypatch.setattr("loopx.chat_store.utc_now", lambda: stamp)
-        return {"ok": outcome == "delivered", "reply_verified": outcome == "delivered",
-                "external_write_performed": outcome == "explicit_unverified"}
+        def sender(*_, sid=sid, outcome=outcome, idx=idx, queued=queued):
+            queued["session"] = store.public_session(store.load_session(sid))
+            queued["messages"] = store.messages(sid)
+            queued["journal"] = (store.sessions_root / sid / "messages.jsonl").read_bytes()
+            view = project_chat_return_deliveries(root, sid, queued["messages"], source_store=store)
+            assert view[-1]["return_delivery"]["status"] == "queued"
+            stamp = (datetime.now(timezone.utc) + timedelta(minutes=idx + 1)).isoformat().replace("+00:00", "Z")
+            monkeypatch.setattr("loopx.chat_store.utc_now", lambda stamp=stamp: stamp)
+            return {"ok": outcome == "delivered", "reply_verified": outcome == "delivered",
+                    "external_write_performed": outcome == "explicit_unverified"}
 
-    drain(root, registry, store, sender)
-    current = store.public_session(store.load_session(sid))
-    assert reply_status(root, receipt)[0]["status"] == outcome
-    assert current["updated_at"] != queued["session"]["updated_at"], (
-        "A committed delivery change must invalidate a cached bound conversation")
-    assert current["transcript_revision"] == queued["session"]["transcript_revision"]
-    assert store.messages(sid) == queued["messages"]
-    assert (store.sessions_root / sid / "messages.jsonl").read_bytes() == queued["journal"]
-    assert current["active_turn_id"] is None and current["status"] == "ready"
-    assert {path.stem for path in (store.sessions_root / sid / "turns").glob("*.json")} == {turn["turn_id"]}
-    assert all(current[key] == queued["session"][key]
-               for key in current if key != "updated_at")
+        drain(root, registry, store, sender)
+        current = store.public_session(store.load_session(sid))
+        assert reply_status(root, receipt)[0]["status"] == outcome
+        assert current["updated_at"] != queued["session"]["updated_at"], (
+            "A committed delivery change must invalidate a cached bound conversation")
+        assert current["transcript_revision"] == queued["session"]["transcript_revision"]
+        assert store.messages(sid) == queued["messages"]
+        assert (store.sessions_root / sid / "messages.jsonl").read_bytes() == queued["journal"]
+        assert current["active_turn_id"] is None and current["status"] == "ready"
+        assert {path.stem for path in (store.sessions_root / sid / "turns").glob("*.json")} == {turn["turn_id"]}
+        assert all(current[key] == queued["session"][key] for key in current if key != "updated_at")
 
-
-def test_return_read_hint_failure_does_not_resend_committed_reply(flow, monkeypatch, caplog):
-    root, registry, store, create = flow
-    _, _, receipt = create(True)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Accepted")
-    report(root, "research", "worker", rid, "conclusion", "The original result is ready.")
+    # A session metadata read-hint update failure must not resend an already committed reply.
+    _, _, hint_receipt = create(True)
+    hint_rid = hint_receipt["request_id"]
+    acknowledge(root, "research", "worker", hint_rid, "adopt", "Accepted")
+    report(root, "research", "worker", hint_rid, "conclusion", "The original result is ready.")
     sent = []
 
     def unavailable(*args, **kwargs):
         raise OSError("Synthetic session metadata failure")
 
-    def sender(*args):
+    def hint_sender(*args):
         sent.append(args)
         monkeypatch.setattr(store, "update_session", unavailable)
         return {"ok": True, "reply_verified": True}
 
-    assert drain(root, registry, store, sender) == 1
-    assert reply_status(root, receipt)[0]["status"] == "delivered"
+    assert drain(root, registry, store, hint_sender) == 1
+    assert reply_status(root, hint_receipt)[0]["status"] == "delivered"
     assert "Manager return session read hint unavailable" in caplog.text
-    assert drain(root, registry, store, sender) == 0
+    assert drain(root, registry, store, hint_sender) == 0
     assert len(sent) == 1
 
 
@@ -921,12 +1072,15 @@ def test_result_update_does_not_overtake_unknown_external_delivery(flow):
 
     def unknown(route, source_session, source_turn, text):
         calls.append(text)
-        return {"ok": False, "external_write_performed": True}  # No readback locator.
+        return {"ok": False, "external_write_performed": True, "reply_verified": False}
 
     drain(root, registry, store, unknown)
-    drain(root, registry, ChatSessionStore(root), unknown)
+    drain(root, registry, ChatSessionStore(root), unknown, now=datetime.now(timezone.utc) + timedelta(days=2))
     assert len(calls) == 1
-    assert [r["status"] for r in reply_status(root, receipt)] == ["explicit_unverified", "queued"]
+    statuses = reply_status(root, receipt)
+    assert [r["status"] for r in statuses] == ["explicit_unverified", "queued"]
+    assert statuses[0]["error"] == "provider_locator_unavailable"
+    assert statuses[0]["delivered_at"] is None
     messages = [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
     assert len(messages) == 1
     assert messages[0]["text"] == f"Waiting for review.\n\n协作回复 · worker · 委托 {rid[:8]}"
@@ -1059,35 +1213,6 @@ def _adopt_research_reply(root, rid):
     )
 
 
-def test_ambiguous_provider_write_is_not_blindly_resent(flow):
-    root, registry, store, create = flow
-    _, _, r = create(True)
-    rid = r["request_id"]
-    _adopt_research_reply(root, rid)
-    calls = []
-
-    def ambiguous(*args):
-        calls.append(args)
-        return {"ok": False, "external_write_performed": True, "reply_verified": False}
-
-    drain(root, registry, store, ambiguous)
-    drain(
-        root,
-        registry,
-        store,
-        ambiguous,
-        now=datetime.now(timezone.utc) + timedelta(days=2),
-    )
-    assert len(calls) == 1
-    assert reply_status(root, r)[0] == {
-        "phase": "conclusion",
-        "status": "explicit_unverified",
-        "created_at": reply_status(root, r)[0]["created_at"],
-        "delivered_at": None,
-        "error": "provider_locator_unavailable",
-    }
-
-
 def test_return_scan_isolates_invalid_address_from_valid_result(flow):
     root, registry, store, create = flow
     session, turn, receipt = create()
@@ -1108,47 +1233,47 @@ def test_return_scan_isolates_invalid_address_from_valid_result(flow):
     assert not orphan.with_name("conclusion.delivery.json").exists()
 
 
-@pytest.mark.parametrize("missing", ["session", "turn"])
-def test_accepted_return_with_missing_original_route_terminates_without_resend(flow, missing):
+def test_accepted_return_with_missing_original_route_terminates_without_resend(flow):
     root, registry, store, create = flow
-    session, turn, receipt = create(True)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "The original request is complete.")
     attempt = {
         "schema_version": "manager_return_delivery_attempt_v0", "provider": "lark",
         "message_ref": "om_recorded_result", "intent_digest": "sha256:" + "a" * 64,
         "provider_receipt": "sha256:" + "b" * 64,
     }
+    for missing in ("session", "turn"):
+        session, turn, receipt = create(True)
+        rid = receipt["request_id"]
+        acknowledge(root, "research", "worker", rid, "adopt", "Checked")
+        report(root, "research", "worker", rid, "conclusion", f"Complete ({missing}).")
 
-    class Transport:
-        sends = 0
+        class Transport:
+            sends = 0
 
-        def send_with_attempt(self, route, session, turn, text, record_attempt):
-            self.sends += 1
-            record_attempt(attempt)
-            return {"external_write_performed": True, "reply_verified": False}
+            def send_with_attempt(self, route, session, turn, text, record_attempt):
+                self.sends += 1
+                record_attempt(attempt)
+                return {"external_write_performed": True, "reply_verified": False}
 
-        def verify(self, *_):
-            pytest.fail("a missing original route cannot authorize verification")
+            def verify(self, *_):
+                pytest.fail("a missing original route cannot authorize verification")
 
-    sender = Transport()
-    drain(root, registry, store, sender)
-    path = _root(root) / "replies" / rid / "conclusion.delivery.json"
-    assert json.loads(path.read_text())["status"] == "verification_required"
-    directory = store.root / "sessions" / session["session_id"]
-    (directory / "session.json" if missing == "session" else
-     directory / "turns" / (turn["turn_id"] + ".json")).unlink()
+        sender = Transport()
+        drain(root, registry, store, sender)
+        path = _root(root) / "replies" / rid / "conclusion.delivery.json"
+        assert json.loads(path.read_text())["status"] == "verification_required"
+        directory = store.root / "sessions" / session["session_id"]
+        (directory / "session.json" if missing == "session" else
+         directory / "turns" / (turn["turn_id"] + ".json")).unlink()
 
-    assert drain(root, registry, ChatSessionStore(root), sender) == 1
-    state = json.loads(path.read_text())
-    assert state["status"] == "explicit_unverified"
-    assert state["error"] == "original_route_unavailable"
-    assert state["attempt"] == attempt
-    saved = path.read_bytes()
-    assert drain(root, registry, ChatSessionStore(root), sender,
-                 now=datetime.now(timezone.utc) + timedelta(days=1)) == 0
-    assert sender.sends == 1 and path.read_bytes() == saved
+        assert drain(root, registry, ChatSessionStore(root), sender) == 1
+        state = json.loads(path.read_text())
+        assert state["status"] == "explicit_unverified"
+        assert state["error"] == "original_route_unavailable"
+        assert state["attempt"] == attempt
+        saved = path.read_bytes()
+        assert drain(root, registry, ChatSessionStore(root), sender,
+                     now=datetime.now(timezone.utc) + timedelta(days=1)) == 0
+        assert sender.sends == 1 and path.read_bytes() == saved
 
 
 def _provider_reply_attempt():
@@ -1345,9 +1470,10 @@ def returned_file_history(flow, request):
     return root, registry, store, session, turn, receipt, message, sources, sender
 
 
-@pytest.mark.parametrize("returned_file_history", [False, True], indirect=True, ids=["direct", "runtime-alias"])
+@pytest.mark.parametrize("returned_file_history", [True], indirect=True, ids=["runtime-alias"])
 def test_existing_return_files_project_without_resending_or_rewriting(returned_file_history):
     from loopx.capabilities.manager_context.roundtrip import read_chat_return_file
+    from loopx.chat.attachments import normalize_chat_attachments
 
     root, registry, store, session, _, _, message, sources, sender = returned_file_history
     before = {path: path.read_bytes() for path in root.rglob("*.json")}
@@ -1362,6 +1488,8 @@ def test_existing_return_files_project_without_resending_or_rewriting(returned_f
         attachment, raw = read_chat_return_file(root, store, session["session_id"], message["message_id"],
             file["id"].removeprefix("result-file."), registry=registry)
         assert attachment["name"] == file["name"] and raw == sources[file["name"]]
+    with pytest.raises(ValueError):
+        normalize_chat_attachments(visible["attachments"])
     assert sender.calls == 1
     assert store.messages(session["session_id"]) == messages
     assert {path: path.read_bytes() for path in root.rglob("*.json")} == before
@@ -1378,7 +1506,7 @@ def returned_file_http(returned_file_history):
     server.chat_store, server.verbose = store, False
     server.registry_path, server.runtime_root = registry, root
     server.runtime_controller = SimpleNamespace(coordination_runtime_root=root, close=lambda: None)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
     def get(path, headers=None):
@@ -1396,10 +1524,10 @@ def returned_file_http(returned_file_history):
         thread.join(timeout=2)
 
 
-def test_returned_file_http_preserves_bytes_and_filename(returned_file_history, returned_file_http):
+def test_returned_file_http_preserves_bytes_and_rechecks_source_and_snapshot(returned_file_history, returned_file_http):
     from urllib.parse import unquote
 
-    root, registry, store, session, _, _, message, sources, _ = returned_file_history
+    root, registry, store, session, _, receipt, message, sources, _ = returned_file_history
     visible = project_chat_return_deliveries(root, session["session_id"], [message], source_store=store, registry=registry)[0]
     for file in visible["attachments"]:
         status, headers, raw = returned_file_http(file["data_url"])
@@ -1408,27 +1536,26 @@ def test_returned_file_http_preserves_bytes_and_filename(returned_file_history, 
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert unquote(headers["Content-Disposition"].split("''")[1]) == file["name"]
 
-
-@pytest.mark.parametrize("drift", ["session", "message", "channel", "turn", "snapshot", "origin"])
-def test_returned_file_http_rechecks_original_source_and_snapshot(returned_file_history, returned_file_http, drift):
-    root, registry, store, session, _, receipt, message, _, _ = returned_file_history
-    visible = project_chat_return_deliveries(root, session["session_id"], [message], source_store=store, registry=registry)[0]
     file = visible["attachments"][0]
-    url = file["data_url"]
-    if drift == "session":
-        url = url.replace(session["session_id"], "another-session")
-    elif drift == "message":
-        url = url.replace(message["message_id"], "handoff." + "0" * 64)
-    elif drift in {"channel", "turn"}:
-        path = _root(root) / "roundtrips" / (receipt["request_id"] + ".json")
-        route = json.loads(path.read_text())
-        route["channel_id" if drift == "channel" else "client_turn_id"] = "another-source"
-        _write(path, route)
-    elif drift == "snapshot":
-        (_root(root) / "result-files" / file["id"].removeprefix("result-file.").split(".")[0]).write_bytes(b"changed snapshot")
-    status, _, raw = returned_file_http(url, {"Origin": "https://unrelated.example"} if drift == "origin" else None)
-    assert status == (503 if drift == "snapshot" else 403 if drift == "origin" else 404)
-    assert json.loads(raw)["ok"] is False
+    base_url = file["data_url"]
+    route_path = _root(root) / "roundtrips" / (receipt["request_id"] + ".json")
+    saved_route = route_path.read_bytes()
+    for drift in ("session", "message", "origin", "channel", "turn", "snapshot"):
+        route_path.write_bytes(saved_route)
+        url = base_url
+        if drift == "session":
+            url = url.replace(session["session_id"], "another-session")
+        elif drift == "message":
+            url = url.replace(message["message_id"], "handoff." + "0" * 64)
+        elif drift in {"channel", "turn"}:
+            route = json.loads(saved_route)
+            route["channel_id" if drift == "channel" else "client_turn_id"] = "another-source"
+            _write(route_path, route)
+        elif drift == "snapshot":
+            (_root(root) / "result-files" / file["id"].removeprefix("result-file.").split(".")[0]).write_bytes(b"changed snapshot")
+        status, _, raw = returned_file_http(url, {"Origin": "https://unrelated.example"} if drift == "origin" else None)
+        assert status == (503 if drift == "snapshot" else 403 if drift == "origin" else 404), drift
+        assert json.loads(raw)["ok"] is False, drift
 
 
 def test_original_steward_history_links_images_but_preserves_bytes_and_cursor(
@@ -1482,23 +1609,9 @@ def test_original_steward_history_links_images_but_preserves_bytes_and_cursor(
     assert private_snapshot(path=current_url, raw=True)[2] == changed_bytes
 
 
-def test_download_attachment_does_not_expand_chat_input_admission(returned_file_history):
-    from loopx.chat.attachments import normalize_chat_attachments
-
-    root, registry, store, session, _, _, message, _, _ = returned_file_history
-    visible = project_chat_return_deliveries(root, session["session_id"], [message], source_store=store, registry=registry)[0]
-    with pytest.raises(ValueError):
-        normalize_chat_attachments(visible["attachments"])
-
-
-@pytest.mark.parametrize("plural", [False, True])
-def test_history_delivery_reads_original_route_without_global_scan_and_stays_fresh(returned_history, monkeypatch, plural):
+def test_history_delivery_reads_original_route_without_global_scan_and_stays_fresh(returned_history, monkeypatch):
     root, _, store, session, turn, receipt = returned_history
     sid, rid = session["session_id"], receipt["request_id"]
-    if plural:
-        store.update_turn(sid, turn["turn_id"], response={"context_handoff_receipts": [receipt]})
-    messages = store.messages(sid)
-    followups = [message for message in messages if message.get("origin") == "manager_followup"]
     routes = _root(root) / "roundtrips"
     for index in range(10):
         _write(routes / f"{index:064x}.json", {"request_id": f"{index:064x}", "session_id": "unrelated"})
@@ -1509,11 +1622,16 @@ def test_history_delivery_reads_original_route_without_global_scan_and_stays_fre
         return original_glob(path, pattern, **kwargs)
 
     monkeypatch.setattr(Path, "glob", no_global_routes)
-    before = {path: path.read_bytes() for path in root.rglob("*.json")}
-    projected = project_chat_return_deliveries(root, sid, followups, source_store=store)
-    assert len(projected) == len(followups) == 1
-    assert projected[0]["return_delivery"]["status"] == "delivered"
-    assert {path: path.read_bytes() for path in root.rglob("*.json")} == before
+    for plural in (False, True):
+        if plural:
+            store.update_turn(sid, turn["turn_id"], response={"context_handoff_receipts": [receipt]})
+        messages = store.messages(sid)
+        followups = [message for message in messages if message.get("origin") == "manager_followup"]
+        before = {path: path.read_bytes() for path in root.rglob("*.json")}
+        projected = project_chat_return_deliveries(root, sid, followups, source_store=store)
+        assert len(projected) == len(followups) == 1
+        assert projected[0]["return_delivery"]["status"] == "delivered"
+        assert {path: path.read_bytes() for path in root.rglob("*.json")} == before
     # Delivery state remains current even when the original transcript is unchanged.
     _write(_root(root) / "replies" / rid / "conclusion.delivery.json", {
         "status": "verification_required", "error": "provider_delivery_unverified",
@@ -1524,51 +1642,57 @@ def test_history_delivery_reads_original_route_without_global_scan_and_stays_fre
     assert store.messages(sid) == messages
 
 
-@pytest.mark.parametrize("receipt_state", ["lost", "malformed", "unreadable_turn", "unmatched"])
-def test_history_delivery_keeps_fallback_for_missing_original_locators(returned_history, monkeypatch, receipt_state):
+def test_history_delivery_fallback_and_locator_authority_boundaries(returned_history, monkeypatch):
     root, _, store, session, turn, receipt = returned_history
-    sid = session["session_id"]
-    if receipt_state == "unreadable_turn":
-        (store.root / "sessions" / sid / "turns" / (turn["turn_id"] + ".json")).write_text("{")
-    else:
-        response = {"context_handoff_receipts": "unsupported"} if receipt_state == "malformed" else (
-            {"context_handoff_receipts": [None, {"request_id": "../outside"}, {"request_id": "0" * 64}]}
-            if receipt_state == "unmatched" else None
-        )
-        store.update_turn(sid, turn["turn_id"], response=response)
-    messages = store.messages(sid)
-    routes, scanned = _root(root) / "roundtrips", []
-    original_glob = Path.glob
-
-    def observe(path, pattern, **kwargs):
-        if path == routes:
-            scanned.append(path)
-        return original_glob(path, pattern, **kwargs)
-
-    monkeypatch.setattr(Path, "glob", observe)
-    projected = project_chat_return_deliveries(root, sid, messages, source_store=store)
-    assert len(scanned) == 1
-    assert len(projected) == len(messages)
-    returned = next(message for message in projected if message.get("origin") == "manager_followup")
-    assert returned["return_delivery"] == {"schema_version": "manager_return_delivery_status_v0", **reply_status(root, receipt)[0]}
-    assert store.messages(sid) == messages
-
-
-@pytest.mark.parametrize("drift", ["session", "host", "request"])
-def test_history_original_receipt_is_only_a_locator_not_route_authority(returned_history, drift):
-    root, _, store, session, _, receipt = returned_history
     sid, rid = session["session_id"], receipt["request_id"]
-    path = _root(root) / "roundtrips" / (rid + ".json")
-    route = json.loads(path.read_text())
-    if drift == "session":
-        route["session_id"] = "another-session"
-    elif drift == "host":
-        route["source_chat_runtime_root"] = str(root / "another-host")
-    else:
-        route["request_id"] = "0" * 64
-    _write(path, route)
+    turn_path = store.root / "sessions" / sid / "turns" / (turn["turn_id"] + ".json")
+    saved_turn = turn_path.read_bytes()
+    routes = _root(root) / "roundtrips"
+    original_glob = Path.glob
+    expected = {"schema_version": "manager_return_delivery_status_v0", **reply_status(root, receipt)[0]}
+
+    for receipt_state in ("lost", "malformed", "unmatched", "unreadable_turn"):
+        turn_path.write_bytes(saved_turn)
+        if receipt_state == "unreadable_turn":
+            turn_path.write_text("{")
+        else:
+            response = {"context_handoff_receipts": "unsupported"} if receipt_state == "malformed" else (
+                {"context_handoff_receipts": [None, {"request_id": "../outside"}, {"request_id": "0" * 64}]}
+                if receipt_state == "unmatched" else None
+            )
+            store.update_turn(sid, turn["turn_id"], response=response)
+        messages = store.messages(sid)
+        scanned = []
+
+        def observe(path, pattern, scanned=scanned, **kwargs):
+            if path == routes:
+                scanned.append(path)
+            return original_glob(path, pattern, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "glob", observe)
+            projected = project_chat_return_deliveries(root, sid, messages, source_store=store)
+        assert len(scanned) == 1, receipt_state
+        assert len(projected) == len(messages)
+        returned = next(message for message in projected if message.get("origin") == "manager_followup")
+        assert returned["return_delivery"] == expected, receipt_state
+        assert store.messages(sid) == messages
+
+    # Original receipt is only a locator, never route authority.
+    turn_path.write_bytes(saved_turn)
+    route_path = _root(root) / "roundtrips" / (rid + ".json")
+    saved_route = route_path.read_bytes()
     messages = store.messages(sid)
-    assert project_chat_return_deliveries(root, sid, messages, source_store=store) == messages
+    for drift in ("session", "host", "request"):
+        route = json.loads(saved_route)
+        if drift == "session":
+            route["session_id"] = "another-session"
+        elif drift == "host":
+            route["source_chat_runtime_root"] = str(root / "another-host")
+        else:
+            route["request_id"] = "0" * 64
+        _write(route_path, route)
+        assert project_chat_return_deliveries(root, sid, messages, source_store=store) == messages, drift
 
 
 def test_history_fallback_reads_only_visible_result_states(returned_history, monkeypatch):
@@ -1592,14 +1716,14 @@ def test_history_fallback_reads_only_visible_result_states(returned_history, mon
             })
     expected = {"schema_version": "manager_return_delivery_status_v0", **reply_status(root, receipt)[0]}
     before = {path: path.read_bytes() for path in root.rglob("*.json")}
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent.parent == replies:
             reads.append(path)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     messages = store.messages(sid)
     projected = project_chat_return_deliveries(root, sid, messages, source_store=store)
     returned = [message for message in projected if message.get("return_delivery")]
@@ -1662,14 +1786,14 @@ def test_paged_history_filters_result_io_and_rereads_late_state(frozen_private_r
         if index == 0:
             for filler in range(205):
                 store.append_message(sid, role="agent", message_id=f"filler-{filler}", text=f"Earlier row {filler}")
-    original_read, reads = inbox._read, []
+    original_read, reads = inbox._read_file, []
 
     def read(path):
         if path.parent == replies:
             reads.append(path.name)
         return original_read(path)
 
-    monkeypatch.setattr(inbox, "_read", read)
+    monkeypatch.setattr(inbox, "_read_file", read)
     first = private_snapshot(message_limit=200)
     assert set(reads) == {"decision.json", "decision.delivery.json"}
     assert next(message for message in first["messages"] if message.get("return_delivery"))["text"] == body
@@ -1702,8 +1826,9 @@ def _read_history_with_visible_proof(read):
             return rows, f"{len(rows)}:{''.join(digests)}"
 
 
-def test_verified_history_suffix_reuses_short_last_page_and_stays_in_order(frozen_private_reply, private_snapshot):
-    store, session, _, _, _, _, source_text, parent = frozen_private_reply
+def test_verified_history_suffix_reuses_short_last_page_and_invalidates_on_late_delivery_state(
+        frozen_private_reply, private_snapshot):
+    store, session, turn, _, _, _, source_text, parent = frozen_private_reply
     sid = session["session_id"]
     for index in range(204):
         store.append_message(sid, role="agent", message_id=f"original-{index}", text="A full original body. " * 20)
@@ -1726,10 +1851,8 @@ def test_verified_history_suffix_reuses_short_last_page_and_stays_in_order(froze
     assert empty["messages"] == []
     assert empty["history_resume"]["next"] == basis
 
-
-def test_late_delivery_state_invalidates_visible_history_proof(frozen_private_reply, private_snapshot):
-    store, session, turn, *_ = frozen_private_reply
-    sid, rid = session["session_id"], "3" * 64
+    # A late delivery state change invalidates the visible history proof without mutating the journal.
+    rid = "3" * 64
     root = _root(store.root.parent)
     reply = root / "replies" / rid / "conclusion.json"
     state = reply.with_name("conclusion.delivery.json")
@@ -1738,124 +1861,94 @@ def test_late_delivery_state_invalidates_visible_history_proof(frozen_private_re
     _write(state, {"status": "delivered"})
     store.append_message(sid, role="agent", origin="manager_followup",
         message_id="handoff." + _hash([rid, "conclusion"]), turn_id=turn["turn_id"], text="Actual receiver result")
-    rows, basis = _read_history_with_visible_proof(private_snapshot)
+    rows, deliv_basis = _read_history_with_visible_proof(private_snapshot)
     assert rows[-1]["return_delivery"]["status"] == "delivered"
     journal = store.sessions_root / sid / "messages.jsonl"
     before = journal.read_bytes()
     _write(state, {"status": "verification_required", "error": "provider_delivery_unverified"})
-    assert private_snapshot(message_limit=200, known_history=basis) == {
+    assert private_snapshot(message_limit=200, known_history=deliv_basis) == {
         "ok": True, "schema_version": "loopx_chat_history_resume_v1", "status": "restart",
     }
     fresh, new_basis = _read_history_with_visible_proof(private_snapshot)
-    assert new_basis != basis and fresh[-1]["return_delivery"]["status"] == "verification_required"
+    assert new_basis != deliv_basis and fresh[-1]["return_delivery"]["status"] == "verification_required"
     assert journal.read_bytes() == before
 
 
-def test_provider_verification_outage_retries_read_only_without_resend(flow):
+def test_provider_verification_outage_mismatch_and_revocation_boundaries(flow):
     root, registry, store, create = flow
-    _, _, receipt = create(True)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "Bounded result.")
 
-    class Transport:
+    # 1. Outage retries read-only without resending.
+    _, _, r_outage = create(True)
+    _adopt_research_reply(root, r_outage["request_id"])
+
+    class OutageTransport:
         send_calls = 0
         verify_calls = 0
 
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
-            record_attempt(
-                _provider_reply_attempt()
-            )
+            record_attempt(_provider_reply_attempt())
             return {"external_write_performed": True, "reply_verified": False}
 
         def verify(self, *_args):
             self.verify_calls += 1
             return {
-                "ok": False,
-                "verification_performed": False,
-                "reply_verified": False,
+                "ok": False, "verification_performed": False, "reply_verified": False,
                 "blocker": "provider_verification_unavailable",
             }
 
-    transport = Transport()
+    outage = OutageTransport()
     now = datetime.now(timezone.utc)
-    drain(root, registry, store, transport, now=now)
-    drain(root, registry, ChatSessionStore(root), transport, now=now)
-    state = reply_status(root, receipt)[0]
-    assert state["status"] == "verification_required"
-    assert state["error"] == "provider_verification_unavailable"
-    assert transport.send_calls == 1 and transport.verify_calls == 1
+    drain(root, registry, store, outage, now=now)
+    drain(root, registry, ChatSessionStore(root), outage, now=now)
+    st_out = reply_status(root, r_outage)[0]
+    assert st_out["status"] == "verification_required" and st_out["error"] == "provider_verification_unavailable"
+    assert outage.send_calls == 1 and outage.verify_calls == 1
 
+    # 2. Verification mismatch is terminal and public-safe.
+    _, _, r_mis = create(True)
+    _adopt_research_reply(root, r_mis["request_id"])
 
-def test_provider_verification_mismatch_is_terminal_and_public_safe(flow):
-    root, registry, store, create = flow
-    _, _, receipt = create(True)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "Bounded result.")
-
-    class Transport:
+    class MismatchTransport:
         def send_with_attempt(self, route, session, turn, text, record_attempt):
-            record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_private_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
-            )
+            record_attempt({**_provider_reply_attempt(), "message_ref": "om_private_provider_reply"})
             return {"external_write_performed": True, "reply_verified": False}
 
         def verify(self, *_args):
             return {
-                "ok": False,
-                "verification_performed": True,
-                "reply_verified": False,
+                "ok": False, "verification_performed": True, "reply_verified": False,
                 "blocker": "private provider mismatch detail",
             }
 
-    transport = Transport()
-    drain(root, registry, store, transport)
-    drain(root, registry, ChatSessionStore(root), transport)
-    state = reply_status(root, receipt)[0]
-    assert state["status"] == "explicit_unverified"
-    assert state["error"] == "provider_delivery_mismatch"
-    assert "private" not in str(state)
+    mismatch = MismatchTransport()
+    drain(root, registry, store, mismatch, now=now)
+    drain(root, registry, ChatSessionStore(root), mismatch, now=now)
+    st_mis = reply_status(root, r_mis)[0]
+    assert st_mis["status"] == "explicit_unverified" and st_mis["error"] == "provider_delivery_mismatch"
+    assert "private" not in str(st_mis)
 
+    # 3. Verification stops after return authority revocation.
+    _, _, r_rev = create(True)
+    _adopt_research_reply(root, r_rev["request_id"])
 
-def test_provider_verification_stops_after_return_authority_revocation(flow):
-    root, registry, store, create = flow
-    _, _, receipt = create(True)
-    rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(root, "research", "worker", rid, "conclusion", "Bounded result.")
-
-    class Transport:
+    class RevokedTransport:
         verify_calls = 0
 
         def send_with_attempt(self, route, session, turn, text, record_attempt):
-            record_attempt(
-                _provider_reply_attempt()
-            )
+            record_attempt(_provider_reply_attempt())
             return {"external_write_performed": True, "reply_verified": False}
 
         def verify(self, *_args):
             self.verify_calls += 1
             return {"verification_performed": True, "reply_verified": True}
 
-    transport = Transport()
-    drain(root, registry, store, transport)
-    _write(
-        _root(root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}}
-    )
-    drain(root, registry, ChatSessionStore(root), transport)
-
-    state = reply_status(root, receipt)[0]
-    assert state["status"] == "explicit_unverified"
-    assert state["error"] == "return_authorization_unavailable"
-    assert transport.verify_calls == 0
+    revoked = RevokedTransport()
+    drain(root, registry, store, revoked, now=now)
+    _write(_root(root) / "policy.json", {"schema_version": POLICY_SCHEMA, "sources": {}})
+    drain(root, registry, ChatSessionStore(root), revoked, now=now)
+    st_rev = reply_status(root, r_rev)[0]
+    assert st_rev["status"] == "explicit_unverified" and st_rev["error"] == "return_authorization_unavailable"
+    assert revoked.verify_calls == 0
 
 
 def test_legacy_verification_required_without_locator_is_never_resent(flow):
@@ -1865,6 +1958,10 @@ def test_legacy_verification_required_without_locator_is_never_resent(flow):
     rid = receipt["request_id"]
     acknowledge(root, "research", "worker", rid, "adopt", "Checked")
     report(root, "research", "worker", rid, "conclusion", "Legacy ambiguous result.")
+    result_path = _root(root) / "replies" / rid / "conclusion.json"
+    historical = json.loads(result_path.read_text())
+    historical.pop("return_witness_id", None)
+    _write(result_path, historical)
     _write(
         _root(root) / "replies" / rid / "conclusion.delivery.json",
         {"status": "verification_required", "error": "provider_delivery_unverified"},

@@ -1,8 +1,10 @@
 """The real stdio bridge binds identity and rechecks revocation per call."""
 
 import asyncio
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -467,6 +469,26 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             assert (await session.call_tool("consume_peer_result", disposition)).isError
             delivery = _root(root) / "replies" / later_id / (later_key + ".delivery.json")
             assert not delivery.exists()
+            # The ordinary inbox and the dedicated result reader share the same
+            # Turn-bound cursor. Request pagination remains independent.
+            from loopx.control_plane.collaboration.peers import read_inbox
+
+            def inbox(**options):
+                return read_inbox(root, registry, "goal-a", "agent-a", attention_only=True, **options)
+
+            opening = inbox(turn_instance_id=first_turn)
+            assert opening["peer_returns"]["next_cursor"] == cursor
+            assert "--cursor" in opening["followthrough"]
+            for options in ({}, {"turn_instance_id": later_turn}, {"turn_instance_id": first_turn, "operation_cursor": cursor}):
+                with pytest.raises(ValueError):
+                    inbox(cursor=cursor, **options)
+            assert not delivery.exists()
+            continuation = inbox(turn_instance_id=first_turn, cursor=cursor)
+            assert not continuation["items"] and "unfinished_delegations" not in continuation
+            assert "native_child_results" not in continuation
+            assert {result_id(row) for row in continuation["peer_returns"]["items"]} == results.keys() - first_ids
+            assert not continuation["peer_returns"]["has_more"]
+            assert all("--read-token" in row["acknowledge_command"] for row in continuation["peer_returns"]["items"])
             tail = await page(session, cursor=cursor)
             assert await page(session, cursor=cursor) == tail
             assert not tail["has_more"]
@@ -521,10 +543,22 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
                    "--text", f"Existing work for {owner}", "--claimed-by", owner)["todo_id"]
 
     own, foreign = add("agent-a"), add("agent-b")
+    original_input = b'{"minimum_checks": 2}'
+    artifact = Path(config["goals"][0]["repo"]) / "review-input.json"
+    artifact.write_bytes(original_input)
+    artifact_digest = hashlib.sha256(original_input).hexdigest()
+    large = artifact.with_name("original-large-input.bin")
+    large_input = b"x" * (4 * 1024 * 1024 + 1)
+    large.write_bytes(large_input)
+    large_digest = hashlib.sha256(large_input).hexdigest()
     brief = {
         "schema_version": "collaboration_brief_v0", "purpose": "Finish the existing work",
         "context": "The receiver is also reviewing unrelated work.", "constraints": [],
-        "inputs": [], "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
+        "inputs": [
+            {"ref": artifact.name, "description": "Acceptance input", "sha256": artifact_digest},
+            {"ref": large.name, "description": "Existing large input", "sha256": large_digest},
+        ],
+        "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
     }
     rid = request(root, registry, "goal-a", "agent-b", "agent-a", "existing-work", brief)["request_id"]
     conclusion = "Existing work needs its verification; not complete.\n\n" + (
@@ -564,6 +598,37 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
             assert linked["todo_ids"] == [own]
             await call("link_work", {"request_id": rid, "todo_ids": [own]})
             assert path.read_bytes() == original
+            artifact.write_bytes(b'{"minimum_checks": 999}')
+            read_args = ("manager-inbox", "read", "--goal-id", "goal-a", "--agent-id", "agent-a")
+            interrupted = cli(*read_args)["items"][0]
+            assert interrupted["request_id"] == rid
+            assert interrupted["input_readiness"][0]["status"] == "changed"
+            recovery = interrupted["receiver_followthrough"]
+            assert recovery["step"] == "recover_evidence" and recovery["answer_owed"]
+            assert "Recover the original input version" in interrupted["next_action"]
+            assert recovery["recorded_decision"] == "adopt"
+            assert [item["todo_id"] for item in recovery["linked_todos"]] == [own]
+            assert path.read_bytes() == original
+
+            artifact.unlink()
+            missing = cli(*read_args)["items"][0]
+            assert missing["input_readiness"][0]["status"] == "unavailable"
+            assert missing["receiver_followthrough"]["step"] == "recover_evidence"
+            artifact.write_bytes(original_input)
+            restored = cli(*read_args)["items"][0]
+            assert restored["input_readiness"][0]["observed_sha256"] == artifact_digest
+            unchecked = restored["input_readiness"][1]
+            assert unchecked["status"] == "too_large" and unchecked["observed_sha256"] is None
+            assert unchecked["expected_sha256"] == large_digest
+            assert restored["receiver_followthrough"]["step"] == "review_request_work"
+            async with stdio_client(params) as (new_read, new_write), ClientSession(new_read, new_write) as restarted:
+                await restarted.initialize()
+                reread = await restarted.call_tool("read_context", {})
+                assert not reread.isError, reread
+                recovered, = json.loads(reread.content[0].text)["items"]
+                assert recovered["input_readiness"][1] == unchecked
+                assert recovered["receiver_followthrough"] == restored["receiver_followthrough"]
+            assert restored["receiver_followthrough"]["recorded_decision"] == "adopt"
             cli("todo", "update", "--goal-id", "goal-a", "--todo-id", own,
                 "--agent-id", "agent-a", "--text", "Current accepted work")
             resumed = (await call("read_context", {}))["items"][0]["receiver_followthrough"]

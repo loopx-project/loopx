@@ -32,6 +32,7 @@ from .chat.attachments import (
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
 from .chat_action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from .chat.goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
@@ -113,6 +114,10 @@ from .presentation.goal_source_routing import (
     GOAL_SOURCE_STRATEGIES_PATH, GoalSourceRequestMixin,
 )
 from .chat.todo_detail import TodoDetailRequestMixin
+from .chat.server_defaults import (
+    DEFAULT_CHAT_HOST as DEFAULT_CHAT_HOST,
+    DEFAULT_CHAT_PORT as DEFAULT_CHAT_PORT,
+)
 from .hosts.kiro_cli import KIRO_CLI_BIN
 from .paths import resolve_runtime_root
 from .release_manifest import release_runtime_identity
@@ -137,8 +142,6 @@ from .status_server import (
 )
 
 
-DEFAULT_CHAT_HOST = "127.0.0.1"
-DEFAULT_CHAT_PORT = 8767
 DEFAULT_CHAT_PATH = "/chat/"
 DEFAULT_CHAT_STATUS_PATH = "/status.json"
 CHAT_CAPABILITIES_PATH = "/api/chat/capabilities"
@@ -795,6 +798,39 @@ class ChatRequestHandler(
                 return
             self._send_error("Chat history is temporarily unavailable", status=503)
 
+    def _session_oar_status(self, session_id: str) -> None:
+        from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+        from .chat.oar_observation import conversation_oar_status
+        from .hosts.oar_client import OarHostError
+
+        try:
+            session = self.server.chat_store.load_session(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            identity = {}
+            if session.get("managed_agent_id") is not None:
+                # The selection can outlive its registered Agent or Goal lifetime.
+                try:
+                    binding = registered_managed_session_identity(
+                        registry_path=self.server.registry_path, goal_id=session["goal_id"],
+                        agent_id=session["managed_agent_id"], session=session,
+                    )
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    self._send_error("The registered Agent's original managed conversation is unavailable.", status=409)
+                    return
+                identity = {"goal_id": session["goal_id"], "managed_agent_id": binding["managed_agent_id"],
+                            "goal_instance_id": binding["goal_instance_id"]}
+            else:
+                self._session_context(session)
+            observation = conversation_oar_status(self.server.runtime_controller, session_id)
+        except KeyError:
+            self._send_error("Chat session was not found.", status=404)
+            return
+        except (OarHostError, OSError, ValueError):
+            self._send_error("Runtime status is unavailable for this conversation.", status=503)
+            return
+        self._send_json({"ok": True, "session_id": session_id, **identity, "observation": observation})
+
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
@@ -1187,6 +1223,9 @@ class ChatRequestHandler(
                 status=409,
             )
             return
+        except OperationDeliveryJournalRouteConflict as exc:
+            self._send_error(str(exc), status=409, error_code=exc.blocker)
+            return
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
@@ -1558,6 +1597,8 @@ class ChatRequestHandler(
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
+            return self._session_oar_status(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
@@ -1610,6 +1651,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_CONFIGURE_PATH: self._goal_channel_configure,
             CHAT_LARK_APP_SETUPS_PATH: self._lark_setup_start,
             CHAT_LARK_CONNECTIONS_PATH: self._lark_connect,
+            "/api/chat/lark/material-review/read": self._lark_material_read,
             PRIVATE_CONVERSATIONS_PATH: self._private_conversation_connect,
             "/api/chat/app-steward": self._select_app_steward,
             PRIVATE_CONVERSATIONS_PATH + "/agent-targets": self._private_conversation_agent_target,
@@ -1764,7 +1806,7 @@ def serve_chat(
         ),
     )
     server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False)
-    server.action_store = ChatActionStore(runtime_root / "chat" / "actions")
+    server.action_store = ChatActionStore.for_runtime(runtime_root)
     from .presentation.request_control_api import bound_steward_inventory_scope
     from .chat.lark_api import manager_source_scope_resolver
     manager_scope = manager_source_scope_resolver(server,

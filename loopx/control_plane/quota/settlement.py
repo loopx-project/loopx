@@ -188,6 +188,7 @@ class QuotaSettlementReadback:
     replan_execution_pending: bool = False
     admission_recorded_at: str | None = None
     admission_event_id: str | None = None
+    admission_next_action_basis: str | None = None
     prepared_lease: dict[str, Any] | None = None
     prepared_lease_required: bool = False
 
@@ -231,8 +232,11 @@ def attach_settlement_progress(
         argv.extend([
             "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
             "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
-            "--replan-obligation-id", str(identity.replan_obligation_id),
         ])
+        if identity.todo_id:
+            argv.extend(["--todo-id", identity.todo_id])
+        else:
+            argv.extend(["--replan-obligation-id", str(identity.replan_obligation_id)])
         if goal_ref is not None:
             argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
         payload["settlement_progress"]["checkpoint_context_command"] = render_owed_host_command(argv)
@@ -687,6 +691,7 @@ def read_heartbeat_settlement(
         ),
         admission_recorded_at=_optional_readback_text(payload.get("admission_recorded_at")),
         admission_event_id=_optional_readback_text(payload.get("admission_event_id")),
+        admission_next_action_basis=_optional_readback_text(payload.get("admission_next_action_basis")),
         prepared_lease=_optional_readback_record(payload.get("prepared_lease")),
         prepared_lease_required=payload.get("prepared_lease_required") is True,
     )

@@ -1,6 +1,6 @@
 {
   "schema_version": "loopx_release_evaluation_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
   "generation_status": "superseded",
   "evaluation_mode": "retrospective_git_audit",
   "semver": {
@@ -32,17 +32,17 @@
     ]
   },
   "a_scale": {
-    "score": 46.6,
-    "delta_from_prior": 5.3,
+    "score": 44.9,
+    "delta_from_prior": 4.7,
     "domain_scores": {
-      "D1": 49.0,
-      "D2": 44.0,
+      "D1": 47.2,
+      "D2": 42.0,
       "D3": 40.0,
-      "D4": 43.0,
-      "D5": 54.0,
-      "D6": 52.0,
-      "D7": 39.0,
-      "D8": 59.0
+      "D4": 42.8,
+      "D5": 51.0,
+      "D6": 49.5,
+      "D7": 38.5,
+      "D8": 54.0
     }
   },
   "b_scale": {
@@ -51,10 +51,36 @@
     "score": null,
     "delta_from_prior": null,
     "domain_scores": null,
-    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 31-line 2.x b-Scale started at v2.3.0."
   },
   "battleline_breakdown_scope": "domain_aggregate",
   "battlelines": [],
+  "archived_assessments": {
+    "rubric_v0": {
+      "a_scale": {
+        "score": 46.6,
+        "delta_from_prior": 5.3,
+        "domain_scores": {
+          "D1": 49.0,
+          "D2": 44.0,
+          "D3": 40.0,
+          "D4": 43.0,
+          "D5": 54.0,
+          "D6": 52.0,
+          "D7": 39.0,
+          "D8": 59.0
+        }
+      },
+      "b_scale": {
+        "generation_major": 2,
+        "battleline_count": null,
+        "score": null,
+        "delta_from_prior": null,
+        "domain_scores": null,
+        "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+      }
+    }
+  },
   "summary": "Machine namespace isolation (#7838), sessionless context fallback hardening (#7833), and EdgeBench feedback source wiring (#7828).",
   "summary_zh": "落地机器命名空间隔离（#7838）、无会话上下文回退（#7833）与 EdgeBench 反馈源接入（#7828）。"
 }

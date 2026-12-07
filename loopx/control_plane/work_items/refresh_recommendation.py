@@ -147,6 +147,7 @@ def resolve_refresh_recommendation(
     todo_fields: Mapping[str, object] | None = None,
     next_step: str | None = None,
     next_step_basis: str | None = None,
+    admitted_next_step_basis: str | None = None,
     source_context: Mapping[str, object] | None = None,
     runs: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
@@ -230,7 +231,8 @@ def resolve_refresh_recommendation(
             task=task,
             prior_resolution=latest_bound_recommendation(runs or [], agent_id),
             settlement_identity=settlement_identity,
-            write={"text": next_step, "expected_basis": next_step_basis} if next_step else None,
+            write={"text": next_step, "expected_basis": next_step_basis,
+                   "admitted_basis": admitted_next_step_basis} if next_step else None,
         )
         if next_step:
             raw_resolution = context.get("resolution")

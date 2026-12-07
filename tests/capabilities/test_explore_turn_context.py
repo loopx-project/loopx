@@ -193,7 +193,7 @@ def test_disabled_hook_keeps_packet_and_does_not_read_evidence(tmp_path, monkeyp
         pytest.fail("disabled Explore read evidence")
 
     monkeypatch.setattr(
-        "loopx.capabilities.explore.turn_context.load_explore_result_events_strict", unexpected
+        "loopx.capabilities.explore.result_log.load_explore_result_events_strict", unexpected
     )
     monkeypatch.setattr("loopx.capabilities.explore.turn_context.list_goal_todos", unexpected)
     assert (

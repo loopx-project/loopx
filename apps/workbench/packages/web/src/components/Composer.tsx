@@ -7,7 +7,7 @@ import { flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
 import { commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
 import { useIsNarrow, useIsTouch } from '../hooks';
-import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type Sending } from '../drafts';
+import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type DraftSendIdentity, type Sending } from '../drafts';
 import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
@@ -247,6 +247,8 @@ interface Props {
   onEscape?: () => void;
   /** Extra class name on the outer `.composer` wrapper. */
   className?: string;
+  /** Minimal composer interior: single quiet attachment button on left, no standalone '@' clutter. */
+  surfaceClean?: boolean;
   placeholder: string;
   mentionOptions?: AgentMention[];
   collaboration?: (select: (mention: AgentMention) => void, selected: AgentMention[], anchorRef: RefObject<HTMLButtonElement>, openSignal: number) => ReactNode;
@@ -259,7 +261,9 @@ interface Props {
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
   /** Report the created thread's scoped draft key before uploads, or null on rollback. */
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[]) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[], identity?: DraftSendIdentity) => Promise<void> | void;
+  /** When the receiver supports idempotent sends, correlate local drafts with its receipts. */
+  delivery?: { scope: string | null; receipts: readonly DraftSendIdentity[] };
   onStop: () => void;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
@@ -283,6 +287,12 @@ interface Props {
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
+  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
+  onManualDispatch?: (draftText: string) => void;
+  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
+  onOpenDispatchPresets?: () => void;
+  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
+  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -341,7 +351,11 @@ const ACTION_ICONS: Record<string, (p: { size?: number }) => JSX.Element> = {
 };
 
 const sameSending = (a?: Sending | null, b?: Sending | null): boolean =>
-  Boolean(a && b && a.text === b.text && a.after === b.after);
+  Boolean(a && b && a.text === b.text && a.after === b.after
+    && a.delivery?.scope === b.delivery?.scope && a.delivery?.id === b.delivery?.id);
+
+const matchesSendingText = (text: string, sending: Sending): boolean =>
+  sending.delivery ? text === sending.text : sameReferencedMessage(text, sending.text);
 
 const isOptimisticDraftKey = (key: string | undefined): boolean =>
   Boolean(key && (isOptimisticThreadId(key) || (key.startsWith('host:') && isOptimisticThreadId(key.slice(key.indexOf(':', 5) + 1)))));
@@ -360,6 +374,7 @@ export function Composer({
   autoFocus = false,
   onEscape,
   className,
+  surfaceClean = false,
   placeholder,
   onSend,
   onStop,
@@ -371,6 +386,9 @@ export function Composer({
   left,
   right,
   composerActions,
+  onManualDispatch,
+  onOpenDispatchPresets,
+  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -394,6 +412,7 @@ export function Composer({
   onNotesChange,
   quoteSource,
   lastSent = null,
+  delivery,
   mentionOptions = [],
   collaboration,
   collaborationActive,
@@ -450,7 +469,7 @@ export function Composer({
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current !== null && sameReferencedMessage(asMessage(text, notes, references), inFlight.current.text);
+  const unsettled = inFlight.current !== null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
   if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
@@ -460,7 +479,10 @@ export function Composer({
   keyRef.current = draftKey;
   const updateDraft = (change: Partial<Draft>, durable = true) => {
     const next = { ...draftRef.current, ...change };
-    if (next.sending && !sameReferencedMessage(asMessage(next.text, next.notes, next.references), next.sending.text)) delete next.sending;
+    if (next.sending && !matchesSendingText(asMessage(next.text, next.notes, next.references), next.sending)) {
+      if (next.sending.delivery && inFlight.current === next.sending) inFlight.current = null;
+      delete next.sending;
+    }
     draftRef.current = next;
     if (change.text !== undefined) setText(change.text);
     if (change.references !== undefined) setReferences(change.references);
@@ -769,12 +791,15 @@ export function Composer({
       document.removeEventListener('visibilitychange', flushWhenHidden);
     };
   }, [draftKey]);
-  // Whether that message arrived is for the thread to say. Once a new turn of the user's carries
-  // this very text, it is no draft: left in the box it would look unsent, and be sent a second time.
+  // A receipt resolves the original operation even after a reload. Ordinary sends
+  // still recover from the user's next message in the thread.
   useEffect(() => {
     const mark = inFlight.current;
-    if (!unsettled || !mark || !lastSent) return;
-    if (lastSent.turnId === mark.after || !sameReferencedMessage(lastSent.text, mark.text)) return;
+    if (!unsettled || !mark) return;
+    const identity = mark.delivery;
+    if (identity) {
+      if (!delivery?.receipts.some(receipt => receipt.scope === identity.scope && receipt.id === identity.id)) return;
+    } else if (!lastSent || lastSent.turnId === mark.after || !sameReferencedMessage(lastSent.text, mark.text)) return;
     inFlight.current = null;
     draftRef.current.images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
     draftRef.current.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
@@ -786,7 +811,7 @@ export function Composer({
     setMentions([]);
     if (draftKey !== undefined) keepDraft(draftKey, null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unsettled, lastSent?.turnId, lastSent?.text, draftKey]);
+  }, [unsettled, lastSent?.turnId, lastSent?.text, draftKey, delivery?.receipts]);
   const draftSlot = useRef<symbol | null>(null);
   if (draftSlot.current === null) draftSlot.current = Symbol('composer-draft');
   const hasDraftBox = hasDraftContent({ text, notes, images, videos, mentions, references });
@@ -1093,11 +1118,17 @@ export function Composer({
     };
     const attached = attachedReferences(sent.references ?? [], sent.notes).map(value => value.id);
     if (attached.length > 12) return onError(t('references.limit', 12));
+    const message = asMessage(sent.text, sent.notes, sent.references);
+    const previous = inFlight.current?.text === message ? inFlight.current.delivery : undefined;
+    if (previous && previous.scope !== delivery?.scope) return onError(t('composer.sendScopeChanged'));
+    const identity = previous ?? (delivery?.scope ? {
+      scope: delivery.scope,
+      id: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
+    } : undefined);
     referencePaste.invalidate();
     setReferenceSignal(0);
     setBusy(true);
-    const message = asMessage(sent.text, sent.notes, sent.references);
-    const mark: Sending = { text: message, after: lastSent?.turnId ?? null };
+    const mark: Sending = { text: message, after: lastSent?.turnId ?? null, ...(identity && { delivery: identity }) };
     const sentFrom = draftKey;
     const sendOwner = { key: sentFrom, origin: sentFrom, scope, mark };
     const sentDraft: Draft = { ...sent, sending: mark };
@@ -1138,7 +1169,7 @@ export function Composer({
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
       if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
-      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached);
+      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached, identity);
       const sentKey = sendOwner.key;
       const ownsDraft = sentKey === undefined || sameSending(loadDraft(sentKey)?.sending, mark);
       if (sentKey !== undefined && ownsDraft) {
@@ -1637,26 +1668,28 @@ export function Composer({
               >
                 <IconPlus size={20} />
               </button>
-            ) : narrow ? <Popover
+            ) : <Popover
               triggerRef={addRef}
               label={t('composer.addAndMode')}
               triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
+              triggerTestId="composer-plus-btn"
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
-              trigger={<IconPlus size={20} />}
+              trigger={<IconPlus size={19} />}
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
+                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
+                onOpenDispatchPresets={onOpenDispatchPresets}
+                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
-            </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
-              aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
-              onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
-            {referenceSource && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+            </Popover>}
+            {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}

@@ -698,8 +698,12 @@ goal-level status route.
 
 `--next-action` records a step bound to the registered Agent's selected eligible
 Todo, in either personal or Goal report scope; it does not replace shared prose.
-`--next-action-basis` optionally rejects an edit planned from an older source
-read. If the basis is stale, read the current task/step and retry; if no eligible
+For a manual write, `--next-action-basis` optionally rejects an edit planned from
+an older source read. A Todo-bound managed Turn checks its original admission
+basis automatically, including the first step write. A stale admission returns
+`next_action_basis_conflict`. Settle the original Turn without `--next-action`
+and use a fresh guard for the next step. An older receipt without the admission
+basis can still use an explicit basis from a fresh read. If no eligible
 task is available, resolve its existing lifecycle or routing boundary first.
 A later explicit `--recommended-action` from that same Agent retires reuse of
 its older bound step. The selected Todo and its authority remain unchanged;
