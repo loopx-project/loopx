@@ -1093,3 +1093,45 @@ def test_history_rejects_malformed_expansion_without_advancing_coverage(
     assert receipt["cursor_state_mutated"] is False
     assert receipt["inbox_state_mutated"] is False
     assert not (project / ".loopx/inbox").exists()
+
+
+def test_late_topic_replies_resume_without_advancing_group_history(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    project, config = _project(tmp_path)
+    chat, thread, root = "oc_fixture_a", "omt_retained", "om_topic"
+    root_row = {**_message(root, "original"), "thread_id": thread, "chat_id": chat}
+    _catch_up(project, config, PageRunner([{"messages": [root_row], "has_more": False}]), execute=True)
+    cursor = project / ".loopx/inbox/.history/requirements-a.json"
+    before = cursor.read_bytes()
+    raw_root = {"message_id": root, "chat_id": chat, "thread_id": thread, "create_time": "1787184000000"}
+    raw_reply = {**raw_root, "message_id": "om_late", "root_id": root, "parent_id": root, "mentions": []}
+    reply = {**_message("om_late", "late reply"), "thread_id": thread, "chat_id": chat}
+
+    def run(pages, *, execute=True, now=NOW):
+        runner = PageRunner(pages)
+        result = catch_up_lark_group_history(
+            project=project, config_path=config, route_key="requirements-a", root_message_id=root,
+            page_size=1, execute=execute, now=now, runner=runner,
+        )
+        assert cursor.read_bytes() == before
+        return result, runner.calls
+
+    first = [{"items": [raw_root]}, {"messages": [root_row], "has_more": True, "page_token": "next"}]
+    assert run(first, execute=False)[0]["cursor_state_mutated"] is False
+    assert not (cursor.parent / "topics").exists()
+    assert run(first)[0]["history_complete"] is False
+    resumed = [{"items": [raw_root]}, {"messages": [reply], "has_more": False}, {"items": [raw_reply]}]
+    for changed in ({"chat_id": "oc_other"}, {"thread_id": "omt_other"}, {"root_id": "om_other"}):
+        failed, _ = run([*resumed[:-1], {"items": [{**raw_reply, **changed}]}])
+        assert not failed["ok"] and not failed["inbox_state_mutated"] and not failed["cursor_state_mutated"]
+    assert not (project / ".loopx/inbox/requirements-a/om_late.json").exists()
+    captured, calls = run(resumed)
+    assert captured["history_complete"] and captured["accepted_count"] == 1
+    assert calls[1][calls[1].index("--page-token") + 1] == "next"
+    record = json.loads((project / ".loopx/inbox/requirements-a/om_late.json").read_text())
+    assert record["root_id"] == root and record["parent_id"] == root and record["thread_id"] == thread
+    replay, _ = run(resumed, now=NOW + timedelta(seconds=1))
+    assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
+    foreign, calls = run([{"items": [{**raw_root, "chat_id": "oc_other"}]}])
+    assert not foreign["ok"] and len(calls) == 1

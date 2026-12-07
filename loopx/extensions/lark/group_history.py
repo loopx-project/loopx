@@ -12,11 +12,13 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from .event_collector import _executable_prefix, load_lark_event_collector_config
 from .event_collector_runtime import (
@@ -138,7 +140,7 @@ def _failed_receipt(
 
 
 def _provider_failure(
-    result: subprocess.CompletedProcess[str], *, route_key: str
+    result: subprocess.CompletedProcess[str] | subprocess.CalledProcessError, *, route_key: str
 ) -> dict[str, Any]:
     payloads: list[object] = []
     for raw in (result.stderr, result.stdout):
@@ -382,6 +384,50 @@ def _provider_argv(
     return argv
 
 
+def _topic_message(
+    prefix: Sequence[str], runner: CommandRunner, message_id: str, chat_id: str, thread_id: str,
+) -> Mapping[str, Any]:
+    if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+        raise ValueError("invalid topic message id")
+    result = runner(
+        [*prefix, "api", "GET", "/open-apis/im/v1/messages/" + message_id, "--as", "bot", "--format", "json"],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    payload = json.loads(result.stdout)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError("topic message readback unavailable")
+    row = rows[0]
+    if (payload.get("ok") is not True or payload.get("identity") not in (None, "bot")
+            or row.get("message_id") != message_id or row.get("chat_id") != chat_id
+            or row.get("thread_id") != thread_id):
+        raise ValueError("topic message readback source changed")
+    return row
+
+
+def _topic_replies(
+    messages: Sequence[Mapping[str, Any]], *, root: str, chat: str, thread: str,
+    prefix: Sequence[str], runner: CommandRunner,
+) -> list[Mapping[str, Any]]:
+    replies = []
+    for row in messages:
+        if row.get("chat_id") != chat or row.get("thread_id") != thread:
+            raise ValueError("topic page source changed")
+        if row.get("message_id") == root:
+            continue
+        if row.get("root_id") and row["root_id"] != root:
+            raise ValueError("topic row root changed")
+        raw = _topic_message(prefix, runner, str(row.get("message_id") or ""), chat, thread)
+        if raw.get("root_id") != root or (row.get("parent_id") and row["parent_id"] != raw.get("parent_id")):
+            raise ValueError("topic message belongs to a different root or parent")
+        if raw.get("deleted"):
+            continue
+        replies.append({**row, "root_id": root, "parent_id": raw.get("parent_id"),
+                        "mentions": raw.get("mentions") or []})
+    return replies
+
+
 def _page_digest(events: Sequence[Mapping[str, Any]], page_token: str | None) -> str:
     values = [str(event.get("message_id") or "") for event in events]
     values.append(page_token or "complete")
@@ -454,7 +500,8 @@ def catch_up_lark_group_history(
     project: str | Path,
     config_path: str | Path,
     route_key: str,
-    start: str,
+    start: str | None = None,
+    root_message_id: str | None = None,
     page_size: int = MAX_PAGE_SIZE,
     execute: bool = False,
     lark_cli_executable: str = "lark-cli",
@@ -466,7 +513,8 @@ def catch_up_lark_group_history(
 
     if not 1 <= int(page_size) <= MAX_PAGE_SIZE:
         raise ValueError(f"page_size must be between 1 and {MAX_PAGE_SIZE}")
-    requested_start = normalize_group_history_timestamp(start, field="start")
+    if (start is None) == (root_message_id is None):
+        raise ValueError("choose exactly one history start or retained root message")
     snapshot_end = (
         (now or datetime.now(UTC)).astimezone(UTC).isoformat().replace("+00:00", "Z")
     )
@@ -475,6 +523,39 @@ def catch_up_lark_group_history(
         config_path=config_path,
         route_key=route_key,
     )
+    command_prefix = (
+        [node_executable, lark_cli_executable]
+        if node_executable
+        else _executable_prefix(lark_cli_executable)
+    )
+    topic_prefix = [*command_prefix, "--profile", str(config["profile"])]
+    chat_id = str(route["chat_id"])
+    thread_id = ""
+    if root_message_id is not None:
+        if not MESSAGE_ID_PATTERN.fullmatch(root_message_id):
+            raise ValueError("invalid retained root message id")
+        retained_file = route["inbox"]["inbox_path"] / (root_message_id + ".json")
+        if not retained_file.is_file():
+            raise ValueError("topic root must be retained on this route")
+        retained = json.loads(retained_file.read_text(encoding="utf-8"))
+        thread_id = retained.get("thread_id") if isinstance(retained, dict) else None
+        if (not isinstance(thread_id, str) or not thread_id.startswith("omt_")
+                or retained.get("route_key") != route_key or retained.get("message_id") != root_message_id):
+            raise ValueError("retained message has no matching route and topic")
+        try:
+            root = _topic_message(topic_prefix, runner, root_message_id, chat_id, thread_id)
+            if root.get("deleted") or root.get("parent_id") or root.get("root_id") not in (None, "", root_message_id):
+                raise ValueError("retained message is not the live topic root")
+            start = datetime.fromtimestamp(int(root["create_time"]) / 1000, UTC).isoformat()
+        except subprocess.CalledProcessError as error:
+            return _provider_failure(error, route_key=route_key)
+        except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError, OverflowError):
+            return _failed_receipt(route_key=route_key, status="group_history_topic_root_unverified",
+                                   external_read_performed=True)
+        scope = hashlib.sha256(f"{fingerprint}\0{root_message_id}\0{thread_id}".encode()).hexdigest()
+        cursor_path = cursor_path.parent / "topics" / (scope + ".json")
+        fingerprint = "sha256:" + scope[:24]
+    requested_start = normalize_group_history_timestamp(str(start), field="start")
     existing = load_group_history_cursor(
         cursor_path,
         route_key=route_key,
@@ -490,18 +571,20 @@ def catch_up_lark_group_history(
     if replayed:
         return _replayed_receipt(route_key=route_key, state=state)
 
-    command_prefix = (
-        [node_executable, lark_cli_executable]
-        if node_executable
-        else _executable_prefix(lark_cli_executable)
-    )
-    argv = _provider_argv(
-        command_prefix=command_prefix,
-        profile=str(config["profile"]),
-        chat_id=str(route["chat_id"]),
-        state=state,
-        page_size=int(page_size),
-    )
+    if root_message_id is not None:
+        argv = [*topic_prefix, "im", "+threads-messages-list", "--thread", thread_id,
+                "--as", "bot", "--order", "asc", "--page-size", str(page_size),
+                "--no-reactions", "--format", "json"]
+        if state.get("next_page_token"):
+            argv.extend(["--page-token", str(state["next_page_token"])])
+    else:
+        argv = _provider_argv(
+            command_prefix=command_prefix,
+            profile=str(config["profile"]),
+            chat_id=str(route["chat_id"]),
+            state=state,
+            page_size=int(page_size),
+        )
     try:
         result = runner(
             argv,
@@ -521,15 +604,23 @@ def catch_up_lark_group_history(
     try:
         payload = json.loads(result.stdout)
         messages, has_more, next_page_token = _provider_page(payload)
+        if root_message_id is not None:
+            if len(messages) > page_size or (has_more and next_page_token == state.get("next_page_token")):
+                raise ValueError("topic page exceeded its bound or failed to advance")
+            messages = _topic_replies(messages, root=root_message_id, chat=chat_id, thread=thread_id,
+                                      prefix=topic_prefix, runner=runner)
+        has_app_sender = any(_sender_identity(message)[0] == "app" for message in messages)
         profile_app_id = (
             _profile_app_id(
                 runner=runner,
                 command_prefix=command_prefix,
                 profile=str(config["profile"]),
             )
-            if any(_sender_identity(message)[0] == "app" for message in messages)
+            if has_app_sender
             else None
         )
+        if root_message_id is not None and has_app_sender and not profile_app_id:
+            raise ValueError("could not verify the topic reader bot identity")
         (
             events,
             skipped_count,
@@ -540,6 +631,11 @@ def catch_up_lark_group_history(
             chat_id=str(route["chat_id"]),
             profile_app_id=profile_app_id,
         )
+    except subprocess.CalledProcessError as error:
+        return _provider_failure(error, route_key=route_key)
+    except (OSError, subprocess.SubprocessError):
+        return _failed_receipt(route_key=route_key, status="group_history_provider_unavailable",
+                               external_read_performed=True)
     except (json.JSONDecodeError, TypeError, ValueError):
         return _failed_receipt(
             route_key=route_key,
@@ -620,14 +716,20 @@ def catch_up_lark_group_history(
         else:
             updated["coverage_end"] = updated["window_end"]
     try:
-        write_group_history_cursor(cursor_path, updated)
-        readback = load_group_history_cursor(
-            cursor_path,
-            route_key=route_key,
-            source_fingerprint=fingerprint,
-        )
-        if readback != updated:
-            raise ValueError("Lark group-history cursor readback verification failed")
+        lock = exclusive_file_lock(cursor_path) if root_message_id is not None else nullcontext()
+        with lock:
+            if root_message_id is not None:
+                current = load_group_history_cursor(cursor_path, route_key=route_key, source_fingerprint=fingerprint)
+                if current != existing and current != updated:
+                    raise ValueError("topic cursor changed during provider read; retry the current page")
+            write_group_history_cursor(cursor_path, updated)
+            readback = load_group_history_cursor(
+                cursor_path,
+                route_key=route_key,
+                source_fingerprint=fingerprint,
+            )
+            if readback != updated:
+                raise ValueError("Lark group-history cursor readback verification failed")
     except (OSError, TypeError, ValueError):
         return _failed_receipt(
             route_key=route_key,
