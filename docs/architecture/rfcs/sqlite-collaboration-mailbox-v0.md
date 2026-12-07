@@ -345,6 +345,12 @@ One repeat of the same two-caller load with the rebuilt candidate and the experi
 
 Another paired run held the installed Core and load schedule fixed, comparing ordinary Goal fence acquisition with a prototype kernel queue immediately before the same fence. Both arms called Core directly and completed 360 hot and 40 quiet exchanges. With the queue, hot p95 rose from 16.6 to 19.2 seconds, hot drain from 16.9 to 19.3 seconds, and quiet p95 from 303 to 340 milliseconds. The prototype also passed the caller-exit fence probe. With higher latency in this sequential pair, the added queue remains experimental.
 
+### Publication and acknowledgement across process exit
+
+A Core 2.4.2 wheel combining the receiver index, cold conversion and native receipt-fence candidates repeated the three receipt-fence fault checks. Two additional MCP trials stopped the sender before publication committed and after commit before its response. The receiver saw zero and one requests respectively after restart. Retrying with the original operation key left one request and one terminal receipt in each trial.
+
+Another trial stopped the requester after SQLite committed consumption, before it wrote the File view. A fresh MCP process in the original Turn replayed the acknowledgement and restored the File receipt. A different Turn and a wrong read token were each rejected. The worker returned its first finding through MCP and a later update through the CLI. The pending update kept its read token through a cold File rollback. After consuming it in File and importing back into SQLite, both acknowledgements replayed, the Inbox showed no pending returns, and both terminal receipts matched the original Turn. The cold export preserved the source SQLite bytes, and the upgraded mailbox passed integrity and foreign-key checks.
+
 ### Recovery after a local mailbox lock deadline
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
