@@ -83,6 +83,12 @@ provenance for existing facts. These are Lark fixtures for A5/A7/A15, not a seco
 recovery protocol. For each rollout, distinguish captured, proposed, applied,
 prepared, returned and verified evidence through their actual owners.
 
+When a subscribed Worker's original Turn has started but its completion is
+unconfirmed, the new conversation screen and the Steward show a count of deliveries
+that need review. Open the count and expand a matter in the Steward overview to
+see its source IDs, original links when available, and delivery states. Each page
+shows up to 50 sources, with unconfirmed deliveries for that matter first.
+
 ## Activation, privacy and implementation placement
 
 Keep the profile off until the selected source/window, verified owner, private

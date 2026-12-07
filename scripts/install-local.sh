@@ -21,6 +21,8 @@ Common environment variables:
   LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
   LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex and Claude command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
+  LOOPX_INSTALL_DESKTOP_APP=auto   Auto-install/update macOS LoopX.app (Workbench default; 1=force, 0=skip).
+  LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
   CODEX_HOME=/path                 Override the Codex home directory.
 EOF
 }
@@ -68,6 +70,12 @@ man_root="${LOOPX_MAN_ROOT:-$HOME/.local/share/man}"
 man_dir="${LOOPX_MAN_DIR:-$man_root/man1}"
 install_skill="${LOOPX_INSTALL_SKILL:-1}"
 install_canary="${LOOPX_INSTALL_CANARY:-1}"
+install_desktop_app="${LOOPX_INSTALL_DESKTOP_APP:-auto}"
+desktop_app_dir="${LOOPX_DESKTOP_APP_DIR:-}"
+if [[ "$install_desktop_app" != "auto" && "$install_desktop_app" != "1" && "$install_desktop_app" != "0" ]]; then
+  echo "loopx installer error: LOOPX_INSTALL_DESKTOP_APP must be auto, 1, or 0" >&2
+  exit 2
+fi
 promote_default_request="${LOOPX_PROMOTE_DEFAULT:-auto}"
 releases_dir="${LOOPX_RELEASES_DIR:-$HOME/.local/share/loopx/releases}"
 release_id_request="${LOOPX_RELEASE_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -290,7 +298,7 @@ copy_apps() {
     copy_path "$src" "$dst"
     return
   fi
-  # Application dependencies and build outputs never belong to a release.
+  # Never copy development dependencies or build outputs from a working checkout.
   # Exclude them before copying so staging does not pay to copy and delete them.
   "${LOOPX_PYTHON:-python3}" - "$src" "$dst" <<'PY'
 from pathlib import Path
@@ -796,14 +804,16 @@ if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" == "1" ]]; then
   # A release may not silently turn a missing/corrupt bundle into a local build.
   "${LOOPX_PYTHON:-python3}" "$repo_root/scripts/chat_bundle.py" verify --source
 fi
+previous_release=""
 chat_bundle_args=(ensure)
 if [[ -L "$bin_dir/loopx" ]]; then
-  previous_chat_assets="$("${LOOPX_PYTHON:-python3}" - "$bin_dir/loopx" <<'PYTHON'
+  previous_release="$("${LOOPX_PYTHON:-python3}" - "$bin_dir/loopx" <<'PYTHON'
 from pathlib import Path
 import sys
-print(Path(sys.argv[1]).resolve().parents[1] / "loopx/web/chat")
+print(Path(sys.argv[1]).resolve().parents[1])
 PYTHON
 )"
+  previous_chat_assets="$previous_release/loopx/web/chat"
   if [[ -f "$previous_chat_assets/index.html" ]]; then
     chat_bundle_args+=(--previous "$previous_chat_assets")
   fi
@@ -862,9 +872,24 @@ copy_path "$repo_root/LICENSE-MIT" "$release_tmp/LICENSE-MIT"
 copy_path "$repo_root/pyproject.toml" "$release_tmp/pyproject.toml"
 copy_path "$repo_root/setup.py" "$release_tmp/setup.py"
 copy_path "$repo_root/MANIFEST.in" "$release_tmp/MANIFEST.in"
+"$LOOPX_PYTHON" -I "$repo_root/loopx/hosts/oar_distribution.py" "$repo_root" "$release_tmp"
 printf '%s\n' "$LOOPX_PYTHON" >"$release_tmp/.loopx-python"
 find "$release_tmp" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$release_tmp" -name '*.pyc' -type f -delete
+# Source installs build the shipped Workbench in staging, before switching the CLI.
+# Published runtime artifacts have their own prebuilt delivery contract.
+if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" != "1" && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
+      && -f "$release_tmp/apps/workbench/package-lock.json" ]]; then
+  workbench_args=("$release_tmp/apps/workbench")
+  if [[ -n "${previous_release:-}" ]]; then
+    workbench_args+=(--previous "$previous_release/apps/workbench")
+  fi
+  if command -v node >/dev/null && command -v npm >/dev/null; then
+    "$LOOPX_PYTHON" "$repo_root/scripts/workbench_bundle.py" "${workbench_args[@]}"
+  else
+    echo "loopx installer: skipping optional Workbench build (Node.js and npm are required)" >&2
+  fi
+fi
 PYTHONPATH="$release_tmp" "${LOOPX_PYTHON:-python3}" \
   "$release_tmp/scripts/render-manpage.py" \
   --output "$release_tmp/man/loopx.1"
@@ -1049,6 +1074,48 @@ if [[ "$install_opencode" != "0" ]]; then
   fi
 fi
 
+desktop_app_line="- desktop app: skipped"
+should_install_desktop_app=0
+if [[ "$install_desktop_app" == "1" ]]; then
+  should_install_desktop_app=1
+elif [[ "$install_desktop_app" == "auto" && "$(uname -s)" == "Darwin" && "${LOOPX_PREBUILT_RUNTIME:-0}" != "1" && "$bin_dir" == "$HOME/.local/bin" && -z "${CI:-}" && -z "${PYTEST_CURRENT_TEST:-}" ]]; then
+  case "$HOME" in
+    /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*)
+      should_install_desktop_app=0
+      ;;
+    *)
+      should_install_desktop_app=1
+      ;;
+  esac
+fi
+if [[ "$should_install_desktop_app" == "1" ]]; then
+  desktop_src="$repo_root/apps/desktop/loopx-control-plane"
+  desktop_installer="$repo_root/scripts/desktop_app_install.py"
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    desktop_app_line="- desktop app: skipped (macOS only)"
+  elif [[ ! -d "$desktop_src/src-tauri" || ! -f "$desktop_installer" ]]; then
+    desktop_app_line="- desktop app: skipped (source missing)"
+  elif ! command -v cargo >/dev/null 2>&1; then
+    desktop_app_line="- desktop app: skipped (Rust/cargo not found on PATH; run 'loopx workbench start' for Web/PWA)"
+  else
+    desktop_args=("$desktop_src" --release-id "$release_id" --json)
+    if [[ -n "$desktop_app_dir" ]]; then
+      desktop_args+=(--app-dir "$desktop_app_dir")
+    fi
+    if desktop_json="$("${LOOPX_PYTHON:-python3}" "$desktop_installer" "${desktop_args[@]}" 2>/dev/null)"; then
+      desktop_app_line="$(LOOPX_DESKTOP_INSTALL_JSON="$desktop_json" "${LOOPX_PYTHON:-python3}" - <<'PY'
+import json, os
+d = json.loads(os.environ["LOOPX_DESKTOP_INSTALL_JSON"])
+state = "reused" if d.get("reused") else "installed"
+print(f"- desktop app: {d.get('app_path')} ({state}, default_surface={d.get('default_surface', 'workbench')})")
+PY
+)"
+    else
+      desktop_app_line="- desktop app: install attempted; run manually: python3 \"$desktop_installer\" \"$desktop_src\""
+    fi
+  fi
+fi
+
 cat <<EOF
 loopx installed locally
 - executable: $bin_dir/loopx
@@ -1065,6 +1132,7 @@ $skill_line
 $slash_line
 $claude_line
 $opencode_line
+$desktop_app_line
 - first-run feedback (optional): https://github.com/loopx-project/loopx/issues/new?template=first_run.yml
 - basic usage statistics (after first-use notice): loopx usage-ping status; disable: loopx usage-ping disable
 

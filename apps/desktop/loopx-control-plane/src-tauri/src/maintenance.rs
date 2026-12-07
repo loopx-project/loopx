@@ -1245,7 +1245,20 @@ fn resume_runtime(
         );
         return Ok(current);
     }
-    let bundled = bundled_runtime::identity(app)?;
+    let bundled = match bundled_runtime::identity(app) {
+        Ok(identity) => identity,
+        Err(ref error) if error == "runtime_bundle_missing" && installed.is_some() => {
+            // Thin local macOS installations built by scripts/install-local.sh
+            // ship without an embedded 95MB runtime tarball and intentionally
+            // reuse the machine's verified installed `loopx` CLI.
+            state.separately_managed_runtime.store(
+                !is_private_runtime(&selection.executable, &private_executable),
+                Ordering::Release,
+            );
+            return Ok(current);
+        }
+        Err(error) => return Err(error),
+    };
     let candidate =
         crate::runtime_selection::bundled_runtime_candidate(app.package_info(), &bundled)?;
     // Only a launch-time developer override pins a runtime. Ordinary launches

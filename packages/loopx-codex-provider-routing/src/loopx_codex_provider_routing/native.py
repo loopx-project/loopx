@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,7 +19,7 @@ import threading
 import time
 import uuid
 
-from .native_host import HostError, discover
+from .native_host import HostError, discover, policy_node
 
 SCHEMA = "codex_native_accounts_v1"
 OBSERVER_SCHEMA = "codex_native_observer_v1"
@@ -67,10 +66,7 @@ def atomic(path: Path, value: dict) -> None:
 
 
 def policy(request: dict) -> dict:
-    node = shutil.which("node")
-    if not node:
-        raise HostError("node_unavailable")
-    result = subprocess.run([node, "--no-warnings", "--experimental-strip-types",
+    result = subprocess.run([policy_node(), "--no-warnings", "--experimental-strip-types",
                              str(Path(__file__).with_name("native_policy_bridge.ts"))],
                             input=json.dumps(request), capture_output=True, text=True, timeout=10)
     if result.returncode or len(result.stdout) > 131072:

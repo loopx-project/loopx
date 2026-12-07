@@ -190,7 +190,7 @@ test('parses all 15 Core ACTION_KINDS, redacts secret parameters, and supports f
   }
 });
 
-test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh and reject/defer/cancel buttons', async () => {
+test('CoreActionProposalCard transparently refreshes and applies stale proposals in one click when intent is unchanged, and stops for review if changed', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const savedFetch = globalThis.fetch;
   const endpoints: string[] = [];
@@ -224,17 +224,63 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
         { status: 201 },
       );
     }
-    if (url.endsWith('/proposal-new/defer')) {
+    if (url.endsWith('/proposal-new/apply')) {
       return Response.json({
         ok: true,
-        proposal: rawProposal('pr.merge', { proposal_id: 'proposal-new', status: 'deferred' }),
+        proposal: rawProposal('pr.merge', {
+          proposal_id: 'proposal-new',
+          summary: 'Merge PR #9401 (refreshed preview)',
+          status: 'applied',
+          regenerated_from: 'proposal-old',
+        }),
       });
+    }
+    if (url.endsWith('/proposal-stale-direct/regenerate')) {
+      return Response.json(
+        {
+          ok: true,
+          proposal: rawProposal('gate.resolve', {
+            proposal_id: 'proposal-stale-fresh',
+            status: 'preview_ready',
+            regenerated_from: 'proposal-stale-direct',
+            validation_evidence: ['Canonical LoopX User completion dry-run validated this decision.'],
+          }),
+        },
+        { status: 201 },
+      );
+    }
+    if (url.endsWith('/proposal-stale-fresh/apply')) {
+      return Response.json({
+        ok: true,
+        proposal: rawProposal('gate.resolve', {
+          proposal_id: 'proposal-stale-fresh',
+          status: 'applied',
+          regenerated_from: 'proposal-stale-direct',
+        }),
+      });
+    }
+    if (url.endsWith('/proposal-changed/regenerate')) {
+      return Response.json(
+        {
+          ok: true,
+          proposal: rawProposal('pr.merge', {
+            proposal_id: 'proposal-changed-fresh',
+            summary: 'Merge PR #9999 (different target)',
+            status: 'preview_ready',
+            risk_level: 'high',
+            normalized_parameters: { pr_number: 9999, branch: 'main' },
+            regenerated_from: 'proposal-changed',
+          }),
+        },
+        { status: 201 },
+      );
     }
     throw new Error(`unexpected fetch: ${url}`);
   };
 
   let renderer: ReactTestRenderer | undefined;
   try {
+    // 1. Clicking Apply on a preview_ready card that returns 409 stale refreshes + applies in the SAME single click!
     const initial = parseCoreActionProposal(rawProposal('pr.merge', { proposal_id: 'proposal-old' }));
     await act(async () => {
       renderer = create(
@@ -247,7 +293,6 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
       await tick();
     });
 
-    // All 4 standard buttons are present before stale; secrets are never rendered.
     const serialized = JSON.stringify(renderer!.toJSON());
     assert.doesNotMatch(serialized, /sk-redacted-secret/);
     assert.doesNotMatch(serialized, /do-not-expose/);
@@ -257,43 +302,90 @@ test('CoreActionProposalCard handles 409 stale -> one-click regenerate refresh a
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 1);
     assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 1);
 
-    // Click Apply -> Core returns 409 stale -> card switches to stale notice, shows Regenerate + local Dismiss, and NEVER renders 409 Cancel!
     await act(async () => {
       renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
       await tick();
     });
-    assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-stale'], 'true');
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'dismiss' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0, 'stale proposals must never expose cancel (Core 409)');
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'apply' }).length, 0);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'reject' }).length, 0);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'defer' }).length, 0);
+    const appliedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(appliedCard.props['data-proposal-id'], 'proposal-new');
+    assert.equal(appliedCard.props['data-status'], 'applied');
+    assert.equal(appliedCard.props['data-stale'], 'false');
+    assert.equal(changedCount, 1);
+    await act(async () => renderer!.unmount());
 
-    // Click Regenerate -> generates new proposal and refreshes card in-place!
+    // 2. An already-stale card hides internal dry-run boilerplate and stale-preview nagging, shows direct "批准并执行" + "忽略", and applies in ONE click!
+    const staleCard = parseCoreActionProposal(
+      rawProposal('gate.resolve', {
+        proposal_id: 'proposal-stale-direct',
+        status: 'stale',
+        stale: { detected_at: '2026-12-06T10:00:00Z' },
+        validation_evidence: ['Canonical LoopX User completion dry-run validated this decision.'],
+      }),
+    );
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: staleCard,
+          token: 'tok',
+          onChanged: () => { changedCount += 1; },
+        }),
+      );
+      await tick();
+    });
+    const staleJson = JSON.stringify(renderer!.toJSON());
+    assert.doesNotMatch(staleJson, /Canonical LoopX User completion dry-run/);
+    assert.doesNotMatch(staleJson, /当前预览已过时/);
+    const stalePrimary = renderer!.root.findByProps({ 'data-action': 'regenerate' });
+    assert.equal(stalePrimary.children[0], '批准并执行');
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'dismiss' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0);
+
+    await act(async () => {
+      stalePrimary.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-status'], 'applied');
+    assert.equal(changedCount, 2);
+    await act(async () => renderer!.unmount());
+
+    // 3. Safety boundary: if regeneration changes parameters or escalates risk, NEVER auto-apply — stop cleanly for review!
+    const changedStale = parseCoreActionProposal(
+      rawProposal('pr.merge', {
+        proposal_id: 'proposal-changed',
+        status: 'stale',
+        risk_level: 'low',
+        stale: { detected_at: '2026-12-06T10:00:00Z' },
+      }),
+    );
+    await act(async () => {
+      renderer = create(
+        createElement(CoreActionProposalCard, {
+          proposal: changedStale,
+          token: 'tok',
+          onChanged: () => { changedCount += 1; },
+        }),
+      );
+      await tick();
+    });
     await act(async () => {
       renderer!.root.findByProps({ 'data-action': 'regenerate' }).props.onClick();
       await tick();
       await tick();
     });
-    const refreshedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
-    assert.equal(refreshedCard.props['data-proposal-id'], 'proposal-new');
-    assert.equal(refreshedCard.props['data-stale'], 'false');
-    assert.match(JSON.stringify(renderer!.toJSON()), /refreshed preview/);
-    assert.equal(changedCount, 1);
+    const reviewCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(reviewCard.props['data-proposal-id'], 'proposal-changed-fresh');
+    assert.equal(reviewCard.props['data-status'], 'preview_ready');
+    assert.match(JSON.stringify(renderer!.toJSON()), /请核对最新内容/);
 
-    // Click Defer on the refreshed card.
-    await act(async () => {
-      renderer!.root.findByProps({ 'data-action': 'defer' }).props.onClick();
-      await tick();
-      await tick();
-    });
-    assert.equal(changedCount, 2);
     assert.deepEqual(endpoints, [
       'POST /api/loopx/api/actions/proposal-old/apply',
       'POST /api/loopx/api/actions/proposal-old/regenerate',
-      'POST /api/loopx/api/actions/proposal-new/defer',
+      'POST /api/loopx/api/actions/proposal-new/apply',
+      'POST /api/loopx/api/actions/proposal-stale-direct/regenerate',
+      'POST /api/loopx/api/actions/proposal-stale-fresh/apply',
+      'POST /api/loopx/api/actions/proposal-changed/regenerate',
     ]);
   } finally {
     await act(async () => renderer?.unmount());
@@ -377,6 +469,16 @@ test('CoreActionProposalCard aligns with real Core state machine for failed, gat
         },
         { status: 201 },
       );
+    }
+    if (url.endsWith('/proposal-failed-fresh/apply')) {
+      return Response.json({
+        ok: true,
+        proposal: rawProposal('todo.update', {
+          proposal_id: 'proposal-failed-fresh',
+          status: 'applied',
+          regenerated_from: 'proposal-failed-1',
+        }),
+      });
     }
     if (url.endsWith('/proposal-op-1/cancel')) {
       return Response.json({
@@ -514,6 +616,7 @@ test('CoreActionProposalCard aligns with real Core state machine for failed, gat
     assert.deepEqual(endpoints, [
       'POST /api/loopx/api/actions/proposal-gate-target/apply',
       'POST /api/loopx/api/actions/proposal-failed-1/regenerate',
+      'POST /api/loopx/api/actions/proposal-failed-fresh/apply',
       'POST /api/loopx/api/actions/proposal-op-1/cancel',
     ]);
   } finally {
@@ -743,7 +846,7 @@ with tempfile.TemporaryDirectory() as td:
       }
     };
 
-    // 2c. Live 409 stale transition via CoreActionProposalCard -> switches to stale without Cancel, then Regenerate succeeds!
+    // 2c. Live 409 stale transition via CoreActionProposalCard -> transparently refreshes and applies in ONE click against real ChatHTTPServer!
     const willStale = await getCoreAction('tok', ready.ids.will_stale!);
     await act(async () => {
       renderer = create(createElement(CoreActionProposalCard, { proposal: willStale, token: 'tok', onChanged() {} }));
@@ -753,11 +856,11 @@ with tempfile.TemporaryDirectory() as td:
       renderer!.root.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
     });
-    await waitForCardAttr('data-stale', 'true');
-    assert.equal(renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' }).props['data-stale'], 'true');
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'cancel' }).length, 0);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'regenerate' }).length, 1);
-    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'dismiss' }).length, 1);
+    await waitForCardAttr('data-status', 'applied');
+    const resolvedCard = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(resolvedCard.props['data-status'], 'applied');
+    assert.equal(resolvedCard.props['data-stale'], 'false');
+    assert.notEqual(resolvedCard.props['data-proposal-id'], ready.ids.will_stale);
     await act(async () => renderer!.unmount());
 
     // 2d. failed: deriveCoreActionActions -> ['regenerate', 'defer', 'cancel'] (NO reject!)

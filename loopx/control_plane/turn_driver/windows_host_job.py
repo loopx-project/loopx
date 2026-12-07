@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import subprocess
 import time
 import uuid
 from ctypes import wintypes
@@ -109,6 +110,18 @@ class WindowsHostJob:
     def assign(self, process) -> None:
         # Popen retains the original process HANDLE, so PID reuse cannot redirect this assignment.
         _checked(_kernel.AssignProcessToJobObject(self.handle, int(process._handle)))
+
+    def transfer_lifetime_to(self, process: subprocess.Popen[bytes]) -> None:
+        """Let a shared daemon own its Job until it exits, independently of its launcher."""
+        import _winapi
+
+        # The daemon only keeps this non-inheritable handle alive. Its children
+        # are Job members and must never acquire their own lifetime handles.
+        _winapi.DuplicateHandle(
+            _winapi.GetCurrentProcess(), self.handle, int(process._handle), 0, False, 0,
+        )
+        _checked(_kernel.CloseHandle(self.handle))
+        self.handle = None
 
     def finish(self) -> None:
         if _active(self.handle):

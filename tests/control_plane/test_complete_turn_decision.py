@@ -499,6 +499,45 @@ def test_replan_reader_refuses_invalid_complete_contract_even_with_matching_file
         _turn_envelope_result("replan_view", payload=contract, source_hash=digest, stage="review")
 
 
+@pytest.mark.parametrize(("binding", "conflicting_plan", "shows_measurements"), [
+    ("heartbeat_receipt", False, True),
+    ("pending_action_selection", False, False),
+    ("heartbeat_receipt", True, False),
+])
+def test_staged_replan_keeps_measurements_for_the_receipt_bound_todo(binding, conflicting_plan, shows_measurements):
+    from tests.control_plane.test_replan_host_context_projection import _quota_payload
+
+    source = _quota_payload()
+    todo = "todo_measured_build"
+    other_todo = "todo_other_build"
+    source["selected_todo"] = {"todo_id": todo, "selection_binding": binding}
+    cli = source["interaction_contract"]["cli_channel"]
+    cli.pop("settlement_plan", None)
+    if conflicting_plan:
+        cli["settlement_plan"] = {"identity": {
+            "todo_id": other_todo, "goal_id": source["goal_id"], "agent_id": source["agent_identity"]["agent_id"],
+        }}
+    context = source["autonomous_replan_obligation"]["replan_context"]
+    evidence = [
+        {"evidence_ref": "proof:latest", "verification_result": {"value": 114}},
+        {"evidence_ref": "proof:passing", "verification_result": {"value": 95}},
+    ]
+    context["todo_meta_goals"] = [
+        {"meta_goal": {"todo_id": todo}, "evidence": evidence},
+        {"meta_goal": {"todo_id": other_todo}, "evidence": [
+            {"evidence_ref": "proof:other", "verification_result": {"value": 88}},
+        ]},
+    ]
+    contract = compose_turn_decision(source)
+
+    view = _turn_envelope_result("replan_view", payload=contract, source_hash=_source_digest(contract), stage="review")
+
+    selected, unrelated = view["todo_meta_goals"]
+    expected = evidence if shows_measurements else [{"evidence_ref": row["evidence_ref"]} for row in evidence]
+    assert selected["evidence"] == expected
+    assert unrelated["evidence"] == [{"evidence_ref": "proof:other"}]
+
+
 @pytest.mark.parametrize("successor", [False, True])
 def test_complete_replan_carries_original_turn_successor_binding_before_capture(successor):
     from tests.control_plane.test_replan_host_context_projection import _quota_payload
@@ -662,15 +701,19 @@ def test_real_turn_preview_reaches_complete_codex_input(tmp_path, monkeypatch, p
 
     executable = f._write_fake_codex(tmp_path)
     script = executable.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable)
-    script = script.replace("prompt = sys.stdin.read()", 'prompt = sys.stdin.read()\npathlib.Path("received.txt").write_text(prompt)')
+    script = script.replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("received.txt").write_text(prompt)\nturn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    )
     if first_attempt_fails:
         script = script.replace("marker = pathlib.Path(",
             'failed = pathlib.Path("failed-once")\n'
             'if not failed.exists():\n'
             '    failed.touch()\n'
-            '    print(json.dumps({"type":"thread.started","thread_id":"session-fixture-0001"}), flush=True)\n'
-            '    print("Selected model is at capacity. Please try a different model.", file=sys.stderr)\n'
-            '    raise SystemExit(9)\n'
+            '    _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "server overloaded", "codexErrorInfo": "serverOverloaded"}}}})\n'
+            '    for _ in sys.stdin:\n'
+            '        pass\n'
+            '    raise SystemExit(0)\n'
             'marker = pathlib.Path(')
     executable.write_text(script)
     run_args = f._base_argv(registry=registry, runtime=runtime, workspace=workspace,
@@ -787,20 +830,47 @@ def test_native_replan_complete_input_retains_verified_material_readers(tmp_path
     turn = _prior_turn if prior_todo_binding else "complete-replan-readers"
     executable = tmp_path / "replan-host"
     executable.write_text("#!" + sys.executable + '''
-import json, pathlib, shlex, subprocess, sys
-print(json.dumps({"type":"thread.started", "thread_id":"session-fixture-replan"}), flush=True)
-prompt = sys.stdin.read()
-root = pathlib.Path.cwd()
-(root / "received.txt").write_text(prompt)
-request = json.loads(prompt.split("Turn request:\\n", 1)[1])
-packet = request["detail_ref"]["replan_action_packet"]
-for stage in ("review", "writeback"):
-    read = subprocess.run(shlex.split(packet[stage]), text=True, capture_output=True, check=True)
-    (root / (stage + ".json")).write_text(read.stdout)
-output = pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1])
-output.write_text(json.dumps({"schema_version":"loopx_turn_result_v0", "turn_key":request["turn_key"],
-    "result_kind":"wait", "completed_phases":["host_execute","typed_result"],
-    "summary":"Original material readers verified; no task outcome claimed."}))
+import json, os, pathlib, shlex, subprocess, sys
+args = sys.argv[1:]
+if "--version" in args:
+    print("codex-cli 0.169.1", flush=True)
+    raise SystemExit(0)
+if "app-server" in args and "--help" in args:
+    print("Usage: codex app-server [OPTIONS]", flush=True)
+    raise SystemExit(0)
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + "\\n")
+    sys.stdout.flush()
+thread_id = "session-fixture-replan"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        _send({"id": req_id, "result": {"userAgent": "codex-cli/0.169.1"}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_id = params.get("threadId") or thread_id
+        _send({"id": req_id, "result": {"thread": {"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}})
+    elif method == "turn/start":
+        prompt = "".join(p.get("text", "") for p in (params.get("input") or []) if isinstance(p, dict))
+        _send({"id": req_id, "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        _send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "inProgress", "items": [], "error": None}}})
+        root = pathlib.Path.cwd()
+        (root / "received.txt").write_text(prompt)
+        request = json.loads(prompt.split("Turn request:\\n", 1)[1])
+        packet = request["detail_ref"]["replan_action_packet"]
+        for stage in ("review", "writeback"):
+            read = subprocess.run(shlex.split(packet[stage]), text=True, capture_output=True, check=True)
+            (root / (stage + ".json")).write_text(read.stdout)
+        result = {"schema_version":"loopx_turn_result_v0", "turn_key":request["turn_key"],
+            "result_kind":"wait", "completed_phases":["host_execute","typed_result"],
+            "summary":"Original material readers verified; no task outcome claimed."}
+        _send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": "turn-1", "item": {"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": json.dumps(result)}}})
+        _send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": "turn-1", "status": "completed", "items": [], "error": None}}})
+    elif req_id is not None:
+        _send({"id": req_id, "result": {}})
 ''')
     executable.chmod(0o700)
     code, result = _run_cli(registry, runtime, "turn", "run-once", "--goal-id", GOAL_ID,

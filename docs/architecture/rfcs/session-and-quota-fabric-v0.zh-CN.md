@@ -43,7 +43,7 @@
 | **二期** | P1 | Research、Explore 与轨迹深挖；交付审阅与定期汇报；Goal 级治理设置；Lark 三套通道收口。 |
 | **后续** | P2 | Benchmark 与 Frontstage 工具；C2 退役 4 个 Python `ThreadingHTTPServer`；C4 瘦身 Tauri Desktop。 |
 
-**V1 验收标准：** 仅开启 `apps/workbench` 即可完成日常 Goal 的建、看、批、改闭环。
+**V1 验收标准：** 仅开启 `apps/workbench` 即可完成日常 Goal 的建、看、批、改闭环。旧 `apps/presentation/dashboard` 向 `apps/workbench` 的逐模块六切片融合矩阵（`F1`–`F6`）、明确退役的三类历史包袱，以及五条数字员工端到端路径与六种人机交互场景跟踪见 [数字员工工作台、前端底座融合与飞书协作全景路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)（严格区分已合入基线如 [#9891](https://github.com/loopx-project/loopx/pull/9891)、[#9892](https://github.com/loopx-project/loopx/pull/9892)、[#9955](https://github.com/loopx-project/loopx/pull/9955)、[#10045](https://github.com/loopx-project/loopx/pull/10045)、[#10072](https://github.com/loopx-project/loopx/pull/10072) 与在审候选切片）。
 
 ---
 

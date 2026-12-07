@@ -495,8 +495,8 @@ class LarkGoalTopicRuntimeService:
         return True
 
     @staticmethod
-    def _consumer_lease_key(profile: str, config: Mapping[str, str]) -> str:
-        identity = config.get("bot_app_id") or profile
+    def _consumer_lease_key(profile: str, config: Mapping[str, object]) -> str:
+        identity = str(config.get("bot_app_id") or profile)
         return str(config.get("consumer_ref") or hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32])
 
     def _consumer_lease_dir(self) -> Path:
@@ -522,7 +522,7 @@ class LarkGoalTopicRuntimeService:
             except OSError:
                 pass
 
-    def _listener_configs(self, snapshot: PayloadView) -> tuple[dict[str, dict[str, str]], set[str]]:
+    def _listener_configs(self, snapshot: PayloadView) -> tuple[dict[str, dict[str, object]], set[str]]:
         from . import goal_topic_runtime as runtime
 
         profiles = runtime._active_profile_configs(snapshot)
@@ -537,7 +537,7 @@ class LarkGoalTopicRuntimeService:
         apps_by_cli: dict[str, dict[str, str] | None] = {}
         for profile in sorted(legacy):
             config = profiles[profile]
-            cli_bin = config["cli_bin"]
+            cli_bin = str(config["cli_bin"])
             if cli_bin not in apps_by_cli:
                 try:
                     raw_apps = inventory(cli_bin=cli_bin)
@@ -558,7 +558,7 @@ class LarkGoalTopicRuntimeService:
     @staticmethod
     def _listener_snapshot(
         snapshot: PayloadView,
-        profile_configs: Mapping[str, Mapping[str, str]],
+        profile_configs: Mapping[str, Mapping[str, object]],
     ) -> PayloadView:
         payload = snapshot.get("target_payload")
         if not isinstance(payload, Mapping):
@@ -583,7 +583,7 @@ class LarkGoalTopicRuntimeService:
         return {**snapshot, "target_payload": {**payload, "targets": resolved}}
 
     def _profile_worker_fingerprint(
-        self, snapshot: PayloadView, profile: str, profile_config: Mapping[str, str]
+        self, snapshot: PayloadView, profile: str, profile_config: Mapping[str, object]
     ) -> ProfileWorkerFingerprint:
         callback_chats = tuple(active_profile_chat_ids(snapshot, profile)) if self.action_service is not None else ()
         app_id = str(profile_config.get("bot_app_id") or "")
@@ -691,7 +691,7 @@ class LarkGoalTopicRuntimeService:
                             return op_callback(
                                 event, runtime_root=owner_root, action_store_root=owner_root / "chat" / "actions",
                                 profile_app_id=expected_app, profile=profile,
-                                cli_bin=profile_config.get("cli_bin") or "lark-cli",
+                                cli_bin=str(profile_config.get("cli_bin") or "lark-cli"),
                             )
                         if self.action_service is None:
                             raise ValueError("Lark manager review callbacks require Chat actions")

@@ -295,3 +295,70 @@ test("pr_merged and same-lane blocked advancement prerequisites do not become su
     ["todo_pr_wait"],
   );
 });
+
+test("unclaimed successor waiting on another peer's todo never parks an unrelated agent", () => {
+  const peerOpenPrereq = {todo_id: "todo_peer_c1", role: "agent", status: "open",
+    task_class: "advancement_task", claimed_by: "value-scout", text: "Peer owned C1"};
+  const unclaimedOnPeer = {todo_id: "todo_unclaimed_c4", role: "agent", status: "deferred",
+    task_class: "advancement_task", text: "Unclaimed C4 waiting on value-scout C1",
+    resume_when: "todo_done:todo_peer_c1"};
+  const claimedOnPeer = {todo_id: "todo_claimed_on_peer", role: "agent", status: "deferred",
+    task_class: "advancement_task", claimed_by: "agent-a", text: "Explicitly claimed waiter on C1",
+    resume_when: "todo_done:todo_peer_c1"};
+  const allTodos = [peerOpenPrereq, unclaimedOnPeer, claimedOnPeer];
+  const evaluated = new Map(
+    (evaluateTodoResumeConditions({
+      schema_version: "todo_resume_evaluation_request_v0",
+      items: [unclaimedOnPeer, claimedOnPeer],
+      source_items: allTodos,
+    }).conditions as JsonObject[]).map(row => [String(row.todo_id), row.condition as JsonObject]),
+  );
+  const toFact = (todo: JsonObject, index: number) => {
+    const cond = evaluated.get(String(todo.todo_id)) ?? null;
+    return fact(String(todo.todo_id), {
+      index, status: todo.status, claim: (todo.claimed_by as string | undefined) ?? null,
+      resume: (todo.resume_when as string | undefined) ?? null,
+      target_id: (cond?.target_todo_id as string | undefined) ?? null,
+      target_status: (cond?.target_status as string | undefined) ?? null,
+      target_class: (cond?.target_task_class as string | undefined) ?? "advancement_task",
+      payload: {...todo, index, resume_ready: false, ...(cond ? {resume_condition: cond} : {})},
+    });
+  };
+  const input = request({agent_id: "agent-a", item_limit: 10});
+  (input.sources as JsonObject).deferred_items = [toFact(unclaimedOnPeer, 1)];
+  assert.deepEqual(
+    (projectTodoResumePlanning(input).blocked_successor_items as JsonObject[]).map(row => row.todo_id),
+    [],
+    "unclaimed todo waiting on another peer must not park an unrelated agent",
+  );
+  (input.sources as JsonObject).deferred_items = [toFact(unclaimedOnPeer, 1), toFact(claimedOnPeer, 2)];
+  assert.deepEqual(
+    (projectTodoResumePlanning(input).blocked_successor_items as JsonObject[]).map(row => row.todo_id),
+    ["todo_claimed_on_peer"],
+    "an agent that explicitly claimed the dependent successor retains its wait",
+  );
+});
+
+test("deferredVisibility retains claimant-fair resume candidates across multi-agent goals", () => {
+  const readyRows = [
+    ...Array.from({length: 5}, (_, idx) => fact(`todo_ops_${idx}`, {
+      index: idx + 1, status: "deferred", claim: "operations", ready: true, ready_truthy: true,
+      payload: {todo_id: `todo_ops_${idx}`, text: `Ops ${idx}`, task_class: "advancement_task", status: "deferred", claimed_by: "operations", resume_ready: true},
+    })),
+    ...Array.from({length: 4}, (_, idx) => fact(`todo_scout_${idx}`, {
+      index: idx + 6, status: "deferred", claim: "value-scout", ready: true, ready_truthy: true,
+      payload: {todo_id: `todo_scout_${idx}`, text: `Scout ${idx}`, task_class: "advancement_task", status: "deferred", claimed_by: "value-scout", resume_ready: true},
+    })),
+    fact("todo_builder_ready", {
+      index: 10, status: "deferred", claim: "personal-bots-builder", ready: true, ready_truthy: true,
+      payload: {todo_id: "todo_builder_ready", text: "Builder ready", task_class: "advancement_task", status: "deferred", claimed_by: "personal-bots-builder", resume_ready: true},
+    }),
+  ];
+  const input = request({agent_id: "personal-bots-builder", item_limit: 8});
+  (input.sources as JsonObject).deferred_items = readyRows;
+  (input.sources as JsonObject).deferred_resume_candidates = readyRows;
+  const lanes = projectTodoResumePlanning(input).deferred_lanes as JsonObject;
+  assert.equal(lanes.current_agent_deferred_resume_count, 1);
+  const topIds = (lanes.deferred_resume_candidates as JsonObject[]).map(row => row.todo_id);
+  assert.ok(topIds.includes("todo_builder_ready"), `expected personal-bots-builder candidate in ${topIds}`);
+});

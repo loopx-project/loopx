@@ -13,8 +13,9 @@ const read = z.object({ok: z.literal(true), goal_id: z.string(), review: row,
   todo: z.record(z.string(), z.unknown()), document: z.object({title: z.string(), generated_at: z.string()}).passthrough(),
   generation_id: z.string(), artifacts: z.array(z.object({renderer_id: z.string(), content: z.string(), content_digest: z.string()}))});
 export type ReportReviewRead = z.infer<typeof read>;
-export async function fetchReportReviews(goalId: string, cursor?: string) {
+export async function fetchReportReviews(goalId: string, cursor?: string, search = "") {
   const query = new URLSearchParams({goal_id: goalId}); if (cursor) query.set("cursor", cursor);
+  if (search) query.set("query", search);
   return page.parse(await requestJson<unknown>(`/api/chat/report-reviews?${query}`));
 }
 export async function readReportReview(goalId: string, todoId: string) {

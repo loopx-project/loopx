@@ -7,6 +7,7 @@ import {createInterface} from "node:readline";
 import {resolveTestPython, testPythonCommand} from "../../scripts/test-python.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 
 // Presentation-only race fixture; the HTTP/process authority is tested in
 // tests/presentation/test_research_analysis_api.py. No model is dispatched here.
@@ -497,7 +498,7 @@ export const researchHistoryScenario = {
     await readRevisedFinding(browser);
     // The ordinary journey uses the real source verifier and HTTP owner, with
     // no intercepted analysis response and no analysis process or Goal writes.
-    const nativeOwner = await startHistoryOwner(resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/research-native-readback.json"));
+    const nativeOwner = await startHistoryOwner(legacyDashboardPath(repoRoot, "src/data/fixtures/research-native-readback.json"));
     const nativePage = await browser.newPage({viewport: {width: 1280, height: 900}});
     try {
       await nativePage.addInitScript(() => {
@@ -593,7 +594,7 @@ export const researchHistoryScenario = {
     // Saved synthesis crosses the actual qualification/process/HTTP boundary.
     // Its fixture is synthetic: these checks qualify reading and provenance,
     // not the scientific usefulness of a real model's interpretation.
-    const synthesisOwner = await startHistoryOwner(resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/research-synthesis-readback.json"));
+    const synthesisOwner = await startHistoryOwner(legacyDashboardPath(repoRoot, "src/data/fixtures/research-synthesis-readback.json"));
     const synthesisPage = await browser.newPage({viewport: {width: 1280, height: 900}, hasTouch: true});
     try {
       await synthesisPage.addInitScript(() => {if (!localStorage.getItem('loopx-pw-locale')) localStorage.setItem('loopx-pw-locale', 'zh-CN');});
@@ -892,12 +893,12 @@ export const researchHistoryScenario = {
       ]) {
         readonlyState = 'saved';
         await synthesisPage.evaluate(locale => localStorage.setItem('loopx-pw-locale', locale), locale);
-        await synthesisPage.goto(`${synthesisOwner.base}/chat/?${readonlyQuery}`, {waitUntil: 'networkidle'});
+        await synthesisPage.goto(`${synthesisOwner.base}/chat/?${readonlyQuery}`, {waitUntil: 'domcontentloaded'});
         await readonlyPanel.locator('.research-report-tabs').waitFor();
         assert.equal(await readonlyPanel.getByText(unavailableText, {exact: true}).count(), 0,
           'A readable saved report is not unavailable merely because this source cannot execute');
         readonlyState = 'empty';
-        await synthesisPage.reload({waitUntil: 'networkidle'});
+        await synthesisPage.reload({waitUntil: 'domcontentloaded'});
         await readonlyPanel.getByText(emptyText, {exact: true}).waitFor();
         assert.equal(await readonlyPanel.locator('.analysis-primary').count(), 0,
           'A read-only empty source offers reading recovery instead of a generation action');
@@ -909,24 +910,27 @@ export const researchHistoryScenario = {
       }
       await synthesisPage.evaluate(() => localStorage.setItem('loopx-pw-locale', 'zh-CN'));
       readonlyState = 'running';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
-      assert(await readonlyPanel.getByRole('button', {name: '取消分析', exact: true}).isDisabled(),
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
+      const cancelAnalysis = readonlyPanel.getByRole('button', {name: '取消分析', exact: true});
+      await cancelAnalysis.waitFor({state: 'attached'});
+      assert(await cancelAnalysis.isDisabled(),
         'A stored running receipt cannot enable cancellation on a read-only source');
       await readonlyPanel.evaluate(e => e.scrollIntoView({block: 'start', behavior: 'instant'}));
       await synthesisPage.screenshot({path: resolve(outputDir, 'readonly-analysis-running-phone.png'), animations: 'disabled'});
       readonlyState = 'failed';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
       await readonlyPanel.getByText('上次分析未完成；失败记录已保留。', {exact: true}).waitFor();
       assert.match(await readonlyPanel.getByLabel('本次分析用量').innerText(), /4\.0s.*10.*5/s);
       assert.equal(await readonlyPanel.getByRole('button', {name: '重试分析', exact: true}).count(), 0);
       await readonlyPanel.evaluate(e => e.scrollIntoView({block: 'start', behavior: 'instant'}));
       await synthesisPage.screenshot({path: resolve(outputDir, 'readonly-analysis-failed-phone.png'), animations: 'disabled'});
       readonlyState = 'changed';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
       await readonlyPanel.getByText('原始来源已变化；保留历史分析，重新核对后才能再次分析。', {exact: true}).waitFor();
       await readonlyPanel.locator('.research-report-tabs').waitFor();
       readonlyState = 'saved';
-      await synthesisPage.reload({waitUntil: 'networkidle'});
+      await synthesisPage.reload({waitUntil: 'domcontentloaded'});
+      await readonlyPanel.locator('.research-report-tabs').waitFor();
       readonlyState = 'read-error';
       await readonlyPanel.getByRole('button', {name: '刷新分析结果', exact: true}).click();
       await readonlyPanel.getByRole('alert').filter({hasText: '刷新失败，保留上次结果。'}).waitFor();
@@ -942,10 +946,10 @@ export const researchHistoryScenario = {
       await synthesisPage.close();
       await synthesisOwner.close();
     }
-    const capture = JSON.parse(await readFile(resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/edgebench-research-history.json")));
+    const capture = JSON.parse(await readFile(legacyDashboardPath(repoRoot, "src/data/fixtures/edgebench-research-history.json")));
     let owner = await startHistoryOwner([
       "edgebench-research-history.json", "edgebench-graph-checkpoint-history.json", "edgebench-ad-checkpoint-history.json",
-    ].map(name => resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures", name)));
+    ].map(name => legacyDashboardPath(repoRoot, "src/data/fixtures", name)));
     let collisionOwner, emptyOwner, temporary;
     let context;
     const pages = [];
@@ -1196,7 +1200,7 @@ export const researchHistoryScenario = {
       await page.setViewportSize({width:1512,height:982});
       const checkpoints=[];
       for(const [file,label] of [['edgebench-graph-checkpoint-history.json','graph'],['edgebench-ad-checkpoint-history.json','ad']]) {
-        const other=JSON.parse(await readFile(resolve(repoRoot,'apps/presentation/dashboard/src/data/fixtures',file)));
+        const other=JSON.parse(await readFile(legacyDashboardPath(repoRoot, 'src/data/fixtures', file)));
         const previousUrl = page.url();
         const previousSelection = selectedNodes();
         pages.length=0;
@@ -1288,7 +1292,7 @@ export const researchHistoryScenario = {
       await evidence.getByRole("button", {name: "下一页", exact: true}).click();
       await reader.waitFor();
       assert(findingReads.at(-1).cursor, "Recovered pagination still reaches later findings");
-      const graphCapture = JSON.parse(await readFile(resolve(repoRoot,'apps/presentation/dashboard/src/data/fixtures/edgebench-graph-checkpoint-history.json')));
+      const graphCapture = JSON.parse(await readFile(legacyDashboardPath(repoRoot, 'src/data/fixtures/edgebench-graph-checkpoint-history.json')));
       const readsBeforeSwitch = findingReads.length;
       await page.locator('.personal-goal-link',{hasText:graphCapture.display_name}).click();
       await saved.locator(":scope > summary").click();

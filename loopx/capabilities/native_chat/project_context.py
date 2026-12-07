@@ -216,15 +216,39 @@ class ChatProjectContexts:
                 "objective": objective + " " + conversation_answer_instruction(),
                 "title": Path(selected["context"]["workspace_path"]).name}
 
-    def open_bound(self, binding_id: str, source: dict[str, Any], *, executor: str, channel_id: str | None) -> dict[str, Any]:
+    def open_bound(
+        self, binding_id: str, source: dict[str, Any], *, executor: str, channel_id: str | None,
+        manager_executor_allocation: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.conversation_bindings is None:
             raise ValueError("bound conversation authority is unavailable")
         selected = self.conversation_bindings.resolve(binding_id=binding_id, **source)
-        if selected["binding"]["executor_endpoint_id"] != executor:
-            raise ValueError("executor does not match the conversation grant")
+        binding = selected["binding"]
+        if binding["executor_endpoint_id"] != executor:
+            alloc = manager_executor_allocation if isinstance(manager_executor_allocation, Mapping) else {}
+            eligible = alloc.get("eligible_endpoints")
+            flexible_primary_ok = (
+                binding.get("context_kind") == "steward"
+                and binding.get("audience", "owner") != "group"
+                and binding.get("executor_endpoint_id") in {"antigravity", "codex"}
+                and executor in {"antigravity", "codex"}
+                and alloc.get("schema_version") == "manager_executor_allocation_v0"
+                and alloc.get("selection_policy") == "flexible"
+                and alloc.get("allocation_reason") == "flexible_primary_available"
+                and alloc.get("executor_endpoint_source") == "flexible_pool"
+                and alloc.get("available") is True
+                and alloc.get("configured_endpoint") == executor
+                and alloc.get("executor_endpoint") == executor
+                and isinstance(alloc.get("configuration_revision"), str)
+                and bool(alloc.get("configuration_revision"))
+                and isinstance(eligible, list)
+                and set(eligible) == {"antigravity", "codex"}
+            )
+            if not flexible_primary_ok:
+                raise ValueError("executor does not match the conversation grant")
         if channel_id is not None and channel_id != selected["channel_id"]:
             raise ValueError("bound conversation channel mismatch")
-        steward = selected["binding"]["context_kind"] == "steward"
+        steward = binding["context_kind"] == "steward"
         session = {"goal_id": "loopx-manager" if steward else None, "channel_id": selected["channel_id"],
                    "project_context": None if steward else selected["context"],
                    "steward_context": selected["context"] if steward else None}

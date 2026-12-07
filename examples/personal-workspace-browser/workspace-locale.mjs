@@ -1,5 +1,10 @@
-import { verifyWorkspaceLocales } from "../../apps/presentation/dashboard/smoke/workspace-locale-browser-smoke.mjs";
-import { installApi, outputDir } from "./fixture.mjs";
+import { pathToFileURL } from "node:url";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
+import { installApi, outputDir, repoRoot } from "./fixture.mjs";
+
+const { verifyWorkspaceLocales } = await import(
+  pathToFileURL(legacyDashboardPath(repoRoot, "smoke/workspace-locale-browser-smoke.mjs")).href
+);
 
 export const workspaceLocaleScenario = {
   id: "workspace-locale",
