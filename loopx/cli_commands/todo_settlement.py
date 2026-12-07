@@ -26,7 +26,7 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
     attach_settlement_progress,
-    build_turn_scoped_cli_settlement_plan,
+    build_receipt_bound_cli_settlement_plan,
     read_heartbeat_settlement,
     settlement_result_payload,
     settlement_step_command,
@@ -263,13 +263,12 @@ def _completion_settlement_error(
 
 
 def _todo_settlement_plan(
-    identity: SettlementIdentity,
+    readback: QuotaSettlementReadback,
     *,
     args: argparse.Namespace,
     registry_path: Path,
     runtime_root: Path,
     goal_ref: dict[str, str] | None,
-    quota_spend_source: str = "heartbeat",
 ) -> dict[str, object]:
     """Render the native plan with the original route and supplied lease facts."""
     actor_args = ""
@@ -291,19 +290,9 @@ def _todo_settlement_plan(
         f"loopx --registry {shlex.quote(str(registry_path))}"
         f" --runtime-root {shlex.quote(str(runtime_root))}"
     )
-    plan = build_turn_scoped_cli_settlement_plan(
-        goal_id=identity.goal_id,
-        agent_id=identity.agent_id,
-        todo_id=identity.todo_id,
-        replan_obligation_id=identity.replan_obligation_id,
-        turn_instance_id=identity.turn_instance_id,
-        command_prefix=prefix,
-        scoped_cli_args="",
-        lifecycle_actor_args=actor_args,
-        writeback_path_args=path_args,
-        goal_ref=goal_ref,
-        quota_spend_source=quota_spend_source,
-        composed_settlement=True,
+    plan = build_receipt_bound_cli_settlement_plan(
+        readback, runtime_root=runtime_root, command_prefix=prefix,
+        lifecycle_actor_args=actor_args, writeback_path_args=path_args, goal_ref=goal_ref,
     ).as_dict()
 
     from ..capabilities.explore.turn_context import project_settlement_attachment
@@ -564,15 +553,12 @@ def reconcile_todo_complete_settlement(
         progress = settlement_readback.progress
         assert progress is not None
         if progress.get("next_step") == "durable_writeback":
-            identity = settlement_readback.identity.value
-            assert identity is not None
             plan = _todo_settlement_plan(
-                identity,
+                settlement_readback,
                 args=args,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 goal_ref=goal_ref,
-                quota_spend_source=progress["quota_spend_source"],
             )
             payload["settlement_plan"] = plan
             payload["next_cli_actions"] = [

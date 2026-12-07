@@ -88,7 +88,8 @@ jobs:
           extra=()
           if [[ "$FORCE_FULL" == true ]]; then extra+=(--force-full); fi
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
+            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --tested-merge "$CHECKOUT_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
           else
             python scripts/ci/review_gate.py classify --base "$CHECKOUT_SHA" --head "$CHECKOUT_SHA" --non-pr --plan impact-plan.json >> "$GITHUB_OUTPUT"
           fi
@@ -149,11 +150,20 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/presentation/dashboard/package-lock.json
+          cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
       - run: python scripts/chat_bundle.py build --install
       - run: python scripts/chat_bundle.py verify --source
       # Publish as soon as the bundle is built and verified so consumers start
@@ -190,23 +200,32 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -e '.[test]'
           echo "LOOPX_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/presentation/dashboard/package-lock.json
+          cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
       - name: Qualify the actual compiled UI
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         env:
           LOOPX_PERSONAL_WORKSPACE_SHARD: "${{ matrix.shard }}/3"
         run: |
           npm ci --ignore-scripts
           ./node_modules/.bin/playwright install --with-deps chromium
-          node ../../../examples/personal-workspace-browser/shard.test.mjs
+          node "${{ github.workspace }}/examples/personal-workspace-browser/shard.test.mjs"
           npm run smoke:personal-workspace-packaged:catalog
       - name: Qualify turn acceptance retry and the upgrade window
         if: matrix.shard == 1
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           npm run smoke:chat-turn-acceptance-retry
           npm run smoke:chat-upgrade
@@ -217,19 +236,19 @@ jobs:
           node smoke/todo-confirmation-browser-smoke.mjs
       - name: Qualify packaged team evidence and feedback recovery
         if: matrix.shard == 2
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: npm run smoke:personal-workspace-packaged:team
       - name: Qualify original-task revalidation with the real worker
         if: matrix.shard == 2
         env:
-          LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/apps/presentation/dashboard/node_modules/playwright
+          LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
           LOOPX_USAGE_PING: "0"
         run: |
           python -m pip install --disable-pip-version-check -e ".[test]"
-          node apps/presentation/dashboard/smoke/team-task-revalidation-smoke.mjs
+          node "${{ steps.legacy-dashboard.outputs.dir }}/smoke/team-task-revalidation-smoke.mjs"
       - name: Qualify packaged remote task inspection and recovery
         if: matrix.shard == 2
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: npm run smoke:remote-authority-inspection
       - name: Preserve synthetic remote task inspection views
         if: always() && matrix.shard == 2
@@ -252,7 +271,7 @@ jobs:
           retention-days: 7
       - name: Qualify the Goal workspace craft composition
         if: matrix.shard == 3
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: npm run smoke:personal-workspace-packaged:craft
       - name: Qualify packaged ZCode recovery against its persistent owner
         if: matrix.shard == 3
@@ -511,6 +530,16 @@ jobs:
           python -m pip install --disable-pip-version-check -e .
           echo "LOOPX_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up the qualified Node.js runtime
         uses: actions/setup-node@v6
         with:
@@ -518,12 +547,12 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
-            apps/presentation/dashboard/package-lock.json
+            ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
 
       - name: Install Dashboard and coverage dependencies
         run: |
           npm ci --ignore-scripts
-          npm ci --ignore-scripts --prefix apps/presentation/dashboard
+          npm ci --ignore-scripts --prefix "${{ steps.legacy-dashboard.outputs.dir }}"
 
       - name: Check the CSS custom-property classifier contract
         run: node scripts/check-css-custom-properties.test.mjs
@@ -534,6 +563,8 @@ jobs:
       # The coverage merger consumes the unit report from shard 1 only.
       - name: Check Dashboard startup ownership and measure unit coverage once
         if: matrix.shard == 1
+        env:
+          LOOPX_DASHBOARD_DIR: ${{ steps.legacy-dashboard.outputs.dir }}
         run: |
           node --test examples/personal-workspace-browser/server-startup.test.mjs
           npm run test:dashboard:coverage
@@ -542,13 +573,13 @@ jobs:
         env:
           LOOPX_PERSONAL_WORKSPACE_SHARD: "${{ matrix.shard }}/3"
           LOOPX_DASHBOARD_COVERAGE: "1"
-          LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/apps/presentation/dashboard/node_modules/playwright
+          LOOPX_PLAYWRIGHT_PACKAGE: ${{ github.workspace }}/${{ steps.legacy-dashboard.outputs.dir }}/node_modules/playwright
         run: |
           node --test examples/personal-workspace-browser/shard.test.mjs examples/personal-workspace-browser/goal-workspace-m2.test.mjs
-          cd apps/presentation/dashboard
+          cd "${{ steps.legacy-dashboard.outputs.dir }}"
           npx playwright install --with-deps chromium --only-shell
-          node ../../../examples/personal-workspace-browser-smoke.mjs
-          cp ../../../output/playwright/personal-workspace/acceptance-results.json ../../../coverage/dashboard/acceptance-results.json
+          node "${{ github.workspace }}/examples/personal-workspace-browser-smoke.mjs"
+          cp "${{ github.workspace }}/output/playwright/personal-workspace/acceptance-results.json" "${{ github.workspace }}/coverage/dashboard/acceptance-results.json"
 
       - name: Upload Dashboard coverage
         uses: actions/upload-artifact@v7
@@ -581,7 +612,7 @@ jobs:
         with:
           node-version: "24.21.0"
       - run: npm ci --ignore-scripts
-      - run: node --test scripts/ci/merge-dashboard-coverage.test.mjs
+      - run: node --test scripts/ci/merge-dashboard-coverage.test.mjs scripts/ci/run-dashboard-coverage.test.mjs
       - uses: actions/download-artifact@v7
         with:
           pattern: dashboard-coverage-*
@@ -1133,12 +1164,22 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Resolve legacy dashboard directory
+        id: legacy-dashboard
+        shell: bash
+        run: |
+          if [ -f deprecated/dashboard/package.json ]; then
+            echo "dir=deprecated/dashboard" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=apps/presentation/dashboard" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up the TypeScript Effect runtime
         uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/presentation/dashboard/package-lock.json
+          cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
 
       - name: Install test dependencies
         run: python -m pip install --disable-pip-version-check -e ".[test]"
@@ -1199,7 +1240,7 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/presentation/dashboard/package-lock.json
+          cache-dependency-path: ${{ steps.legacy-dashboard.outputs.dir }}/package-lock.json
 
       - name: Qualify TypeScript shard paths on native Windows
         run: python -m pytest -q tests/test_python_ci_workflow.py::test_typescript_shards_select_every_test_file_exactly_once
@@ -1366,18 +1407,20 @@ jobs:
           tests/control_plane_ts/task_lease_workspace.test.ts
 
       - name: Install the frontend dependencies for a source rebuild
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         run: npm ci --ignore-scripts
 
       - name: Rebuild the Chat bundle where only python.exe is usable
-        working-directory: apps/presentation/dashboard
+        working-directory: ${{ steps.legacy-dashboard.outputs.dir }}
         shell: pwsh
         run: |
           $shadow = Join-Path $env:RUNNER_TEMP "python-exe-only"
           New-Item -ItemType Directory -Force -Path $shadow | Out-Null
           # Supported Windows installs may expose python.exe alone, and a
           # python3.exe App Execution Alias stub is not runnable. The npm entry
-          # must resolve a real 3.11+ interpreter either way.
+          # must resolve a real 3.11+ interpreter either way (depth-agnostic
+          # deprecated/dashboard invocation relies on companion PR #10307's
+          # repo-root-anchor.mjs entry in package.json).
           Set-Content -Path (Join-Path $shadow "python3.exe") `
             -Value "unusable python3 stand-in" -Encoding ascii
           $env:PATH = "$shadow;$env:PATH"

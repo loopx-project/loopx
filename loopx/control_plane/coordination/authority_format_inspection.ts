@@ -1,6 +1,6 @@
 /** Content-based administrative recognition.
  *  */
-import {lstat, open} from "node:fs/promises";
+import {lstat, open, type FileHandle} from "node:fs/promises";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
 import type {JsonObject} from "../effect_program.ts";
@@ -42,11 +42,12 @@ function store(provider: "file" | "sqlite", format: string, goal: unknown, ident
     migration_route: old ? "physical_upgrade" : "logical_archive"};
 }
 
-async function readRegularFileBytes(
+async function withRegularFile<T>(
   filePath: string,
   label: string,
+  consume: (handle: FileHandle) => Promise<T>,
   expectedId?: VerifiedFileId,
-): Promise<Buffer> {
+): Promise<T> {
   const preStat = await lstat(filePath, {bigint: true});
   if (preStat.isSymbolicLink()) {
     throw new SqliteHardeningError(`${label} must not be a symbolic link`, "symlink", "ELOOP");
@@ -69,10 +70,22 @@ async function readRegularFileBytes(
         "ETARGETCHANGED",
       );
     }
-    return await handle.readFile();
+    return await consume(handle);
   } finally {
     await handle.close();
   }
+}
+
+function readRegularText(path: string, label: string, expectedId?: VerifiedFileId): Promise<string> {
+  return withRegularFile(path, label, handle => handle.readFile("utf8"), expectedId);
+}
+
+export function backupSourceSha256(path: string): Promise<string> {
+  return withRegularFile(path, "Backup source", async handle => {
+    const hash = createHash("sha256");
+    for await (const chunk of handle.createReadStream({autoClose: false})) hash.update(chunk);
+    return hash.digest("hex");
+  });
 }
 
 export async function inspectAuthorityFormat(path: string): Promise<AuthorityFormatInspection> {
@@ -83,19 +96,19 @@ export async function inspectAuthorityFormat(path: string): Promise<AuthorityFor
   }
   if (entryStat.isDirectory()) {
     const manifest: unknown = JSON.parse(
-      (await readRegularFileBytes(join(resolvedPath, "manifest.json"), "Backup manifest")).toString("utf8"),
+      await readRegularText(join(resolvedPath, "manifest.json"), "Backup manifest"),
     );
     if (!isAuthorityJsonObject(manifest) || manifest.schema_version !== "loopx_authority_format_upgrade_v0" ||
       (manifest.provider !== "file" && manifest.provider !== "sqlite")) throw new Error("Not a recognized format backup package");
     const goal = requireAuthorityStoreId(manifest.goal_id, "backup goal id");
     const source = manifest.provider === "file" ? join(resolvedPath, "source.json") : sqliteAuthorityPath(resolvedPath, goal);
-    const digest = createHash("sha256").update(await readRegularFileBytes(source, "Backup source")).digest("hex");
+    const digest = await backupSourceSha256(source);
     if (digest !== manifest.source_sha256) throw new Error("Backup content digest mismatch");
     const detected = await inspectAuthorityFormat(source);
     if (detected.artifact_kind !== "authority_store" || detected.provider !== manifest.provider ||
       detected.goal_id !== goal || detected.store_identity !== manifest.store_identity) throw new Error("Backup lineage mismatch");
     if (manifest.provider === "file" &&
-        (await readRegularFileBytes(join(resolvedPath, "store-identity"), "Backup store identity")).toString("utf8") !==
+        await readRegularText(join(resolvedPath, "store-identity"), "Backup store identity") !==
           manifest.store_identity) {
       throw new Error("Backup store identity mismatch");
     }
@@ -159,7 +172,7 @@ export async function inspectAuthorityFormat(path: string): Promise<AuthorityFor
     return {artifact_kind: "logical_archive", status: "recognized", ...await verifyAuthorityArchive(resolvedPath),
       verification: "archive_verified", migration_route: "isolated_provider_restore"};
   }
-  const text = (await readRegularFileBytes(resolvedPath, "Authority artifact", fdId)).toString("utf8");
+  const text = await readRegularText(resolvedPath, "Authority artifact", fdId);
   let value: unknown;
   try { value = JSON.parse(text); }
   catch { return {artifact_kind: "unknown", status: "unsupported", reason: "Not a supported authority JSON, SQLite store or logical archive"}; }
