@@ -65,7 +65,7 @@ test('the shared OAR host gets Core storage and system paths without Workbench o
 });
 
 test('a registered Workbench service supplies its Node to agent tools after relaunch', { skip: process.platform === 'win32' }, t => {
-  const state = mkdtempSync(join(tmpdir(), 'wb-node-'));
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'wb-node-')));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const app = workbenchBuild(state);
   const daemonDir = join(app, 'packages/daemon');

@@ -111,9 +111,11 @@ test('agent shell commands honor the selected Node with no host node on PATH', {
   assert.match((await run('loopx-context', ' \t')).stdout, /loopx-context agents/);
   await assert.rejects(run('loopx-context', join(dir, 'absent node')), { code: 127 });
   await assert.rejects(run('loopx-context', './absent node'), { code: 127 });
+  await assert.rejects(run('loopx-context', 'absent bare node'), { code: 127 });
   const nonExec = join(dir, 'non exec node');
   writeFileSync(nonExec, '#!/bin/sh\necho should-not-run\n', { mode: 0o644 });
   await assert.rejects(run('loopx-context', nonExec), { code: 126 });
+  await assert.rejects(run('loopx-context', 'non exec node'), { code: 126 });
   for (const name of ['node\rname', 'node\nname', '-option']) {
     symlinkSync(process.execPath, join(dir, name));
     await assert.rejects(run('loopx-context', name), { code: 127 });
