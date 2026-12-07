@@ -361,13 +361,37 @@ def active_task_lease_matches_prepared_receipt(
     allow_same_generation_lease_renewal: bool = True,
 ) -> bool:
     """Check that the admitted generation still grants live execution."""
+    return matching_active_task_lease_preparation(
+        runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+        agent_id=agent_id, prepared_lease=prepared_lease,
+        allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+    ) is not None
+
+
+def matching_active_task_lease_preparation(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    prepared_lease: Mapping[str, Any] | None,
+    allow_same_generation_lease_renewal: bool = True,
+) -> dict[str, Any] | None:
+    """Recover the original execution preparation from its current lease generation."""
     snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id) if prepared_lease else None
     if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
-        return False
+        return None
     current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
-    return prepared_task_lease_proof(
-        current, prepared_lease, allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
-    ) is not None
+    return (
+        current
+        if prepared_task_lease_proof(
+            current,
+            prepared_lease,
+            allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+        )
+        is not None
+        else None
+    )
 
 
 def prepared_task_lease_proof(

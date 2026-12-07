@@ -953,16 +953,26 @@ def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_un
     tmp_path, monkeypatch, decision,
 ):
     import errno
-    from loopx.cli_commands import quota_capture
+    from loopx.control_plane.turn_driver import decision_capture
 
-    def unavailable(*args, **kwargs):
-        raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
+    decision.update(should_run=True, normal_delivery_allowed=True, effective_action="normal_run")
+    decision["interaction_contract"]["agent_channel"]["delivery_allowed"] = True
+    write_capture = decision_capture.write_decision_capture
+    cursor_write_attempted = False
 
-    monkeypatch.setattr(quota_capture, "write_context_read_reference", unavailable)
+    def write_with_unavailable_cursor(path, payload, **kwargs):
+        nonlocal cursor_write_attempted
+        if payload.get("schema_version") == "context_capture_read_reference_v1" and "selection" in payload:
+            cursor_write_attempted = True
+            raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
+        return write_capture(path, payload, **kwargs)
+
+    monkeypatch.setattr(decision_capture, "write_decision_capture", write_with_unavailable_cursor)
     for include_vision_detail in (False, True):
         sub = tmp_path / f"vision-{include_vision_detail}"
         sub.mkdir(mode=0o700)
         view = native_context_capture_view(decision, sub, include_vision_detail=include_vision_detail)
+        assert cursor_write_attempted
         assert "first_read_reference" not in view
         assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
         if include_vision_detail:
@@ -1635,12 +1645,20 @@ def test_initial_read_preserves_unfinished_requests_and_incomplete_observation(t
         assert detail["ok"] and "FULL-REQUEST-DETAIL-ON-DEMAND" in detail["content"]
 
 
-@pytest.mark.parametrize("route", ["bounded", "incomplete", "replan_bounded"])
+@pytest.mark.parametrize("route", [
+    "matching", "bounded", "different", "missing", "incomplete", "omitted", "unknown",
+    "bad_counts", "small", "held", "missing_instruction", "selection",
+    "selection_unavailable_route", "selection_spend_allowed", "selection_different_read",
+    "replan", "replan_bounded", "replan_missing_read", "replan_different_read", "replan_no_attempt", "replan_settlement",
+    "deferred", "deferred_unbound", "deferred_bad_pointer", "deferred_missing_read",
+])
 def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp_path, decision, route):
     command = "loopx manager-inbox read --goal-id fixture --agent-id author"
     read = {"source": "turn_start_capability_hook", "kind": "operator_inbox",
         "capability_id": "manager-context", "hook_id": "manager.context_inbox",
         "ordering": "before_work", "command": command}
+    prefix = "/interaction_contract/agent_channel/work_context/sources/3/content"
+    agenda_path = prefix + "/unfinished_delegations"
     purpose = "保留原反馈与验收材料。" * (4 if route == "small" else 48)
     bounded = route in {"bounded", "missing_instruction", "replan_bounded"}
     agenda = {"count_unit": "request", "incoming_count": 3 if bounded or route == "bad_counts" else 2,
@@ -1653,6 +1671,9 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
         agenda["future_gate"] = "Check the retained restriction."
     if route == "missing_instruction":
         del agenda["instruction"]
+    if route.startswith("deferred_"):
+        del agenda["items"]
+        agenda["supporting_material_pointer"] = agenda_path + ("/other" if route == "deferred_bad_pointer" else "")
     decision.update(should_run=True, normal_delivery_allowed=True, effective_action="normal_run")
     channel = decision["interaction_contract"]["agent_channel"]
     selecting = route.startswith("selection")
@@ -1677,17 +1698,26 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
     channel["work_context"]["sources"].append({**read, "content": {
         "ok": True, "read_complete": False, "unfinished_delegations": agenda,
     }})
-    if route not in {"missing", "replan_missing_read"}:
+    if route not in {"missing", "replan_missing_read", "deferred_missing_read"}:
         required = ({**read, "command": command + " --agent-id other"}
                     if route in {"different", "selection_different_read", "replan_different_read"} else read)
         channel["required_reads"].append(required)
 
-    view = native_context_capture_view(decision, tmp_path)
+    if route == "deferred":
+        capture_directory = tmp_path / "capture"
+        capture_directory.mkdir(mode=0o700)
+        prepared = codex_context.prepare_codex_context(
+            decision, directory=None, capture_directory=capture_directory,
+            goal_id="fixture", agent_id="author", surface="quota_packet",
+            capture_id="manager-agenda", progressive_enabled=True,
+        )
+        view = native_context_capture_view(prepared.delivery, capture_directory)
+    else:
+        view = native_context_capture_view(decision, tmp_path)
     _, values = read_selection(view["first_read_command"])
-    prefix = "/interaction_contract/agent_channel/work_context/sources/3/content"
+    recovery = view["recovery"]
     assert values[prefix + "/read_complete"] is False
-    agenda_path = prefix + "/unfinished_delegations"
-    if route in {"matching", "bounded", "selection", "replan", "replan_bounded"}:
+    if route in {"matching", "bounded", "selection", "replan", "replan_bounded", "deferred"}:
         assert agenda_path not in values and agenda_path + "/items" not in values
         for field in ("incoming_count", "outgoing_count", "scan_complete"):
             assert values[f"{agenda_path}/{field}"] == agenda[field]
@@ -1696,14 +1726,18 @@ def test_initial_read_leaves_large_agenda_rows_to_the_matching_required_read(tmp
             assert values[agenda_path + "/instruction"] == agenda["instruction"]
         else:
             assert agenda_path + "/instruction" not in values
+        if route == "deferred":
+            index = "/context_details/unread_context_index"
+            assert values[index + "/read_before_dependent_work"] is True
+            recovery = values[index + "/source"]
         assert read in values["/interaction_contract/agent_channel/required_reads"]
         if route.startswith("replan"):
             assert values["/replan_action_packet/review"] == decision["replan_action_packet"]["review"]
             assert values["/interaction_contract/agent_channel/delivery_allowed"] is False
     else:
         assert values[agenda_path] == agenda
-    detail = read_context_capture(Namespace(capture_file=view["recovery"]["path"],
-        capture_sha256=view["recovery"]["sha256"], format="json", select=[agenda_path],
+    detail = read_context_capture(Namespace(capture_file=recovery["path"],
+        capture_sha256=recovery["sha256"], format="json", select=[agenda_path],
         offset=0, page_bytes=64000, max_page_output_bytes=64000))
     assert detail["ok"] and detail["eof"]
     assert json.loads(detail["content"])["selections"][0]["value"] == agenda

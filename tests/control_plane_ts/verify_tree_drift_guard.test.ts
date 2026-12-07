@@ -71,6 +71,14 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
     "skipped_unmounted_public_contributor",
   );
   assert.equal(report.externalPackBindings[0]?.pack_id, "loopx-core-deep");
+  assert.equal(report.externalPackBindings[0]?.pinned_revision, undefined);
+  assert.equal(report.externalPackBindings[0]?.manifest_sha256, undefined);
+  assert.deepEqual(
+    (LOOPX_VERIFY_TREE_PACK.relatedOpenPrWatches ?? [])
+      .map((w) => w.prNumber)
+      .sort((a, b) => a - b),
+    [10247, 10249, 10259],
+  );
 });
 
 test("pending PR reservation auto-promotes cleanly on merge without false-positive failure", () => {
@@ -319,6 +327,14 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
   const reservedPath = "tests/verify_tree/test_reserved_open_pr_suite.py";
   const packWithReservation: DomainVerifyTreePack = {
     ...LOOPX_VERIFY_TREE_PACK,
+    relatedOpenPrWatches: [
+      {
+        prNumber: 10997,
+        title: "Synthetic watched invariant PR",
+        targetNodeIds: ["J02", "B01", "SYS-5"],
+        rationale: "Synthetic watch entry for radar classification test.",
+      },
+    ],
     journeys: LOOPX_VERIFY_TREE_PACK.journeys.map((journey) =>
       journey.id === "J09"
         ? {
@@ -354,8 +370,8 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
           files: [reservedPath],
         },
         {
-          number: 10261,
-          title: "Sync history-working-set delivery status on main",
+          number: 10997,
+          title: "Synthetic watched invariant PR",
           files: ["docs/architecture/rfcs/loopx-overall-roadmap-v0.md"],
         },
         {
@@ -368,11 +384,68 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
     assert.equal(report.ok, false);
     const byPr = new Map(report.openPrRadar.map((r) => [r.prNumber, r]));
     assert.equal(byPr.get(10998)?.classification, "mapped_reservation");
-    assert.equal(byPr.get(10261)?.classification, "mapped_watch");
+    assert.equal(byPr.get(10997)?.classification, "mapped_watch");
     assert.equal(byPr.get(99999)?.classification, "unmapped_drift_risk");
     assert.ok(
       report.findings.some((f) => f.code === "UNMAPPED_OPEN_PR_VERIFY_TREE"),
     );
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+  }
+});
+
+test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#10247, #10249, #10259) and omits closed snapshots", () => {
+  const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  try {
+    const report = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      env: {},
+      failOnUnmappedOpenPrs: true,
+      openPullRequests: [
+        {
+          number: 10247,
+          title: "Quota claim_required Turn settlement after completion",
+          files: ["loopx/control_plane/turn_driver/settlement.ts"],
+        },
+        {
+          number: 10249,
+          title: "Host resource-headroom probe and recovery capture pruning",
+          files: ["loopx/control_plane/host/headroom.ts"],
+        },
+        {
+          number: 10259,
+          title: "Coordination registered-agent closeout on goal-wide User action under hard_lease",
+          files: ["loopx/control_plane/coordination/todo_lifecycle_decision.ts"],
+        },
+        {
+          number: 10261,
+          title: "Merged/closed historical watch should not appear in radar",
+          files: ["docs/architecture/rfcs/loopx-overall-roadmap-v0.md"],
+        },
+        {
+          number: 10270,
+          title: "Merged/closed historical DSH watch should not appear in radar",
+          files: ["loopx/control_plane/context_delivery.ts"],
+        },
+        {
+          number: 9548,
+          title: "Closed historical pagination watch should not appear in radar",
+          files: ["regression/StewardPrSignalPagination.lean"],
+        },
+      ],
+    });
+    assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
+    const byPr = new Map(report.openPrRadar.map((r) => [r.prNumber, r]));
+    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), [10247, 10249, 10259]);
+    assert.equal(byPr.get(10247)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10247)?.mappedTargetIds, ["J04", "SYS-3", "SYS-4"]);
+    assert.equal(byPr.get(10249)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10249)?.mappedTargetIds, ["B01", "B02", "SYS-8"]);
+    assert.equal(byPr.get(10259)?.classification, "mapped_watch");
+    assert.deepEqual(byPr.get(10259)?.mappedTargetIds, ["J03", "J09", "SYS-1", "SYS-2"]);
+    assert.equal(byPr.has(10261), false);
+    assert.equal(byPr.has(10270), false);
+    assert.equal(byPr.has(9548), false);
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
   }
@@ -434,9 +507,35 @@ test("shared missing leaf with active and pending lifecycles fails in both trave
   }
 });
 
-test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fails closed on mismatch", () => {
+test("externalPackBindings supports unmounted, mounted+unpinned (valid & corrupt), and mounted+pinned (match & mismatch)", () => {
   const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
   const extDir = mkdtempSync(path.join(os.tmpdir(), "verify-tree-ext-pack-"));
+  const emptySuitesDir = mkdtempSync(
+    path.join(os.tmpdir(), "verify-tree-ext-empty-suites-"),
+  );
+  const missingSuiteDir = mkdtempSync(
+    path.join(os.tmpdir(), "verify-tree-ext-missing-suite-"),
+  );
+  const initExtGit = (dir: string): string => {
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@example.com"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "CI"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init private pack"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf-8",
+    }).trim();
+  };
   try {
     const suiteRel = "suites/test_private_l2_suite.py";
     const packDir = path.join(extDir, "packs/loopx-core-deep");
@@ -464,27 +563,121 @@ test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fa
     const manifestPath = path.join(packDir, "manifest.json");
     writeFileSync(manifestPath, manifestContent, "utf-8");
     const manifestSha = createHash("sha256").update(manifestContent).digest("hex");
+    const headRev = initExtGit(extDir);
 
-    execFileSync("git", ["init"], { cwd: extDir, stdio: "ignore" });
-    execFileSync("git", ["config", "user.email", "ci@example.com"], {
-      cwd: extDir,
-      stdio: "ignore",
-    });
-    execFileSync("git", ["config", "user.name", "CI"], {
-      cwd: extDir,
-      stdio: "ignore",
-    });
-    execFileSync("git", ["add", "."], { cwd: extDir, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "init private pack"], {
-      cwd: extDir,
-      stdio: "ignore",
-    });
-    const headRev = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: extDir,
-      encoding: "utf-8",
-    }).trim();
+    const unpinnedPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
 
-    const boundPack: DomainVerifyTreePack = {
+    // 1. Unmounted public contributor
+    const unmounted = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: "" },
+    });
+    assert.equal(unmounted.ok, true, JSON.stringify(unmounted.findings));
+    assert.equal(
+      unmounted.externalPackBindings[0]?.status,
+      "skipped_unmounted_public_contributor",
+    );
+    assert.equal(unmounted.externalPackBindings[0]?.pinned_revision, undefined);
+    assert.equal(unmounted.externalPackBindings[0]?.manifest_sha256, undefined);
+
+    // 2. Mounted + unpinned (valid checkout, manifest, and suites)
+    const mountedUnpinnedPass = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: extDir },
+    });
+    assert.equal(
+      mountedUnpinnedPass.ok,
+      true,
+      JSON.stringify(mountedUnpinnedPass.findings),
+    );
+    assert.equal(mountedUnpinnedPass.externalPackBindings[0]?.status, "passed");
+    assert.equal(
+      mountedUnpinnedPass.externalPackBindings[0]?.pinned_revision,
+      undefined,
+    );
+    assert.equal(
+      mountedUnpinnedPass.externalPackBindings[0]?.manifest_sha256,
+      undefined,
+    );
+    assert.equal(
+      mountedUnpinnedPass.externalPackBindings[0]?.actual_revision,
+      headRev,
+    );
+    assert.equal(
+      mountedUnpinnedPass.externalPackBindings[0]?.actual_manifest_sha256,
+      manifestSha,
+    );
+    assert.equal(mountedUnpinnedPass.externalPackBindings[0]?.suite_count, 1);
+
+    // 2b. Mounted + unpinned (empty suites fails closed)
+    const emptyPackDir = path.join(emptySuitesDir, "packs/loopx-core-deep");
+    mkdirSync(emptyPackDir, { recursive: true });
+    writeFileSync(
+      path.join(emptyPackDir, "manifest.json"),
+      JSON.stringify({
+        schema_version: "domain_verify_tree_pack_manifest_v1",
+        pack_id: "loopx-core-deep",
+        tier: "L2_private_deep",
+        suites: [],
+      }),
+      "utf-8",
+    );
+    initExtGit(emptySuitesDir);
+    const emptySuitesFail = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: emptySuitesDir },
+    });
+    assert.equal(emptySuitesFail.ok, false);
+    assert.equal(emptySuitesFail.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      emptySuitesFail.findings.some(
+        (f) => f.code === "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      ),
+    );
+
+    // 2c. Mounted + unpinned (missing declared suite fails closed)
+    const missingPackDir = path.join(missingSuiteDir, "packs/loopx-core-deep");
+    mkdirSync(missingPackDir, { recursive: true });
+    writeFileSync(
+      path.join(missingPackDir, "manifest.json"),
+      JSON.stringify({
+        schema_version: "domain_verify_tree_pack_manifest_v1",
+        pack_id: "loopx-core-deep",
+        tier: "L2_private_deep",
+        suites: [{ id: "missing", path: "suites/missing.py" }],
+      }),
+      "utf-8",
+    );
+    initExtGit(missingSuiteDir);
+    const missingSuiteFail = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: missingSuiteDir },
+    });
+    assert.equal(missingSuiteFail.ok, false);
+    assert.equal(missingSuiteFail.externalPackBindings[0]?.status, "failed");
+    assert.ok(
+      missingSuiteFail.findings.some(
+        (f) => f.code === "EXTERNAL_PACK_MANIFEST_MISMATCH",
+      ),
+    );
+
+    // 3. Mounted + explicitly pinned (matching revision & manifest SHA-256)
+    const pinnedPack: DomainVerifyTreePack = {
       ...LOOPX_VERIFY_TREE_PACK,
       externalPackBindings: [
         {
@@ -498,36 +691,30 @@ test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fa
         },
       ],
     };
-
-    const unmounted = evaluateVerifyTreeDrift({
-      repoRoot: tempRepo,
-      pack: boundPack,
-      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: "" },
-    });
-    assert.equal(unmounted.ok, true, JSON.stringify(unmounted.findings));
-    assert.equal(
-      unmounted.externalPackBindings[0]?.status,
-      "skipped_unmounted_public_contributor",
-    );
-
     const mountedPass = evaluateVerifyTreeDrift({
       repoRoot: tempRepo,
-      pack: boundPack,
+      pack: pinnedPack,
       env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: extDir },
     });
     assert.equal(mountedPass.ok, true, JSON.stringify(mountedPass.findings));
     assert.equal(mountedPass.externalPackBindings[0]?.status, "passed");
+    assert.equal(mountedPass.externalPackBindings[0]?.pinned_revision, headRev);
+    assert.equal(
+      mountedPass.externalPackBindings[0]?.manifest_sha256,
+      manifestSha,
+    );
     assert.equal(mountedPass.externalPackBindings[0]?.actual_revision, headRev);
     assert.equal(
       mountedPass.externalPackBindings[0]?.actual_manifest_sha256,
       manifestSha,
     );
 
+    // 4. Mounted + explicitly pinned (mismatched revision / SHA-256 fails closed)
     const badRevPack: DomainVerifyTreePack = {
-      ...boundPack,
+      ...pinnedPack,
       externalPackBindings: [
         {
-          ...boundPack.externalPackBindings![0]!,
+          ...pinnedPack.externalPackBindings![0]!,
           pinned_revision: "0000000000000000000000000000000000000000",
         },
       ],
@@ -544,10 +731,10 @@ test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fa
     );
 
     const badHashPack: DomainVerifyTreePack = {
-      ...boundPack,
+      ...pinnedPack,
       externalPackBindings: [
         {
-          ...boundPack.externalPackBindings![0]!,
+          ...pinnedPack.externalPackBindings![0]!,
           manifest_sha256: "f".repeat(64),
         },
       ],
@@ -565,6 +752,8 @@ test("externalPackBindings verifies mounted git HEAD and manifest SHA-256 and fa
   } finally {
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(extDir, { recursive: true, force: true });
+    rmSync(emptySuitesDir, { recursive: true, force: true });
+    rmSync(missingSuiteDir, { recursive: true, force: true });
   }
 });
 
@@ -792,5 +981,158 @@ test("externalPackBindings returns structured EXTERNAL_PACK_MOUNT_ERROR when man
     rmSync(dirManifestMount, { recursive: true, force: true });
     rmSync(badJsonMount, { recursive: true, force: true });
     rmSync(dirSuiteMount, { recursive: true, force: true });
+  }
+});
+
+test("externalPackBindings treats suite.sha256: null as omitted (pinned & unpinned) and fails closed on invalid non-null sha256", () => {
+  const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
+  const createdDirs: string[] = [];
+
+  const createPackMount = (suiteShaValue: unknown): {
+    dir: string;
+    headRev: string;
+    manifestSha: string;
+    suiteSha: string;
+  } => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "verify-tree-ext-sha-"));
+    createdDirs.push(dir);
+    const suiteRel = "suites/test_private_l2_suite.py";
+    const packDir = path.join(dir, "packs/loopx-core-deep");
+    mkdirSync(path.join(packDir, "suites"), { recursive: true });
+    const suiteContent = "# private L2 suite\n";
+    writeFileSync(path.join(packDir, suiteRel), suiteContent, "utf-8");
+    const suiteSha = createHash("sha256").update(suiteContent).digest("hex");
+
+    const manifestContent = JSON.stringify(
+      {
+        schema_version: "domain_verify_tree_pack_manifest_v1",
+        pack_id: "loopx-core-deep",
+        tier: "L2_private_deep",
+        suites: [
+          {
+            id: "private_l2_suite",
+            path: suiteRel,
+            sha256: suiteShaValue,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    writeFileSync(path.join(packDir, "manifest.json"), manifestContent, "utf-8");
+    const manifestSha = createHash("sha256")
+      .update(manifestContent)
+      .digest("hex");
+
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@example.com"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "CI"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init sha test fixture"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    const headRev = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf-8",
+    }).trim();
+    return { dir, headRev, manifestSha, suiteSha };
+  };
+
+  try {
+    // 1. suite.sha256: null passes for both unpinned and pinned manifests.
+    const nullFixture = createPackMount(null);
+    const unpinnedNullPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const unpinnedNullReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: unpinnedNullPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: nullFixture.dir },
+    });
+    assert.equal(
+      unpinnedNullReport.ok,
+      true,
+      JSON.stringify(unpinnedNullReport.findings),
+    );
+    assert.equal(unpinnedNullReport.externalPackBindings[0]?.status, "passed");
+    assert.equal(unpinnedNullReport.externalPackBindings[0]?.suite_count, 1);
+
+    const pinnedNullPack: DomainVerifyTreePack = {
+      ...LOOPX_VERIFY_TREE_PACK,
+      externalPackBindings: [
+        {
+          pack_id: "loopx-core-deep",
+          repository: "loopx-project/loopx-verify-trees",
+          pinned_revision: nullFixture.headRev,
+          manifest_sha256: nullFixture.manifestSha,
+          tier: "L2_private_deep",
+          mount_env_var: "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+          manifest_path: "packs/loopx-core-deep/manifest.json",
+        },
+      ],
+    };
+    const pinnedNullReport = evaluateVerifyTreeDrift({
+      repoRoot: tempRepo,
+      pack: pinnedNullPack,
+      env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: nullFixture.dir },
+    });
+    assert.equal(
+      pinnedNullReport.ok,
+      true,
+      JSON.stringify(pinnedNullReport.findings),
+    );
+    assert.equal(pinnedNullReport.externalPackBindings[0]?.status, "passed");
+    assert.equal(pinnedNullReport.externalPackBindings[0]?.suite_count, 1);
+
+    // 2. Invalid non-null suite.sha256 values (including uppercase hex & wrong hash) fail closed.
+    const invalidValues: readonly { label: string; value: unknown }[] = [
+      { label: "empty-string", value: "" },
+      { label: "number", value: 123 },
+      { label: "object", value: {} },
+      { label: "non-hex", value: "not-hex" },
+      { label: "uppercase-hex", value: nullFixture.suiteSha.toUpperCase() },
+      { label: "wrong-hash", value: "0".repeat(64) },
+    ];
+    for (const item of invalidValues) {
+      const badFixture = createPackMount(item.value);
+      const badReport = evaluateVerifyTreeDrift({
+        repoRoot: tempRepo,
+        pack: unpinnedNullPack,
+        env: { LOOPX_PRIVATE_VERIFY_TREES_DIR: badFixture.dir },
+      });
+      assert.equal(
+        badReport.ok,
+        false,
+        `Expected fail-closed for invalid suite.sha256 (${item.label})`,
+      );
+      assert.equal(badReport.externalPackBindings[0]?.status, "failed");
+      assert.ok(
+        badReport.findings.some(
+          (f) => f.code === "EXTERNAL_PACK_MANIFEST_MISMATCH",
+        ),
+        `Expected EXTERNAL_PACK_MANIFEST_MISMATCH for ${item.label}: ${JSON.stringify(badReport.findings)}`,
+      );
+    }
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+    for (const dir of createdDirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

@@ -14,8 +14,10 @@ from ...hosts.codex_capabilities import (
 from ..effect_runtime import EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..quota.turn_envelope import (
     build_semantic_unit_fold_swap,
+    evaluate_semantic_unit_verifier_gate,
     plan_stage_then_swap_prefetch,
     record_semantic_unit_anchor,
+    validate_replayed_semantic_unit_verifier_gate,
 )
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
@@ -94,6 +96,24 @@ def _run_semantic_unit_obs_command(
     )
     if not pre_valid:
         return obs, False
+    raw_vg = fold_cfg.get("verifier_gate")
+    if raw_vg is True or (isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True):
+        receipt_obligations = _as_str_list(receipt.get("open_obligations")) if isinstance(receipt, Mapping) else []
+        cfg_obligations = _as_str_list(fold_cfg.get("open_obligations"))
+        raw_goal_id = fold_cfg.get("goal_id") or (anchor.get("goal_id") if isinstance(anchor, Mapping) else None)
+        goal_id = raw_goal_id.strip() if isinstance(raw_goal_id, str) and raw_goal_id.strip() else None
+        try:
+            gate_eval = evaluate_semantic_unit_verifier_gate(
+                verifier_gate=raw_vg,
+                todo_id=todo_id,
+                context_epoch=context_epoch,
+                goal_id=goal_id,
+                has_open_obligations=bool(receipt_obligations or cfg_obligations),
+            )
+            if not gate_eval.get("passed"):
+                return obs, False
+        except (EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeStartupError, ValueError, TypeError):
+            return obs, False
     safety = plan_stage_then_swap_prefetch(
         epoch_prefetch={
             "enabled": True,
@@ -182,16 +202,81 @@ def _record_semantic_unit_anchor_if_present(
     return recorded
 
 
+def replayed_fold_satisfies_verifier_gate(
+    cached_fold: Mapping[str, object],
+    fold_req: Mapping[str, object],
+    *,
+    anchor: Mapping[str, object] | None = None,
+    todo_id: str | None = None,
+    context_epoch: str | None = None,
+    goal_id: str | None = None,
+) -> bool:
+    """Validate cached FoldToReceipt against the active verifier_gate via the single TS owner."""
+    raw_vg = fold_req.get("verifier_gate")
+    if raw_vg is not True and not (isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True):
+        return True
+    resolved_todo = (
+        todo_id.strip()
+        if isinstance(todo_id, str) and todo_id.strip()
+        else str(fold_req.get("todo_id") or cached_fold.get("todo_id") or "").strip()
+    )
+    resolved_epoch = (
+        context_epoch.strip()
+        if isinstance(context_epoch, str) and context_epoch.strip()
+        else str(fold_req.get("context_epoch") or cached_fold.get("context_epoch") or "").strip()
+    )
+    raw_goal_id = (
+        goal_id
+        or fold_req.get("goal_id")
+        or (anchor.get("goal_id") if isinstance(anchor, Mapping) else None)
+    )
+    resolved_goal = raw_goal_id.strip() if isinstance(raw_goal_id, str) and raw_goal_id.strip() else None
+    receipt = fold_req.get("completion_receipt")
+    receipt_obligations = _as_str_list(receipt.get("open_obligations")) if isinstance(receipt, Mapping) else []
+    cfg_obligations = _as_str_list(fold_req.get("open_obligations"))
+    try:
+        validation = validate_replayed_semantic_unit_verifier_gate(
+            cached_fold=cached_fold,
+            verifier_gate=raw_vg,
+            todo_id=resolved_todo,
+            context_epoch=resolved_epoch,
+            goal_id=resolved_goal,
+            has_open_obligations=bool(receipt_obligations or cfg_obligations),
+            mode="same_scope_replay",
+        )
+    except (EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeStartupError, ValueError, TypeError):
+        return False
+    return validation.get("valid") is True
+
+
 def _lookup_replayed_fold(
     state: Mapping[str, object],
     updated: Mapping[str, object],
     replay_key: str | None,
+    fold_req: Mapping[str, object] | None = None,
+    *,
+    anchor: Mapping[str, object] | None = None,
+    todo_id: str | None = None,
+    context_epoch: str | None = None,
 ) -> dict[str, object] | None:
     if not replay_key:
         return None
-    for container in (updated.get("semantic_unit_folds"), state.get("semantic_unit_folds")):
-        if isinstance(container, Mapping) and isinstance(container.get(replay_key), Mapping):
-            return {**_as_object_dict(container[replay_key]), "replayed": True, "executed": False}
+    container = (
+        updated.get("semantic_unit_folds")
+        if "semantic_unit_folds" in updated
+        else state.get("semantic_unit_folds")
+    )
+    if isinstance(container, Mapping) and isinstance(container.get(replay_key), Mapping):
+        cached = container[replay_key]
+        if fold_req is not None and not replayed_fold_satisfies_verifier_gate(
+            cached,
+            fold_req,
+            anchor=anchor,
+            todo_id=todo_id,
+            context_epoch=context_epoch,
+        ):
+            return None
+        return {**_as_object_dict(cached), "replayed": True, "executed": False}
     return None
 
 
@@ -263,6 +348,14 @@ def _evaluate_semantic_unit_fold(
     raw_action = fold_req.get("session_action")
     raw_forced = fold_req.get("forced_session_mode")
     raw_surface = fold_req.get("surface_op")
+    raw_goal_id = fold_req.get("goal_id")
+    goal_id = raw_goal_id if isinstance(raw_goal_id, str) and raw_goal_id.strip() else None
+    raw_verifier_gate = fold_req.get("verifier_gate")
+    verifier_gate: Mapping[str, object] | bool | None = (
+        raw_verifier_gate
+        if isinstance(raw_verifier_gate, (Mapping, bool))
+        else None
+    )
 
     def call_fold(
         *,
@@ -300,6 +393,8 @@ def _evaluate_semantic_unit_fold(
             session_action=str(raw_action) if isinstance(raw_action, str) and raw_action else None,
             forced_session_mode=str(raw_forced) if isinstance(raw_forced, str) and raw_forced else None,
             surface_op=str(raw_surface) if isinstance(raw_surface, str) and raw_surface else None,
+            goal_id=goal_id,
+            verifier_gate=verifier_gate,
         )
 
     if replacement_tokens is None and baseline_tokens is not None and tokenizer_meta is not None:
@@ -347,8 +442,17 @@ def apply_codex_context_semantic_unit_hook(
     fold_req = _as_object_dict(raw_fold_req)
     context_epoch = str(fold_req.get("context_epoch") or updated.get("context_epoch") or state.get("context_epoch") or "")
     todo_id = str(fold_req.get("todo_id") or "")
+    resolved_anchor = _resolve_semantic_unit_anchor(fold_req, state, updated, todo_id)
     replay_key = _semantic_unit_fold_replay_key(fold_req, context_epoch)
-    replayed = _lookup_replayed_fold(state, updated, replay_key)
+    replayed = _lookup_replayed_fold(
+        state,
+        updated,
+        replay_key,
+        fold_req=fold_req,
+        anchor=resolved_anchor,
+        todo_id=todo_id,
+        context_epoch=context_epoch,
+    )
     if replayed is not None:
         return _format_semantic_unit_hook_output(hook_name, replayed, anchor=recorded_anchor)
     quiescent = (
@@ -360,7 +464,7 @@ def apply_codex_context_semantic_unit_hook(
     )
     receipt = _evaluate_semantic_unit_fold(
         fold_req=fold_req,
-        anchor=_resolve_semantic_unit_anchor(fold_req, state, updated, todo_id),
+        anchor=resolved_anchor,
         todo_id=todo_id,
         turn_instance_id=str(fold_req.get("turn_instance_id") or ""),
         context_epoch=context_epoch,
@@ -368,10 +472,24 @@ def apply_codex_context_semantic_unit_hook(
         cwd=event.get("cwd"),
         token_counter=token_counter,
     )
-    if replay_key and receipt.get("operator") == "FoldToReceipt":
-        folds = _as_object_dict(updated.get("semantic_unit_folds"))
-        folds[replay_key] = receipt
-        updated["semantic_unit_folds"] = folds
+    if replay_key:
+        if receipt.get("operator") == "FoldToReceipt":
+            folds = _as_object_dict(
+                updated.get("semantic_unit_folds")
+                if "semantic_unit_folds" in updated
+                else state.get("semantic_unit_folds")
+            )
+            folds[replay_key] = receipt
+            updated["semantic_unit_folds"] = folds
+        else:
+            existing_folds = _as_object_dict(
+                updated.get("semantic_unit_folds")
+                if "semantic_unit_folds" in updated
+                else state.get("semantic_unit_folds")
+            )
+            if replay_key in existing_folds:
+                existing_folds.pop(replay_key, None)
+                updated["semantic_unit_folds"] = existing_folds
     return _format_semantic_unit_hook_output(hook_name, receipt, anchor=recorded_anchor)
 
 

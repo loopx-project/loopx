@@ -233,6 +233,9 @@ def _state(root: Path) -> dict[str, Any]:
 
 
 def _save(root: Path, state: dict[str, Any]) -> None:
+    if isinstance(prepared := state.get("host_execution_preparation"), dict):
+        prepared.pop("settlement_observed", None)  # Retire the old display journal field on its next save.
+        prepared.pop("ready_read_observed", None)  # Old observations did not identify the delivered section.
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
@@ -548,7 +551,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         checkpoint_native_read(read_state, updated, event, full_pages)
                         observe_completed_native_reread(read_state, updated, event, full_pages)
                         checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                        _mark_ready_read_observed(updated, pages)
+                        _mark_ready_capture_presented(updated, pages)
                     if updated != state:
                         _save(root, updated)
                     before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
@@ -580,15 +583,42 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         )
 
 
-def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
+def _mark_ready_capture_presented(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
     previous = updated.get("host_execution_preparation")
     ready = previous.get("ready_capture") if isinstance(previous, dict) else None
     ready_digest = ready.get("sha256") if isinstance(ready, dict) else None
-    if isinstance(previous, dict) and isinstance(ready_digest, str) and not previous.get("retired_context_readback") and any(
-        page.get("ok") is True and ready_digest in (page.get("sha256"), page.get("source_sha256"))
-        for page in pages
-    ):
-        updated["host_execution_preparation"] = {**previous, "ready_read_observed": True}
+    if not isinstance(previous, dict) or not isinstance(ready_digest, str) or previous.get("retired_context_readback"):
+        return
+    consumed = updated.get("consumed_pointers")
+    for page in pages:
+        if page.get("ok") is not True or ready_digest not in (page.get("sha256"), page.get("source_sha256")):
+            continue
+        if _ready_preparation_page_confirmed(page, consumed):
+            updated["host_execution_preparation"] = {**previous, "ready_presented_sha256": ready_digest}
+            return
+
+
+def _ready_preparation_page_confirmed(page: Mapping[str, Any], consumed: Any) -> bool:
+    sections = page.get("read_sections")
+    if sections is None:
+        return True  # Preserve the verified original-view reader behavior.
+    if not isinstance(sections, Mapping) or not isinstance(consumed, Mapping):
+        return False
+    readiness = (
+        "/execution_preparation",
+        "/interaction_contract/agent_channel/execution_preparation",
+        "/interaction_contract/cli_channel/execution_preparation",
+        "/heartbeat_receipt/settlement_identity",
+        "/interaction_contract/cli_channel/settlement_plan/identity",
+    )
+    # The lifecycle reducer records consumed sections only after all bytes of
+    # the selected view have been observed. A different section of the same
+    # capture or a partial readiness selection cannot retire the recovery tip.
+    return any(
+        isinstance(proof, str) and consumed.get(pointer) == proof
+        and any(path == pointer or path.startswith(pointer + "/") for path in readiness)
+        for pointer, proof in sections.items()
+    )
 
 
 def _resolve_codex_context_hook_output(
@@ -646,15 +676,15 @@ def _resolve_codex_context_hook_output(
 
 def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
                           event_name: str) -> dict[str, Any] | None:
-    if previous.get("settlement_observed") is True:
-        return None
-    if event_name != "SessionStart" and previous.get("ready_read_observed") is True:
+    ready = previous.get("ready_capture")
+    shown = previous.get("ready_presented_sha256")
+    if event_name != "SessionStart" and isinstance(shown, str) and isinstance(ready, dict) and shown == ready.get("sha256"):
         return None
     readback = {**action, "readback_only": True}
     if isinstance(previous.get("claim_operation_id"), str) and previous["claim_operation_id"]:
         readback["claim_operation_id"] = previous["claim_operation_id"]
-    if isinstance(previous.get("ready_capture"), dict):
-        readback["ready_capture"] = dict(previous["ready_capture"])
+    if isinstance(ready, dict):
+        readback["ready_capture"] = dict(ready)
     return readback
 
 
@@ -777,35 +807,6 @@ def native_execution_preparation_request(
             return action
     except (OSError, ValueError, TypeError, RecursionError):
         return None
-
-
-def record_native_preparation_settlement(
-    directory: str, event: Mapping[str, Any], request: Mapping[str, Any],
-) -> None:
-    """Retire preparation readback for the same source after canonical settlement."""
-    with _locked(directory) as root:
-        state = _state(root)
-        if state.get("session_id") != event.get("session_id") or state.get("cwd") != event.get("cwd"):
-            return
-        previous = state.get("host_execution_preparation")
-        if (not isinstance(previous, dict) or previous.get("state") not in {"attempted", "ready"}
-                or previous.get("todo_id") != request["todo_id"]
-                or previous.get("turn_instance_id") != request["turn_instance_id"]):
-            return
-        source, claim_source = request["source_sha256"], request["claim_source_sha256"]
-        if previous.get("source_sha256") != source and previous.get("claim_source_sha256") != claim_source:
-            return
-        recovery = state.get("recovery")
-        if isinstance(recovery, dict):
-            action = recovery.get("execution_preparation")
-            if (recovery.get("sha256") != source or not isinstance(action, dict)
-                    or action.get("claim_source_sha256") != claim_source):
-                return
-        elif not previous.get("retired_context_readback"):
-            return
-        if previous.get("settlement_observed") is not True:
-            previous["settlement_observed"] = True
-            _save(root, state)
 
 
 def record_native_execution_preparation(
@@ -955,7 +956,7 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
             from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
 
             if not selected_only and (receipt := verified_wake_receipt(state, page)):
-                if anchor := wake_output_anchor(event):
+                if anchor := wake_output_anchor(event, state):
                     result.append({**receipt, "output_anchor": anchor})
             continue
         # These observations originate only below, after byte/source checks.

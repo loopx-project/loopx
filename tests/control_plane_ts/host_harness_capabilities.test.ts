@@ -100,6 +100,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   assert.deepEqual(CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities, [
     "session_fork",
     "managed_thread_resume",
+    "local_file_pointer_read",
     "session_identity_binding",
   ]);
   assert.deepEqual(CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events, []);

@@ -153,12 +153,11 @@ export type ExternalPackBindingStatus =
 export interface ExternalPackBinding {
   readonly pack_id: string;
   readonly repository: string;
-  readonly pinned_revision: string;
-  readonly manifest_sha256: string;
+  readonly pinned_revision?: string;
+  readonly manifest_sha256?: string;
   readonly tier: ExternalVerifyTreeTier;
   readonly mount_env_var: string;
   readonly manifest_path?: string;
-  readonly migrated_repo_paths?: readonly string[];
 }
 
 export interface ExternalPackBindingResult {
@@ -166,8 +165,8 @@ export interface ExternalPackBindingResult {
   readonly repository: string;
   readonly tier: ExternalVerifyTreeTier;
   readonly mount_env_var: string;
-  readonly pinned_revision: string;
-  readonly manifest_sha256: string;
+  readonly pinned_revision?: string;
+  readonly manifest_sha256?: string;
   readonly status: ExternalPackBindingStatus;
   readonly actual_revision?: string;
   readonly actual_manifest_sha256?: string;
@@ -209,6 +208,72 @@ export type DriftFindingCode =
   | "EXTERNAL_PACK_MOUNT_ERROR"
   | "EXTERNAL_PACK_REVISION_MISMATCH"
   | "EXTERNAL_PACK_MANIFEST_MISMATCH";
+
+export const VERIFY_TREE_FRONTIER_SCHEMA_VERSION = "loopx_verify_tree_frontier_v0" as const;
+export const INCIDENT_VERIFY_TREE_OBLIGATION_SCHEMA_VERSION =
+  "loopx_incident_verify_tree_obligation_v0" as const;
+
+export const VERIFY_TREE_AUTHORITY_MODES = [
+  "adjudicated_consumer",
+  "pack_maintainer",
+] as const;
+export type VerifyTreeAuthorityMode = typeof VERIFY_TREE_AUTHORITY_MODES[number];
+
+export const VERIFY_TREE_GUIDANCE_TRIGGERS = [
+  "autonomous_replan",
+  "self_repair",
+  "workspace_guard_stall",
+  "empty_runnable_frontier",
+  "explicit_query",
+] as const;
+export type VerifyTreeGuidanceTrigger = typeof VERIFY_TREE_GUIDANCE_TRIGGERS[number];
+
+export interface VerifyTreeFrontierItem {
+  readonly node_id: string;
+  readonly kind: "system_invariant" | "subsystem_branch" | "journey" | "benchmark";
+  readonly title: string;
+  readonly maturity: VerifyTreeMaturity;
+  readonly owner_contract: string | null;
+  readonly counterexample: string;
+  readonly m1_priority_rank: number;
+  readonly m1_unblocked: boolean;
+  readonly blocking_prerequisite_ids: readonly string[];
+  readonly dependent_journey_count: number;
+}
+
+export interface ExternalPackFrontierHealth {
+  readonly pack_id: string;
+  readonly tier: ExternalVerifyTreeTier;
+  readonly status: ExternalPackBindingStatus;
+  readonly suite_count: number | null;
+  readonly empty_pack_gap: boolean;
+  readonly maintainer_action_eligible: boolean;
+}
+
+export interface IncidentVerifyTreeObligation {
+  readonly schema_version: typeof INCIDENT_VERIFY_TREE_OBLIGATION_SCHEMA_VERSION;
+  readonly trigger: Exclude<VerifyTreeGuidanceTrigger, "explicit_query">;
+  readonly diagnose_layer_first: "control_plane_before_agent_prose";
+  readonly write_boundary_mode: VerifyTreeAuthorityMode;
+  readonly can_mutate_adjudicating_packs: boolean;
+  readonly candidate_invariant_ids: readonly string[];
+  readonly required_closure_steps: readonly string[];
+}
+
+export interface VerifyTreeFrontierSnapshot {
+  readonly schema_version: typeof VERIFY_TREE_FRONTIER_SCHEMA_VERSION;
+  readonly pack_id: string;
+  readonly pack_version: string;
+  readonly zero_egress_required: boolean;
+  readonly authority_mode: VerifyTreeAuthorityMode;
+  readonly trigger: VerifyTreeGuidanceTrigger;
+  readonly m1_behavior_before_efficiency_active: boolean;
+  readonly total_gap_count: number;
+  readonly returned_gap_count: number;
+  readonly gap_frontier: readonly VerifyTreeFrontierItem[];
+  readonly external_pack_health: readonly ExternalPackFrontierHealth[];
+  readonly incident_obligation: IncidentVerifyTreeObligation | null;
+}
 
 export type DriftSeverity = "error" | "warning";
 
