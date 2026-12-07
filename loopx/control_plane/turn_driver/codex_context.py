@@ -601,27 +601,32 @@ def _resolve_codex_context_hook_output(
     recovery_needed: bool,
     semantic_unit_output: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    from ..effect_runtime import EffectRuntimeRejected
     from .epoch_prefetch import resolve_codex_context_epoch_prefetch_hook, resolve_codex_context_quiet_turn_hook
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
-        prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
-            directory=directory,
-            hook_name=name,
-            state=state,
-            event=event,
-            recovery=recovery,
-            lock_ctx=_locked,
-            read_state_fn=_state,
-            save_state_fn=_save,
-            continuation_text=_context_continuation_instructions(recovery["command"]),
-            raw_guidance_text=(
-                CONTEXT_CAPTURE_SELECTION_GUIDANCE
-                + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-                + "If you choose to read an entire file: "
-                + CONTEXT_CAPTURE_PAGE_GUIDANCE
-            ),
-        )
+        try:
+            prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
+                directory=directory,
+                hook_name=name,
+                state=state,
+                event=event,
+                recovery=recovery,
+                lock_ctx=_locked,
+                read_state_fn=_state,
+                save_state_fn=_save,
+                continuation_text=_context_continuation_instructions(recovery["command"]),
+                raw_guidance_text=(
+                    CONTEXT_CAPTURE_SELECTION_GUIDANCE
+                    + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+                    + "If you choose to read an entire file: "
+                    + CONTEXT_CAPTURE_PAGE_GUIDANCE
+                ),
+            )
+        except EffectRuntimeRejected:
+            # An invalid optional prefetch must leave raw recovery reachable.
+            prefetch_hook = None
         if prefetch_hook is not None:
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
         fallback_out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
