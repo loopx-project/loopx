@@ -15,6 +15,7 @@ import {
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
+import { capturedSuggestedOutcomeIds } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
   cliVisionAuditView,
@@ -371,10 +372,46 @@ function summaryOutcomeIndexRow(ref: string, outcome: JsonObject): JsonObject | 
   };
 }
 
+/** Only a bound periodic review with a complete, matching relationship source
+ * can defer independent work detail. Other reviews retain the complete index. */
+function periodicReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<string, JsonObject>,
+    precision?: ReplanReadPrecision): Set<string> | null {
+  const receipt = object(payload.heartbeat_receipt);
+  const selectedTodoId = selectedWorkTodoId(payload);
+  const identity = object(receipt.settlement_identity);
+  const triggers = object(payload.autonomous_replan_obligation).triggers;
+  if (!selectedTodoId || identity.todo_id !== selectedTodoId ||
+      object(object(payload.interaction_contract).cli_channel).selection_required === true ||
+      !Array.isArray(triggers) || triggers.length !== 1 || object(triggers[0]).kind !== "periodic_review_due") return null;
+  const sources = object(object(object(payload.interaction_contract).agent_channel).work_context).sources;
+  if (!Array.isArray(sources)) return null;
+  const owners = sources.map(object).filter(source => source.source === "goal_acceptance");
+  if (owners.length !== 1) return null;
+
+  const owner = owners[0]!;
+  const content = object(owner.content), contract = object(content.goal_acceptance_contract);
+  const requirements = object(contract.outcome_requirements);
+  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements);
+  const limitations = object(content.outcome_context).limitations;
+  const ownerOutcomes = requirements.outcomes;
+  if (!scope?.size || !Array.isArray(limitations) || limitations.length !== 0 ||
+      object(contract.scope).kind === "all_advancement" ||
+      Array.isArray(contract.criteria) && contract.criteria.length > 0 ||
+      !Array.isArray(ownerOutcomes) || ownerOutcomes.length !== outcomes.size) return null;
+
+  // Another carrier can disagree with the provider under the same outcome ID.
+  // Only exact body equality permits the shorter presentation.
+  const identityKey = (value: JsonObject) => precision?.identity(value, []) ?? canonicalHash(value);
+  const captured = new Set([...outcomes.values()].map(identityKey));
+  const owned = new Set(ownerOutcomes.map(value => identityKey(requireJsonObject(value, "captured acceptance outcome"))));
+  return owned.size === captured.size && [...owned].every(ref => captured.has(ref)) ? scope : null;
+}
+
 /** Expose existing facts, not another acceptance verdict. Missing values stay
  * absent; an Agent's `met` review is not a current independent check.
  */
-function capturedOutcomeIndex(outcomes: ReadonlyMap<string, JsonObject>, precision?: ReplanReadPrecision): JsonObject[] {
+function capturedOutcomeIndex(outcomes: ReadonlyMap<string, JsonObject>, precision?: ReplanReadPrecision,
+    expanded?: ReadonlySet<string> | null): JsonObject[] {
   return [...outcomes].map(([ref, outcome]) => {
     const compactRow = summaryOutcomeIndexRow(ref, outcome);
     if (compactRow) return compactRow;
@@ -392,10 +429,15 @@ function capturedOutcomeIndex(outcomes: ReadonlyMap<string, JsonObject>, precisi
       if (group) (group.requirement_ids as unknown[]).push(requirement.id);
       else states.set(key, {requirement_ids: [requirement.id], ...state});
     }
+    const compact = expanded && typeof outcome.id === "string" && !expanded.has(outcome.id);
+    const groups = [...states.values()];
     const row: JsonObject = {outcome_ref: ref, id: outcome.id, objective: outcome.objective, revision: outcome.revision,
-      ...pickOwn(outcome, ["owner_agent_id", "work", ...(Object.hasOwn(outcome, "work") ? [] : ["todo_ids"])]),
+      ...pickOwn(outcome, compact ? ["owner_agent_id"] :
+        ["owner_agent_id", "work", ...(Object.hasOwn(outcome, "work") ? [] : ["todo_ids"])]),
       requirement_count: Array.isArray(outcome.requirements) ? outcome.requirements.length : null,
-      requirement_states: Array.isArray(outcome.requirements) ? [...states.values()] : null};
+      ...(compact ? {requirement_state_counts: Array.isArray(outcome.requirements)
+        ? groups.map(({requirement_ids, ...state}) => ({...state, count: (requirement_ids as unknown[]).length}))
+        : null} : {requirement_states: Array.isArray(outcome.requirements) ? groups : null})};
     return precision?.retain(row, outcome, ["id", "objective", "revision", "owner_agent_id"]) ?? row;
   });
 }
@@ -635,7 +677,7 @@ export function deferredReplanWriteback(writeback: JsonObject): JsonObject {
  * executor envelope, indexing cumulative outcome details by exact content.
  */
 export function replanGoalContext(payload: JsonObject, reads: JsonObject | null, coreRef = "$.core_goal",
-    precision?: ReplanReadPrecision) {
+    precision?: ReplanReadPrecision, scopePeriodicReview = false) {
   const context = object(object(payload.autonomous_replan_obligation).replan_context);
   const retain = precision?.retain ?? ((view: JsonObject) => view);
   function resolvedGoal(value: unknown): JsonObject {
@@ -720,9 +762,12 @@ export function replanGoalContext(payload: JsonObject, reads: JsonObject | null,
       horizon.core_goal_ref = coreRef;
     } else horizon.core_goal = horizonCore;
   }
+  const reviewScope = complete && scopePeriodicReview ? periodicReviewOutcomeScope(payload, outcomes, precision) : null;
   const acceptanceIndex = outcomes.size ? {
     read_action_template: `${reads!.acceptance} --outcome-ref {outcome_ref}`,
-    outcomes: complete ? capturedOutcomeIndex(outcomes, precision) : [...outcomes].map(([ref, outcome]) => {
+    ...(reviewScope ? {instruction: "Use the exact captured outcome read for criteria, evidence or work links needed for the decision. " +
+      "Rows with requirement_state_counts expose the current states without expanding independent work links or requirement IDs."} : {}),
+    outcomes: complete ? capturedOutcomeIndex(outcomes, precision, reviewScope) : [...outcomes].map(([ref, outcome]) => {
       const compactRow = summaryOutcomeIndexRow(ref, outcome);
       if (compactRow) return compactRow;
       return retain({outcome_ref: ref, id: outcome.id,
@@ -914,6 +959,27 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
   });
 }
 
+
+/** Share an identical hint in the review display without altering the captured
+ * acceptance rows, their authority, or differently worded guidance. */
+function compactReviewGapHints(core: JsonObject, retain: ReturnType<typeof contextProjectionRetainFields>): JsonObject {
+  const index = jsonObject(core.outcome_requirements_index);
+  if (!index || Object.hasOwn(index, "shared_resolution_hint") ||
+      !Array.isArray(index.acceptance_gaps) || index.acceptance_gaps.length < 2) return core;
+
+  const gaps = index.acceptance_gaps.map(jsonObject);
+  const hint = gaps[0]?.resolution_hint;
+  if (typeof hint !== "string" || !hint ||
+      !gaps.every((gap): gap is JsonObject => gap?.resolution_hint === hint)) return core;
+
+  const compactGaps = gaps.map(gap => {
+    const {resolution_hint: _hint, ...fields} = gap;
+    return retain(fields, gap);
+  });
+  const reviewIndex = retain({...index, acceptance_gaps: compactGaps, shared_resolution_hint: hint}, index);
+  return retain({...core, outcome_requirements_index: reviewIndex}, core);
+}
+
 function projectReplanView(
   request: JsonObject, payload: JsonObject, sourceHash: string,
   resolveWriteback: WritebackResolver, precision?: ReplanReadPrecision,
@@ -958,6 +1024,13 @@ function projectReplanView(
     // The current nested review syntax belongs to authoring, not duplicate
     // decision evidence. Top-level required_fields cannot describe that shape.
     for (const key of ["decision_followthrough", "explore_basis", "decision_value_review"]) delete stride[key];
+    // The writer's rule uses this basis to decide whether a review is
+    // required. Keep its captured identity and read route without the findings.
+    const explore = jsonObject(context.explore_basis);
+    if (explore) stride.explore_basis = retain({
+      ...pickOwn(explore, ["availability", "revision"]),
+      read_action: reads?.explore ?? null,
+    }, explore, ["availability", "revision"]);
     const contract = {...originalContract};
     if (contract.vision_authoring) {
       const originalAuthoring = jsonObject(contract.vision_authoring) ?? {};
@@ -975,8 +1048,24 @@ function projectReplanView(
       writeback.next_cli_actions = [boundContract.successor_command];
     }
     const steps = Array.isArray(plan.ordered_steps) ? plan.ordered_steps.map(object) : [];
-    const refresh = steps.find(step => step.kind === "durable_writeback");
+    const refreshIndex = steps.findIndex(step => step.kind === "durable_writeback");
+    const refresh = steps[refreshIndex];
     const spend = steps.find(step => step.kind === "quota_spend");
+    const stagedAuthoring = jsonObject(refresh?.vision_authoring);
+    const sourceAuthoring = jsonObject(originalContract.vision_authoring);
+    const sourceAuthoringRef = object(packet.writeback_contract).vision_authoring_ref;
+    // Keep the original plan as the inline authoring owner in the projected
+    // result. A previously validated source reference can point to that same
+    // content in the result without another capture read.
+    if (payload.schema_version === COMPLETE_TURN_DECISION_VERSION && reads &&
+        typeof request.capture_sha256 === "string" && object(payload.contract_binding).include_vision_detail !== true &&
+        refreshIndex >= 0 && stagedAuthoring && sourceAuthoring &&
+        sourceAuthoringRef === `$.interaction_contract.cli_channel.settlement_plan.ordered_steps[${refreshIndex}].vision_authoring` &&
+        isDeepStrictEqual(stagedAuthoring, sourceAuthoring) &&
+        (precision?.equalProjection(stagedAuthoring, sourceAuthoring) ?? true)) {
+      delete boundContract.vision_authoring;
+      boundContract.vision_authoring_ref = `$.writeback.settlement_plan.ordered_steps[${refreshIndex}].vision_authoring`;
+    }
     const receipt = object(payload.heartbeat_receipt), identity = object(plan.identity);
     const cli = object(object(payload.interaction_contract).cli_channel);
     const settlement = object(cli.replan_settlement_contract), binding = object(settlement.settlement_binding);
@@ -1023,7 +1112,7 @@ function projectReplanView(
       })}, packet, ["required_outcome", "allowed_terminal"]);
   }
   if (request.stage !== "review") throw new EffectRuntimeRequestError("unsupported replan read stage");
-  const {core, horizon, acceptanceIndex} = replanGoalContext(payload, reads, undefined, precision);
+  const {core, horizon, acceptanceIndex} = replanGoalContext(payload, reads, undefined, precision, true);
   const cli = object(object(payload.interaction_contract).cli_channel);
   // Index every captured outcome, including differing context/horizon revisions.
   // Full-content equality alone shares a row; identical IDs do not erase edits.
@@ -1045,7 +1134,7 @@ function projectReplanView(
   const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
-    core_goal: core,
+    core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
     planning_guidance: packet.planning_guidance ?? [],
     // The staged writer only carries authoring rules. Deliver the captured
     // decision advice here so it can inform the choice before writeback.

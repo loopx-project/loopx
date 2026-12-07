@@ -1,0 +1,887 @@
+from __future__ import annotations
+
+import json
+import runpy
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import loopx.capabilities.pr_review_queue.github_source as github_source_module
+import loopx.cli_commands.pr_review as pr_review_cli_module
+import loopx.pr_review_merge_readiness as merge_readiness_module
+from loopx.capabilities.pr_review_queue.github_source import (
+    GitHubPullRequestHeadMismatchError,
+    GitHubPullRequestNotFoundError,
+)
+from loopx.capabilities.pr_review_queue.core import (
+    build_pull_request_review_queue_observation,
+)
+from loopx.capabilities.pr_review_queue.goal_configuration import (
+    apply_change,
+    resolve_configuration,
+)
+from loopx.capabilities.pr_review_queue.result_check import check_review_result
+from loopx.capabilities.pr_review_queue.review_body import public_redaction_errors
+from loopx.capabilities.pr_review_queue.review_contract import (
+    PRIVATE_VERIFY_TREES_MOUNT_ENV,
+    build_review_plan,
+    resolve_private_verify_tree_mount,
+)
+from loopx.cli import main
+
+
+def _base_pr(number: int, *, author: str, ready_at: str, head_char: str) -> dict:
+    make = runpy.run_path(
+        str(Path(__file__).parents[1] / "test_pr_review_github_scan.py")
+    )["_queue_pr"]
+    row = make(number, author=author, ready_at=ready_at, updated_at=ready_at)
+    row["headRefOid"] = head_char * 40
+    row["url"] = f"https://github.com/example/repo/pull/{number}"
+    return row
+
+
+def test_configure_goal_pr_review_repos_and_clear_preserves_agent_orders(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "vt-goal",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    common = ["--registry", str(registry), "--format", "json"]
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "vt-goal",
+                "--pr-review-wait-for-ci",
+                "--pr-review-agent-order",
+                "review-a=reverse",
+                "--pr-review-agent-order",
+                "review-b=forward",
+                "--pr-review-repo",
+                "LoopX-Project/loopx",
+                "--pr-review-repo",
+                "loopx-project/loopx-verify-trees",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    saved = json.loads(registry.read_text(encoding="utf-8"))["goals"][0][
+        "control_plane"
+    ]["pull_request_review"]
+    assert saved["repositories"] == [
+        "loopx-project/loopx",
+        "loopx-project/loopx-verify-trees",
+    ]
+    assert saved["agent_orders"] == {"review-a": "reverse", "review-b": "forward"}
+
+    with pytest.raises(ValueError, match="repositories"):
+        apply_change({}, {"repositories": ["https://github.com/a/b"]}, clear=False)
+
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "vt-goal",
+                "--clear-pr-review-repos",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    cleared = json.loads(registry.read_text(encoding="utf-8"))["goals"][0][
+        "control_plane"
+    ]["pull_request_review"]
+    assert cleared["repositories"] == []
+    assert cleared["agent_orders"] == {"review-a": "reverse", "review-b": "forward"}
+    assert resolve_configuration({}) == {
+        "wait_for_ci": True,
+        "review_order": "forward",
+        "order_source": "capability_default",
+        "agent_id": None,
+    }
+
+
+def test_multirepo_scan_ordering_collision_and_single_repo_default_off_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "dual",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    },
+                    {
+                        "id": "single",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    common = [
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(tmp_path / "runtime"),
+        "--format",
+        "json",
+    ]
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual",
+                "--no-pr-review-wait-for-ci",
+                "--pr-review-agent-order",
+                "review-a=reverse",
+                "--pr-review-agent-order",
+                "review-b=forward",
+                "--pr-review-repo",
+                "loopx-project/loopx",
+                "--pr-review-repo",
+                "loopx-project/loopx-verify-trees",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    pr_loopx = _base_pr(1, author="other", ready_at="2026-09-01T00:00:00Z", head_char="1")
+    pr_loopx["url"] = "https://github.com/loopx-project/loopx/pull/1"
+    pr_vt = _base_pr(1, author="other", ready_at="2026-09-02T00:00:00Z", head_char="2")
+    pr_vt["url"] = "https://github.com/loopx-project/loopx-verify-trees/pull/1"
+    by_repo = {
+        "loopx-project/loopx": [pr_loopx],
+        "loopx-project/loopx-verify-trees": [pr_vt],
+    }
+
+    scan_calls: list[str | None] = []
+
+    def fake_scan_prs(*, repo: str | None, **kwargs):
+        del kwargs
+        scan_calls.append(repo)
+        rows = [dict(item) for item in by_repo.get(repo or "", [])]
+        return {
+            "schema_version": "pr_review_source_scan_v0",
+            "complete": True,
+            "pull_requests": rows,
+            "states": [
+                {
+                    "state": "open",
+                    "fetch_limit": 101,
+                    "fetched_count": len(rows),
+                    "included_after_window": len(rows),
+                    "detail_read_failures": 0,
+                    "source_saturated": False,
+                    "source_read_valid": True,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(pr_review_cli_module, "scan_github_pull_requests", fake_scan_prs)
+    monkeypatch.setattr(
+        pr_review_cli_module, "resolve_current_github_login", lambda: "reviewer"
+    )
+    monkeypatch.setattr(
+        pr_review_cli_module,
+        "resolve_current_github_repository",
+        lambda: "loopx-project/loopx",
+    )
+
+    # review-a: reverse ordering across both repos (newer repo2 PR #1 first, older repo1 PR #1 second).
+    assert (
+        main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "dual",
+                "--agent-id",
+                "review-a",
+                "--autonomous-observation",
+            ]
+        )
+        == 0
+    )
+    packet_a = json.loads(capsys.readouterr().out)
+    assert scan_calls == ["loopx-project/loopx", "loopx-project/loopx-verify-trees"]
+    assert packet_a["request"]["repositories"] == [
+        "loopx-project/loopx",
+        "loopx-project/loopx-verify-trees",
+    ]
+    assert [row["repository"] for row in packet_a["review_sequence"]] == [
+        "loopx-project/loopx-verify-trees",
+        "loopx-project/loopx",
+    ]
+    assert packet_a["pull_requests"][0]["review_plan"]["target"]["repository"] == (
+        "loopx-project/loopx-verify-trees"
+    )
+    assert packet_a["pull_requests"][0]["review_plan"]["result_template"][
+        "target_repository"
+    ] == "loopx-project/loopx-verify-trees"
+    assert "--repo loopx-project/loopx-verify-trees" in packet_a["pull_requests"][0]["evidence_commands"][0]
+    assert packet_a["autonomous_review"]["candidate"]["repository"] == (
+        "loopx-project/loopx-verify-trees"
+    )
+    assert packet_a["autonomous_review"]["candidate"]["todo_preview"][
+        "target_key"
+    ] == f"github-pr-review:loopx-project/loopx-verify-trees#1@{'2' * 40}"
+    assert len(packet_a["autonomous_review"]["items"]) == 2
+
+    # review-b: forward ordering across both repos (older repo1 PR #1 first).
+    assert (
+        main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "dual",
+                "--agent-id",
+                "review-b",
+            ]
+        )
+        == 0
+    )
+    packet_b = json.loads(capsys.readouterr().out)
+    assert [row["repository"] for row in packet_b["review_sequence"]] == [
+        "loopx-project/loopx",
+        "loopx-project/loopx-verify-trees",
+    ]
+
+    # Same-number collision observation advances cleanly when repo2 PR #1 is handled.
+    ack = build_pull_request_review_queue_observation(
+        repository=packet_a["request"]["repository"],
+        pull_requests=packet_a["pull_requests"],
+        result_completeness=packet_a["result_completeness"],
+        previous_observation=packet_a["autonomous_review"],
+        handled_exact_heads=[f"1@{'2' * 40}"],
+        review_order="reverse",
+    )
+    assert ack["candidate"]["repository"] == "loopx-project/loopx"
+    assert ack["candidate"]["head_oid"] == "1" * 40
+
+    # Explicit --repo overrides multi-repo configuration and keeps single-repo parity.
+    scan_calls.clear()
+    assert (
+        main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "dual",
+                "--repo",
+                "loopx-project/loopx",
+            ]
+        )
+        == 0
+    )
+    explicit_repo_packet = json.loads(capsys.readouterr().out)
+    assert scan_calls == ["loopx-project/loopx"]
+    assert "repositories" not in explicit_repo_packet["request"]
+    assert "repository" not in explicit_repo_packet["pull_requests"][0]
+    assert "repository" not in explicit_repo_packet["pull_requests"][0]["review_plan"]["target"]
+
+    # Default-off Goal without repositories keeps single-repo parity.
+    scan_calls.clear()
+    assert main([*common, "pr-review", "--goal-id", "single"]) == 0
+    single_packet = json.loads(capsys.readouterr().out)
+    assert scan_calls == ["loopx-project/loopx"]
+    assert "repositories" not in single_packet["request"]
+    assert "repository" not in single_packet["pull_requests"][0]
+
+
+def test_multirepo_target_exact_head_and_merge_readiness_resolution(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "dual",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    common = [
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(tmp_path / "runtime"),
+        "--format",
+        "json",
+    ]
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual",
+                "--no-pr-review-wait-for-ci",
+                "--pr-review-repo",
+                "loopx-project/loopx",
+                "--pr-review-repo",
+                "loopx-project/loopx-verify-trees",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    fixtures = runpy.run_path(
+        str(Path(__file__).parents[1] / "test_pr_review_github_scan.py")
+    )
+    vt_pr = fixtures["_merge_ready_pr"]()
+    vt_pr["number"] = 17
+    vt_pr["headRefOid"] = "d" * 40
+    vt_pr["url"] = "https://github.com/loopx-project/loopx-verify-trees/pull/17"
+    if vt_pr.get("reviews"):
+        vt_pr["reviews"][0]["commit"] = {"oid": "d" * 40}
+        if isinstance(vt_pr["reviews"][0].get("body"), str):
+            vt_pr["reviews"][0]["body"] = vt_pr["reviews"][0]["body"].replace(
+                "a" * 40, "d" * 40
+            )
+
+    def fake_target_scan(*, repository: str, exact_heads, **kwargs):
+        del kwargs
+        if repository == "loopx-project/loopx-verify-trees" and list(exact_heads) == [
+            f"17@{'d' * 40}"
+        ]:
+            return {
+                "schema_version": "pr_review_source_scan_v0",
+                "complete": True,
+                "mode": "exact_targets",
+                "pull_requests": [dict(vt_pr)],
+                "states": [],
+            }
+        raise GitHubPullRequestNotFoundError(repository=repository, number=17)
+
+    def fake_fetch_pr(*, repo: str, number: int, **kwargs):
+        del kwargs
+        if repo == "loopx-project/loopx-verify-trees" and number == 17:
+            return dict(vt_pr)
+        raise GitHubPullRequestNotFoundError(repository=repo, number=number)
+
+    monkeypatch.setattr(
+        pr_review_cli_module, "scan_github_pull_request_targets", fake_target_scan
+    )
+    monkeypatch.setattr(pr_review_cli_module, "fetch_github_pull_request", fake_fetch_pr)
+    monkeypatch.setattr(
+        pr_review_cli_module,
+        "fetch_github_review_thread_summary",
+        lambda *, repo, number: {
+            "schema_version": "github_review_thread_summary_v0",
+            "complete": True,
+            "total_count": 0,
+            "unresolved_count": 0,
+        },
+    )
+    monkeypatch.setattr(
+        pr_review_cli_module, "resolve_current_github_login", lambda: "reviewer"
+    )
+
+    assert (
+        main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "dual",
+                "--target-exact-head",
+                f"17@{'d' * 40}",
+            ]
+        )
+        == 0
+    )
+    target_packet = json.loads(capsys.readouterr().out)
+    assert target_packet["pull_requests"][0]["repository"] == (
+        "loopx-project/loopx-verify-trees"
+    )
+    assert target_packet["pull_requests"][0]["review_plan"]["target"][
+        "repository"
+    ] == "loopx-project/loopx-verify-trees"
+
+    assert (
+        main(
+            [
+                *common,
+                "pr-review",
+                "--goal-id",
+                "dual",
+                "--check-merge-readiness",
+                f"17@{'d' * 40}",
+            ]
+        )
+        == 0
+    )
+    readiness = json.loads(capsys.readouterr().out)
+    assert readiness["ready"] is True
+    assert readiness["repository"] == "loopx-project/loopx-verify-trees"
+
+
+def test_multirepo_target_exact_head_and_merge_readiness_fail_closed_on_repo_read_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "dual",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    common = [
+        "--registry",
+        str(registry),
+        "--runtime-root",
+        str(tmp_path / "runtime"),
+        "--format",
+        "json",
+    ]
+    assert (
+        main(
+            [
+                *common,
+                "configure-goal",
+                "--goal-id",
+                "dual",
+                "--no-pr-review-wait-for-ci",
+                "--pr-review-repo",
+                "loopx-project/loopx",
+                "--pr-review-repo",
+                "loopx-project/loopx-verify-trees",
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    fixtures = runpy.run_path(
+        str(Path(__file__).parents[1] / "test_pr_review_github_scan.py")
+    )
+    vt_pr = fixtures["_merge_ready_pr"]()
+    vt_pr["number"] = 17
+    vt_pr["headRefOid"] = "d" * 40
+    vt_pr["url"] = "https://github.com/loopx-project/loopx-verify-trees/pull/17"
+    if vt_pr.get("reviews"):
+        vt_pr["reviews"][0]["commit"] = {"oid": "d" * 40}
+        if isinstance(vt_pr["reviews"][0].get("body"), str):
+            vt_pr["reviews"][0]["body"] = vt_pr["reviews"][0]["body"].replace(
+                "a" * 40, "d" * 40
+            )
+    target_head = f"17@{'d' * 40}"
+
+    monkeypatch.setattr(
+        pr_review_cli_module,
+        "fetch_github_review_thread_summary",
+        lambda *, repo, number: {
+            "schema_version": "github_review_thread_summary_v0",
+            "complete": True,
+            "total_count": 0,
+            "unresolved_count": 0,
+        },
+    )
+    monkeypatch.setattr(
+        pr_review_cli_module, "resolve_current_github_login", lambda: "reviewer"
+    )
+
+    # 1. Multi-repo --target-exact-head: Repo A matches, Repo B times out -> fail closed!
+    repo_b_behavior: dict[str, str] = {"mode": "timeout"}
+    target_calls: list[str] = []
+
+    def fake_target_scan(*, repository: str, exact_heads, **kwargs):
+        del kwargs
+        target_calls.append(repository)
+        if repository == "loopx-project/loopx-verify-trees" and list(exact_heads) == [target_head]:
+            return {
+                "schema_version": "pr_review_source_scan_v0",
+                "complete": True,
+                "mode": "exact_targets",
+                "pull_requests": [dict(vt_pr)],
+                "states": [
+                    {
+                        "state": "exact_targets",
+                        "fetch_limit": 1,
+                        "fetched_count": 1,
+                        "included_after_window": 1,
+                        "detail_read_failures": 0,
+                        "source_saturated": False,
+                        "source_read_valid": True,
+                    }
+                ],
+            }
+        mode = repo_b_behavior["mode"]
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(cmd=["gh", "pr", "view"], timeout=30)
+        if mode == "incomplete_scan":
+            return {
+                "schema_version": "pr_review_source_scan_v0",
+                "complete": False,
+                "mode": "exact_targets",
+                "pull_requests": [],
+                "states": [
+                    {
+                        "state": "exact_targets",
+                        "fetch_limit": 1,
+                        "fetched_count": 0,
+                        "included_after_window": 0,
+                        "detail_read_failures": 1,
+                        "source_saturated": False,
+                        "source_read_valid": False,
+                    }
+                ],
+            }
+        if mode == "head_mismatch":
+            raise GitHubPullRequestHeadMismatchError(
+                repository=repository,
+                number=17,
+                expected_head="d" * 40,
+                actual_head="a" * 40,
+            )
+        raise GitHubPullRequestNotFoundError(repository=repository, number=17)
+
+    monkeypatch.setattr(
+        pr_review_cli_module, "scan_github_pull_request_targets", fake_target_scan
+    )
+
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--target-exact-head", target_head]
+    )
+    timeout_target_payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert timeout_target_payload["ok"] is False
+    assert timeout_target_payload["result_completeness"]["complete"] is False
+    assert timeout_target_payload["result_completeness"]["detail_read_failures"] == 1
+    assert timeout_target_payload["result_completeness"]["source_scan"]["complete"] is False
+    assert timeout_target_payload["result_completeness"]["source_scan"]["failed_repositories"] == [
+        "loopx-project/loopx"
+    ]
+    assert "loopx-project/loopx" in timeout_target_payload["error"]
+    assert "--repo OWNER/REPO" in timeout_target_payload["error"]
+    assert "pull_requests" not in timeout_target_payload
+
+    # Incomplete scan return (complete=False / detail_read_failures=1) also fails closed.
+    repo_b_behavior["mode"] = "incomplete_scan"
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--target-exact-head", target_head]
+    )
+    incomplete_target_payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert incomplete_target_payload["ok"] is False
+    assert incomplete_target_payload["result_completeness"]["complete"] is False
+    assert incomplete_target_payload["result_completeness"]["detail_read_failures"] == 1
+
+    # Explicit --repo bypasses the unhealthy sibling repo and succeeds cleanly.
+    repo_b_behavior["mode"] = "timeout"
+    target_calls.clear()
+    rc = main(
+        [
+            *common,
+            "pr-review",
+            "--goal-id",
+            "dual",
+            "--repo",
+            "loopx-project/loopx-verify-trees",
+            "--target-exact-head",
+            target_head,
+        ]
+    )
+    explicit_target_payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert target_calls == ["loopx-project/loopx-verify-trees"]
+    assert explicit_target_payload["ok"] is True
+    assert explicit_target_payload["result_completeness"]["complete"] is True
+    assert explicit_target_payload["pull_requests"][0]["number"] == 17
+
+    # Verified head mismatch in Repo B (different commit on same PR number) succeeds cleanly.
+    repo_b_behavior["mode"] = "head_mismatch"
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--target-exact-head", target_head]
+    )
+    mismatch_target_payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert mismatch_target_payload["ok"] is True
+    assert mismatch_target_payload["result_completeness"]["complete"] is True
+    assert (
+        mismatch_target_payload["pull_requests"][0]["repository"]
+        == "loopx-project/loopx-verify-trees"
+    )
+
+    # 2. Multi-repo --check-merge-readiness through real fetch_github_pull_request classification:
+    gh_mode: dict[str, str] = {"loopx": "timeout"}
+    gh_repos_called: list[str] = []
+
+    def fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
+        del cwd
+        repo = args[args.index("--repo") + 1]
+        gh_repos_called.append(repo)
+        if repo == "loopx-project/loopx-verify-trees":
+            return dict(vt_pr)
+        mode = gh_mode["loopx"]
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(cmd=["gh", *args], timeout=30)
+        if mode == "repo_not_found":
+            raise subprocess.CalledProcessError(
+                1,
+                ["gh", *args],
+                stderr="GraphQL: Could not resolve to a Repository with the name 'loopx-project/loopx'. (repository)",
+            )
+        if mode == "pr_not_found":
+            raise subprocess.CalledProcessError(
+                1,
+                ["gh", *args],
+                stderr="GraphQL: Could not resolve to a PullRequest with the number of 17. (repository.pullRequest)",
+            )
+        raise RuntimeError(f"unexpected mode {mode}")
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", fake_run_gh_json)
+
+    # Repo A ready + Repo B timeout -> MUST fail closed (ready=False, rc=1).
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+    )
+    timeout_readiness = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert timeout_readiness["ok"] is False
+    assert timeout_readiness["ready"] is False
+    assert timeout_readiness["failed_repositories"] == ["loopx-project/loopx"]
+    assert "loopx-project/loopx" in timeout_readiness["error"]
+    assert "--repo OWNER/REPO" in timeout_readiness["error"]
+
+    # Repo A ready + Repo B missing/inaccessible repository -> MUST fail closed (never treated as PR 404).
+    gh_mode["loopx"] = "repo_not_found"
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+    )
+    missing_repo_readiness = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert missing_repo_readiness["ok"] is False
+    assert missing_repo_readiness["ready"] is False
+    assert missing_repo_readiness["failed_repositories"] == ["loopx-project/loopx"]
+
+    # Repo A ready + Repo B genuine PullRequest 404/NOT_FOUND -> succeeds cleanly!
+    gh_mode["loopx"] = "pr_not_found"
+    rc = main(
+        [*common, "pr-review", "--goal-id", "dual", "--check-merge-readiness", target_head]
+    )
+    pr_not_found_readiness = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert pr_not_found_readiness["ok"] is True
+    assert pr_not_found_readiness["ready"] is True
+    assert pr_not_found_readiness["repository"] == "loopx-project/loopx-verify-trees"
+
+    # Explicit --repo succeeds cleanly even while the sibling repo times out.
+    gh_mode["loopx"] = "timeout"
+    gh_repos_called.clear()
+    rc = main(
+        [
+            *common,
+            "pr-review",
+            "--goal-id",
+            "dual",
+            "--repo",
+            "loopx-project/loopx-verify-trees",
+            "--check-merge-readiness",
+            target_head,
+        ]
+    )
+    explicit_readiness = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert gh_repos_called == ["loopx-project/loopx-verify-trees"]
+    assert explicit_readiness["ok"] is True
+    assert explicit_readiness["ready"] is True
+    assert explicit_readiness["repository"] == "loopx-project/loopx-verify-trees"
+
+    # Provider-level target scan converts genuine PR-not-found to GitHubPullRequestNotFoundError,
+    # while keeping missing-repo and timeout as non-not-found RuntimeError.
+    with pytest.raises(GitHubPullRequestNotFoundError):
+        github_source_module.scan_github_pull_request_targets(
+            repository="loopx-project/loopx",
+            exact_heads=[target_head],
+            run_gh_json=lambda args, cwd=None: (_ for _ in ()).throw(
+                subprocess.CalledProcessError(
+                    1,
+                    ["gh", *args],
+                    stderr="GraphQL: Could not resolve to a PullRequest with the number of 17. (repository.pullRequest)",
+                )
+            ),
+        )
+    with pytest.raises(RuntimeError) as missing_repo_exc:
+        github_source_module.scan_github_pull_request_targets(
+            repository="loopx-project/loopx",
+            exact_heads=[target_head],
+            run_gh_json=lambda args, cwd=None: (_ for _ in ()).throw(
+                subprocess.CalledProcessError(
+                    1,
+                    ["gh", *args],
+                    stderr="GraphQL: Could not resolve to a Repository with the name 'loopx-project/loopx'. (repository)",
+                )
+            ),
+        )
+    assert not isinstance(missing_repo_exc.value, GitHubPullRequestNotFoundError)
+
+
+def test_private_verify_tree_mount_unmounted_and_synthetic_mounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    unmounted = resolve_private_verify_tree_mount()
+    assert unmounted == {
+        "schema_version": "private_verify_tree_mount_v0",
+        "status": "skipped_unmounted_public_contributor",
+        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+        "public_redaction_required": True,
+    }
+    plan_unmounted = build_review_plan(
+        {
+            "number": 10,
+            "head_oid": "a" * 40,
+            "areas": {"product_runtime": 1},
+            "review_action_kind": "review_pull_request_exact_head",
+        }
+    )
+    assert plan_unmounted["private_verify_tree_mount"] == unmounted
+
+    missing_dir = tmp_path / "does_not_exist"
+    monkeypatch.setenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, str(missing_dir))
+    unavailable = resolve_private_verify_tree_mount()
+    assert unavailable["status"] == "unavailable_unmounted"
+    assert str(missing_dir) not in json.dumps(unavailable)
+
+    mount_dir = tmp_path / "vt_mount"
+    (mount_dir / "packs" / "synthetic_pack").mkdir(parents=True)
+    monkeypatch.setenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, str(mount_dir))
+    mounted = resolve_private_verify_tree_mount()
+    assert mounted == {
+        "schema_version": "private_verify_tree_mount_v0",
+        "status": "mounted_available",
+        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+        "pack_count": 1,
+        "public_redaction_required": True,
+    }
+    plan_mounted = build_review_plan(
+        {
+            "number": 10,
+            "head_oid": "a" * 40,
+            "areas": {"product_runtime": 1},
+            "review_action_kind": "review_pull_request_exact_head",
+        }
+    )
+    assert plan_mounted["private_verify_tree_mount"] == mounted
+    assert str(tmp_path) not in json.dumps(plan_mounted)
+    assert "synthetic_pack" not in json.dumps(plan_mounted)
+
+
+def test_public_redaction_guard_rejects_leaks_fail_closed() -> None:
+    fixtures = runpy.run_path(
+        str(Path(__file__).parent / "test_pr_review_result_check.py")
+    )
+    packet, result = fixtures["_review"]()
+
+    # Clean public URL + generalized invariant wording + env var name passes.
+    result["review_body"] += (
+        "\n\nGeneralized public contract invariant: missing mount env "
+        "`LOOPX_PRIVATE_VERIFY_TREES_DIR` stays skipped; see "
+        "https://github.com/loopx-project/loopx-verify-trees/pull/1.\n"
+    )
+    clean = check_review_result(packet, result)
+    assert clean["ok"] is True
+    assert clean["approval_consistent"] is True
+
+    # Leak cases fail closed for both APPROVE and REQUEST_CHANGES.
+    leak_samples = [
+        ("local path", "\nSee " + "/Users" + "/example/private-vt/packs/case.py\n", "review_body:public_redaction_local_path"),
+        ("home tilde path", "\nSee ~/private-vt/case.json\n", "review_body:public_redaction_local_path"),
+        ("private pack suite path", "\nFailed suite loopx-verify-trees/packs/internal_suite/case_1.py\n", "review_body:public_redaction_private_verify_tree_pack_path"),
+        ("held-out marker", "\nFails held_out_case repro check.\n", "review_body:public_redaction_private_verify_tree_marker"),
+        ("env assignment", "\nLOOPX_PRIVATE_VERIFY_TREES_DIR=/opt/vt-packs\n", "review_body:public_redaction_private_verify_tree_marker"),
+        ("fenced leak", "\n```text\nloopx-verify-trees/packs/hidden/test_case.py\n```\n", "review_body:public_redaction_private_verify_tree_pack_path"),
+        ("comment leak", "\n<!-- held_out_fixture #9 -->\n", "review_body:public_redaction_private_verify_tree_marker"),
+    ]
+    for label, leak_text, expected_error in leak_samples:
+        bad = json.loads(json.dumps(result))
+        bad["review_body"] += leak_text
+        checked = check_review_result(packet, bad)
+        assert checked["ok"] is False, label
+        assert checked["approval_consistent"] is False, label
+        assert expected_error in checked["errors"], (label, checked["errors"])
+        assert "public_redaction_remediation" in checked, label
+
+    # REQUEST_CHANGES with a leaked private path also fails closed (ok=False).
+    req_changes = json.loads(json.dumps(result))
+    req_changes["verdict"] = "REQUEST_CHANGES"
+    req_changes["evidence"]["problem_context"]["verdict"] = "off_goal"
+    req_changes["review_body"] = (
+        req_changes["review_body"].replace("English verdict: APPROVE", "English verdict: REQUEST_CHANGES")
+        + "\nSee loopx-verify-trees/packs/internal_suite/case_2.py\n"
+    )
+    checked_rc = check_review_result(packet, req_changes)
+    assert checked_rc["ok"] is False
+    assert checked_rc["approval_consistent"] is False
+    assert "review_body:public_redaction_private_verify_tree_pack_path" in checked_rc["errors"]
+
+    assert public_redaction_errors("https://github.com/loopx-project/loopx-verify-trees/pull/1") == []

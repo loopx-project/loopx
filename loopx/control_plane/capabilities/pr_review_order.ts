@@ -15,6 +15,19 @@ function ownerLogins(value: unknown): string[] {
     return login.toLowerCase();
   }))];
 }
+function repositories(value: unknown): string[] {
+  if (!Array.isArray(value)) return fail("repositories must be an array of owner/repo GitHub slugs");
+  return [...new Set(value.map(slug => {
+    if (typeof slug !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,38})\/[A-Za-z0-9._-]+$/i.test(slug)) {
+      return fail("repositories requires strict owner/repo GitHub slugs without URLs, paths, or whitespace");
+    }
+    const repoPart = slug.split("/", 2)[1];
+    if (repoPart === "." || repoPart === "..") {
+      return fail("repositories requires strict owner/repo GitHub slugs without URLs, paths, or whitespace");
+    }
+    return slug.toLowerCase();
+  }))];
+}
 export function prReviewOrder(value: unknown): PrReviewOrder {
   if (value === "forward" || value === "reverse") return value;
   return fail("review_order must be forward or reverse");
@@ -22,10 +35,11 @@ export function prReviewOrder(value: unknown): PrReviewOrder {
 /** v0 persisted preferences remain readable; new writes use only review_order. */
 export function normalizePrReviewConfiguration(value: unknown, allowAgents: boolean): JsonObject {
   const raw = requireJsonObject(value, "PR review configuration");
-  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", ...(allowAgents ? ["agent_orders"] : [])]);
+  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", ...(allowAgents ? ["agent_orders"] : [])]);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail(`unsupported pull_request_review field: ${key}`);
   const result: JsonObject = {};
   if (Object.hasOwn(raw, "owner_logins")) result.owner_logins = ownerLogins(raw.owner_logins);
+  if (Object.hasOwn(raw, "repositories")) result.repositories = repositories(raw.repositories);
   if (Object.hasOwn(raw, "wait_for_ci")) {
     if (typeof raw.wait_for_ci !== "boolean") throw new EffectRuntimeRequestError("wait_for_ci must be a boolean", "pr_review_configuration_type");
     result.wait_for_ci = raw.wait_for_ci;
@@ -89,6 +103,9 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
   // An omitted owner list continues to inherit the live machine list.
   if (Object.hasOwn(goal ?? {}, "owner_logins") || Object.hasOwn(machine, "owner_logins")) {
     config.owner_logins = goal?.owner_logins ?? machine.owner_logins;
+  }
+  if (Object.hasOwn(goal ?? {}, "repositories") || Object.hasOwn(machine, "repositories")) {
+    config.repositories = goal?.repositories ?? machine.repositories;
   }
   const orders = requireJsonObject(config.agent_orders ?? {}, "agent_orders");
   if (!Array.isArray(request.registered_agents) || request.registered_agents.some(id => typeof id !== "string")) return fail("complete registered_agents required");

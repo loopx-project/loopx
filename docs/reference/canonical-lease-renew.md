@@ -167,6 +167,12 @@ Other holders in distinct worktrees need not release their grants to admit an
 isolated code editor. Existing records and historical receipts are retained;
 no foreign ownership, shared-runtime permission or merge authority changes.
 
+When a managed claim identifies one conflicting workspace lease owned by the
+claiming Agent, the Codex Host returns a read-only inspection command for that
+Todo. The command uses the claim's registry and runtime. A fresh guard from an
+independent authorized worktree can admit eligible isolated work while the
+original lease stays active.
+
 **Behavior change:** lease conflict checks enforce Todo ownership and same
 physical checkout exclusivity (`workspace_lease_conflict`). Per-path
 `write_scopes` conflict blocking and `integration_overlap_advisories` have been
@@ -213,6 +219,10 @@ Todo 实例 lease、CAS、TTL、重放、续租及生命周期写入仍按原规
 远端分支和合并权限不由工作区隔离本身授予。
 如需变更目录或切换 worktree，按读回版本释放自己的 lease，再用新的执行 key
 重新取得；无需干扰其他 worktree 的持有人。
+
+托管领取确认恰有一个由当前领取 Agent 持有的工作区冲突租约时，Codex Host
+提供对应 Todo 的只读检查命令，沿用本次领取的 registry 和 runtime。独立工作可以
+在已获授权的 worktree 上通过新的 guard 准入，原租约在此期间继续有效。
 
 ## Operate the current lease
 
@@ -453,6 +463,18 @@ Inspect the current state before choosing a new execution key and operation id.
 If the receipt exists but the current head cannot be read, the command returns
 `ambiguous` with same-operation recovery, not the historical active lease.
 Switching away from `hard_lease` also invalidates atomic claim/acquire success.
+
+A managed claim bound to an independent Git worktree can be reused from that
+checkout, its subdirectories and physical aliases. Preparing work, replaying the
+active claim, and updating or completing by claim reference reject a different
+checkout with `lease_workspace_divergence`. Use the original checkout to resume
+or end its execution before claiming from another checkout. Historical receipts
+remain readable from elsewhere.
+
+绑定独立 Git worktree 的受管认领可在原检出目录、其子目录和物理别名中继续使用。
+从另一个检出目录准备工作、重放活跃认领或按认领引用更新和完成时，会返回
+`lease_workspace_divergence`。回到原目录继续，或先结束该次执行再从新目录认领。
+历史回执仍可在其他目录读取。
 
 | Readback | Meaning | Next action |
 | --- | --- | --- |

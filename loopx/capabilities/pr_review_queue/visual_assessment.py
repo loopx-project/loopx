@@ -11,7 +11,7 @@ from .markdown_images import extract_markdown_image_refs
 from .review_body import normalized_review_prose, review_section_text
 
 PR_BODY_VISUAL_EVIDENCE_SCHEMA_VERSION = "pr_body_visual_evidence_v0"
-_UI_PRESENTATION_PREFIXES = ("apps/", "frontend/", "web/", "ui/")
+_UI_PRESENTATION_PREFIXES = ("apps/", "deprecated/dashboard/", "frontend/", "web/", "ui/")
 _UI_PRESENTATION_SUFFIXES = (
     ".tsx",
     ".jsx",

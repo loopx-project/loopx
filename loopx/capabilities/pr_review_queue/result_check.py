@@ -18,10 +18,12 @@ from .review_contract import (
     build_review_plan,
 )
 from .review_body import (
+    PUBLIC_REDACTION_REMEDIATION,
     author_owned_review_title_matches,
     check_review_body,
     normalized_review_prose,
     parse_model_reviewer_line,
+    public_redaction_errors,
     review_section_text,
     reviewer_declaration_lines,
     visible_review_text,
@@ -467,6 +469,12 @@ def check_review_result(
     *, current_execution: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     target = result.get("target_exact_head")
+    raw_target_repo = result.get("target_repository")
+    target_repository = (
+        str(raw_target_repo).strip().casefold()
+        if isinstance(raw_target_repo, str) and raw_target_repo.strip()
+        else None
+    )
     items = packet.get("pull_requests")
     if not isinstance(items, list):
         raise TypeError("review packet must contain pull_requests")
@@ -476,6 +484,10 @@ def check_review_result(
         if isinstance(item, Mapping)
         and build_review_plan(item)["target"]["exact_head_key"] == target
         and target is not None
+        and (
+            target_repository is None
+            or str(item.get("repository") or "").strip().casefold() == target_repository
+        )
     ]
     if len(matches) != 1:
         raise ValueError("review result must match exactly one packet PR head")
@@ -630,6 +642,8 @@ def check_review_result(
                              behavior_bearing=applicability.get("behavior_bearing_change") is True)
     errors.extend(f"review_body:{reason}" for reason in body["invalid_reasons"])
     body_text = str(result.get("review_body") or "")
+    redaction_reasons = public_redaction_errors(body_text)
+    errors.extend(f"review_body:{reason}" for reason in redaction_reasons)
     from ...control_plane.effect_runtime import effect_runtime_result
 
     execution = packet.get("reviewer_execution")
@@ -687,4 +701,5 @@ def check_review_result(
         "reviewer_execution_current_checked": current_execution is not None
         and current_execution.get("status") == "runtime_reported",
         "external_writes_performed": False,
+        **({"public_redaction_remediation": PUBLIC_REDACTION_REMEDIATION} if redaction_reasons else {}),
     }

@@ -822,6 +822,65 @@ def test_first_blocked_writeback_checks_original_lease(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_wait_command_closes_with_original_lease(hard_lease_todo_cli):
+    project, runtime, registry, run = hard_lease_todo_cli
+    code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
+    assert code == 0 and claim["execution_managed"], claim
+    code, successor = cli._run_cli(
+        registry, runtime, "todo", "add", "--goal-id", cli.GOAL_ID, "--role", "agent",
+        "--claimed-by", cli.AGENT_ID, "--text", "Deliver the independent fixture change.",
+        "--priority", "P1", "--task-class", "advancement_task", "--action-kind", "implement",
+        cwd=project,
+    )
+    assert code == 0 and successor["added"], successor
+    successor_id = successor["todo_id"]
+    code, guard = _guard(project, runtime, registry)
+    assert code == 0 and guard["normal_delivery_allowed"], guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+    proof = guard["execution_preparation"]["lease_proof"]
+    code, waiting = run(
+        "todo", "update", "--agent-id", cli.AGENT_ID, "--status", "open",
+        "--resume-when", f"todo_done:{successor_id}", "--successor-todo-id", successor_id,
+        "--claim-operation-id", claim["claim_operation_id"],
+    )
+    assert code == 0 and waiting["ok"], waiting
+
+    code, recovery = _guard(project, runtime, registry)
+    assert code == 0 and not recovery["normal_delivery_allowed"], recovery
+    assert recovery["unsettled_host_turn_recovery"]["repair"] == "blocked_writeback"
+    assert recovery["heartbeat_receipt"]["settlement_identity"] == identity
+    _, command, _ = recovery["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    values = {"<verified-blocker-id>": successor_id, "<verified-evidence-ref>": "evidence:pending-dependency"}
+    args = [values.get(arg, arg) for arg in shlex.split(command)[1:]]
+    assert args[args.index("--task-lease-idempotency-key") + 1] == proof["idempotency_key"]
+    version_index = args.index("--task-lease-expected-version") + 1
+    assert args[version_index] == str(proof["expected_version"])
+
+    journal = rollout_event_log_path(runtime, cli.GOAL_ID)
+    before = journal.read_bytes()
+    stale_version = [*args[:version_index], str(proof["expected_version"] + 1), *args[version_index + 1:]]
+    code, refused = cli._run_cli(
+        registry, runtime, *stale_version[stale_version.index("refresh-state"):], cwd=project,
+    )
+    assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
+    assert journal.read_bytes() == before
+
+    for replay in (False, True):
+        code, closed = cli._run_cli(registry, runtime, *args[args.index("refresh-state"):], cwd=project)
+        assert code == 0 and closed["settlement_identity"] == identity, closed
+        assert closed["settlement_progress"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
+        assert closed.get("idempotent_replay", False) is replay
+    assert cli._classification_count(runtime, "blocked_attempt") == 1
+    assert cli._spend_run_count(runtime) == 0
+    code, next_turn = cli._run_cli(
+        registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", cli.GOAL_ID,
+        "--agent-id", cli.AGENT_ID, "--turn-instance-id", "turn-after-verified-dependency-wait",
+        cwd=project,
+    )
+    assert code == 0 and next_turn["selected_todo"]["todo_id"] == successor_id, next_turn
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_lease_todo_cli):
     project, runtime, registry, run = hard_lease_todo_cli
 

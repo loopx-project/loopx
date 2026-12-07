@@ -994,6 +994,38 @@ def test_typed_write_serializes_conflicting_transitions_without_caller_cas(
     assert success["replayed"] is False
 
 
+def test_successive_same_effect_checkpoints_receive_distinct_operation_ids(
+    tmp_path: Path,
+    _shared_effect_runtime,
+) -> None:
+    journal_path = tmp_path / "turn.json"
+    effect_id = _effect_id("successive-checkpoints")
+    initial = _journal(effect_id)
+    first = effect_runtime.effect_runtime_result(
+        "turn_journal.write",
+        {
+            "path": str(journal_path),
+            "journal": initial,
+            "expected_effect_id": effect_id,
+        },
+    )
+    successor = {
+        **initial,
+        "completed_phases": ["host_execute", "typed_result"],
+    }
+    second = effect_runtime.effect_runtime_result(
+        "turn_journal.write",
+        {
+            "path": str(journal_path),
+            "journal": successor,
+            "expected_effect_id": effect_id,
+        },
+    )
+
+    assert first["operation_id"] != second["operation_id"]
+    assert json.loads(journal_path.read_text(encoding="utf-8")) == successor
+
+
 def test_retry_safe_typed_write_recovers_after_unexpected_runtime_exit(
     tmp_path: Path,
     monkeypatch,
