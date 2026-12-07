@@ -2,9 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { ActionError } from '../loopx/actions';
 import {
+  collectResearchStatuses,
+  exportResearchRecords,
   fetchExploreHistoryPage,
   mergeExploreHistoryEvents,
   projectExploreComparison,
+  researchSnapshotFilename,
+  searchResearchRecords,
+  validResearchDateRange,
   type ExploreComparisonGroup,
   type ExploreFindingEntry,
   type ExploreHistoryEvent,
@@ -269,7 +274,7 @@ function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
         {nodes.map(node => {
           const earlier = node.revisions.filter(rev => rev.eventId !== node.eventId);
           return (
-            <li key={node.eventId} className="goal-research-node-item">
+            <li key={node.eventId} className={`goal-research-node-item${node.superseded ? ' is-superseded' : ''}`}>
               <div className="goal-research-card-head">
                 <strong>{node.title}</strong>
                 <div className="goal-research-card-meta">
@@ -279,6 +284,7 @@ function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
                       {node.status}
                     </span>
                   )}
+                  {node.superseded && <span className="goal-research-badge">{t('loopx.research.superseded')}</span>}
                   {node.agentId && <span>{node.agentId}</span>}
                   {node.recordedAt && <time dateTime={node.recordedAt}>{formatDateTime(node.recordedAt)}</time>}
                 </div>
@@ -311,11 +317,42 @@ function NodeProgressionList({ nodes }: { nodes: ExploreNodeEntry[] }) {
   );
 }
 
+function downloadJsonSnapshot(filename: string, content: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return;
+  }
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  link.rel = 'noopener';
+  document.body?.appendChild(link);
+  link.click();
+  link.remove();
+  if (typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(href);
+  }
+}
+
 /** Read-only Explore research & multi-arm benchmark comparison section inside GoalDetails. */
-export function GoalResearch({ token, goalId }: { token?: string; goalId: string }) {
+export function GoalResearch({
+  token,
+  goalId,
+  onExportSnapshot,
+}: {
+  token?: string;
+  goalId: string;
+  onExportSnapshot?: (payload: { filename: string; content: string; recordCount: number }) => void;
+}) {
   const [state, setState] = useState<ResearchLoadState>(INITIAL_STATE);
   const [subview, setSubview] = useState<ResearchSubview>('comparison');
   const [selectedCandidate, setSelectedCandidate] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [exportNotice, setExportNotice] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const generation = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const snapshotRef = useRef<{ events: ExploreHistoryEvent[]; total: number; nextCursor: string | null }>({
@@ -324,6 +361,19 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
     nextCursor: null,
   });
   const usedCursorsRef = useRef<Set<string>>(new Set());
+
+  const resetFilters = useCallback(() => {
+    setQuery('');
+    setStatusFilter('');
+    setDateFrom('');
+    setDateTo('');
+    setSelectedCandidate(null);
+    setExportNotice(null);
+  }, []);
+
+  useEffect(() => {
+    resetFilters();
+  }, [goalId, resetFilters]);
 
   const loadInitial = useCallback(async () => {
     const current = ++generation.current;
@@ -424,10 +474,89 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
     };
   }, [loadInitial]);
 
-  const projection = useMemo(
+  const dateRangeValid = useMemo(
+    () => validResearchDateRange({ from: dateFrom || undefined, to: dateTo || undefined }),
+    [dateFrom, dateTo],
+  );
+  const hasActiveFilters = Boolean(query.trim() || statusFilter || dateFrom || dateTo);
+  const availableStatuses = useMemo(() => collectResearchStatuses(state.events), [state.events]);
+  const filteredEvents = useMemo(
+    () => (
+      !hasActiveFilters
+        ? state.events
+        : searchResearchRecords(state.events, query, statusFilter, undefined, {
+            ...(dateFrom ? { from: dateFrom } : {}),
+            ...(dateTo ? { to: dateTo } : {}),
+          })
+    ),
+    [state.events, hasActiveFilters, query, statusFilter, dateFrom, dateTo],
+  );
+
+  const visibleEventIds = useMemo(
+    () => (hasActiveFilters ? new Set(filteredEvents.map(event => event.event_id)) : undefined),
+    [hasActiveFilters, filteredEvents],
+  );
+
+  const fullProjection = useMemo(
     () => (state.loaded ? projectExploreComparison(state.events, goalId, state.total) : null),
     [state.loaded, state.events, goalId, state.total],
   );
+  const projection = useMemo(
+    () => (
+      !state.loaded
+        ? null
+        : visibleEventIds
+          ? projectExploreComparison(state.events, goalId, state.total, visibleEventIds)
+          : fullProjection
+    ),
+    [state.loaded, visibleEventIds, state.events, goalId, state.total, fullProjection],
+  );
+
+  const handleExport = useCallback(() => {
+    if (!dateRangeValid) {
+      setExportNotice({ kind: 'error', message: t('loopx.research.invalidDateRange') });
+      return;
+    }
+    try {
+      const exportedAt = new Date().toISOString();
+      const historyComplete = state.nextCursor === null && state.events.length >= state.total;
+      const content = exportResearchRecords({
+        goalId,
+        events: state.events,
+        query,
+        status: statusFilter,
+        ...(dateFrom ? { from: dateFrom } : {}),
+        ...(dateTo ? { to: dateTo } : {}),
+        complete: historyComplete,
+        stale: state.error !== null,
+        exportedAt,
+      });
+      const filename = researchSnapshotFilename(goalId, exportedAt);
+      const recordCount = filteredEvents.length;
+      if (onExportSnapshot) {
+        onExportSnapshot({ filename, content, recordCount });
+      } else {
+        downloadJsonSnapshot(filename, content);
+      }
+      setExportNotice({ kind: 'ok', message: t('loopx.research.exportedNotice', recordCount) });
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      setExportNotice({ kind: 'error', message: t('loopx.research.exportError', detail) });
+    }
+  }, [
+    dateRangeValid,
+    state.nextCursor,
+    state.events,
+    state.total,
+    state.error,
+    goalId,
+    query,
+    statusFilter,
+    dateFrom,
+    dateTo,
+    filteredEvents.length,
+    onExportSnapshot,
+  ]);
 
   if (state.loading && !state.loaded) {
     return <p className="goal-empty" role="status">{t('common.loading')}</p>;
@@ -444,15 +573,19 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
     );
   }
 
-  if (!projection) return null;
+  if (!projection || !fullProjection) return null;
 
+  const hasLoadedContent =
+    fullProjection.comparisonGroups.length > 0 ||
+    fullProjection.findings.length > 0 ||
+    fullProjection.nodes.length > 0;
   const hasAnyContent =
     projection.comparisonGroups.length > 0 ||
     projection.findings.length > 0 ||
     projection.nodes.length > 0;
   const hasMore = state.nextCursor !== null;
 
-  if (!hasAnyContent && !hasMore && !state.error) {
+  if (!hasLoadedContent && !hasMore && !state.error) {
     return (
       <div className="goal-research">
         <div className="goal-research-toolbar">
@@ -465,7 +598,7 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
 
   const hasComparison = projection.comparisonGroups.length > 0;
   const activeSubview: ResearchSubview = hasComparison ? subview : 'findings';
-  const showPartialBanner = state.nextCursor !== null || !projection.complete;
+  const showPartialBanner = state.nextCursor !== null || !fullProjection.complete;
 
   return (
     <div className="goal-research" aria-busy={state.loading || state.loadingMore}>
@@ -490,10 +623,102 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
             </div>
           )}
         </div>
-        <button type="button" className="ghost" onClick={() => void loadInitial()}>
-          {t('loopx.research.refresh')}
-        </button>
+        <div className="goal-research-actions">
+          <button
+            type="button"
+            className="ghost"
+            disabled={!dateRangeValid}
+            onClick={handleExport}
+          >
+            {t('loopx.research.exportJson')}
+          </button>
+          <button type="button" className="ghost" onClick={() => void loadInitial()}>
+            {t('loopx.research.refresh')}
+          </button>
+        </div>
       </div>
+
+      {hasLoadedContent && (
+        <div className="goal-research-query-bar" role="search" aria-label={t('loopx.research.searchLabel')}>
+          <input
+            type="search"
+            className="goal-research-search"
+            aria-label={t('loopx.research.searchLabel')}
+            placeholder={t('loopx.research.searchPlaceholder')}
+            value={query}
+            onChange={event => {
+              setQuery(event.target.value);
+              setExportNotice(null);
+            }}
+          />
+          {availableStatuses.length > 0 && (
+            <select
+              className="goal-research-select"
+              aria-label={t('loopx.research.statusFilterLabel')}
+              value={statusFilter}
+              onChange={event => {
+                setStatusFilter(event.target.value);
+                setExportNotice(null);
+              }}
+            >
+              <option value="">{t('loopx.research.statusAll')}</option>
+              {availableStatuses.map(status => (
+                <option key={status} value={status}>{status}</option>
+              ))}
+            </select>
+          )}
+          <label className="goal-research-date-field">
+            <span>{t('loopx.research.dateFromLabel')}</span>
+            <input
+              type="date"
+              className="goal-research-date"
+              aria-label={t('loopx.research.dateFromLabel')}
+              value={dateFrom}
+              onChange={event => {
+                setDateFrom(event.target.value);
+                setExportNotice(null);
+              }}
+            />
+          </label>
+          <label className="goal-research-date-field">
+            <span>{t('loopx.research.dateToLabel')}</span>
+            <input
+              type="date"
+              className="goal-research-date"
+              aria-label={t('loopx.research.dateToLabel')}
+              value={dateTo}
+              onChange={event => {
+                setDateTo(event.target.value);
+                setExportNotice(null);
+              }}
+            />
+          </label>
+          {hasActiveFilters && (
+            <button type="button" className="ghost" onClick={resetFilters}>
+              {t('loopx.research.clearFilters')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!dateRangeValid && (
+        <p className="goal-failure" role="alert">{t('loopx.research.invalidDateRange')}</p>
+      )}
+
+      {hasActiveFilters && dateRangeValid && (
+        <p className="goal-research-match-count" role="status">
+          {t('loopx.research.matchCount', filteredEvents.length, state.events.length)}
+        </p>
+      )}
+
+      {exportNotice && (
+        <p
+          className={exportNotice.kind === 'error' ? 'goal-failure' : 'goal-research-export-status'}
+          role={exportNotice.kind === 'error' ? 'alert' : 'status'}
+        >
+          {exportNotice.message}
+        </p>
+      )}
 
       {state.error && (
         <p className="goal-failure" role="alert">
@@ -510,7 +735,7 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
 
       {showPartialBanner && (
         <div className="goal-research-banner" role="status">
-          <span>{t('loopx.research.partialBanner', projection.loadedEvents, projection.totalEvents)}</span>
+          <span>{t('loopx.research.partialBanner', fullProjection.loadedEvents, fullProjection.totalEvents)}</span>
           {state.nextCursor !== null && (
             <button
               type="button"
@@ -521,6 +746,15 @@ export function GoalResearch({ token, goalId }: { token?: string; goalId: string
               {state.loadingMore ? t('common.loading') : t('loopx.research.loadMore')}
             </button>
           )}
+        </div>
+      )}
+
+      {hasActiveFilters && dateRangeValid && !hasAnyContent && (
+        <div className="goal-research-banner" role="status">
+          <span>{t('loopx.research.noMatchingRecords')}</span>
+          <button type="button" className="ghost" onClick={resetFilters}>
+            {t('loopx.research.clearFilters')}
+          </button>
         </div>
       )}
 
