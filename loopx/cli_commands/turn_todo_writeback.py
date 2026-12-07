@@ -110,7 +110,7 @@ def refresh_turn_candidate(
     rebound_lease_active: bool, retry_failed_turn: bool, no_global_sync: bool,
     goal_ref: Mapping[str, object] | None, completion_todo_id: str | None = None,
     completion_turn_key: str | None = None, staged_replan_successor_todo_id: str | None = None,
-    dry_run: bool = False,
+    dry_run: bool = False, retain_pending_completion: bool = False,
 ) -> dict[str, object]:
     """Run refresh_state_run safely for preview or writeback settlement."""
     result_kind = str(result.get("result_kind") or "")
@@ -142,11 +142,14 @@ def refresh_turn_candidate(
         return refresh_state_fn(**kwargs)
     try:
         return refresh_state_fn(**kwargs)
-    except (RefreshTaskLeaseUnavailable, AccountableCompletionPending):
-        # The original Turn can resume after its prerequisite is restored.
-        # Keep its saved result and independent validation available to the
-        # Todo completion owner.
+    except RefreshTaskLeaseUnavailable:
         raise
+    except AccountableCompletionPending as exc:
+        if retain_pending_completion:
+            # The delegation owner must be able to settle the saved result
+            # and validation after completing the bound Todo.
+            raise
+        return _rejection_payload(exc)
     except (
         ReplanWritebackRejected,
         LocalCoordinationAuthorityRejection,
