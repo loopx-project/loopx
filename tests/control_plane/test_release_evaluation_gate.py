@@ -1306,11 +1306,16 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         == []
     )
 
-    # 3. Commit-SHA-mismatched attestation rejects and enforces B cap
-    mismatch_doc = copy.deepcopy(candidate)
-    mismatch_doc["held_out_verify_tree_attestation"] = _valid_held_out_attestation(
-        candidate_core_sha="f" * 40
+    # 3. Commit-SHA-mismatched attestation is non-qualifying (enforces B <= 16 without hard schema error)
+    mismatch_att = _valid_held_out_attestation(candidate_core_sha="f" * 40)
+    mismatch_ok, mismatch_att_issues = validate_held_out_verify_tree_attestation(
+        mismatch_att, expected_commit=candidate_commit
     )
+    assert mismatch_ok is False
+    assert mismatch_att_issues == ["held_out_verify_tree_attestation_commit_mismatch"]
+
+    mismatch_doc = copy.deepcopy(candidate)
+    mismatch_doc["held_out_verify_tree_attestation"] = mismatch_att
     mismatch_issues = validate_evaluation_document(
         mismatch_doc,
         horizon=horizon_v2,
@@ -1319,14 +1324,61 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         prior_evaluation=v240,
         evaluations_dir=dest,
     )
-    assert "held_out_verify_tree_attestation_commit_mismatch" in mismatch_issues
+    assert "held_out_verify_tree_attestation_commit_mismatch" not in mismatch_issues
     assert "b_cap_exceeded_without_held_out_verify_tree_attestation:8.2" in mismatch_issues
 
-    # 4. Failing attestation (exit_code != 0 or failed_count > 0) rejects and enforces B cap
-    failing_doc = copy.deepcopy(candidate)
+    degraded_mismatch = copy.deepcopy(degraded)
+    degraded_mismatch["held_out_verify_tree_attestation"] = mismatch_att
+    assert (
+        validate_evaluation_document(
+            degraded_mismatch,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+
+    # 4. Well-formed failing attestation (exit_code != 0 or failed_count > 0):
+    #    - Preserved honestly as diagnostic evidence when all B <= 16 (public baseline fallback passes)
+    #    - Rejects with b_cap_exceeded_without_held_out_verify_tree_attestation when any B > 16
     failing_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
     failing_att["exit_code"] = 1
     failing_att["failed_count"] = 2
+    fail_ok, fail_att_issues = validate_held_out_verify_tree_attestation(
+        failing_att, expected_commit=candidate_commit
+    )
+    assert fail_ok is False
+    assert fail_att_issues == ["held_out_verify_tree_attestation_failed"]
+
+    degraded_failing = copy.deepcopy(degraded)
+    degraded_failing["held_out_verify_tree_attestation"] = failing_att
+    assert (
+        validate_evaluation_document(
+            degraded_failing,
+            horizon=horizon_v2,
+            expected_version="2.6.0",
+            candidate_source=candidate_source,
+            prior_evaluation=v240,
+            evaluations_dir=dest,
+        )
+        == []
+    )
+    degraded_failing_path = dest / "history" / "v2.6.0.json"
+    degraded_failing_path.write_text(
+        json.dumps(degraded_failing, indent=2), encoding="utf-8"
+    )
+    degraded_failing_gate = validate_release_evaluation_gate(
+        evaluations_dir=dest,
+        candidate_source=candidate_source,
+        prior_stable_version="2.4.0",
+    )
+    assert degraded_failing_gate["ready"] is True
+    assert degraded_failing_gate["issues"] == []
+
+    failing_doc = copy.deepcopy(candidate)
     failing_doc["held_out_verify_tree_attestation"] = failing_att
     failing_issues = validate_evaluation_document(
         failing_doc,
@@ -1336,10 +1388,11 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         prior_evaluation=v240,
         evaluations_dir=dest,
     )
-    assert "held_out_verify_tree_attestation_failed" in failing_issues
+    assert "held_out_verify_tree_attestation_failed" not in failing_issues
     assert "b_cap_exceeded_without_held_out_verify_tree_attestation:8.2" in failing_issues
 
     # 5. Private path / suites/... snippet / unexpected private field fails closed
+    #    on BOTH passing and failing attestations, even when all B <= 16
     synthetic_users_path = "/" + "Users/example/loopx-verify-trees"
     synthetic_home_path = "/" + "home/example/loopx-verify-trees"
     synthetic_tmp_path = "/" + "tmp/private-run"
@@ -1353,25 +1406,47 @@ def test_held_out_verify_tree_attestation_and_b_cap_enforcement(tmp_path: Path) 
         ("bad_manifest_sha", {"manifest_sha256": "deadbeef"}),
         ("negative_count", {"skipped_count": -1}),
     ):
-        bad_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
-        bad_att.update(bad_patch)
-        ok, att_issues = validate_held_out_verify_tree_attestation(
-            bad_att, expected_commit=candidate_commit
-        )
-        assert ok is False, f"expected {label} to fail"
-        assert att_issues, f"expected issues for {label}"
-        if label in {
-            "local_users_path",
-            "local_home_path",
-            "local_tmp_path",
-            "suites_snippet",
-        }:
-            assert "held_out_verify_tree_attestation_private_content" in att_issues
-        if label == "unexpected_field":
-            assert (
-                "held_out_verify_tree_attestation_unexpected_fields:private_suite_note"
-                in att_issues
+        for outcome_label, outcome_patch in (
+            ("passing", {"exit_code": 0, "failed_count": 0}),
+            ("failing", {"exit_code": 1, "failed_count": 2}),
+        ):
+            bad_att = _valid_held_out_attestation(candidate_core_sha=candidate_commit)
+            bad_att.update(outcome_patch)
+            bad_att.update(bad_patch)
+            ok, att_issues = validate_held_out_verify_tree_attestation(
+                bad_att, expected_commit=candidate_commit
             )
+            assert ok is False, f"expected {label} ({outcome_label}) to fail"
+            assert att_issues, f"expected issues for {label} ({outcome_label})"
+            capped_doc = copy.deepcopy(degraded)
+            capped_doc["held_out_verify_tree_attestation"] = bad_att
+            doc_issues = validate_evaluation_document(
+                capped_doc,
+                horizon=horizon_v2,
+                expected_version="2.6.0",
+                candidate_source=candidate_source,
+                prior_evaluation=v240,
+                evaluations_dir=dest,
+            )
+            assert doc_issues, f"expected capped doc to fail closed for {label} ({outcome_label})"
+            assert "held_out_verify_tree_attestation_failed" not in doc_issues
+            if label in {
+                "local_users_path",
+                "local_home_path",
+                "local_tmp_path",
+                "suites_snippet",
+            }:
+                assert "held_out_verify_tree_attestation_private_content" in att_issues
+                assert "held_out_verify_tree_attestation_private_content" in doc_issues
+            if label == "unexpected_field":
+                assert (
+                    "held_out_verify_tree_attestation_unexpected_fields:private_suite_note"
+                    in att_issues
+                )
+                assert (
+                    "held_out_verify_tree_attestation_unexpected_fields:private_suite_note"
+                    in doc_issues
+                )
 
     # 6. Historical ledger tree remains 100% valid & passing
     full_receipt = validate_evaluation_ledger_tree(

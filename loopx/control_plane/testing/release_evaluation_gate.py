@@ -673,16 +673,28 @@ def _is_valid_iso_timestamp(value: object) -> bool:
     return parsed.tzinfo is not None
 
 
-def validate_held_out_verify_tree_attestation(
+@dataclass(frozen=True)
+class _HeldOutVerifyTreeAttestationCheck:
+    qualified: bool
+    errors: list[str]
+    qualification_issues: list[str]
+
+
+def _inspect_held_out_verify_tree_attestation(
     raw_attestation: object,
     *,
     expected_commit: str | None = None,
-) -> tuple[bool, list[str]]:
-    """Validate a public-safe held_out_verify_tree_attestation_v0 receipt."""
+) -> _HeldOutVerifyTreeAttestationCheck:
+    """Separate hard structural/public-safe errors from passing qualification status."""
     if not isinstance(raw_attestation, Mapping):
-        return False, ["held_out_verify_tree_attestation_must_be_object"]
+        return _HeldOutVerifyTreeAttestationCheck(
+            qualified=False,
+            errors=["held_out_verify_tree_attestation_must_be_object"],
+            qualification_issues=[],
+        )
 
-    issues: list[str] = []
+    errors: list[str] = []
+    qualification_issues: list[str] = []
     private_leak = _contains_private_verify_tree_text(raw_attestation)
     if not private_leak:
         try:
@@ -692,7 +704,7 @@ def validate_held_out_verify_tree_attestation(
         except ValueError:
             private_leak = True
     if private_leak:
-        issues.append("held_out_verify_tree_attestation_private_content")
+        errors.append("held_out_verify_tree_attestation_private_content")
 
     unknown = sorted(
         str(key)
@@ -700,7 +712,7 @@ def validate_held_out_verify_tree_attestation(
         if str(key) not in _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS
     )
     if unknown:
-        issues.append(
+        errors.append(
             f"held_out_verify_tree_attestation_unexpected_fields:{','.join(unknown)}"
         )
 
@@ -710,7 +722,7 @@ def validate_held_out_verify_tree_attestation(
         if field not in raw_attestation
     )
     if missing:
-        issues.append(
+        errors.append(
             f"held_out_verify_tree_attestation_missing_fields:{','.join(missing)}"
         )
 
@@ -719,17 +731,17 @@ def validate_held_out_verify_tree_attestation(
         and raw_attestation.get("schema_version")
         != HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION
     ):
-        issues.append("held_out_verify_tree_attestation_invalid_schema_version")
+        errors.append("held_out_verify_tree_attestation_invalid_schema_version")
 
     if "pack_id" in raw_attestation and not _is_safe_attestation_token(
         raw_attestation.get("pack_id")
     ):
-        issues.append("held_out_verify_tree_attestation_invalid_pack_id")
+        errors.append("held_out_verify_tree_attestation_invalid_pack_id")
 
     if "tier" in raw_attestation and not _is_safe_attestation_token(
         raw_attestation.get("tier")
     ):
-        issues.append("held_out_verify_tree_attestation_invalid_tier")
+        errors.append("held_out_verify_tree_attestation_invalid_tier")
 
     if "candidate_core_sha" in raw_attestation:
         raw_core_sha = raw_attestation.get("candidate_core_sha")
@@ -737,14 +749,16 @@ def validate_held_out_verify_tree_attestation(
             not isinstance(raw_core_sha, str)
             or _HEX_SHA_RE.fullmatch(raw_core_sha.strip().lower()) is None
         ):
-            issues.append(
+            errors.append(
                 "held_out_verify_tree_attestation_invalid_candidate_core_sha"
             )
         elif (
             expected_commit is not None
             and raw_core_sha.strip().lower() != expected_commit.strip().lower()
         ):
-            issues.append("held_out_verify_tree_attestation_commit_mismatch")
+            qualification_issues.append(
+                "held_out_verify_tree_attestation_commit_mismatch"
+            )
 
     if "pinned_tree_sha" in raw_attestation:
         raw_tree_sha = raw_attestation.get("pinned_tree_sha")
@@ -752,7 +766,7 @@ def validate_held_out_verify_tree_attestation(
             not isinstance(raw_tree_sha, str)
             or _HEX_SHA_RE.fullmatch(raw_tree_sha.strip().lower()) is None
         ):
-            issues.append(
+            errors.append(
                 "held_out_verify_tree_attestation_invalid_pinned_tree_sha"
             )
 
@@ -763,7 +777,7 @@ def validate_held_out_verify_tree_attestation(
                 not isinstance(raw_digest, str)
                 or _HEX_64_RE.fullmatch(raw_digest.strip().lower()) is None
             ):
-                issues.append(
+                errors.append(
                     f"held_out_verify_tree_attestation_invalid_{digest_field}"
                 )
 
@@ -771,19 +785,19 @@ def validate_held_out_verify_tree_attestation(
         if count_field in raw_attestation:
             raw_count = raw_attestation.get(count_field)
             if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
-                issues.append(
+                errors.append(
                     f"held_out_verify_tree_attestation_invalid_{count_field}"
                 )
 
     if "exit_code" in raw_attestation:
         raw_exit = raw_attestation.get("exit_code")
         if isinstance(raw_exit, bool) or not isinstance(raw_exit, int):
-            issues.append("held_out_verify_tree_attestation_invalid_exit_code")
+            errors.append("held_out_verify_tree_attestation_invalid_exit_code")
 
     if "generated_at" in raw_attestation and not _is_valid_iso_timestamp(
         raw_attestation.get("generated_at")
     ):
-        issues.append("held_out_verify_tree_attestation_invalid_generated_at")
+        errors.append("held_out_verify_tree_attestation_invalid_generated_at")
 
     exit_code_val = raw_attestation.get("exit_code")
     failed_count_val = raw_attestation.get("failed_count")
@@ -795,10 +809,27 @@ def validate_held_out_verify_tree_attestation(
         and failed_count_val >= 0
         and (exit_code_val != 0 or failed_count_val != 0)
     ):
-        issues.append("held_out_verify_tree_attestation_failed")
+        qualification_issues.append("held_out_verify_tree_attestation_failed")
 
-    deduped = sorted(set(issues))
-    return (not deduped), deduped
+    deduped_errors = sorted(set(errors))
+    deduped_qualification = sorted(set(qualification_issues))
+    return _HeldOutVerifyTreeAttestationCheck(
+        qualified=(not deduped_errors and not deduped_qualification),
+        errors=deduped_errors,
+        qualification_issues=deduped_qualification,
+    )
+
+
+def validate_held_out_verify_tree_attestation(
+    raw_attestation: object,
+    *,
+    expected_commit: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Validate whether a public-safe held_out_verify_tree_attestation_v0 receipt qualifies."""
+    check = _inspect_held_out_verify_tree_attestation(
+        raw_attestation, expected_commit=expected_commit
+    )
+    return check.qualified, sorted(set([*check.errors, *check.qualification_issues]))
 
 
 def _extract_held_out_verify_tree_attestation(
@@ -1342,11 +1373,11 @@ def _validate_evaluation_against_specs(
     )
     has_valid_held_out_attestation = False
     if has_att_field and raw_att is not None:
-        att_ok, att_issues = validate_held_out_verify_tree_attestation(
+        att_check = _inspect_held_out_verify_tree_attestation(
             raw_att, expected_commit=expected_commit
         )
-        issues.extend(att_issues)
-        has_valid_held_out_attestation = att_ok
+        issues.extend(att_check.errors)
+        has_valid_held_out_attestation = att_check.qualified
 
     resolved_spec = _resolve_rubric_for_evaluation(
         evaluation,
