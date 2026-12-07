@@ -1,0 +1,204 @@
+"""Regression tests for LOOPX_RUNTIME_ROOT forwarding in scripts/install-local.sh."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install-local.sh"
+
+
+def _clean_install_env(home: Path) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT", "LOOPX_RELEASE_ROOT"}
+    }
+    codex_home = home / ".codex"
+    env.update(
+        {
+            "HOME": str(home),
+            "CODEX_HOME": str(codex_home),
+            "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+            "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
+            "LOOPX_RELEASES_DIR": str(home / ".local" / "share" / "loopx" / "releases"),
+            "LOOPX_MAN_ROOT": str(home / ".local" / "share" / "man"),
+            "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
+            "LOOPX_PYTHON": sys.executable,
+            "LOOPX_USAGE_PING": "0",
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
+            "LOOPX_INSTALL_GUARD_HELD": "0",
+            "SHELL": "/bin/zsh",
+        }
+    )
+    return env
+
+
+def test_install_local_help_documents_runtime_root() -> None:
+    result = subprocess.run(
+        ["bash", str(INSTALL_SCRIPT), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LOOPX_RUNTIME_ROOT=/path" in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("runtime_root_env", "expected_prefix"),
+    [
+        (None, []),
+        ("", []),
+        (" /tmp/my loopx root ", ["--runtime-root", " /tmp/my loopx root "]),
+    ],
+)
+def test_run_loopx_cli_forwards_literal_runtime_root_only_when_non_empty(
+    tmp_path: Path,
+    runtime_root_env: str | None,
+    expected_prefix: list[str],
+) -> None:
+    script = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    function = script.split("run_loopx_cli() {", 1)[1].split("\n}\n", 1)[0]
+    recorder = tmp_path / "record-argv"
+    recorder.write_text(
+        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    recorder.chmod(0o755)
+
+    env = {k: v for k, v in os.environ.items() if k != "LOOPX_RUNTIME_ROOT"}
+    if runtime_root_env is not None:
+        env["LOOPX_RUNTIME_ROOT"] = runtime_root_env
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail\nrun_loopx_cli() {"
+            + function
+            + '\n}\nrun_loopx_cli "$1" --format json authority-archive upgrade --all-known --execute',
+            "runtime-root-test",
+            str(recorder),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [
+        *expected_prefix,
+        "--format",
+        "json",
+        "authority-archive",
+        "upgrade",
+        "--all-known",
+        "--execute",
+    ]
+
+
+def test_install_local_dual_default_registries_conflict_and_runtime_root_override(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    current_root = home / ".loopx"
+    legacy_root = home / ".codex" / "loopx"
+    current_root.mkdir(parents=True)
+    legacy_root.mkdir(parents=True)
+    (current_root / "registry.global.json").write_text('{"goals": []}\n', encoding="utf-8")
+    (legacy_root / "registry.global.json").write_text('{"goals": []}\n', encoding="utf-8")
+    empty_cwd = tmp_path / "clean-cwd"
+    empty_cwd.mkdir()
+
+    base_env = _clean_install_env(home)
+    bin_dir = Path(base_env["LOOPX_BIN_DIR"])
+
+    # With LOOPX_RUNTIME_ROOT explicitly set, authority-archive upgrade and extension doctor succeed.
+    succeeded = subprocess.run(
+        [str(INSTALL_SCRIPT)],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "LOOPX_RUNTIME_ROOT": str(current_root),
+            "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_SKILL": "1",
+            "LOOPX_INSTALL_SLASH_COMMANDS": "0",
+            "LOOPX_INSTALL_REVALIDATE_EXTENSIONS": "1",
+            "LOOPX_RELEASE_ID": "dual-conflict-pass",
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert succeeded.returncode == 0, f"stdout:\n{succeeded.stdout}\nstderr:\n{succeeded.stderr}"
+    assert "loopx installed locally" in succeeded.stdout, succeeded.stdout
+    assert (bin_dir / "loopx").is_symlink()
+    active_target = (bin_dir / "loopx").resolve()
+    assert active_target.parents[1].name == "dual-conflict-pass"
+    assert "failed post-install doctor revalidation" not in succeeded.stderr, succeeded.stderr
+
+    # Without LOOPX_RUNTIME_ROOT, dual default registries must still fail closed before activation
+    # and keep the active release unchanged.
+    failed = subprocess.run(
+        [str(INSTALL_SCRIPT)],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_INSTALL_CANARY": "0",
+            "LOOPX_INSTALL_SKILL": "0",
+            "LOOPX_INSTALL_SLASH_COMMANDS": "0",
+            "LOOPX_RELEASE_ID": "dual-conflict-fail",
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert failed.returncode != 0, failed.stdout
+    combined_failure = failed.stdout + "\n" + failed.stderr
+    assert "Both default LoopX registries exist" in combined_failure, combined_failure
+    assert (bin_dir / "loopx").resolve() == active_target
+
+    # Canary-only doctor path also fails closed without LOOPX_RUNTIME_ROOT and succeeds with it.
+    # Run from the staged release copy so @botiverse/oar is present in fresh git worktrees too.
+    release_installer = active_target.parents[1] / "scripts" / "install-local.sh"
+    canary_failed = subprocess.run(
+        [str(release_installer)],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "LOOPX_PROMOTE_DEFAULT": "0",
+            "LOOPX_INSTALL_CANARY": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert canary_failed.returncode != 0, canary_failed.stdout
+
+    canary_succeeded = subprocess.run(
+        [str(release_installer)],
+        cwd=empty_cwd,
+        env={
+            **base_env,
+            "LOOPX_RUNTIME_ROOT": str(current_root),
+            "LOOPX_PROMOTE_DEFAULT": "0",
+            "LOOPX_INSTALL_CANARY": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert canary_succeeded.returncode == 0, (
+        f"stdout:\n{canary_succeeded.stdout}\nstderr:\n{canary_succeeded.stderr}"
+    )
+    assert "loopx checkout installed as canary only" in canary_succeeded.stdout, canary_succeeded.stdout

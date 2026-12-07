@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ...public_safe_text import find_private_text_match, find_public_safe_local_path
+from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.public_safety import validate_public_safe_value
 from .release_metadata import checkout_release_metadata
 
@@ -30,7 +31,6 @@ _SEMVER_RE = re.compile(
     r"(?:[-+][0-9A-Za-z.-]+)?$"
 )
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ATTESTATION_TOKEN_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9_.:@+/\-]{0,159}$"
 )
@@ -775,7 +775,7 @@ def _inspect_held_out_verify_tree_attestation(
             raw_digest = raw_attestation.get(digest_field)
             if (
                 not isinstance(raw_digest, str)
-                or _HEX_64_RE.fullmatch(raw_digest.strip().lower()) is None
+                or BARE_SHA256_PATTERN.fullmatch(raw_digest) is None
             ):
                 errors.append(
                     f"held_out_verify_tree_attestation_invalid_{digest_field}"

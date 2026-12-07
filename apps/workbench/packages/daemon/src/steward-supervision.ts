@@ -1764,10 +1764,16 @@ export class StewardSupervisionService {
                 threadId: thread.id,
                 turnId: latestTurnId,
               });
+              const haltedSiblings = admitted.task.planId
+                ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
+                : [];
               this.opts.dispatch.notifyMainWake(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
                 detail: state.alert_summary,
+                replanNeeded: true,
+                replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'transient_retries_exhausted',
+                ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
               });
             }
           } else {
@@ -1784,10 +1790,21 @@ export class StewardSupervisionService {
               state.updated_at = checkedAt;
               this.upsertState(state);
               this.logEvent(alertKind, state.alert_summary, { threadId: thread.id, turnId: latestTurnId });
+              const haltedSiblings =
+                alertKind === 'permanent_error' && admitted.task.planId
+                  ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
+                  : [];
               this.opts.dispatch.notifyMainWake(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
                 detail: state.alert_summary,
+                replanNeeded: alertKind === 'permanent_error',
+                ...(alertKind === 'permanent_error'
+                  ? {
+                      replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+                      ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
+                    }
+                  : {}),
               });
             }
           }
