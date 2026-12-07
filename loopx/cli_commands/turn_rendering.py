@@ -320,6 +320,8 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
             call = native_calls.get(role)
             if isinstance(call, dict):
                 status = "returned" if call.get("returned") else "result unobserved"
+                if call.get("receipt_correction") is True:
+                    status += ", receipt correction"
                 lines.append(f"- {role}_native_call: {call.get('sequence')} ({status})")
     token_usage = role_preview.get("token_usage")
     if isinstance(token_usage, dict):

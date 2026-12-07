@@ -623,15 +623,16 @@ function validCodexNativeCalls(value: unknown, sessions: JsonObject): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const calls = asObject(value);
   const controller = asObject(calls.controller), worker = asObject(calls.worker);
-  const validOrder = !Object.hasOwn(calls, "worker") ? controller.sequence === 1
-    : typeof worker.sequence === "number" && (
-      (controller.sequence === worker.sequence && controller.returned === true)
-      || (controller.sequence === worker.sequence + 1 && worker.returned === true)
-    );
+  const correcting = controller.receipt_correction === true;
+  const validOrder = !Object.hasOwn(calls, "worker") ? !correcting && controller.sequence === 1
+    : typeof worker.sequence === "number" && (correcting
+      ? controller.sequence === worker.sequence + 2 && worker.returned === true
+      : (controller.sequence === worker.sequence && controller.returned === true)
+        || (controller.sequence === worker.sequence + 1 && worker.returned === true));
   return validOrder && Object.entries(calls).every(([role, raw]) => {
     const call = asObject(raw);
     return (role === "controller" || role === "worker")
-      && Object.keys(call).length === 3
+      && Object.keys(call).length === (role === "controller" && correcting ? 4 : 3)
       && typeof call.sequence === "number" && Number.isSafeInteger(call.sequence) && call.sequence > 0
       && typeof call.input_sha256 === "string" && BARE_SHA256_PATTERN.test(call.input_sha256)
       && typeof call.returned === "boolean" && (!call.returned || Object.hasOwn(sessions, role));

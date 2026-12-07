@@ -258,6 +258,25 @@ test("native calls keep the input identity until that role returns", async () =>
     await commitTurnJournal({path, journal: observation({
       controller: nextController, worker: workerReturned,
     }, both)});
+    const correction = {sequence: 3, input_sha256: "e".repeat(64), returned: false, receipt_correction: true};
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: correction, worker: workerReturned,
+    }, both)}), /cannot replace or skip/);
+    await commitTurnJournal({path, journal: observation({
+      controller: {...nextController, returned: true}, worker: workerReturned,
+    }, both)});
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: {sequence: 3, input_sha256: correction.input_sha256, returned: false}, worker: workerReturned,
+    }, both)}), /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: observation({
+      controller: correction, worker: workerReturned,
+    }, both)});
+    await commitTurnJournal({path, journal: observation({
+      controller: {...correction, returned: true}, worker: workerReturned,
+    }, both)});
+    await assert.rejects(commitTurnJournal({path, journal: observation({
+      controller: {...correction, sequence: 4}, worker: workerReturned,
+    }, both)}), /codex_role_observation_invalid/);
   } finally {
     await rm(root, {recursive: true, force: true});
   }

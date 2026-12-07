@@ -30,7 +30,7 @@ from .codex_cli import (
 from .decision_capture import open_regular_capture
 from .codex_sessions import codex_session_profile_digest
 from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
-from .executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS
+from .executor import MATERIAL_HOST_RESULT_KINDS, STOP_HOST_RESULT_KINDS, RoleReceiptRemediation
 from .host_failure import BuiltInHostError
 from .host_process_transport import HostOutputLines
 from .journal_store import remember_controller_turn, turn_journal_path, turn_runtime_artifact_mutation
@@ -156,6 +156,7 @@ def run_codex_roles(
     model: str | None, reasoning_effort: str | None, timeout_seconds: float, write_scope: str,
     profile_digest: str,
     admission: FirstPartyHostGoalAdmission, record_observation: Callable[[Mapping[str, Any]], None],
+    receipt_remediation: RoleReceiptRemediation,
     inherited_sessions: Mapping[str, str] | None = None,
     operator_input_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -226,8 +227,10 @@ def run_codex_roles(
             })
         return True
 
-    def send(role: str, message: str, schema: dict[str, Any], *, foreground: bool = False,
-             running_check: Callable[[], None] = check_running) -> dict[str, Any]:
+    def send(
+        role: str, message: str, schema: dict[str, Any], *, foreground: bool = False,
+        read_only: bool = False, running_check: Callable[[], None] = check_running,
+    ) -> dict[str, Any]:
         current_profile = codex_session_profile_digest(project=workspace, codex_bin=binary,
             home=Path(os.environ.get("CODEX_HOME") or "~/.codex"), model=model,
             reasoning_effort=reasoning_effort, sandbox="workspace_only")
@@ -238,8 +241,10 @@ def run_codex_roles(
             "input_sha256": hashlib.sha256(message.encode()).hexdigest(),
             "returned": False,
         }
+        if read_only:
+            call["receipt_correction"] = True
         previous = sessions.get(role)
-        if foreground and previous is None:
+        if (foreground or read_only) and previous is None:
             raise BuiltInHostError("original_controller_session_unavailable")
         # A foreground reply must match its known Controller. The Worker can
         # discover its identity concurrently, so only the main path snapshots peers.
@@ -297,10 +302,13 @@ def run_codex_roles(
         with tempfile.TemporaryDirectory(prefix="loopx-codex-role-") as directory:
             schema_path, output = Path(directory) / "schema.json", Path(directory) / "result.json"
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
+            config_arguments = (
+                _role_options(workspace, binary, remaining(), read_only=True) if foreground or read_only else options
+            )
             command = _codex_command(codex_bin=binary, project=workspace, schema_path=schema_path,
                 output_path=output, sandbox=None, model=model, reasoning_effort=reasoning_effort,
                 session_id=previous, mcp_server=None, mcp_turn_environment={},
-                config_arguments=_role_options(workspace, binary, remaining(), read_only=True) if foreground else options)
+                config_arguments=config_arguments)
             if foreground:
                 running_check()
             else:
@@ -400,8 +408,26 @@ def run_codex_roles(
                 raise ValueError("Controller returned an ambiguous decision")
             if "worker" not in native_calls and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
                 raise ValueError("Controller material result requires a Worker return")
+            normalized = normalize_codex_result(request, result)
+            if "worker" in native_calls and (remediation := receipt_remediation(normalized)):
+                # A rejected receipt grants no new work. Resume only its original
+                # Controller with the existing deadline and a read-only profile.
+                correction = send(
+                    "controller",
+                    "Correct the original Turn receipt. Use the Worker result already delivered. "
+                    "Keep the original evidence and correct its contract fields. "
+                    "Do not change artifacts or request more work. When the admitted Goal path remains valid, "
+                    "reuse the current checkpoint with vision_unchanged_reason and leave agent_vision_json empty. "
+                    "Return only the corrected result.\n\n"
+                    + remediation + f"\n\nDelivery reference: {uuid.uuid4().hex}",
+                    _object_schema({"instruction": {"type": "null"}, "result": result_schema}),
+                    read_only=True,
+                )
+                if (correction.keys() == {"instruction", "result"} and correction["instruction"] is None
+                        and isinstance(correction["result"], dict)):
+                    normalized = normalize_codex_result(request, correction["result"])
             record_observation({"token_usage": {role: tokens for role, tokens in role_tokens.items() if tokens is not None}})
-            return normalize_codex_result(request, result)
+            return normalized
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
             raise ValueError("Controller returned an invalid scoped instruction")
         worker_input = (instruction + "\nReturn a finding and workspace-relative artifact references."
@@ -425,7 +451,11 @@ def recover_codex_role_result(
     calls = observation.get("native_calls")
     if isinstance(calls, Mapping):
         worker = calls.get("worker", {})
-        if not worker.get("returned") or calls["controller"]["sequence"] != worker["sequence"] + 1:
+        controller_call = calls.get("controller", {})
+        if not worker.get("returned"):
+            return None
+        expected_offset = 2 if controller_call.get("receipt_correction") is True else 1
+        if controller_call.get("sequence") != worker["sequence"] + expected_offset:
             return None
     digest = native_role_input_sha256(observation, "controller")
     controller = observation["sessions"].get("controller")
