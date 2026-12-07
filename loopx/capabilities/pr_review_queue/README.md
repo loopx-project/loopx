@@ -366,10 +366,15 @@ reordering the same configured repository member set. Changing repository
 membership (for example, migrating an existing single-repository monitor to a
 multi-repository Goal queue, or adding/removing a repository) is rejected on
 the old checkpoint by design: switch to a new scope-bound
-`--observation-state-file` path, preserve the prior checkpoint file rather than
-deleting it, and carry over `--projected-exact-head` / `--handled-exact-head`
-only after verifying matching repository and exact-head receipts. Its atomic
-local write grants no GitHub, Todo, push, or merge authority.
+`--observation-state-file` path, preserve the prior checkpoint file as
+historical evidence rather than deleting it, and omit both
+`--projected-exact-head` and `--handled-exact-head` on the initial run in the
+new scope (the CLI rejects both flags until the new checkpoint has persisted or
+selected that exact head as its own prior candidate). Submit
+`--projected-exact-head` / `--handled-exact-head` only on subsequent runs after
+the new scope has observed that matching candidate and durable Todo/review
+readback confirms it. Its atomic local write grants no GitHub, Todo, push, or
+merge authority.
 `--previous-observation-json` remains available for stateless callers and is
 mutually exclusive with `--observation-state-file`:
 
