@@ -709,3 +709,59 @@ test('parseExploreHistoryPage and projectExploreComparison reject missing result
     next_cursor: null,
   }, 'goal-1'), /Invalid Explore history evidence/);
 });
+
+test('projectExploreComparison derives supersession from full history before filtering visible events', () => {
+  const events: ExploreHistoryEvent[] = [
+    makeEvent({
+      event_id: 'evt-old-finding',
+      result_id: 'res-old',
+      title: 'Legacy Hypothesis Alpha',
+      measurements: [makeMeasurement({ candidate_ref: 'cand-old', value: 0.95, evidence_ref: 'ev://old' })],
+    }),
+    makeEvent({
+      event_id: 'evt-new-finding',
+      result_id: 'res-new',
+      supersedes: 'evt-old-finding',
+      title: 'Corrected Conclusion Beta',
+      measurements: [makeMeasurement({ candidate_ref: 'cand-new', value: 0.80, evidence_ref: 'ev://new' })],
+    }),
+    makeEvent({
+      event_id: 'evt-old-node',
+      event_kind: 'node',
+      result_id: 'node-old',
+      node_id: 'node-old',
+      title: 'Initial Search Node',
+    }),
+    makeEvent({
+      event_id: 'evt-new-node',
+      event_kind: 'node',
+      result_id: 'node-new',
+      node_id: 'node-new',
+      supersedes: 'evt-old-node',
+      title: 'Revised Search Node',
+    }),
+  ];
+
+  const filtered = projectExploreComparison(
+    events,
+    'goal-1',
+    events.length,
+    new Set(['evt-old-finding', 'evt-old-node']),
+  );
+
+  assert.equal(filtered.findings.length, 1);
+  assert.equal(filtered.findings[0]!.eventId, 'evt-old-finding');
+  assert.equal(filtered.findings[0]!.superseded, true);
+  assert.equal(filtered.findings[0]!.revisions.length, 1);
+  assert.equal(filtered.findings[0]!.revisions[0]!.superseded, true);
+
+  assert.equal(filtered.nodes.length, 1);
+  assert.equal(filtered.nodes[0]!.eventId, 'evt-old-node');
+  assert.equal(filtered.nodes[0]!.superseded, true);
+
+  assert.equal(filtered.comparisonGroups.length, 1);
+  assert.equal(filtered.comparisonGroups[0]!.arms.length, 1);
+  assert.equal(filtered.comparisonGroups[0]!.arms[0]!.superseded, true);
+  assert.equal(filtered.comparisonGroups[0]!.arms[0]!.isLeader, false);
+  assert.equal(filtered.comparisonGroups[0]!.bestValue, 0.80);
+});
