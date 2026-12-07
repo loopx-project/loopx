@@ -217,11 +217,17 @@ export function planStageThenSwapPrefetch(rawRequest: JsonObject): JsonObject {
     prefetch_command: config.prefetch_command,
     initiator: config.initiator,
   });
+  const foldBaseline = optionalObject(rawRequest.fold_baseline, "fold_baseline");
+  const missingFoldMetering = safety.allowed && foldBaseline !== null && (
+    optionalInt(foldBaseline.baseline_tokens, "baseline_tokens", 0, 100_000_000) === null
+    || normalizeTokenizerProvenance(foldBaseline.tokenizer, config.tokenizer_encoding) === null
+  );
   return {
     schema_version: STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION,
     enabled: true,
-    eligible: safety.allowed,
+    eligible: safety.allowed && !missingFoldMetering,
     safety,
+    ...(missingFoldMetering ? {fallback_reason: "token_estimation_unavailable"} : {}),
     timeout_ms: config.timeout_ms,
     max_output_bytes: config.max_output_bytes,
     min_net_savings_bytes: config.min_net_savings_bytes,

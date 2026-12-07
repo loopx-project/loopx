@@ -71,6 +71,9 @@ def _run_semantic_unit_obs_command(
     prefix_digest: str | None,
     quiescent_boundary: bool,
     cwd: object,
+    encoding_name: str,
+    baseline_tokens: int | None,
+    tokenizer: Mapping[str, object] | None,
 ) -> tuple[dict[str, object] | None, bool]:
     raw_obs = fold_cfg.get("obs_next_cmd")
     if not isinstance(raw_obs, Mapping):
@@ -102,8 +105,14 @@ def _run_semantic_unit_obs_command(
             "timeout_ms": _opt_int(obs.get("timeout_ms")) or 5000,
             "max_output_bytes": _opt_int(obs.get("max_output_bytes")) or 16384,
             "reject_on_truncation": obs.get("reject_on_truncation", True),
-        }
+            "tokenizer_encoding": encoding_name,
+        },
+        fold_baseline={"baseline_tokens": baseline_tokens, "tokenizer": tokenizer},
     )
+    if safety.get("fallback_reason") == "token_estimation_unavailable":
+        # There is no observation to evaluate. The fold owner reports the
+        # metering failure while keeping the original context.
+        return None, False
     if not safety.get("eligible"):
         return obs, False
     argv = list(safety["safety"]["argv"])
@@ -226,16 +235,6 @@ def _evaluate_semantic_unit_fold(
 ) -> dict[str, object]:
     raw_prefix = fold_req.get("prefix_digest")
     prefix_digest = raw_prefix if isinstance(raw_prefix, str) else None
-    obs_payload, obs_executed = _run_semantic_unit_obs_command(
-        fold_req,
-        anchor=anchor,
-        todo_id=todo_id,
-        turn_instance_id=turn_instance_id,
-        context_epoch=context_epoch,
-        prefix_digest=prefix_digest,
-        quiescent_boundary=quiescent,
-        cwd=cwd,
-    )
     encoding_name = str(fold_req.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
     baseline_tokens = _opt_int(fold_req.get("baseline_tokens"))
     baseline_bytes = _opt_int(fold_req.get("baseline_bytes"))
@@ -254,6 +253,19 @@ def _evaluate_semantic_unit_fold(
         if baseline_bytes is None:
             baseline_bytes = len(baseline_text.encode("utf-8"))
 
+    obs_payload, obs_executed = _run_semantic_unit_obs_command(
+        fold_req,
+        anchor=anchor,
+        todo_id=todo_id,
+        turn_instance_id=turn_instance_id,
+        context_epoch=context_epoch,
+        prefix_digest=prefix_digest,
+        quiescent_boundary=quiescent,
+        cwd=cwd,
+        encoding_name=encoding_name,
+        baseline_tokens=baseline_tokens,
+        tokenizer=tokenizer_meta,
+    )
     replacement_tokens = _opt_int(fold_req.get("replacement_tokens"))
     raw_receipt = fold_req.get("completion_receipt")
     raw_caps = fold_req.get("supported_capabilities")
