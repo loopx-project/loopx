@@ -148,8 +148,10 @@ def finish_delivery(
     inputs: dict,
     revision: str | None,
     *,
-    old_assets: list[str],
+    old_assets: list[str] | None = None,
 ) -> None:
+    if old_assets is None:
+        old_assets, _ = previous_assets(previous)
     for name in old_assets:
         source = previous / name
         if (
