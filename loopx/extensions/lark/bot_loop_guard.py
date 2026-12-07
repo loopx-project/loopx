@@ -3,7 +3,7 @@
 Eligibility and transition rules live in TypeScript
 (`loopx/control_plane/collaboration/conversation_trigger.ts`). This module owns
 private state persistence, locking, thread-scope resolution, and public-safe
-decision projection under ``<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/``
+decision projection under ``<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/<digest[:2]>/``
 beside ``lark-goal-topic-sources/``.
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +24,17 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeStartupError,
 )
 from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
-from .goal_channel_contracts import LarkTopicEventDecisionReason
+from .event_inbox import (
+    acknowledge_lark_event_inbox,
+    is_lark_event_inbox_bot_loop_admitted,
+    is_lark_event_inbox_processed,
+    mark_lark_event_inbox_bot_loop_admitted,
+    mark_lark_event_inbox_bot_loop_guarded,
+)
+from .goal_channel_contracts import (
+    LarkTopicEventDecisionReason,
+    normalize_lark_topic_event_rejection_reason,
+)
 from .identity_shapes import (
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
 )
@@ -37,6 +48,8 @@ _THREAD_ID_PATTERN = re.compile(r"omt_[A-Za-z0-9_-]{1,120}")
 _MAX_MESSAGE_ID_LEN = 200
 _PRUNE_INTERVAL_SECONDS = 300.0
 _PRUNE_BUDGET_ENTRIES = 32
+_PRUNE_BUCKET_COUNT = 256
+_PRUNE_SLOT_COUNT = _PRUNE_BUCKET_COUNT + 1  # 0..255 hex buckets + 256 legacy flat root
 _PRUNE_STALE_AGE_SECONDS = 7 * 24 * 3600
 _PRUNE_META_FILENAME = ".prune-meta"
 _PRUNE_SWEEP_LOCK_NAME = ".prune-sweep"
@@ -77,7 +90,7 @@ def bot_loop_state_path(
     digest = hashlib.sha256(
         f"{chat_id}\0{normalized_scope}".encode()
     ).hexdigest()[:32]
-    return runtime_root / BOT_LOOP_STATE_DIR / f"{digest}.json"
+    return runtime_root / BOT_LOOP_STATE_DIR / digest[:2] / f"{digest}.json"
 
 
 def bot_loop_recipient_key(route: Mapping[str, object] | None) -> str | None:
@@ -171,10 +184,10 @@ def _normalize_event_at(event: Mapping[str, object]) -> str | None:
 def _load_raw_state(path: Path) -> tuple[dict[str, object] | None, str]:
     """Return ``(payload, status)`` where status is ok, missing, corrupted, or io_error."""
 
-    if not path.exists():
-        return None, "missing"
     try:
         raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, "missing"
     except UnicodeDecodeError:
         return None, "corrupted"
     except OSError:
@@ -213,6 +226,35 @@ def _blocked_cooldown_result() -> dict[str, object]:
     )
 
 
+def _load_state_with_legacy(
+    path: Path, state_root: Path
+) -> tuple[dict[str, object] | None, str, Path | None]:
+    """Load sharded state, falling back to a pre-sharding flat file on upgrade."""
+
+    payload, status = _load_raw_state(path)
+    if status != "missing":
+        return payload, status, None
+    legacy_path = state_root / path.name
+    legacy_payload, legacy_status = _load_raw_state(legacy_path)
+    if legacy_status != "missing":
+        return legacy_payload, legacy_status, legacy_path
+    return None, "missing", None
+
+
+def _cleanup_migrated_legacy_file(legacy_path: Path | None) -> None:
+    if legacy_path is None:
+        return
+    try:
+        with exclusive_file_lock(
+            legacy_path,
+            operation="lark_bot_loop_guard_migrate",
+            timeout_seconds=0.0,
+        ):
+            legacy_path.unlink(missing_ok=True)
+    except (LockAcquireTimeoutError, OSError):
+        pass
+
+
 def _read_prune_meta(meta_path: Path) -> tuple[float | None, int]:
     try:
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -221,95 +263,118 @@ def _read_prune_meta(meta_path: Path) -> tuple[float | None, int]:
     if not isinstance(raw, dict):
         return None, 0
     last_sweep = raw.get("last_sweep_epoch")
-    offset = raw.get("offset")
+    bucket = raw.get("bucket")
     last_sweep_val = (
         float(last_sweep)
         if isinstance(last_sweep, (int, float)) and not isinstance(last_sweep, bool)
         else None
     )
-    offset_val = (
-        offset
-        if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0
+    bucket_val = (
+        bucket
+        if isinstance(bucket, int) and not isinstance(bucket, bool) and 0 <= bucket < _PRUNE_SLOT_COUNT
         else 0
     )
-    return last_sweep_val, offset_val
+    return last_sweep_val, bucket_val
+
+
+def _prune_one_stale_file(entry_path: Path, *, cutoff: float) -> bool:
+    try:
+        with exclusive_file_lock(
+            entry_path,
+            operation="lark_bot_loop_guard_prune",
+            timeout_seconds=0.0,
+        ):
+            try:
+                st = entry_path.lstat()
+            except OSError:
+                return False
+            if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                return False
+            entry_path.unlink(missing_ok=True)
+            return True
+    except (LockAcquireTimeoutError, OSError):
+        return False
 
 
 def _prune_stale_state_files(
-    state_dir: Path,
+    state_root: Path,
     *,
     current_path: Path,
     now_epoch: float,
     budget: int = _PRUNE_BUDGET_ENTRIES,
     interval_seconds: float = _PRUNE_INTERVAL_SECONDS,
 ) -> int:
-    """Rate-limited, fixed-budget maintenance sweep outside the per-event lock.
+    """Rate-limited, fixed-budget bucket sweep outside the per-event lock.
 
-    Acquires each candidate target's exclusive lock non-blockingly and rechecks
-    freshness before unlinking the JSON state file, retaining sibling `.lock`
-    inodes so concurrent writers never split locks.
+    Sweeps 256 hex buckets (plus slot 256 for legacy flat files) with a hard
+    cap on total directory probes and iterated entries so hot-path latency stays
+    O(1) with zero prefix re-walking regardless of total state-file count.
     """
 
-    meta_path = state_dir / _PRUNE_META_FILENAME
+    if budget <= 0:
+        return 0
+    meta_path = state_root / _PRUNE_META_FILENAME
     last_sweep, _ = _read_prune_meta(meta_path)
     if last_sweep is not None and 0.0 <= (now_epoch - last_sweep) < interval_seconds:
         return 0
     try:
         with exclusive_file_lock(
-            state_dir / _PRUNE_SWEEP_LOCK_NAME,
+            state_root / _PRUNE_SWEEP_LOCK_NAME,
             operation="lark_bot_loop_guard_prune_sweep",
             timeout_seconds=0.0,
         ):
-            last_sweep, offset = _read_prune_meta(meta_path)
+            last_sweep, slot = _read_prune_meta(meta_path)
             if last_sweep is not None and 0.0 <= (now_epoch - last_sweep) < interval_seconds:
                 return 0
             cutoff = now_epoch - _PRUNE_STALE_AGE_SECONDS
-            seen_json = 0
-            inspected = 0
+            work = 0
             pruned = 0
-            exhausted = True
-            try:
-                with os.scandir(state_dir) as entries:
-                    for entry in entries:
-                        if not entry.name.endswith(".json"):
-                            continue
-                        seen_json += 1
-                        if seen_json <= offset:
-                            continue
-                        if inspected >= budget:
-                            exhausted = False
-                            break
-                        inspected += 1
-                        entry_path = Path(entry.path)
-                        if entry_path == current_path:
-                            continue
-                        try:
-                            if entry.stat().st_mtime >= cutoff:
-                                continue
-                        except OSError:
-                            continue
-                        try:
-                            with exclusive_file_lock(
-                                entry_path,
-                                operation="lark_bot_loop_guard_prune",
-                                timeout_seconds=0.0,
-                            ):
-                                try:
-                                    if entry_path.stat().st_mtime >= cutoff:
-                                        continue
-                                except OSError:
-                                    continue
-                                entry_path.unlink(missing_ok=True)
-                                pruned += 1
-                        except (LockAcquireTimeoutError, OSError):
-                            continue
-            except OSError:
-                return pruned
-            next_offset = 0 if exhausted else (offset + inspected)
+            slots_visited = 0
+            while work < budget and slots_visited < _PRUNE_SLOT_COUNT:
+                slot_start_work = work
+                target_dir = (
+                    state_root
+                    if slot == _PRUNE_BUCKET_COUNT
+                    else (state_root / f"{slot:02x}")
+                )
+                bucket_exhausted = True
+                try:
+                    with os.scandir(target_dir) as entries:
+                        entry_seen = False
+                        for entry in entries:
+                            entry_seen = True
+                            work += 1
+                            if entry.name.endswith(".json"):
+                                entry_path = Path(entry.path)
+                                if entry_path != current_path:
+                                    try:
+                                        st = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        st = None
+                                    if (
+                                        st is not None
+                                        and stat.S_ISREG(st.st_mode)
+                                        and st.st_mtime < cutoff
+                                        and _prune_one_stale_file(entry_path, cutoff=cutoff)
+                                    ):
+                                        pruned += 1
+                            if work >= budget:
+                                bucket_exhausted = False
+                                break
+                        if not entry_seen:
+                            work += 1
+                except OSError:
+                    work += 1
+                    bucket_exhausted = True
+                if bucket_exhausted or slot_start_work == 0:
+                    slot = (slot + 1) % _PRUNE_SLOT_COUNT
+                    slots_visited += 1
+                else:
+                    break
             try:
                 write_private_json_atomic(
                     meta_path,
-                    {"last_sweep_epoch": now_epoch, "offset": next_offset},
+                    {"last_sweep_epoch": now_epoch, "bucket": slot},
                 )
             except OSError:
                 pass
@@ -385,7 +450,10 @@ def evaluate_lark_bot_loop_guard(
         if sender_kind == "bot"
         else _guard_result(allowed=True, reason="guard_state_unavailable")
     )
+    state_root = path.parent.parent
     try:
+        state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(state_root, 0o700)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(path.parent, 0o700)
     except OSError:
@@ -401,7 +469,7 @@ def evaluate_lark_bot_loop_guard(
             # Sample wall clock inside the lock so concurrent writers preserve
             # monotonic hop and cooldown timestamps.
             now_iso = _utc_iso(now)
-            existing_state, load_status = _load_raw_state(path)
+            existing_state, load_status, legacy_path = _load_state_with_legacy(path, state_root)
             if load_status == "io_error":
                 return unavailable
             corrupted = load_status == "corrupted"
@@ -441,16 +509,22 @@ def evaluate_lark_bot_loop_guard(
                         cooldown_seconds=cooldown_seconds,
                     )
                     write_private_json_atomic(path, evaluated["state"])
+                    _cleanup_migrated_legacy_file(legacy_path)
                     return _guard_result(allowed=True, reason="human_reset")
                 return _blocked_cooldown_result()
-            if evaluated.get("mutated") is True or (corrupted and sender_kind == "human"):
+            if (
+                evaluated.get("mutated") is True
+                or (corrupted and sender_kind == "human")
+                or (legacy_path is not None and load_status == "ok")
+            ):
                 write_private_json_atomic(path, evaluated["state"])
+                _cleanup_migrated_legacy_file(legacy_path)
                 should_prune = True
     except (LockAcquireTimeoutError, OSError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         return unavailable
     if should_prune:
         now_dt = datetime.now(UTC) if now is None else (now if now.tzinfo else now.replace(tzinfo=UTC))
-        _prune_stale_state_files(path.parent, current_path=path, now_epoch=now_dt.timestamp())
+        _prune_stale_state_files(state_root, current_path=path, now_epoch=now_dt.timestamp())
     reason = str(evaluated.get("reason") or "")
     if reason == "stale_bot_event":
         # A provider event superseded by a newer human intervention is now
@@ -463,3 +537,106 @@ def evaluate_lark_bot_loop_guard(
         cooldown=bool(evaluated.get("bot_loop_cooldown_active")),
         hops=int(evaluated.get("consecutive_bot_hops") or 0),
     )
+
+
+def gate_worker_bot_loop_ingress(
+    shared_runtime_root: Path,
+    *,
+    project: Path,
+    config_path: Path,
+    config_ref: str,
+    goal_id: object,
+    route: Mapping[str, object],
+    event: Mapping[str, object],
+    canonical: dict[str, object],
+    message_id: str,
+    ingress_mode: str,
+    recipient_key: str | None,
+) -> dict[str, object] | None:
+    """Apply worker bot-loop-guard checks and durable admission/rejection receipts."""
+
+    if is_lark_event_inbox_processed(
+        project=project, config_path=config_path, message_id=message_id
+    ):
+        return {
+            "ok": True,
+            "status": "already_acknowledged",
+            "goal_id": goal_id,
+            "inbox_config_ref": config_ref,
+        }
+    if ingress_mode == "async_inbox" and is_lark_event_inbox_bot_loop_admitted(
+        project=project,
+        config_path=config_path,
+        message_id=message_id,
+        recipient_key=recipient_key,
+    ):
+        return {
+            "ok": True,
+            "status": "queued_for_agent",
+            "goal_id": goal_id,
+            "agent_id": route.get("agent_id"),
+            "inbox_config_ref": config_ref,
+            **({"reason": "async_inbox_requires_bound_session"} if route.get("native_mention") else {}),
+        }
+    loop_guard = evaluate_lark_bot_loop_guard(
+        shared_runtime_root,
+        event=event,
+        message_id=message_id,
+        turn_authorized=True,
+        recipient_key=recipient_key,
+    )
+    if not loop_guard["allowed"]:
+        acknowledge_lark_event_inbox(
+            project=project,
+            config_path=config_path,
+            message_ids=[message_id],
+            execute=True,
+        )
+        return {
+            "ok": True,
+            "status": "ignored",
+            "reason": normalize_lark_topic_event_rejection_reason(loop_guard["reason"])
+            or LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value,
+            "goal_id": goal_id,
+            "turn_authorized": False,
+            "model_invoked": False,
+            "external_write_performed": False,
+        }
+    if ingress_mode == "async_inbox":
+        canonical["bot_loop_admitted"] = True
+        if recipient_key is not None:
+            canonical["bot_loop_admitted_recipient"] = recipient_key
+    return None
+
+
+def sync_bot_loop_inbox_markers(
+    *,
+    project: Path,
+    config_path: Path,
+    message_id: str,
+    canonical: Mapping[str, object],
+    manager: bool,
+    ingress_mode: str,
+    recipient_key: str | None,
+    trigger_reason: object,
+) -> None:
+    """Persist loop-guard admission/guarded markers onto already-ingested inbox items."""
+
+    if manager and canonical.get("bot_loop_guarded") is True:
+        mark_lark_event_inbox_bot_loop_guarded(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+            reason=str(canonical.get("bot_loop_guard_reason") or trigger_reason or ""),
+        )
+    if (
+        not manager
+        and ingress_mode == "async_inbox"
+        and canonical.get("bot_loop_admitted") is True
+    ):
+        mark_lark_event_inbox_bot_loop_admitted(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+            recipient_key=recipient_key,
+        )

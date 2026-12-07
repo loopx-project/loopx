@@ -37,6 +37,8 @@ from ..external_connector_runtime import (
 from .bot_loop_guard import (
     bot_loop_recipient_key as _bot_loop_recipient_key,
     evaluate_lark_bot_loop_guard as _evaluate_lark_bot_loop_guard,
+    gate_worker_bot_loop_ingress as _gate_worker_bot_loop_ingress,
+    sync_bot_loop_inbox_markers as _sync_bot_loop_inbox_markers,
 )
 from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .event_inbox import (
@@ -45,10 +47,7 @@ from .event_inbox import (
     existing_lark_event_inbox_bot_loop_guard,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
-    is_lark_event_inbox_bot_loop_admitted,
     is_lark_event_inbox_processed,
-    mark_lark_event_inbox_bot_loop_admitted,
-    mark_lark_event_inbox_bot_loop_guarded,
     promote_lark_event_inbox_co_addressed_item,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN
@@ -1196,64 +1195,21 @@ def _process_lark_goal_topic_event(
                 canonical["bot_loop_guarded"] = True
                 canonical["bot_loop_guard_reason"] = trigger_reason
     else:
-        if is_lark_event_inbox_processed(
-            project=root, config_path=config_path, message_id=source_message_id
-        ):
-            return {
-                "ok": True,
-                "status": "already_acknowledged",
-                "goal_id": goal_id,
-                "inbox_config_ref": config_ref,
-            }
-        # An async_inbox message with a durable per-binding loop-guard admission
-        # receipt stays queued across redeliveries even if guard decision history
-        # evicts it; raw collector/backfill items without a receipt still evaluate
-        # the loop guard.
-        if ingress_mode == "async_inbox" and is_lark_event_inbox_bot_loop_admitted(
+        worker_gate_result = _gate_worker_bot_loop_ingress(
+            shared_runtime_root,
             project=root,
             config_path=config_path,
-            message_id=source_message_id,
-            recipient_key=recipient_key,
-        ):
-            return {
-                "ok": True,
-                "status": "queued_for_agent",
-                "goal_id": goal_id,
-                "agent_id": route.get("agent_id"),
-                "inbox_config_ref": config_ref,
-                **({"reason": "async_inbox_requires_bound_session"} if route.get("native_mention") else {}),
-            }
-        loop_guard = _evaluate_lark_bot_loop_guard(
-            shared_runtime_root,
+            config_ref=config_ref,
+            goal_id=goal_id,
+            route=route,
             event=event,
+            canonical=canonical,
             message_id=source_message_id,
-            turn_authorized=True,
+            ingress_mode=ingress_mode,
             recipient_key=recipient_key,
         )
-        if not loop_guard["allowed"]:
-            # Record terminal processed ACK for every worker ingress mode so
-            # durable intake cleans up and replays stay rejected even if guard
-            # decision history evicts older entries.
-            acknowledge_lark_event_inbox(
-                project=root,
-                config_path=config_path,
-                message_ids=[source_message_id],
-                execute=True,
-            )
-            return {
-                "ok": True,
-                "status": "ignored",
-                "reason": normalize_lark_topic_event_rejection_reason(loop_guard["reason"])
-                or LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value,
-                "goal_id": goal_id,
-                "turn_authorized": False,
-                "model_invoked": False,
-                "external_write_performed": False,
-            }
-        if ingress_mode == "async_inbox":
-            canonical["bot_loop_admitted"] = True
-            if recipient_key is not None:
-                canonical["bot_loop_admitted_recipient"] = recipient_key
+        if worker_gate_result is not None:
+            return worker_gate_result
 
     if manager and trigger_reason == co_addressed:
         canonical[co_addressed] = True
@@ -1262,22 +1218,16 @@ def _process_lark_goal_topic_event(
             owner_kind="worker", goal_id=str(goal_id), target_ref=_str_field(route, "target_ref"),
         )
     ingest = ingest_lark_event_inbox(project=root, config_path=config_path, events=[canonical], execute=True)
-    if manager and canonical.get("bot_loop_guarded") is True and not _int_field(ingest, "accepted_count"):
-        mark_lark_event_inbox_bot_loop_guarded(
-            project=root, config_path=config_path, message_id=source_message_id,
-            reason=str(canonical.get("bot_loop_guard_reason") or trigger_reason or ""),
-        )
-    if (
-        not manager
-        and ingress_mode == "async_inbox"
-        and canonical.get("bot_loop_admitted") is True
-        and not _int_field(ingest, "accepted_count")
-    ):
-        mark_lark_event_inbox_bot_loop_admitted(
+    if not _int_field(ingest, "accepted_count"):
+        _sync_bot_loop_inbox_markers(
             project=root,
             config_path=config_path,
             message_id=source_message_id,
+            canonical=canonical,
+            manager=manager,
+            ingress_mode=ingress_mode,
             recipient_key=recipient_key,
+            trigger_reason=trigger_reason,
         )
     if manager and authority_mode is ManagerAuthorityMode.TURN_AUTHORIZED:
         promote_lark_event_inbox_co_addressed_item(

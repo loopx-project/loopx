@@ -634,10 +634,11 @@ Single-hop `worker -> steward` bot mentions remain an intended entry point in
 stop rapid multi-bot ping-pong bursts without blanket-blocking bot senders,
 per-conversation fast-burst hop and cooldown state lives beside shared
 source-handling state under
-`<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/` (keyed by an opaque
-hash of `chat_id` and provider thread scope resolved from `root_id` or
-`thread_id`, falling back to `chat_root` for flat groups—including quoted
-replies that carry only `parent_id`),
+`<runtime_root>/.loopx/state/lark-goal-topic-bot-loops/<digest[:2]>/<digest>.json`
+(256 hex buckets keyed by an opaque hash of `chat_id` and provider thread scope
+resolved from `root_id` or `thread_id`, falling back to `chat_root` for flat
+groups—including quoted replies that carry only `parent_id`, with transparent
+read-through migration of pre-sharding flat files),
 while eligibility and state transitions live in
 `loopx/control_plane/collaboration/conversation_trigger.ts`. This guard bounds
 rapid consecutive bot-triggered turns within the recency window (default `2`
@@ -650,9 +651,10 @@ re-evaluating already-processed/guarded message IDs; `async_inbox` worker
 routes persist a durable per-binding `bot_loop_admitted` receipt on admitted
 items while still evaluating unadmitted collector/backfill items and recording a
 terminal `processed.json` ACK on rejections). Stale per-conversation state files
-are reclaimed by a rate-limited, fixed-budget maintenance sweep outside the
-per-conversation write lock (rechecking freshness under each target's lock while
-retaining lock inodes).
+(including legacy flat files) are reclaimed by a rate-limited, fixed-budget
+bucket sweep outside the per-conversation write lock (bounding total bucket
+probes and iterated directory entries with zero prefix re-walking, rechecking
+freshness under each target's lock while retaining lock inodes).
 Historical backfill never mutates live loop state; and live verified human
 messages are deduplicated by `message_id` and provider event-time watermarks
 (including events that tripped or hit cooldown) so replayed or delayed human

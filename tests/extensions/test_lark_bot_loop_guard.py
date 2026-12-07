@@ -13,6 +13,7 @@ import pytest
 
 from loopx.extensions.lark import goal_topic_runtime as runtime
 from loopx.extensions.lark.bot_loop_guard import (
+    BOT_LOOP_STATE_DIR,
     bot_loop_state_path,
     evaluate_lark_bot_loop_guard,
     resolve_bot_loop_thread_scope,
@@ -1195,13 +1196,17 @@ def test_pruner_serializes_with_writer_lock_rechecks_freshness_and_retains_lock_
     tmp_path: Path,
 ) -> None:
     """Pruning must never delete a locked or freshly updated state file or unlink its .lock inode."""
-    from loopx.extensions.lark.bot_loop_guard import _prune_stale_state_files
+    from loopx.extensions.lark.bot_loop_guard import (
+        _PRUNE_META_FILENAME,
+        _prune_stale_state_files,
+    )
     from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock
 
     state_dir = tmp_path / "state"
-    state_dir.mkdir(parents=True)
-    stale_path = state_dir / "aaaa1111222233334444555566667777.json"
-    current_path = state_dir / "ffff1111222233334444555566667777.json"
+    bucket_dir = state_dir / "00"
+    bucket_dir.mkdir(parents=True)
+    stale_path = bucket_dir / "00aa1111222233334444555566667777.json"
+    current_path = bucket_dir / "00ff1111222233334444555566667777.json"
     stale_path.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
     current_path.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
 
@@ -1228,6 +1233,7 @@ def test_pruner_serializes_with_writer_lock_rechecks_freshness_and_retains_lock_
                 pass
 
     # 2. If freshness changed before deletion, rechecking under lock preserves the file.
+    (state_dir / _PRUNE_META_FILENAME).unlink(missing_ok=True)
     os.utime(stale_path, (now_epoch, now_epoch))
     pruned_fresh = _prune_stale_state_files(
         state_dir,
@@ -1239,6 +1245,7 @@ def test_pruner_serializes_with_writer_lock_rechecks_freshness_and_retains_lock_
     assert stale_path.is_file()
 
     # 3. Once unlocked and stale, pruning deletes ONLY the JSON file and retains the .lock inode.
+    (state_dir / _PRUNE_META_FILENAME).unlink(missing_ok=True)
     os.utime(stale_path, (stale_epoch, stale_epoch))
     pruned_stale = _prune_stale_state_files(
         state_dir,
@@ -1256,7 +1263,7 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Normal updates on 136 recent state files stay O(1) and never scan inside the per-event lock."""
+    """Normal updates stay O(1) across buckets, bound iteration count, and never scan under event lock."""
     from contextlib import contextmanager
 
     from loopx.extensions.lark import bot_loop_guard as guard_module
@@ -1271,14 +1278,20 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
     state_dir.mkdir(parents=True)
     t0 = datetime(2026, 12, 5, 15, 0, 0, tzinfo=UTC)
     now_ts = t0.timestamp()
+    created_paths: list[Path] = []
     for i in range(136):
-        p = state_dir / f"{i:032x}.json"
+        bucket = f"{(i * 2) % 256:02x}"
+        bucket_dir = state_dir / bucket
+        bucket_dir.mkdir(exist_ok=True)
+        p = bucket_dir / f"{bucket}{i:030x}.json"
         p.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
         os.utime(p, (now_ts, now_ts))
+        created_paths.append(p)
 
     event_lock_depth = 0
     scandir_calls = 0
     scandir_inside_event_lock = 0
+    dir_entries_iterated = 0
     stat_calls_in_scandir = 0
     real_lock = guard_module.exclusive_file_lock
     real_scandir = guard_module.os.scandir
@@ -1326,11 +1339,17 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
             return self
 
         def __next__(self):
-            return _CountingEntry(next(self._it))
+            nonlocal dir_entries_iterated
+            item = next(self._it)
+            dir_entries_iterated += 1
+            return _CountingEntry(item)
 
     def _tracking_scandir(target: Any):
         nonlocal scandir_calls, scandir_inside_event_lock
-        if not isinstance(target, (str, os.PathLike)) or Path(target) != state_dir:
+        if not isinstance(target, (str, os.PathLike)):
+            return real_scandir(target)
+        target_path = Path(target)
+        if target_path != state_dir and state_dir not in target_path.parents:
             return real_scandir(target)
         scandir_calls += 1
         if event_lock_depth > 0:
@@ -1359,21 +1378,44 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
         assert res["allowed"] is True
 
     assert scandir_inside_event_lock == 0
-    # Rate-limited: only the first update triggers one bounded sweep; updates 2..5 do 0 scans.
-    assert scandir_calls == 1
+    assert scandir_calls <= _PRUNE_BUDGET_ENTRIES
+    assert dir_entries_iterated <= _PRUNE_BUDGET_ENTRIES
     assert stat_calls_in_scandir <= _PRUNE_BUDGET_ENTRIES
 
-    # Incremental cursor advancement: mark 5 arbitrary files stale and sweep across intervals
-    # until all 5 are reclaimed while never exceeding the per-sweep stat budget.
-    stale_targets = [state_dir / f"{idx:032x}.json" for idx in (5, 40, 75, 110, 130)]
+    # Rate-limited: updates 2..5 did not trigger any additional sweeps.
+    scandir_after_first = scandir_calls
+    entries_after_first = dir_entries_iterated
+    evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_hot_rate_limited",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="within interval",
+            thread_id="omt_hot_perf",
+            create_time=(t0 + timedelta(seconds=20)).isoformat().replace("+00:00", "Z"),
+        ),
+        message_id="om_hot_rate_limited",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert scandir_calls == scandir_after_first
+    assert dir_entries_iterated == entries_after_first
+
+    # Incremental bucket cursor advancement: mark 5 files across spread-out buckets stale
+    # and sweep across due intervals until all 5 are reclaimed with strict O(1) work per sweep.
+    stale_targets = [created_paths[idx] for idx in (0, 32, 64, 96, 127)]
     stale_mtime = now_ts - (9 * 24 * 3600)
     for target in stale_targets:
         os.utime(target, (stale_mtime, stale_mtime))
 
     sweep_time = t0
-    for step in range(6):
+    for step in range(16):
         sweep_time = sweep_time + timedelta(seconds=_PRUNE_INTERVAL_SECONDS + 1)
+        before_entries = dir_entries_iterated
         before_stats = stat_calls_in_scandir
+        before_scandirs = scandir_calls
         evaluate_lark_bot_loop_guard(
             runtime_root,
             event=_event(
@@ -1389,8 +1431,217 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
             turn_authorized=True,
             now=sweep_time,
         )
+        assert (dir_entries_iterated - before_entries) <= _PRUNE_BUDGET_ENTRIES
         assert (stat_calls_in_scandir - before_stats) <= _PRUNE_BUDGET_ENTRIES
+        assert (scandir_calls - before_scandirs) <= _PRUNE_BUDGET_ENTRIES
 
     assert all(not target.exists() for target in stale_targets)
     # Recent files remain untouched.
-    assert (state_dir / f"{0:032x}.json").is_file()
+    assert created_paths[1].is_file()
+
+
+def test_due_sweep_bounds_directory_iteration_at_4096_records_without_prefix_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Due sweeps must stay strictly <= budget entries even with 4096 files and high cursors."""
+    from loopx.extensions.lark import bot_loop_guard as guard_module
+    from loopx.extensions.lark.bot_loop_guard import (
+        BOT_LOOP_STATE_DIR,
+        _PRUNE_BUCKET_COUNT,
+        _PRUNE_BUDGET_ENTRIES,
+        _PRUNE_META_FILENAME,
+    )
+
+    runtime_root = tmp_path / "runtime_4096"
+    state_dir = runtime_root / BOT_LOOP_STATE_DIR
+    state_dir.mkdir(parents=True)
+    t0 = datetime(2026, 12, 5, 16, 0, 0, tzinfo=UTC)
+    now_ts = t0.timestamp()
+
+    # Populate 4096 sharded records (16 per bucket across all 256 buckets) AND 4096 flat legacy files.
+    for bucket_idx in range(_PRUNE_BUCKET_COUNT):
+        bucket = f"{bucket_idx:02x}"
+        bucket_dir = state_dir / bucket
+        bucket_dir.mkdir()
+        for j in range(16):
+            p = bucket_dir / f"{bucket}{j:030x}.json"
+            p.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
+            os.utime(p, (now_ts, now_ts))
+    for k in range(4096):
+        flat = state_dir / f"{k:032x}.json"
+        flat.write_text('{"schema_version":"loopx_conversation_bot_loop_guard_v0"}', encoding="utf-8")
+        os.utime(flat, (now_ts, now_ts))
+
+    real_scandir = guard_module.os.scandir
+    entries_yielded = 0
+    stat_calls = 0
+
+    class _Entry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def stat(self, *args: Any, **kwargs: Any) -> os.stat_result:
+            nonlocal stat_calls
+            stat_calls += 1
+            return self._inner.stat(*args, **kwargs)
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self._inner, attr)
+
+    class _Scan:
+        def __init__(self, target: Any) -> None:
+            self._cm = real_scandir(target)
+            self._it = self._cm
+
+        def __enter__(self):
+            self._it = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any):
+            return self._cm.__exit__(*exc)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            nonlocal entries_yielded
+            item = next(self._it)
+            entries_yielded += 1
+            return _Entry(item)
+
+    def _counting_scandir(target: Any):
+        if isinstance(target, (str, os.PathLike)):
+            target_path = Path(target)
+            if target_path == state_dir or state_dir in target_path.parents:
+                return _Scan(target)
+        return real_scandir(target)
+
+    monkeypatch.setattr(guard_module.os, "scandir", _counting_scandir)
+
+    meta_path = state_dir / _PRUNE_META_FILENAME
+    scenarios = [
+        {"last_sweep_epoch": 0, "bucket": 0},
+        {"last_sweep_epoch": 0, "bucket": 250},
+        {"last_sweep_epoch": 0, "offset": 4000},
+        {"last_sweep_epoch": 0, "bucket": _PRUNE_BUCKET_COUNT},
+    ]
+    for idx, meta_payload in enumerate(scenarios):
+        meta_path.write_text(json.dumps(meta_payload), encoding="utf-8")
+        entries_yielded = 0
+        stat_calls = 0
+        step_now = t0 + timedelta(seconds=idx * 10 + 1)
+        res = evaluate_lark_bot_loop_guard(
+            runtime_root,
+            event=_event(
+                message_id=f"om_4096_{idx}",
+                sender_type="user",
+                sender_id="ou_owner_human",
+                mentions=[],
+                content=f"probe {idx}",
+                thread_id="omt_4096_perf",
+                create_time=step_now.isoformat().replace("+00:00", "Z"),
+            ),
+            message_id=f"om_4096_{idx}",
+            turn_authorized=True,
+            now=step_now,
+        )
+        assert res["allowed"] is True
+        assert entries_yielded <= _PRUNE_BUDGET_ENTRIES, (meta_payload, entries_yielded)
+        assert stat_calls <= _PRUNE_BUDGET_ENTRIES, (meta_payload, stat_calls)
+
+    # Oversized legacy flat slot must advance cursor back to bucket 0 rather than starving sharded buckets.
+    saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert saved_meta["bucket"] == 0
+
+
+def test_legacy_flat_state_file_migrates_without_losing_active_cooldown(tmp_path: Path) -> None:
+    """Pre-sharding flat state files preserve active cooldown and corrupt fail-closed semantics on upgrade."""
+    runtime_root = tmp_path / "runtime_upgrade"
+    state_root = runtime_root / BOT_LOOP_STATE_DIR
+    state_root.mkdir(parents=True)
+
+    t0 = datetime(2026, 12, 5, 17, 0, 0, tzinfo=UTC)
+    sharded = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope="thread:omt_upgrade_1")
+    assert sharded is not None
+    legacy_flat = state_root / sharded.name
+    legacy_payload = {
+        "schema_version": "loopx_conversation_bot_loop_guard_v0",
+        "consecutive_bot_hops": 2,
+        "last_bot_hop_at": t0.isoformat().replace("+00:00", "Z"),
+        "cooldown_until": (t0 + timedelta(seconds=300)).isoformat().replace("+00:00", "Z"),
+        "last_human_at": None,
+        "last_human_event_at": None,
+        "last_human_message_id": None,
+        "last_bot_event_at": t0.isoformat().replace("+00:00", "Z"),
+        "decisions": [],
+    }
+    legacy_flat.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    blocked = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_upgrade_bot_1",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+            content="still cooling down",
+            thread_id="omt_upgrade_1",
+            create_time=(t0 + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+        ),
+        message_id="om_upgrade_bot_1",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=10),
+    )
+    assert blocked["allowed"] is False
+    assert blocked["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+    assert sharded.is_file()
+    assert not legacy_flat.exists()
+    assert stat.S_IMODE(state_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(sharded.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(sharded.stat().st_mode) == 0o600
+
+    # Corrupt legacy flat file fails closed for bots and recovers cleanly on live human reset.
+    sharded_corrupt = bot_loop_state_path(runtime_root, chat_id=CHAT_ID, thread_scope="thread:omt_upgrade_corrupt")
+    assert sharded_corrupt is not None
+    legacy_corrupt = state_root / sharded_corrupt.name
+    legacy_corrupt.write_bytes(b"\xff\xfe{corrupt")
+
+    corrupt_bot = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_upgrade_corrupt_bot",
+            sender_type="app",
+            sender_id=WORKER_APP_ID,
+            mentions=[{"id": STEWARD_APP_ID, "name": "LoopX Steward"}],
+            content="blocked",
+            thread_id="omt_upgrade_corrupt",
+            create_time=(t0 + timedelta(seconds=15)).isoformat().replace("+00:00", "Z"),
+        ),
+        message_id="om_upgrade_corrupt_bot",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert corrupt_bot["allowed"] is False
+    assert corrupt_bot["reason"] == LarkTopicEventDecisionReason.BOT_LOOP_COOLDOWN.value
+
+    recovered = evaluate_lark_bot_loop_guard(
+        runtime_root,
+        event=_event(
+            message_id="om_upgrade_corrupt_human",
+            sender_type="user",
+            sender_id="ou_owner_human",
+            mentions=[],
+            content="reset",
+            thread_id="omt_upgrade_corrupt",
+            create_time=(t0 + timedelta(seconds=20)).isoformat().replace("+00:00", "Z"),
+        ),
+        message_id="om_upgrade_corrupt_human",
+        turn_authorized=True,
+        now=t0 + timedelta(seconds=20),
+    )
+    assert recovered["allowed"] is True
+    assert sharded_corrupt.is_file()
+    assert not legacy_corrupt.exists()
