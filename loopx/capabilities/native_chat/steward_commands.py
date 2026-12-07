@@ -283,7 +283,9 @@ class ExternalStewardCommissionMixin:
                 "canonical_acceptance_attested": False})
         return facts
 
-    def todo_confirmation_reply(self, request_ref: str, response: dict[str, Any]) -> str:
+    def todo_confirmation_reply(
+        self, request_ref: str, response: dict[str, Any], *, terminal_delivery_started: bool = False,
+    ) -> str:
         """Project the completed reply and optional Todo or PR-merge preview through Core.
 
         The original request journal freezes expiry and idempotency before IO.
@@ -305,17 +307,33 @@ class ExternalStewardCommissionMixin:
             selected = self.bindings.resolve(binding_id=row["binding_id"], **row["source"])
             if selected["binding"]["context_kind"] != "steward":
                 return message
+            cached_reply = row.get("todo_confirmation_reply")
+            if protected is not None and terminal_delivery_started and cached_reply is not None:
+                return str(cached_reply)
             if self.actions is None:
-                return message + ("\n\n受保护操作尚未执行：当前宿主的确认入口不可用。" if protected and not proposals else "\n\n待办尚未写入：当前宿主的确认入口不可用。")
-            if row.get("todo_confirmation_reply") is not None:
-                return str(row["todo_confirmation_reply"])
+                if protected is not None:
+                    return "当前宿主的确认入口不可用，无法创建预览。"
+                return message + "\n\n待办尚未写入：当前宿主的确认入口不可用。"
+            if cached_reply is not None:
+                reply = str(cached_reply)
+                if protected is None or row.get("todo_confirmation_reply_host_only") is True:
+                    return reply
+                # The old producer joined the exact stored model reply and host blocks
+                # with a blank line. Recover the host blocks without issuing a new preview.
+                host_reply = reply.removeprefix(f"{message}\n\n")
+                if host_reply == reply or not host_reply.strip():
+                    host_reply = "无法核对旧合并预览的宿主结果。请在原对话重新生成预览。"
+                row.update(todo_confirmation_reply=host_reply, todo_confirmation_reply_host_only=True)
+                _ext._atomic_write_json(path, row)
+                return host_reply
             context = selected["context"]
             if "todo_confirmation_created_at" not in row:
                 row["todo_confirmation_created_at"] = _ext.datetime.now(timezone.utc).isoformat()
                 _ext._atomic_write_json(path, row)
             created = row["todo_confirmation_created_at"]
             proposal_context = _steward_proposal_context(context, created, dt_cls=_ext.datetime)
-            lines = [message]
+            # A model proposal precedes validation. Only the host can report its outcome.
+            lines = [message] if protected is None else []
             for index, todo in enumerate(proposals):
                 try:
                     request = {"action_kind": "todo.create", "summary": str(todo["text"]),
@@ -345,6 +363,8 @@ class ExternalStewardCommissionMixin:
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)
             row["todo_confirmation_reply"] = reply_text
+            if protected is not None:
+                row["todo_confirmation_reply_host_only"] = True
             _ext._atomic_write_json(path, row)
             return reply_text
 

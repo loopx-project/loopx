@@ -2021,3 +2021,100 @@ def test_summarize_pr_approval_sources_and_signal_monitor_bucket_projection() ->
         "formal_github_approved_no_declaration": [9865],
         "legacy_bilingual_no_declaration": [9771],
     }
+
+
+@pytest.mark.parametrize(("scenario", "delivery", "expected"), [
+    ("ready", "fresh", "待确认受保护合并：https://github.com/org/repo/pull/42"),
+    ("ambiguous", "fresh", "无法仅凭 PR #42 确定仓库"),
+    ("conflict", "fresh", "PR #42 has merge conflicts"),
+    ("unreviewed", "fresh", "lacks a verified exact-head APPROVE review"),
+    ("unavailable", "fresh", "当前宿主的确认入口不可用"),
+    ("ready", "legacy", "待确认受保护合并：https://github.com/org/repo/pull/42"),
+    ("conflict", "legacy", "PR #42 has merge conflicts"),
+    ("conflict", "started", "PR #42 has merge conflicts"),
+    ("conflict", "unmatched", "无法核对旧合并预览的宿主结果"),
+])
+def test_steward_delivers_host_merge_preview_outcome(
+    steward, tmp_path, monkeypatch, scenario, delivery, expected,  # noqa: F811
+):
+    _, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
+    actions = transport.core.actions
+    if scenario == "ambiguous":
+        registry = json.loads(runtime.registry_path.read_text())
+        registry["goals"][0]["github_repository"] = "git:github.com/org/another"
+        runtime.registry_path.write_text(json.dumps(registry))
+    if scenario == "unavailable":
+        transport.core.actions = None
+
+    inspections = []
+
+    def inspect_pr(repository, number, *, runner):
+        inspections.append((repository, number))
+        assert (repository, number) == ("org/repo", 42)
+        assert scenario not in {"ambiguous", "unavailable"}
+        return {
+            "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main",
+            "mergeable": "CONFLICTING" if scenario == "conflict" else "MERGEABLE",
+            "review_summary": {
+                "effective_verdict": "APPROVE" if scenario == "ready" else None,
+                "exact_head_reviews": [{"id": "review-42", "formal_github_verdict": "APPROVE"}],
+            },
+        }
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_pr_merge.inspect_github_pull_request", inspect_pr)
+    premature = "我已生成合并预览，请发送 /confirm guessed-id。"
+    response = {
+        "schema_version": "loopx_chat_agent_response_v0", "message": premature, "proposals": [],
+        "protected_action": {"operation": "merge", "target": "42", "summary": "合并 PR 42"},
+        "gate": None,
+    }
+    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    event = provider.event("steward-app", "merge-by-number", "42 自合并")
+    transport.admit("steward-app", event)
+    row, = transport.core.pending()
+    assert finish(runtime, row)["status"] == "completed"
+    if delivery != "fresh":
+        request_ref = row["request_ref"]
+        native_path = transport.core.root / f"{request_ref}.json"
+        delivery_path = transport.root / f"{request_ref}.json"
+        host_reply = transport.core.todo_confirmation_reply(request_ref, response)
+        original_previews = actions.store.list()
+        legacy_reply = f"{premature}\n\n{host_reply}"
+        if delivery == "unmatched":
+            legacy_reply = "旧缓存来源无法确认：" + legacy_reply
+        native = json.loads(native_path.read_text())
+        original_created_at = native["todo_confirmation_created_at"]
+        native.pop("todo_confirmation_reply_host_only", None)
+        native["todo_confirmation_reply"] = legacy_reply
+        native_path.write_text(json.dumps(native))
+        if delivery == "started":
+            saved = json.loads(delivery_path.read_text())
+            saved["deliveries"]["terminal"] = {"started": True, "text": legacy_reply}
+            delivery_path.write_text(json.dumps(saved))
+    transport.reconcile()
+    if delivery != "fresh":
+        recovered = json.loads(native_path.read_text())
+        assert recovered["todo_confirmation_created_at"] == original_created_at
+        assert actions.store.list() == original_previews
+        assert inspections == [("org/repo", 42)]
+        if delivery == "started":
+            terminal = json.loads(delivery_path.read_text())["deliveries"]["terminal"]
+            assert terminal == {
+                "started": True, "text": legacy_reply, "blocker": "provider_delivery_receipt_unknown",
+            }
+            assert recovered["todo_confirmation_reply"] == legacy_reply
+            assert not any(expected in text for _, text in provider.writes)
+            return
+    replies = [text for profile, text in provider.writes if profile == "steward-app"]
+    assert all(premature not in text for text in replies)
+    terminal, = [text for text in replies if expected in text]
+    if scenario == "ready":
+        preview, = actions.store.list()
+        assert preview["status"] == "preview_ready"
+        assert f"/confirm {preview['proposal_id']}" in terminal
+    else:
+        assert not actions.store.list()
+        assert "/confirm" not in terminal
+    transport.admit("steward-app", event)
+    transport.reconcile()
+    assert replies == [text for profile, text in provider.writes if profile == "steward-app"]
