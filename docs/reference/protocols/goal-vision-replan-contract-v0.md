@@ -631,6 +631,9 @@ not establish adoption or benefit; subsequent evidence must still qualify both.
 With a staged reader, read `decision_value_review` in the review stage before
 choosing work. The writeback stage carries the authoring and settlement
 contract. Both stages use the same captured decision.
+In the Complete Turn review, when every indexed acceptance gap has the same
+resolution hint, `outcome_requirements_index.shared_resolution_hint` applies to
+all its `acceptance_gaps` rows. The captured rows retain the original hints.
 
 当证据削弱当前路线时，现有 `route_distance` 指引要求先提出少量真正不同的解释或
 方法，再选择实验；可考虑表征、问题分解、搜索机制或信息来源。比较各自预测和
@@ -641,6 +644,9 @@ contract. Both stages use the same captured decision.
 
 使用分阶段读取时，在选择工作前读取 review 阶段的 `decision_value_review`。
 writeback 阶段提供编写和结算契约。两个阶段都读取同一次已捕获决定。
+Complete Turn 的 review 阶段中，如果索引里的每条验收缺口都带有相同处理指引，
+`outcome_requirements_index.shared_resolution_hint` 适用于其中每条 `acceptance_gaps`。
+原始捕获中的缺口仍保留各自的指引。
 
 When a prior accepted decision is delivered, `previous_review` references its
 exact `replan-decision-*` id and separately records:
@@ -1833,6 +1839,18 @@ priority owner 移除准确匹配的优先级格式前缀。有限样本改成�
 `todo_source` 精确核验 store、provider revision 和 cursor，并在一次有界历史读取中
 证明旧 checkpoint 与当前 owner 契约身份相同。来源缺失、不可读、异源或 owner 修改
 契约均不能借此继承 ACK；投影不改写原持久 ACK、receipt、结果或配额扣账。
+
+A Turn admitted for a mixed Vision and incoming delegation review retains the
+original delegation revision and any represented outcome checkpoint in its
+receipt. If returning the delegation result changes the frontier before
+writeback, the original Turn can recover those checkpoints and its original
+stop condition. It still needs a qualifying review outcome. A newly arrived
+delegation or a newer revision remains eligible for its own replan.
+
+Vision 与待承接委派共同触发重规划时，准入收据保留原委派 revision 和已覆盖的结果
+checkpoint。若回传委派结果先改变了 frontier，同一个 Turn 可按收据恢复原
+checkpoint 和停止条件，并继续提交符合要求的重规划结果。新委派或更新的 revision
+仍可独立触发下一次重规划。
 
 The Agent-lane claimed advancement total comes from the evaluated full-source
 frontier index, before bounded claimant/status display. Adding peer Todos or

@@ -301,7 +301,7 @@ def test_todo_add_replan_guard_binds_canonical_obligation_without_display(
     path.unlink()
     assert (
         _validated_replan_successor_obligation(args, registry_path=registry, runtime_root_arg=None)
-        == obligation["obligation_id"]
+        == (obligation["obligation_id"], None)
     )
     args.replan_obligation_id = "obsolete-obligation"
     with pytest.raises(ValueError, match="does not match"):

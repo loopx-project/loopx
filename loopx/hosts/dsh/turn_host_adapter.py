@@ -293,6 +293,7 @@ def run_dsh_turn(
     store_created_session: Callable[[str], None] | None = None,
     before_prompt: Callable[[], None] | None = None,
     oar_client: OarSessionClient | None = None,
+    render_session_prompt: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded turn single-track on OAR ``dshRuntime``."""
     if oar_client is None:
@@ -336,12 +337,15 @@ def run_dsh_turn(
             if resume_existing or store_created_session is not None or not session_id:
                 raise BuiltInHostError("dsh_session_identity_missing", failure_kind="contract_rejected")
             native_session_id = session_id
+            render_session_prompt = None
         if resume_existing and native_session_id != session_id:
             raise BuiltInHostError("dsh_session_restore_failed", failure_kind="contract_rejected")
         if confirm_resume is not None:
             confirm_resume()
         if before_prompt is not None:
             before_prompt()
+        if render_session_prompt is not None:
+            prompt = render_session_prompt(native_session_id)
         prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": prompt}
         if request_timeout_seconds is not None:
             prompt_payload["timeoutMs"] = oar_timeout_ms(request_timeout_seconds)
@@ -429,6 +433,7 @@ class DshHostConfig:
     dsh_runner: Path | None = None
     env: Mapping[str, str] | None = None
     decision_capture_dir: Path | None = None
+    session_context_root: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         return managed_execution_profile(
@@ -525,6 +530,18 @@ def _execute_turn_host_request(
                     runner_arguments["session_id"] = None
                 if session is not None:
                     runner_arguments.update(session.runner_options())
+                    if config.decision_capture_dir is not None and config.session_context_root is not None:
+                        from .context_pages import render_dsh_session_prompt
+
+                        def session_prompt(native_id: str) -> str:
+                            return render_dsh_session_prompt(
+                                request, authority, native_id=native_id,
+                                capture_dir=config.decision_capture_dir, context_root=config.session_context_root,
+                                detail_read_instruction=detail_read_instruction,
+                                fallback_prompt=prompt,
+                            )
+
+                        runner_arguments["render_session_prompt"] = session_prompt
             if before_prompt is not None:
                 runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)

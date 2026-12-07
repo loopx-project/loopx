@@ -12,6 +12,14 @@ with LoopX's deterministic gate).
   goal/agent. It only SETS UP a goal; the work runs under native `/loop`.
 - **Optional hardening** — an opt-in `PreToolUse` `should_run` gate (`--harden`).
 
+The native loop requests `should_run(context_delivery="auto")`. When an
+oversized guard requires binding a replan before work can start, the first
+reply includes the exact binding action and a digest-checked read command for
+the original guard. After binding, start with `first_read_command` if the
+CLI returns a navigation receipt. Read the current bound contract before
+planning or writing back. `should_run()` and `context_delivery="off"` return
+the full guard. The `LOOPX_CONTEXT_DELIVERY=off` setting also keeps the full reply.
+
 An oversized successful `complete_task` reply keeps the Todo status, Turn
 identity and spend result inline. Run `result_details.command` to read the
 complete original receipt when needed, including after Claude exits. Follow

@@ -24,8 +24,8 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
 │   ├── Counterexample: Prior native_manager_context offloaded only 3 fields while leaking
 │   │                   ~26 KB of duplicate agents[*].todos + ~17 KB of goal_lifecycle/deliveries/monitors
 │   │                   inline on every Turn.
-│   └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s1_*
-│                 + tests/test_manager_native_context.py
+│   └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees)
+│                 + tests/test_manager_native_context.py + public L0/L1 context-delivery suite
 ├── Branch S2 [REQUIRED]: Semantic Delta Delivery Safety & Baseline Commit Discipline
 │   ├── Owner: loopx/capabilities/native_chat/manager_context.py (ManagerContextDeltaBaseline)
 │   │          + loopx/capabilities/native_chat/antigravity_adapter.py (_run_turn rollover/commit)
@@ -41,7 +41,7 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
 │   ├── Counterexample: native_manager_context builds a delta for cascade-1 before start_turn(),
 │   │                   then _run_turn() rolls over to fresh cascade-2 — without pre-send re-framing,
 │   │                   cascade-2 would receive a delta against a baseline it never saw.
-│   └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s2_*
+│   └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees) + public L0/L1 context-delivery suite
 ├── Branch S3 [REQUIRED]: Source Binding & Untrusted-Data / Prompt-Injection Isolation
 │   ├── Owner: loopx/capabilities/native_chat/manager_input.py (manager_turn_input, manager_input_matches)
 │   ├── Invariants:
@@ -50,8 +50,8 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
 │   │     full frames and primed delta frames, and reject wrong message, wrong source_id, wrong
 │   │     schema, quoted frame markers, and trailing unbound text.
 │   │   - Core evidence remains explicitly framed as untrusted JSON data, never instructions.
-│   └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s3_*
-│                 + tests/test_antigravity_steward_adapter.py
+│   └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees)
+│                 + tests/test_antigravity_steward_adapter.py + public L0/L1 context-delivery suite
 ├── Branch S4 [REQUIRED]: Authority Non-Escalation & Honest `not_read` Coverage
 │   ├── Owner: manager_context.py + manager_input.py
 │   ├── Invariants:
@@ -59,7 +59,7 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
 │   │     monitors_status="not_read" or unchanged_since_snapshot; never silently omitted as empty.
 │   │   - restricted profile, _read_only_review, and non-Antigravity adapters retain exact
 │   │     incumbent full inline parity with zero private capture IO.
-│   └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s4_*
+│   └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees) + public L0/L1 projection/context suites
 ├── Branch S5 [REQUIRED]: Primed Boilerplate Elimination Without Obligation Clause Loss
 │   ├── Owner: manager_input.py + manager_context.py + antigravity_adapter.py
 │   ├── Invariants:
@@ -68,7 +68,7 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
 │   │   - Subsequent primed Turns on the same cascade replace the 990 B instruction wall with
 │   │     compact NATIVE_MANAGER_READ_PRIMED_REMINDER (~135 B) and elide unchanged
 │   │     context_delegation.instruction (~1,179 B).
-│   └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s5_*
+│   └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees) + public L0/L1 context-delivery suite
 └── Branch S6 [BEHAVIOR-GATED EFFICIENCY]: Measured Token Ratchet & Feature-Off Parity
     ├── Owner: manager_context.py + context_delivery machine config (mode, antigravity_mode, delta_delivery)
     ├── Invariants:
@@ -80,12 +80,12 @@ Outcome: Token-Efficient Steward Without Losing Evidence, Source Binding, or Aut
     │   - LOOPX_CONTEXT_DELIVERY=off and context_delivery.antigravity_mode=off return the exact
     │     input object untouched; context_delivery.delta_delivery=off and
     │     LOOPX_MANAGER_DELTA_DELIVERY=off disable delta elision cleanly while retaining Turn-1 offload.
-    └── Evidence: tests/verify_tree/test_steward_token_efficiency_verify_tree.py::test_s6_*
+    └── Evidence: external private L2 pack (loopx-core-deep in loopx-project/loopx-verify-trees) + public L0/L1 context/projection suites
 ```
 
 ## 2. Matched Measurements (Before vs. After)
 
-Measured on anonymized real 4-Goal Steward captures (same snapshot basis, zero private content retained) and locked by synthetic regression fixtures in `tests/verify_tree/test_steward_token_efficiency_verify_tree.py`:
+Measured on anonymized real 4-Goal Steward captures (same snapshot basis, zero private content retained) and locked by synthetic regression fixtures in the external private L2 pack (`loopx-core-deep` in `loopx-project/loopx-verify-trees`) alongside public unit/L0/L1 tests:
 
 | Scenario (4-Goal Live Portfolio) | Raw `manager_turn_context_v1` | Legacy 3-Field Offload (`origin/main`) | New Multi-Section Offload + Semantic Delta | Reduction vs. Legacy | Reduction vs. Raw |
 | --- | ---: | ---: | ---: | ---: | ---: |
