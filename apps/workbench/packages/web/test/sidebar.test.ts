@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -449,6 +449,24 @@ test('the workspace row shows only the few primary chips that fit and keeps the 
   assert.deepEqual(visibleWorkspaceChips(chips, '/tmp', 2).map((c) => c.key), ['/tmp', '/a'], 'even a secondary folder stays visible while it is the filter');
   assert.deepEqual(visibleWorkspaceChips(chips, '/b', 2).map((c) => c.key), ['/a', '/b'], 'an already visible folder is not moved');
   assert.deepEqual(visibleWorkspaceChips([], null, 2), []);
+  // Selecting a secondary folder must not drop the only primary folder.
+  assert.deepEqual(visibleWorkspaceChips([chips[0]!, chips[4]!], '/tmp', 2).map((c) => c.key), ['/tmp', '/a']);
+
+  // layoutWorkspaceStrip counts only hidden real projects in moreCount while keeping secondary folders reachable.
+  const laid = layoutWorkspaceStrip(chips, null, 2);
+  assert.deepEqual(laid.visible.map((c) => c.key), ['/a', '/b']);
+  assert.deepEqual(laid.hiddenPrimary.map((c) => c.key), ['/c', '/d']);
+  assert.deepEqual(laid.secondary.map((c) => c.key), ['/tmp']);
+  assert.equal(laid.moreCount, 2, 'noise folder does not inflate +N');
+  assert.equal(laid.hasMore, true);
+
+  const onlySecondaryHidden = layoutWorkspaceStrip([chips[0]!, chips[1]!, chips[4]!], null, 2);
+  assert.equal(onlySecondaryHidden.moreCount, 0);
+  assert.equal(onlySecondaryHidden.hasMore, true, 'secondary folder remains reachable via overflow trigger');
+
+  assert.equal(savedKindFilter('main'), 'main');
+  assert.equal(savedKindFilter('ordinary'), 'all', 'legacy ordinary filter falls back to all');
+  assert.equal(savedKindFilter(null), 'all');
 });
 
 test('workspace chips that share a folder name say the shortest tail that tells them apart', () => {

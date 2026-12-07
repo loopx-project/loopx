@@ -132,6 +132,11 @@ export const isLoopxRow = (thread: Thread): boolean =>
 
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';
 
+/** Stored kind filter; legacy `'ordinary'` falls back to `'all'` now that Loop is an inline toggle. */
+export function savedKindFilter(value: string | null): SidebarKindFilter {
+  return value === 'main' ? 'main' : 'all';
+}
+
 export function filterThreadsByKind(threads: Thread[], filter: SidebarKindFilter): Thread[] {
   if (filter === 'main') return threads.filter(isLoopxRow);
   if (filter === 'ordinary') return threads.filter((thread) => !isLoopxRow(thread));
@@ -282,13 +287,40 @@ export function visibleWorkspaceChips(chips: WorkspaceChip[], activeKey: string 
   const out: WorkspaceChip[] = [];
   if (active && !primaries.slice(0, Math.max(slots, 0)).some((c) => c.key === active.key)) {
     out.push(active);
-    primaries.splice(primaries.findIndex((c) => c.key === active.key), 1);
+    const idx = primaries.findIndex((c) => c.key === active.key);
+    if (idx >= 0) primaries.splice(idx, 1);
   }
   for (const chip of primaries) {
     if (out.length >= slots) break;
     out.push(chip);
   }
   return out;
+}
+
+export interface WorkspaceStripLayout {
+  visible: WorkspaceChip[];
+  hiddenPrimary: WorkspaceChip[];
+  primary: WorkspaceChip[];
+  secondary: WorkspaceChip[];
+  hasMore: boolean;
+  /** Only hidden real projects count toward "+N" so noise folders never inflate the trigger. */
+  moreCount: number;
+}
+
+export function layoutWorkspaceStrip(chips: WorkspaceChip[], activeKey: string | null, slots: number): WorkspaceStripLayout {
+  const primary = chips.filter((c) => c.primary);
+  const secondary = chips.filter((c) => !c.primary);
+  const visible = visibleWorkspaceChips(chips, activeKey, slots);
+  const visibleKeys = new Set(visible.map((c) => c.key));
+  const hiddenPrimary = primary.filter((c) => !visibleKeys.has(c.key));
+  return {
+    visible,
+    hiddenPrimary,
+    primary,
+    secondary,
+    hasMore: hiddenPrimary.length > 0 || secondary.length > 0,
+    moreCount: hiddenPrimary.length,
+  };
 }
 
 /**

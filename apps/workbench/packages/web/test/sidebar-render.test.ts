@@ -17,16 +17,17 @@ registerHooks({ load(url, context, next) {
 } });
 const { Sidebar } = await import('../src/components/Sidebar.js');
 
-test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a single brand Mobius emblem', () => {
+test('the sidebar replaces the 2-segment bar with an inline Loop toggle, shows 10px ∞ only on active Loop rows, and keeps a single brand Mobius emblem', () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.kindFilter') ? 'ordinary' : key.endsWith('.loopx') || key.endsWith('.activity') ? '1' : null; } } });
   try {
     const thread = (id: string, bound = false, status: Thread['status'] = 'idle') => ({ id, title: id, agent: 'codex', cwd: '/workspace/project', cwdReal: '/workspace/project', status, queued: [], createdAt: '2026-01-01', updatedAt: '2026-01-01', ...(bound ? { loopxInfo: { goalId: 'goal', goalTitle: 'Bound goal', missing: false } } : {}) } as Partial<Thread>) as Thread;
+    const extLoop: ExternalSession = { agent: 'claude', sessionId: 'ext-loop-1', cwd: '/workspace/project', title: 'External loop', updatedAt: '2026-01-01', loopx: { goalId: 'g-ext', goalTitle: 'Ext', basis: 'workbench', source: 'binding' } };
     const html = renderToStaticMarkup(createElement(Sidebar, {
-      threads: [thread('Plain conversation'), thread('Goal conversation', true)], agents: [], sections: [], selectedId: null,
+      threads: [thread('Plain conversation'), thread('Goal conversation', true)], external: [extLoop], agents: [], sections: [], selectedId: null,
       needsYouGoals: new Set(['goal']), onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     }));
-    assert.match(html, /Plain conversation/, 'a saved old filter does not hide ordinary conversations');
+    assert.match(html, /Plain conversation/, 'legacy saved ordinary filter falls back to all so every conversation stays visible');
     assert.match(html, /Goal conversation/);
     // The list is by time by default: day labels, no folder headings, both conversations in it.
     assert.match(html, /<nav class="thread-groups activity"/, 'the default list is by time, not by folder');
@@ -36,11 +37,14 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
     assert.match(html, /data-testid="sidebar-order-btn"[^>]*>[\s\S]*?M6\.5 16\.5v-5\.6a5\.5 5\.5 0 0111 0v5\.6/, 'the order button is the bell, as it always was');
     assert.match(html, /data-testid="sidebar-order-btn"[\s\S]*?<span class="bell-dot"/, 'the bell shows its dot while something waits on the person');
     assert.doesNotMatch(html, /data-testid="sidebar-order-btn"[\s\S]{0,600}?M12 3\.5l1\.6 2\.3/, 'the order button is not a folder or a clock');
-    assert.match(html, /data-testid="sidebar-segment"/);
+    assert.doesNotMatch(html, /data-testid="sidebar-segment"/, 'top 2-segment bar is removed');
+    assert.match(html, /data-testid="sidebar-filter-all"[^>]*aria-pressed="true"/);
+    assert.match(html, /data-testid="sidebar-filter-loop"[^>]*aria-pressed="false"/);
     assert.equal((html.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1, 'Sidebar renders Mobius icon only once in the top-left brand');
     assert.match(html, /brand-mobius[\s\S]*data-loop-cycle-state="idle"/);
-    assert.match(html, /class="thread-row-dot is-waiting"/);
-    assert.match(html, /class="thread-row-dot is-idle"/);
+    assert.match(html, /class="thread-row-loop is-waiting"[^>]*><svg width="10" height="10"/, 'waiting Loop row shows a compact 10px ∞ mark');
+    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">External loop/, 'idle Loop row stays a quiet 6px dot instead of repeating ∞');
+    assert.match(html, /class="thread-row-dot is-idle"[^>]*><\/span><span class="thread-title">Plain conversation/, 'ordinary row keeps its 6px dot');
     assert.match(html, new RegExp(t('sidebar.search')));
     assert.match(html, /data-testid="sidebar-settings-btn"[^>]*aria-label="[^"]*"[\s\S]*?M12 3\.5l1\.6 2\.3/, 'sidebar footer renders the gear icon for settings, as it always did');
     assert.doesNotMatch(html, /<line x1="4" y1="8\.5"/, 'sidebar footer does not render the sliders icon');
@@ -54,7 +58,7 @@ test('the sidebar keeps single-line dot rows, pure-text 2-segment toggle, and a 
     }));
     assert.equal((runningHtml.match(/data-testid="loop-cycle-icon"/g) ?? []).length, 1);
     assert.match(runningHtml, /brand-mobius[\s\S]*data-loop-cycle-state="running"/);
-    assert.match(runningHtml, /class="thread-row-dot is-running"/);
+    assert.match(runningHtml, /class="thread-row-loop is-running"[^>]*><svg width="10" height="10"/);
 
     const parent = thread('Parent thread');
     const forkChild = thread('Fork branch', false, 'running');
@@ -101,7 +105,7 @@ test('the workspace strip stays one row: All, a few real projects, one overflow 
     assert.doesNotMatch(html, /sidebar-ws-heading/, 'no separate Workspaces title row');
     assert.doesNotMatch(html, /dot-[0-3]/, 'no decorative pseudo-random dots');
     assert.match(html, /data-testid="sidebar-ws-more"[^>]*aria-haspopup="menu"/, 'one overflow menu trigger');
-    assert.match(strip, /\+14</, 'the other fourteen folders wait behind the menu');
+    assert.match(strip, /\+5</, 'only the five hidden real projects count toward +N; nine noise folders stay folded');
     const chipLabels = [...strip.matchAll(/<span class="sidebar-ws-chip-label">([^<]+)<\/span>/g)].map((m) => m[1]);
     assert.deepEqual(chipLabels, ['web-app', 'agent-assets'], 'the running native project first, then the newest external one; task-todo_* and hidden folders are not laid out');
     assert.match(strip, /sidebar-ws-dot is-running/, 'the running folder shows one quiet status dot');
@@ -296,5 +300,198 @@ test('Calli sub-conversation drawer renders stacked mini-icons when collapsed, f
   } finally {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('inline Loop toggle combines with workspace filters, All clears both, and compact mode exposes a dialog trigger', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} },
+  });
+  const make = (id: string, cwd: string, loop = false): Thread => ({
+    id, title: id, agent: 'codex', cwd, cwdReal: cwd, status: 'idle', queued: [],
+    createdAt: '2026-03-01T10:00:00Z', updatedAt: '2026-03-01T10:00:00Z',
+    ...(loop ? { loopxInfo: { goalId: `g-${id}`, goalTitle: id, missing: false } } : {}),
+  } as Partial<Thread>) as Thread;
+  try {
+    const threads = [
+      make('alpha-loop', '/code/alpha', true),
+      make('alpha-chat', '/code/alpha', false),
+      make('beta-loop', '/code/beta', true),
+      make('tmp-chat', '/tmp', false),
+    ];
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads, agents: [], sections: [], selectedId: null, compact: true,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }));
+    });
+    const visibleIds = () => renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']);
+    assert.equal(visibleIds().length, 4);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-ws-more' }).props['aria-haspopup'], 'dialog', 'compact mode uses a bottom sheet dialog instead of desktop menu');
+
+    // Combine ∞ Loop + alpha directory
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-filter-loop' }).props.onClick(); });
+    assert.deepEqual(visibleIds().sort(), ['alpha-loop', 'beta-loop']);
+    await act(async () => { renderer.root.findByProps({ title: 'alpha' }).props.onClick(); });
+    assert.deepEqual(visibleIds(), ['alpha-loop']);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-filter-all' }).props['aria-pressed'], false);
+
+    // Clicking All clears both Loop and directory filters in one click
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-filter-all' }).props.onClick(); });
+    assert.equal(visibleIds().length, 4);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-filter-all' }).props['aria-pressed'], true);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('compact workspace bottom sheet delegates focus entry, forward/reverse Tab trapping, Escape, and selection-close focus restoration to DialogSurface', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevElement = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+
+  class FakeElement {
+    label: string;
+    constructor(label: string) { this.label = label; }
+    focus() { fakeDoc.activeElement = this; }
+    getClientRects() { return [{ width: 100, height: 44 }]; }
+    closest() { return null; }
+  }
+  const triggerEl = new FakeElement('trigger');
+  const firstEl = new FakeElement('first-btn');
+  const lastEl = new FakeElement('last-btn');
+  let surfaceMounted = false;
+  class FakeSurface extends FakeElement {
+    querySelectorAll() { return [firstEl, lastEl]; }
+    contains(el: unknown) { return el === this || el === firstEl || el === lastEl; }
+  }
+  const surfaceEl = new FakeSurface('dialog-surface');
+  const keyListeners = new Set<(e: Record<string, unknown>) => void>();
+  const createNodeMock = (el: { type: unknown; props?: Record<string, unknown> }) => {
+    if (el.type === 'div' && el.props?.role === 'dialog' && el.props?.['aria-modal'] === 'true') {
+      surfaceMounted = true;
+      return surfaceEl;
+    }
+    return null;
+  };
+  const fakeDoc = {
+    body: { nodeType: 1, children: [], createNodeMock },
+    activeElement: triggerEl as FakeElement | null,
+    addEventListener(type: string, fn: (e: Record<string, unknown>) => void) { if (type === 'keydown') keyListeners.add(fn); },
+    removeEventListener(type: string, fn: (e: Record<string, unknown>) => void) { if (type === 'keydown') keyListeners.delete(fn); },
+    querySelectorAll(sel: string) { return sel === '[role="dialog"][aria-modal="true"]' && surfaceMounted ? [surfaceEl] : []; },
+    querySelector() { return null; },
+  };
+  const dispatchKey = (key: string, shiftKey = false) => {
+    let prevented = false;
+    let stopped = false;
+    const ev = {
+      key,
+      shiftKey,
+      isComposing: false,
+      keyCode: 0,
+      target: fakeDoc.activeElement,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    };
+    for (const fn of [...keyListeners]) fn(ev);
+    return { prevented, stopped };
+  };
+
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) { return key.endsWith('.activity') ? '1' : null; }, setItem() {} } });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {} },
+  });
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: FakeElement });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc });
+
+  const make = (id: string, cwd: string): Thread => ({
+    id, title: id, agent: 'codex', cwd, cwdReal: cwd, status: 'idle', queued: [],
+    createdAt: '2026-03-01T10:00:00Z', updatedAt: '2026-03-01T10:00:00Z',
+  } as Partial<Thread>) as Thread;
+
+  try {
+    const threads = [
+      make('alpha-chat', '/code/alpha'),
+      make('beta-chat', '/code/beta'),
+      make('tmp-chat', '/tmp'),
+    ];
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, {
+        threads, agents: [], sections: [], selectedId: null, compact: true,
+        onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      }), {
+        createNodeMock(el) {
+          if (el.type === 'div' && el.props?.role === 'dialog' && el.props?.['aria-modal'] === 'true') {
+            surfaceMounted = true;
+            return surfaceEl;
+          }
+          return null;
+        },
+      });
+    });
+
+    // 1) Open sheet from focused trigger -> DialogSurface mounts and pulls focus into modal.
+    fakeDoc.activeElement = triggerEl;
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-ws-more' }).props.onClick({ currentTarget: triggerEl }); });
+    const dialog = renderer.root.findByProps({ role: 'dialog', 'aria-modal': 'true' });
+    const titleId = dialog.props['aria-labelledby'];
+    assert.ok(typeof titleId === 'string' && titleId.length > 0, 'dialog is labelled via DialogSurface labelledBy');
+    assert.equal(renderer.root.findByProps({ id: titleId }).children.join(''), t('sidebar.workspaces'));
+    assert.equal(fakeDoc.activeElement, surfaceEl, 'opening the mobile sheet moves focus into DialogSurface');
+
+    // 2) Forward & reverse Tab stay trapped inside the sheet (never leak to background list).
+    const firstTab = dispatchKey('Tab', false);
+    assert.equal(firstTab.prevented, true);
+    assert.equal(fakeDoc.activeElement, firstEl, 'Tab from dialog surface enters first control');
+    const reverseWrap = dispatchKey('Tab', true);
+    assert.equal(reverseWrap.prevented, true);
+    assert.equal(fakeDoc.activeElement, lastEl, 'Shift+Tab from first control wraps to last control');
+    const forwardWrap = dispatchKey('Tab', false);
+    assert.equal(forwardWrap.prevented, true);
+    assert.equal(fakeDoc.activeElement, firstEl, 'Tab from last control wraps back to first control');
+
+    // 3) Escape closes the sheet and restores focus back to the trigger button.
+    let escResult!: { prevented: boolean; stopped: boolean };
+    await act(async () => {
+      escResult = dispatchKey('Escape', false);
+      surfaceMounted = false;
+    });
+    assert.equal(escResult.stopped, true);
+    assert.equal(renderer.root.findAllByProps({ role: 'dialog' }).length, 0, 'Escape closes the sheet');
+    assert.equal(fakeDoc.activeElement, triggerEl, 'Escape restores focus to the overflow trigger');
+
+    // 4) Re-open, select a secondary workspace row, and confirm filter + focus restoration on selection close.
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-ws-more' }).props.onClick({ currentTarget: triggerEl }); });
+    assert.equal(fakeDoc.activeElement, surfaceEl);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-ws-secondary-toggle' }).props.onClick(); });
+    const tmpRow = renderer.root.findAllByProps({ className: 'sidebar-ws-sheet-row is-secondary' })[0];
+    assert.ok(tmpRow, 'secondary workspace row renders when toggled open');
+    await act(async () => {
+      tmpRow.props.onClick();
+      surfaceMounted = false;
+    });
+    assert.equal(renderer.root.findAllByProps({ role: 'dialog' }).length, 0, 'selecting a workspace closes the sheet');
+    assert.equal(fakeDoc.activeElement, triggerEl, 'selecting a workspace restores focus to the overflow trigger');
+    const visibleIds = renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string').map((n) => n.props['data-thread-id']);
+    assert.deepEqual(visibleIds, ['tmp-chat'], 'selecting secondary workspace filters list cleanly');
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage');
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (prevElement) Object.defineProperty(globalThis, 'Element', prevElement); else Reflect.deleteProperty(globalThis, 'Element');
   }
 });
