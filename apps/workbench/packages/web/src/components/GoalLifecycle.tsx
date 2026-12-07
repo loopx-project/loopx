@@ -12,10 +12,11 @@ import { IconChevron } from './icons';
  * Delete is offered only on a stopped Goal because the core refuses it otherwise; the menu says
  * so instead of failing on confirm.
  */
-export function GoalLifecycle({ token, goal, onChanged }: {
+export function GoalLifecycle({ token, goal, onChanged, placement = 'above' }: {
   token: string | undefined;
   goal: LoopxGoal;
   onChanged: () => void;
+  placement?: 'above' | 'below';
 }) {
   const [previewing, setPreviewing] = useState<LifecycleOperation | null>(null);
   const [pending, setPending] = useState<{ operation: LifecycleOperation; proposal: LifecycleProposal } | null>(null);
@@ -93,7 +94,7 @@ export function GoalLifecycle({ token, goal, onChanged }: {
   };
 
   return <>
-    <Popover label={t('loopx.lifecycle.menu')} triggerClassName="tool-btn goal-lifecycle" triggerLabel={t('loopx.lifecycle.menu')} triggerRef={trigger} trigger={<><span>{t('loopx.lifecycle.menu')}</span><IconChevron size={12} open={false} /></>} triggerBusy={previewing !== null} align="end">
+    <Popover label={t('loopx.lifecycle.menu')} triggerClassName="tool-btn goal-lifecycle" triggerLabel={t('loopx.lifecycle.menu')} triggerRef={trigger} trigger={<><span>{t('loopx.lifecycle.menu')}</span><IconChevron size={11} open /></>} triggerBusy={previewing !== null} align="end" placement={placement}>
       {close => <>
         <button type="button" className="pop-item" disabled={stopped || previewing !== null} onClick={() => { close(); void start('stop'); }}>
           <span>{t('loopx.lifecycle.stop')}</span>

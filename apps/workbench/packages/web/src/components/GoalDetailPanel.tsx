@@ -1,0 +1,246 @@
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type { Thread } from '../api';
+import { t } from '../i18n';
+import type { GoalSection } from '../loopx/goal-navigation';
+import { goalStatusInfo, goalTodoProgress } from '../loopx/goal-summary';
+import type { LoopxAttention, LoopxGoal } from '../loopx/status';
+import { DockPanel } from './DockPanel';
+import { GoalDetails } from './GoalDetails';
+import { GoalLifecycle } from './GoalLifecycle';
+import { IconBack, IconClose, IconCrab } from './icons';
+
+export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
+export const GOAL_PANEL_DEFAULT_WIDTH = 448;
+
+export interface GoalDetailPanelProps {
+  token: string | undefined;
+  goalId: string;
+  title: string;
+  goal?: LoopxGoal;
+  attention?: LoopxAttention;
+  missing?: boolean;
+  threads: Thread[];
+  refreshKey?: number;
+  section?: GoalSection | null;
+  reportId?: string | null;
+  /** Desktop: docked right sidebar via DockPanel; compact/mobile: full-height slide-over drawer. */
+  docked: boolean;
+  hidden?: boolean;
+  onClose: () => void;
+  onBack?: () => void;
+  onBrowseFiles: (threadId: string) => void;
+  onOpenConversation?: () => void;
+  onChanged: () => void;
+}
+
+/**
+ * Full Goal detail reader in the docked right sidebar (desktop) or full-height slide-over drawer (mobile).
+ * Replaces inline expansion inside the 340px overview popover so long objectives, task lists,
+ * acceptance checks, and reports remain comfortable to read without crowding or overlap.
+ */
+export function GoalDetailPanel({
+  token,
+  goalId,
+  title,
+  goal,
+  attention,
+  missing = false,
+  threads,
+  refreshKey = 0,
+  section = null,
+  reportId = null,
+  docked,
+  hidden = false,
+  onClose,
+  onBack,
+  onBrowseFiles,
+  onOpenConversation,
+  onChanged,
+}: GoalDetailPanelProps) {
+  const [localRevision, setLocalRevision] = useState(0);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  // Restore keyboard focus to the trigger when the sidebar closes.
+  useEffect(() => {
+    const previous = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (!docked && !hidden) headingRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous && previous.isConnected && typeof previous.focus === 'function') {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [docked, hidden]);
+
+  // Mobile/compact modal drawer keyboard handling: Escape dismissal + focus trap.
+  useEffect(() => {
+    if (docked || hidden || typeof document === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        if (document.querySelector('.dialog-scrim, .lightbox, .pop-panel:not(.overview-dock)')) return;
+        event.preventDefault();
+        closeRef.current();
+        return;
+      }
+      if (event.key === 'Tab' && !document.querySelector('.dialog-scrim, .lightbox, .pop-panel:not(.overview-dock)')) {
+        const items = [
+          ...(drawerRef.current?.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ) ?? []),
+        ].filter((el) => el.getClientRects().length > 0);
+        const first = items[0];
+        const last = items.at(-1);
+        if (first && last && (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [docked, hidden]);
+
+  const statusBadge = goalStatusInfo({ missing, goal, attention });
+  const progress = goalTodoProgress(null, attention);
+  const handleChanged = () => {
+    setLocalRevision((value) => value + 1);
+    onChanged();
+  };
+
+  const content = (
+    <div className="goal-sidebar">
+      <header className="goal-sidebar-head">
+        <div className="goal-sidebar-bar">
+          <div className="goal-sidebar-meta">
+            {onBack && (
+              <button
+                type="button"
+                className="icon-btn goal-sidebar-back"
+                aria-label={t('common.back')}
+                title={t('common.back')}
+                onClick={onBack}
+              >
+                <IconBack size={16} />
+              </button>
+            )}
+            <span className="loopx-card-eyebrow">
+              <span className="loopx-card-mark"><IconCrab size={13} /></span>
+              <span className="loopx-card-kind">{t('loopx.goal.goal')}</span>
+            </span>
+            {statusBadge && (
+              <span
+                className={`loopx-status-pill is-${statusBadge.tone}${statusBadge.live ? ' is-live' : ''}`}
+                title={statusBadge.label}
+              >
+                <span className="loopx-status-dot" aria-hidden="true" />
+                <span className="loopx-status-text">{statusBadge.label}</span>
+              </span>
+            )}
+          </div>
+          <div className="goal-sidebar-controls">
+            {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
+              <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
+            )}
+            <button
+              type="button"
+              className="icon-btn goal-sidebar-close"
+              data-testid="goal-sidebar-close"
+              aria-label={t('common.close')}
+              title={t('common.close')}
+              onClick={onClose}
+            >
+              <IconClose size={16} />
+            </button>
+          </div>
+        </div>
+        <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={title}>
+          {title}
+        </h1>
+      </header>
+      <div className="goal-sidebar-body">
+        {!missing && (goal?.objective || progress) && (
+          <div className="goal-sidebar-summary">
+            {goal?.objective && <p className="goal-sidebar-objective">{goal.objective}</p>}
+            {progress && (
+              <div
+                className="loopx-card-progress goal-sidebar-progress"
+                aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}
+              >
+                <span className="loopx-card-progress-label">{t('loopx.panel.todos')}</span>
+                <span className="loopx-card-progress-track" aria-hidden="true">
+                  <span
+                    className={`loopx-card-progress-fill${progress.percent >= 100 && progress.total > 0 ? ' is-complete' : ''}`}
+                    style={{ width: `${progress.percent}%` }}
+                  />
+                </span>
+                <span className="loopx-card-progress-count">{progress.done}/{progress.total}</span>
+              </div>
+            )}
+          </div>
+        )}
+        <GoalDetails
+          key={goalId}
+          token={token}
+          goalId={goalId}
+          goal={goal}
+          threads={threads}
+          refreshKey={refreshKey + localRevision}
+          onBrowseFiles={onBrowseFiles}
+          onOpenConversation={onOpenConversation}
+          section={section}
+          reportId={reportId}
+          onChanged={handleChanged}
+          compactOverview={{
+            hideStatus: Boolean(statusBadge),
+            hideObjective: Boolean(!missing && goal?.objective),
+            hideTodoProgress: Boolean(!missing && progress),
+          }}
+        />
+      </div>
+    </div>
+  );
+
+  if (docked) {
+    return (
+      <DockPanel
+        label={title}
+        onDismiss={onBack ?? onClose}
+        hidden={hidden}
+        widthKey={GOAL_PANEL_WIDTH_KEY}
+        defaultWidth={GOAL_PANEL_DEFAULT_WIDTH}
+        className="goal-dock-panel"
+        dataTestId="goal-detail-sidebar"
+      >
+        {content}
+      </DockPanel>
+    );
+  }
+
+  if (hidden) return null;
+
+  const drawer = (
+    <div
+      className="goal-sidebar-scrim"
+      data-testid="goal-detail-scrim"
+      onClick={onClose}
+    >
+      <aside
+        ref={drawerRef}
+        className="goal-sidebar-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        data-testid="goal-detail-sidebar"
+        onClick={(event) => event.stopPropagation()}
+      >
+        {content}
+      </aside>
+    </div>
+  );
+
+  return typeof document !== 'undefined' && document.body ? createPortal(drawer, document.body) : drawer;
+}

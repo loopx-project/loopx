@@ -29,7 +29,17 @@ function GoalDetailSection({ label, children, initiallyOpen = false, forceOpenSi
 }
 
 /** The scoped overview is read only after its disclosure opens. */
-function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: string; goal?: LoopxGoal }) {
+function GoalOverviewRead({
+  token,
+  goalId,
+  goal,
+  compactOverview,
+}: {
+  token?: string;
+  goalId: string;
+  goal?: LoopxGoal;
+  compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
+}) {
   const [read, setRead] = useState<{ detail: LoopxGoalDetail | null; error: string | null }>({ detail: null, error: null });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -54,9 +64,9 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
         : formatDateTime(soonestMonitor.nextDueAt))
     : t('loopx.monitors.unscheduled');
   return <div className="goal-detail-overview">
-    <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>
-    {goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
-    <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>
+    {!compactOverview?.hideStatus && <p>{statusWord(detail.status ?? goal?.status ?? 'unknown')}</p>}
+    {!compactOverview?.hideObjective && goal?.objective && <p className="goal-detail-objective">{goal.objective}</p>}
+    {!compactOverview?.hideTodoProgress && <p>{t('loopx.overview.todoProgress', detail.userTodos.done + detail.agentTodos.done, detail.userTodos.total + detail.agentTodos.total)}</p>}
     {detail.monitors.length > 0 && (
       <p className="goal-detail-monitors">
         {t('loopx.monitors.summaryLine', detail.monitors.length, nextWakeText)}
@@ -81,13 +91,13 @@ function GoalOverviewRead({ token, goalId, goal }: { token?: string; goalId: str
         {row.lastEventAt && <> · {t('loopx.hostTurns.lastEvent')} <time dateTime={row.lastEventAt}>{formatDateTime(row.lastEventAt)}</time></>}
       </li>)}</ul>
     </details> : <p>{t('loopx.hostTurns.unavailable')}</p>}
+    {detail.recommendedAction && <p className="goal-detail-recommendation">{detail.recommendedAction}</p>}
     <button type="button" className="ghost" onClick={() => setRevision(value => value + 1)}>{t('loopx.goal.refresh')}</button>
-    {detail.recommendedAction && <p>{detail.recommendedAction}</p>}
   </div>;
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSelectReport, onChanged }: {
+export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onSelectReport, onChanged, compactOverview }: {
   token?: string; goalId: string; goal?: LoopxGoal; threads: Thread[]; refreshKey?: number;
   onBrowseFiles: (threadId: string) => void; onOpenConversation?: () => void;
   directReader?: boolean;
@@ -96,6 +106,8 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   reportId?: string | null;
   onSelectReport?: (todoId: string | null) => void;
   onChanged?: () => void;
+  /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
+  compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
   const bound = goalConversation(goalId, threads);
   const [localRefresh, setLocalRefresh] = useState(0);
@@ -120,7 +132,7 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalSection | 'controller-profile'; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t('loopx.tabOverview'), open: section === 'overview', body: (
-      <GoalOverviewRead token={token} goalId={goalId} goal={goal} />
+      <GoalOverviewRead token={token} goalId={goalId} goal={goal} compactOverview={compactOverview} />
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,

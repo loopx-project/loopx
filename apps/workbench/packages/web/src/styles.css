@@ -16254,12 +16254,9 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 /* The current Goal at the top of the shared overview. */
 .loopx-group-head { cursor: default; }
 .loopx-group-head:hover { background: none; }
-.loopx-group-body { gap: 4px; padding: 2px 7px 7px; }
-.loopx-group-head .loopx-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 13px; }
+.loopx-group-body { gap: 6px; padding: 0; }
 .loopx-group-name.gone { text-decoration: line-through; color: var(--muted); }
-.loopx-group-head .overview-summary { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
-.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.loopx-group-open { margin-left: auto !important; }
+.loopx-group-line, .loopx-group-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 
 /* wb-sessions: the grey line above the composer while the desktop app still wakes this conversation. */
 .loopx-driven { margin: 0 4px 6px; font-size: 12px; line-height: 1.45; color: var(--muted); }

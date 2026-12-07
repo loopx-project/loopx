@@ -4,6 +4,7 @@ import { formatDateTime, t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
 import { fetchLarkBridgeSnapshot, isBridgeListenerLive, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
+import { selectGoalSummary } from '../loopx/goal-summary';
 import { needsYouGoalIds, countHostTurnStates, resolveStewardMonitorGoal, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { executeTodoMutationOneClick, fetchGoalTasks, monitorTasks, type Task } from '../loopx/tasks';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/supervision';
@@ -59,6 +60,8 @@ export function StewardOverview({
   stewardMonitorGoal: parentStewardMonitorGoal,
   onPeekSession,
   onOpenLarkBridge,
+  onOpenGoalDetail,
+  activeGoalDetailId,
 }: {
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   token: string | undefined;
@@ -81,6 +84,9 @@ export function StewardOverview({
   stewardMonitorGoal?: LoopxGoal | null;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   onOpenLarkBridge?: () => void;
+  /** Opens full Goal details in the docked right sidebar instead of inline inside the 340px dock. */
+  onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
+  activeGoalDetailId?: string | null;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
@@ -188,13 +194,24 @@ export function StewardOverview({
     ? parentStewardMonitorGoal
     : (localBridgePending ? null : resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(bridgeSnap)));
 
-  const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
-    attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
-    onOpenThread={onOpenThread} defaultAgent={defaultAgent} pickDirectory={pickDirectory} onBrowseFiles={onBrowseFiles}
-    focused={focusedGoal?.goalId === goal.goalId} focusSignal={focusedGoal}
-    section={focusedGoal?.goalId === goal.goalId ? focusedGoal.section : null}
-    expanded={expandedGoalId === goal.goalId}
-    onToggle={() => setExpandedGoalId(current => current === goal.goalId ? null : goal.goalId)} />;
+  const row = (goal: LoopxGoal, waiting = false) => {
+    const inlineExpanded = !onOpenGoalDetail && expandedGoalId === goal.goalId;
+    const sidebarActive = Boolean(onOpenGoalDetail && activeGoalDetailId === goal.goalId);
+    return <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
+      attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
+      onOpenThread={onOpenThread} defaultAgent={defaultAgent} pickDirectory={pickDirectory} onBrowseFiles={onBrowseFiles}
+      focused={focusedGoal?.goalId === goal.goalId} focusSignal={focusedGoal}
+      section={focusedGoal?.goalId === goal.goalId ? focusedGoal.section : null}
+      expanded={inlineExpanded || sidebarActive}
+      renderInlineDetails={!onOpenGoalDetail}
+      onToggle={() => {
+        if (onOpenGoalDetail) {
+          onOpenGoalDetail(goal, focusedGoal?.goalId === goal.goalId ? { section: focusedGoal.section ?? null, reportId: focusedGoal.reportId ?? null } : undefined);
+        } else {
+          setExpandedGoalId(current => current === goal.goalId ? null : goal.goalId);
+        }
+      }} />;
+  };
 
   const renderSupervisedRow = (item: StewardLedgerItem) => {
     const taskId = item.taskId ?? item.task?.taskId ?? null;
@@ -258,7 +275,10 @@ export function StewardOverview({
           token={token}
           goal={stewardMonitorGoal}
           onChanged={onChanged}
-          onExpandGoal={() => setExpandedGoalId(stewardMonitorGoal.goalId)}
+          onExpandGoal={() => {
+            if (onOpenGoalDetail) onOpenGoalDetail(stewardMonitorGoal);
+            else setExpandedGoalId(stewardMonitorGoal.goalId);
+          }}
         />
       )}
 
@@ -832,9 +852,9 @@ function GoalGroup({ label, count, icon, waiting = false, initiallyOpen = true, 
   </section>;
 }
 
-function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, onToggle, focused, focusSignal, section }: {
+function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, renderInlineDetails = true, onToggle, focused, focusSignal, section }: {
   token: string | undefined; goal: LoopxGoal; attention?: LoopxAttention; waiting: boolean; onChanged: () => void;
-  threads: Thread[]; onOpenThread: (threadId: string) => void; defaultAgent: string; pickDirectory?: () => Promise<string | null>; onBrowseFiles?: (threadId: string) => void; expanded: boolean; onToggle: () => void; focused?: boolean; focusSignal?: GoalRequest; section?: GoalSection | null;
+  threads: Thread[]; onOpenThread: (threadId: string) => void; defaultAgent: string; pickDirectory?: () => Promise<string | null>; onBrowseFiles?: (threadId: string) => void; expanded: boolean; renderInlineDetails?: boolean; onToggle: () => void; focused?: boolean; focusSignal?: GoalRequest; section?: GoalSection | null;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (focused && expanded) rowRef.current?.scrollIntoView({ block: 'nearest' }); }, [focused, expanded, focusSignal]);
@@ -842,7 +862,7 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
   const joiningRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const bound = goalConversation(goal.goalId, threads);
-  const summary = attention?.topTodo?.text ?? (waiting ? attention?.recommendedAction : attention?.nextAction) ?? null;
+  const summary = selectGoalSummary(goal.title, [attention?.topTodo?.text, waiting ? attention?.recommendedAction : attention?.nextAction]);
   const { live: liveTurns, idle: idleTurns } = countHostTurnStates(goal.hostTurns);
   const monitorSummary = attention?.monitorSummary ?? null;
   const open = async () => {
@@ -892,7 +912,7 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
       <button type="button" className="overview-more" aria-expanded={expanded} onClick={onToggle}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
       {(goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={onChanged} />}
     </div>
-    {expanded && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section} reportId={focused ? focusSignal?.reportId ?? null : null} onChanged={onChanged} onBrowseFiles={onBrowseFiles ?? (() => {})} onOpenConversation={bound ? () => onOpenThread(bound.id) : undefined} />}
+    {expanded && renderInlineDetails && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section} reportId={focused ? focusSignal?.reportId ?? null : null} onChanged={onChanged} onBrowseFiles={onBrowseFiles ?? (() => {})} onOpenConversation={bound ? () => onOpenThread(bound.id) : undefined} />}
     {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
   </div>;
 }
