@@ -131,7 +131,7 @@ def read_role_task_validation(
     project = Path(args.project).expanduser().resolve()
     source = read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
         goal_id=args.goal_id, agent_id=args.agent_id, todo_id=todo_id, workspace=project)
-    plan = source["plan"]
+    plan: dict[str, Any] = source["plan"]
     effects = plan["effects"]
     if plan["source"] != "todo_validation" or len(effects) != 1 or len(effects[0]["validation_argv"]) != 1:
         # An argv argument can itself be a program under the Worker's writable root.

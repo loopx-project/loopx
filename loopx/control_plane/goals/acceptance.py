@@ -366,10 +366,11 @@ def read_task_validation_source(
             goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, validation_workspace_path=workspace)
         todo = basis.get("todo")
         goal = load_goal_from_registry(registry_path, goal_id)
-        if not isinstance(todo, dict) or goal is None:
+        state_file = goal_state_path(goal) if goal is not None else None
+        if not isinstance(todo, dict) or state_file is None:
             raise TaskValidationUnavailable("the selected task's canonical validation source is unavailable")
         declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-            state_file=goal_state_path(goal), runtime_root=runtime_root, registry_path=registry_path,
+            state_file=state_file, runtime_root=runtime_root, registry_path=registry_path,
             goal_id=goal_id, todo_id=todo_id, role=todo.get("role"), persist_if_resolved=False)
         plan = effect_runtime_result("goal.task.validation_plan", {
             "todo_id": todo_id, "basis": basis, "declaration": declaration})
