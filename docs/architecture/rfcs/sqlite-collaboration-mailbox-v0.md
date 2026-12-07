@@ -355,6 +355,20 @@ Another trial stopped the requester after SQLite committed consumption, before i
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
 
+
+### Shared admission with 50 active pairs
+
+One installed Core 2.4.2 build included the receiver indexes, cold conversion, native receipt fence and [single-snapshot publication preflight](https://github.com/loopx-project/loopx/pull/10459). Two independent callers drove 40 and 10 active pairs in one hot Goal with 1,000 registered Agents. A separate quiet Goal shared the SQLite mailbox. Both trials offered 800 hot and 75 quiet exchanges over 75 seconds, with rollback journaling and FULL synchronization. The test-only shared policy allowed eight simultaneous hot mailbox calls and at most two new publications.
+
+| Hot admission | Hot consumed before recovery | Hot committed and pending | Quiet consumed |
+|---|---:|---:|---:|
+| Uncapped | 392 / 800 | 27 | 75 / 75 |
+| Eight shared places | 723 / 800 | 39 | 75 / 75 |
+
+Counts exclude warmup and 100 independently seeded pending requests. In the uncapped trial, 34 calls hit a Goal lifetime fence deadline. The affected pairs stopped offering further work. The shared-places trial reached the harness deadline while both callers were still waiting for admission. Its counts come from SQLite after shutdown. Both stores passed integrity and foreign-key checks. Fresh bound MCP clients recovered all 27 and 39 pending requests with their original operation keys. They reused three and five existing Turn read tokens and preserved all 518 and 849 earlier terminal receipts, including warmup. Each recovered request had one terminal receipt. The 100 independent pending requests remained intact in each store.
+
+Both policies left some offered work incomplete. Keep the eight-place policy experimental. Compare repeatable per-Goal completion and queue age, including time before publication, with caller startup outside the measurement deadline. Keep the existing SQLite durability profile and Goal fence while qualifying the next candidate.
+
 ### Growth beyond a single runtime
 
 Use one SQLite mailbox per local runtime by default, with rollback journaling and FULL synchronization. Publication, result creation and terminal consumption each require a short atomic commit. The Goal lifetime fence protects admission from racing with a stop or rebind. Bound work per pass with indexed pages and retry transient contention with the original identity. Queue order and a return receipt establish what was visible or consumed. Work ownership and takeover continue to use the canonical Todo lease. When the owning mailbox is unavailable, pause its new admissions and recover it before confirming delivery.
