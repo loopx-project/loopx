@@ -76,6 +76,16 @@ def test_resume_at_python_readback_matches_typed_authoring_precision(fraction: s
     assert resume_condition.require_supported_todo_resume_when(value) == canonical
 
 
+@pytest.mark.parametrize("value", [
+    "resume_at:2030-01-01T24:00:00Z",
+    "resume_at:2030-01-01T24:00:00+08:00",
+    "resume_at:9999-12-31T24:00:00Z",
+])
+def test_resume_at_python_readback_rejects_version_specific_end_of_day(value: str) -> None:
+    assert resume_condition.normalize_todo_resume_when(value) is None
+    assert resume_condition.normalize_supported_todo_resume_when(value) is None
+
+
 @pytest.mark.parametrize("scope", ["case-a/run-7", "case-a:run-7", "a" * 96])
 def test_scoped_monitor_resume_python_adapter_matches_typed_owner(scope: str) -> None:
     value = f"monitor_changed:todo_watch001@{scope}"

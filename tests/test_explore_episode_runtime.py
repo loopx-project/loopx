@@ -151,6 +151,71 @@ def _records(arm: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+@pytest.mark.parametrize("method", ("list_seed_items", "execute", "compile_variant"))
+@pytest.mark.parametrize("delegated", (True, False), ids=("delegated", "absent"))
+def test_dynamic_getattr_adapter_methods_complete_run_budget_arm(
+    tmp_path: Path, method: str, delegated: bool
+) -> None:
+    catalog = tmp_path / "variants.json"
+    _write_catalog(catalog, "probe")
+    adapter = EpisodeAdapter([_seed("seed", "alpha")])
+
+    def execute(item: dict[str, Any], **_: object) -> dict[str, Any]:
+        return {
+            "item_id": item["item_id"],
+            "family": item["family"],
+            "observation_keys": [f"executed:{item['item_id']}"],
+            "weighted_flags": {},
+            "accepted": True,
+            "duration_minutes": 0.1,
+        }
+
+    methods = {
+        "list_seed_items": adapter.list_seed_items,
+        "execute": execute,
+        "compile_variant": adapter.compile_variant,
+    }
+
+    class Proxy:
+        def __getattr__(self, name: str) -> object:
+            if delegated and name == method:
+                return methods[name]
+            raise AttributeError(name)
+
+    proxy = Proxy()
+    for name, implementation in methods.items():
+        if name != method:
+            setattr(proxy, name, implementation)
+
+    def run() -> dict[str, Any]:
+        return run_budget_arm(
+            proxy,
+            arm_key="legacy",
+            run_root=tmp_path / "run",
+            budget_minutes=1.0,
+            worker_count=1,
+            max_epochs=1,
+            use_router=True,
+            frontier_max_lanes=1,
+            variant_catalog_path=catalog,
+            duration_guard_factor=0.0,
+        )
+
+    if not delegated:
+        with pytest.raises(AttributeError, match=method):
+            run()
+        return
+
+    arm = run()
+    assert arm["epoch_count"] == 1
+    assert {
+        record["item_id"]: record["observation_keys"] for record in _records(arm)
+    } == {
+        "seed": ["executed:seed"],
+        "variant-probe": ["executed:variant-probe"],
+    }
+
+
 def test_fatal_structural_preflight_runs_before_episode_lifecycle_calls(
     tmp_path: Path,
 ) -> None:

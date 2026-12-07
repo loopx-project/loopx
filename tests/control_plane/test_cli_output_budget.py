@@ -17,6 +17,7 @@ import pytest
 from loopx.cli_commands.quota_request import QUOTA_SHOULD_RUN_DETAIL_SECTIONS
 from loopx.entrypoint import main as cli_main
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
+from loopx.control_plane.scheduler.execution_context import SchedulerRuntimeProfile
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
 from loopx.control_plane.testing.cli_output_budget import (
     CLI_OUTPUT_BUDGET_BY_ID,
@@ -1342,7 +1343,15 @@ def test_thin_json_budget_retains_full_supported_scope(tmp_path: Path) -> None:
         assert "Honor root continuation, budget and stops." in payload["task_body"]
 
 
-@pytest.mark.parametrize("route_padding, within_budget", [("", True), ("x" * 48, False)])
+@pytest.mark.parametrize(
+    "route_padding, within_budget",
+    [
+        ("", True),
+        # The route appears at least twice in the emitted body, so padding
+        # beyond half the allowance must overflow it regardless of fixture drift.
+        ("x" * 2_700, False),
+    ],
+)
 def test_thin_budget_covers_complete_capability_and_cli_routes(
     tmp_path: Path, route_padding: str, within_budget: bool,
 ) -> None:
@@ -1674,6 +1683,81 @@ def test_turn_envelope_cli_preserves_codex_app_scheduler_binding(
     read_payload = _json_payload(read_text)
     assert read_payload["goal_id"] == GOAL_ID
     assert shlex.split(read_payload["contract_binding"]["scheduler_execution_args"]) == ["--codex-app"]
+
+
+def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
+    tmp_path: Path,
+) -> None:
+    cases = (
+        (SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT, "--codex-app"),
+        (SchedulerRuntimeProfile.CODEX_CLI_VISIBLE, "--runtime-profile codex_cli"),
+        (SchedulerRuntimeProfile.CLAUDE_CODE_VISIBLE, "--runtime-profile claude_code"),
+        (SchedulerRuntimeProfile.GENERIC_CLI_AGENT_LOOP, "--runtime-profile generic_cli"),
+        (
+            SchedulerRuntimeProfile.GENERIC_CLI_OUTER_CONTROLLER,
+            "--runtime-profile outer_controller",
+        ),
+    )
+    for index, (profile, expected_binding) in enumerate(cases):
+        with _stable_budget_fixture_root(tmp_path / f"profile-{index}") as root:
+            _project, runtime, registry_path, state_file = _write_fixture(
+                root,
+                SCENARIOS[0],
+            )
+            import_fixture_authority(registry_path, GOAL_ID)
+            prompt_code, prompt_text = _invoke_cli(
+                [
+                    "--registry",
+                    str(registry_path),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    "heartbeat-prompt",
+                    "--thin",
+                    "--goal-id",
+                    GOAL_ID,
+                    "--active-state",
+                    str(state_file),
+                    "--agent-id",
+                    AGENT_IDS[0],
+                    "--runtime-profile",
+                    profile.value,
+                ],
+            )
+
+            assert prompt_code == 0, prompt_text
+            prompt = _json_payload(prompt_text)
+            assert prompt["interface_budget"]["within_budget"] is True
+            assert expected_binding in prompt["task_body"]
+            guard_lines = [
+                line
+                for line in prompt["task_body"].splitlines()
+                if "quota should-run" in line
+            ]
+            assert len(guard_lines) == 1
+            guard_command = guard_lines[0].strip("`")
+            assert expected_binding in guard_command
+            assert " -H " not in guard_command
+            assert " -O " not in guard_command
+            assert " -M " not in guard_command
+            if "quota_guard_command" in prompt:
+                assert expected_binding in prompt["quota_guard_command"]
+                assert " -H " not in prompt["quota_guard_command"]
+                assert " -O " not in prompt["quota_guard_command"]
+                assert " -M " not in prompt["quota_guard_command"]
+
+            guard_argv = shlex.split(
+                guard_command.replace("${LOOPX_TURN:?}", f"turn-profile-{index}")
+            )
+            assert guard_argv[0] == "loopx"
+            exit_code, text = _invoke_cli(guard_argv[1:], read_context=True)
+
+            assert exit_code == 0, text
+            payload = _json_payload(text)
+            assert payload["scheduler_hint"].get("action") != (
+                "repair_scheduler_execution_context"
+            )
 
 
 @pytest.mark.parametrize("initial_ping", ["1", None])

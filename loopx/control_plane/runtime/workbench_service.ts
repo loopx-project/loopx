@@ -40,6 +40,8 @@ try {
   const saved = JSON.parse(readFileSync(join(state, 'launch.json'), 'utf8')) as Partial<Options>;
   const launch = await prepareLaunch(state, { ...serviceCore(saved), action: 'start', appDir: saved.appDir,
     envFile: saved.envFile, port: saved.port });
+  // Both legacy and current native jobs already pin the service executable in their registered argv.
+  if (!/[^ \t]/.test(launch.env.LOOPX_NODE_BIN ?? '')) launch.env.LOOPX_NODE_BIN = process.execPath;
   if (saved.corePort != null) {
     delete launch.env.LOOCHAT_LOOPX_CORE_URL;
     launch.env.LOOPX_WORKBENCH_LOOPX_CORE_URL = localCoreUrl(saved.corePort);

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import venv
@@ -104,6 +105,7 @@ def _projection_manifest(
     entrypoint: Path,
     version: str = "1.0.0",
     visibility: str = "public-safe",
+    timeout_seconds: int | bool = 5,
 ) -> Path:
     path.write_text(
         f"""\
@@ -118,7 +120,7 @@ protocol = "test_research_extension_v0"
 entrypoint = {json.dumps(str(entrypoint))}
 doctor_args = ["--doctor"]
 required_permissions = []
-timeout_seconds = 5
+timeout_seconds = {json.dumps(timeout_seconds)}
 
 [[presentation_surfaces]]
 id = "investment-research"
@@ -613,6 +615,108 @@ def test_publish_projection_cli_supports_dry_run_and_execute(
     assert published["status"] == "published"
     assert published["revision"] == installed["revision"]
     assert published["readback_verified"] is True
+
+
+@pytest.mark.parametrize("timeout_seconds", [True, 1], ids=["legacy-true", "one-second"])
+def test_extension_cli_preserves_installed_timeout_compatibility(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    timeout_seconds: int | bool,
+) -> None:
+    marker = tmp_path / "provider-called"
+    provider = tmp_path / "provider"
+    # Keep the one-second compatibility check independent of Python startup time.
+    provider.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "--doctor" ]; then exit 0; fi\n'
+        'IFS= read -r request || [ -n "$request" ] || exit 2\n'
+        f"printf called > {shlex.quote(str(marker))}\n"
+        f"printf '%s' {shlex.quote(json.dumps(_provider_projection()))}\n",
+        encoding="utf-8",
+    )
+    provider.chmod(0o755)
+    manifest = _projection_manifest(
+        tmp_path / "extension.toml",
+        entrypoint=provider,
+        timeout_seconds=timeout_seconds,
+    )
+    state_file = tmp_path / "runtime" / "extensions" / "state.json"
+    installed = install_extension(manifest, state_file=state_file, execute=True)
+    installed_state = state_file.read_bytes()
+    snapshot = json.loads(installed_state)["extensions"]["test-research-extension"]["revisions"][0]
+    assert type(snapshot["manifest"]["runtime"]["timeout_seconds"]) is type(timeout_seconds)
+
+    request_file = tmp_path / "request.json"
+    request_file.write_text(
+        json.dumps({"schema_version": "synthetic_request_v0"}),
+        encoding="utf-8",
+    )
+
+    for operation in ("run", "publish-projection"):
+        marker.unlink(missing_ok=True)
+        arguments = [
+            "--format",
+            "json",
+            "--runtime-root",
+            str(state_file.parent.parent),
+            "extension",
+            operation,
+            "test-research-extension",
+            *(["investment-research"] if operation == "publish-projection" else []),
+            "--state-file",
+            str(state_file),
+            "--input-json",
+            str(request_file),
+        ]
+        assert main(arguments) == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["status"] == "ready"
+        assert preview["executed"] is False
+        assert not marker.exists()
+
+        code = main([*arguments, "--execute"])
+        result = json.loads(capsys.readouterr().out)
+        assert code == 0, result
+        assert result["executed"] is True
+        assert result["revision"] == installed["revision"]
+        assert marker.read_text(encoding="utf-8") == "called"
+        assert state_file.read_bytes() == installed_state
+        if operation == "publish-projection":
+            assert result["status"] == "published"
+            assert result["readback_verified"] is True
+            projection = read_extension_projection(
+                state_file=state_file,
+                extension_id="test-research-extension",
+                surface_id="investment-research",
+                extension_revision=installed["revision"],
+                payload_sha256=result["payload_sha256"],
+            )
+            assert projection["view"] == _valid_view()
+        else:
+            assert result["status"] == "succeeded"
+
+    marker.unlink(missing_ok=True)
+    disable_extension("test-research-extension", state_file=state_file, execute=True)
+    for operation in ("run", "publish-projection"):
+        arguments = [
+            "--format",
+            "json",
+            "--runtime-root",
+            str(state_file.parent.parent),
+            "extension",
+            operation,
+            "test-research-extension",
+            *(["investment-research"] if operation == "publish-projection" else []),
+            "--state-file",
+            str(state_file),
+            "--input-json",
+            str(request_file),
+            "--execute",
+        ]
+        assert main(arguments) == 2
+        blocked = json.loads(capsys.readouterr().out)
+        assert blocked["ok"] is False
+        assert not marker.exists()
 
 
 def _publish_for_read(

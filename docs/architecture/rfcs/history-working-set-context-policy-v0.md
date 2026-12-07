@@ -140,7 +140,7 @@ D/E are proposed capabilities, not model calls performed during each synchronous
 
 #### Downward harness co-design: receipt-gated sampling-stack primitives (`KeepRaw` / `FoldToReceipt` / `EpochReset`)
 
-To eliminate mid-trajectory cache-busting dynamic working-set rewrites while keeping historical promotion verifiable, the shared TypeScript projection owner (`progressive_context.ts` + `context_delivery.ts` + `turn_envelope.ts`) formalizes downward harness co-design through **three receipt-gated sampling-stack primitives** (a proposed contract with `Proposal` maturity and `default-off` execution):
+To eliminate mid-trajectory cache-busting dynamic working-set rewrites while keeping historical promotion verifiable, the shared TypeScript projection owner (`progressive_context.ts` + `context_delivery.ts` + `turn_envelope.ts`) formalizes downward harness co-design through **three receipt-gated sampling-stack primitives** (opt-in `default-off` deterministic slices shipped on `main`; full promotion and async summary providers remain deferred):
 
 | Primitive | Legal precondition | Prefix & KV-cache effect | Working-set & authority rule |
 | --- | --- | --- | --- |
@@ -398,7 +398,7 @@ Recheck [#8266](https://github.com/loopx-project/loopx/pull/8266) and related ow
 | D7 | Non-inferiority and benefit thresholds: prioritize quality and complete costs; freeze before observing results | T02 / benchmark / context owners | Legal tasks, controls, sample design, and complete budget; before any model experiment |
 | D8 | Prefetch command admission scope: start with `quota context-read --select` pointers and sandboxed read-only workspace probes before permitting general read-only shell commands | Turn / sandbox / context owners | Sandbox enforcement, `decision_capture` replay parity, and Stage-then-Swap net-gain gates; before any `FoldAndPrefetch` runtime slice |
 
-Merge does not automatically approve these recommended implementation choices, assign resources, promise release dates, or start experiments. Keep discussion linked to [#8450](https://github.com/loopx-project/loopx/issues/8450) and [#4391](https://github.com/loopx-project/loopx/issues/4391). Record explicit decisions and affected normative sections as described in Appendix B.
+Merge does not automatically approve these recommended implementation choices, assign resources, promise release dates, or start experiments. Original design discussion [#8450](https://github.com/loopx-project/loopx/issues/8450) is closed; keep ongoing convergence linked to [#9852](https://github.com/loopx-project/loopx/issues/9852) and [#4391](https://github.com/loopx-project/loopx/issues/4391). Record explicit decisions and affected normative sections as described in Appendix B.
 
 ## Appendix A: Research and audit boundary (non-normative)
 
@@ -406,7 +406,7 @@ Merge does not automatically approve these recommended implementation choices, a
 - **Completed static work:** Read fixed-version key sources, RFC conventions, and related issues/PRs; map upstream design to existing owners.
 - **Baseline comparison:** Relative to earlier research at `cffb53fe`, audited `241c991` adds only three files of native-chat metadata recovery changes, without altering the listed core seams. The relevant current-system code is also unchanged at documentation base `701795db237a35b23266588abad6f21857704ccd`. A later documentation rebase does not automatically expand that audit claim.
 - **Corrected status interpretation:** `merged=true` on [#7430](https://github.com/loopx-project/loopx/pull/7430) does not override its [#8265](https://github.com/loopx-project/loopx/pull/8265) revert. At this audit, [#8266](https://github.com/loopx-project/loopx/pull/8266)/#8378 are not treated as shipped main behavior.
-- **Not executed:** This RFC's implementation, source/install tests, model experiments, paid summary calls, UI verification, deployment, or default changes. Static sources do not replace A1–A13 implementation evidence.
+- **Not executed (at 2026-11-09 audit baseline, and still deferred for M2–M4):** Async LLM `HistorySummaryProvider`, M3 extension ports, M4 multi-level summaries, paid summary model experiments, UI verification, deployment, or default-on promotion. Static sources do not replace A1–A13 implementation evidence.
 - **Ownership:** Original design discussion [#8450](https://github.com/loopx-project/loopx/issues/8450) was closed after opt-in (`default-off`) deterministic receipt-gated slices (`#9213`, `#9503`, `#9864`, `#9947`, `#10140`, `#10210`) shipped on `main`; ongoing convergence and qualification are tracked under [#9852](https://github.com/loopx-project/loopx/issues/9852) (P1-1 Track E) and [#4391](https://github.com/loopx-project/loopx/issues/4391) T02.
 
 See the [RFC index](README.md) `Delivery on main` entry for the current shipped-versus-deferred boundary (async LLM `HistorySummaryProvider`, M3 extension ports, and M4 multi-level summaries remain unimplemented and deferred). When full qualification or benchmark execution records are added, create dated entries and their Chinese mirrors under `ledger/history-working-set-context-policy-v0/`, following the [ledger contract](ledger/README.md). This appendix then maintains pointers only.
