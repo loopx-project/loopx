@@ -12,6 +12,7 @@
  * checks are enforced consistently in one auditable gate.
  */
 import { randomBytes } from "node:crypto";
+import path from "node:path";
 import type {
   AvailableInstallation,
   RefusedSessionOptions,
@@ -229,6 +230,7 @@ const FORBIDDEN_CODEX_CONFIG_KEYS = new Set([
   "permissions",
   "profile",
   "profiles",
+  "mcp_servers",
 ]);
 
 const FORBIDDEN_CLAUDE_FLAGS = new Set([
@@ -245,6 +247,9 @@ const FORBIDDEN_CLAUDE_FLAGS = new Set([
   "--setting-sources",
   "--permission-prompt-tool",
   "--add-dir",
+  "--mcp-config",
+  "--strict-mcp-config",
+  "--plugin-dir",
 ]);
 
 const FORBIDDEN_CODEX_FLAGS = new Set([
@@ -513,15 +518,27 @@ export function buildLoopxSessionOptions(
     if (!writeDirectory) {
       throw new EffectRuntimeRequestError("writeDirectory must be a non-empty path", "invalid_request");
     }
+    if (!path.isAbsolute(writeDirectory) || writeDirectory.split(/[\\/]+/).includes("..")) {
+      throw new EffectRuntimeRequestError(
+        "writeDirectory must be an absolute normalized path without '..' traversal segments",
+        "invalid_request",
+      );
+    }
     if (runtime.id !== "codex") {
       throw new EffectRuntimeRequestError(
         `OAR runtime '${runtime.id}' does not support writeDirectory scoping; only 'codex' enforces writeDirectory`,
         "oar_unsupported_session_option",
       );
     }
-    if (request.permissionMode === "unrestricted_explicit" || request.permissionMode === "inherit") {
+    if (request.permissionMode !== "workspace_write") {
       throw new EffectRuntimeRequestError(
         `OAR writeDirectory cannot be combined with permissionMode '${request.permissionMode}'`,
+        "oar_unsupported_session_option",
+      );
+    }
+    if (request.additionalDirectories && request.additionalDirectories.length > 0) {
+      throw new EffectRuntimeRequestError(
+        "OAR writeDirectory cannot be combined with additionalDirectories",
         "oar_unsupported_session_option",
       );
     }

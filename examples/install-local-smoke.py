@@ -521,7 +521,7 @@ def main() -> int:
         assert "JSON output still keeps the full payload" not in complete_skill_text
         pr_review_skill = codex_home / "skills" / "loopx-pr-review" / "SKILL.md"
         pr_review_documents = read_installed_workflow_skill(
-            pr_review_skill, references=set()
+            pr_review_skill, references={"references/adversarial-review-lenses.md"}
         )
         pr_review_text = " ".join(pr_review_documents["SKILL.md"].split())
         for phrase in (

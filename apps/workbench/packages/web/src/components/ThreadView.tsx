@@ -4,12 +4,17 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
-import { ApiError, type Api } from '../api';
+import { ApiError, type AgentInfo, type Api, type ModelOption, type StewardSupervisionEventRecord } from '../api';
+import type { DispatchPresetSettings } from '../../../daemon/src/dispatch-presets';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { buildEntityLinkIndex, entityLinks, pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type EntityLinkIndex, type EntityLinkItem, type ThreadLinkIndex } from '../markdown-links';
+import type { ClassifiedLoopTask } from '../loopx/supervision';
+import { interleaveTimelineOverlays } from '../loopx/timeline-stream';
+import { EntityJump, entityLinkLabel, type EntityTarget } from './EntityMarkdown';
+import { renderTimelineOverlayEntries, TimelinePlanCard, type TimelinePlanCardSubmit } from './TimelineLoopCards';
 import { usePathLinks, type AskPaths } from '../path-presence';
 import { OPTIMISTIC_THREAD_PREFIX } from '../optimistic';
 import { findPathRefs, splitAtRefs, uniquePaths, type PathRef } from '../path-refs';
@@ -26,7 +31,8 @@ import { diffLines, numberLines } from '../diff';
 import { pictureUrl, svgPicture } from '../images';
 import { SentVideo } from './VideoPreview';
 import { PlanList, PlanRing, planProgress } from './PlanPanel';
-import { IMAGE_FILE, linkTarget, nameAttachments, relativePath, shortenPaths } from '../paths';
+import { HTML_FILE, IMAGE_FILE, linkTarget, nameAttachments, relativePath, shortenPaths } from '../paths';
+import { fileRef } from '../files';
 import {
   buildTimeline,
   diffsOf,
@@ -65,7 +71,9 @@ import {
   type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
-import { Lightbox } from './Lightbox';
+import { Lightbox, type LightboxImage } from './Lightbox';
+import { ImageStrip } from './ImageStrip';
+import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
@@ -146,6 +154,25 @@ interface Props {
   threads?: Array<{ id: string; title: string }>;
   /** Opens the thread such a mention names, as the person's own navigation would. */
   onOpenThread?: (threadId: string) => void;
+  /** Active context entities (tasks, todos, goals, threads) eligible for unique-match auto-linking. */
+  entities?: readonly EntityLinkItem[];
+  /** Opens a task://, todo://, or goal:// entity in the in-place detail drawer/sheet. */
+  onOpenEntity?: (target: EntityTarget) => void;
+  /** Loop dispatched tasks, pending plan cards, and supervision patrol events interleaved chronologically into the conversation. */
+  loopOverlays?: {
+    tasks: readonly ClassifiedLoopTask[];
+    patrolEvents: readonly StewardSupervisionEventRecord[];
+    agents: readonly AgentInfo[];
+    threadId?: string;
+    modelsByAgent?: Record<string, ModelOption[]>;
+    dispatchPresets?: DispatchPresetSettings;
+    draftPlan?: { id: string; initialTitle: string; createdAt: string } | null;
+    onOpenChildThread: (threadId: string) => void;
+    onOpenApprovals?: () => void;
+    onNeedModels?: (agentId: string) => void;
+    onConfirmPlan?: (payload: TimelinePlanCardSubmit) => Promise<void> | void;
+    onCancelPlan?: (planId: string | null) => Promise<void> | void;
+  } | null;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
 }
@@ -160,7 +187,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread, entities, onOpenEntity, loopOverlays }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -193,11 +220,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // The thread list changes as threads come and go; the index built from it keeps a stable shape,
   // so parsed messages are not parsed again for every unrelated refresh.
   const threadLinks = useMemo(() => (threads?.length ? threadLinkIndex(threads) : null), [threads]);
+  const entityIndex = useMemo(() => (entities?.length ? buildEntityLinkIndex(entities) : null), [entities]);
   // Where the paths a message names are asked about: this machine, this conversation. The demo has no files.
   const pathSource = useMemo(() => historyApi && historyThreadId && !historyApi.demo && !historyThreadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
     ? { scope: `${historyApi.host ?? ''}\n${historyThreadId}`, ask: (paths: string[]) => historyApi.threadPaths(historyThreadId, paths) }
     : null, [historyApi, historyThreadId]);
   const jump = useMemo(() => (onOpenThread ? { open: onOpenThread } : null), [onOpenThread]);
+  const entityJump = useMemo(() => (onOpenEntity ? { open: onOpenEntity } : null), [onOpenEntity]);
   const historyClient = useMemo(() => {
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
@@ -206,8 +235,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ url?: string; name?: string; images?: LightboxImage[]; initialIndex?: number } | null>(null);
   const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
+  const openGallery = useCallback((images: LightboxImage[], initialIndex = 0) => setLightbox({ images, initialIndex }), []);
   // A picture opened from a link in an answer is fetched for the occasion, and let go of when it is closed.
   const fetched = useRef<string | null>(null);
   const release = () => {
@@ -228,7 +258,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     [loadFile],
   );
   useEffect(() => release, []);
-  const pictures = useMemo(() => ({ openFile: openPicture, show, openText: onOpenFile }), [openPicture, show, onOpenFile]);
+  const pictures = useMemo(() => ({ openFile: openPicture, show, openText: onOpenFile, openPreview: onPreview }), [openPicture, show, onOpenFile, onPreview]);
   const groups = useMemo(() => groupByTurn(items), [items]);
   // "Show everything" is remembered per thread; switching threads starts folded again. Not keyed
   // on the first item: an earlier page put in front would fold away what is being read.
@@ -242,6 +272,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const shown = folded ? groups.slice(groups.length - RECENT_TURNS) : groups;
   const hiddenCount = folded ? groups.length - shown.length : 0;
   const hiddenMessages = folded ? groups.slice(0, -RECENT_TURNS).reduce((n, g) => n + g.items.length, 0) : 0;
+  const overlayPlan = useMemo(
+    () => (loopOverlays ? interleaveTimelineOverlays(shown, loopOverlays.tasks, loopOverlays.patrolEvents) : null),
+    [loopOverlays, shown],
+  );
 
   // Scrolling up near the top brings in what is above, like Codex: first the folded turns, then
   // the pages the daemon has not sent yet. Only upward movement counts, so opening a thread (which
@@ -418,11 +452,11 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
         case 'assistant':
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} paths={pathSource} />;
+          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} entityIndex={entityIndex} paths={pathSource} />;
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
-          return <WorkGroup key={item.key} item={item} roots={roots} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
+          return <WorkGroup key={item.key} item={item} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
         case 'waiting':
           return <TurnWaiting key={item.key} item={item} />;
         case 'approval':
@@ -496,10 +530,36 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       }
     });
 
+  const taskTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of loopOverlays?.tasks ?? []) {
+      map.set(item.task.id, item.task.title);
+    }
+    return map;
+  }, [loopOverlays?.tasks]);
+
+  const overlayRenderOpts = loopOverlays
+    ? {
+        agents: loopOverlays.agents,
+        threadId: loopOverlays.threadId ?? historyThreadId,
+        modelsByAgent: loopOverlays.modelsByAgent,
+        dispatchPresets: loopOverlays.dispatchPresets,
+        taskTitleById,
+        entityIndex,
+        onOpenChildThread: loopOverlays.onOpenChildThread,
+        onOpenEntity,
+        onOpenApprovals: loopOverlays.onOpenApprovals,
+        onNeedModels: loopOverlays.onNeedModels,
+        onConfirmPlan: loopOverlays.onConfirmPlan,
+        onCancelPlan: loopOverlays.onCancelPlan,
+      }
+    : null;
+
   return (
     <div className="thread" ref={threadRef} {...gestures}>
       <HistoryContext.Provider key={historyClient?.identity ?? historyThreadId} value={historyClient}>
       <ThreadJump.Provider value={jump}>
+      <EntityJump.Provider value={entityJump}>
       <Pictures.Provider value={pictures}>
         {/* Scrolling up loads these on its own; the buttons stay for keyboards and screen readers. */}
         {folded && (
@@ -522,11 +582,41 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           </div>
         )}
         {beforeItems}
-        {shown.map((g) => renderItems(g.items))}
+        {overlayRenderOpts && overlayPlan && renderTimelineOverlayEntries(overlayPlan.beforeFirst, overlayRenderOpts)}
+        {shown.map((g, gIdx) => (
+          <Fragment key={g.items[0]?.key ?? `turn:${g.turnId}:${gIdx}`}>
+            {renderItems(g.items)}
+            {overlayRenderOpts && overlayPlan && renderTimelineOverlayEntries(overlayPlan.afterGroup.get(gIdx), overlayRenderOpts)}
+          </Fragment>
+        ))}
+        {loopOverlays?.draftPlan && (
+          <TimelinePlanCard
+            key={loopOverlays.draftPlan.id}
+            mode="draft"
+            initialDraftTitle={loopOverlays.draftPlan.initialTitle}
+            threadId={loopOverlays.threadId ?? historyThreadId}
+            agents={loopOverlays.agents}
+            modelsByAgent={loopOverlays.modelsByAgent}
+            settings={loopOverlays.dispatchPresets}
+            createdAt={loopOverlays.draftPlan.createdAt}
+            onNeedModels={loopOverlays.onNeedModels}
+            onConfirm={(payload) => loopOverlays.onConfirmPlan?.(payload)}
+            onCancel={(pid) => loopOverlays.onCancelPlan?.(pid)}
+          />
+        )}
       </Pictures.Provider>
+      </EntityJump.Provider>
       </ThreadJump.Provider>
       </HistoryContext.Provider>
-      {lightbox && <Lightbox url={lightbox.url} name={lightbox.name} onClose={closeLightbox} />}
+      {lightbox && (
+        <Lightbox
+          url={lightbox.url}
+          name={lightbox.name}
+          images={lightbox.images}
+          initialIndex={lightbox.initialIndex}
+          onClose={closeLightbox}
+        />
+      )}
       {contextMenu && <PointMessageMenu key={contextMenu.nonce} point={contextMenu} actions={actionsFor(contextMenu.text, contextMenu.turnId, contextMenu.element)} />}
       {selection && <SelectMessage text={selection.text} onClose={() => setSelection(null)} onQuote={onQuote ? text => onQuote(text, selection.turnId, historyThreadId) : undefined} />}
     </div>
@@ -951,6 +1041,8 @@ const Pictures = createContext<{
   show: (url: string, name?: string) => void;
   /** Opens any other file in the file viewer; rejects when the thread cannot show it. */
   openText?: (path: string) => Promise<void>;
+  /** Opens an HTML page directly in the isolated-origin sandbox preview panel. */
+  openPreview?: (path: string) => void;
 } | null>(null);
 
 /**
@@ -969,6 +1061,7 @@ const ThreadJump = createContext<{ open: (threadId: string) => void } | null>(nu
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
   const pictures = useContext(Pictures);
   const jump = useContext(ThreadJump);
+  const entityJump = useContext(EntityJump);
   const [note, setNote] = useState<string | null>(null);
   useEffect(() => {
     if (!note) return;
@@ -990,11 +1083,35 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
     const open = () => jump.open(target.id);
     return (
       <a
-        className="thread-link"
+        className="thread-link entity-link"
+        data-entity-kind="thread"
+        data-entity-id={target.id}
         role="button"
         tabIndex={0}
         title={title ?? t('view.openThread')}
-        onClick={event => { event.currentTarget.focus({ preventScroll: true }); open(); }}
+        onClick={event => { event.preventDefault(); event.currentTarget.focus({ preventScroll: true }); open(); }}
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          open();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  if (target.kind === 'task' || target.kind === 'todo' || target.kind === 'goal') {
+    if (!entityJump) return <>{children}</>;
+    const open = () => entityJump.open(target);
+    return (
+      <a
+        className="entity-link"
+        data-entity-kind={target.kind}
+        data-entity-id={target.id}
+        role="button"
+        tabIndex={0}
+        title={title ?? entityLinkLabel(target.kind)}
+        onClick={event => { event.preventDefault(); event.currentTarget.focus({ preventScroll: true }); open(); }}
         onKeyDown={(e: KeyboardEvent) => {
           if (e.key !== 'Enter' && e.key !== ' ') return;
           e.preventDefault();
@@ -1008,7 +1125,9 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
   if (target.kind === 'none') return <>{children}</>;
 
   const { path } = target;
-  const picture = pictures !== null && IMAGE_FILE.test(path);
+  const ref = fileRef(path);
+  const picture = pictures !== null && IMAGE_FILE.test(ref.path);
+  const htmlPreview = pictures?.openPreview !== undefined && !ref.line && HTML_FILE.test(ref.path);
   const copy = async () => setNote((await copyText(path)) ? t('view.pathCopied') : t('view.copyFailedSelect'));
   const failed = async (error: unknown) => {
     const copied = await copyText(path);
@@ -1017,7 +1136,8 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
   };
   const act = () => {
     // The path is copied in the click itself where it can be: a browser may refuse once a fetch has come between.
-    if (picture) pictures.openFile(path).catch(failed);
+    if (picture) pictures.openFile(ref.path).catch(failed);
+    else if (htmlPreview) pictures.openPreview!(ref.path);
     else if (pictures?.openText) pictures.openText(path).catch(failed);
     else void copy();
   };
@@ -1026,7 +1146,7 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
       className="file-link"
       role="button"
       tabIndex={0}
-      title={title ?? (picture ? t('view.viewImage', path) : pictures?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
+      title={title ?? (picture ? t('view.viewImage', path) : htmlPreview ? t('view.previewPage') : pictures?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
       onClick={act}
       onKeyDown={(e: KeyboardEvent) => {
         if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -1045,7 +1165,7 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
 }
 
 /** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
-const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void } | null>(null);
+const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpenGallery: (images: LightboxImage[], index: number) => void } | null>(null);
 
 /** A `div` in an answer is a strip of its pictures, put after the passage that names them. */
 function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?: unknown }) {
@@ -1053,11 +1173,7 @@ function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?:
   const paths = stripPaths(props as { className?: string; 'data-paths'?: unknown });
   if (!paths) return <div {...props} />;
   if (!images) return null;
-  return (
-    <div className="file-images">
-      {paths.map((path) => <FileImage key={path} path={path} roots={images.roots} load={images.load} onOpen={images.onOpen} />)}
-    </div>
-  );
+  return <ImageStrip paths={paths} roots={images.roots} load={images.load} onOpenGallery={images.onOpenGallery} variant="answer" />;
 }
 
 /**
@@ -1120,9 +1236,11 @@ interface AssistantProps {
   done: boolean;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
-  onOpen: (url: string, name?: string) => void;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
+  /** Active context entities eligible for unique-match auto-linking. */
+  entityIndex?: EntityLinkIndex | null;
   /** Where the paths it names are asked about; `null` where none can be linked. */
   paths?: PathSource | null;
 }
@@ -1144,7 +1262,7 @@ const addressRefs = (text: string): PathRef[] =>
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks, paths }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpenGallery, messageKey, threadLinks, entityIndex, paths }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found, and it is
   // an answer's own completed words that let the daemon show the files it names beyond the thread's folders.
   const asked = useMemo(() => (done ? uniquePaths(findPathRefs(text)) : []), [done, text]);
@@ -1157,9 +1275,10 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
     // conversations come last, and leave a link's label alone.
     const list = places.length ? [...MARKDOWN_PLUGINS, placeImages(places)] : MARKDOWN_PLUGINS;
     const linked = key ? [...list, pathLinks(linkable)] : list;
-    return mentions ? [...linked, mentions] : linked;
-  }, [done, text, roots, threadLinks, linkable, key]);
-  const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
+    const withThreads = mentions ? [...linked, mentions] : linked;
+    return [...withThreads, entityLinks(entityIndex ?? null)];
+  }, [done, text, roots, threadLinks, entityIndex, linkable, key]);
+  const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
       <div className="markdown">
@@ -1236,48 +1355,6 @@ const DeliveredNote = memo(function DeliveredNote({ turnId, note, text, memberTh
     </div>
   );
 });
-
-/** An image file the answer points at. Shown only if the daemon confirms it is one; the name
- * stays behind as the record of it when it cannot be read, the words that named it being gone. */
-function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [gone, setGone] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    let made: string | null = null;
-    load(path)
-      .then(pictureUrl)
-      .then((address) => {
-        if (!alive) return void URL.revokeObjectURL(address);
-        made = address;
-        setUrl(made);
-      })
-      .catch(() => {
-        if (alive) setGone(true); // not an image, not in this thread's directory, or gone
-      });
-    return () => {
-      alive = false;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [path, load]);
-
-  if (!url) {
-    if (!gone) return null;
-    return (
-      <figure className="file-image missing">
-        <figcaption title={path}>{relativePath(path, roots)} · {t('view.imageFailed')}</figcaption>
-      </figure>
-    );
-  }
-  return (
-    <figure className="file-image">
-      <button type="button" onClick={() => onOpen(url, path)} aria-label={t('view.enlargePath', path)}>
-        <img src={url} alt={path} />
-      </button>
-    </figure>
-  );
-}
 
 /**
  * A plan in the thread as a document, not a card: a quiet plan label, the plan's own text flowing
@@ -1451,7 +1528,19 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
   return <span className="work-label">{label}</span>;
 }
 
-function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<Item, { kind: 'work' }>; roots: string[]; thoughtLive?: boolean }) {
+function WorkGroup({
+  item,
+  roots,
+  loadFile,
+  onOpenGallery,
+  thoughtLive = !item.done,
+}: {
+  item: Extract<Item, { kind: 'work' }>;
+  roots: string[];
+  loadFile: (path: string) => Promise<Blob>;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
+  thoughtLive?: boolean;
+}) {
   // Open while the turn runs so progress is visible. Stopped turns stay open:
   // their interrupted thoughts are the user's history, not a completed work summary.
   const [open, setOpen] = useState(item.stopped || (!item.done && !item.deferred));
@@ -1486,6 +1575,15 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   const count = item.count ?? item.steps.length;
   const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
   const sections = workSections(entries);
+  const foldImages = useMemo(
+    () =>
+      extractWorkImagePaths(entries, {
+        roots,
+        extraFiles: item.files,
+        precomputed: item.images,
+      }),
+    [entries, roots, item.files, item.images],
+  );
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
@@ -1496,6 +1594,9 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />
       </button>
+      {foldImages.length > 0 && (
+        <ImageStrip paths={foldImages} roots={roots} load={loadFile} onOpenGallery={onOpenGallery} variant="fold" />
+      )}
       {open && (
         <div className="work-body">
           <ResourceStatus resource={resource} />

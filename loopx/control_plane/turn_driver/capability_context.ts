@@ -129,12 +129,24 @@ export function projectTurnContextContribution(input: JsonObject): JsonObject {
   return normalized;
 }
 
+function compareCodepoint(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 /** Project one Host's optional contributions against its one governing source. */
 export function projectTurnContext(input: JsonObject): JsonObject {
   if (!Array.isArray(input.contributions)) throw new Error("context contributions must be an array");
   const readback = requireJsonObject(input.readback, "current context readback");
-  const context: JsonObject = {}, resultFields: JsonObject = {};
-  const instructions: string[] = [];
+  const seenContextKeys = new Set<string>();
+  const seenResultKeys = new Set<string>();
+  const accepted: Array<{
+    hookId: string;
+    capabilityId: string;
+    basisDigest: string;
+    fields: JsonObject;
+    advice: string[];
+    results: JsonObject;
+  }> = [];
   for (const value of input.contributions) {
     try {
       const contribution = requireJsonObject(value, "context contribution");
@@ -144,17 +156,47 @@ export function projectTurnContext(input: JsonObject): JsonObject {
       const fields = requireJsonObject(projected.context_fields, "context fields");
       const results = requireJsonObject(projected.result_fields, "capability result fields");
       const advice = requireStringArray(projected.instructions, "context instructions");
-      if (Object.keys(fields).some(key => Object.hasOwn(context, key)) ||
-          Object.keys(results).some(key => Object.hasOwn(resultFields, key))) continue;
-      Object.assign(context, fields);
-      instructions.push(...advice);
-      Object.assign(resultFields, results);
+      const fieldKeys = Object.keys(fields);
+      const resultKeys = Object.keys(results);
+      if (fieldKeys.some(key => seenContextKeys.has(key)) ||
+          resultKeys.some(key => seenResultKeys.has(key))) continue;
+      for (const key of fieldKeys) seenContextKeys.add(key);
+      for (const key of resultKeys) seenResultKeys.add(key);
+      accepted.push({
+        hookId: String(projected.hook_id ?? ""),
+        capabilityId: String(projected.capability_id ?? ""),
+        basisDigest: String(projected.basis_digest ?? ""),
+        fields,
+        advice,
+        results,
+      });
     } catch {
       // A stale, malformed or conflicting contribution cannot suppress another
       // provider's valid advice, or be repaired from cached/private context.
     }
   }
-  if (!Object.keys(context).length && !instructions.length && !Object.keys(resultFields).length) return {};
-  return {...context, capability_context_fields: Object.keys(context),
+  accepted.sort((left, right) =>
+    compareCodepoint(left.hookId, right.hookId)
+    || compareCodepoint(left.capabilityId, right.capabilityId)
+    || compareCodepoint(left.basisDigest, right.basisDigest));
+  const rawContext: JsonObject = {}, rawResults: JsonObject = {};
+  const instructions: string[] = [];
+  for (const item of accepted) {
+    Object.assign(rawContext, item.fields);
+    instructions.push(...item.advice);
+    Object.assign(rawResults, item.results);
+  }
+  const sortedContextKeys = Object.keys(rawContext).sort(compareCodepoint);
+  const sortedResultKeys = Object.keys(rawResults).sort(compareCodepoint);
+  if (!sortedContextKeys.length && !instructions.length && !sortedResultKeys.length) return {};
+  const context: JsonObject = {};
+  for (const key of sortedContextKeys) context[key] = rawContext[key];
+  const resultFields: JsonObject = {};
+  for (const key of sortedResultKeys) {
+    // Validation permits one bounded text descriptor. Emit its two keys directly.
+    const schema = requireJsonObject(rawResults[key], "capability result schema");
+    resultFields[key] = {maxLength: schema.maxLength, type: schema.type};
+  }
+  return {...context, capability_context_fields: sortedContextKeys,
     capability_instructions: instructions, capability_result_fields: resultFields};
 }

@@ -46,10 +46,11 @@ jobs:
       - run: cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
         working-directory: apps/desktop/loopx-control-plane/src-tauri
   windows-desktop-tests:
-    # The lifecycle and update regressions behind the signed Windows updater
-    # are Windows-native (service job objects, `ShellExecuteW`, real child
-    # processes) and cannot execute on the macOS `validate` leg. Compile the
-    # whole test target natively and run those regressions here.
+    # The lifecycle, update, and bundled Node sidecar/env regressions behind the
+    # signed Windows updater are Windows-native (service job objects,
+    # `ShellExecuteW`, `LOOPX_NODE_BIN` sidecar resolution, real child
+    # processes) and cannot execute on the macOS `validate` leg. Compile and run
+    # the full Windows library test suite natively here.
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -69,7 +70,7 @@ jobs:
         with:
           workspaces: apps/desktop/loopx-control-plane/src-tauri -> target
           key: desktop-update-windows-tests
-      - run: cargo test --locked --lib -- service_lifecycle
+      - run: cargo test --locked --lib
         working-directory: apps/desktop/loopx-control-plane/src-tauri
   identity:
     if: github.repository == 'loopx-project/loopx' && ((github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')) || (github.event_name != 'release' && github.ref == 'refs/heads/main'))
