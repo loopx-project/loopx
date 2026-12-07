@@ -141,6 +141,8 @@ original_run = subprocess.run
 def run(command, **kwargs):
     if command[0] == 'git':
         return subprocess.CompletedProcess(command, 0, stdout='a' * 40)
+    if command[0] != sys.executable:
+        return original_run(command, **kwargs)
     mode = 'ci' if command[1] == 'ci' else 'build'
     output = kwargs.get('env', {}).get('LOOPX_CHAT_OUT_DIR', '')
     return original_run([sys.executable, str(root / 'backend.py'), str(root), mode, output], check=True)

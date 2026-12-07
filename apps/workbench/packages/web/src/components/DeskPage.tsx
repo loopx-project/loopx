@@ -143,7 +143,16 @@ export function DeskPage(props: Props) {
   const needsAnswer = (pile: Pile) => (asking?.[pile.todo.id] ?? 0) > 0;
   const pileCard = (pile: Pile) => <PileCover key={pile.todo.id} pile={pile} now={now} weighed={matrix} asking={needsAnswer(pile)} onOpen={source => showMatter(pile, source)} />;
   const laterPiles = matrix ? desk.quadrants.later : desk.lanes.later;
-  const stack = (list: Pile[]) => <StackButton id="later" count={list.length} label={t('desk.laterCount', list.length)} onOpen={source => show('later', source)}><strong>{t('desk.laterCount', list.length)}</strong>{list.some(needsAnswer) && <span className="personal-warning">{t('proactive.status.asking')}</span>}<span className="desk-stack-preview">{list.map(pile => pile.todo.text).join(' · ')}</span></StackButton>;
+  const stack = (list: Pile[]) => {
+    const count = list.reduce((sum, { todo }) => sum + (todo.unconfirmedWorkerDeliveries ?? 0), 0);
+    const review = count ? t('desk.signal.reviewCount', count) : '';
+    const title = t('desk.laterCount', list.length);
+    return <StackButton id="later" count={list.length} label={[title, review].filter(Boolean).join(' · ')} onOpen={source => show('later', source)}>
+      <strong>{title}</strong>{review && <span className="personal-warning">{review}</span>}
+      {list.some(needsAnswer) && <span className="personal-warning">{t('proactive.status.asking')}</span>}
+      <span className="desk-stack-preview">{list.map(pile => pile.todo.text).join(' · ')}</span>
+    </StackButton>;
+  };
   const title = open?.id === 'inbox' ? t('desk.inbox') : open?.id === 'later' ? t('desk.later') : selected?.todo.text ?? '';
   if (settingsOpen) return <AssistantSettings api={api} agents={agents} setupNeeded={props.setupNeeded} onExplore={props.onExplore ? () => { setSettingsOpen(false); props.onExplore?.(); } : undefined} onClose={() => { setSettingsOpen(false); setPendingDelegate(null); }} onSave={value => { onPersonalChange(value); setSettingsOpen(false); setSettingsSaved(n => n + 1); if (pendingDelegate) void delegate(pendingDelegate, true); }} />;
   return <div className="desk-page">
@@ -234,10 +243,12 @@ function PileCover({ pile, now, weighed, asking, onOpen }: { pile: Pile; now: Da
   // Where the reason already says when it is due, the date is not said twice.
   const due = todo.dueAt && !why?.urgent?.length ? dueLabel(todo.dueAt, now) : null;
   const stage = todo.stage ? t(`desk.stage.${todo.stage}`) : null;
-  return <button id={`desk-pile-${todo.id}`} className="desk-pile" style={rotation(todo.id)} onClick={e => onOpen(e.currentTarget)} aria-label={[todo.text, asking && t('proactive.status.asking'), stage, t('desk.cards', pile.cards)].filter(Boolean).join(' · ')}>
+  const review = todo.unconfirmedWorkerDeliveries ? t('desk.signal.reviewCount', todo.unconfirmedWorkerDeliveries) : null;
+  return <button id={`desk-pile-${todo.id}`} className="desk-pile" style={rotation(todo.id)} onClick={e => onOpen(e.currentTarget)} aria-label={[todo.text, review, asking && t('proactive.status.asking'), stage, t('desk.cards', pile.cards)].filter(Boolean).join(' · ')}>
     {pile.cards > 1 && <span className="desk-back one" />}{pile.cards > 2 && <span className="desk-back two" />}
     <span className="desk-cover">{preview && <span className="desk-cover-preview"><span>{preview}</span></span>}
       <strong>{todo.text}</strong><span className="desk-cover-meta">{stage && <span className={needsPerson(todo.stage) ? 'personal-warning' : ''}>{stage}</span>}{why?.urgent && <span className={why.overdue ? 'personal-warning' : ''}>{why.urgent}</span>}{why?.important && <span>{why.important}</span>}{todo.owner === 'agent' && <span className="desk-cover-owner"><IconAgents size={11} />{t('desk.agent')}</span>}{weighed && (pile.lane === 'wait' || pile.lane === 'later') && <span>{t(`desk.${pile.lane}`)}</span>}{due && <span className={due.overdue ? 'personal-warning' : ''}>{due.text}</span>}{pile.idleDays > 0 && <span>{t('desk.idleDays', pile.idleDays)}</span>}</span>
+      {review && <span className="desk-cover-alert personal-warning">{review}</span>}
       {asking && <span className="desk-cover-alert personal-warning">{t('proactive.status.asking')}</span>}
       {todo.proposals?.some(proposal => proposal.kind === 'done') && <span className="desk-cover-alert">{t('desk.doneProposal')}</span>}
     </span>{pile.cards >= 2 && <span className="desk-count">{t('desk.cards', pile.cards)}</span>}
@@ -318,7 +329,7 @@ function MatterCards({ api, pile, busy, proactive, onChange, onUnsubscribe, onRe
   const materials = runs.filter(run => !isDecision(run));
   const runCard = (run: typeof runs[number]) => <ProactiveCard key={run.id} api={api} run={run} state={proactive} style={rotation(run.id)} />;
   return <div className="desk-fan">
-    {(source || subscriptions.length > 0 || !api.demo) && <article className="desk-card desk-source-card" style={rotation(todo.id + 'source')}><span className="desk-card-kind">{t('desk.source')}</span>{source && <SourceLine todo={todo} label={source} />}{subscriptions.length > 0 && <Subscriptions list={subscriptions} busy={busy} onUnsubscribe={item => onUnsubscribe(todo, item)} />}{!api.demo && <MatterSignals api={api} matterId={todo.id} />}</article>}
+    {(source || subscriptions.length > 0 || !api.demo) && <article className="desk-card desk-source-card" style={rotation(todo.id + 'source')}><span className="desk-card-kind">{t('desk.source')}</span>{source && <SourceLine todo={todo} label={source} />}{subscriptions.length > 0 && <Subscriptions list={subscriptions} busy={busy} onUnsubscribe={item => onUnsubscribe(todo, item)} />}{!api.demo && <MatterSignals api={api} matterId={todo.id} reviewCount={todo.unconfirmedWorkerDeliveries ?? 0} />}</article>}
     {expectsRuns && (!proactive.runs || proactive.error) && <article className="desk-card proactive-card" style={rotation(todo.id + 'runs')}><span className="desk-card-kind"><IconSparkle size={14} />{t('proactive.filter')}</span>{proactive.error ? <p role="alert">{proactive.error}<button className="ghost" onClick={proactive.load}>{t('common.retry')}</button></p> : <p role="status">{t('common.loading')}</p>}</article>}
     {decisions.map(runCard)}
     <article className="desk-card desk-note-card" style={rotation(todo.id + 'note')}><span className="desk-card-kind"><IconFile size={14} />{t('desk.note')}</span>

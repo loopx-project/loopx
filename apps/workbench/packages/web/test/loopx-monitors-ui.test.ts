@@ -1,0 +1,1191 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as React from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { countHostTurnStates, parseLoopxStatus } from '../src/loopx/status';
+import { parseGoalDetail } from '../src/loopx/goal-detail';
+import { monitorTasks, parseGoalTasks } from '../src/loopx/tasks';
+import type { Api } from '../src/api';
+import { GoalTasks } from '../src/components/GoalTasks';
+import { StewardOverview } from '../src/components/StewardOverview';
+import { t } from '../src/i18n';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function textOf(node: ReactTestInstance | string): string {
+  if (typeof node === 'string') return node;
+  return node.children.map(textOf).join('');
+}
+
+test('status, goal-detail and monitorTasks project hostTurns and F2 continuous_monitor wakeups', () => {
+  const payload = {
+    goal_filter: 'goal-1',
+    served_at: '2026-12-05T00:00:00Z',
+    run_history: {
+      goals: [{
+        id: 'goal-1',
+        display_name: 'Team Digital Employee',
+        status: 'active',
+        activation_state: 'active',
+        host_thread_activity: {
+          schema_version: 'loopx_host_thread_activity_v0',
+          observed_at: '2026-12-05T00:00:00Z',
+          completeness: 'complete',
+          threads: [{
+            agent_id: 'codex',
+            host_surface: 'workbench',
+            state: 'turn_open',
+            last_event_at: '2026-12-05T00:00:00Z',
+          }],
+        },
+      }],
+    },
+    attention_queue: {
+      items: [{
+        goal_id: 'goal-1',
+        status: 'ok',
+        user_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+        agent_todos: {
+          open_count: 3,
+          done_count: 0,
+          total_count: 3,
+          items: [
+            {
+              todo_id: 'mon-later',
+              text: 'External PR monitor',
+              status: 'open',
+              done: false,
+              task_class: 'continuous_monitor',
+              claimed_by: 'steward',
+              cadence: '12h',
+              next_due_at: '2026-12-05T12:00:00Z',
+              last_checked_at: '2026-12-05T00:00:00Z',
+              watch_only: true,
+            },
+            {
+              todo_id: 'mon-soon',
+              text: 'Internal PR monitor',
+              status: 'open',
+              done: false,
+              task_class: 'continuous_monitor',
+              claimed_by: 'steward',
+              cadence: '6h',
+              next_due_at: '2026-12-05T06:00:00Z',
+              last_checked_at: '2026-12-05T00:00:00Z',
+              watch_only: true,
+            },
+            {
+              todo_id: 'work-1',
+              text: '[P1] Ship Workbench slice',
+              status: 'open',
+              done: false,
+              task_class: 'advancement_task',
+              claimed_by: 'codex',
+            },
+          ],
+        },
+      }],
+    },
+  };
+
+  const status = parseLoopxStatus(payload);
+  assert.equal(countHostTurnStates(status.goals[0]!.hostTurns).live, 1);
+  assert.equal(status.attention[0]!.monitorSummary?.count, 2);
+  assert.equal(status.attention[0]!.monitorSummary?.nextDueAt, '2026-12-05T06:00:00Z');
+  assert.equal(status.attention[0]!.monitorSummary?.cadence, '6h');
+
+  const detail = parseGoalDetail(payload, 'goal-1');
+  assert.equal(detail.monitors.length, 2);
+  assert.equal(detail.monitors[0]!.todoId, 'mon-soon');
+
+  const tasks = parseGoalTasks(payload, 'goal-1');
+  const monitors = monitorTasks(tasks);
+  assert.deepEqual(monitors.map(m => m.id), ['mon-soon', 'mon-later']);
+  assert.equal(monitors[0]!.cadence, '6h');
+  assert.equal(monitors[0]!.watchOnly, true);
+});
+
+test('GoalTasks renders Periodic monitors lane only when continuous_monitor items exist and shows inspector schedule', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let includeMonitor = false;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/loopx/status.json')) {
+        return Response.json({
+          goal_filter: 'g',
+          served_at: '2026-12-05T00:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'g',
+              status: 'ok',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  { todo_id: 'w1', text: 'Ship PR', status: 'open', done: false, task_class: 'advancement_task', claimed_by: 'codex' },
+                  ...(includeMonitor
+                    ? [{
+                        todo_id: 'm1',
+                        text: 'PR merge monitor',
+                        status: 'open',
+                        done: false,
+                        task_class: 'continuous_monitor',
+                        claimed_by: 'steward',
+                        cadence: '6h',
+                        next_due_at: '2099-01-01T06:00:00Z',
+                        last_checked_at: '2026-12-05T00:00:00Z',
+                        watch_only: true,
+                      }]
+                    : []),
+                ],
+                open_count: includeMonitor ? 2 : 1,
+                done_count: 0,
+                total_count: includeMonitor ? 2 : 1,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/api/chat/todo/detail')) {
+        return Response.json({
+          ok: true,
+          goal_id: 'g',
+          todo_id: 'm1',
+          role: 'agent',
+          text: 'PR merge monitor',
+          status: 'open',
+          archive_state: 'active',
+          task_class: 'continuous_monitor',
+          claimed_by: 'steward',
+          cadence: '6h',
+          next_due_at: '2099-01-01T06:00:00Z',
+          last_checked_at: '2026-12-05T00:00:00Z',
+          target_key: 'steward-gpt-mergeable-pr-monitor',
+          watch_only: true,
+          consecutive_no_change: 2,
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g', refreshKey: 0 }));
+      await tick();
+      await tick();
+    });
+    assert.equal(textOf(renderer!.root).includes(t('loopx.monitors.lane')), false);
+    renderer!.unmount();
+
+    includeMonitor = true;
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g', refreshKey: 1 }));
+      await tick();
+      await tick();
+    });
+    const fullText = textOf(renderer!.root);
+    assert.ok(fullText.includes(t('loopx.monitors.lane')));
+    assert.ok(fullText.includes('PR merge monitor'));
+    assert.ok(fullText.includes('6h'));
+
+    const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const inspectBtn = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectBtn);
+    await act(async () => {
+      inspectBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const inspector = renderer!.root.find(node => node.props['data-inspector-section'] === 'monitor');
+    assert.ok(textOf(inspector).includes('steward-gpt-mergeable-pr-monitor'));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('GoalTodoInspector exposes Run now for open continuous_monitor tasks, runs preview/apply, and surfaces carrier busy gates', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const requests: { url: string; body: Record<string, unknown> | null }[] = [];
+  let rejectApplyBusy = false;
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+      requests.push({ url, body });
+      if (url.includes('/api/loopx/status.json')) {
+        return Response.json({
+          goal_filter: 'g',
+          served_at: '2026-12-06T05:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'g',
+              status: 'ok',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  { todo_id: 'w1', text: 'Ship PR', status: 'open', done: false, task_class: 'advancement_task', claimed_by: 'codex' },
+                  {
+                    todo_id: 'm1',
+                    text: 'PR merge monitor',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '6h',
+                    next_due_at: '2099-01-01T06:00:00Z',
+                    last_checked_at: '2026-12-05T00:00:00Z',
+                    watch_only: true,
+                  },
+                ],
+                open_count: 2,
+                done_count: 0,
+                total_count: 2,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/api/chat/todo/detail')) {
+        const isWork = url.includes('todo_id=w1');
+        return Response.json(isWork ? {
+          ok: true, goal_id: 'g', todo_id: 'w1', role: 'agent', text: 'Ship PR', status: 'open',
+          archive_state: 'active', task_class: 'advancement_task', claimed_by: 'codex',
+        } : {
+          ok: true, goal_id: 'g', todo_id: 'm1', role: 'agent', text: 'PR merge monitor', status: 'open',
+          archive_state: 'active', task_class: 'continuous_monitor', claimed_by: 'steward',
+          cadence: '6h', next_due_at: '2099-01-01T06:00:00Z', last_checked_at: '2026-12-05T00:00:00Z',
+          target_key: 'steward-gpt-mergeable-pr-monitor', watch_only: true,
+        });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        return Response.json({
+          proposal: {
+            proposal_id: 'prop-run-now-1',
+            action_kind: 'monitor.update',
+            summary: 'Run monitor m1 now',
+            status: 'previewed',
+            validation_evidence: ['The monitor execution request is bound to the current Goal state.'],
+          },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-run-now-1/apply')) {
+        if (rejectApplyBusy) {
+          return Response.json({
+            ok: false,
+            error: 'Background watch carrier busy',
+            error_code: 'protected_action',
+            gate: {
+              kind: 'monitor_carrier_busy',
+              summary: 'the steward background watch carrier is busy; retain its current observation',
+              next_action: 'Wait for the active background monitor turn to finish, then retry.',
+            },
+          }, { status: 409 });
+        }
+        return Response.json({
+          proposal: { proposal_id: 'prop-run-now-1', action_kind: 'monitor.update', summary: 'Run monitor m1 now', status: 'applied' },
+          turn: { turn_id: 'turn-mon-1', status: 'queued', created: true },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g', refreshKey: 0 }));
+      await tick();
+      await tick();
+    });
+
+    // Non-monitor task must NOT show Run now.
+    const workCard = renderer!.root.find(node => node.props['data-task-id'] === 'w1');
+    const workInspect = workCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(workInspect);
+    await act(async () => {
+      workInspect.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(
+      renderer!.root.findAllByType('button').some(b => textOf(b) === t('loopx.monitors.runNow')),
+      false,
+    );
+
+    // Open owned continuous_monitor task runs preview + apply in ONE click on Run now and surfaces busy carrier gates cleanly.
+    const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const monitorInspect = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(monitorInspect);
+    await act(async () => {
+      monitorInspect.props.onClick();
+      await tick();
+      await tick();
+    });
+    rejectApplyBusy = true;
+    const runNowBtn = renderer!.root.findAllByType('button').find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(runNowBtn);
+    await act(async () => {
+      runNowBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const previewReq = requests.find(r => r.url.endsWith('/api/loopx/api/actions/preview'));
+    assert.ok(previewReq?.body);
+    assert.equal(previewReq!.body!.action_kind, 'monitor.update');
+    assert.deepEqual(previewReq!.body!.normalized_parameters, {
+      goal_id: 'g',
+      todo_id: 'm1',
+      operation: 'run_now',
+      agent_id: 'steward',
+    });
+    const busyGate = renderer!.root.find(node => node.props['data-gate-kind'] === 'monitor_carrier_busy');
+    assert.ok(textOf(busyGate).includes('background watch carrier is busy'));
+
+    // Single-click retry when carrier is free succeeds via preview + /apply.
+    rejectApplyBusy = false;
+    const retryRunNowBtn = renderer!.root
+      .find(node => node.props['data-inspector-action'] === 'run_now')
+      .findAllByType('button')
+      .find(b => textOf(b) === t('loopx.monitors.runNow'));
+    assert.ok(retryRunNowBtn);
+    await act(async () => {
+      retryRunNowBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(requests.some(r => r.url.endsWith('/api/loopx/api/actions/prop-run-now-1/apply')));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('StewardOverview shows bridge strip & Goal live turn/monitor vitals on demand and stays quiet when absent', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let hasBridge = false;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        return Response.json({
+          ok: true,
+          revision: 1,
+          app_steward_binding_id: hasBridge ? 'b1' : null,
+          connections: hasBridge
+            ? [{
+                binding_id: 'b1',
+                app_ref: 'team-steward',
+                context_kind: 'steward',
+                project_ref: 'p1',
+                project_title: 'Team Steward',
+                context_available: true,
+                executor_endpoint_id: 'codex',
+                grant: 'workspace_write',
+                audience: 'owner',
+                listener_status: 'listening',
+                managed_steward: {
+                  available: true,
+                  prepared: true,
+                  scheduling_enabled: true,
+                  goal_active: true,
+                  monitor: {
+                    todo_id: 'm1',
+                    status: 'open',
+                    cadence_minutes: 360,
+                    next_due_at: '2099-01-01T06:00:00Z',
+                    last_checked_at: null,
+                  },
+                },
+              }]
+            : [],
+          stop_recoveries: [],
+        });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/connections')) {
+        return Response.json({ ok: true, connections: [] });
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const props = {
+      token: 'tok',
+      api: {} as Api,
+      goals: [{
+        goalId: 'g1',
+        parentId: null,
+        title: 'Digital Employee',
+        objective: null,
+        status: 'active',
+        activationState: 'active',
+        lifecyclePhase: null,
+        updatedAt: null,
+        agents: ['codex'],
+        hostTurns: {
+          observedAt: '2026-12-05T00:00:00Z',
+          complete: true,
+          threads: [{ agent: 'codex', host: 'workbench', state: 'turn_open' as const, lastEventAt: null }],
+        },
+      }],
+      attention: [{
+        goalId: 'g1',
+        status: 'ok',
+        waitingOn: null,
+        severity: null,
+        recommendedAction: null,
+        nextAction: null,
+        topTodo: null,
+        lastActivityAt: null,
+        userTodos: { open: 0, done: 0, total: 0 },
+        agentTodos: { open: 1, done: 0, total: 1 },
+        monitorSummary: { count: 2, dueCount: 0, nextDueAt: '2099-01-01T06:00:00Z', cadence: '6h' },
+      }],
+      failure: null,
+      loading: false,
+      onChanged: () => {},
+      onRetry: () => {},
+      threads: [],
+      onOpenThread: () => {},
+      defaultAgent: 'codex',
+      onOpenLarkBridge: () => {},
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, props));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAll(n => n.props['data-testid'] === 'steward-bridge-strip').length, 0);
+    assert.ok(textOf(renderer!.root).includes(t('loopx.hostTurns.liveBadge', 1)));
+    renderer!.unmount();
+
+    hasBridge = true;
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, props));
+      await tick();
+      await tick();
+    });
+    const strip = renderer!.root.find(n => n.props['data-testid'] === 'steward-bridge-strip');
+    assert.ok(textOf(strip).includes(t('loopx.bridge.openSummary', 1, 1)));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('readOnly GoalTasks with allowMonitorRunNow exposes only Run now in inspector for open continuous_monitor tasks', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/loopx/status.json')) {
+        return Response.json({
+          goal_filter: 'g-steward',
+          served_at: '2026-12-06T05:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'g-steward',
+              status: 'ok',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  { todo_id: 'w1', text: 'Regular task', status: 'open', done: false, task_class: 'advancement_task', claimed_by: 'steward' },
+                  {
+                    todo_id: 'm1',
+                    text: 'Overdue PR monitor',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '6h',
+                    next_due_at: '2026-12-06T01:00:00Z',
+                    watch_only: true,
+                  },
+                ],
+                open_count: 2,
+                done_count: 0,
+                total_count: 2,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/api/chat/todo/detail')) {
+        const todoId = new URL(url, 'http://localhost').searchParams.get('todo_id');
+        return Response.json({
+          ok: true,
+          goal_id: 'g-steward',
+          todo_id: todoId,
+          role: 'agent',
+          text: todoId === 'm1' ? 'Overdue PR monitor' : 'Regular task',
+          status: 'open',
+          archive_state: 'active',
+          task_class: todoId === 'm1' ? 'continuous_monitor' : 'advancement_task',
+          claimed_by: 'steward',
+          cadence: todoId === 'm1' ? '6h' : null,
+          next_due_at: todoId === 'm1' ? '2026-12-06T01:00:00Z' : null,
+          watch_only: todoId === 'm1',
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    // Unbound Core Steward Goal: readOnly=true + allowMonitorRunNow=true
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g-steward', readOnly: true, allowMonitorRunNow: true }));
+      await tick();
+      await tick();
+    });
+    // Create button stays hidden in readOnly mode
+    assert.equal(
+      renderer!.root.findAllByType('button').filter(b => textOf(b) === t('loopx.tasks.create.open')).length,
+      0,
+    );
+
+    // Inspecting a regular task still hides all actions
+    const workCard = renderer!.root.find(node => node.props['data-task-id'] === 'w1');
+    const inspectWorkBtn = workCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectWorkBtn);
+    await act(async () => {
+      inspectWorkBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' }).length, 0);
+
+    // Inspecting an open continuous_monitor exposes ONLY Run now (no Complete/Block/Defer)
+    const monitorCard = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const inspectMonBtn = monitorCard.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectMonBtn);
+    await act(async () => {
+      inspectMonBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    const actionsSection = renderer!.root.findByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' });
+    const actionLabels = actionsSection.findAllByType('button').map(textOf);
+    assert.deepEqual(actionLabels, [t('loopx.monitors.runNow')]);
+
+    // Default readOnly=true without allowMonitorRunNow stays 100% read-only even for continuous_monitor
+    renderer!.unmount();
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, { token: 'tok', goalId: 'g-steward', readOnly: true }));
+      await tick();
+      await tick();
+    });
+    const monCardStrict = renderer!.root.find(node => node.props['data-task-id'] === 'm1');
+    const inspectStrict = monCardStrict.findAllByType('button').find(b => textOf(b) === t('loopx.tasks.action.inspect'));
+    assert.ok(inspectStrict);
+    await act(async () => {
+      inspectStrict.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'goal-todo-inspector-section goal-todo-inspector-actions' }).length, 0);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('resolveStewardMonitorGoal prefers bound steward Goal, falls back to active steward-agent-*, and skips stopped Goals', async () => {
+  const { resolveStewardMonitorGoal } = await import('../src/loopx/status.js');
+  const goals = [
+    { goalId: 'personal-work', parentId: null, title: 'Work', objective: null, status: 'active', activationState: 'active', lifecyclePhase: null, updatedAt: null, agents: [] },
+    { goalId: 'steward-agent-old', parentId: null, title: 'Old Steward', objective: null, status: 'stopped', activationState: 'stopped', lifecyclePhase: null, updatedAt: null, agents: [] },
+    { goalId: 'steward-agent-live', parentId: null, title: 'Steward monitoring', objective: null, status: 'active', activationState: 'active', lifecyclePhase: null, updatedAt: null, agents: [] },
+    { goalId: 'custom-steward-goal', parentId: null, title: 'Custom Steward', objective: null, status: 'active', activationState: 'active', lifecyclePhase: null, updatedAt: null, agents: [] },
+  ];
+  assert.equal(resolveStewardMonitorGoal(goals, 'custom-steward-goal')?.goalId, 'custom-steward-goal');
+  assert.equal(resolveStewardMonitorGoal(goals)?.goalId, 'steward-agent-live');
+  assert.equal(resolveStewardMonitorGoal(goals.slice(0, 2)), null);
+});
+
+test('StewardStatusDock surfaces Steward monitors pill and runs preview->apply Run now in one click with honest failure readback', async () => {
+  const { StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const requests: { url: string; body: Record<string, unknown> | null }[] = [];
+  let failApply = false;
+  let openedGoal: string | null = null;
+  let changedCalls = 0;
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null;
+      requests.push({ url, body });
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-live')) {
+        return Response.json({
+          goal_filter: 'steward-agent-live',
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'steward-agent-live',
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [
+                  {
+                    todo_id: 'todo_mergeable_pr',
+                    text: '可合并 PR 巡检',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '6h',
+                    next_due_at: '2099-01-01T00:00:00Z',
+                  },
+                  {
+                    todo_id: 'todo_portfolio',
+                    text: '组合巡检',
+                    status: 'open',
+                    done: false,
+                    task_class: 'continuous_monitor',
+                    claimed_by: 'steward',
+                    cadence: '30m',
+                    next_due_at: '2099-01-01T00:30:00Z',
+                  },
+                ],
+                open_count: 2,
+                done_count: 0,
+                total_count: 2,
+              },
+            }],
+          },
+        });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        return Response.json({
+          proposal: {
+            proposal_id: 'prop-steward-mon-1',
+            action_kind: 'monitor.update',
+            summary: 'Run steward monitor now',
+            status: 'previewed',
+          },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-steward-mon-1/apply')) {
+        if (failApply) {
+          return Response.json({ ok: false, error: 'Monitor carrier busy' }, { status: 409 });
+        }
+        return Response.json({
+          proposal: { proposal_id: 'prop-steward-mon-1', action_kind: 'monitor.update', status: 'applied' },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(StewardStatusDock, {
+        waitingGoals: [],
+        surface: null,
+        token: 'tok',
+        stewardGoalId: 'steward-agent-live',
+        stewardMonitorCount: 2,
+        onChanged: () => { changedCalls += 1; },
+        onOpenGoal: (gid: string) => { openedGoal = gid; },
+      }));
+      await tick();
+      await tick();
+    });
+
+    const pill = renderer!.root.find(node => node.props['data-dock-pill'] === 'monitors');
+    assert.ok(textOf(pill).includes('2'));
+
+    await act(async () => {
+      pill.props.onClick();
+      await tick();
+    });
+
+    const tray = renderer!.root.find(node => node.props['data-dock-tray'] === 'monitors');
+    assert.ok(textOf(tray).includes('可合并 PR 巡检'));
+
+    const runBtn = tray.find(node => node.props['data-monitor-run-now'] === 'todo_mergeable_pr');
+    await act(async () => {
+      runBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+
+    assert.ok(requests.some(r => r.url.endsWith('/api/loopx/api/actions/preview') && r.body?.action_kind === 'monitor.update'));
+    assert.ok(requests.some(r => r.url.endsWith('/api/loopx/api/actions/prop-steward-mon-1/apply')));
+    assert.ok(changedCalls >= 1);
+    assert.ok(textOf(renderer!.root.find(node => node.props['data-dock-tray'] === 'monitors')).includes(t('loopx.stewardMonitors.triggered')));
+
+    // Negative case: server rejection surfaces alert without faking success on the second monitor
+    failApply = true;
+    const runBtn2 = renderer!.root.find(node => node.props['data-monitor-run-now'] === 'todo_portfolio');
+    await act(async () => {
+      runBtn2.props.onClick();
+      await tick();
+      await tick();
+    });
+    const alerts = renderer!.root.findAll(node => node.props.role === 'alert');
+    assert.ok(alerts.some(a => textOf(a).includes('Monitor carrier busy')));
+
+    const openGoalBtn = renderer!.root.findAllByType('button').find(b => textOf(b).includes(t('loopx.stewardMonitors.openGoal')));
+    assert.ok(openGoalBtn);
+    await act(async () => {
+      openGoalBtn.props.onClick();
+      await tick();
+    });
+    assert.equal(openedGoal, 'steward-agent-live');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('StewardOverview renders expanded Steward monitors group directly at top with one-click Run now', async () => {
+  const { StewardOverview } = await import('../src/components/StewardOverview.js');
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const requests: string[] = [];
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-live')) {
+        return Response.json({
+          goal_filter: 'steward-agent-live',
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'steward-agent-live',
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [{
+                  todo_id: 'todo_mergeable_pr',
+                  text: '可合并 PR 巡检',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '6h',
+                  next_due_at: '2099-01-01T00:00:00Z',
+                }],
+                open_count: 1,
+                done_count: 0,
+                total_count: 1,
+              },
+            }],
+          },
+        });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        return Response.json({
+          proposal: { proposal_id: 'prop-ov-mon-1', action_kind: 'monitor.update', status: 'previewed' },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-ov-mon-1/apply')) {
+        return Response.json({
+          proposal: { proposal_id: 'prop-ov-mon-1', action_kind: 'monitor.update', status: 'applied' },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, {
+        token: 'tok',
+        goals: [{
+          goalId: 'steward-agent-live',
+          parentId: null,
+          title: 'Steward monitoring',
+          objective: null,
+          status: 'active',
+          activationState: 'active',
+          lifecyclePhase: null,
+          updatedAt: null,
+          agents: ['steward'],
+        }],
+        attention: [],
+        failure: null,
+        loading: false,
+        onChanged: () => {},
+        onRetry: () => {},
+        threads: [],
+        onOpenThread: () => {},
+        defaultAgent: 'codex',
+      }));
+      await tick();
+      await tick();
+    });
+
+    const group = renderer!.root.find(node => node.props['data-steward-monitors-goal'] === 'steward-agent-live');
+    assert.ok(textOf(group).includes('可合并 PR 巡检'));
+    const runBtn = group.find(node => node.props['data-monitor-run-now'] === 'todo_mergeable_pr');
+    await act(async () => {
+      runBtn.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.ok(requests.some(u => u.endsWith('/api/loopx/api/actions/prop-ov-mon-1/apply')));
+    assert.ok(textOf(renderer!.root.find(node => node.props['data-steward-monitors-goal'] === 'steward-agent-live')).includes(t('loopx.stewardMonitors.triggered')));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('resolveBoundStewardGoalId + resolveStewardMonitorGoal pick the bound second Steward Goal consistently across Dock and Overview', async () => {
+  const { resolveBoundStewardGoalId } = await import('../src/loopx/lark-bridge.js');
+  const { resolveStewardMonitorGoal } = await import('../src/loopx/status.js');
+
+  const goals = [
+    {
+      goalId: 'steward-agent-first',
+      parentId: null,
+      title: 'Steward 1',
+      objective: null,
+      status: 'active' as const,
+      activationState: 'active' as const,
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    },
+    {
+      goalId: 'steward-agent-second',
+      parentId: null,
+      title: 'Steward 2 (bound)',
+      objective: null,
+      status: 'active' as const,
+      activationState: 'active' as const,
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    },
+  ];
+  const snap = {
+    appStewardBindingId: 'bind-second',
+    connections: [
+      { bindingId: 'bind-first', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-first' } },
+      { bindingId: 'bind-second', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-second' } },
+    ],
+  } as unknown as Parameters<typeof resolveBoundStewardGoalId>[0];
+
+  const boundId = resolveBoundStewardGoalId(snap);
+  assert.equal(boundId, 'steward-agent-second');
+  assert.equal(resolveStewardMonitorGoal(goals, boundId)?.goalId, 'steward-agent-second');
+});
+
+test('StewardStatusDock invalidates stale monitor rows immediately on Goal switch and never pairs new Goal with old Todo', async () => {
+  const { StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let resolveGoalB: ((res: Response) => void) | null = null;
+  const previewPayloads: Array<Record<string, unknown>> = [];
+
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-a')) {
+        return Response.json({
+          goal_filter: 'steward-agent-a',
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: 'steward-agent-a',
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [{
+                  todo_id: 'todo_a1',
+                  text: 'Goal A monitor',
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '30m',
+                }],
+                open_count: 1,
+                done_count: 0,
+                total_count: 1,
+              },
+            }],
+          },
+        });
+      }
+      if (url.includes('/api/loopx/status.json?goal_id=steward-agent-b')) {
+        return await new Promise<Response>((resolve) => { resolveGoalB = resolve; });
+      }
+      if (url.endsWith('/api/loopx/api/actions/preview')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        previewPayloads.push(body);
+        return Response.json({
+          proposal: { proposal_id: 'prop-switch-1', action_kind: 'monitor.update', summary: 'Run B', status: 'preview_ready' },
+        }, { status: 201 });
+      }
+      if (url.endsWith('/api/loopx/api/actions/prop-switch-1/apply')) {
+        return Response.json({
+          proposal: { proposal_id: 'prop-switch-1', action_kind: 'monitor.update', summary: 'Run B', status: 'applied' },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    await act(async () => {
+      renderer = create(React.createElement(StewardStatusDock, {
+        waitingGoals: [],
+        surface: null,
+        token: 'tok',
+        stewardGoalId: 'steward-agent-a',
+        stewardMonitorCount: 1,
+        onChanged: () => {},
+      }));
+      await tick();
+      await tick();
+    });
+
+    // Open monitors tray on Goal A.
+    const pill = renderer!.root.find(node => node.props['data-dock-pill'] === 'monitors');
+    await act(async () => {
+      pill.props.onClick();
+      await tick();
+    });
+    assert.ok(renderer!.root.find(node => node.props['data-monitor-run-now'] === 'todo_a1'));
+
+    // Switch stewardGoalId to Goal B while Goal B fetch is still pending.
+    await act(async () => {
+      renderer!.update(React.createElement(StewardStatusDock, {
+        waitingGoals: [],
+        surface: null,
+        token: 'tok',
+        stewardGoalId: 'steward-agent-b',
+        stewardMonitorCount: 1,
+        onChanged: () => {},
+      }));
+      await tick();
+    });
+
+    // Stale Goal A row MUST disappear immediately while Goal B is loading; zero stale Run-now buttons may remain.
+    assert.equal(
+      renderer!.root.findAll(node => node.props['data-monitor-run-now'] === 'todo_a1').length,
+      0,
+      'stale Goal A monitor row must be cleared immediately on Goal switch',
+    );
+    assert.equal(previewPayloads.length, 0);
+
+    // Resolve Goal B readback and verify Run-now binds strictly to Goal B + todo_b1.
+    assert.ok(resolveGoalB, 'Goal B fetch must be in flight');
+    await act(async () => {
+      resolveGoalB!(Response.json({
+        goal_filter: 'steward-agent-b',
+        served_at: '2026-12-06T12:01:00Z',
+        attention_queue: {
+          items: [{
+            goal_id: 'steward-agent-b',
+            status: 'active',
+            user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+            agent_todos: {
+              items: [{
+                todo_id: 'todo_b1',
+                text: 'Goal B monitor',
+                status: 'open',
+                done: false,
+                task_class: 'continuous_monitor',
+                claimed_by: 'steward',
+                cadence: '30m',
+              }],
+              open_count: 1,
+              done_count: 0,
+              total_count: 1,
+            },
+          }],
+        },
+      }));
+      await tick();
+      await tick();
+    });
+
+    const btnB = renderer!.root.find(node => node.props['data-monitor-run-now'] === 'todo_b1');
+    await act(async () => {
+      btnB.props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.equal(previewPayloads.length, 1);
+    const params = (previewPayloads[0]?.normalized_parameters ?? previewPayloads[0]?.parameters) as Record<string, unknown>;
+    assert.equal(params.goal_id, 'steward-agent-b');
+    assert.equal(params.todo_id, 'todo_b1');
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('StewardOverview obeys parent single-owner stewardMonitorGoal while bridge is pending without duplicate bridge fetch or Goal A/B split', async () => {
+  const saved = globalThis.fetch;
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  let bridgeFetchCount = 0;
+  let statusFetchCount = 0;
+  let resolveLocalBridge: ((res: Response) => void) | null = null;
+
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/loopx/api/chat/lark/private-conversations')) {
+        bridgeFetchCount += 1;
+        return await new Promise<Response>((resolve) => { resolveLocalBridge = resolve; });
+      }
+      if (url.endsWith('/api/loopx/api/chat/lark/connections')) {
+        return Response.json({ ok: true, connections: [] });
+      }
+      if (url.includes('/api/loopx/status.json?goal_id=')) {
+        statusFetchCount += 1;
+        const goalId = url.includes('steward-agent-b') ? 'steward-agent-b' : 'steward-agent-a';
+        const todoId = goalId === 'steward-agent-b' ? 'todo_b1' : 'todo_a1';
+        return Response.json({
+          goal_filter: goalId,
+          served_at: '2026-12-06T12:00:00Z',
+          attention_queue: {
+            items: [{
+              goal_id: goalId,
+              status: 'active',
+              user_todos: { items: [], open_count: 0, done_count: 0, total_count: 0 },
+              agent_todos: {
+                items: [{
+                  todo_id: todoId,
+                  text: `${goalId} monitor`,
+                  status: 'open',
+                  done: false,
+                  task_class: 'continuous_monitor',
+                  claimed_by: 'steward',
+                  cadence: '30m',
+                }],
+                open_count: 1,
+                done_count: 0,
+                total_count: 1,
+              },
+            }],
+          },
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    const goalA = {
+      goalId: 'steward-agent-a',
+      parentId: null,
+      title: 'Steward A',
+      objective: null,
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    };
+    const goalB = {
+      goalId: 'steward-agent-b',
+      parentId: null,
+      title: 'Steward B',
+      objective: null,
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: null,
+      agents: ['steward'],
+    };
+    const baseProps = {
+      token: 'tok',
+      api: {} as Api,
+      goals: [goalA, goalB],
+      attention: [],
+      failure: null,
+      loading: false,
+      onChanged: () => {},
+      onRetry: () => {},
+      threads: [],
+      onOpenThread: () => {},
+      defaultAgent: 'codex',
+      onOpenLarkBridge: () => {},
+    };
+
+    // Case 1: Parent (App.tsx) bridge GET is still pending -> passes bridgeSnap={null} & stewardMonitorGoal={null}.
+    // Overview MUST NOT fire a second bridge GET and MUST NOT enable fallback Goal A monitors.
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, {
+        ...baseProps,
+        bridgeSnap: null,
+        stewardMonitorGoal: null,
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(bridgeFetchCount, 0, 'parent-owned bridgeSnap must suppress duplicate Overview bridge fetch');
+    assert.equal(statusFetchCount, 0, 'pending parent stewardMonitorGoal must not fetch fallback Goal A monitors');
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-steward-monitors-goal'])).length, 0);
+
+    // Parent bridge GET resolves to bound Goal B -> Overview immediately renders Goal B monitors.
+    await act(async () => {
+      renderer!.update(React.createElement(StewardOverview, {
+        ...baseProps,
+        bridgeSnap: null,
+        stewardMonitorGoal: goalB,
+      }));
+      await tick();
+      await tick();
+    });
+    const groupB = renderer!.root.find(n => Boolean(n.props['data-steward-monitors-goal']));
+    assert.equal(groupB.props['data-steward-monitors-goal'], 'steward-agent-b');
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_b1').length, 1);
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_a1').length, 0);
+    renderer!.unmount();
+
+    // Case 2: Standalone StewardOverview (without parent props) also waits while its own bridge GET is pending.
+    statusFetchCount = 0;
+    await act(async () => {
+      renderer = create(React.createElement(StewardOverview, baseProps));
+      await tick();
+      await tick();
+    });
+    assert.equal(bridgeFetchCount, 1);
+    assert.equal(statusFetchCount, 0, 'standalone Overview must wait for pending bridge before falling back to Goal A');
+    assert.equal(renderer!.root.findAll(n => Boolean(n.props['data-steward-monitors-goal'])).length, 0);
+
+    assert.ok(resolveLocalBridge);
+    await act(async () => {
+      resolveLocalBridge!(Response.json({
+        ok: true,
+        revision: 1,
+        app_steward_binding_id: 'b-2',
+        connections: [{
+          binding_id: 'b-2',
+          app_ref: 'steward-2',
+          context_kind: 'steward',
+          project_ref: 'steward-agent-b',
+          project_title: 'Steward B',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'workspace_write',
+          audience: 'owner',
+          listener_status: 'listening',
+          managed_steward: { available: true, prepared: true, scheduling_enabled: true, goal_active: true, goal_id: 'steward-agent-b' },
+        }],
+        stop_recoveries: [],
+      }));
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.find(n => Boolean(n.props['data-steward-monitors-goal'])).props['data-steward-monitors-goal'], 'steward-agent-b');
+    assert.equal(renderer!.root.findAll(n => n.props['data-monitor-run-now'] === 'todo_b1').length, 1);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});

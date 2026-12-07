@@ -510,8 +510,8 @@ rl.on('line', (line) => {
           if (activeTurn !== id) return;
           let task = process.env.FAKE_CODEX_VOICE_TASK;
           if (task === 'voice-delegate') {
-            if (!voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
-            const target = /loochat send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
+            if (!voiceInstructions.includes('<loopx-context kind="coordination">') && !voiceInstructions.includes('<loochat-coordination>')) { say('Missing voice collaboration instructions'); activeTurn = null; finishTurn(id, 'completed'); return; }
+            const target = /(?:loopx-context|loochat) send ([a-f0-9-]{36}) --message-file/.exec(voiceInstructions)?.[1];
             const args = target ? ['send', target] : ['spawn', '--agent', process.env.FAKE_CODEX_VOICE_AGENT ?? 'worker', '--name', 'voice-worker'];
             const command = { args: [...args, '--message-file', '-', '--request-id', 'voice-first'], text: process.env.FAKE_CODEX_VOICE_MESSAGE ?? 'LOOCHAT_ENV' };
             coordinationFixture(`LOOCHAT_COMMAND:${Buffer.from(JSON.stringify(command)).toString('base64')}`);

@@ -34,7 +34,7 @@ export interface FeishuRecord {
 export interface FeishuSetup { state: 'idle' | 'waiting' | 'done' | 'failed'; url: string | null; reason: string | null; kind: 'create' | 'login' | null }
 
 /** The bot gets its own lark-cli profile so it never shares an app (and its event connection) with another tool. */
-export const FEISHU_PROFILE = 'loochat';
+export const FEISHU_PROFILE = 'loopx-workbench';
 const defaults: FeishuSettings = { enabled: false, agent: '', cwd: '', owner: '', echoWeb: false };
 const MAX_REPLY = 20_000;
 const MAX_INBOUND = 8_000;

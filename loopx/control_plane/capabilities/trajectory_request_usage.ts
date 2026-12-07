@@ -52,6 +52,7 @@ export function reconcileTrajectoryRequests(rows: Array<{type?: unknown; payload
     const requests = new Map<string, Request>(), turns = new Map<string, TrajectoryRequestTokens>();
     let total = zero(), ordinary = zero(), compaction = zero(), duplicates = 0, snapshots = 0;
     let active: string | null = null, previousTime = -Infinity, observedThrough = '';
+    let requestSinceCheckpoint = false;
     // Equal pre-compaction prefixes support both interpretations. Intersect
     // evidence across the whole capture instead of committing to the first one.
     let matchesAll = true, matchesOrdinary = true, lastCounterRequests = -1;
@@ -61,7 +62,10 @@ export function reconcileTrajectoryRequests(rows: Array<{type?: unknown; payload
       const interrupted = e.type === 'event_msg' && isIdentifiedTurnAbort(p);
       if (e.type !== 'token_usage_record' && e.type !== 'compacted' && !interrupted
         && !(e.type === 'event_msg' && ['task_started', 'task_complete', 'token_count'].includes(p.type as string))) continue;
-      if (e.type === 'event_msg' && p.type === 'task_started') active = p.turn_id as string;
+      if (e.type === 'event_msg' && p.type === 'task_started') {
+        active = p.turn_id as string;
+        requestSinceCheckpoint = false;
+      }
       if (interrupted && p.turn_id !== active) return invalid('Aborted Turn identity mismatch.');
       if (interrupted || e.type === 'event_msg' && p.type === 'task_complete') active = null;
       if (typeof e.timestamp !== 'string' || !/\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(e.timestamp)
@@ -81,18 +85,27 @@ export function reconcileTrajectoryRequests(rows: Array<{type?: unknown; payload
         if (!equal(total, r.thread)) return invalid('Request prefix is missing or cumulative counters disagree.');
         if (!equal(turn, r.turn)) return invalid('Turn request prefix is missing or cumulative counters disagree.');
         turns.set(r.turn_id, turn); requests.set(r.response_id, r);
+        requestSinceCheckpoint = true;
         if (compactionIds.has(r.response_id)) compaction = add(compaction, r.usage);
         else ordinary = add(ordinary, r.usage);
       } else if (e.type === 'compacted') {
         const r = requests.get(p.compaction_response_id as string);
         if (!r || !active || r.turn_id !== active || !same(r, record(p.latest_token_usage_record, session))) return invalid('Compaction request or its mirror cannot be reconciled.');
         // latest_token_usage_record is a mirror, never another request.
-      } else if (p.type === 'token_count' && p.info) {
-        const counter = object(object(p.info).total_token_usage);
-        matchesAll &&= sessionKeys.every(k => total[k] === counter[k]);
-        matchesOrdinary &&= sessionKeys.every(k => ordinary[k] === counter[k]);
-        if (!matchesAll && !matchesOrdinary) return invalid('Session counters disagree with a stable request counter basis.');
-        lastCounterRequests = requests.size; snapshots++;
+      } else if (p.type === 'token_count') {
+        if (p.info) {
+          const counter = object(object(p.info).total_token_usage);
+          matchesAll &&= sessionKeys.every(k => total[k] === counter[k]);
+          matchesOrdinary &&= sessionKeys.every(k => ordinary[k] === counter[k]);
+          if (!matchesAll && !matchesOrdinary) return invalid('Session counters disagree with a stable request counter basis.');
+          lastCounterRequests = requests.size; snapshots++;
+        }
+        // Codex can keep the previous total when a response omits usage.
+        // A repeated snapshot without a new active-Turn request is ambiguous.
+        if (active && (!requestSinceCheckpoint || !p.info)) {
+          return invalid('A native Turn counter checkpoint has no matching request usage.');
+        }
+        requestSinceCheckpoint = false;
       }
     }
     if (!requests.size || !snapshots) return invalid('Request or session-counter observations are missing.');

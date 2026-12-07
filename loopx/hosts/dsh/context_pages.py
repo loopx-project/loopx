@@ -25,7 +25,7 @@ from ...control_plane.turn_driver.decision_capture import (
 )
 from ...control_plane.turn_driver.journal_store import TURN_KEY_RE
 from ...control_plane.turn_driver.native_context_profile import native_context_page_budget
-from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, try_exclusive_file_lock
+from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, _try_exclusive_lock
 from ..dsh_capabilities import DSH_CONTEXT_READ_OUTPUT_BYTES
 
 
@@ -134,9 +134,13 @@ def _attempt_directory(capture_dir: Path) -> Iterator[Path]:
     directory = root / uuid4().hex
     # Acquire the sibling lock before publishing the directory. Only this
     # projection depends on the attempt lifetime; the source stays separate.
-    with try_exclusive_file_lock(directory, preserve_holder=True) as lock:
-        if lock is None:
+    with _try_exclusive_lock(directory, preserve_holder=True) as held:
+        if held is None:
             raise RuntimeError("DSH context staging is busy")
+        lock, descriptor = held
+        # A concurrent sweep can unlink the marker between open and lock acquisition.
+        if not os.path.samestat(os.fstat(descriptor), lock.lstat()):
+            raise RuntimeError("DSH context staging lock was replaced")
         directory.mkdir(mode=0o700)
         try:
             yield directory

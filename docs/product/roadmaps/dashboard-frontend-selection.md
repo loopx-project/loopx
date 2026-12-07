@@ -1,5 +1,7 @@
 # Dashboard Frontend Selection
 
+> **Status note (P0-1 Single-Workbench Convergence):** Under [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) (`P0-1`, recorded in [Session and Quota Fabric v0](../../architecture/rfcs/session-and-quota-fabric-v0.md)), local interactive and control-plane UI converges onto `apps/workbench` rather than maintaining `apps/presentation/dashboard` as a separate product stack. The component-ownership and operator-cockpit principles below remain historical design context; active `F1`–`F6` convergence slices and retirement gates are tracked in [Digital-Worker Workbench, Frontend Convergence, and Feishu Collaboration Roadmap](digital-worker-workbench-feishu-paths.md).
+
 LoopX should keep the no-dependency static HTML renderer as a diagnostic
 fallback, but the product dashboard should use a real frontend stack.
 

@@ -972,7 +972,7 @@ test('TraexAcpAdapter: artifactDirs finds the session folder under .trae/cli/ses
   const id = '01a1255b-b666-7820-8ae3-0842196c13b4';
   const artifacts = join(home, 'sessions', '2026', '10', '10', `rollout-2026-10-10T10-28-49-${id}.artifacts`);
   mkdirSync(artifacts, { recursive: true });
-  const adapter = new TraexAcpAdapter([process.execPath, fakeAcp], { LOOCHAT_TRAEX_HOME: home });
+  const adapter = new TraexAcpAdapter([process.execPath, fakeAcp], { LOOPX_WORKBENCH_TRAEX_HOME: home });
   assert.deepEqual(adapter.artifactDirs!(id), [artifacts]);
   assert.deepEqual(adapter.artifactDirs!('not an id'), [], 'junk ids are not looked up');
   rmSync(home, { recursive: true, force: true });

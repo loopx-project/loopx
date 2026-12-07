@@ -159,7 +159,7 @@ export function ThreadOverview(props: OverviewProps) {
     const viewport = window.visualViewport;
     const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
     const trigger = document.querySelector('.topbar-overview');
-    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : panel.getBoundingClientRect().top;
+    const top = panel.classList.contains('anchored-pop') && trigger ? trigger.getBoundingClientRect().bottom + 8 : el.getBoundingClientRect().top;
     const hard = Math.max(0, bottom - top - 12);
     const composer = document.querySelector('.composer-slot, .composer');
     const preferred = composer ? composer.getBoundingClientRect().top - top - 12 : hard;
@@ -228,7 +228,8 @@ export function ThreadOverview(props: OverviewProps) {
     onKeyDown={event => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[role="dialog"]'))) { event.stopPropagation(); onClose(); } }}>
     <header className="overview-details-head"><button className="icon-btn glass-control" aria-label={t('common.back')} onClick={onClose}><IconBack size={21} /></button><h1 ref={heading} tabIndex={-1}>{t(detail === 'all' ? 'overview.label' : `overview.${detail}`)}</h1></header>
     <div className="overview-details-scroll"><div className="overview-details-toolbar"><label className="overview-details-search"><IconSearch size={16} /><input value={search} aria-label={t('overview.search')} placeholder={t('overview.search')} onChange={event => setSearch(event.target.value)} /></label>{footer}</div>
-      {!outputs && <p className="overview-empty" role={failed ? 'alert' : 'status'}>{t(failed ? 'overview.failed' : 'common.loading')}</p>}{content}{!available.length && outputs && !failed && <p className="overview-empty">{t('overview.empty')}</p>}
+      {detail === 'all' && goal}
+      {!outputs && <p className="overview-empty" role={failed ? 'alert' : 'status'}>{t(failed ? 'overview.failed' : 'common.loading')}</p>}{content}{!available.length && !(detail === 'all' && goal) && outputs && !failed && <p className="overview-empty">{t('overview.empty')}</p>}
     </div>
   </div>;
   return <div ref={root} className={`thread-overview${goalExpanded ? ' with-goal-details' : ''}`} data-ready={ready && (goalExpanded || Boolean(layout))} data-limit={limit} aria-busy={loading} style={{ height: goalExpanded ? undefined : layout?.height }}>

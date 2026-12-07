@@ -4,7 +4,7 @@ import {deflateSync} from "node:zlib";
 import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
 import {evaluateTurnEnvelope, quotaActionSignatureDocument} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {validateTurnContextRegistration, validateTurnContextContribution,
-  projectTurnContextContribution} from "../../loopx/control_plane/turn_driver/capability_context.ts";
+  projectTurnContext, projectTurnContextContribution} from "../../loopx/control_plane/turn_driver/capability_context.ts";
 
 const registration = {hook_id: "fixture.context", capability_id: "fixture-capability",
   readback_slots: ["fixture_readback"], max_result_bytes: 4096};
@@ -148,4 +148,78 @@ test("registration and result budgets fail closed", () => {
     result: {...result, result_fields: {fixture_result: {type: "object"}}}}));
   assert.throws(() => validateTurnContextContribution({registration, source,
     result: {...result, readback: {another_slot: {value: "private"}}}}));
+});
+
+test("projectTurnContext is permutation-invariant across non-colliding hook registration orders", () => {
+  const specs = [
+    {
+      hook_id: "zeta.context",
+      capability_id: "cap-zeta",
+      slot: "zeta_readback",
+      context_fields: {zeta_ctx: {z: 1, a: 2}},
+      instructions: ["Zeta advisory line."],
+      result_fields: {zeta_res: {maxLength: 256, type: "string"}},
+    },
+    {
+      hook_id: "alpha.context",
+      capability_id: "cap-alpha",
+      slot: "alpha_readback",
+      context_fields: {alpha_ctx: {b: 3, a: 4}},
+      instructions: ["Alpha advisory line 1.", "Alpha advisory line 2."],
+      result_fields: {alpha_res: {type: "string", maxLength: 128}},
+    },
+    {
+      hook_id: "middle.context",
+      capability_id: "cap-middle",
+      slot: "middle_readback",
+      context_fields: {middle_ctx: "mid"},
+      instructions: ["Middle advisory line."],
+      result_fields: {middle_res: {maxLength: 64, type: "string"}},
+    },
+  ];
+  const contributions = specs.map((spec) =>
+    validateTurnContextContribution({
+      registration: {
+        hook_id: spec.hook_id,
+        capability_id: spec.capability_id,
+        readback_slots: [spec.slot],
+        max_result_bytes: 4096,
+      },
+      source,
+      result: {
+        readback: {[spec.slot]: {ok: true}},
+        context_fields: spec.context_fields,
+        instructions: spec.instructions,
+        result_fields: spec.result_fields,
+      },
+    }),
+  );
+  const readback = Object.fromEntries(specs.map((spec) => [spec.slot, {ok: true}]));
+  const permutations = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ];
+  const baseline = JSON.stringify(
+    projectTurnContext({contributions: permutations[0].map((i) => contributions[i]), source, readback}),
+  );
+  for (const order of permutations.slice(1)) {
+    const rendered = JSON.stringify(
+      projectTurnContext({contributions: order.map((i) => contributions[i]), source, readback}),
+    );
+    assert.equal(rendered, baseline);
+  }
+  const parsed = JSON.parse(baseline);
+  assert.deepEqual(parsed.capability_context_fields, ["alpha_ctx", "middle_ctx", "zeta_ctx"]);
+  assert.deepEqual(parsed.capability_instructions, [
+    "Alpha advisory line 1.",
+    "Alpha advisory line 2.",
+    "Middle advisory line.",
+    "Zeta advisory line.",
+  ]);
+  assert.deepEqual(Object.keys(parsed.capability_result_fields), ["alpha_res", "middle_res", "zeta_res"]);
+  assert.deepEqual(Object.keys(parsed.capability_result_fields.zeta_res), ["maxLength", "type"]);
 });

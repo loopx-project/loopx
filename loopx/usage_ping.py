@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .control_plane.runtime.node_probe import node_typescript_flags
+from .control_plane.runtime.node_probe import (
+    NODE_BIN_ENV_VAR,
+    node_typescript_flags,
+    resolve_node_executable,
+)
 from .paths import select_default_runtime_root
 
 STATE_FILENAME = "usage-ping.json"
@@ -116,7 +120,11 @@ def _request(action: str, path: Path, **fields: Any) -> dict[str, Any]:
 
 
 def _command() -> list[str]:
-    node = shutil.which("node")
+    node = (
+        resolve_node_executable()
+        if os.environ.get(NODE_BIN_ENV_VAR, "").strip(" \t")
+        else shutil.which("node")
+    )
     if node is None:
         raise UsageSettingsUnavailable(message="Usage settings require the supported Node.js runtime.")
     # Keep the Python sender's proxy behavior when moving I/O to Node. This

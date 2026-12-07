@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import copy
+from functools import partial
 import importlib.util
 import json
 import re
@@ -526,22 +527,25 @@ def probe_scan_reach_disclosed(guard: Guard) -> tuple[bool, str]:
         scope = root if root is not None else DEFAULT_ROOT
         return [source for source in kept if source.path.startswith(scope)]
 
+    checks = {
+        "literal_vocabularies": lambda sources: guard.ns["check_literal_vocabularies"](guard.registry, sources),
+        "retirement_budgets": lambda sources: guard.ns["check_retirement_budgets"](guard.registry, sources),
+        "dual_runtime_twins": lambda _sources: guard.ns["check_dual_runtime_twins"](guard.registry),
+    }
     guard.ns["load_sources"] = narrowed
     try:
         require(len(guard.ns["load_sources"](guard.ns["REPO_ROOT"])) == len(kept), "reach injection is not live")
-        outcomes = {}
-        outcomes["literal_vocabularies"] = guard.rejects(
-            lambda: guard.ns["check_literal_vocabularies"](guard.registry, kept)
-        )[0]
-        outcomes["retirement_budgets"] = guard.rejects(
-            lambda: guard.ns["check_retirement_budgets"](guard.registry, kept)
-        )[0]
-        outcomes["dual_runtime_twins"] = guard.rejects(lambda: guard.ns["check_dual_runtime_twins"](guard.registry))[0]
+        noticed = [name for name, check in checks.items() if guard.rejects(partial(check, kept))[0]]
     finally:
         guard.ns["load_sources"] = original
-    return any(outcomes.values()), (
-        f"dropped_sources={dropped} ({dropped_prefix}) reaching_checks_that_noticed={sorted(k for k, v in outcomes.items() if v)}"
-    )
+
+    # A rejection is evidence for the mutation only if the same check accepts the real tree.
+    for name in noticed:
+        try:
+            checks[name](full)
+        except Exception as error:
+            raise LedgerError(f"E12: {name} also rejected the unmodified scan: {error}") from error
+    return bool(noticed), f"dropped_sources={dropped} ({dropped_prefix}) reaching_checks_that_noticed={sorted(noticed)}"
 
 
 def probe_target_table(guard: Guard) -> tuple[bool, str]:

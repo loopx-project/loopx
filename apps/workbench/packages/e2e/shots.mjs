@@ -10,7 +10,7 @@ const outDir = join(process.cwd(), 'shots');
 mkdirSync(outDir, { recursive: true });
 
 const messagesFile = join(mkdtempSync(join(tmpdir(), 'loochat-shots-')), 'messages.json');
-const daemon = await startDaemon({ FAKE_PI_MESSAGES_FILE: messagesFile, LOOCHAT_E2E_DISCOVER_AGY2: '1' }, { workdir: join(tmpdir(), 'loochat-demo') });
+const daemon = await startDaemon({ FAKE_PI_MESSAGES_FILE: messagesFile, LOOPX_WORKBENCH_E2E_DISCOVER_AGY2: '1' }, { workdir: join(tmpdir(), 'loochat-demo') });
 const browser = await launchBrowser();
 
 // Arrange: a scripted conversation played out as live turns, plus a section.

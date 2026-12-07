@@ -1381,6 +1381,11 @@ path, and canary route rather than as a user-facing release baseline.
   check the installation owner, and read back an existing Goal after updating.
   [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.0/docs/product/releases/v2.4.0.md#upgrade).
 
+- `v2.4.1` release at commit
+  `30ac30eff01f4df3fece1d401eb661de4f1f4f7b` (2026-11-25):
+  patch release inheriting the `v2.4.0` series evaluation baseline
+  ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1822,15 +1827,19 @@ Evaluation Ledger under
 (`loopx/control_plane/testing/release_evaluation_gate.py`):
 
 - **`horizon.{json,md}`**: freezes the active `rubric_v1` 8-domain (`D1..D8`,
-  weights `16/16/15/14/10/12/10/7%`, effective from `v2.5.0`) / 41-battleline
+  weights `16/16/15/14/10/12/10/7%`, uniform across `v0.1.3` onward) / 41-battleline
   rubric (`31` `2.x_core` + `10` `3.x/4.x_horizon` after promoting `2.5` semantic
   compaction into `2.x_core`), `4×25` dimension anti-bloat caps (`B <= 16` when
   `dual_stack_or_ci_over_budget`, `C <= 15` without `paired_public_evidence`,
   `C <= 12` when `kv_cache_or_control_tax_regression`, `D <= 12` when
-  `default_off`), archived `rubric_v0` parity for `<= v2.4.x`, `open_protocol_core`
+  `default_off`), archived `rubric_v0` provenance parity, `open_protocol_core`
   public-repo criteria, and Major `(a)` exit gates.
-- **`history/`**: maintains an unbroken, version-ordered record across every
-  released `a.b` series (`v0.1.3` onward). Releases prior to `v2.3.0` carry
+- **`history/`**: maintains an unbroken, version-ordered `rubric_v1` record across
+  every released `a.b` series (`v0.1.3` onward) while retaining lossless
+  `archived_assessments.rubric_v0` snapshots verified against
+  `archive/rubrics/rubric_v0.json` (`retained_through_series: "2.4.0"` requires
+  `archived_assessments.rubric_v0` on migrated `<= v2.4.x` records while leaving
+  later native `rubric_v1` releases exempt). Releases prior to `v2.3.0` carry
   `evaluation_mode: retrospective_git_audit`; releases from `v2.3.0` onward
   require `evaluation_mode: release_gate_qualified`. Old releases stay in
   `history/` (tagged `eol` or `superseded`) and are never isolated into
@@ -1844,11 +1853,12 @@ Evaluation Ledger under
 When running `loopx canary release-qualification` with `--evaluations-dir
 docs/product/releases/evaluations --prior-stable-version <prior>` (plus optional
 `--evaluation-json` and `--verify-git-tags`), the gate first verifies parity
-between `horizon.json` and `archive/rubrics/*.json`, resolves the single
-authorized rubric for the evaluated `major.minor` series (`rubric_v0` for
-`<= v2.4.x`, `rubric_v1` from `v2.5.0` onward — rejecting both stale rubrics on
-`>= v2.5.0` and premature `rubric_v1` declarations on `< v2.5.0`), and applies a
-three-tier SemVer policy:
+between `horizon.json` and `archive/rubrics/*.json` (and any embedded
+`archived_assessments` on historical snapshots), resolves the single
+authorized rubric for the evaluated `major.minor` series (`rubric_v1` across
+`v0.1.3` onward — rejecting both stale `rubric_v0` primary declarations and any
+premature future rubric declarations prior to their `effective_from_series`),
+and applies a three-tier SemVer policy:
 
 1. **Major `(a)` promotion (`a' > a`)**: requires a `release_gate_qualified`
    `full_41_battlelines` artifact matching candidate `git_commit` / `git_tree`

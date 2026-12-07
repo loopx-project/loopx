@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 
 // Real registration, native projection and HTTP readback. Independent expected
 // values protect role identity: a highlighted best is never invented retention.
@@ -36,7 +37,7 @@ export const researchNativeReadingScenario = {
     const root = await mkdtemp(resolve(tmpdir(), "loopx-native-reading-"));
     let owner, page;
     try {
-      const fixture = JSON.parse(await readFile(resolve(repoRoot, "apps/presentation/dashboard/src/data/fixtures/research-native-readback.json"), "utf8"));
+      const fixture = JSON.parse(await readFile(legacyDashboardPath(repoRoot, "src/data/fixtures/research-native-readback.json"), "utf8"));
       const original = fixture.analyses[0];
       fixture.events = [];
       fixture.analyses = cases.map(c => {

@@ -41,3 +41,22 @@ test("the existing 200-code-point title limit counts Unicode code points, not UT
     assert.throws(() => planReportReview({...input, title: unit.repeat(201)}), /title exceeds/);
   }
 });
+
+test("catalog search includes unseen editions and both Agents without interpreting prose", () => {
+  const rows = Array.from({length: 85}, (_, index) => ({...planReportReview(input),
+    todo_id: `review-${index}`, goal_id: "research", status: "open", text: `Weekly edition ${index}`,
+    created_by: "author", bound_agent: index === 84 ? "Reviewer-🧪" : "peer",
+    updated_at: String(1000 - index)}));
+  rows[82].text = "预算 Café [v2].*";
+  const project = (query: unknown, todos: unknown[] = rows) => projectReportReviews({goal_id: "research", todos, query});
+  assert.deepEqual(project("  ").items, projectReportReviews({goal_id: "research", todos: rows}).items);
+  for (const query of ["预算", "CAFE\u0301", "[v2].*", "Ｃａｆé"])
+    assert.deepEqual((project(query).items as {todo_id: string}[]).map(row => row.todo_id), ["review-82"]);
+  assert.equal((project("AUTHOR").items as unknown[]).length, 85);
+  assert.deepEqual((project("reviewer-🧪").items as {todo_id: string}[]).map(row => row.todo_id), ["review-84"]);
+  assert.deepEqual(project("never-present").items, []);
+  for (const query of [42, "🧪".repeat(201)]) assert.throws(() => project(query), /200 characters/);
+  assert.deepEqual(project("🧪".repeat(200)).items, []);
+  assert.throws(() => project("never-present", [...rows, {...rows[0], goal_id: "foreign"}]), /Foreign/);
+  assert.throws(() => project("never-present", [...rows, null]), /Invalid Todo/);
+});

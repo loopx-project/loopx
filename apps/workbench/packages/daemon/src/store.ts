@@ -27,8 +27,23 @@ const OUTPUT_TAIL_CHARS = 32 * 1024;
 
 export type TitleBy = 'default' | 'user' | 'auto';
 
+/** Only the in-process Lark receiver can attach this identity to a turn. */
+export const subscribedSignal = Symbol('subscribed Lark signal');
+export interface WorkerSignal { key: string; matterId: string; threadId: string; turnId: string; scope: string }
+export interface WorkerReceipt extends WorkerSignal {
+  state: 'queued' | 'started' | 'withdrawn' | 'unconfirmed';
+  completed: boolean;
+  interrupted?: boolean;
+}
+
 export interface SignalDisposition {
-  outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn';
+  outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn';
+  workerScope?: string;
+  /** Original routing targets while intake is pending; provenance links may still be added later. */
+  routingMatterIds?: string[];
+  /** Targets already reported to the Router while another target is still queued. */
+  routerMatterIds?: string[];
+  workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
   reason?: string;
   threadId?: string;
   threadIds?: string[];
@@ -41,7 +56,28 @@ export interface SignalRecord {
   key: string; at: string; payload: unknown; disposition: SignalDisposition; updatedAt: string;
   material?: SignalMaterial;
 }
+export function needsRouterReview(disposition: SignalDisposition): boolean {
+  return disposition.outcome === 'unconfirmed' && (Boolean(disposition.reason && disposition.reason !== 'legacy-seen')
+    || !disposition.workerStates?.some(worker => worker.state === 'unconfirmed'));
+}
 type SignalRow = { key: string; at: string; payload: string; disposition: string; updated_at: string; material?: string | null };
+type SignalQuery = { matterId?: string; pending?: boolean; unconfirmed?: boolean; hasWorkerDeliveries?: boolean;
+  after?: { at: string; key: string }; limit?: number; materialScope?: string };
+type MatterSignalCursor = { matterId: string; priority: number; at: string; key: string };
+const routerReviewFilter = `json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND (
+  COALESCE(NULLIF(json_extract(s.disposition, '$.reason'), ''), 'legacy-seen') != 'legacy-seen'
+  OR NOT EXISTS (SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.state') = 'unconfirmed'))`;
+
+function matterSignalCursor(value: string, matterId: string): MatterSignalCursor {
+  if (value.length <= 8192 && /^[\w-]+$/.test(value)) {
+    try {
+      const cursor = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+      if (cursor?.matterId === matterId && (cursor.priority === 0 || cursor.priority === 1)
+          && typeof cursor.at === 'string' && typeof cursor.key === 'string' && cursor.key) return cursor;
+    } catch { /* Malformed cursors use the same client error as an incorrect scope. */ }
+  }
+  throw new HttpError(400, 'invalid matter signal cursor');
+}
 const toSignal = (row: SignalRow): SignalRecord => ({ key: row.key, at: row.at, payload: JSON.parse(row.payload), disposition: JSON.parse(row.disposition), updatedAt: row.updated_at,
   ...(row.material ? { material: JSON.parse(row.material) as SignalMaterial } : {}) });
 
@@ -132,6 +168,11 @@ export interface ScheduleRecord {
   timezone: string | null;
   /** When true: if runs were missed while the daemon was down, fire once on restart. */
   catchUp: boolean;
+  /** No turn may start at or after this instant. Null or absent means no deadline. */
+  endAt?: string | null;
+  maxRuns?: number | null;
+  /** Server-owned count of committed turn starts, independent of retained run history. */
+  runCount?: number;
   /** When a scheduled fire last went out, for de-duplicating ticks in one minute. */
   lastFiredAt: string | null;
   createdAt: string;
@@ -277,6 +318,9 @@ interface ScheduleRow {
   enabled: number;
   timezone: string | null;
   catch_up: number;
+  end_at: string | null;
+  max_runs: number | null;
+  run_count: number;
   last_fired_at: string | null;
   created_at: string;
   updated_at: string;
@@ -308,6 +352,9 @@ const toSchedule = (r: ScheduleRow): ScheduleRecord => ({
   enabled: r.enabled === 1,
   timezone: r.timezone ?? null,
   catchUp: r.catch_up === 1,
+  endAt: r.end_at ?? null,
+  maxRuns: r.max_runs ?? null,
+  runCount: r.run_count ?? 0,
   lastFiredAt: r.last_fired_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -480,6 +527,7 @@ export class Store {
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
   readonly routerSignals: RouterSignalReceipts;
+  private workerReceiptsDb?: DatabaseSync;
   readonly telemetry: Telemetry;
   readonly activity: Activity;
   readonly history: HistoryStore;
@@ -488,7 +536,7 @@ export class Store {
   /** The event that records an edit and hides what came before it in the current conversation. */
   readonly messageEdits: MessageEdits;
 
-  constructor(dataDir: string) {
+  constructor(private readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'hub.db'));
     this.db.exec('PRAGMA journal_mode = WAL;');
@@ -674,7 +722,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS todo_proposals (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS wishes (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo_summaries (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, days INTEGER NOT NULL, started_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS todo_summary_parents (day TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE);
     `);
+    const summaryColumns = new Set((this.db.prepare('PRAGMA table_info(todo_summaries)').all() as Array<{ name: string }>).map(c => c.name));
+    if (!summaryColumns.has('parent_day')) this.db.exec('ALTER TABLE todo_summaries ADD COLUMN parent_day TEXT');
+    if (!summaryColumns.has('parent_heading')) this.db.exec('ALTER TABLE todo_summaries ADD COLUMN parent_heading TEXT');
     if (!todoColumns.has('has_note')) this.transaction(() => {
       const update = this.db.prepare('UPDATE todos SET has_note = ? WHERE id = ?');
       for (const row of this.db.prepare('SELECT todo_id, text FROM todo_notes').iterate()) {
@@ -699,6 +751,11 @@ export class Store {
     if (!schedCols.some((c) => c.name === 'catch_up')) {
       this.db.exec('ALTER TABLE schedules ADD COLUMN catch_up INTEGER NOT NULL DEFAULT 0');
     }
+    this.transaction(() => {
+      if (!schedCols.some(c => c.name === 'end_at')) this.db.exec('ALTER TABLE schedules ADD COLUMN end_at TEXT');
+      if (!schedCols.some(c => c.name === 'max_runs')) this.db.exec('ALTER TABLE schedules ADD COLUMN max_runs INTEGER');
+      if (!schedCols.some(c => c.name === 'run_count')) this.db.exec('ALTER TABLE schedules ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0');
+    });
     this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
     // it streamed, a few characters an event, so nothing can be found in the log itself.
@@ -1041,6 +1098,7 @@ export class Store {
   }
 
   close(): void {
+    this.workerReceiptsDb?.close();
     this.history.close();
     this.db.close();
   }
@@ -1305,7 +1363,11 @@ export class Store {
   isRouterThread(threadId: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
       AND json_extract(data, '$.hiddenPrompt') = 1
-      AND instr(json_extract(data, '$.text'), ?) > 0 LIMIT 1`).get(threadId, '\n\n<loochat-personal-router>\n');
+      AND (instr(json_extract(data, '$.text'), ?) > 0 OR instr(json_extract(data, '$.text'), ?) > 0) LIMIT 1`).get(
+      threadId,
+      '\n\n<loopx-context kind="personal-router">\n',
+      '\n\n<loochat-personal-router>\n',
+    );
   }
 
   isReviewThread(threadId: string): boolean {
@@ -1341,20 +1403,54 @@ export class Store {
   }
 
   unconfirmedSignalCount(): number {
-    const row = this.db.prepare("SELECT count(*) AS count FROM signals WHERE json_extract(disposition, '$.outcome') = 'unconfirmed'").get();
+    const row = this.db.prepare(`SELECT count(*) AS count FROM signals s WHERE ${routerReviewFilter}`).get();
     return Number(row!.count);
   }
 
-  listSignals(options: { matterId?: string; pending?: boolean; unconfirmed?: boolean; after?: { at: string; key: string }; limit?: number; materialScope?: string } = {}): SignalRecord[] {
-    const after = options.unconfirmed ? options.after : undefined;
-    return (this.db.prepare(`SELECT s.*, m.material FROM signals s LEFT JOIN signal_materials m
-      ON m.signal_key = s.key AND m.scope = ? WHERE
-      (? IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = ?))
-      AND (? = 0 OR json_extract(s.disposition, '$.pending') = 1)
-      ${options.unconfirmed ? "AND json_extract(s.disposition, '$.outcome') = 'unconfirmed'" : ''}
-      ${after ? 'AND (s.at, s.key) > (?, ?)' : ''}
-      ORDER BY s.at ${options.unconfirmed ? 'ASC' : 'DESC'}, s.key LIMIT ?`).all(options.materialScope ?? null, options.matterId ?? null, options.matterId ?? null,
-        options.pending ? 1 : 0, ...(after ? [after.at, after.key] : []), Math.max(1, Math.min(options.limit ?? 100, 1000))) as SignalRow[]).map(toSignal);
+  unconfirmedWorkerCounts(): Map<string, number> {
+    const rows = this.db.prepare(`SELECT json_extract(w.value, '$.matterId') AS matterId, COUNT(DISTINCT s.key) AS count
+      FROM signals s, json_each(s.disposition, '$.workerStates') w
+      WHERE json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND json_extract(w.value, '$.state') = 'unconfirmed'
+      GROUP BY matterId`).all() as Array<{ matterId: string; count: number }>;
+    return new Map(rows.map(row => [row.matterId, row.count]));
+  }
+
+  listSignals(options: SignalQuery = {}): SignalRecord[] {
+    return this.signalRows(options).map(toSignal);
+  }
+
+  matterSignalPage(matterId: string, materialScope: string | undefined, cursor: string | null) {
+    const pageSize = 50;
+    const after = cursor === null ? undefined : matterSignalCursor(cursor, matterId);
+    const rows = this.signalRows({ matterId, materialScope, limit: pageSize + 1 }, after);
+    const page = rows.slice(0, pageSize);
+    const last = page.at(-1);
+    const nextCursor = rows.length > pageSize && last ? Buffer.from(JSON.stringify({
+      matterId, priority: last.priority, at: last.at, key: last.key,
+    })).toString('base64url') : null;
+    return { signals: page.map(toSignal), nextCursor };
+  }
+
+  private signalRows(options: SignalQuery, after?: MatterSignalCursor) {
+    const reviewAfter = options.unconfirmed ? options.after : undefined;
+    const prioritizeWorker = Boolean(options.matterId && !options.unconfirmed);
+    const priority = prioritizeWorker ? `CASE WHEN json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
+      SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.matterId') = $matter
+      AND json_extract(w.value, '$.state') = 'unconfirmed') THEN 1 ELSE 0 END` : '0';
+    return this.db.prepare(`WITH matching AS (
+      SELECT s.*, ${priority} AS priority FROM signals s
+      WHERE ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
+        AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
+        AND ($deliveries = 0 OR json_array_length(json_extract(s.disposition, '$.deliveries')) > 0)
+        ${options.unconfirmed ? 'AND ' + routerReviewFilter : ''}
+      ) SELECT s.*, m.material FROM matching s LEFT JOIN signal_materials m ON m.signal_key = s.key AND m.scope = $scope
+      ${after ? 'WHERE s.priority < $priority OR (s.priority = $priority AND (s.at < $at OR (s.at = $at AND s.key > $key)))' : reviewAfter ? 'WHERE (s.at, s.key) > ($at, $key)' : ''}
+      ORDER BY ${prioritizeWorker ? 's.priority DESC,' : ''} s.at ${options.unconfirmed ? 'ASC' : 'DESC'}, s.key LIMIT $limit`).all({
+        $scope: options.materialScope ?? null, $matter: options.matterId ?? null, $pending: options.pending ? 1 : 0,
+        $deliveries: options.hasWorkerDeliveries ? 1 : 0,
+        ...(after ? { $priority: after.priority, $at: after.at, $key: after.key } : reviewAfter ? { $at: reviewAfter.at, $key: reviewAfter.key } : {}),
+        $limit: Math.max(1, Math.min(options.limit ?? 100, 1000)),
+      }) as Array<SignalRow & { priority: number }>;
   }
 
   /** Explicit meeting identity, not a title, document token, meeting number or delivery ID. */
@@ -1386,6 +1482,56 @@ export class Store {
         this.updateSignalDisposition(row.key, { ...row.disposition, matterIds: [...new Set([...(row.disposition.matterIds ?? []), matterId])] });
       }
     });
+  }
+
+  /** A restored hub.db can lose both the sender's ACK and turn history while a native effect survives. */
+  private workerReceipts(): DatabaseSync {
+    if (!this.workerReceiptsDb) {
+      const db = new DatabaseSync(join(this.dataDir, 'lark-worker-receipts.db'));
+      db.exec(`CREATE TABLE IF NOT EXISTS receipts (
+        signal_key TEXT NOT NULL, matter_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL, scope TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (signal_key, matter_id)
+      )`);
+      this.workerReceiptsDb = db;
+    }
+    return this.workerReceiptsDb;
+  }
+
+  signalWorkerReceipts(key: string): WorkerReceipt[] {
+    const rows = this.workerReceipts().prepare(`SELECT signal_key AS key, matter_id AS matterId, thread_id AS threadId,
+      turn_id AS turnId, scope, state FROM receipts WHERE signal_key = ?`).all(key) as unknown as Omit<WorkerReceipt, 'completed'>[];
+    const finished = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.started', 'turn.done')
+      AND (type = 'turn.started' OR json_extract(data, '$.stopReason') = 'end_turn')
+      GROUP BY turn_id HAVING count(DISTINCT type) = 2`);
+    const threadStmt = this.db.prepare('SELECT status FROM threads WHERE id = ?');
+    const endedBadly = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND turn_id = ?
+      AND (type = 'turn.error' OR (type = 'turn.done' AND COALESCE(json_extract(data, '$.stopReason'), '') != 'end_turn')) LIMIT 1`);
+    return rows.map(row => {
+      const completed = row.state === 'started' && Boolean(finished.get(row.threadId, row.turnId));
+      const thread = row.state === 'started' && !completed
+        ? threadStmt.get(row.threadId) as { status: string } | undefined
+        : undefined;
+      const interrupted = row.state === 'started' && !completed && (
+        Boolean(endedBadly.get(row.threadId, row.turnId))
+        || !thread || thread.status !== 'running'
+        || this.openTurn(row.threadId) !== row.turnId
+      );
+      return { ...row, completed, interrupted };
+    });
+  }
+
+  /** Commit the bound attempt before the native call. A failed local turn commit leaves it for reconciliation. */
+  acceptWorkerSignal(signal: WorkerSignal, state: 'queued' | 'started'): void {
+    const accepted = this.workerReceipts().prepare(`INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(signal_key, matter_id) DO UPDATE SET state = excluded.state
+      WHERE state = 'queued' AND scope = excluded.scope AND thread_id = excluded.thread_id AND turn_id = excluded.turn_id`)
+      .run(signal.key, signal.matterId, signal.threadId, signal.turnId, signal.scope, state);
+    if (!accepted.changes) throw new HttpError(409, 'signal delivery already claimed');
+  }
+
+  stopQueuedWorkerSignal(signal: WorkerSignal, state: 'withdrawn' | 'unconfirmed'): void {
+    this.workerReceipts().prepare("UPDATE receipts SET state = ? WHERE signal_key = ? AND matter_id = ? AND turn_id = ? AND state = 'queued'")
+      .run(state, signal.key, signal.matterId, signal.turnId);
   }
 
   getSignalMaterial(key: string, scope: string, reference: string): SignalMaterialRead | null {
@@ -1545,8 +1691,21 @@ export class Store {
   // ---------- Recent-work summaries ----------
 
   /** The plan page's "summarize recent days" runs: their threads are summaries, not work. */
-  saveSummaryRun(id: string, threadId: string, days: number): void {
-    this.db.prepare('INSERT INTO todo_summaries (id, thread_id, days, started_at) VALUES (?, ?, ?, ?)').run(id, threadId, days, new Date().toISOString());
+  saveSummaryRun(id: string, threadId: string, days: number, parent?: { day: string; heading: string }): void {
+    this.db.prepare('INSERT INTO todo_summaries (id, thread_id, days, started_at, parent_day, parent_heading) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, threadId, days, new Date().toISOString(), parent?.day ?? null, parent?.heading ?? null);
+  }
+  summaryRunParent(threadId: string): { day: string; heading: string } | null {
+    const row = this.db.prepare('SELECT parent_day, parent_heading FROM todo_summaries WHERE thread_id = ?')
+      .get(threadId) as { parent_day: string | null; parent_heading: string | null } | undefined;
+    return row?.parent_day && row.parent_heading ? { day: row.parent_day, heading: row.parent_heading } : null;
+  }
+  summaryParent(day: string): TodoRecord | null {
+    const row = this.db.prepare('SELECT todo_id FROM todo_summary_parents WHERE day = ?').get(day) as { todo_id: string } | undefined;
+    return row ? this.getTodo(row.todo_id) : null;
+  }
+  bindSummaryParent(day: string, todoId: string): void {
+    this.db.prepare('INSERT INTO todo_summary_parents (day, todo_id) VALUES (?, ?)').run(day, todoId);
   }
   latestSummaryRun(): { threadId: string; days: number; startedAt: string } | null {
     const row = this.db.prepare('SELECT thread_id, days, started_at FROM todo_summaries ORDER BY started_at DESC, rowid DESC LIMIT 1').get() as { thread_id: string; days: number; started_at: string } | undefined;
@@ -1554,6 +1713,9 @@ export class Store {
   }
   summaryThreadIds(): Set<string> {
     return new Set((this.db.prepare('SELECT thread_id FROM todo_summaries').all() as Array<{ thread_id: string }>).map(r => r.thread_id));
+  }
+  legacySummaryThreadIds(): Set<string> {
+    return new Set((this.db.prepare('SELECT thread_id FROM todo_summaries WHERE parent_day IS NULL').all() as Array<{ thread_id: string }>).map(r => r.thread_id));
   }
   /** Threads that ran a scheduled turn which ended quietly: nothing in them for a summary. */
   quietRunThreadIds(): Set<string> {
@@ -1955,9 +2117,9 @@ export class Store {
   createSchedule(s: ScheduleRecord): ScheduleRecord {
     this.db
       .prepare(
-        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt);
+      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0);
     return this.getSchedule(s.id)!;
   }
 
@@ -1966,8 +2128,8 @@ export class Store {
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
     this.db
-      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ? WHERE id = ?')
-      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, id);
+      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ? WHERE id = ?')
+      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, id);
     return this.getSchedule(id);
   }
 

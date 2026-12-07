@@ -50,9 +50,9 @@ test('agy models group effort variants into an effort slider and refresh in an o
         const last = page.getByRole('menuitemradio', { name: 'Claude sonnet 5.5', exact: true });
         await last.scrollIntoViewIfNeeded();
         assert.ok(await last.isVisible());
-        if (process.env.LOOCHAT_E2E_SHOTS_DIR) {
-          mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-          await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `agy-models-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
+        if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {
+          mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+          await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `agy-models-${mobile ? 'phone' : 'desktop'}-${colorScheme}.png`), animations: 'disabled' });
         }
         // A refresh from another client updates this already-open picker through the shared stream.
         catalog([...complete, model('gemini-later', 'Newly available model')]);
