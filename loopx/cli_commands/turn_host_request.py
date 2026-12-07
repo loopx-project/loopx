@@ -289,12 +289,28 @@ def build_codex_cli_host_runner(
             )
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
-        callbacks = {
+        optional_options = {
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,
         }
-        if any(callback is not None for callback in callbacks.values()):
+        strategy = request.get("context_strategy_contract") or {}
+        handoff = strategy.get("handoff_receipt") or {}
+        if handoff.get("adopted_operator") == "EpochReset":
+            from ..capabilities.context_strategy import read_context_strategy_state
+            from ..control_plane.turn_driver.driver import turn_host_lineage
+
+            lineage = turn_host_lineage(request)
+            session = request.get("session") or {}
+            policy = session.get("context_policy") or {}
+            if policy.get("mode") == "fresh":
+                state = read_context_strategy_state(
+                    runtime_root, **lineage, session_scope=str(policy.get("binding_scope") or "todo"),
+                )
+                backup = state.get("prior_session_binding_backup") or {}
+                if backup and backup.get("candidate_turn_key") == request.get("turn_key"):
+                    optional_options["epoch_binding_backup"] = backup
+        if any(option is not None for option in optional_options.values()):
             import inspect
 
             try:
@@ -303,9 +319,9 @@ def build_codex_cli_host_runner(
             except (TypeError, ValueError):
                 parameters = {"finalize_request": None}
                 accepts_keywords = False
-            for name, callback in callbacks.items():
-                if callback is not None and (name in parameters or accepts_keywords):
-                    options[name] = callback
+            for name, option in optional_options.items():
+                if option is not None and (name in parameters or accepts_keywords):
+                    options[name] = option
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
     return run_built_in_host if operation_tools else LaunchFinalizingHostRunner(run_built_in_host)
