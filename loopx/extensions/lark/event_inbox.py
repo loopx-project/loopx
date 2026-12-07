@@ -1174,7 +1174,9 @@ def read_captured_material_review_event(
         return "unavailable", None
 
 
-def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, Any]:
+def read_material_review(
+    config: Mapping[str, Any], message: str, *, reviewed_event: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
@@ -1192,6 +1194,8 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
         return {**result, "ok": False, "status": "readback_unavailable"}
+    if reviewed_event is not None and event != reviewed_event:
+        return {**result, "ok": False, "status": "source_changed"}
     try:
         # The writer saves the decision before the ACK. Read the ACK first to avoid
         # treating a concurrent successful settlement as an ACK without a receipt.
@@ -1230,7 +1234,7 @@ def read_material_review(config: Mapping[str, Any], message: str) -> dict[str, A
                     or not isinstance(effect_ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{24}", effect_ref)):
                 raise ValueError("invalid disposition reference")
             effect = ExternalEffectKind(receipt.get("effect_kind"))
-            return {**result, "status": "committed", "receipt": {
+            return {**result, "status": "committed", "acknowledged": processed, "receipt": {
                 "event_ref": event_ref, "effect_ref": effect_ref, "effect_kind": effect.value,
             }}
         addressed = _event_attention_kind(

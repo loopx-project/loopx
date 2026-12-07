@@ -154,6 +154,13 @@ def inspect_routed_lark_event_inbox(
     }
 
 
+def _material_page_ref(project: str | Path, config_path: str | Path, page: Mapping[str, Any]) -> str:
+    config = (Path(project).expanduser() / Path(config_path).expanduser()).resolve()
+    scope = [str(config), page["items"], page.get("reply_guidance")]
+    encoded = json.dumps(scope, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 def material_review_page(
     *, project: str | Path, config_path: str | Path, limit: int, expected: str | None = None,
 ) -> dict[str, Any]:
@@ -163,13 +170,50 @@ def material_review_page(
     page = inspect_routed_lark_event_inbox(
         project=project, config_path=config_path, limit=limit, material_only=True,
     )
-    config = (Path(project).expanduser() / Path(config_path).expanduser()).resolve()
-    scope = [str(config), page["items"], page.get("reply_guidance")]
-    encoded = json.dumps(scope, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
-    ref = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    ref = _material_page_ref(project, config_path, page)
     if expected is not None and ref != expected:
         raise ValueError("material review page changed; read a fresh quota decision")
     return {**page, "material_review_page_ref": ref}
+
+
+def verify_material_review_page(
+    *, project: str | Path, config_path: str | Path, page: object, expected: str,
+) -> dict[str, Any]:
+    """Check dispositions against the original private drain, even after it leaves the queue."""
+    if not isinstance(page, dict) or not isinstance(page.get("items"), list) or not 1 <= len(page["items"]) <= 100:
+        raise ValueError("expected a nonempty original material page")
+    if page.get("material_review_page_ref") != expected or _material_page_ref(project, config_path, page) != expected:
+        raise ValueError("original material page does not match the expected reference")
+
+    routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
+    if routed:
+        _, routes = _collector_routes(project=project, config_path=config_path)
+        configs = {r["route_key"]: r["inbox"] for r in routes}
+    else:
+        configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
+
+    settled = 0
+    for item in page["items"]:
+        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
+            raise ValueError("invalid event in the original material page")
+        route = item.get("route_key") if routed else None
+        if routed and not isinstance(route, str):
+            raise ValueError("invalid route in the original material page")
+        config = configs.get(route)
+        if config is None or not config["enabled"]:
+            continue
+        event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
+        observation = read_material_review(config, item["message_id"], reviewed_event=event)
+        if observation.get("status") == "committed" and observation.get("acknowledged") is True:
+            settled += 1
+    return {
+        "ok": settled == len(page["items"]),
+        "schema_version": "lark_material_review_page_verification_v0",
+        "material_review_page_ref": expected,
+        "item_count": len(page["items"]),
+        "settled_count": settled,
+        "write_performed": False,
+    }
 
 
 def project_routed_lark_event_inbox_urgency(

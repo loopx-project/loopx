@@ -257,6 +257,21 @@ events observed by the guard. A changed page requires a fresh decision. Reading
 a matching page leaves every event pending until its individual disposition is
 recorded. Ordinary inbox drains continue to include addressed messages.
 
+To verify the original batch after review, keep its JSON drain in private
+storage. Pass the reference from the original quota decision and pipe that
+saved drain into the read-only verifier.
+
+```sh
+loopx --format json lark-inbox material-verify --goal-id "$goal" --agent-id "$agent" \
+  --expect-material-page "$page_ref" < "$private_drain"
+```
+
+A zero exit status means each original event still matches its capture and
+has both a committed disposition and an inbox acknowledgment. The result
+contains counts and the page reference. Later arrivals stay in their own
+batch. The verifier observes existing records and grants no Turn authority.
+
+
 Optional source-thread replies are a separate, default-off boundary. Bind an
 explicit non-default bot profile to the same local-private chat. An
 `addressed_only` inbox may reply to the exact captured source message, but it

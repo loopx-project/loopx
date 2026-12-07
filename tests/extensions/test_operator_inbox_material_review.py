@@ -602,7 +602,8 @@ def test_read_material_disposition_tracks_event_and_never_acknowledges(tmp_path:
     }
     processed = (inbox / "processed.json").read_bytes()
     (inbox / "processed.json").unlink()
-    assert lookup("om_material_text") == observed
+    assert observed["acknowledged"] is True
+    assert lookup("om_material_text") == {**observed, "acknowledged": False}
     (inbox / "processed.json").write_bytes(processed)
     for key, bad in (("event_ref", "wrong"), ("effect_ref", "raw effect id"), ("effect_kind", "unknown"), ("status", "proposed")):
         receipt_path.write_text(json.dumps({**ledger, "receipts": {"om_material_text": {**row, key: bad}}}))
@@ -666,7 +667,7 @@ def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
 
     # Restore original ledger: committed receipt summary is read back intact.
     receipt_path.write_bytes(receipt_bytes)
-    assert lookup("om_material_text") == committed
+    assert lookup("om_material_text") == {**committed, "acknowledged": True}
 
     # Dangling ACK file also fails closed instead of ignoring processed state.
     processed_path.unlink()
@@ -678,7 +679,7 @@ def test_read_material_disposition_fails_closed_on_unreadable_ack_or_ledger(
     # Restoring ACK brings back committed summary.
     processed_path.unlink()
     processed_path.write_bytes(processed_bytes)
-    assert lookup("om_material_text") == committed
+    assert lookup("om_material_text") == {**committed, "acknowledged": True}
 
 
 def test_read_material_disposition_keeps_not_material_review_after_ordinary_ack(
@@ -842,3 +843,44 @@ def test_promotion_cannot_borrow_another_messages_or_bots_mention(
     ) is promoted
     urgency = project_lark_event_inbox_urgency(**args)
     assert urgency["material_review_count"] == 1 and not urgency["reply_due"]
+
+
+def test_verify_original_material_page_requires_matching_captures_receipts_and_acks(tmp_path: Path) -> None:
+    from loopx.extensions.lark.routed_inbox import material_review_page, verify_material_review_page
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    scope = {"project": tmp_path, "config_path": config}
+    page = material_review_page(**scope, limit=2)
+    reference = page["material_review_page_ref"]
+    inbox = tmp_path / json.loads(config.read_text())["inbox_dir"]
+
+    def verify(snapshot=page):
+        before = {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        result = verify_material_review_page(**scope, page=snapshot, expected=reference)
+        assert before == {p: p.read_bytes() for p in inbox.rglob("*") if p.is_file()}
+        assert "items" not in result
+        return result
+
+    assert not verify()["ok"]
+    for number, item in enumerate(page["items"], 1):
+        assert settle_lark_event_inbox_material_review(
+            **scope, message_id=item["message_id"], no_follow_up_reason="Reviewed.", execute=True
+        )["ok"]
+        result = verify()
+        assert result["settled_count"] == number
+        assert result["ok"] == (number == len(page["items"]))
+    assert verify() == result
+    assert material_review_page(**scope, limit=2)["items"] == []
+    with pytest.raises(ValueError, match="original material page"):
+        verify({**page, "items": page["items"][:1]})
+    ack_path = inbox / "processed.json"
+    acks = ack_path.read_bytes()
+    ack_path.unlink()
+    assert verify()["settled_count"] == 0
+    ack_path.write_bytes(acks)
+    item_path = inbox / (page["items"][0]["message_id"] + ".json")
+    captured = json.loads(item_path.read_text())
+    item_path.write_text(json.dumps({**captured, "content": "Edited after review."}))
+    assert verify()["settled_count"] == 1
+    assert not verify()["ok"]
