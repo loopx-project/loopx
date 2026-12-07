@@ -211,37 +211,79 @@ def host_context_projection(request: Mapping[str, object]) -> dict[str, object]:
     """Extract capability host context fields, instructions, and result schema."""
 
     raw_fields = request.get("capability_context_fields")
-    fields: Iterable[object] = (
-        raw_fields
-        if isinstance(raw_fields, Iterable)
-        and not isinstance(raw_fields, (str, bytes, Mapping))
-        else ()
-    )
+    if isinstance(raw_fields, (set, frozenset)):
+        fields: Iterable[object] = sorted(
+            (item for item in raw_fields if isinstance(item, str)),
+        )
+    elif isinstance(raw_fields, Iterable) and not isinstance(raw_fields, (str, bytes, Mapping)):
+        fields = raw_fields
+    else:
+        fields = ()
     projection: dict[str, object] = {
         key: request[key] for key in fields if isinstance(key, str) and key in request
     }
     raw_instructions = request.get("capability_instructions")
     raw_result_fields = request.get("capability_result_fields")
     if projection or raw_instructions or raw_result_fields:
-        instructions_list = (
-            list(raw_instructions)
-            if isinstance(raw_instructions, Iterable)
-            and not isinstance(raw_instructions, (str, bytes, Mapping))
-            else []
-        )
+        if isinstance(raw_instructions, (set, frozenset)):
+            instructions_list = sorted(
+                raw_instructions,
+                key=lambda item: (str(item), type(item).__name__),
+            )
+        elif isinstance(raw_instructions, Iterable) and not isinstance(
+            raw_instructions, (str, bytes, Mapping)
+        ):
+            instructions_list = list(raw_instructions)
+        else:
+            instructions_list = []
         projection["capability_instructions"] = instructions_list
-        projection["capability_result_fields"] = (
-            dict(raw_result_fields)
-            if isinstance(raw_result_fields, Mapping)
-            else {}
-        )
+        projection["capability_result_fields"] = capability_result_fields(request)
     return projection
+
+
+# Only schema positions interpret "required" or "type" as unordered keywords.
+# Data in const, enum, defaults, examples and extension annotations is literal.
+_SUBSCHEMA_KEYWORDS = {
+    "additionalItems", "additionalProperties", "contains", "contentSchema", "else",
+    "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+}
+_SUBSCHEMA_COLLECTIONS = {
+    "$defs", "allOf", "anyOf", "definitions", "dependencies", "dependentSchemas",
+    "oneOf", "patternProperties", "prefixItems", "properties",
+}
+
+
+def _canonicalize_schema_value(value: object, *, position: str = "schema") -> object:
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, item in sorted(value.items(), key=lambda pair: (str(pair[0]), type(pair[0]).__name__)):
+            name = str(key)
+            if (
+                position == "schema" and name in {"required", "type"}
+                and isinstance(item, (list, tuple)) and all(isinstance(v, str) for v in item)
+            ):
+                result[name] = sorted(item)
+                continue
+            child = "data"
+            if position == "subschemas" or (position == "schema" and name in _SUBSCHEMA_KEYWORDS):
+                child = "schema"
+            elif position == "schema" and name in _SUBSCHEMA_COLLECTIONS:
+                child = "subschemas"
+            result[name] = _canonicalize_schema_value(item, position=child)
+        return result
+    if isinstance(value, (list, tuple, set, frozenset)):
+        child = "data" if position == "data" else "schema"
+        items = [_canonicalize_schema_value(item, position=child) for item in value]
+        if isinstance(value, (set, frozenset)):
+            items.sort(key=lambda item: (type(item).__name__, str(item)))
+        return items
+    return value
 
 
 def capability_result_fields(
     request: Mapping[str, object] | None,
 ) -> dict[str, object]:
-    """Return declared capability result fields from a host request packet."""
+    """Return declared capability result fields in deterministic key order."""
 
     value = (
         request.get("capability_result_fields")
@@ -250,4 +292,10 @@ def capability_result_fields(
     )
     if not isinstance(value, Mapping):
         return {}
-    return {str(key): item for key, item in value.items()}
+    return {
+        str(key): _canonicalize_schema_value(item)
+        for key, item in sorted(
+            value.items(),
+            key=lambda pair: (str(pair[0]), type(pair[0]).__name__),
+        )
+    }

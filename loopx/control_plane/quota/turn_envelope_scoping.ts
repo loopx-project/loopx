@@ -20,7 +20,7 @@
 import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
+import {GOAL_OUTCOMES_SCHEMA, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {canonicalHash, shellQuote} from "./turn_envelope_codec.ts";
@@ -342,6 +342,34 @@ function replaceInlineOutcomeRequirements(
       },
     },
   };
+}
+
+/** Relationship navigation applies only to the captured provider, revision and
+ * selected work. Callers keep their complete projection when it cannot apply. */
+export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
+    requirements: JsonObject | undefined): Set<string> | null {
+  const content = object(source.content);
+  const navigation = object(content.outcome_context);
+  const identityAgent = object(payload.agent_identity).agent_id;
+  const agentId = payload.agent_id ?? identityAgent;
+  const todoId = object(payload.selected_todo).todo_id;
+  const outcomes = requirements?.outcomes;
+  const suggested = navigation.suggested_outcome_ids;
+  const applicable = source.source === "goal_acceptance" && content.ok !== false
+    && content.status === "loaded" && content.decision_read_from_provider === true
+    && content.legacy_fallback_used === false && content.read_complete !== false
+    && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
+    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
+    && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
+    && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
+    && (payload.agent_id === undefined || identityAgent === undefined || payload.agent_id === identityAgent)
+    && typeof todoId === "string" && navigation.todo_id === todoId
+    && navigation.outcome_revision === requirements.revision
+    && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
+    && Array.isArray(outcomes) && Array.isArray(suggested)
+    && suggested.every(id => typeof id === "string"
+      && outcomes.filter(value => object(value).id === id).length === 1);
+  return applicable ? new Set(suggested as string[]) : null;
 }
 
 export function scopeTurnGoalAcceptance(

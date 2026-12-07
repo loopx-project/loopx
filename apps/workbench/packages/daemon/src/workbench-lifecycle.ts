@@ -2,6 +2,10 @@
 import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { listenPrivate } from './http.js';
+import { configuredOarSessionOwner } from './adapters/oar-core.js';
+
+// The CLI checks this export on the lifecycle module compiled with the running daemon.
+export { configuredOarSessionOwner };
 
 export async function serveLifecycle(socket: string, deps: {
   url: string; appDir: string; dataDir: string; coreUrl: string;
@@ -10,6 +14,7 @@ export async function serveLifecycle(socket: string, deps: {
   shutdown: () => Promise<void>;
 }): Promise<Server> {
   const instance = randomUUID();
+  const oarSessionOwner = configuredOarSessionOwner();
   let stopping = false;
   const server = createServer((req, res) => {
     const reply = (status: number, body: object) => {
@@ -24,6 +29,7 @@ export async function serveLifecycle(socket: string, deps: {
         return reply(200, { ok: true, service: 'loopx-workbench', instance_id: instance,
           state: stopping ? 'stopping' : 'running', pid: process.pid, parent_pid: process.ppid, url: deps.url,
           app_dir: deps.appDir, data_dir: deps.dataDir, running_threads: deps.running(),
+          oar_session_owner: oarSessionOwner,
           core: { url: new URL(deps.coreUrl).origin, reachable } });
       }
       if (req.headers['x-loopx-instance'] !== instance) return reply(409, { ok: false, error: 'Workbench instance changed; retry status.' });

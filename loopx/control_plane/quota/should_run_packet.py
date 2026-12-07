@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from typing import Any, cast
-import json
 from .effective_action import EffectiveAction
 from ..effect_runtime import effect_runtime_result
 from .effect_program import ReceiptBoundReplayPhase, reuse_cli_settlement_plans
@@ -39,40 +38,25 @@ from ..agents.agent_scope_frontier import (
     read_frontier_action,
 )
 from ..goals.goal_frontier import AUTONOMOUS_REPLAN_REQUIRED_MODE
-from ..goals.goal_vision_policy import DEFAULT_PLANNING_HORIZON_GOAL
+from ..goals.peer_coordination_digest_source import attach_turn_peer_coordination_digest
 from ..quota.decision_summary import (
     quota_decision_agent_id,
     refine_quota_recommended_action,
     resolve_quota_run_decision,
-)
-from ..quota.goal_boundary import (
-    quota_execution_profile_summary as _quota_execution_profile_summary,
 )
 from ..quota.heartbeat_recommendation import (
     build_action_selection_recovery_recommendation,
     build_heartbeat_recommendation,
     refine_heartbeat_recommendation,
 )
-from ..quota.policy_constants import (
-    AUTONOMOUS_CANDIDATE_CONTEXT_FIELDS,
-    MONITOR_DUE_ITEM_LIMIT,
-)
-from ..quota.recent_runs import (
-    recent_external_monitor_observation_unchanged as _recent_external_monitor_observation_unchanged,
-)
+from ..quota.policy_constants import MONITOR_DUE_ITEM_LIMIT
 from ..quota.selected_todo_projection import (
     selected_todo_projection as _selected_todo_projection,
 )
 from ..quota.execution_preparation import (
     apply_selected_todo_execution_preparation,
 )
-from ..quota.stall_repair import (
-    stall_repair_blocked_action_scope,
-    stall_repair_payload,
-)
-from ..quota.stall_repair import (
-    standing_decision_authority_payload_from_status_item as _standing_decision_authority_payload_from_status_item,
-)
+from ..quota.stall_repair import stall_repair_payload
 from ..quota.task_orchestration import (
     PEER_COORDINATION_BLOCKED_ACTION,
     apply_task_route_hint_override,
@@ -87,11 +71,6 @@ from ..scheduler.automation_liveness import build_automation_liveness
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
 )
-from ..scheduler.external_evidence_observation import (
-    build_external_evidence_observation_obligation,
-)
-from ..scheduler.arbitration import SchedulerArbitration
-from ..scheduler.scheduler_hint import build_scheduler_hint
 from ..scheduler.state import (
     load_app_automation_scheduler_state,
 )
@@ -115,10 +94,8 @@ from ..todos.user_gate import (
 from ..todos.write_hint import build_todo_write_hint
 from ..turn_driver.delivery_continuity import evaluate_delivery_route
 from ..work_items.action_portfolio import (
-    build_quota_planning_packet,
     qualify_action_selection_from_inventory,
 )
-from ..work_items.execution_obligation import build_execution_obligation
 from ..work_items.action_selection_contract import (
     action_selection_context,
     apply_action_selection_recovery_projection,
@@ -128,9 +105,6 @@ from ..work_items.interaction_contract import (
     _build_interaction_contract_projection,
     unadmitted_action_selection,
     finalize_user_gate_notification_cooldown,
-)
-from ..work_items.interaction_contract import (
-    user_channel_action_required as _user_channel_action_required,
 )
 from ..work_items.primary_action import protocol_action_text as _protocol_action_text
 from ..work_items.progress_observation import build_replan_action_packet
@@ -143,7 +117,11 @@ from ..work_items.work_lane import (
     work_lane_contract_is_receipt_bound_monitor_settled,
 )
 from .settlement_precedence import (
+    _build_settled_quota_payload,
+    _execution_obligation as _execution_obligation,
+    _resolve_external_evidence_observation,
     deferred_receipt_bound_skip_fields,
+    reference_duplicate_fallback_guidance as reference_duplicate_fallback_guidance,
     settled_replay_fields,
     apply_settled_monitor_precedence,
     HEARTBEAT_SETTLED_REPLAY_REASON,
@@ -151,92 +129,16 @@ from .settlement_precedence import (
 )
 from .should_run_prepare import _QuotaDecisionPreparation, _blocked_priority_fallback
 from ._supporting_projections import (
-    _attach_quota_supporting_projections,
+    _attach_quota_supporting_projections as _attach_quota_supporting_projections,
     _attach_truthy_fields,
+    _compact_autonomous_candidate_context,
     _dict_field,
+    _interaction_runtime_root,
+    _planning_projections,
+    _quota_payload_context,
+    _scheduler_hint as _scheduler_hint,
+    _with_lane_recommendation,
 )
-
-
-def reference_duplicate_fallback_guidance(payload: dict[str, Any]) -> dict[str, Any]:
-    """Reference a CLI-only mirror through the existing legacy packet owner."""
-    fallback = payload.get("blocked_priority_fallback")
-    recommendation = payload.get("heartbeat_recommendation")
-    if not isinstance(fallback, dict) or not isinstance(recommendation, dict):
-        return payload
-    mirror = recommendation.get("blocked_priority_fallback")
-    if not isinstance(mirror, dict):
-        return payload
-    # Compare JSON types too: Python equality conflates False with 0.
-    if mirror is not fallback and (
-        json.dumps(mirror, sort_keys=True, ensure_ascii=False)
-        != json.dumps(fallback, sort_keys=True, ensure_ascii=False)
-    ):
-        return payload
-    recommendation = dict(recommendation)
-    recommendation.pop("blocked_priority_fallback")
-    recommendation["blocked_priority_fallback_ref"] = "$.blocked_priority_fallback"
-    return {**payload, "heartbeat_recommendation": recommendation}
-
-
-def _interaction_runtime_root(
-    runtime_root: str | Path | None,
-    status_payload: Mapping[str, Any],
-) -> str | None:
-    if runtime_root:
-        return str(runtime_root)
-    raw_runtime_root = status_payload.get("runtime_root")
-    return str(raw_runtime_root) if raw_runtime_root else None
-
-
-def _compact_autonomous_candidate_context(
-    value: Any,
-    *,
-    goal_id: str | None = None,
-    limit: int = 3,
-) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    compact = {field: value[field] for field in AUTONOMOUS_CANDIDATE_CONTEXT_FIELDS if field in value}
-    items = compact.get("items")
-    if isinstance(items, list):
-        compact_items: list[dict[str, Any]] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            if goal_id and str(item.get("goal_id") or "") != goal_id:
-                continue
-            compact_item = {
-                key: item[key]
-                for key in ("goal_id", "task_class", "text")
-                if item.get(key) is not None
-            }
-            if compact_item:
-                compact_items.append(compact_item)
-            if len(compact_items) >= limit:
-                break
-        if not compact_items:
-            return None
-        compact["items"] = compact_items
-        compact["open_count"] = len(compact_items)
-    return compact or None
-
-
-def _scheduler_hint(
-    payload: dict[str, Any], *, arbitration: SchedulerArbitration | None = None, include_detail: bool = False,
-    codex_app_scheduler_state: dict[str, Any] | None = None, available_capabilities: Any = None, codex_app_current_rrule: Any = None,
-    codex_app_automation_id: Any = None,
-    scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None = None,
-) -> dict[str, Any]:
-    return build_scheduler_hint(
-        payload,
-        user_action_required=_user_channel_action_required(payload),
-        arbitration=arbitration,
-        include_detail=include_detail,
-        codex_app_scheduler_state=codex_app_scheduler_state,
-        available_capabilities=available_capabilities, codex_app_current_rrule=codex_app_current_rrule,
-        codex_app_automation_id=codex_app_automation_id,
-        scheduler_execution_context=scheduler_execution_context,
-    )
 
 
 def _load_app_automation_scheduler_state(
@@ -257,30 +159,6 @@ def _load_app_automation_scheduler_state(
         agent_id=safe_agent_id,
         surface=surface,
         read_observer=read_observer,
-    )
-
-
-def _execution_obligation(
-    *,
-    should_run: bool,
-    effective_action: str,
-    heartbeat_recommendation: dict[str, Any],
-    work_lane_contract: dict[str, Any] | None = None,
-    external_evidence_observation: dict[str, Any] | None = None,
-    user_gate_owns_frontier: bool = False,
-    blocked_retry_wait: dict[str, Any] | None = None,
-    workspace_guard: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    return build_execution_obligation(
-        should_run=should_run,
-        effective_action=effective_action,
-        heartbeat_recommendation=heartbeat_recommendation,
-        work_lane_contract=work_lane_contract,
-        external_evidence_observation=external_evidence_observation,
-        user_gate_owns_frontier=user_gate_owns_frontier,
-        blocked_retry_wait=blocked_retry_wait,
-        workspace_guard=workspace_guard,
-        successor_replan_mode=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
     )
 
 
@@ -808,109 +686,6 @@ class _QuotaDecisionRoute:
     vision_baseline_initialization: bool = False
 
 
-def _planning_projections(
-    prepared: _QuotaDecisionPreparation,
-    route: _QuotaDecisionRoute,
-    *,
-    include_detail: bool,
-    turn_instance_id: str | None,
-) -> dict[str, Any]:
-    selection_available = route.normal_delivery_allowed or bool(
-        route.workspace_repair_allowed
-        and prepared.workspace_guard
-        and prepared.normal_delivery_allowed
-    ) or bool(
-        route.effective_action == EffectiveAction.BOUNDARY_PROJECTION_REPAIR.value
-        and prepared.boundary_projection_repair
-    )
-    projection_enabled = bool(
-        route.should_run
-        and selection_available
-        and prepared.receipt_bound_todo_id is None
-        and prepared.requested_action_todo_id is None
-        and not route.receipt_bound_replan_decision
-        and not prepared.agent_monitor_only
-    )
-    return build_quota_planning_packet(
-        projection_enabled=projection_enabled,
-        include_detail=include_detail,
-        goal_id=prepared.safe_goal_id,
-        selected=route.agent_lane_next_action,
-        agent_id=normalize_todo_claimed_by(
-            (prepared.agent_identity or {}).get("agent_id")
-        ),
-        agent_todo_summary=prepared.agent_todo_summary,
-        agent_todo_source_items=prepared.agent_todo_planning_source_items,
-        capability_gate=prepared.capability_gate,
-        blocked_priority_fallback=prepared.blocked_priority_fallback,
-        goal_frontier_projection=prepared.goal_frontier_projection,
-        source_status=prepared.status_payload,
-        planning_horizon_goal=(prepared.project_asset.get("execution_profile") or {}).get("planning_horizon_goal", DEFAULT_PLANNING_HORIZON_GOAL),
-        replan_selection_context=(
-            {
-                "has_turn_identity": bool(turn_instance_id),
-                "should_run": route.should_run,
-                "receipt_bound": bool(
-                    prepared.receipt_bound_todo_id or route.receipt_bound_replan_decision
-                ),
-                "selection_requested": prepared.requested_action_todo_id is not None,
-                "monitor_only": prepared.agent_monitor_only,
-            }
-            if route.replan_decision_allowed else None
-        ),
-    )
-
-
-def _resolve_external_evidence_observation(
-    prepared: _QuotaDecisionPreparation,
-    *,
-    state: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Suppress unchanged or premature polls before choosing a delivery route."""
-
-    external_evidence_observation = build_external_evidence_observation_obligation(
-        prepared.item,
-        state=state,
-        agent_todo_summary=prepared.agent_todo_summary,
-        work_lane_contract=prepared.work_lane_contract,
-    )
-    external_evidence_observation_recent = None
-    if external_evidence_observation:
-        external_evidence_observation_recent = _recent_external_monitor_observation_unchanged(
-            prepared.status_payload,
-            goal_id=prepared.safe_goal_id,
-            agent_id=(
-                normalize_todo_claimed_by(prepared.agent_identity.get("agent_id"))
-                if isinstance(prepared.agent_identity, dict)
-                else None
-            ),
-        )
-        if external_evidence_observation_recent or (
-            external_evidence_observation.get("poll_window_status") == "before_next_due"
-        ):
-            external_evidence_observation = None
-    return external_evidence_observation, external_evidence_observation_recent
-
-
-def _with_lane_recommendation(
-    prepared: _QuotaDecisionPreparation, agent_lane_next_action: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Decorate selected work; preserve replay's frozen execution packet."""
-    source = prepared.item.get("recommendation_context")
-    if isinstance(source, dict) and isinstance(agent_lane_next_action, dict) and not prepared.guarded_agent_lane_next_action:
-        from ..goals.goal_frontier.semantic_history import latest_lane_recommendation_from_status
-        from ..work_items.recommendation_source_io import lane_recommendation_context
-        actor = agent_lane_next_action.get("agent_id")
-        task = next((task for task in prepared.agent_todo_planning_source_items
-            if task.get("todo_id") == agent_lane_next_action.get("todo_id")), None)
-        context = lane_recommendation_context(source, agent_id=actor,
-            selected_todo=agent_lane_next_action, task=task,
-            prior_resolution=latest_lane_recommendation_from_status(
-                prepared.status_payload, goal_id=prepared.safe_goal_id, agent_id=cast(str, actor)))
-        agent_lane_next_action = context["selected_todo"]
-    return agent_lane_next_action
-
-
 def _resolve_quota_should_run_route(
     prepared: _QuotaDecisionPreparation,
 ) -> _QuotaDecisionRoute:
@@ -1338,59 +1113,6 @@ def _resolve_quota_should_run_route(
     )
 
 
-def _quota_payload_context(prepared: _QuotaDecisionPreparation, route: _QuotaDecisionRoute) -> dict[str, Any]:
-    return {
-        **_standing_decision_authority_payload_from_status_item(
-            prepared.item,
-            project_asset=prepared.project_asset,
-            agent_id=normalize_todo_claimed_by(
-                (prepared.agent_identity or {}).get("agent_id")
-            ),
-        ),
-        "ok": prepared.goal_health_ok
-            or route.self_repair_allowed
-            or route.capability_repair_allowed
-            or route.workspace_repair_allowed,
-        "status_health_ok": prepared.goal_health_ok,
-        "mode": "should-run",
-        "goal_id": prepared.safe_goal_id,
-        "registry": prepared.status_payload.get("registry"),
-        "runtime_root": prepared.status_payload.get("runtime_root"),
-        "goal_state_file": prepared.goal_state_file,
-        "quota": route.quota,
-        "state": route.state,
-        "blocked_action_scope": prepared.boundary_projection_repair.get("blocked_action_scope")
-            if prepared.boundary_projection_repair
-            else stall_repair_blocked_action_scope(prepared.stall_self_repair)
-            or route.quota.get("blocked_action_scope"),
-        "safe_bypass_allowed": bool(route.quota.get("safe_bypass_allowed")),
-        "safe_bypass_kind": route.quota.get("safe_bypass_kind"),
-        "safe_bypass_policy": route.quota.get("safe_bypass_policy"),
-        "waiting_on": prepared.item.get("waiting_on"),
-        "status": prepared.item.get("status"),
-        "lifecycle_phase": prepared.item.get("lifecycle_phase"),
-        "lifecycle_flags": prepared.item.get("lifecycle_flags"),
-        "source": prepared.item.get("source"),
-        "project_asset_source": prepared.item.get("project_asset_source"),
-        "active_state_next_action": route.active_state_next_action_text or None,
-        "latest_run_recommended_action": route.latest_run_recommended_action_text or None,
-        "execution_profile": _quota_execution_profile_summary(
-                prepared.project_asset.get("execution_profile")
-            )
-            if prepared.project_asset
-            else None,
-        "long_task_cadence_hint": cast(dict[str, Any], prepared.item.get("long_task_cadence_hint"))
-            if isinstance(prepared.item.get("long_task_cadence_hint"), dict)
-            else None,
-        "handoff_readiness": prepared.item.get("handoff_readiness"),
-        "goal_boundary": (
-            {**(prepared.goal_boundary or {}), "handoff_mode": prepared.item["handoff_mode"]}
-            if prepared.item.get("handoff_mode") is not None else prepared.goal_boundary
-        ),
-        "plan_summary": prepared.plan.get("summary")
-    }
-
-
 def _build_active_quota_payload(
     prepared: _QuotaDecisionPreparation,
     route: _QuotaDecisionRoute,
@@ -1694,6 +1416,7 @@ def _build_quota_should_run_payload(
     turn_instance_id: str | None = None,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
+    workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     scheduler_state_read_observer: (
         Callable[[Mapping[str, Any]], None] | None
@@ -1722,6 +1445,7 @@ def _build_quota_should_run_payload(
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload),
         goal_id=prepared.safe_goal_id,
         agent_id=quota_decision_agent_id(payload) or prepared.requested_agent_id,
+        workspace_path=workspace_path,
         obligation=(
             payload["execution_obligation"]
             if isinstance(payload.get("execution_obligation"), dict)
@@ -1798,6 +1522,8 @@ def _build_quota_should_run_payload(
             "interaction_contract": payload["interaction_contract"],
             "selection_context": action_selection_context(payload),
         })
+    attach_turn_peer_coordination_digest(payload, prepared=prepared, turn_instance_id=turn_instance_id,
+        runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload))
     return payload
 
 
@@ -1942,57 +1668,3 @@ def _attach_automation_cadence_readback(
             and context.context.app_automation_applicable
         ),
     )
-
-
-def _build_settled_quota_payload(
-    prepared: _QuotaDecisionPreparation, route: _QuotaDecisionRoute,
-) -> dict[str, Any]:
-    payload = {
-        **_quota_payload_context(prepared, route),
-        **settled_replay_fields(),
-        "goal_frontier_projection": {
-            key: value for key, value in prepared.goal_frontier_projection.items()
-            if key not in {"autonomous_replan_decision", "replan_ack_feedback",
-                           "replan_obligation", "vision_continuation_audit", "vision_wait_state"}
-        },
-    }
-    if payload["safe_bypass_policy"] is None:
-        payload.pop("safe_bypass_policy")
-    _attach_agent_identity_contracts(payload=payload, agent_identity=prepared.agent_identity)
-    _attach_truthy_fields(
-        payload,
-        action_selection_qualification=prepared.action_selection_qualification,
-        automation_prompt_upgrade=prepared.automation_prompt_upgrade,
-        work_lane_contract=route.payload_work_lane_contract,
-        monitor_debt_arbitration=prepared.monitor_debt_arbitration if prepared.monitor_debt_arbitration.get("active") else None,
-        external_evidence_observation_recent=route.external_evidence_observation_recent,
-        control_plane=compact_control_plane_policy(prepared.item.get("control_plane")),
-        missing_gates=prepared.item.get("missing_gates"),
-        agent_todo_summary=compact_quota_todo_summary_for_payload(prepared.agent_todo_summary) if prepared.agent_todo_summary else None,
-        user_todo_summary=compact_quota_todo_summary_for_payload(prepared.user_todo_summary) if prepared.user_todo_summary else None,
-        bounded_research_frontier=(_dict_field(_dict_field(prepared.status_payload, "bounded_research_frontier") or {}, "public_projection")
-                                  or _dict_field(prepared.status_payload, "bounded_research_frontier")),
-    )
-    if prepared.agent_scoped_user_todo_override:
-        payload[str(prepared.agent_scoped_user_todo_override["kind"])] = prepared.agent_scoped_user_todo_override
-    payload.update(stall_repair_payload(prepared.stall_self_repair))
-    attention_queue = _dict_field(prepared.status_payload, "attention_queue") or {}
-    for field in ("autonomous_backlog_candidates", "autonomous_monitor_candidates"):
-        value = _compact_autonomous_candidate_context(attention_queue.get(field), goal_id=prepared.safe_goal_id)
-        if value:
-            payload[field] = value
-    _attach_quota_supporting_projections(
-        payload, status_payload=prepared.status_payload, item=prepared.item,
-        project_asset=prepared.project_asset, goal_id=prepared.safe_goal_id,
-        selected_recommended_action=route.selected_recommended_action, state=route.state,
-        user_todo_summary=prepared.user_todo_summary, should_run=False,
-        state_action_projection_warning=None, next_action_warning=None,
-        replan_obligation=None, work_lane=_dict_field(payload, "work_lane_contract"),
-        notify_gate=False,
-    )
-    # Work-mode diagnostics survive settlement, while execution authority comes
-    # only from the settled result, never a fallback readback or the monitor
-    # precedence mutator.
-    if prepared.agent_monitor_only and not prepared.inbox_priority_due:
-        payload.update(agent_work_mode="monitor_only", blocked_action_scope="advancement_work")
-    return payload

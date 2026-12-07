@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from importlib.metadata import PathDistribution
+from importlib.metadata import PackageNotFoundError, PathDistribution
 import json
 import os
 from pathlib import Path
@@ -526,6 +526,71 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
 
 
 @pytest.mark.parametrize(
+    ("version_header", "lookup_fails"),
+    [
+        pytest.param(b"Version: \xff\n", False, id="non-utf8"),
+        pytest.param(b"Version: \xff\n", True, id="non-utf8-fails-during-lookup"),
+        pytest.param(b"", False, id="missing-version"),
+    ],
+)
+def test_installed_companion_with_invalid_version_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes, lookup_fails: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx import python_install_owner
+    from loopx.capabilities import catalog
+    from loopx.capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
+
+    core_info = tmp_path / "loopx_core-2.4.1.dist-info"
+    core_info.mkdir()
+    (core_info / "METADATA").write_text("Name: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    companion = "loopx-capability-issue-fix"
+    companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
+    companion_info.mkdir()
+    (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
+    member = tmp_path / "loopx/capabilities/issue_fix/workflow_plan.py"
+    member.parent.mkdir(parents=True)
+    member.touch()
+    (companion_info / "RECORD").write_text(f"{member.relative_to(tmp_path).as_posix()},,\n", encoding="utf-8")
+    installed = {"loopx-core": PathDistribution(core_info), companion: PathDistribution(companion_info)}
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        if lookup_fails and name == companion:
+            installed[name].read_text("METADATA")
+        return installed[name]
+
+    def discover(*, name: str) -> list[PathDistribution]:
+        assert name == companion
+        return [installed[name]]
+
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(python_install_owner.Distribution, "discover", discover)
+    monkeypatch.setattr(catalog, "find_spec", lambda _: None)
+    monkeypatch.setattr(python_install_owner, "find_spec", lambda _: SimpleNamespace(origin=str(member)))
+    monkeypatch.setattr(python_install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+
+    state = python_install_owner.inspect_builtin_capability_distribution(
+        companion, ("loopx.capabilities.issue_fix.workflow_plan",), builtin_cli_present=False,
+    )
+    assert state["installed"] is True
+    assert state["ready"] is False
+    assert state["version"] is None
+    assert state["reasons"] == ["invalid_companion_metadata"]
+    packet = catalog.build_capability_catalog_packet()
+    capability = next(row for row in packet["capabilities"] if row["id"] == "issue-fix")
+    provider = next(row for row in packet["providers"] if row["id"] == companion)
+    assert provider["unavailable_reason"] == "invalid_companion_metadata"
+    assert capability["provider_id"] == companion
+    assert capability["provider_state"] == {
+        "declared": True, "installed": True, "enabled": True, "ready": False,
+    }
+    assert not issue_fix_workflow_installed(builtin_cli_present=False)
+
+
+@pytest.mark.parametrize(
     "raw_direct_url",
     [
         "{corrupt-json",
@@ -559,6 +624,7 @@ def test_inspect_builtin_capability_distribution_handles_corrupt_direct_url_meta
 
     fake_dist = SimpleNamespace(
         version="2.4.1",
+        metadata={"Version": "2.4.1"},
         read_text=_read_text,
         files=[],
         locate_file=lambda path: package_parent / str(path),
@@ -633,3 +699,131 @@ def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_p
         assert release_manifest._owned_runtime_files(installed) == {}
     finally:
         direct_url.rmdir()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_doctor_survives_unreadable_skill_roots_and_project_state(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    skills = home / ".codex" / "skills"
+    (skills / "loopx-project").mkdir(parents=True)
+    (project / ".loopx").mkdir(parents=True)
+    (project / ".loopx" / "registry.json").write_text('{"goals": []}', encoding="utf-8")
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"CODEX_HOME", "AGY_HOME", "ANTIGRAVITY_HOME", "LOOPX_RUNTIME_ROOT", "LOOPX_RELEASE_ROOT"}}
+    # A host sandbox can deny listing these; doctor must report, not abort.
+    unreadable = (skills, project / ".loopx")
+    for path in unreadable:
+        path.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "doctor"],
+            cwd=project, env={**env, "HOME": str(home), "LOOPX_USAGE_PING": "0"},
+            capture_output=True, text=True, timeout=180,
+        )
+    finally:
+        for path in unreadable:
+            path.chmod(0o700)
+    assert "Traceback" not in result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+@pytest.mark.parametrize("unreadable_target", ["skills", "home"])
+def test_doctor_survives_unreadable_antigravity_skill_root(
+    tmp_path: Path, unreadable_target: str
+) -> None:
+    import subprocess
+    import sys
+
+    agy_home = tmp_path / "agy-home"
+    skills = agy_home / "skills"
+    skills.mkdir(parents=True)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "AGY_HOME",
+            "ANTIGRAVITY_HOME",
+            "CODEX_HOME",
+            "LOOPX_RUNTIME_ROOT",
+            "LOOPX_RELEASE_ROOT",
+        }
+    }
+    locked = skills if unreadable_target == "skills" else agy_home
+    locked.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.entrypoint",
+                "--format",
+                "json",
+                "doctor",
+                "--agent-type",
+                "agy",
+            ],
+            cwd=tmp_path,
+            env={
+                **env,
+                "HOME": str(tmp_path / "home"),
+                "AGY_HOME": str(agy_home),
+                "LOOPX_USAGE_PING": "0",
+            },
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    finally:
+        locked.chmod(0o700)
+    assert "Traceback" not in result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_doctor_and_skill_readback_helpers_survive_unreadable_targets(tmp_path: Path) -> None:
+    from loopx import skill_install_readback
+
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "goals").mkdir(parents=True)
+    runtime_root.chmod(0o000)
+    try:
+        event = doctor.latest_promotion_readiness_event(runtime_root)
+    finally:
+        runtime_root.chmod(0o700)
+    assert event["available"] is False
+
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("required phrase\n", encoding="utf-8")
+
+    for locked_target, restore_mode in ((skill_md, 0o600), (skill_dir, 0o700)):
+        locked_target.chmod(0o000)
+        try:
+            assert doctor.skill_has_required_phrases(skill_md, ("required phrase",)) is False
+            assert skill_install_readback.hash_skill_tree(skill_dir) == {
+                "available": False,
+                "sha256": None,
+                "file_count": 0,
+            }
+        finally:
+            locked_target.chmod(restore_mode)
+
+    nested_parent = tmp_path / "nested"
+    nested_skill = nested_parent / "skill"
+    nested_skill.mkdir(parents=True)
+    (nested_skill / "SKILL.md").write_text("required phrase\n", encoding="utf-8")
+    nested_parent.chmod(0o000)
+    try:
+        assert skill_install_readback.hash_skill_tree(nested_skill) == {
+            "available": False,
+            "sha256": None,
+            "file_count": 0,
+        }
+    finally:
+        nested_parent.chmod(0o700)

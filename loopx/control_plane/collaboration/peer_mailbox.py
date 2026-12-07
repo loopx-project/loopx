@@ -15,9 +15,10 @@ from pathlib import Path
 from urllib.parse import quote_from_bytes
 
 from ..content_digest import BARE_SHA256_PATTERN
-from ..runtime.document_io import fsync_state_directory
+from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+PROVISIONED = DATABASE.parent.with_suffix(".initialized")
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -45,30 +46,39 @@ CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHE
 """
 
 
+def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
+    # Keep the marker outside the database directory so loss differs from first use.
+    if not provisioned.exists():
+        atomic_write_state_text(provisioned, "SQLite peer mailbox initialized\n")
+    elif sync_existing:
+        # A concurrent first publisher can make the marker visible before fsync.
+        fsync_state_directory(provisioned)
+
+
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
-    if path.parent.exists():
-        if not path.is_file():
-            raise OSError("peer mailbox database is missing")
-        return path
-    if not create:
-        return None
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root) as temporary:
-        # Publish a completely initialized directory so readers never observe
-        # an empty database. Only the concurrent initializer that wins renames it.
-        staging = Path(temporary) / path.parent.name
-        staging.mkdir(mode=0o700)
-        database = staging / path.name
-        with closing(sqlite3.connect(database)) as db:
-            db.executescript(_SCHEMA)
-        fsync_state_directory(database)
-        try:
-            staging.rename(path.parent)
-        except OSError:
-            if not path.is_file():
-                raise
-        fsync_state_directory(path.parent)
+    provisioned = root / PROVISIONED
+    if not path.parent.exists() and not provisioned.exists():
+        if not create:
+            return None
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temporary:
+            # Initialize privately before the first publisher exposes the database.
+            staging = Path(temporary) / path.parent.name
+            staging.mkdir(mode=0o700)
+            database = staging / path.name
+            with closing(sqlite3.connect(database)) as db:
+                db.executescript(_SCHEMA)
+            fsync_state_directory(database)
+            try:
+                staging.rename(path.parent)
+            except OSError:
+                if not path.is_file():
+                    raise
+    if not path.is_file():
+        raise OSError("peer mailbox database is missing; restore the existing mailbox and retry")
+    if create:
+        _mark_provisioned(provisioned, sync_existing=True)
     return path
 
 
@@ -81,10 +91,16 @@ def _connection(path: Path, *, write: bool = False):
     try:
         with closing(sqlite3.connect(f"file:{filename}?mode={mode}", uri=True)) as db, db:
             if write:
+                _mark_provisioned(path.parents[1] / PROVISIONED)
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
             yield db
     except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+            raise OSError(
+                "peer mailbox database is damaged; restore the existing mailbox and retry the same operation"
+            ) from exc
         raise OSError("peer mailbox transaction failed") from exc
 
 
@@ -100,6 +116,15 @@ def _read(root: Path, query: str, args: tuple):
     if path is None:
         return []
     with _connection(path) as db:
+        try:
+            return db.execute(query, args).fetchall()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            # Only SQLite's rollback uses the writable connection. Keep the
+            # original query read-only and repeat it once after recovery.
+            with _connection(path, write=True) as recovery:
+                recovery.execute("PRAGMA user_version").fetchone()
         return db.execute(query, args).fetchall()
 
 
@@ -132,7 +157,7 @@ def route_for_request(request: dict) -> dict:
 
 
 def return_route(path: Path) -> dict | None:
-    if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+    if not BARE_SHA256_PATTERN.fullmatch(path.stem):
         return None
     rows = _read(path.parents[1], _QUERIES["requestById"], (path.stem,))
     return route_for_request(_decode(rows[0][0])) if rows else None
@@ -154,6 +179,23 @@ def addresses(root: Path, request_id: str | None):
         ):
             raise ValueError("invalid peer mailbox address")
         yield receiver, rid
+
+
+def matching_request_ids(root: Path, request_ids: list[str]) -> set[str]:
+    """Find the supplied request addresses owned by the local peer mailbox."""
+    database = _database(root)
+    if database is None:
+        return set()
+    owned = set()
+    with _connection(database) as db:
+        # Return discovery can still use its normal route checks during a write.
+        db.execute("PRAGMA busy_timeout=0")
+        for first in range(0, len(request_ids), 128):
+            batch = request_ids[first:first + 128]
+            placeholders = ",".join("?" * len(batch))
+            rows = db.execute(f"SELECT request_id FROM requests WHERE request_id IN ({placeholders})", batch)
+            owned.update(row[0] for row in rows)
+    return owned
 
 
 def receiver_entry(path: Path) -> dict | None:

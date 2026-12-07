@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from ...file_lock import (
@@ -571,6 +575,18 @@ def _observe_receipt(path: Path, *, include_peer: bool = True) -> dict:
         return {"state": "unavailable"}
 
 
+def return_witness_directory(root: Path) -> str:
+    configured = os.environ.get("LOOPX_RETURN_WITNESS_DIR")
+    state_home = os.environ.get("XDG_STATE_HOME") or (os.environ.get("LOCALAPPDATA") if os.name == "nt" else None)
+    default_state = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    directory = Path(configured) if configured else default_state / "loopx" / "return-witnesses"
+    if not directory.is_absolute():
+        raise ValueError("return witness directory must be absolute")
+    resolved = directory.resolve()
+    if resolved.is_relative_to(Path(root).resolve()):
+        raise ValueError("return witness directory must be outside the runtime backup")
+    return str(resolved)
+
 @effect_runtime_request_scope()
 def record_result(
     root,
@@ -596,7 +612,11 @@ def record_result(
             record=row,
             route=route,
         )
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeIOError,
+        EffectRuntimeRejected,
+        effect_runtime_result,
+    )
 
     folder = _root(root) / "replies" / request_id
     include_peer = route is None or route.get("kind") == "peer"
@@ -626,10 +646,20 @@ def record_result(
             raise ValueError(str(exc)) from exc
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
-            value = plan["value"] | {"created_at": _now()}
+            result = plan["value"] | {"created_at": _now()}
+            if (route and not attachments and str(route.get("source_id", "")).startswith("lark:")
+                    and str(route.get("channel_id", "")).startswith("manager.external.")):
+                try:
+                    witness = effect_runtime_result("manager.return_delivery.enroll", {
+                        "runtime_root": str(Path(root).resolve()), "witness_directory": return_witness_directory(root),
+                        "request_id": request_id, "result_key": plan["result_key"], "result": result, "route": route,
+                    }, retry_safe=False)
+                except (EffectRuntimeRejected, EffectRuntimeIOError) as exc:
+                    raise ValueError("return recovery record unavailable or conflicting") from exc
+                result["return_witness_id"] = witness["id"]
             if (not include_peer or phase != "conclusion" or row.get("source_kind") != "peer"
-                    or not peer_mailbox.publish_result(path, value)):
-                _write(path, value)
+                    or not peer_mailbox.publish_result(path, result)):
+                _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
@@ -687,17 +717,31 @@ def _result_observation(key, value):
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
             "decision", "result_key", "previous_result_key", "update_id", "attachments",
-            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version",
+            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id",
         ) if field in value},
         "text_chars": len(text),
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }
 
 
-def iter_result_paths(folder: Path):
-    for request_folder in sorted(folder.glob("*")):
-        if request_folder.is_dir():
-            # The external return pump never sends peer-to-peer results.
+def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
+    # A Chat return needs a registered File route even when its peer database
+    # is unavailable. Route-less peer history cannot be delivered by this pump.
+    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    folders = sorted(path for path in folder.glob("*") if path.name in routes)
+    request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
+    peer_requests = set()
+    if request_ids:
+        try:
+            peer_requests = peer_mailbox.matching_request_ids(folder.parent, request_ids)
+        except (OSError, ValueError):
+            # The original route checks still apply when ownership cannot be read.
+            logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
+    start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
+    for index in chain(range(start, len(folders)), range(start)):
+        request_folder = folders[index]
+        if request_folder.name not in peer_requests and request_folder.is_dir():
+            # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)
 
 

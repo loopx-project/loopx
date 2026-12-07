@@ -3,6 +3,10 @@ import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const TASK_LEASE_SCHEMA_VERSION = "task_lease_v0";
 export const DEFAULT_TASK_LEASE_TTL_SECONDS = 3 * 60 * 60;
+export const LEASE_WORKSPACE_DIVERGENCE = {
+  code: "lease_workspace_divergence",
+  reason: "Continue in the active task lease's original worktree. To move the work, end that execution before making a new claim.",
+};
 
 export interface LeaseRecord extends JsonObject {
   schema_version?: unknown;

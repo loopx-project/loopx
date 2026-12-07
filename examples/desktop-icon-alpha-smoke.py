@@ -121,23 +121,30 @@ def assert_rounded_white_background(path: Path, width: int, height: int, pixels:
     if any(corner[3] != 0 for corner in corners):
         raise AssertionError(f"{path.relative_to(REPO_ROOT)} must have transparent outer corners: {corners}")
 
+    inset_x = max(1, width // 16)
+    inset_y = max(1, height // 16)
     interior = [
-        rgba_at(pixels, width, width // 2, height // 8),
-        rgba_at(pixels, width, width // 8, height // 2),
-        rgba_at(pixels, width, width * 7 // 8, height // 2),
-        rgba_at(pixels, width, width // 2, height * 7 // 8),
+        rgba_at(pixels, width, width // 2, inset_y),
+        rgba_at(pixels, width, inset_x, height // 2),
+        rgba_at(pixels, width, width - 1 - inset_x, height // 2),
+        rgba_at(pixels, width, width // 2, height - 1 - inset_y),
     ]
-    if any(pixel != (255, 255, 255, 255) for pixel in interior):
-        raise AssertionError(f"{path.relative_to(REPO_ROOT)} must have a white opaque rounded-square body: {interior}")
+    if any(
+        alpha < 250 or min(red, green, blue) < 235
+        for red, green, blue, alpha in interior
+    ):
+        raise AssertionError(
+            f"{path.relative_to(REPO_ROOT)} must have a light opaque rounded-square body: {interior}"
+        )
 
-    dark_pixels = 0
+    mark_pixels = 0
     for y in range(height // 4, height * 3 // 4):
         for x in range(width // 4, width * 3 // 4):
             red, green, blue, alpha = rgba_at(pixels, width, x, y)
-            if alpha == 255 and red < 80 and green < 80 and blue < 80:
-                dark_pixels += 1
-    if dark_pixels == 0:
-        raise AssertionError(f"{path.relative_to(REPO_ROOT)} is missing the dark product mark")
+            if alpha == 255 and (max(red, green, blue) < 80 or min(red, green, blue) < 180):
+                mark_pixels += 1
+    if mark_pixels == 0:
+        raise AssertionError(f"{path.relative_to(REPO_ROOT)} is missing the brand product mark")
 
 
 def main() -> None:

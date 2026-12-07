@@ -20,6 +20,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loopx.cli_commands.update_artifact import extract_artifact, file_hash, validate_default_contract
 from loopx.file_lock import exclusive_file_lock
+from loopx.hosts.oar_distribution import OAR_DIRECTORY, committed_oar_inputs, prepared_oar_bundle
 from scripts.qualify_runtime_artifact import observe_default_contract
 
 
@@ -75,6 +76,7 @@ def build(root: Path) -> None:
 
 def _build_archive(root: Path, revision: str, staging: Path) -> Path:
     archive = staging / _ARCHIVE_NAME
+    npm_inputs = committed_oar_inputs(root, revision)
     subprocess.run(
         [
             "git",
@@ -95,6 +97,7 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
             "pyproject.toml",
             "setup.py",
             "MANIFEST.in",
+            *npm_inputs,
         ],
         cwd=root,
         check=True,
@@ -128,6 +131,7 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
             )
     rebuilt = staging / "runtime-source.staged.tar.gz"
     with (
+        prepared_oar_bundle(root) as npm_bundle,
         tarfile.open(archive, "r:gz") as source,
         tarfile.open(rebuilt, "w:gz", format=tarfile.PAX_FORMAT) as target,
     ):
@@ -145,6 +149,14 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
             member.size = len(content)
             member.mode = 0o644
             target.addfile(member, io.BytesIO(content))
+        if npm_bundle is not None:
+            for path in sorted(npm_bundle.rglob("*")):
+                if not path.is_file():
+                    continue
+                content = path.read_bytes()
+                member = tarfile.TarInfo((OAR_DIRECTORY / path.relative_to(npm_bundle)).as_posix())
+                member.size, member.mode = len(content), 0o644
+                target.addfile(member, io.BytesIO(content))
     rebuilt.replace(archive)
     return archive
 

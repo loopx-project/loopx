@@ -215,6 +215,15 @@ test("scalar and digest review sources exclude evidence windows and restricted d
   assert.deepEqual(projectReplanSemantics({...request, obligation: {...source,
     stop_condition: "s".repeat(241), triggers: [{kind: "periodic_review_due"}]}}), {review_source: {
     kind: "periodic_review_due", stop_condition: "s".repeat(241)}});
+  const repeated = {trigger_count: 3, omitted_trigger_kind_counts: {goal_outcome_uncovered: 2}};
+  assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...repeated}}),
+    projectReplanSemantics(request));
+  for (const counts of [{goal_outcome_uncovered: 1}, {goal_outcome_uncovered: -2},
+    {goal_outcome_uncovered: 2.5}, {goal_outcome_uncovered: "2"}, {unknown_kind: 2},
+    {vision_acceptance_gap: 2}, {goal_acceptance_stale: 2}]) {
+    assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, trigger_count: 3,
+      omitted_trigger_kind_counts: counts}}), {review_source: null});
+  }
   for (const patch of [{required: false}, {schema_version: "unknown"}, {agent_id: "another-agent"},
     {triggers: []}, {trigger_count: 2}, {trigger_count: undefined},
     {triggers: [{kind: "goal_outcome_uncovered"}, {kind: "external_progress_review_drift"}]},
@@ -229,6 +238,28 @@ test("scalar and digest review sources exclude evidence windows and restricted d
     {resolution_mode: "todo_lifecycle_settlement"},
     {capability_guard: {schema_version: "semantic_replan_capability_guard_v0"}}]) {
     assert.deepEqual(projectReplanSemantics({...request, obligation: {...source, ...patch}}), {review_source: null});
+  }
+});
+
+test("a delegation-only review retains its admitted revision instead of borrowing the live one", () => {
+  const selected = "replan-0000000000000001";
+  const kind = "unlinked_incoming_delegation";
+  const oldRevision = "a".repeat(64) + ":1";
+  const newRevision = "a".repeat(64) + ":2";
+  const source = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: selected, agent_id: "reviewer", trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}], stop_condition: "Stay in scope."};
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {kind, frontier_revision: oldRevision, stop_condition: source.stop_condition});
+  const live = {...source, obligation_id: "replan-0000000000000002", triggers: [{kind, frontier_revision: newRevision}]};
+  const request = {operation: "receipt_bound_obligation", guard_scoped: true, selected_obligation_id: selected,
+    agent_id: "reviewer", replay_phase: "open", current_obligation: live, transition_candidates: []};
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+  for (const frontier_revision of [undefined, "a".repeat(64) + ":0", "a".repeat(64) + ":9007199254740992"]) {
+    assert.throws(() => projectReplanSemantics({...request,
+      receipt_review: {kind, stop_condition: source.stop_condition, frontier_revision}}), /identity conflicts/);
   }
 });
 
@@ -309,6 +340,47 @@ test("mixed vision/outcome recovery preserves the dominant policy without discha
     assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered,
       agent_vision: vision}).accepted, true);
   }
+});
+
+test("guard-scoped mixed review recovery keeps original revision checkpoints", () => {
+  const outcome = {kind: "goal_outcome_uncovered", frontier_revision: "a".repeat(64)};
+  const delegation = {kind: "unlinked_incoming_delegation", frontier_revision: "b".repeat(64) + ":1"};
+  const triggers = [{kind: "vision_acceptance_gap"}, outcome, delegation];
+  const obligation = {schema_version: "autonomous_replan_obligation_v0", required: true,
+    obligation_id: "replan-1111111111111111", agent_id: "reviewer", triggers,
+    trigger_count: 4, omitted_trigger_kind_counts: {goal_outcome_uncovered: 1},
+    stop_condition: "Stop at owner-only decisions."};
+  const source = {operation: "receipt_review_source", agent_id: "reviewer", obligation};
+  const checkpoints = [
+    "vision_acceptance_gap", "goal_outcome_uncovered:" + outcome.frontier_revision,
+    "unlinked_incoming_delegation:" + delegation.frontier_revision,
+  ].join(",");
+  const review = {kind: delegation.kind, stop_condition: obligation.stop_condition,
+    trigger_checkpoints: checkpoints};
+  assert.deepEqual(projectReplanSemantics(source).review_source, review);
+  const request = {operation: "receipt_bound_obligation", guard_scoped: true,
+    replay_phase: "open", selected_obligation_id: obligation.obligation_id,
+    transition_candidates: [], agent_id: "reviewer", receipt_review: review,
+    current_obligation: {...obligation, obligation_id: "replan-2222222222222222",
+      triggers: [triggers[0], outcome, {...delegation, frontier_revision: "b".repeat(64) + ":2"}]}};
+  const recovered = projectReplanSemantics(request).obligation as JsonObject;
+  assert.equal(recovered.obligation_id, obligation.obligation_id);
+  assert.equal(recovered.stop_condition, obligation.stop_condition);
+  assert.equal(recovered.selection_binding, "heartbeat_receipt");
+  assert.deepEqual(recovered.triggers, triggers);
+  assert.deepEqual(requiredSemanticOutcomes(recovered), requiredSemanticOutcomes(obligation));
+  assert.equal(recovered.replan_context, undefined);
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered}).accepted, false);
+  for (const patch of [
+    {guard_scoped: false},
+    {receipt_review: {...review, trigger_checkpoints: checkpoints.replace(/:1$/, ":0")}},
+    {receipt_review: {...review, trigger_checkpoints: checkpoints + ",monitor_no_change_streak"}},
+  ]) {
+    assert.throws(() => projectReplanSemantics({...request, ...patch}), /identity conflicts/);
+  }
+  assert.equal(projectReplanSemantics({...source,
+    obligation: {...obligation, omitted_trigger_kind_counts: {periodic_review_due: 1}},
+  }).review_source, null);
 });
 
 test("Monitor lifecycle changes retain the admitted review without discharging it", () => {

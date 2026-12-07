@@ -625,12 +625,88 @@ export async function regenerateCoreAction(
   return parseCoreActionProposal(envelope.proposal);
 }
 
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
+}
+
+/**
+ * Safety boundary for single-click stale refresh + apply:
+ * a regenerated proposal may be applied automatically in the same click ONLY when it is
+ * ready, un-gated, non-operation, permits `apply`, preserves the exact action kind, goal,
+ * risk level, and semantic parameters the user already reviewed.
+ */
+export function canAutoApplyRegeneratedProposal(
+  original: Pick<CoreActionProposal, 'actionKind' | 'goalId' | 'riskLevel' | 'parameters'>,
+  refreshed: CoreActionProposal,
+): boolean {
+  if (refreshed.stale || refreshed.status === 'stale') return false;
+  if (refreshed.gate !== null || refreshed.status === 'gated') return false;
+  if (refreshed.error || refreshed.status === 'failed') return false;
+  if (!PREVIEW_READY_STATUSES.has(refreshed.status)) return false;
+  if (refreshed.actionKind === 'operation.execute') return false;
+  if (refreshed.actionKind !== original.actionKind) return false;
+  if (refreshed.goalId !== original.goalId) return false;
+  if (refreshed.riskLevel !== original.riskLevel) return false;
+  if (refreshed.availableTransitions.length > 0 && !refreshed.availableTransitions.includes('apply')) {
+    return false;
+  }
+  return stableJson(original.parameters) === stableJson(refreshed.parameters);
+}
+
+export type CoreActionExecuteResult =
+  | { outcome: 'applied'; proposal: CoreActionProposal }
+  | { outcome: 'needs_review'; proposal: CoreActionProposal; reason: 'gated' | 'changed' | 'failed' };
+
+/**
+ * Single-interaction execution for a reviewed Core action proposal.
+ * - For `preview_ready`: applies directly; on HTTP 409 stale, regenerates once and applies
+ *   automatically if the refreshed proposal preserves the exact reviewed intent and risk.
+ * - For `stale` or `failed`: regenerates once and applies automatically under the same
+ *   no-escalation safety boundary; if the refreshed proposal is gated, failed, or changed,
+ *   stops cleanly for owner review without writing.
+ */
+export async function executeCoreActionProposal(
+  token: string | undefined,
+  proposal: CoreActionProposal,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionExecuteResult> {
+  const needsRefreshFirst = proposal.stale || proposal.status === 'stale' || proposal.status === 'failed';
+  if (!needsRefreshFirst) {
+    try {
+      const applied = await applyCoreAction(token, proposal.proposalId, opts);
+      return { outcome: 'applied', proposal: applied };
+    } catch (err) {
+      if (!(err instanceof ActionError && err.isStale)) {
+        throw err;
+      }
+      // Fall through to one transparent refresh + safety check + apply.
+    }
+  }
+
+  const refreshed = await regenerateCoreAction(token, proposal.proposalId, opts);
+  if (!canAutoApplyRegeneratedProposal(proposal, refreshed)) {
+    const reason = refreshed.gate !== null || refreshed.status === 'gated'
+      ? 'gated'
+      : refreshed.error || refreshed.status === 'failed'
+        ? 'failed'
+        : 'changed';
+    return { outcome: 'needs_review', proposal: refreshed, reason };
+  }
+  const applied = await applyCoreAction(token, refreshed.proposalId, opts);
+  return { outcome: 'applied', proposal: applied };
+}
+
 /** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */
 export async function previewLifecycle(
   token: string | undefined,
   goalId: string,
   operation: LifecycleOperation,
-  options: { summary: string; signal?: AbortSignal },
+  options: { summary: string; signal?: AbortSignal; sourceFingerprint?: string },
 ): Promise<LifecycleProposal> {
   const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
     method: 'POST',
@@ -639,7 +715,11 @@ export async function previewLifecycle(
       action_kind: 'goal.lifecycle',
       summary: options.summary,
       context: { kind: 'goal', goal_id: goalId },
-      normalized_parameters: { goal_id: goalId, operation },
+      normalized_parameters: {
+        goal_id: goalId,
+        operation,
+        ...(options.sourceFingerprint ? { expected_state_fingerprint: options.sourceFingerprint } : {}),
+      },
       idempotency_key: makeIdempotencyKey(),
     }),
   });

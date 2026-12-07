@@ -16,6 +16,7 @@ from ..attached_session import (
 from ..chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
 from ..paths import resolve_runtime_root
 from ..worker_bridge import (
+    ATTACHED_SESSION_BRIDGE_COMMANDS,
     DEFAULT_ACTIVE_USER_CODEX_BIN,
     DEFAULT_ACTIVE_USER_SIMULATOR_CONTEXT_DIR,
     DEFAULT_ACTIVE_USER_SIMULATOR_OUTPUT_JSON,
@@ -53,24 +54,29 @@ WORKER_BRIDGE_COMMANDS = {
     "active-user-observe",
     "active-user-simulator-output",
     "contract",
-    "attached-session-bind",
-    "attached-session-claim",
-    "attached-session-complete",
-    "attached-session-list",
-}
+} | ATTACHED_SESSION_BRIDGE_COMMANDS
 
 
 def register_worker_bridge_commands(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
+    *,
+    attached_only: bool = False,
 ) -> None:
     worker_bridge_parser = subparsers.add_parser(
         "worker-bridge",
-        help="Render runner-agnostic worker bridge/install contracts.",
+        help=(
+            "Bind and serve an already-running attached Agent session."
+            if attached_only
+            else "Render runner-agnostic worker bridge/install contracts."
+        ),
     )
     worker_bridge_sub = worker_bridge_parser.add_subparsers(
-        dest="worker_bridge_command"
+        dest="worker_bridge_command", required=attached_only,
     )
+    if attached_only:
+        _register_attached_session_commands(worker_bridge_sub, add_subcommand_format)
+        return
 
     worker_bridge_contract_parser = worker_bridge_sub.add_parser(
         "contract",
@@ -313,6 +319,13 @@ def register_worker_bridge_commands(
         help="Compact classification label for optional counter/checkpoint writeback.",
     )
 
+    _register_attached_session_commands(worker_bridge_sub, add_subcommand_format)
+
+
+def _register_attached_session_commands(
+    worker_bridge_sub: argparse._SubParsersAction,
+    add_subcommand_format: Callable[[argparse.ArgumentParser], None],
+) -> None:
     attached_bind_parser = worker_bridge_sub.add_parser(
         "attached-session-bind",
         help="Bind an already-running host session to one registered LoopX Agent.",
@@ -402,7 +415,7 @@ def handle_worker_bridge_command(
 
     renderer = render_worker_bridge_install_contract_markdown
     try:
-        if args.worker_bridge_command.startswith("attached-session-"):
+        if args.worker_bridge_command in ATTACHED_SESSION_BRIDGE_COMMANDS:
             effective_registry_path = registry_path or Path(args.registry)
             registry = load_attached_session_registry(effective_registry_path)
             runtime_root = resolve_runtime_root(

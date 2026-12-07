@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
+from ..capabilities.pr_review_queue.visual_assessment import ui_presentation_paths
 from ..contract import scan_public_boundary
 from .planner import REPO_ROOT, resolve_canary_catalog_path
 from .runner import (
@@ -389,6 +390,18 @@ def classify_premerge_surfaces(
                 f"{path}: binary media is outside text-scan coverage; inspect content, "
                 "metadata and source for private material in the existing exact-head "
                 "PR review. This hold is not a passing privacy check or merge authority."
+            ),
+        })
+    ui_paths = ui_presentation_paths(files)
+    if ui_paths:
+        mark("ui_presentation")
+        manual_holds.append({
+            "kind": "first_screen_visual_evidence",
+            "path": ui_paths[0],
+            "reason": (
+                f"{len(ui_paths)} rendered UI file(s) changed ({', '.join(ui_paths[:3])}); "
+                "inspect actual desktop and narrow viewports and embed public-safe "
+                "before/after screenshots directly in the PR description before review/merge."
             ),
         })
     if any(_path_matches(path, BENCHMARK_SENSITIVE_TOKENS) for path in files):

@@ -128,8 +128,11 @@ def test_browser_operation_fixture_needs_no_test_framework(tmp_path: Path) -> No
 
 
 def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "journal-a"))
     service, store = _service(tmp_path)
     handler = _managed_handler(service, store)
     native = {"thread_id": "owned-managed-thread", "host_turn_id": "native-turn-1"}
@@ -140,6 +143,11 @@ def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding
         "loopx_operation", {"action": "prepare", "request": request}, native
     )
     assert prepared["ok"] is True and prepared["execution_allowed"] is False
+    with monkeypatch.context() as changed_route:
+        changed_route.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "journal-b"))
+        blocked = handler("loopx_operation", {"action": "prepare", "request": request}, native)
+        assert blocked["error"] == "delivery_outcome_unknown" and blocked["execution_allowed"] is False
+        assert len(store.list()) == 1
     proposal = prepared["proposal"]
     executor = proposal["normalized_parameters"]["executor"]
     assert executor["kind"] == "managed_turn"

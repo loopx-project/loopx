@@ -7,8 +7,11 @@ import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
+from ...public_safe_text import find_private_text_match, find_public_safe_local_path
+from ..runtime.public_safety import validate_public_safe_value
 from .release_metadata import checkout_release_metadata
 
 
@@ -18,12 +21,39 @@ RELEASE_EVALUATION_SCHEMA_VERSION = "loopx_release_evaluation_v0"
 RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION = (
     "release_evaluation_gate_receipt_v0"
 )
+HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION = (
+    "held_out_verify_tree_attestation_v0"
+)
 
 _SEMVER_RE = re.compile(
     r"^(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
     r"(?:[-+][0-9A-Za-z.-]+)?$"
 )
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ATTESTATION_TOKEN_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.:@+/\-]{0,159}$"
+)
+_PRIVATE_SUITE_REF_RE = re.compile(
+    r"(?:^|[\s/\\'\"`(\[:=])suites[/\\]", re.IGNORECASE
+)
+_HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS = frozenset(
+    {
+        "schema_version",
+        "pack_id",
+        "tier",
+        "candidate_core_sha",
+        "pinned_tree_sha",
+        "manifest_sha256",
+        "passed_count",
+        "failed_count",
+        "skipped_count",
+        "exit_code",
+        "generated_at",
+        "attestation_sha256",
+    }
+)
+_DEFAULT_HELD_OUT_VERIFY_TREE_B_CAP = 16.0
 _EXPECTED_DOMAIN_IDS = ("D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8")
 _EVALUATION_MODES = ("retrospective_git_audit", "release_gate_qualified")
 _GENERATION_STATUSES = ("eol", "superseded", "active_stable", "candidate", "horizon")
@@ -42,8 +72,11 @@ class _RubricSpec:
     d_cap: float
     b_dual_stack_ci_cap: float | None
     c_regression_cap: float | None
+    b_held_out_verify_tree_cap: float | None = None
+    require_held_out_verify_tree_attestation: bool = False
     superseded_by: str | None = None
     superseded_from_series: str | None = None
+    retained_through_series: str | None = None
 
 
 def parse_semver_tuple(version: str) -> tuple[int, int, int]:
@@ -144,8 +177,9 @@ def _as_sequence(value: object, *, field: str) -> Sequence[object]:
 def _parse_caps(
     raw_caps: object,
     *,
+    container: Mapping[str, object] | None = None,
     prefix: str,
-) -> tuple[float, float, float | None, float | None]:
+) -> tuple[float, float, float | None, float | None, float | None, bool]:
     caps = _as_mapping(raw_caps, field=f"{prefix}.anti_bloat_caps")
     c_cap = _as_float(
         caps.get("c_without_paired_public_evidence_max"),
@@ -163,7 +197,69 @@ def _parse_caps(
         caps.get("c_when_kv_cache_or_control_tax_regression_max"),
         field=f"{prefix}.anti_bloat_caps.c_when_kv_cache_or_control_tax_regression_max",
     )
-    return c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap
+    b_held_out_max = _as_optional_float(
+        caps.get("b_without_held_out_verify_tree_attestation_max"),
+        field=f"{prefix}.anti_bloat_caps.b_without_held_out_verify_tree_attestation_max",
+    )
+    b_held_out_alias = _as_optional_float(
+        caps.get("b_held_out_verify_tree_cap"),
+        field=f"{prefix}.anti_bloat_caps.b_held_out_verify_tree_cap",
+    )
+    if (
+        b_held_out_max is not None
+        and b_held_out_alias is not None
+        and abs(b_held_out_max - b_held_out_alias) > 1e-6
+    ):
+        raise ValueError(
+            f"{prefix}.anti_bloat_caps conflicting held-out VerifyTree B caps"
+        )
+    b_held_out_verify_tree_cap = (
+        b_held_out_max if b_held_out_max is not None else b_held_out_alias
+    )
+
+    cap_require = caps.get("require_held_out_verify_tree_attestation")
+    top_require = (
+        container.get("require_held_out_verify_tree_attestation")
+        if container is not None
+        else None
+    )
+    cap_require_bool = (
+        _as_bool(
+            cap_require,
+            field=f"{prefix}.anti_bloat_caps.require_held_out_verify_tree_attestation",
+        )
+        if cap_require is not None
+        else None
+    )
+    top_require_bool = (
+        _as_bool(
+            top_require,
+            field=f"{prefix}.require_held_out_verify_tree_attestation",
+        )
+        if top_require is not None
+        else None
+    )
+    if (
+        cap_require_bool is not None
+        and top_require_bool is not None
+        and cap_require_bool != top_require_bool
+    ):
+        raise ValueError(
+            f"{prefix} conflicting require_held_out_verify_tree_attestation flags"
+        )
+    require_held_out = bool(
+        top_require_bool if top_require_bool is not None else cap_require_bool
+    )
+    if require_held_out and b_held_out_verify_tree_cap is None:
+        b_held_out_verify_tree_cap = _DEFAULT_HELD_OUT_VERIFY_TREE_B_CAP
+    return (
+        c_cap,
+        d_cap,
+        b_dual_stack_ci_cap,
+        c_regression_cap,
+        b_held_out_verify_tree_cap,
+        require_held_out,
+    )
 
 
 def _parse_archived_rubric_snapshot(
@@ -202,6 +298,12 @@ def _parse_archived_rubric_snapshot(
     )
     if superseded_from is not None:
         parse_semver_tuple(superseded_from)
+    retained_through = _as_optional_str(
+        snapshot.get("retained_through_series"),
+        field=f"{prefix}.retained_through_series",
+    )
+    if retained_through is not None:
+        parse_semver_tuple(retained_through)
 
     weights_map = _as_mapping(
         snapshot.get("domain_weights"), field=f"{prefix}.domain_weights"
@@ -214,8 +316,15 @@ def _parse_archived_rubric_snapshot(
     if abs(sum(weights.values()) - 1.0) > 1e-6:
         raise ValueError(f"{prefix} domain weights must sum to 1.0")
 
-    c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap = _parse_caps(
-        snapshot.get("anti_bloat_caps"), prefix=prefix
+    (
+        c_cap,
+        d_cap,
+        b_dual_stack_ci_cap,
+        c_regression_cap,
+        b_held_out_verify_tree_cap,
+        require_held_out_verify_tree_attestation,
+    ) = _parse_caps(
+        snapshot.get("anti_bloat_caps"), container=snapshot, prefix=prefix
     )
     raw_ids = [
         _as_str(item, field=f"{prefix}.battleline_ids")
@@ -250,8 +359,13 @@ def _parse_archived_rubric_snapshot(
         d_cap=d_cap,
         b_dual_stack_ci_cap=b_dual_stack_ci_cap,
         c_regression_cap=c_regression_cap,
+        b_held_out_verify_tree_cap=b_held_out_verify_tree_cap,
+        require_held_out_verify_tree_attestation=(
+            require_held_out_verify_tree_attestation
+        ),
         superseded_by=superseded_by,
         superseded_from_series=superseded_from,
+        retained_through_series=retained_through,
     )
 
 
@@ -275,8 +389,15 @@ def _validate_horizon(
     if effective_from is not None:
         parse_semver_tuple(effective_from)
 
-    c_cap, d_cap, b_dual_stack_ci_cap, c_regression_cap = _parse_caps(
-        horizon.get("anti_bloat_caps"), prefix="horizon"
+    (
+        c_cap,
+        d_cap,
+        b_dual_stack_ci_cap,
+        c_regression_cap,
+        b_held_out_verify_tree_cap,
+        require_held_out_verify_tree_attestation,
+    ) = _parse_caps(
+        horizon.get("anti_bloat_caps"), container=horizon, prefix="horizon"
     )
     domains = _as_sequence(horizon.get("domains"), field="horizon.domains")
     weights: dict[str, float] = {}
@@ -320,6 +441,10 @@ def _validate_horizon(
         d_cap=d_cap,
         b_dual_stack_ci_cap=b_dual_stack_ci_cap,
         c_regression_cap=c_regression_cap,
+        b_held_out_verify_tree_cap=b_held_out_verify_tree_cap,
+        require_held_out_verify_tree_attestation=(
+            require_held_out_verify_tree_attestation
+        ),
     )
 
     archived_specs: dict[str, _RubricSpec] = {}
@@ -508,6 +633,230 @@ def _validate_domain_map(
     return normalized
 
 
+def _contains_private_verify_tree_text(value: object) -> bool:
+    if isinstance(value, Mapping):
+        return any(
+            _contains_private_verify_tree_text(k)
+            or _contains_private_verify_tree_text(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return any(_contains_private_verify_tree_text(item) for item in value)
+    if not isinstance(value, str):
+        return False
+    return (
+        find_public_safe_local_path(value) is not None
+        or _PRIVATE_SUITE_REF_RE.search(value) is not None
+        or find_private_text_match(value) is not None
+    )
+
+
+def _is_safe_attestation_token(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or ".." in text:
+        return False
+    if _SAFE_ATTESTATION_TOKEN_RE.fullmatch(text) is None:
+        return False
+    return not _contains_private_verify_tree_text(text)
+
+
+def _is_valid_iso_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+@dataclass(frozen=True)
+class _HeldOutVerifyTreeAttestationCheck:
+    qualified: bool
+    errors: list[str]
+    qualification_issues: list[str]
+
+
+def _inspect_held_out_verify_tree_attestation(
+    raw_attestation: object,
+    *,
+    expected_commit: str | None = None,
+) -> _HeldOutVerifyTreeAttestationCheck:
+    """Separate hard structural/public-safe errors from passing qualification status."""
+    if not isinstance(raw_attestation, Mapping):
+        return _HeldOutVerifyTreeAttestationCheck(
+            qualified=False,
+            errors=["held_out_verify_tree_attestation_must_be_object"],
+            qualification_issues=[],
+        )
+
+    errors: list[str] = []
+    qualification_issues: list[str] = []
+    private_leak = _contains_private_verify_tree_text(raw_attestation)
+    if not private_leak:
+        try:
+            validate_public_safe_value(
+                raw_attestation, path="held_out_verify_tree_attestation"
+            )
+        except ValueError:
+            private_leak = True
+    if private_leak:
+        errors.append("held_out_verify_tree_attestation_private_content")
+
+    unknown = sorted(
+        str(key)
+        for key in raw_attestation
+        if str(key) not in _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS
+    )
+    if unknown:
+        errors.append(
+            f"held_out_verify_tree_attestation_unexpected_fields:{','.join(unknown)}"
+        )
+
+    missing = sorted(
+        field
+        for field in _HELD_OUT_VERIFY_TREE_ATTESTATION_FIELDS
+        if field not in raw_attestation
+    )
+    if missing:
+        errors.append(
+            f"held_out_verify_tree_attestation_missing_fields:{','.join(missing)}"
+        )
+
+    if (
+        "schema_version" in raw_attestation
+        and raw_attestation.get("schema_version")
+        != HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION
+    ):
+        errors.append("held_out_verify_tree_attestation_invalid_schema_version")
+
+    if "pack_id" in raw_attestation and not _is_safe_attestation_token(
+        raw_attestation.get("pack_id")
+    ):
+        errors.append("held_out_verify_tree_attestation_invalid_pack_id")
+
+    if "tier" in raw_attestation and not _is_safe_attestation_token(
+        raw_attestation.get("tier")
+    ):
+        errors.append("held_out_verify_tree_attestation_invalid_tier")
+
+    if "candidate_core_sha" in raw_attestation:
+        raw_core_sha = raw_attestation.get("candidate_core_sha")
+        if (
+            not isinstance(raw_core_sha, str)
+            or _HEX_SHA_RE.fullmatch(raw_core_sha.strip().lower()) is None
+        ):
+            errors.append(
+                "held_out_verify_tree_attestation_invalid_candidate_core_sha"
+            )
+        elif (
+            expected_commit is not None
+            and raw_core_sha.strip().lower() != expected_commit.strip().lower()
+        ):
+            qualification_issues.append(
+                "held_out_verify_tree_attestation_commit_mismatch"
+            )
+
+    if "pinned_tree_sha" in raw_attestation:
+        raw_tree_sha = raw_attestation.get("pinned_tree_sha")
+        if (
+            not isinstance(raw_tree_sha, str)
+            or _HEX_SHA_RE.fullmatch(raw_tree_sha.strip().lower()) is None
+        ):
+            errors.append(
+                "held_out_verify_tree_attestation_invalid_pinned_tree_sha"
+            )
+
+    for digest_field in ("manifest_sha256", "attestation_sha256"):
+        if digest_field in raw_attestation:
+            raw_digest = raw_attestation.get(digest_field)
+            if (
+                not isinstance(raw_digest, str)
+                or _HEX_64_RE.fullmatch(raw_digest.strip().lower()) is None
+            ):
+                errors.append(
+                    f"held_out_verify_tree_attestation_invalid_{digest_field}"
+                )
+
+    for count_field in ("passed_count", "failed_count", "skipped_count"):
+        if count_field in raw_attestation:
+            raw_count = raw_attestation.get(count_field)
+            if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+                errors.append(
+                    f"held_out_verify_tree_attestation_invalid_{count_field}"
+                )
+
+    if "exit_code" in raw_attestation:
+        raw_exit = raw_attestation.get("exit_code")
+        if isinstance(raw_exit, bool) or not isinstance(raw_exit, int):
+            errors.append("held_out_verify_tree_attestation_invalid_exit_code")
+
+    if "generated_at" in raw_attestation and not _is_valid_iso_timestamp(
+        raw_attestation.get("generated_at")
+    ):
+        errors.append("held_out_verify_tree_attestation_invalid_generated_at")
+
+    exit_code_val = raw_attestation.get("exit_code")
+    failed_count_val = raw_attestation.get("failed_count")
+    if (
+        not isinstance(exit_code_val, bool)
+        and isinstance(exit_code_val, int)
+        and not isinstance(failed_count_val, bool)
+        and isinstance(failed_count_val, int)
+        and failed_count_val >= 0
+        and (exit_code_val != 0 or failed_count_val != 0)
+    ):
+        qualification_issues.append("held_out_verify_tree_attestation_failed")
+
+    deduped_errors = sorted(set(errors))
+    deduped_qualification = sorted(set(qualification_issues))
+    return _HeldOutVerifyTreeAttestationCheck(
+        qualified=(not deduped_errors and not deduped_qualification),
+        errors=deduped_errors,
+        qualification_issues=deduped_qualification,
+    )
+
+
+def validate_held_out_verify_tree_attestation(
+    raw_attestation: object,
+    *,
+    expected_commit: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Validate whether a public-safe held_out_verify_tree_attestation_v0 receipt qualifies."""
+    check = _inspect_held_out_verify_tree_attestation(
+        raw_attestation, expected_commit=expected_commit
+    )
+    return check.qualified, sorted(set([*check.errors, *check.qualification_issues]))
+
+
+def _extract_held_out_verify_tree_attestation(
+    evaluation: Mapping[str, object],
+    *,
+    issues: list[str],
+) -> tuple[bool, object | None]:
+    top_val = evaluation.get("held_out_verify_tree_attestation")
+    top_present = top_val is not None
+    qual = evaluation.get("qualification_evidence")
+    qual_val = (
+        qual.get("held_out_verify_tree_attestation")
+        if isinstance(qual, Mapping)
+        else None
+    )
+    qual_present = qual_val is not None
+
+    if top_present and qual_present and top_val != qual_val:
+        issues.append("conflicting_held_out_verify_tree_attestation")
+        return True, None
+    if top_present:
+        return True, top_val
+    if qual_present:
+        return True, qual_val
+    return False, None
+
+
 def _validate_battlelines(
     evaluation: Mapping[str, object],
     *,
@@ -515,6 +864,8 @@ def _validate_battlelines(
     a_domains: Mapping[str, float],
     candidate_major: int,
     issues: list[str],
+    has_valid_held_out_attestation: bool = False,
+    enforce_held_out_attestation_cap: bool = True,
 ) -> None:
     raw_lines = _as_sequence(evaluation.get("battlelines"), field="evaluation.battlelines")
     seen_scores: dict[str, float] = {}
@@ -582,6 +933,15 @@ def _validate_battlelines(
                 and dim_values["C"] > spec.c_regression_cap
             ):
                 issues.append(f"c_cap_exceeded_when_kv_cache_or_control_tax_regression:{bid}")
+        if (
+            enforce_held_out_attestation_cap
+            and spec.b_held_out_verify_tree_cap is not None
+            and not has_valid_held_out_attestation
+            and dim_values["B"] > spec.b_held_out_verify_tree_cap
+        ):
+            issues.append(
+                f"b_cap_exceeded_without_held_out_verify_tree_attestation:{bid}"
+            )
         if bid == "7.2" and not benchmark_uplift_claimed:
             if paired or dim_values["C"] > spec.c_cap:
                 issues.append("benchmark_uplift_claim_inconsistent:7.2")
@@ -819,6 +1179,144 @@ def _load_validated_ledger_rubrics(
     )
 
 
+def _required_archived_rubrics_for_version(
+    expected_version: str,
+    *,
+    resolved_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+) -> list[str]:
+    target_series = parse_semver_tuple(expected_version)[:2]
+    required: list[str] = []
+    for rubric_id in sorted(archived_specs):
+        if rubric_id == resolved_spec.rubric_version:
+            continue
+        arch_spec = archived_specs[rubric_id]
+        if arch_spec.retained_through_series is None:
+            continue
+        through_series = parse_semver_tuple(arch_spec.retained_through_series)[:2]
+        if target_series > through_series:
+            continue
+        if (
+            arch_spec.effective_from_series is not None
+            and target_series < parse_semver_tuple(arch_spec.effective_from_series)[:2]
+        ):
+            continue
+        required.append(rubric_id)
+    return required
+
+
+def _validate_archived_assessments(
+    evaluation: Mapping[str, object],
+    *,
+    expected_version: str,
+    resolved_spec: _RubricSpec,
+    archived_specs: Mapping[str, _RubricSpec],
+    disk_archived_specs: Mapping[str, _RubricSpec] | None,
+    scope: str,
+    scope_valid: bool,
+    issues: list[str],
+) -> None:
+    required_rubrics = _required_archived_rubrics_for_version(
+        expected_version,
+        resolved_spec=resolved_spec,
+        archived_specs=archived_specs,
+    )
+    raw_archived = evaluation.get("archived_assessments")
+    if raw_archived is None:
+        for rubric_id in required_rubrics:
+            issues.append(f"missing_required_archived_assessment:{rubric_id}")
+        return
+    archived_map = _as_mapping(raw_archived, field="evaluation.archived_assessments")
+    for rubric_id in required_rubrics:
+        if rubric_id not in archived_map:
+            issues.append(f"missing_required_archived_assessment:{rubric_id}")
+    for raw_key, raw_entry in archived_map.items():
+        rubric_id = _as_str(raw_key, field="evaluation.archived_assessments.key")
+        arch_spec = archived_specs.get(rubric_id)
+        if arch_spec is None:
+            issues.append(f"unknown_archived_assessment_rubric:{rubric_id}")
+            continue
+        entry = _as_mapping(
+            raw_entry, field=f"evaluation.archived_assessments.{rubric_id}"
+        )
+        specs_to_check = [arch_spec]
+        if disk_archived_specs is not None and rubric_id in disk_archived_specs:
+            disk_spec = disk_archived_specs[rubric_id]
+            if disk_spec != arch_spec:
+                specs_to_check.append(disk_spec)
+
+        arch_a = _as_mapping(
+            entry.get("a_scale"),
+            field=f"archived_assessments.{rubric_id}.a_scale",
+        )
+        arch_a_reported = _as_float(
+            arch_a.get("score"),
+            field=f"archived_assessments.{rubric_id}.a_scale.score",
+        )
+        raw_lines = entry.get("battlelines")
+        has_battlelines = (
+            raw_lines is not None
+            and len(
+                _as_sequence(
+                    raw_lines,
+                    field=f"archived_assessments.{rubric_id}.battlelines",
+                )
+            )
+            > 0
+        )
+        for spec in specs_to_check:
+            sub_issues: list[str] = []
+            arch_a_domains = _validate_domain_map(
+                arch_a.get("domain_scores"),
+                weights=spec.weights,
+                reported_total=arch_a_reported,
+                label="a_scale",
+                issues=sub_issues,
+            )
+            if has_battlelines:
+                arch_b = _as_mapping(
+                    entry.get("b_scale"),
+                    field=f"archived_assessments.{rubric_id}.b_scale",
+                )
+                arch_major = _as_int(
+                    arch_b.get("generation_major"),
+                    field=f"archived_assessments.{rubric_id}.b_scale.generation_major",
+                )
+                synthetic_eval: dict[str, object] = {
+                    "qualification_evidence": evaluation.get("qualification_evidence"),
+                    "a_scale": arch_a,
+                    "b_scale": arch_b,
+                    "battlelines": raw_lines,
+                }
+                _validate_battlelines(
+                    synthetic_eval,
+                    spec=spec,
+                    a_domains=arch_a_domains,
+                    candidate_major=arch_major,
+                    issues=sub_issues,
+                )
+            elif scope_valid and scope == "full_41_battlelines":
+                sub_issues.append("missing_battlelines_for_full_scope")
+            elif entry.get("b_scale") is not None:
+                arch_b = _as_mapping(
+                    entry.get("b_scale"),
+                    field=f"archived_assessments.{rubric_id}.b_scale",
+                )
+                arch_b_score = _as_optional_float(
+                    arch_b.get("score"),
+                    field=f"archived_assessments.{rubric_id}.b_scale.score",
+                )
+                if arch_b_score is not None:
+                    _validate_domain_map(
+                        arch_b.get("domain_scores"),
+                        weights=spec.weights,
+                        reported_total=arch_b_score,
+                        label="b_scale",
+                        issues=sub_issues,
+                    )
+            issues.extend(f"archived_{rubric_id}:{item}" for item in sub_issues)
+
+
 def _validate_evaluation_against_specs(
     evaluation: Mapping[str, object],
     *,
@@ -854,6 +1352,33 @@ def _validate_evaluation_against_specs(
         enforce_clean_gate=enforce_clean_gate,
         issues=issues,
     )
+    expected_commit: str | None = None
+    if candidate_source is not None and isinstance(
+        candidate_source.get("git_commit"), str
+    ):
+        cand_sha = str(candidate_source.get("git_commit")).strip().lower()
+        if _HEX_SHA_RE.fullmatch(cand_sha):
+            expected_commit = cand_sha
+    if expected_commit is None:
+        raw_source = evaluation.get("source")
+        if isinstance(raw_source, Mapping) and isinstance(
+            raw_source.get("git_commit"), str
+        ):
+            src_sha = str(raw_source.get("git_commit")).strip().lower()
+            if _HEX_SHA_RE.fullmatch(src_sha):
+                expected_commit = src_sha
+
+    has_att_field, raw_att = _extract_held_out_verify_tree_attestation(
+        evaluation, issues=issues
+    )
+    has_valid_held_out_attestation = False
+    if has_att_field and raw_att is not None:
+        att_check = _inspect_held_out_verify_tree_attestation(
+            raw_att, expected_commit=expected_commit
+        )
+        issues.extend(att_check.errors)
+        has_valid_held_out_attestation = att_check.qualified
+
     resolved_spec = _resolve_rubric_for_evaluation(
         evaluation,
         active_spec=active_spec,
@@ -912,7 +1437,19 @@ def _validate_evaluation_against_specs(
                 a_domains=a_domains,
                 candidate_major=candidate_major,
                 issues=issues,
+                has_valid_held_out_attestation=has_valid_held_out_attestation,
             )
+
+    _validate_archived_assessments(
+        evaluation,
+        expected_version=expected_version,
+        resolved_spec=resolved_spec,
+        archived_specs=archived_specs,
+        disk_archived_specs=disk_archived_specs,
+        scope=scope,
+        scope_valid=scope_valid,
+        issues=issues,
+    )
 
     if prior_major_for_gate is not None:
         candidate_major = parse_semver_tuple(expected_version)[0]
@@ -1198,6 +1735,7 @@ def _validate_horizon_target_generations(
             a_domains=a_domains,
             candidate_major=major,
             issues=gen_issues,
+            enforce_held_out_attestation_cap=False,
         )
         issues.extend(f"horizon_target_gen_{major}:{item}" for item in gen_issues)
     return sorted(set(issues))

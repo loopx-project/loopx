@@ -30,6 +30,7 @@ from .card_callback import (
     read_callback_card_content,
     update_callback_card,
 )
+from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
 from .goal_channel_delivery_contract import (
     goal_channel_binding_digest,
@@ -40,7 +41,7 @@ from .goal_channel_message_delivery import (
     GoalChannelMessageDeliverySession,
     resolve_bound_goal_channel,
 )
-from .identity_shapes import require_card_callback_identity
+from .identity_shapes import LARK_MESSAGE_ID_SEARCH, require_card_callback_identity
 from .cli_transport import CommandRunner, default_subprocess_runner
 
 
@@ -503,7 +504,8 @@ def deliver_goal_channel_operation_card(
         Callable[[Mapping[str, Any], Path], Mapping[str, Any]] | None
     ) = None,
 ) -> dict[str, Any]:
-    store = ChatActionStore(action_store_root)
+    delivery_journal = OperationDeliveryJournal(runtime_root)
+    store = ChatActionStore(action_store_root, operation_delivery_journal=delivery_journal)
     proposal = store.load(proposal_id)
     if proposal is None:
         raise ValueError("typed operation proposal was not found")
@@ -527,6 +529,32 @@ def deliver_goal_channel_operation_card(
     )
     card_digest = _digest(card)
     key = str(operation["confirmation_digest"])
+    delivery_binding = {
+        "provider": "lark",
+        "chat_id": route["chat_id"],
+        "app_id": route["bot_app_id"],
+        "binding_digest": goal_channel_binding_digest(binding),
+        "card_digest": card_digest,
+    }
+    prior_delivery = operation.get("delivery")
+    dispatch = store.operation_delivery_dispatch(proposal)
+    delivery_evidence = prior_delivery if prior_delivery is not None else dispatch
+    prior_message_id = None
+    if delivery_evidence is not None:
+        prior_message_id = delivery_evidence.get("message_id") if isinstance(delivery_evidence, Mapping) else None
+        if (
+            not isinstance(delivery_evidence, Mapping)
+            or prior_delivery is not None and prior_message_id is None
+            or prior_message_id is not None and (
+                not isinstance(prior_message_id, str) or not LARK_MESSAGE_ID_SEARCH.fullmatch(prior_message_id)
+            )
+            or any(delivery_evidence.get(field) != value for field, value in delivery_binding.items())
+        ):
+            raise GoalChannelDeliveryStageError(
+                "The recorded operation card belongs to a different delivery binding",
+                blocker="delivery_receipt_conflict",
+                failure_stage="prepare_delivery_transaction",
+            )
     if not execute:
         return operation_packet(
             ok=True,
@@ -554,6 +582,20 @@ def deliver_goal_channel_operation_card(
             agent_id=agent_id,
         )
 
+    attempt_id: str | None = None
+
+    def reserve_dispatch() -> None:
+        nonlocal attempt_id
+        try:
+            attempt_id = store.start_operation_delivery(proposal_id, confirmation_digest=key, binding=delivery_binding)
+        except ActionConflictError as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel operation delivery requires reconciliation before sending",
+                blocker="delivery_outcome_unknown",
+                failure_stage="prepare_delivery_transaction",
+                external_write_performed=None,
+            ) from exc
+
     session = GoalChannelMessageDeliverySession(
         goal_id=goal_id,
         binding=binding,
@@ -562,6 +604,7 @@ def deliver_goal_channel_operation_card(
         history_start_at=str(proposal["created_at"]),
         resolve_current_binding=resolve_current,
         runner=runner,
+        before_send=reserve_dispatch,
     )
     if session.verify(route) is not True:
         raise GoalChannelDeliveryStageError(
@@ -574,8 +617,31 @@ def deliver_goal_channel_operation_card(
     build_goal_channel_operation_card(
         proposal, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000)
     )
-    sent = dict(session.send(card, key, route))
+    try:
+        sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
+    except GoalChannelDeliveryStageError as exc:
+        if attempt_id is not None and exc.no_write_evidence is not None:
+            try:
+                delivery_journal.record_rejection(proposal, attempt_id, exc.no_write_evidence)
+            except (ActionConflictError, OSError, ValueError) as record_error:
+                raise GoalChannelDeliveryStageError(
+                    "Goal Channel could not preserve the send rejection",
+                    blocker="delivery_receipt_write_failed",
+                    failure_stage="record_delivery_rejection",
+                    external_write_performed=None,
+                ) from record_error
+        raise
     message_id = str(sent.get("message_id") or "")
+    if sent.get("external_write_performed") is True:
+        try:
+            delivery_journal.record_locator(proposal, message_id, attempt_id=attempt_id)
+        except (ActionConflictError, KeyError, OSError, ValueError) as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel accepted the operation card but its locator could not be saved",
+                blocker="delivery_receipt_write_failed",
+                failure_stage="record_delivery_locator",
+                external_write_performed=True,
+            ) from exc
     try:
         observed = dict(session.readback(message_id))
     except Exception as exc:
@@ -608,12 +674,8 @@ def deliver_goal_channel_operation_card(
         store.record_operation_delivery(
             proposal_id,
             delivery={
-                "provider": "lark",
+                **delivery_binding,
                 "message_id": message_id,
-                "chat_id": route["chat_id"],
-                "app_id": route["bot_app_id"],
-                "binding_digest": goal_channel_binding_digest(binding),
-                "card_digest": card_digest,
                 "delivered_at": datetime.now(timezone.utc).isoformat(),
             },
         )

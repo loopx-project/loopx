@@ -39,7 +39,7 @@ test('handover GET assembles exact Claude instance and session coordinates witho
       // The clean brief of the auto handover: no coordinates to leak, just where to look.
       assert.match(empty.summary,/# 接手/);
       assert.ok(empty.summary.includes(cwd), 'the working directory is in it');
-      assert.ok(empty.summary.includes(`loochat history ${thread.id}`));
+      assert.ok(empty.summary.includes(`loopx-context history ${thread.id}`));
       assert.equal((await api(`/api/threads/${thread.id}/turns`, {text:'继续完成测试'})).status,202);
       let ready = false;
       for (let n=0;n<100;n++) {
@@ -51,7 +51,7 @@ test('handover GET assembles exact Claude instance and session coordinates witho
       const session = join(accounts[i], 'projects', cwd.replace(/[^a-zA-Z0-9]/g,'-'), 'shared-session-id.jsonl');
       const fileBefore = readFileSync(session,'utf8');
       const result = await (await api(`/api/threads/${thread.id}/handover`)).json() as {summary:string};
-      for (const value of ['# 接手', `loochat history ${thread.id}`, '继续完成测试', '## 进度（hub 从记录整理，可能不全）']) assert.ok(result.summary.includes(value), value);
+      for (const value of ['# 接手', `loopx-context history ${thread.id}`, '继续完成测试', '## 进度（hub 从记录整理，可能不全）']) assert.ok(result.summary.includes(value), value);
       assert.doesNotMatch(result.summary,/never-copy-this|ANTHROPIC_API_KEY|FAKE_SESSION_ROOT|account-/, 'neither account\u2019s coordinates or secrets appear');
       assert.deepEqual(manager.listEventsSince(thread.id,0),eventsBefore);
       assert.equal(readFileSync(session,'utf8'),fileBefore);
@@ -59,7 +59,7 @@ test('handover GET assembles exact Claude instance and session coordinates witho
         await api(`/api/threads/${thread.id}/turns`, {text:'slow'});
         const running = await api(`/api/threads/${thread.id}/handover`);
         assert.equal(running.status,200,'works while the source is running');
-        assert.ok((await running.json() as {summary:string}).summary.includes(`loochat history ${thread.id}`));
+        assert.ok((await running.json() as {summary:string}).summary.includes(`loopx-context history ${thread.id}`));
       }
     }
     // An existing worktree may predate the hub and have no hub worktree metadata.

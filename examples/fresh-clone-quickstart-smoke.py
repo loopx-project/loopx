@@ -49,7 +49,7 @@ def main() -> int:
         root = Path(tmp)
         clone = root / "loopx"
         run(
-            ["git", "clone", "--quiet", "--no-local", str(REPO_ROOT), str(clone)],
+            ["git", "clone", "--quiet", "--depth", "1", "--no-local", str(REPO_ROOT), str(clone)],
             cwd=root,
             env=os.environ.copy(),
         )

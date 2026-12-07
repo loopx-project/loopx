@@ -82,12 +82,22 @@ def _check_snapshot(value: Any) -> dict[str, Any]:
     }
 
 
+def _item_identity_key(item: Mapping[str, Any]) -> str:
+    number_text = str(item.get("number") or "").strip()
+    repo = str(item.get("repository") or "").strip().casefold()
+    if repo and number_text:
+        return f"{repo}#{number_text}"
+    return number_text
+
+
 def _pr_snapshot(
     item: Mapping[str, Any],
     *,
     review_priority: PullRequestReviewPriority,
 ) -> dict[str, Any]:
+    item_repository = str(item.get("repository") or "").strip()
     snapshot = {
+        **({"repository": item_repository} if item_repository else {}),
         "number": item.get("number"),
         "state": _upper(item.get("state"), "OPEN"),
         "head_oid": str(item.get("head_oid") or "").strip(),
@@ -143,9 +153,9 @@ def _previous_items(value: Any) -> dict[str, Mapping[str, Any]]:
     for item in items:
         if not isinstance(item, Mapping):
             continue
-        number = str(item.get("number") or "").strip()
-        if number:
-            result[number] = item
+        identity = _item_identity_key(item)
+        if identity:
+            result[identity] = item
     return result
 
 
@@ -265,7 +275,8 @@ def _candidate_packet(
     number = item.get("number")
     head_oid = str(item.get("head_oid") or "").strip()
     url = str(item.get("url") or "").strip()
-    task_repository = f"git:github.com/{repository}" if repository else None
+    candidate_repository = str(item.get("repository") or repository or "").strip()
+    task_repository = f"git:github.com/{candidate_repository}" if candidate_repository else None
     verb = {
         "audit_pull_request_exact_head": "Fresh-audit",
         "rereview_pull_request_exact_head": "Re-review",
@@ -279,7 +290,7 @@ def _candidate_packet(
     )
     return {
         "schema_version": CANDIDATE_SCHEMA_VERSION,
-        "repository": repository or None,
+        "repository": candidate_repository or None,
         "number": number,
         "url": url or None,
         "head_oid": head_oid,
@@ -294,7 +305,7 @@ def _candidate_packet(
             "task_class": "advancement_task",
             "action_kind": action_kind,
             "task_repository": task_repository,
-            "target_key": f"github-pr-review:{repository}#{number}@{head_oid}",
+            "target_key": f"github-pr-review:{candidate_repository}#{number}@{head_oid}",
             "required_capabilities": ["network", "external_evidence_poll"],
             "text": text,
         },
@@ -501,6 +512,7 @@ def build_pull_request_review_queue_observation(
         {
             key: item[key]
             for key in (
+                "repository",
                 "number",
                 "fingerprint",
                 "head_oid",
@@ -509,7 +521,7 @@ def build_pull_request_review_queue_observation(
             )
             if key in item
         }
-        for item in sorted(ranked_items, key=lambda row: str(row.get("number")))
+        for item in sorted(ranked_items, key=lambda row: _item_identity_key(row))
     ]
     queue_fingerprint = _fingerprint(
         {
@@ -528,13 +540,14 @@ def build_pull_request_review_queue_observation(
     changed = [
         item
         for item in ranked_items
-        if str(prior_items.get(str(item.get("number")), {}).get("fingerprint") or "")
+        if str(prior_items.get(_item_identity_key(item), {}).get("fingerprint") or "")
         != str(item.get("fingerprint") or "")
     ]
+    current_identities = {_item_identity_key(item) for item in ranked_items}
     removed_numbers = sorted(
-        number
-        for number in prior_items
-        if number not in {str(item.get("number")) for item in ranked_items}
+        str(prior_items[identity].get("number") or identity)
+        for identity in prior_items
+        if identity not in current_identities
     )
     unchanged = previous_fingerprint == queue_fingerprint
     observation_state = "observed_unchanged" if unchanged else "material_transition"
@@ -564,7 +577,7 @@ def build_pull_request_review_queue_observation(
             break
     if observation_state == "material_transition":
         for item in changed if candidate is None else []:
-            prior = prior_items.get(str(item.get("number")), {})
+            prior = prior_items.get(_item_identity_key(item), {})
             action = _candidate_action(item)
             became_approved = (
                 action is not None

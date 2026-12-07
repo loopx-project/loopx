@@ -433,6 +433,20 @@ rather than hand-editing the automation body.
 and `within_budget`; generator diagnostics and duplicate commands stay out of
 the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
+The recurring Codex App JSON loader can reuse standing instructions in the same
+native session and workspace. A successful shell hook supplies a private
+transcript cursor. At the next wake the loader checks the bounded native tool
+output following that cursor for the complete packet and matching body digest.
+After a workspace move, a fresh wake can establish presentation when the native
+root Turn records confirm its current workspace. A missing or conflicting
+Turn record keeps the full body. General context replay retains its own
+workspace checks.
+A wrapper that returns only the exit code leaves the next wake in full.
+A verified repeat carries the current scope, caller rules and admission commands.
+A changed body, unavailable evidence, session start, interruption or compaction
+restores the full instructions. Markdown always shows the full body. The
+receipt covers presentation and grants no execution or settlement authority.
+
 `upgrade-plan --format json` also carries that richer budget summary inside
 each generated prompt, so local default-promotion checks can flag prompt bloat
 without parsing prose or relying on a chat thread.
@@ -716,8 +730,10 @@ retain its identity, and read back its prompt/status. Otherwise call it only whe
 RRULE update, run `loopx` with
 `scheduler_hint.app_automation.ack_hint.cli_args`; current payloads use
 `quota scheduler-ack-current` so LoopX re-reads the latest hint and owns the
-progression/reset state. The ACK settles that RRULE; an immediate final guard
-may verify the same target but must not be treated as another elapsed poll.
+progression/reset state. The ACK settles that RRULE. Its
+`post_ack_contract.owner=host` scopes the wait to the next scheduling decision.
+Follow the original Turn contract for work and settlement still due. An immediate
+final guard may verify the same target without advancing the poll clock.
 Attempt the host update at most once per hint and
 turn. If it fails or times out, do not retry or ACK; run
 `scheduler_hint.app_automation.failure_hint.cli_args` once to persist the failed

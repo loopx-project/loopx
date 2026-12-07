@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, overload
 
@@ -63,6 +64,7 @@ from .acceptance import (
 from .ack_policy import (
     attach_rejected_replan_feedback,
     autonomous_replan_ack_satisfies_obligation,
+    receipt_bound_delegation_successor_candidate,
     replan_successor_transition_ack,
 )
 from .fallback_source import (
@@ -791,16 +793,13 @@ def _build_vision_acceptance_gap_obligation(
 ) -> Payload:
     acceptance_held = any(gap.get("kind") in GOAL_ACCEPTANCE_HOLD_TRIGGERS for gap in compact_acceptance_gaps)
     trigger_gaps = compact_acceptance_gaps[:3]
-    # Three independent holds may fill the detail slots. Preserve the
-    # canonical outcome owner's complete agent-set checkpoint as one more
-    # bounded trigger, so the same ACK can cover both sources without
-    # dropping a held Todo or acknowledging an unseen outcome revision.
-    outcome_gap = next(
-        (g for g in compact_acceptance_gaps if g.get("kind") == "goal_outcome_uncovered" and g.get("agent_id") == agent_id),
-        None,
-    )
-    if outcome_gap is not None and outcome_gap not in trigger_gaps:
-        trigger_gaps.append(outcome_gap)
+    # Preserve the exact outcome and delegation revisions when the bounded
+    # detail slots are already filled by other acceptance gaps.
+    for kind in ("goal_outcome_uncovered", "unlinked_incoming_delegation"):
+        checkpoint = next((gap for gap in compact_acceptance_gaps
+                           if gap.get("kind") == kind and gap.get("agent_id") == agent_id), None)
+        if checkpoint is not None and checkpoint not in trigger_gaps:
+            trigger_gaps.append(checkpoint)
     triggers: list[Payload] = [
         {
             "kind": gap.get("kind") or VISION_ACCEPTANCE_GAP_TRIGGER,
@@ -813,6 +812,18 @@ def _build_vision_acceptance_gap_obligation(
         }
         for gap in trigger_gaps
     ]
+    # Preserve the multiplicity of represented gap kinds without copying
+    # private descriptions or treating unseen kinds as reviewed.
+    omitted_counts: dict[str, int] = {}
+    if len(trigger_gaps) < len(compact_acceptance_gaps) and all(
+        gap.get("agent_id") == agent_id
+        and gap.get("progress_baseline") is None and gap.get("progress_window") is None
+        for gap in compact_acceptance_gaps
+    ):
+        kinds = Counter(str(gap.get("kind") or VISION_ACCEPTANCE_GAP_TRIGGER) for gap in compact_acceptance_gaps)
+        visible = Counter(str(trigger["kind"]) for trigger in triggers)
+        if kinds.keys() == visible.keys():
+            omitted_counts = dict(kinds - visible)
     hints = [str(gap["resolution_hint"]) for gap in compact_acceptance_gaps if gap.get("resolution_hint")]
     recommended_action = (
         " ".join(hints)
@@ -842,6 +853,7 @@ def _build_vision_acceptance_gap_obligation(
             )]
         ),
         stop_subject="the gap", recommended_action=recommended_action,
+        extra_fields={"omitted_trigger_kind_counts": omitted_counts} if omitted_counts else None,
         rearmed_after_obligation_id=_acknowledged_replan_obligation_id(latest_replan_ack or prior_rearm_ack),
     )
 
@@ -979,7 +991,11 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         # exact checkpoint is required to settle; generic vision gaps follow.
         key=lambda gap: gap.get("kind") not in GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     )
-    if any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
+    if any(gap.get("kind") == "unlinked_incoming_delegation" for gap in compact_acceptance_gaps):
+        runnable = todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id)
+        if runnable is not None:
+            selectable_frontier_advancement = runnable
+    elif any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
         # Diagnostic claim counts retain executor-excluded work. A causal
         # acceptance obligation needs an actually selectable Todo identity.
         selectable_frontier_advancement = len(
@@ -1238,6 +1254,7 @@ def build_goal_frontier_projection_context_from_status(
     agent_profile: PayloadView | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
+    receipt_bound_replan_review: PayloadView | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
     preferred_todo_id: str | None = None,
 ) -> GoalFrontierProjectionContext:
@@ -1283,6 +1300,18 @@ def build_goal_frontier_projection_context_from_status(
         selectable_advancement_count = (
             frontier_counts["current_agent_claimed_advancement_count"] + frontier_counts["unclaimed_advancement_count"]
         )
+    request = _as_dict(status_payload.get("delegation_planning_request"))
+    if agent_id and request.get("agent_id") == agent_id and selectable_advancement_count == 0:
+        request_id, revision = request.get("request_id"), request.get("request_revision")
+        if isinstance(request_id, str) and request_id and type(revision) is int and revision > 0:
+            source_acceptance_gaps.append({
+                "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
+                "frontier_revision": f"{request_id}:{revision}",
+                "replan_trigger_summary": "An incoming delegation has no linked work on this idle lane.",
+                "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
+                    "Assess authority, disposition the request or link existing or new work, "
+                    "then verify ordinary selection. Preserve existing dependency waits.",
+            })
     vision_wait_state = build_goal_vision_wait_state(
         agent_todo_summary=agent_todo_summary, source_items=agent_todo_source_items, agent_id=agent_id,
         acceptance_gaps=source_acceptance_gaps, selectable_advancement_count=selectable_advancement_count,
@@ -1359,6 +1388,10 @@ def build_goal_frontier_projection_context_from_status(
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
     )
+    delegation_candidate = receipt_bound_delegation_successor_candidate(
+        review=receipt_bound_replan_review, obligation_id=receipt_bound_replan_obligation_id,
+        agent_id=agent_id, agent_todo_summary=agent_todo_summary, agent_todo_items=agent_todo_source_items,
+    )
     if _obligation_satisfied_by_ack(
         frontier_replan_obligation, frontier_transition_ack or effective_replan_ack,
         acceptance_gaps=source_acceptance_gaps, todo_succession_gap_open=todo_succession_gap_open,
@@ -1406,6 +1439,7 @@ def build_goal_frontier_projection_context_from_status(
             *historical_ack_candidates,
             *capability_transitions,
             *([lifecycle_candidate] if lifecycle_candidate else []),
+            *([delegation_candidate] if delegation_candidate else []),
         ],
     })
 

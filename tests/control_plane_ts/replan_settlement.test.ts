@@ -61,6 +61,25 @@ test("Todo-less replan binds the semantic obligation directly", () => {
   });
 });
 
+test("required planning binds only an original Todo and rejects conflicting receipt evidence", () => {
+  const selected = "todo_selected";
+  const observation = {
+    effective_action: "autonomous_replan_required", must_attempt: true, delivery_allowed: false,
+    receipt_bound_todo_id: null,
+  };
+  const resolve = (facts: Record<string, unknown>, todo: string | null = selected) =>
+    projectReplanSettlementContract(request({selected_todo_id: todo, turn_observation: facts})).settlement_binding;
+  assert.equal(resolve(observation).kind, "autonomous_replan");
+  assert.equal(resolve(observation, null).kind, "autonomous_replan");
+  assert.equal(resolve({...observation, receipt_bound_todo_id: selected}).id, selected);
+  assert.equal(resolve({...observation, effective_action: "normal_run", delivery_allowed: true}).id, selected);
+  assert.throws(() => resolve({...observation, delivery_allowed: undefined}), /must be a boolean/);
+  for (const projected of [null, "todo_other"]) {
+    assert.throws(() => resolve({...observation, receipt_bound_todo_id: selected}, projected),
+      /does not match the original replan receipt/);
+  }
+});
+
 test("typed projection rejects a missing semantic obligation", () => {
   assert.throws(
     () => projectReplanSettlementContract(

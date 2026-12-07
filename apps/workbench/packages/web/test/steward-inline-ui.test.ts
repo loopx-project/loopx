@@ -326,7 +326,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   }
 });
 
-test('StewardConversation renders core_action_proposal inline cards and counts them in StewardStatusDock', async () => {
+test('StewardConversation consolidates cross-Goal core_action_proposal cards into interactive Needs-you dock drawer with provenance/timestamp while keeping session-bound proposals inline', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
@@ -358,8 +358,8 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
 
   const surface: StewardSurfaceSnapshot = {
     generatedAt: '2026-12-02T05:00:00Z',
-    counts: { needsYou: 1, coreActions: 1, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
-    sources: { coreActions: { status: 'ok', itemCount: 1 } },
+    counts: { needsYou: 2, coreActions: 2, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    sources: { coreActions: { status: 'ok', itemCount: 2 } },
     inlineCards: [
       {
         id: 'core_action:proposal-gate-1',
@@ -369,6 +369,8 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
         summary: '批准进入上线验证阶段',
         status: 'preview_ready',
         goalId: 'goal-release',
+        contextKind: 'manager',
+        sourceSessionId: null,
         parameters: { decision: 'approve' },
         evidence: ['Dry-run checked'],
         availableTransitions: ['apply', 'cancel'],
@@ -381,6 +383,29 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
         regeneratedFrom: null,
         createdAt: '2026-12-02T05:00:00Z',
         updatedAt: '2026-12-02T05:00:00Z',
+      },
+      {
+        id: 'core_action:proposal-session-1',
+        kind: 'core_action_proposal',
+        proposalId: 'proposal-session-1',
+        actionKind: 'todo.create',
+        summary: '当前对话生成的待办',
+        status: 'preview_ready',
+        goalId: 'goal-release',
+        contextKind: 'manager',
+        sourceSessionId: 'steward-session',
+        parameters: { text: 'Current turn todo' },
+        evidence: [],
+        availableTransitions: ['apply', 'cancel'],
+        permissionClassification: 'durable_write',
+        riskLevel: 'medium',
+        requiresConfirmation: true,
+        stale: false,
+        gate: null,
+        error: null,
+        regeneratedFrom: null,
+        createdAt: '2026-12-06T15:00:00Z',
+        updatedAt: '2026-12-06T15:00:00Z',
       },
     ],
     inProgress: [],
@@ -406,19 +431,38 @@ test('StewardConversation renders core_action_proposal inline cards and counts t
       await tick();
     });
 
-    // Status dock pill reflects pending Core Action count in needsYou.
+    // Status dock pill reflects total pending Core Action count (2) in needsYou.
     const needsPill = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
     const pillText = needsPill
       .findAllByType('span')
       .map((s) => s.children.join(''))
       .join(' ');
-    assert.match(pillText, /1/);
+    assert.match(pillText, /2/);
 
-    // Inline CoreActionProposalCard renders and applies directly inside the Steward stream.
-    const card = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
-    assert.equal(card.props['data-action-kind'], 'gate.resolve');
+    // Before opening the dock drawer, ONLY the session-bound proposal renders in the chat stream;
+    // the cross-Goal/historical proposal stays out of the chat stream.
+    const initialCards = renderer!.root.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.deepEqual(
+      initialCards.map((c) => c.props['data-proposal-id']),
+      ['proposal-session-1'],
+    );
+
+    // Open the Needs-you dock drawer -> cross-Goal proposal is interactive right inside the drawer,
+    // complete with provenance + timestamp metadata and working apply button.
     await act(async () => {
-      card.findByProps({ 'data-action': 'apply' }).props.onClick();
+      needsPill.props.onClick();
+      await tick();
+    });
+    const trayContainer = renderer!.root.findByProps({ 'data-tray-cards': 'needs_you' });
+    const drawerCards = trayContainer.findAllByProps({ 'data-card-kind': 'core_action_proposal' });
+    const crossGoalCard = drawerCards.find((c) => c.props['data-proposal-id'] === 'proposal-gate-1');
+    assert.ok(crossGoalCard, 'cross-Goal proposal must render interactively inside the Needs-you drawer');
+    assert.equal(crossGoalCard.props['data-action-kind'], 'gate.resolve');
+    const provenance = crossGoalCard.findByProps({ 'data-proposal-created-at': '2026-12-02T05:00:00Z' });
+    assert.ok(provenance.props['data-proposal-source'], 'proposal card must render source provenance');
+
+    await act(async () => {
+      crossGoalCard.findByProps({ 'data-action': 'apply' }).props.onClick();
       await tick();
       await tick();
     });

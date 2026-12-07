@@ -434,6 +434,11 @@ def advancement_turn_id(todo: Mapping[str, object]) -> str:
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
     "resume_failed", "runtime_unavailable", "model_auth_unavailable",
 })
+_PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES = (
+    "the native steward operation was not committed: coordination_operation_identity_mismatch:",
+    "the native steward operation was not committed: todo_lease_conflict:",
+    "the native steward operation was not committed: version_mismatch:",
+)
 _TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
 
@@ -460,19 +465,33 @@ def _zero_write_advancement_response(
     return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
 
 
+def _is_zero_effect_pre_model_runtime_error_turn(turn: Mapping[str, object]) -> bool:
+    """Return True for deterministic pre-model Steward admission/lease runtime rejections."""
+    if turn.get("error_code") != "runtime_error":
+        return False
+    err = str(turn.get("error") or "")
+    if turn.get("first_event_at") is None and err == "the original portfolio changed beyond the prepared steward creation":
+        return True
+    return err.startswith(_PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES)
+
+
 def _is_zero_effect_pre_dispatch_failed_advancement_turn(
     turn: Mapping[str, object], *, now: float | None = None,
 ) -> bool:
-    """Allow bounded retry only for unstarted outer Chat preparation failures before worker launch."""
-    return (
-        turn.get("status") == "failed"
-        and turn.get("origin") == "native_loopx"
-        and turn.get("loopx_execution") is True
-        and turn.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
-        and all(turn.get(k) is None for k in ("response", "upstream_turn_id", "started_at", "first_event_at"))
-        and turn.get("delta_count") == 0
-        and _past_precommit_cooldown(turn, now)
-    )
+    """Allow bounded retry only for outer Chat/Steward preparation failures before model launch."""
+    if (
+        turn.get("status") != "failed"
+        or turn.get("origin") != "native_loopx"
+        or turn.get("loopx_execution") is not True
+        or turn.get("response") is not None
+        or turn.get("upstream_turn_id") is not None
+        or turn.get("delta_count") != 0
+        or not _past_precommit_cooldown(turn, now)
+    ):
+        return False
+    if turn.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES:
+        return turn.get("first_event_at") is None
+    return _is_zero_effect_pre_model_runtime_error_turn(turn)
 
 
 def _is_precommit_retryable_advancement_turn(
