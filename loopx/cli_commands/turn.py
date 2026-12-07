@@ -611,6 +611,7 @@ def _handle_turn_command_scoped(
                     iteration_context_policy=iter_ctx,
                     session_scope=session_scope,
                     goal_ref=goal_ref,
+                    inspect_material=args.turn_command == "plan",
                     inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
                                   and output_format(args) == "json"),
                 )

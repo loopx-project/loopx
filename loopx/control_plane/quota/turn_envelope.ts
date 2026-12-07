@@ -1048,6 +1048,38 @@ function admittedDriverLineage(work: JsonObject, decision: JsonObject | null,
   };
 }
 
+/** This projection identifies the captured input for inspection. A source
+ * page cannot authorize host invocation, durable writeback or quota spend. */
+function materialReviewPreview(decision: JsonObject): JsonObject | null {
+  const lane = object(decision.work_lane_contract);
+  const agent = object(decision.agent_identity);
+  const inbox = object(object(object(decision.goal_boundary).capabilities).lark_event_inbox);
+  const binding = object(inbox.binding);
+  const urgency = object(inbox.urgency);
+  const interaction = object(decision.interaction_contract);
+  const channel = object(interaction.agent_channel);
+  const page = lane.material_review_page_ref;
+  if (decision.effective_action !== EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE ||
+      decision.should_run !== true || decision.normal_delivery_allowed !== true ||
+      decision.requires_user_action !== false || object(interaction.user_channel).action_required !== false ||
+      channel.must_attempt !== true || channel.delivery_allowed !== true || selectedWorkTodoId(decision) ||
+      typeof decision.goal_id !== "string" || !decision.goal_id.trim() ||
+      typeof agent.agent_id !== "string" || !agent.agent_id.trim() || agent.registered !== true ||
+      (decision.agent_id != null && decision.agent_id !== agent.agent_id) ||
+      lane.schema_version !== "work_lane_contract_v1" || lane.lane !== "operator_inbox_material_review" ||
+      lane.obligation !== "drain_operator_inbox_material_review_due" || lane.must_attempt_work !== true ||
+      inbox.enabled !== true || binding.status !== "verified" || binding.binding_verified !== true ||
+      binding.config_available !== true || binding.digest_recorded !== true ||
+      urgency.material_review_due !== true || urgency.reply_due !== false ||
+      !Number.isSafeInteger(lane.material_review_count) || Number(lane.material_review_count) < 1 ||
+      lane.material_review_count !== urgency.material_review_count ||
+      typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page) || page !== urgency.material_review_page_ref) {
+    return null;
+  }
+  return {goal_id: decision.goal_id, agent_id: agent.agent_id, material_review_page_ref: page,
+    material_review_count: lane.material_review_count};
+}
+
 export function completePlanningFacts(request: JsonObject): JsonObject {
   if (Object.hasOwn(request, "envelope")) {
     throw new EffectRuntimeRequestError("complete planning requires one source without an executor adapter");
@@ -1063,7 +1095,10 @@ export function completePlanningFacts(request: JsonObject): JsonObject {
       identityError = error.message;
     }
   }
-  return {...lineage, work, source_decision_hash: decisionSourceHash(decision),
+  const material = request.inspect_material === true && lineage.route === "ready_for_host" &&
+    !lineage.todo_id && !scopedIdentity && !identityError ? materialReviewPreview(decision) : null;
+  return {...lineage, ...(material ? {route: "blocked", material_review_source: material} : {}),
+    work, source_decision_hash: decisionSourceHash(decision),
     action_source_hash: canonicalHash(turnEnvelopeActionSignatureDocument(work)),
     scoped_settlement_identity: scopedIdentity, scoped_identity_error: identityError,
     ...(request.include_selected_work_basis === true ? {selected_work_basis: selectedWorkLaunchBasis(decision)} : {}),
