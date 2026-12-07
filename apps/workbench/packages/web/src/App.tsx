@@ -8,6 +8,7 @@ import { PageNavigation, SettingsSection, usePageNavigation } from './components
 import { PushSettingsDialog } from './components/PushSettingsDialog';
 import { LoopxNotifySettings } from './components/LoopxNotifySettings';
 import { LoopxLarkBridgeSettings } from './components/LoopxLarkBridgeSettings';
+import { LoopxBackupSettings } from './components/LoopxBackupSettings';
 import { CommandPalette } from './components/CommandPalette';
 import { isPaletteChord, type PaletteItem } from './command-palette';
 import { browserAlertsWanted, browserPermission, newlyWaiting } from './loopx/notify';
@@ -3592,6 +3593,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         { id: 'push', label: t('push.title'), icon: IconBell, render: () => <PushSettingsDialog api={api} onClose={closeSettings} /> },
         { id: 'loopx-notify', label: t('loopx.notify.title'), icon: IconBell, render: () => <LoopxNotifySettings token={token} goals={loopxStatus?.goals ?? []} notifications={loopxStatus?.notifications ?? []} failed={loopxRead.failure !== null} onChanged={loopxRead.reload} /> },
         { id: 'loopx-lark-bridge', label: t('loopx.bridge.title'), icon: IconGlobe, render: () => <LoopxLarkBridgeSettings token={token} failed={loopxRead.failure !== null} /> },
+        { id: 'loopx-backup', label: t('loopx.backup.title'), icon: IconArchive, render: () => <LoopxBackupSettings token={token} goals={loopxStatus?.goals ?? []} failed={loopxRead.failure !== null} /> },
         { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
         { id: 'dispatch', label: t('dispatchSettings.title'), icon: IconFork, render: () => <DispatchSettingsSection api={api} agents={agents} modelsByAgent={modelsByAgent} threads={threads} settings={dispatchPresets} onSettingsChange={setDispatchPresets} onNeedModels={(agentId) => needModels(agentId)} /> },
         { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },

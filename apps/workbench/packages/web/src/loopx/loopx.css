@@ -902,6 +902,125 @@
 .loopx-bridge-diag-grid dt { color: var(--muted); }
 .loopx-bridge-diag-grid dd { margin: 0; overflow-wrap: anywhere; }
 
+.loopx-backup-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-2);
+  margin-bottom: 12px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.loopx-backup-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+}
+.loopx-backup-tab.is-active {
+  background: var(--surface, var(--bg));
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.loopx-backup-panel { display: grid; gap: 14px; }
+.loopx-backup-export-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.loopx-backup-scope { display: grid; gap: 4px; flex: 1 1 220px; min-width: 0; font-size: 12.5px; color: var(--muted); }
+.loopx-backup-scope select { width: 100%; min-width: 0; }
+.loopx-backup-section { display: grid; gap: 10px; }
+.loopx-backup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 12px;
+}
+.loopx-backup-file-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  min-width: 0;
+}
+.loopx-backup-file-field input[type="file"] { max-width: 100%; font-size: 12.5px; color: var(--fg); }
+.loopx-backup-file-name { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.loopx-backup-result {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-2);
+  display: grid;
+  gap: 8px;
+}
+.loopx-backup-status-line { margin: 0; font-size: 13px; font-weight: 500; color: var(--fg); }
+.loopx-backup-disclosure {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.loopx-backup-disclosure > summary {
+  cursor: pointer;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
+  width: fit-content;
+}
+.loopx-backup-disclosure-body { display: grid; gap: 10px; margin-top: 10px; }
+.loopx-backup-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface, var(--bg));
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.loopx-backup-diffs { display: grid; gap: 8px; }
+.loopx-backup-diff-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  padding: 8px 10px;
+  background: var(--surface, var(--bg));
+}
+.loopx-backup-diff-item > summary { cursor: pointer; font-size: 12.5px; overflow-wrap: anywhere; }
+.loopx-backup-diff-label { display: block; font-size: 11.5px; color: var(--muted); margin: 6px 0 4px; }
+.loopx-backup-pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-2);
+  font-size: 12px;
+  overflow-x: auto;
+  max-height: 220px;
+}
+.loopx-backup-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.loopx-backup-metrics > div {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface, var(--bg));
+}
+.loopx-backup-metrics dt { font-size: 11.5px; color: var(--muted); }
+.loopx-backup-metrics dd { margin: 2px 0 0; font-size: 18px; font-weight: 600; color: var(--fg); }
+.loopx-backup-diag-list { margin: 8px 0 0; padding-left: 16px; display: grid; gap: 4px; font-size: 12px; }
+.loopx-backup-diag-extra { color: var(--muted); }
+.loopx-backup-history { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+
 .steward-bridge-strip {
   display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
   padding: 8px 0; border-bottom: 1px solid var(--border); margin-bottom: 8px; font-size: 12.5px;
