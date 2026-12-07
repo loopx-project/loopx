@@ -4,7 +4,7 @@ import { planMonitorMetadata, TODO_MONITOR_METADATA_REQUEST_SCHEMA as SCHEMA } f
 import { planTodoFieldUpdate, TODO_FIELD_UPDATE_REQUEST_SCHEMA } from "../../loopx/control_plane/todos/field_update.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { productionScaleCoordinationFixture } from "./production_scale_coordination_fixture.ts";
-import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../../loopx/control_plane/runtime_timestamp.ts";
+import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../../loopx/control_plane/runtime_timestamp.ts";
 
 import {
   advanceMonitorScopeGeneration,
@@ -283,4 +283,21 @@ test("Todo timestamp codec retains Python ISO compatibility, timezone seconds an
   }
   assert.equal(parseTodoTimestampMicros("0001-01-01T00:00:00Z"), -62135596800000000n);
   assert.equal(parseTodoTimestampMicros("9999-12-31T23:59:59.999999Z"), 253402300799999999n);
+});
+
+// Both TypeScript codecs must reject a zone marker glued to a second zone
+// suffix; the Python readback once normalized the trailing zone and silently
+// accepted the stranded "z" clock.
+test("timestamp codecs reject a second zone after a stranded z", () => {
+  for (const value of ["1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00"]) {
+    assert.equal(parseTodoTimestampMicros(value), null, value);
+    assert.equal(parseIsoTimestamp(value), null, value);
+  }
+  // A single terminal z/Z and a numeric offset remain accepted.
+  for (const value of ["1970-01-01T12:34:56z", "1970-01-01T12:34:56Z"]) {
+    assert.equal(parseTodoTimestampMicros(value), 45296000000n, value);
+    assert.equal(parseIsoTimestamp(value)?.valueOf(), 45296000, value);
+  }
+  assert.equal(parseTodoTimestampMicros("1970-01-01T12:34:56+08:00"), 16496000000n);
+  assert.equal(parseIsoTimestamp("1970-01-01T12:34:56+08:00")?.valueOf(), 16_496_000);
 });

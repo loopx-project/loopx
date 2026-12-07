@@ -966,6 +966,8 @@ def heartbeat_receipt_view(
     }
     if details.get("closeout_required") is True:
         receipt["closeout_required"] = True
+    if "admitted_directory_sha256" in details:
+        receipt["native_inbox_directory_bound"] = True
     if details.get("takeover_original_event_id"):
         completed_takeover = (
             details.get("settlement_receipt_revision") == "completed_lease_takeover"

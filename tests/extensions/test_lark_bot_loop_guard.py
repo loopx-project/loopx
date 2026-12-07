@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,7 @@ from loopx.extensions.lark import goal_topic_runtime as runtime
 from loopx.extensions.lark.bot_loop_guard import (
     BOT_LOOP_STATE_DIR,
     bot_loop_state_path,
+    close_bot_loop_prune_cursors,
     evaluate_lark_bot_loop_guard,
     resolve_bot_loop_thread_scope,
 )
@@ -37,6 +41,15 @@ STEWARD_PROFILE = "steward_bot"
 WORKER_PROFILE = "worker_bot"
 TOPIC_ROOT_A = "om_topic_root_alpha"
 TOPIC_ROOT_B = "om_topic_root_beta"
+
+
+@pytest.fixture(autouse=True)
+def _close_prune_cursors_between_tests():
+    close_bot_loop_prune_cursors()
+    try:
+        yield
+    finally:
+        close_bot_loop_prune_cursors()
 
 
 def _reply_runner(replies: dict[str, Any]):
@@ -1438,6 +1451,334 @@ def test_maintenance_pruning_runs_outside_event_lock_with_constant_amortized_io(
     assert all(not target.exists() for target in stale_targets)
     # Recent files remain untouched.
     assert created_paths[1].is_file()
+
+
+def test_pruning_reaches_dense_bucket_tails_and_preserves_live_records(tmp_path: Path) -> None:
+    from loopx.extensions.lark import bot_loop_guard as guard
+
+    now = datetime.now(UTC).timestamp()
+    state_root = tmp_path / "state"
+    (state_root / "00").mkdir(parents=True)
+    (state_root / "01").mkdir()
+    active = state_root / "00" / "active.json"
+    active.write_text("{}", encoding="utf-8")
+    stale = []
+    fresh = []
+    for directory in (state_root / "00", state_root / "01", state_root):
+        for index in range(64):
+            (directory / f"{index:032x}.json").write_text("{}", encoding="utf-8")
+        # Use the real filesystem order. Keep a full sweep budget of fresh
+        # entries ahead of the stale record on each platform.
+        with os.scandir(directory) as entries:
+            records = [Path(entry.path) for entry in entries
+                       if entry.name.endswith(".json") and Path(entry.path) != active]
+        fresh.append(records[0])
+        stale.append(records[-1])
+    for path in [active, *stale]:
+        os.utime(path, (now - 9 * 86400, now - 9 * 86400))
+
+    for _ in range(100):
+        guard._prune_stale_state_files(state_root, current_path=active, now_epoch=now,
+                                       budget=16, interval_seconds=0)
+        if not any(path.exists() for path in stale):
+            break
+    assert not any(path.exists() for path in stale)
+    assert all(path.exists() for path in [active, *fresh])
+
+
+def test_prune_cursor_eviction_closes_the_iterator_and_retains_next_bucket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.extensions.lark import bot_loop_guard as guard
+
+    monkeypatch.setattr(guard, "_MAX_PRUNE_CURSORS", 1)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        bucket = root / "00"
+        bucket.mkdir(parents=True)
+        for index in range(8):
+            (bucket / f"{index}.json").write_text("{}", encoding="utf-8")
+    now = datetime.now(UTC).timestamp()
+
+    def sweep(root: Path) -> None:
+        guard._prune_stale_state_files(root, current_path=root / "live.json", now_epoch=now,
+                                       budget=2, interval_seconds=0)
+
+    first_key = guard._prune_cursor_key(first)
+    second_key = guard._prune_cursor_key(second)
+    sweep(first)
+    opened = guard._prune_cursors[first_key].entries
+    sweep(second)
+    assert next(opened, None) is None
+    assert list(guard._prune_cursors) == [second_key]
+    assert json.loads((first / guard._PRUNE_META_FILENAME).read_text())["bucket"] == 1
+    sweep(first)
+    assert json.loads((first / guard._PRUNE_META_FILENAME).read_text())["bucket"] > 1
+
+
+def test_prune_cursor_handles_inode_swap_iteration_error_normalization_and_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inode replacement, mid-scan OSError, path aliases, close-fencing, and concurrent sweeps stay leak-free."""
+    from loopx.extensions.lark import bot_loop_guard as guard
+
+    now = datetime.now(UTC).timestamp()
+    stale_epoch = now - 9 * 86400
+    real_scandir = guard.os.scandir
+    opens = closes = 0
+
+    class _TrackedScan:
+        def __init__(self, target: Any, *, fail_after: int | None = None) -> None:
+            self._cm = real_scandir(target)
+            self._it: Any = None
+            self._seen = 0
+            self._fail_after = fail_after
+            self._entered = False
+
+        def __enter__(self) -> _TrackedScan:
+            nonlocal opens
+            self._it = self._cm.__enter__()
+            self._entered = True
+            opens += 1
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            nonlocal closes
+            if self._entered:
+                self._entered = False
+                closes += 1
+                return self._cm.__exit__(*exc)
+            return False
+
+        def __iter__(self) -> _TrackedScan:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            if self._fail_after is not None and self._seen >= self._fail_after:
+                raise OSError("simulated EIO during readdir")
+            item = next(self._it)
+            self._seen += 1
+            return item
+
+    # 1. Directory inode replacement closes stale scandir FD immediately and scans the live replacement bucket.
+    # Windows prevents renaming a directory with an active FindFirstFileW handle.
+    if os.name != "nt":
+        swap_root = tmp_path / "swap_state"
+        swap_bucket = swap_root / "00"
+        swap_bucket.mkdir(parents=True)
+        for index in range(64):
+            (swap_bucket / f"old_{index:03d}.json").write_text("{}", encoding="utf-8")
+
+        opens = closes = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(guard.os, "scandir", lambda target: _TrackedScan(target))
+            guard._prune_stale_state_files(
+                swap_root, current_path=swap_bucket / "live.json", now_epoch=now, budget=16, interval_seconds=0,
+            )
+            assert opens == 1 and closes == 0
+
+            renamed_away = tmp_path / "00_renamed_away"
+            swap_bucket.rename(renamed_away)
+            swap_bucket.mkdir()
+            new_stale = []
+            for index in range(4):
+                path = swap_bucket / f"new_stale_{index}.json"
+                path.write_text("{}", encoding="utf-8")
+                os.utime(path, (stale_epoch, stale_epoch))
+                new_stale.append(path)
+
+            pruned = guard._prune_stale_state_files(
+                swap_root, current_path=swap_bucket / "live.json", now_epoch=now + 1, budget=16, interval_seconds=0,
+            )
+            assert pruned == 4
+            assert not any(path.exists() for path in new_stale)
+            assert opens == closes
+
+    # 2. Mid-iteration OSError closes the underlying scandir FD, evicts the cursor, and lets next sweep advance.
+    err_root = tmp_path / "err_state"
+    err_b0 = err_root / "00"
+    err_b1 = err_root / "01"
+    err_b0.mkdir(parents=True)
+    err_b1.mkdir(parents=True)
+    for index in range(12):
+        (err_b0 / f"e0_{index:02d}.json").write_text("{}", encoding="utf-8")
+    stale_b1 = err_b1 / "stale_after_err.json"
+    stale_b1.write_text("{}", encoding="utf-8")
+    os.utime(stale_b1, (stale_epoch, stale_epoch))
+
+    opens = closes = 0
+    with monkeypatch.context() as mp:
+        def _failing_scandir(target: Any) -> _TrackedScan:
+            return _TrackedScan(target, fail_after=3 if Path(target) == err_b0 else None)
+
+        mp.setattr(guard.os, "scandir", _failing_scandir)
+        pruned_err = guard._prune_stale_state_files(
+            err_root, current_path=err_b0 / "live.json", now_epoch=now, budget=16, interval_seconds=0,
+        )
+        assert pruned_err == 1
+        assert not stale_b1.exists()
+        assert guard._prune_cursor_key(err_root) not in guard._prune_cursors
+        assert opens == closes
+
+    # 3. Relative/absolute path aliases share one normalized cursor key; mid-sweep close fences stale re-insertion.
+    alias_root = tmp_path / "alias_state"
+    alias_b0 = alias_root / "00"
+    alias_b0.mkdir(parents=True)
+    for index in range(40):
+        (alias_b0 / f"a_{index:02d}.json").write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.chdir(tmp_path)
+        rel_alias = Path("alias_state")
+        guard._prune_stale_state_files(
+            alias_root, current_path=alias_b0 / "live.json", now_epoch=now, budget=8, interval_seconds=0,
+        )
+        assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
+        guard._prune_stale_state_files(
+            rel_alias, current_path=rel_alias / "00" / "live.json", now_epoch=now + 1, budget=8, interval_seconds=0,
+        )
+        assert list(guard._prune_cursors) == [guard._prune_cursor_key(alias_root)]
+
+    # Generation fencing: explicit close during an active sweep closes the finished cursor instead of re-caching it.
+    opens = closes = 0
+    with monkeypatch.context() as mp:
+        close_bot_loop_prune_cursors()
+        triggered_close = False
+
+        class _CloseMidScan(_TrackedScan):
+            def __next__(self) -> os.DirEntry[str]:
+                nonlocal triggered_close
+                item = super().__next__()
+                if not triggered_close:
+                    triggered_close = True
+                    close_bot_loop_prune_cursors()
+                return item
+
+        mp.setattr(guard.os, "scandir", lambda target: _CloseMidScan(target))
+        guard._prune_stale_state_files(
+            alias_root, current_path=alias_b0 / "live.json", now_epoch=now + 2, budget=8, interval_seconds=0,
+        )
+        assert guard._prune_cursors == {}
+        assert opens == closes
+
+    # 4. Multi-threaded sweeps across 12 dense roots respect _MAX_PRUNE_CURSORS without races or handle leaks.
+    roots = []
+    for root_idx in range(12):
+        r = tmp_path / f"conc_{root_idx}"
+        b = r / "00"
+        b.mkdir(parents=True)
+        for index in range(32):
+            p = b / f"c_{index:02d}.json"
+            p.write_text("{}", encoding="utf-8")
+            if index % 4 == 0:
+                os.utime(p, (stale_epoch, stale_epoch))
+        roots.append(r)
+
+    opens = closes = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(guard.os, "scandir", lambda target: _TrackedScan(target))
+
+        def _worker(idx: int) -> None:
+            r = roots[idx % len(roots)]
+            guard._prune_stale_state_files(
+                r, current_path=r / "00" / "live.json", now_epoch=now + idx, budget=8, interval_seconds=0,
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_worker, range(48)))
+        assert len(guard._prune_cursors) <= guard._MAX_PRUNE_CURSORS
+        close_bot_loop_prune_cursors()
+        assert guard._prune_cursors == {}
+        assert opens == closes
+
+
+def test_prune_cursor_fork_closes_inherited_os_fds_and_preserves_parent_progress(
+    tmp_path: Path,
+) -> None:
+    """POSIX fork closes inherited scandir OS FDs in the child while the parent finishes draining."""
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork is unavailable on this platform")
+
+    state_root = tmp_path / "fork_state"
+    bucket = state_root / "00"
+    bucket.mkdir(parents=True)
+    now = datetime.now(UTC).timestamp()
+    stale_epoch = now - 9 * 86400
+    for index in range(48):
+        p = bucket / f"{index:032x}.json"
+        p.write_text("{}", encoding="utf-8")
+        os.utime(p, (stale_epoch, stale_epoch))
+
+    script = """
+import json, os, sys
+from pathlib import Path
+from loopx.extensions.lark import bot_loop_guard as g
+
+root = Path(sys.argv[1])
+now = float(sys.argv[2])
+live = root / "00" / "live.json"
+
+def fds_under(target: Path) -> list[str]:
+    proc_fd = Path("/proc/self/fd")
+    if not proc_fd.is_dir():
+        return []
+    prefix = str(target.resolve())
+    found = []
+    for entry in os.listdir(proc_fd):
+        try:
+            resolved = os.readlink(proc_fd / entry)
+        except OSError:
+            continue
+        if resolved == prefix or resolved.startswith(prefix + os.sep):
+            found.append(resolved)
+    return found
+
+g._prune_stale_state_files(root, current_path=live, now_epoch=now, budget=16, interval_seconds=0)
+parent_before = len(fds_under(root))
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    payload = {"child_cursors": len(g._prune_cursors), "child_fds": fds_under(root)}
+    os.write(w_fd, json.dumps(payload).encode("utf-8"))
+    os.close(w_fd)
+    os._exit(0)
+os.close(w_fd)
+raw = b""
+while chunk := os.read(r_fd, 4096):
+    raw += chunk
+os.close(r_fd)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+child_report = json.loads(raw.decode("utf-8"))
+for step in range(1, 20):
+    g._prune_stale_state_files(root, current_path=live, now_epoch=now + step, budget=16, interval_seconds=0)
+    if not list((root / "00").glob("*.json")):
+        break
+g.close_bot_loop_prune_cursors()
+print(json.dumps({
+    "parent_before": parent_before,
+    "child_cursors": child_report["child_cursors"],
+    "child_fds": child_report["child_fds"],
+    "remaining_json": len(list((root / "00").glob("*.json"))),
+    "parent_after_close": fds_under(root),
+}))
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(state_root), str(now)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=True,
+    )
+    report = json.loads(proc.stdout.strip())
+    assert report["child_cursors"] == 0
+    assert report["child_fds"] == []
+    assert report["remaining_json"] == 0
+    assert report["parent_after_close"] == []
+    if Path("/proc/self/fd").is_dir():
+        assert report["parent_before"] == 1
 
 
 def test_due_sweep_bounds_directory_iteration_at_4096_records_without_prefix_walk(
