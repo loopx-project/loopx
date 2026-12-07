@@ -21,6 +21,8 @@ def read_cli_start_replay(
         raise ValueError("CLI start replay requires an explicit Turn instance id")
     args.turn_instance_id = turn_id
     arguments = dict(vars(args))
+    if isinstance(write_directory := arguments.get("codex_write_dir"), Path):
+        arguments["codex_write_dir"] = str(write_directory)
     arguments.update(project=str(Path(args.project).expanduser().resolve()), cwd=str(Path.cwd()))
     arguments.pop("format", None)
     arguments.pop("subcommand_format", None)
