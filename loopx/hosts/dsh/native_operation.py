@@ -12,7 +12,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 import importlib.metadata
 import json
-import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -29,6 +28,7 @@ from .turn_host_adapter import (
     terminal_output_budget_state,
 )
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ...control_plane.runtime.node_probe import resolve_node_executable
 from ...control_plane.turn_driver import managed_operation_host as operations
 from ...control_plane.turn_driver.operation_requests import operation_request_source, request_reference_instruction
 from ...control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
@@ -57,7 +57,7 @@ def _sdk_runtime_pin(runtime_bin: Path | None = None) -> dict[str, Any]:
             or modules.name != "node_modules"
         ):
             raise ValueError("explicit DSH operation runtime is not qualified")
-        node = shutil.which("node")
+        node = resolve_node_executable()
         if node is None:
             raise ValueError("explicit DSH operation runtime requires Node")
         closure = hashlib.sha256()

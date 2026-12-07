@@ -709,8 +709,10 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertIn("process.platform==='win32'", cmd)
             self.assertIn("'python'", cmd)
             self.assertIn("'py'", cmd)
+            self.assertIn("process.argv.slice(1)", cmd)
 
-        # Execute the real stage:node script against a synthetic desktop layout with a stub sidecar script.
+        # Execute the real stage:node script against a synthetic desktop layout with a stub sidecar script,
+        # verifying forwarded CLI args (including flags like --version) reach the Python script intact.
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             desktop = root / "apps" / "desktop" / "loopx-control-plane"
@@ -718,13 +720,14 @@ class WorkflowStructureTests(unittest.TestCase):
             (desktop / "package.json").write_text(pkg_path.read_text(encoding="utf-8"), encoding="utf-8")
             scripts_dir = root / "scripts"
             scripts_dir.mkdir()
-            marker = root / "staged.txt"
+            marker = root / "staged.json"
             (scripts_dir / "desktop_node_sidecar.py").write_text(
-                f"from pathlib import Path\nPath({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+                "import json, sys\nfrom pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
                 encoding="utf-8",
             )
             result = subprocess.run(
-                pkg["scripts"]["stage:node"],
+                f"{pkg['scripts']['stage:node']} --target aarch64-apple-darwin --version",
                 cwd=desktop,
                 shell=True,
                 capture_output=True,
@@ -733,7 +736,10 @@ class WorkflowStructureTests(unittest.TestCase):
                 timeout=20,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+            self.assertEqual(
+                json.loads(marker.read_text(encoding="utf-8")),
+                ["--target", "aarch64-apple-darwin", "--version"],
+            )
 
 
 if __name__ == "__main__":

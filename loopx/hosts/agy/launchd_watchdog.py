@@ -12,6 +12,10 @@ import shutil
 import subprocess
 import sys
 
+from loopx.control_plane.runtime.node_probe import (
+    NODE_BIN_ENV_VAR,
+    resolve_node_executable,
+)
 from . import (
     build_antigravity_host_runtime_args,
     resolve_antigravity_runtime_bins,
@@ -51,8 +55,14 @@ def _resolved_launchd_path(
     if not parts:
         parts = _DEFAULT_LAUNCHD_PATH.split(os.pathsep)
     if resolve_local_executable:
+        configured_node = os.environ.get(NODE_BIN_ENV_VAR)
+        has_explicit_node = configured_node is not None and bool(configured_node.strip(" \t"))
         search_path = os.pathsep.join(parts)
-        node_bin = shutil.which("node", path=search_path) or shutil.which("node")
+        node_bin = (
+            None
+            if has_explicit_node
+            else (shutil.which("node", path=search_path) or shutil.which("node"))
+        )
         extras: list[str] = []
         if node_bin:
             extras.append(str(Path(os.path.abspath(node_bin)).parent))
@@ -145,6 +155,21 @@ def build_antigravity_launchd_plist(
         ],
         resolved_bins=(python_bin, resolved_cli_bin),
     )
+    env_vars: dict[str, str] = {
+        "LOOPX_USAGE_PING": "0",
+        "PATH": _resolved_launchd_path(
+            env_path,
+            python_bin=python_bin,
+            cli_bin=resolved_cli_bin,
+            resolve_local_executable=resolve_local_executable,
+        ),
+    }
+    if resolve_local_executable:
+        configured_node = os.environ.get(NODE_BIN_ENV_VAR)
+        if configured_node is not None and configured_node.strip(" \t"):
+            resolved_node = resolve_node_executable()
+            if resolved_node is not None:
+                env_vars[NODE_BIN_ENV_VAR] = resolved_node
     return {
         "Label": resolved_label,
         "ProgramArguments": program_args,
@@ -153,15 +178,7 @@ def build_antigravity_launchd_plist(
         "ProcessType": "Background",
         "StandardOutPath": str(resolved_logs / f"{resolved_label}.stdout.log"),
         "StandardErrorPath": str(resolved_logs / f"{resolved_label}.stderr.log"),
-        "EnvironmentVariables": {
-            "LOOPX_USAGE_PING": "0",
-            "PATH": _resolved_launchd_path(
-                env_path,
-                python_bin=python_bin,
-                cli_bin=resolved_cli_bin,
-                resolve_local_executable=resolve_local_executable,
-            ),
-        },
+        "EnvironmentVariables": env_vars,
     }
 
 

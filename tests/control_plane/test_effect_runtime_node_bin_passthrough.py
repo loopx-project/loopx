@@ -366,3 +366,165 @@ def test_windows_launcher_and_desktop_services_option2_contract_parity() -> None
         "fs::symlink_metadata",
     ):
         assert required_symbol in services_rs, f"Missing Option 2 contract symbol: {required_symbol}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX relative PATH normalization test")
+def test_relative_path_entry_normalizes_to_absolute_node_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools_dir = tmp_path / "tools"
+    rel_path_node = _write_node_script(tools_dir / "node", "#!/bin/sh\necho v24.23.0\n")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LOOPX_NODE_BIN", raising=False)
+    monkeypatch.setenv("PATH", "./tools")
+
+    resolved_from_path = node_probe.resolve_node_executable()
+    assert resolved_from_path == str(rel_path_node)
+    assert os.path.isabs(resolved_from_path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub fixtures")
+def test_secondary_python_callers_honor_loopx_node_bin_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from loopx.control_plane.testing import authority_e2e_fixtures
+    from loopx.extensions.lark import event_collector
+    from loopx.hosts.agy import launchd_watchdog
+    from loopx.hosts.dsh import native_operation
+    from loopx.semantics import production
+    from loopx.semantics.inventory import SourceFile
+    from loopx.zcode_goal_mode import diagnostics
+
+    sidecar_dir = tmp_path / "LoopX.app" / "Contents" / "MacOS"
+    bundled_node = _write_node_script(sidecar_dir / "loopx-node", "#!/bin/sh\necho v24.23.0\n")
+    host_dir = tmp_path / "host-bin"
+    _write_node_script(host_dir / "node", "#!/bin/sh\necho v24.23.0\n")
+    missing_sidecar = str(tmp_path / "missing-loopx-node")
+
+    # 1. Lark event collector fail-closed check
+    lark_wrapper = _write_node_script(tmp_path / "lark-cli", "#!/usr/bin/env node\nconsole.log('ok')\n")
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    with pytest.raises(ValueError, match="selected Node executable is unavailable"):
+        event_collector._executable_prefix(str(lark_wrapper))
+
+    # 2. Authority E2E fixtures
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
+    assert authority_e2e_fixtures.node_executable() == str(bundled_node)
+
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    assert authority_e2e_fixtures.node_executable() is None
+
+    # 3. Semantic production TS scanner resolution
+    source = [SourceFile("loopx/example.ts", ".ts", "export const x = 1;\n")]
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
+    assert production._resolve_node_executable() == str(bundled_node)
+
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    assert production._resolve_node_executable() is None
+    with pytest.raises(ValueError, match="needs Node.js on PATH"):
+        production.submit_typescript_batch_scan(REPO_ROOT, source, [{"id": "q"}])
+
+    # 4. ZCode JS CLI diagnostics
+    zcode_js = tmp_path / "zcode.cjs"
+    zcode_js.write_text("console.log('zcode 1.2.3')\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
+    captured_commands: list[list[str]] = []
+
+    def fake_probe(command: list[str], **_kwargs: object) -> dict[str, object]:
+        captured_commands.append(list(command))
+        return {"status": "failed", "exit_code": 1, "output": ""}
+
+    monkeypatch.setattr(diagnostics, "_run_probe", fake_probe)
+    diagnostics._inspect_cli(zcode_js, discovery="explicit")
+    assert captured_commands and captured_commands[0][0] == str(bundled_node)
+
+    captured_commands.clear()
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    failed_obs = diagnostics._inspect_cli(zcode_js, discovery="explicit")
+    assert failed_obs["status"] == "probe_failed"
+    assert not captured_commands
+
+    # 5. Antigravity launchd plist propagates LOOPX_NODE_BIN without polluting PATH with Contents/MacOS
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
+    plist = launchd_watchdog.build_antigravity_launchd_plist(
+        goal_id="goal-1",
+        agent_id="agent-1",
+        conversation_id="conv-1",
+        cli_bin="/usr/bin/true",
+        state_dir=str(tmp_path / "state"),
+        log_dir=str(tmp_path / "logs"),
+    )
+    env_vars = plist["EnvironmentVariables"]
+    assert isinstance(env_vars, dict)
+    assert env_vars.get("LOOPX_NODE_BIN") == str(bundled_node)
+    assert str(sidecar_dir) not in str(env_vars["PATH"]).split(os.pathsep)
+
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    bad_plist = launchd_watchdog.build_antigravity_launchd_plist(
+        goal_id="goal-1",
+        agent_id="agent-1",
+        conversation_id="conv-1",
+        cli_bin="/usr/bin/true",
+        state_dir=str(tmp_path / "state"),
+        log_dir=str(tmp_path / "logs"),
+        env_path="/usr/bin:/bin",
+    )
+    bad_env_vars = bad_plist["EnvironmentVariables"]
+    assert isinstance(bad_env_vars, dict)
+    assert "LOOPX_NODE_BIN" not in bad_env_vars
+    assert str(host_dir) not in str(bad_env_vars["PATH"]).split(os.pathsep)
+
+    # 6. DSH native operation runtime pin
+    dsh_pkg = tmp_path / "node_modules" / "@deepseek-ai" / "dsh"
+    (dsh_pkg / "lib").mkdir(parents=True)
+    (dsh_pkg / "package.json").write_text(
+        json.dumps({"name": "@deepseek-ai/dsh", "version": "0.2.1-alpha.3"}),
+        encoding="utf-8",
+    )
+    dsh_bin = dsh_pkg / "lib" / "bin.js"
+    dsh_bin.write_text("// stub\n", encoding="utf-8")
+
+    class _FakeDist:
+        version = "0.2.1a3"
+        files: tuple[str, ...] = ()
+
+        def locate_file(self, path: object) -> Path:
+            return tmp_path / str(path)
+
+    monkeypatch.setattr(native_operation.importlib.metadata, "distribution", lambda _name: _FakeDist())
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bundled_node))
+    pin = native_operation._sdk_runtime_pin(dsh_bin)
+    assert str(bundled_node.resolve()) in pin["launch_files"]
+
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    with pytest.raises(ValueError, match="requires Node"):
+        native_operation._sdk_runtime_pin(dsh_bin)
+
+    # 7. Standalone loopx-codex-provider-routing fail-closed check
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "packages" / "loopx-codex-provider-routing" / "src"))
+    from loopx_codex_provider_routing.native import policy
+    from loopx_codex_provider_routing.native_host import HostError
+    from loopx_codex_provider_routing.openai_keys import api_policy
+
+    monkeypatch.setenv("PATH", str(host_dir))
+    monkeypatch.setenv("LOOPX_NODE_BIN", missing_sidecar)
+    with pytest.raises(HostError) as native_err:
+        policy({"operation": "probe"})
+    assert native_err.value.code == "node_unavailable"
+    with pytest.raises(HostError) as keys_err:
+        api_policy({"operation": "probe"})
+    assert keys_err.value.code == "node_unavailable"

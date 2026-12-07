@@ -15,7 +15,11 @@ import threading
 import time
 from typing import Any, Callable
 
-from ..control_plane.runtime.node_probe import node_typescript_flags
+from ..control_plane.runtime.node_probe import (
+    NODE_BIN_ENV_VAR,
+    node_typescript_flags,
+    resolve_node_executable,
+)
 from .inventory import SourceFile
 from .python_production import (
     _TREES as _PYTHON_PRODUCTION_TREES,
@@ -411,12 +415,19 @@ def _invoke_typescript_via_server(
     return parsed.get('result')
 
 
+def _resolve_node_executable() -> str | None:
+    configured = os.environ.get(NODE_BIN_ENV_VAR)
+    if configured is not None and configured.strip(" \t"):
+        return resolve_node_executable()
+    return shutil.which('node')
+
+
 def _invoke_typescript_scan(
     root: Path, payload: dict[str, Any], ts_paths: set[str],
     *, timeout: float | None = None,
 ) -> Any:
     """Invoke the Node TypeScript AST scanner with one bounded error boundary."""
-    node = shutil.which('node')
+    node = _resolve_node_executable()
     if node is None:
         raise ValueError('TypeScript semantic scan needs Node.js on PATH; see the Node.js requirement in CONTRIBUTING.md')
     effective_timeout = _DEFAULT_TS_SCAN_TIMEOUT_SECONDS if timeout is None else timeout
@@ -481,7 +492,7 @@ def submit_typescript_batch_scan(
     if not ts_sources or not requests:
         empty: dict[str, list[dict[str, Any]]] = {str(req['id']): [] for req in requests}
         return lambda: empty
-    if shutil.which('node') is None:
+    if _resolve_node_executable() is None:
         raise ValueError('TypeScript semantic scan needs Node.js on PATH; see the Node.js requirement in CONTRIBUTING.md')
     executor = ThreadPoolExecutor(max_workers=1)
     future = executor.submit(run_typescript_batch_scan, root, ts_sources, requests)
