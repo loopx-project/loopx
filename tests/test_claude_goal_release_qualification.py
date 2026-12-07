@@ -242,6 +242,7 @@ def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path, 
     assert cli["next_cli_actions"] == original["interaction_contract"]["cli_channel"]["next_cli_actions"]
     assert opening["replan_action_packet"]["obligation_id"] == original["replan_action_packet"]["obligation_id"]
     assert "settlement_plan" not in cli
+    assert "goal_boundary" not in opening
     command = opening["result_details"]["command"]
     pieces, offset = [], 0
     while command:
@@ -254,6 +255,7 @@ def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path, 
     restored = json.loads("".join(pieces))
     assert restored["interaction_contract"] == original["interaction_contract"]
     assert restored["replan_action_packet"] == original["replan_action_packet"]
+    assert restored["goal_boundary"] == original["goal_boundary"]
     with monkeypatch.context() as opt_out:
         opt_out.setenv("LOOPX_CONTEXT_DELIVERY", "off")
         assert "result_details" not in json.loads(control.should_run(context_delivery="auto"))

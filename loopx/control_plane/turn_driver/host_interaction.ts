@@ -68,7 +68,7 @@ export function projectUnboundMcpReplan(guard: JsonObject): JsonObject | undefin
       delivery_allowed: agent.delivery_allowed},
   });
   const facts = ["ok", "goal_id", "goal_ref", "agent_identity", "decision", "reason", "should_run", "effective_action",
-    ...deliveryFlags, "selected_todo", "blocked_action_scope", "goal_boundary", "scheduler_hint"];
+    ...deliveryFlags, "selected_todo", "blocked_action_scope", "scheduler_hint"];
   return {
     ...Object.fromEntries(facts.filter(key => Object.hasOwn(guard, key)).map(key => [key, guard[key]])),
     interaction_contract: {
