@@ -337,6 +337,12 @@ All six runs completed the 40 quiet exchanges. Each terminal receipt matched its
 
 One shared place is a candidate for qualification. The two follow-up runs took place after the alternating comparison, and the hot latency ranges overlap. In a separate failure probe, killing the caller disconnected its socket and let the test gate issue a second permit while the original Core guard was still live. A production admission owner must keep the place until it can reconcile that underlying operation, including after restart. Qualification covers this failure case and the end-to-end latency budget.
 
+The receipt-writer candidate hands the Goal fence to the last native Inbox effect before it can write a read receipt. If the caller stops waiting, a live native claimant keeps the fence through its transaction. If the native writer dies before commit, the next owner can recover the abandoned fence and SQLite rolls back the incomplete receipt. Recovery must reuse the original Turn and leave exactly one terminal receipt. This change covers the fence inside Core. Shared admission across independent callers still requires end-to-end qualification.
+
+A rebuilt Core 2.4.2 candidate passed these fault checks over the real MCP entrypoint. The next Goal owner waited until commit when the caller was killed or timed out, and a fresh client reused the original Turn's read token. Killing the native writer at COMMIT left no partial receipt. A fresh client recovered the same request while the old MCP process remained alive. All three cases ended with one terminal receipt and clean SQLite integrity and foreign-key checks.
+
+One repeat of the same two-caller load with the rebuilt candidate and the experimental single place completed all 360 hot and 40 quiet exchanges. Hot p95 was 26.7 seconds, quiet p95 was 283 milliseconds, and the hot backlog drained in 27.4 seconds. Each completion had a matching terminal receipt, and all 100 unrelated pending requests remained intact.
+
 ### Recovery after a local mailbox lock deadline
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
