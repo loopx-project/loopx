@@ -136,7 +136,8 @@ def handle_managed_inbox(service: Any, actor: dict, guard: dict) -> dict | None:
         elif disposition == "follow_up":
             from ...capabilities.native_chat.steward_commands import native_command
             todo = native_command(service.controller, ["todo", "add", "--goal-id", actor["goal_id"],
-                "--role", "agent", "--claimed-by", actor["agent_id"], "--task-class", "advancement_task",
+                "--role", "agent", "--agent-id", actor["agent_id"], "--claimed-by", actor["agent_id"],
+                "--task-class", "advancement_task",
                 "--text", body, "--operation-id", key, "--execute"])
             if not todo.get("todo_id"):
                 raise ValueError("the Inbox follow-up has no Goal Todo receipt")
