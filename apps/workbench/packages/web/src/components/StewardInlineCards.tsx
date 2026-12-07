@@ -1221,7 +1221,8 @@ export function StewardStatusDock({
                   }}
                   onOpenThread={(threadId) => {
                     setOpenTab(null);
-                    onOpenThread?.(threadId);
+                    if (onPeekSession) onPeekSession({ kind: 'thread', threadId });
+                    else onOpenThread?.(threadId);
                   }}
                 />
               </li>
@@ -1248,7 +1249,10 @@ export function StewardStatusDock({
                   className="steward-tray-row"
                   onClick={() => {
                     setOpenTab(null);
-                    if (item.threadId) onOpenThread?.(item.threadId);
+                    if (item.threadId) {
+                      if (onPeekSession) onPeekSession({ kind: 'thread', threadId: item.threadId }, item.title);
+                      else onOpenThread?.(item.threadId);
+                    }
                   }}
                 >
                   <span className="steward-tray-title">{item.title}</span>
@@ -1281,7 +1285,10 @@ export function StewardStatusDock({
                   className="steward-tray-row"
                   onClick={() => {
                     setOpenTab(null);
-                    if (item.threadId) onOpenThread?.(item.threadId);
+                    if (item.threadId) {
+                      if (onPeekSession) onPeekSession({ kind: 'thread', threadId: item.threadId }, item.title);
+                      else onOpenThread?.(item.threadId);
+                    }
                   }}
                 >
                   <span className="steward-tray-title">{item.title}</span>

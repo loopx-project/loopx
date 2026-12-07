@@ -665,11 +665,13 @@ def restore_context_delivery(
 def plan_stage_then_swap_prefetch(
     *,
     epoch_prefetch: Any = None,
+    fold_baseline: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate default-off Stage-then-Swap EpochReset prefetch configuration via TS."""
+    """Plan bounded EpochReset or Todo-fold prefetch via the TypeScript policy."""
     return _turn_envelope_result(
         "stage_then_swap_plan",
         epoch_prefetch=dict(epoch_prefetch) if isinstance(epoch_prefetch, Mapping) else epoch_prefetch,
+        **({"fold_baseline": dict(fold_baseline)} if fold_baseline is not None else {}),
     )
 
 

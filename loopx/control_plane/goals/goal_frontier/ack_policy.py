@@ -64,16 +64,12 @@ def autonomous_replan_ack_satisfies_obligation(
         obligation,
     ):
         return False
-    semantic_delta = ack.get("semantic_delta") if isinstance(ack, dict) else {}
+    semantic_delta = _ack_semantic_delta(ack)
     obligation_id = str(obligation.get("obligation_id") or "").strip()
-    acknowledged_obligation_id = str(
-        semantic_delta.get("obligation_id")
-        if isinstance(semantic_delta, dict)
-        else ""
-    ).strip()
+    acknowledged_obligation_id = str(semantic_delta.get("obligation_id")).strip()
     if not obligation_id or acknowledged_obligation_id != obligation_id:
         return False
-    raw_outcomes = semantic_delta.get("outcomes") if isinstance(semantic_delta, dict) else None
+    raw_outcomes = semantic_delta.get("outcomes")
     outcomes = {
         str(item or "").strip()
         for item in (raw_outcomes if isinstance(raw_outcomes, list) else ())
