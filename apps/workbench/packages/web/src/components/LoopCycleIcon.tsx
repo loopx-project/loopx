@@ -43,7 +43,7 @@ export function LoopCycleIcon({ state = 'idle', size = 16, className, label }: L
       </defs>
       <path className="loop-cycle-track" d={ORBIT} stroke={`url(#${uid}-loop)`} strokeWidth={68} strokeLinecap="round" strokeLinejoin="round" />
       {state === 'running' && (
-        <path className="loop-cycle-flow" d={ORBIT} pathLength={100} stroke="var(--loop-orbit-flow)" strokeWidth={24} strokeLinecap="round" />
+        <path className="loop-cycle-flow" d={ORBIT} pathLength={100} stroke="var(--loop-orbit-flow)" strokeWidth={44} strokeLinecap="round" />
       )}
       <circle className={state === 'needs_you' ? 'loop-cycle-node loop-cycle-pause-dot' : 'loop-cycle-node'} cx={400} cy={400} r={22} fill={state === 'needs_you' ? 'var(--wb-amber-dot)' : 'var(--loop-node-center)'} />
       <circle className="loop-cycle-node" cx={212} cy={316} r={15} fill="var(--loop-node-start)" />
