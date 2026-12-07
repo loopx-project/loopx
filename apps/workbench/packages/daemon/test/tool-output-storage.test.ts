@@ -27,6 +27,30 @@ function storeFixture() {
 const storedRows = (store: Store, type: string) =>
   store.listEvents('thread').filter((e) => e.type === type);
 
+test('snapshot lookup stays scoped to pending updates in the requested turn after a hub upgrade', () => {
+  const f = storeFixture();
+  const path = join(f.dir, 'hub.db');
+  try {
+    f.add('earlier', 'tool.update', { id: 'shared', output: 'keep' });
+    f.add('current', 'tool.start', { id: 'shared' });
+    const legacy = new DatabaseSync(path);
+    legacy.exec('DROP INDEX IF EXISTS idx_events_tool_updates');
+    legacy.close();
+    const upgraded = new Store(f.dir);
+    try {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        const plan = db.prepare(
+          "EXPLAIN QUERY PLAN SELECT seq, data FROM events WHERE thread_id=? AND turn_id=? AND type='tool.update' ORDER BY seq DESC",
+        ).all('thread', 'current');
+        assert.match(plan.map(row => row.detail).join(' '), /idx_events_tool_updates .*thread_id=\? AND turn_id=\?/);
+      } finally { db.close(); }
+      upgraded.appendEvent('thread', 'current', 'tool.end', { id: 'shared', output: 'done' });
+      assert.deepEqual(storedRows(upgraded, 'tool.update').map(row => row.turnId), ['earlier']);
+    } finally { upgraded.close(); }
+  } finally { f.close(); }
+});
+
 test('repeated snapshots of one call collapse to the last, and detail reads it back', async () => {
   const f = storeFixture();
   try {
