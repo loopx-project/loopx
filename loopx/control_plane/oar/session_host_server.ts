@@ -500,7 +500,6 @@ async function processLine(
     const method = requireNonEmptyString(req.method, "method");
     if (method === "oar.shutdown") {
       keepAlive = false;
-      shutdownRequested = true;
     }
     if (!keepAlive) {
       control.markClosing();
@@ -520,6 +519,9 @@ async function processLine(
       workbenchSessionSockets.get(sessionKey) === socket;
     if (budget.active >= limit && !releasingOwnedSession) {
       throw new EffectRuntimeRequestError("Too many concurrent OAR requests on this socket", "oar_host_busy");
+    }
+    if (method === "oar.shutdown") {
+      shutdownRequested = true;
     }
     let streamEnded = false;
     const streamSink: StreamEventSink | undefined =

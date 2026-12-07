@@ -1062,7 +1062,7 @@ export class OarSessionHub {
     }
     const inflightClose = this.closingSessions.get(sessionKey);
     if (inflightClose) {
-      await inflightClose;
+      await inflightClose.catch(() => {});
     }
     if (this.sessions.has(sessionKey) || this.pendingSessionKeys.has(sessionKey)) {
       throw new EffectRuntimeRequestError(
@@ -2002,31 +2002,36 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
-    const closeTask = (async () => {
+    let trackedClose!: Promise<void>;
+    trackedClose = (async () => {
       try {
-        await entry.session.dispose();
-      } finally {
-        entry.unsubscribe();
-        entry.cleanupOverlay?.();
-        if (entry.mcpBridge) {
-          await entry.mcpBridge.close();
-        }
         try {
-          if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
-            this.degradedPersistenceBySession.delete(sessionKey);
+          await entry.session.dispose();
+        } finally {
+          entry.unsubscribe();
+          entry.cleanupOverlay?.();
+          try {
+            if (entry.mcpBridge) {
+              await entry.mcpBridge.close();
+            }
+          } finally {
+            try {
+              if (this.sessionStore?.markSessionClosed(sessionKey, Date.now(), entry.persistence)) {
+                this.degradedPersistenceBySession.delete(sessionKey);
+              }
+            } catch {
+              // Best-effort status update during session disposal.
+            }
           }
-        } catch {
-          // Best-effort status update during session disposal.
+        }
+      } finally {
+        if (this.closingSessions.get(sessionKey) === trackedClose) {
+          this.closingSessions.delete(sessionKey);
         }
       }
     })();
-    const trackedClose = closeTask.finally(() => {
-      if (this.closingSessions.get(sessionKey) === trackedClose) {
-        this.closingSessions.delete(sessionKey);
-      }
-    });
     this.closingSessions.set(sessionKey, trackedClose);
-    await closeTask;
+    await trackedClose;
     return {
       schema_version: "loopx_oar_session_closed_v0",
       session_key: sessionKey,

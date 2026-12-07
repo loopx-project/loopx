@@ -988,6 +988,16 @@ export async function runOarGoalWorker(
     };
   };
 
+  const terminatedResult = (state: GoalWorkerState): RunOarGoalWorkerResult => ({
+    kind: "paused",
+    runtimeId: resolvedRuntime,
+    goalId: state.goalId,
+    sessionId: state.nativeSessionId,
+    turns: state.turns,
+    reason: "worker_terminated",
+    lastText,
+  });
+
   try {
     const existing = await store.read(options.goalId);
     // A native session ID belongs to the runtime that issued it, including
@@ -1166,15 +1176,7 @@ export async function runOarGoalWorker(
         return leaseLostResult(state);
       }
       if (terminatedBySignal) {
-        return {
-          kind: "paused",
-          runtimeId: resolvedRuntime,
-          goalId: state.goalId,
-          sessionId: state.nativeSessionId,
-          turns: state.turns,
-          reason: "worker_terminated",
-          lastText,
-        };
+        return terminatedResult(state);
       }
       if (options.maxCycles !== undefined && cycles >= options.maxCycles) {
         return {
@@ -1236,28 +1238,19 @@ export async function runOarGoalWorker(
         decision = await probeWithDeadline(remainingProbeMs);
       } catch (error) {
         if (leaseLost) return leaseLostResult(state);
-        if (terminatedBySignal) {
-          return {
-            kind: "paused",
-            runtimeId: resolvedRuntime,
-            goalId: state.goalId,
-            sessionId: state.nativeSessionId,
-            turns: state.turns,
-            reason: "worker_terminated",
-            lastText,
-          };
-        }
+        if (terminatedBySignal) return terminatedResult(state);
         if (error === durationExceeded || now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
         if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-          return leaseLostResult(state);
+          return leaseLost ? leaseLostResult(state) : terminatedResult(state);
         }
         continue;
       }
 
       if (leaseLost) return leaseLostResult(state);
+      if (terminatedBySignal) return terminatedResult(state);
       if (now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
       state.probeRetryCount = 0;
 
@@ -1298,6 +1291,7 @@ export async function runOarGoalWorker(
           const openedNativeId = String(opened.native_session_id ?? state.nativeSessionId ?? "").trim();
           state.nativeSessionId = openedNativeId || null;
           if (leaseLost) return leaseLostResult(state);
+          if (terminatedBySignal) return terminatedResult(state);
           // Persist native session identity BEFORE any prompt dispatch so crash or
           // transport loss resumes the original thread rather than opening a second one.
           await store.write(state.goalId, state);
@@ -1364,6 +1358,9 @@ export async function runOarGoalWorker(
         if (!(await refreshLeaseChecked())) {
           return leaseLostResult(state);
         }
+        if (terminatedBySignal) {
+          return terminatedResult(state);
+        }
         state.inFlightDispatch = {
           inputId,
           isInitialTask,
@@ -1372,6 +1369,12 @@ export async function runOarGoalWorker(
           dispatchedAt: now(),
         };
         await store.write(state.goalId, state);
+        if (leaseLost) return leaseLostResult(state);
+        if (terminatedBySignal) {
+          state.inFlightDispatch = null;
+          await store.write(state.goalId, state).catch(() => {});
+          return terminatedResult(state);
+        }
 
         const promptPromise = hub.sendPrompt({
           sessionKey: openSessionKey,
@@ -1429,7 +1432,7 @@ export async function runOarGoalWorker(
           state.probeRetryCount = retry.probeRetryCount;
           await store.write(state.goalId, state);
           if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-            return leaseLostResult(state);
+            return leaseLost ? leaseLostResult(state) : terminatedResult(state);
           }
           continue;
         }
@@ -1497,6 +1500,11 @@ export async function runOarGoalWorker(
               lastText,
             };
           }
+          if (reconciled === "not_executed" && terminatedBySignal) {
+            state.inFlightDispatch = null;
+            await store.write(state.goalId, state).catch(() => {});
+            return terminatedResult(state);
+          }
         }
 
         const failureClass = String(rawOutcome?.failure ?? resultKind);
@@ -1529,7 +1537,7 @@ export async function runOarGoalWorker(
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
         if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-          return leaseLostResult(state);
+          return leaseLost ? leaseLostResult(state) : terminatedResult(state);
         }
         continue;
       }
@@ -1558,7 +1566,7 @@ export async function runOarGoalWorker(
       state.unchangedPolls = wait.unchangedPolls ?? state.unchangedPolls + 1;
       await store.write(state.goalId, state);
       if (!(await sleepWithLeaseWatch((wait.minutes ?? DEFAULT_RETRY_MINUTES) * 60_000))) {
-        return leaseLostResult(state);
+        return leaseLost ? leaseLostResult(state) : terminatedResult(state);
       }
     }
   } finally {

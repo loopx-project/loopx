@@ -845,7 +845,52 @@ test("session_host_server rejects pipelined frames after unauthorized/keep_alive
     client.close();
   }
 
-  // 3. Half-open peer sending oar.shutdown WITHOUT closing its own write half must NOT hang host shutdown.
+  // 3. Saturated socket rejecting oar.shutdown with oar_host_busy must NOT set global shutdownRequested,
+  //    so sibling sockets remain healthy and can cleanly shut down the host afterward.
+  const satClient = await connectClient(locator);
+  try {
+    const satSessions = await Promise.all(
+      Array.from({ length: 64 }, () =>
+        satClient.request("oar.open_session", {
+          runtimeId: "scripted",
+          cwd: dir,
+          permissionMode: "unrestricted_explicit",
+          workbenchEnvironment: true,
+          env: {},
+          scriptedTurns: [{ delayMs: 20_000, text: "sat-turn" }],
+        }),
+      ),
+    );
+    const satPrompts = satSessions.map(({ session_key }) =>
+      satClient.request("oar.prompt_stream", { session_key, input: "hold" }),
+    );
+    void Promise.allSettled(satPrompts);
+    await assert.rejects(satClient.request("oar.health"), { code: "oar_host_busy" });
+
+    // Fill all 8 reserved control slots + send oar.shutdown in one corked burst.
+    satClient.socket.cork();
+    const controlFillers = Array.from({ length: 8 }, (_, idx) =>
+      satClient.request("oar.close_session", { session_key: `non-owned-filler-${idx}` }),
+    );
+    const busyShutdownCheck = assert.rejects(
+      satClient.rawRequest({ method: "oar.shutdown", params: {}, keep_alive: false }),
+      { code: "oar_host_busy" },
+    );
+    satClient.socket.uncork();
+    await Promise.all([Promise.allSettled(controlFillers), busyShutdownCheck]);
+  } finally {
+    satClient.close();
+  }
+
+  // Host must STILL be alive and serving fresh sockets (shutdownRequested stayed false on busy rejection).
+  const probeClient = await connectClient(locator);
+  try {
+    assert.equal((await probeClient.request("oar.health")).ok, true, "rejected oar.shutdown must not brick host");
+  } finally {
+    probeClient.close();
+  }
+
+  // 4. Half-open peer sending oar.shutdown WITHOUT closing its own write half must NOT hang host shutdown.
   const halfOpen = createConnection({ host: locator.host, port: locator.port });
   halfOpen.setEncoding("utf8");
   t.after(() => halfOpen.destroy());

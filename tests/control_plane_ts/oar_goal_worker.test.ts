@@ -1807,4 +1807,68 @@ test("runOarGoalWorker handles external termination signal by closing session an
   const acquired = await store.acquireLease("goal-sigterm-cleanup", "other-owner");
   assert.equal(acquired.acquired, true, "external termination must release the goal worker lease");
   await store.releaseLease("goal-sigterm-cleanup", "other-owner");
+
+  // Signal arriving while hub.openSession() is in flight must close the newly opened session
+  // and return paused/worker_terminated WITHOUT calling hub.sendPrompt().
+  let sendPromptCalls = 0;
+  let openCalls = 0;
+  const openAbortController = new AbortController();
+  const baseHub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(() => baseHub.disposeAll());
+  const openGateHub = new Proxy(baseHub, {
+    get(target, prop) {
+      if (prop === "openSession") {
+        return async (...args: Parameters<OarSessionHub["openSession"]>) => {
+          openCalls += 1;
+          const opened = await target.openSession(...args);
+          openAbortController.abort(new Error("Received SIGTERM during openSession"));
+          return opened;
+        };
+      }
+      if (prop === "sendPrompt") {
+        return async (...args: Parameters<OarSessionHub["sendPrompt"]>) => {
+          sendPromptCalls += 1;
+          return target.sendPrompt(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const openRes = await runOarGoalWorker({
+    hub: openGateHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-open",
+    directory: dir,
+    taskBody: "Must not dispatch after SIGTERM during open",
+    stateDir,
+    signal: openAbortController.signal,
+    quotaProbe: async () => runNowDecision(),
+  });
+  assert.equal(openCalls, 1);
+  assert.equal(sendPromptCalls, 0, "worker must not dispatch sendPrompt when terminated during openSession");
+  assert.equal(openRes.kind, "paused");
+  assert.equal(openRes.reason, "worker_terminated");
+  assert.equal(baseHub.activeSessionCount, 0, "newly opened session must be closed on termination");
+
+  // Signal arriving while sleeping between wait cycles must return paused/worker_terminated (NOT lease_held).
+  const sleepAbortController = new AbortController();
+  const notices: Array<{ kind: string; message: string }> = [];
+  const sleepRes = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-sleep",
+    directory: dir,
+    taskBody: "Sleep then terminate",
+    stateDir,
+    signal: sleepAbortController.signal,
+    onNotice: (n) => notices.push(n),
+    quotaProbe: async () => {
+      setTimeout(() => sleepAbortController.abort(new Error("Received SIGTERM during sleep")), 20);
+      return waitDecision();
+    },
+  });
+  assert.equal(sleepRes.kind, "paused");
+  assert.equal(sleepRes.reason, "worker_terminated");
+  assert.equal(notices.some((n) => n.kind === "lease_lost"), false, "termination during sleep must not emit lease_lost");
 });

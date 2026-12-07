@@ -2239,4 +2239,54 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
   const page = ringHub.readRecords({ sessionKey: "ring-sess", limit: 200 });
   assert.equal(page.records.length, 64);
   assert.equal(page.records.at(-1)?.seq, page.last_seq);
+
+  // 4. Provider dispose() rejection during closeSession must propagate cleanly without
+  //    producing an unhandledRejection, clear closingSessions, and allow subsequent sessions.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    let failFirstDispose = true;
+    const baseDisposeRt = scriptedRuntime({ id: "scripted", turn: async (turn) => { turn.say("ok"); } });
+    const flakyDisposeRt = {
+      ...baseDisposeRt,
+      session: async (...args: Parameters<typeof baseDisposeRt.session>) => {
+        const real = await baseDisposeRt.session(...args);
+        const shouldFail = failFirstDispose;
+        failFirstDispose = false;
+        return new Proxy(real, {
+          get(target, prop) {
+            if (prop === "dispose" && shouldFail) {
+              return async () => {
+                await real.dispose();
+                throw new Error("simulated provider dispose failure");
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+      },
+    };
+    const errHub = new OarSessionHub({ runtimeResolver: async () => flakyDisposeRt as never });
+    t.after(() => errHub.disposeAll());
+    await errHub.openSession({ sessionKey: "reuse-key", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+    await assert.rejects(
+      () => errHub.closeSession("reuse-key"),
+      /simulated provider dispose failure/,
+    );
+    // Allow microtasks / unhandledRejection hooks to flush before asserting.
+    await sleep(25);
+    assert.equal(unhandled.length, 0, "closeSession failure must not trigger unhandledRejection");
+    assert.equal(errHub.activeSessionCount, 0);
+    // Duplicate close after failed dispose returns closed: false, and reopening the same key works cleanly.
+    assert.equal((await errHub.closeSession("reuse-key")).closed, false);
+    await errHub.openSession({ sessionKey: "reuse-key", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
+    assert.equal((await errHub.closeSession("reuse-key")).closed, true);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
