@@ -21,6 +21,7 @@ from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTu
 from loopx.control_plane.todos.list_readback import list_goal_todos
 from loopx.extensions.lark import managed_session_inbox
 from loopx.extensions.lark.event_inbox import (
+    acknowledge_lark_event_inbox,
     external_event_ref,
     ingest_lark_event_inbox,
 )
@@ -142,8 +143,15 @@ def test_native_inbox_source_and_effect(cart_host, monkeypatch, addressed):
     )
     assert finished["status"] == "completed", finished.get("error")
     assert managed_session_inbox._answer(finished) == answer
-    assert managed_session_inbox.handle_managed_inbox(ManagedSessionTurn(controller), actor, before) is None
-    replay = ingest_lark_event_inbox(project=project, config_path=config, events=[event], execute=True)
+    assert (
+        managed_session_inbox.handle_managed_inbox(
+            ManagedSessionTurn(controller), actor, before
+        )
+        is None
+    )
+    replay = ingest_lark_event_inbox(
+        project=project, config_path=config, events=[event], execute=True
+    )
     assert replay["duplicate_count"] == 1 and replay["accepted_count"] == 0
     # The next wake obtains a fresh decision. A settled material page is obsolete.
     assert native_command(controller, quota)["effective_action"] == "normal_run"
@@ -236,9 +244,11 @@ def test_original_native_plan_observes_manager_inbox(cart_host):
         )
 
 
-def test_live_group_mention_steers_original_business_turn(cart_host):
+def test_live_group_mention_steers_and_replies_to_same_source(cart_host, monkeypatch):
     import time
-    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        pump_managed_session_monitors,
+    )
 
     actions, request, controller, capture, project, runtime = cart_host
     binary = runtime / "synthetic-codex"
@@ -251,6 +261,22 @@ def test_live_group_mention_steers_original_business_turn(cart_host):
             f'        if __import__("pathlib").Path({str(project / "hold-turn")!r}).exists():\n            continue\n'
             + marker,
         )
+    )
+    response = {
+        "disposition": "reply",
+        "message_id": "om_live",
+        "text": "The cart total is verified.",
+    }
+    emit = '        print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": response}}), flush=True)'
+    code = binary.read_text()
+    insertion = code.index(emit, code.index('    elif method == "turn/start":'))
+    binary.write_text(
+        code[:insertion]
+        + '        if "om_live" in json.dumps(request.get("params")):\n'
+        + "            response = "
+        + repr(json.dumps(response))
+        + "\n"
+        + code[insertion:]
     )
     _, ids, _ = create_cart(cart_host)
     sid = ids["session_id"]
@@ -357,3 +383,66 @@ def test_live_group_mention_steers_original_business_turn(cart_host):
     finally:
         if controller.store.load_session(sid).get("active_turn_id") == tid:
             controller.interrupt_turn(session_id=sid, turn_id=tid)
+
+    # Each decoy was retained without steering. Settle those fixture inputs so
+    # the remainder of this journey follows the same event that was delivered.
+    other_ids = ["om_old", "om_history", "om_import"]
+    acknowledge_lark_event_inbox(
+        project=project, config_path=config, message_ids=other_ids, execute=True
+    )
+    (project / "hold-turn").unlink()
+    employee = ManagedSessionTurn(controller)
+    actor = employee._request(sid, "codex", "read")["actor"]
+    quota = [
+        "quota",
+        "should-run",
+        "--goal-id",
+        actor["goal_id"],
+        "--agent-id",
+        actor["agent_id"],
+        "--dry-run",
+        "--context-delivery",
+        "off",
+    ]
+    delivered = []
+    provider = managed_session_inbox._inbox
+
+    def provider_with_readback(controller, actor, operation, *args):
+        if operation == "reply":
+            delivered.append(args)
+            return {"reply_verified": len(delivered) > 1}
+        return provider(controller, actor, operation, *args)
+
+    monkeypatch.setattr(managed_session_inbox, "_inbox", provider_with_readback)
+    submitted = advance_idle_session(employee, None, actor)
+    assert submitted["origin"] == "native_loopx" and submitted["turn_id"] != tid
+    finish = controller.wait_for_turn(
+        session_id=sid, turn_id=submitted["turn_id"], timeout_sec=20
+    )
+    assert (
+        finish["status"] == "completed"
+        and managed_session_inbox._answer(finish) == response
+    )
+    decision = native_command(controller, quota)
+    for count in (1, 2):
+        assert (
+            managed_session_inbox.handle_managed_inbox(employee, actor, decision)
+            is None
+        )
+        assert len(delivered) == count and delivered[-1][:4] == (
+            "--message-id",
+            event["message_id"],
+            "--text",
+            response["text"],
+        )
+        pending = provider(controller, actor, "drain", "--limit", "20")["items"]
+        assert (event["message_id"] in {row["message_id"] for row in pending}) == (
+            count == 1
+        )
+    assert (
+        native_command(controller, quota)["effective_action"] != "lark_inbox_reply_due"
+    )
+    duplicate = ingest_lark_event_inbox(
+        project=project, config_path=config, events=[event], execute=True
+    )
+    assert duplicate["duplicate_count"] == 1 and duplicate["accepted_count"] == 0
