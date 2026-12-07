@@ -323,6 +323,20 @@ In the uninstrumented run the hot and quiet end-to-end p95 values were 28.7 seco
 
 An earlier diagnostic attempt recorded 13 Goal fence admission failures and lacked a usable end-to-end timing summary. Its database retained 109 committed requests beyond the 100-request seed, including 105 terminal receipts. Fresh installed MCP clients completed the four pending requests without publishing them again, reused the one previously issued read token and verified that all 105 earlier receipts stayed intact.
 
+### Admission across independent callers
+
+Two independent caller processes drove 12 and 3 active pairs in the same hot Goal. Each run used the same installed Core, SQLite snapshot, arrival schedule and separate quiet Goal as above. In the alternating comparison, each caller had four places with at most one publication, or both shared eight places with at most two publications. Two later trials admitted one hot mailbox call at a time. The permits covered individual mailbox calls, leaving Agent work outside admission.
+
+| Hot admission | Hot completions out of 360 per run | Hot p95 / drain, complete runs | Quiet p95 |
+|---|---:|---:|---:|
+| Four places per caller | 360 / 360 | 29.8–52.5 s / 30.5–54.3 s | 426–456 ms |
+| Eight shared places | 314 / 348 | — | 853–1,747 ms |
+| One shared place | 360 / 360 | 23.2–33.4 s / 24.0–33.9 s | 213–363 ms |
+
+All six runs completed the 40 quiet exchanges. Each terminal receipt matched its original Turn. The two eight-place runs hit two and three Goal fence deadlines. Fresh clients inspected the released holders and completed all five committed requests on their original identities, retaining one existing read token and every earlier receipt. Another 53 scheduled exchanges remained queued before publication.
+
+One shared place is a candidate for qualification. The two follow-up runs took place after the alternating comparison, and the hot latency ranges overlap. In a separate failure probe, killing the caller disconnected its socket and let the test gate issue a second permit while the original Core guard was still live. A production admission owner must keep the place until it can reconcile that underlying operation, including after restart. Qualification covers this failure case and the end-to-end latency budget.
+
 ### Recovery after a local mailbox lock deadline
 
 The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` code and the lock owner's recovery mode. The local CLI includes the operator incident. The agent-facing MCP error carries the recovery action and retry mode. In a real CLI and stdio MCP run, a held Goal lifetime guard made both publication calls time out before any request was recorded. After release, the original operation key published one SQLite request and replayed the same ID.
