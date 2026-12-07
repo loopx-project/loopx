@@ -112,9 +112,19 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
         "host_surface": "codex-app", "thread_id": session, "agent_id": AGENT_ID,
     }]
     registry.write_text(json.dumps(configured))
+    repository_bound = location == "root"
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture",
         "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "Fixture"], check=True)
     workspace = tmp_path / "work"
@@ -284,10 +294,19 @@ raise SystemExit(main())
     registry.write_text(json.dumps(configured))
     assert "acknowledge_command" not in inbox()
     registry.write_bytes(original_registry)
+    current = lease("inspect")
+    assert bool(current.get("write_workspace")) is repository_bound
+    if repository_bound:
+        # The same physical directory can now describe a different repo.
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            assert "acknowledge_command" not in inbox()
+        finally:
+            subprocess.run([*remote, origin], check=True)
     item = inbox()
     assert item["text"] == "The candidate passed."
     assert "acknowledge_command" in item
-    current = lease("inspect")
     owner = ("--owner", AGENT_ID, "--idempotency-key", current["idempotency_key"])
     renewed = lease("renew", *owner, "--expected-version", str(current["version"]))
     assert renewed["version"] > current["version"]

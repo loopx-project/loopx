@@ -1136,6 +1136,7 @@ def antigravity_inbox_read_turn(
             todo_id=todo_id,
             agent_id=agent_id,
             prepared_lease=readback.prepared_lease,
+            workspace_path=Path.cwd(),
         ):
             return None
         return turn_id

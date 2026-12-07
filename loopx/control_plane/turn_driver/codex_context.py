@@ -379,7 +379,7 @@ def native_inbox_read_turn(
         if (readback.prepared_lease_required or readback.prepared_lease is not None) and not (
             active_task_lease_matches_prepared_receipt(
                 runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
-                agent_id=agent_id, prepared_lease=readback.prepared_lease,
+                agent_id=agent_id, prepared_lease=readback.prepared_lease, workspace_path=Path.cwd(),
             )
         ):
             return None
