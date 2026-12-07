@@ -95,7 +95,7 @@ def _validate_effective_delivery_turn(consumed: dict | None, path: Path, deliver
         _validate_terminal_turn(consumed, delivery)
 
 
-def _validate_sqlite_terminal_turns(owner: Path, db: sqlite3.Connection) -> None:
+def _validate_sqlite_result_receipts(owner: Path, db: sqlite3.Connection) -> None:
     delivery_column = "result.delivery" if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else "NULL"
     for rid, key, consumed, delivery, body in db.execute(f"""
         SELECT result.request_id, result.result_key, result.consumed, {delivery_column}, request.body
@@ -108,11 +108,17 @@ def _validate_sqlite_terminal_turns(owner: Path, db: sqlite3.Connection) -> None
         # Restoring an older database can leave the only terminal receipt in File.
         terminal = _effective_consumption(replies / (key + ".consumed.json"),
                                           peer_mailbox._decode(consumed) if consumed is not None else None)
-        if terminal is None:
+        if terminal is None and delivery is None:
             continue
-        peer_mailbox.validate_consumption_identity(terminal, peer_mailbox._decode(body), key)
-        _validate_effective_delivery_turn(terminal, replies / (key + ".delivery.json"),
-                                          peer_mailbox._decode(delivery) if delivery is not None else None)
+        request = peer_mailbox._decode(body)
+        if request.get("request_id") != rid:
+            raise ValueError("peer request identity conflict")
+        receipt = peer_mailbox._decode(delivery) if delivery is not None else None
+        if receipt is not None:
+            _validate_sqlite_delivery(receipt, request, key)
+        if terminal is not None:
+            peer_mailbox.validate_consumption_identity(terminal, request, key)
+            _validate_effective_delivery_turn(terminal, replies / (key + ".delivery.json"), receipt)
 
 
 def _addresses(owner: Path, sender: str, operation: str, row: dict):
@@ -258,13 +264,9 @@ def _import(owner: Path) -> tuple[int, int]:
     return count, results
 
 
-def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None) -> None:
-    receipt = peer_mailbox.delivery_receipt(path)
-    if receipt is None:
-        _validate_effective_delivery_turn(consumed, path, None)
-        return
-    scope = {"status": "delivered", "kind": "requester_cli_read", "goal_ref": request.get("goal_ref")}
-    identity = {**scope, "request_id": request["request_id"], "result_key": key}
+def _validate_sqlite_delivery(receipt: dict, request: dict, key: str) -> dict:
+    identity = {"status": "delivered", "kind": "requester_cli_read", "goal_ref": request.get("goal_ref"),
+                "request_id": request["request_id"], "result_key": key}
     if (not request.get("goal_ref") or any(receipt.get(field) != value for field, value in identity.items())):
         raise ValueError("peer delivery receipt identity conflict")
     if "model_turn" in receipt:
@@ -274,12 +276,21 @@ def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None)
                 or "read_token" in turn and (not isinstance(turn["read_token"], str)
                 or not BARE_SHA256_PATTERN.fullmatch(turn["read_token"]))):
             raise ValueError("peer delivery receipt has invalid Turn evidence")
+    return identity
+
+
+def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None) -> None:
+    receipt = peer_mailbox.delivery_receipt(path)
+    if receipt is None:
+        _validate_effective_delivery_turn(consumed, path, None)
+        return
+    identity = _validate_sqlite_delivery(receipt, request, key)
     _validate_effective_delivery_turn(consumed, path, receipt)
     if path.exists():
         prior = _record(path)
         # A validated File fallback can be older than the canonical SQLite receipt.
         expected = {field: value for field, value in identity.items()
-                    if field != "kind" and (field in scope or field in prior)}
+                    if field != "kind" and (field in {"status", "goal_ref"} or field in prior)}
         if any(prior.get(field) != value for field, value in expected.items()):
             raise ValueError("conflicting File delivery receipt in snapshot")
         if prior == receipt:
@@ -401,7 +412,7 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             if database is not None:
                 with peer_mailbox._connection(database) as db:
                     _validate_result_routes(db)
-                    _validate_sqlite_terminal_turns(stage, db)
+                    _validate_sqlite_result_receipts(stage, db)
                 peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
                 with peer_mailbox._connection(database) as db:

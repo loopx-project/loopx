@@ -2477,6 +2477,58 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
         assert database.read_bytes() == before_consumption
 
 
+@pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("request_id", "d" * 64, "peer delivery receipt identity conflict"),
+    ("model_turn.read_token", "invalid", "peer delivery receipt has invalid Turn evidence"),
+])
+def test_cold_conversion_validates_unconsumed_sqlite_delivery(scenario, backend, field, value, error):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns, return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "unconsumed-restore", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    turn = "sha256:" + "b" * 64
+    page = read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                  caller_goal_ref=None, cursor=None)
+    offered, = page["items"]
+    source = _root(root)
+    restored = root / "restored-unconsumed"
+    restored_owner = _root(restored)
+    restored_owner.parent.mkdir(parents=True)
+    convert(source, restored_owner, backend)
+    restored_page = read_turn_peer_returns(restored, registry, "delivery", "builder", turn_instance_id=turn,
+                                           caller_goal_ref=None, cursor=None)
+    restored_item, = restored_page["items"]
+    assert restored_item["request_id"] == rid and restored_item["read_token"] == offered["read_token"]
+
+    database = source / DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        assert db.execute("UPDATE results SET delivery=json_set(delivery, ?, ?) WHERE request_id=? "
+                          "AND delivery IS NOT NULL AND consumed IS NULL",
+                          ("$." + field, value, rid)).rowcount == 1
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    damaged = database.read_bytes()
+    rejected = root / "rejected-unconsumed"
+    with pytest.raises(ValueError, match=error):
+        convert(source, rejected, backend)
+    assert not rejected.exists()
+    assert database.read_bytes() == damaged
+
+
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
     from contextlib import closing
     import sqlite3
