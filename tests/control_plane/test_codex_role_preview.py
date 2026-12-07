@@ -617,3 +617,56 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 2
     finally:
         current.write_bytes(settled_journal)
+
+
+@pytest.mark.parametrize(("scope", "next_todo", "allowed"), [
+    ("todo", "first", True),
+    ("todo", "second", False),
+    ("agent", "second", True),
+])
+def test_codex_role_predecessor_respects_projected_session_binding_scope(
+    tmp_path, monkeypatch, scope, next_todo, allowed,
+):
+    from loopx.control_plane.turn_driver import codex_role_continuity as continuity
+    from loopx.control_plane.turn_driver.driver import LoopXTurnRoute, _session_plan
+
+    def source(todo, mode):
+        lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": todo, "action_hash": "action"}
+        session, error = _session_plan(
+            route=LoopXTurnRoute.READY_FOR_HOST, lineage=lineage,
+            session_binding=None, iteration_context_policy=mode, session_scope=scope,
+        )
+        assert error is None
+        assert ("binding_scope" in session["context_policy"]) is (scope == "agent")
+        return {"lineage": lineage, "session": session, "goal_ref": {"goal_id": "goal"},
+                "host": {"codex_role_native_profile": "profile"}}
+
+    roles = {"controller": "controller-session", "worker": "worker-session"}
+    original = {"status": "committed", "plan": source("first", "fresh"),
+                "codex_role_observation": {"sessions": roles, "controller_input_sha256": "controller-input",
+                                           "worker_input_sha256": "worker-input"}}
+    reads = []
+    monkeypatch.setattr(continuity, "turn_host_lineage", lambda source: source["lineage"])
+    monkeypatch.setattr(continuity, "load_turn_journal", lambda _path: original)
+    monkeypatch.setattr(continuity, "interpret_turn_journal_projection", lambda *_args, **_kwargs: {"journal_consistent": True})
+
+    def native_rollout(_home, session):
+        reads.append(session)
+        return tmp_path / session
+
+    monkeypatch.setattr(continuity, "indexed_active_codex_rollout", native_rollout)
+    monkeypatch.setattr(continuity, "read_completed_exec_turn_message", lambda *_args, **_kwargs: "return")
+
+    def continue_from_original():
+        return continuity.resolve_role_predecessor(
+            source(next_todo, "resume"), runtime_root=tmp_path, turn_key="sha256:" + "0" * 64,
+            workspace=tmp_path, home=tmp_path, profile="profile", creation_binding=None,
+        )
+
+    if allowed:
+        assert continue_from_original() == roles
+        assert reads == list(roles.values())
+    else:
+        with pytest.raises(ValueError, match="differs in Goal creation, profile or binding scope"):
+            continue_from_original()
+        assert reads == []
