@@ -21,7 +21,11 @@ Core 今天就有持久化。peer 请求在请求锁内依次写操作记录、�
 
 现有两轮审查用例使用真实 CLI 子进程及本地会话存储，Agent 的审查回复由测试脚本给出。该用例可验证传递语义；模型实际选择下一步、离线后自动唤醒和端到端延迟需独立测量。[两轮审查场景](../../../tests/test_peer_collaboration.py)
 
-安装后的 Core 2.4.2 候选版让两个 Agent 在关联的 Git 工作树中跑了两轮脚本化审查。两轮里，Inbox 都识别出接收方工作树中的旧版本产物。接收方分别通过 CLI 和 MCP 各回传一次。请求方进程重启后，MCP 读回了原轮次的读取令牌，并拒绝了两次跨轮次确认。SQLite 为每条结果保留一条终态回执，完整性和外键检查通过。本轮覆盖本地 Core 的传递与进程恢复。已安装 Host 的离线唤醒和租约接管仍需分别验收。[安装版对照与工作树修复](https://github.com/loopx-project/loopx/pull/10430)
+安装后的 Core 2.4.2 候选版让两个 Agent 在关联的 Git 工作树中跑了两轮脚本化审查。两轮里，Inbox 都识别出接收方工作树中的旧版本产物。接收方分别通过 CLI 和 MCP 各回传一次。请求方进程重启后，MCP 读回了原轮次的读取令牌，并拒绝了两次跨轮次确认。SQLite 为每条结果保留一条终态回执，完整性和外键检查通过。[安装版对照与工作树修复](https://github.com/loopx-project/loopx/pull/10430)
+
+两轮安装版 Core 接管演练都用 SQLite mailbox，Goal provider 分别为 File 和 SQLite。原接收方采纳请求并取得 12 秒租约，随后其 MCP 进程被终止。到期前无法接管。到期后，接手者取得同一 Todo 的新租约并核对原产物。旧租约无法完成 Todo，接手者也要通过产物校验才能完成。原接收方重连后仍能回报交接。请求方在原轮次消费了交接和审查结论，SQLite 为每条结果各保留一条终态回执。[租约接管契约](https://github.com/loopx-project/loopx/pull/9918)
+
+安装版 Antigravity watchdog 使用声明了隔离 runtime 的注册表，对回环 Language Server 演练。端点离线时请求保留待处理状态，恢复后 watchdog 向绑定会话发送一次唤醒。发送响应丢失时，watchdog 等待原 Host 回执，没有重复发送。两种情形都采纳了原请求并消费一次结果。已登录的桌面 Host 和实际模型仍需验收。[Watchdog 恢复提案](https://github.com/loopx-project/loopx/pull/9920)
 
 重连后，普通 Core CLI 和 MCP Inbox 会重新检查已采纳且仍待回传的 peer 请求的输入版本。输入变化、不可用或超出工作区时，下一步提示切换为恢复证据，同时保留原决策和工作关联。超过 4 MiB 预检上限的输入保留未核验状态和原工作的检查入口，仍可依据预期摘要另行验证。恢复预期输入后继续检查同一承诺。若要采用新输入版本，由发起者修订请求。不支持修订的配置使用新请求。该行为属于恢复提示，执行、领取和验收沿用原权限规则。[重启回归](../../../tests/test_collaboration_mcp.py)
 
