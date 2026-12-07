@@ -1170,11 +1170,11 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     });
     const dualBtn = mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-new-btn' });
     assert.equal(dualBtn.props['aria-haspopup'], 'menu');
-    // Compact 2-segment toggle replaces the noisy filter strip: all 3 displayed rows show by default, and toggling "loop" shows only the loop row.
+    // Inline Loop toggle replaces the old 2-segment bar: all 3 displayed rows show by default, and toggling "Loop" shows only the loop row.
     assert.equal(mergedRenderer.root.findAllByProps({ 'data-testid': 'sidebar-kind-filter-toggle' }).length, 0);
     assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
     await act(async () => {
-      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props.onClick();
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-filter-loop' }).props.onClick();
       await tick();
     });
     assert.deepEqual(
@@ -1184,7 +1184,7 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       ['local-loop'],
     );
     await act(async () => {
-      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick();
+      mergedRenderer.root.findByProps({ 'data-testid': 'sidebar-filter-all' }).props.onClick();
       await tick();
     });
     assert.equal(mergedRenderer.root.findAll((node) => typeof node.props?.['data-thread-id'] === 'string').length, 3);
@@ -1279,10 +1279,10 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'need' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'working' }).length, 0);
     assert.equal(emptyRenderer.root.findAllByProps({ 'data-status-group': 'recent' }).length, 0);
-    assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'sidebar-seg-steward' }).length, 0);
+    assert.equal(emptyRenderer.root.findAllByProps({ 'data-testid': 'sidebar-filter-steward' }).length, 0);
     emptyRenderer.unmount();
 
-    // When onOpenSteward is provided, Steward is promoted into the top segmented control alongside Chat and loop.
+    // When onOpenSteward is provided, Steward stays promoted inline inside the top filter strip alongside All and Loop.
     let stewardOpened = 0;
     let stewardRenderer!: ReactTestRenderer;
     await act(async () => {
@@ -1307,12 +1307,12 @@ test('Sidebar uses one top-bar 新建 entry (direct when only onNew, menu when b
       );
       await tick();
     });
-    const seg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-segment' });
-    assert.ok(String(seg.props.className).includes('sidebar-segment-3'));
-    const stewardSeg = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-steward' });
-    assert.equal(stewardSeg.props['aria-pressed'], true);
-    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props['aria-pressed'], false);
-    await act(async () => { stewardSeg.props.onClick(); });
+    const stewardChip = stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-filter-steward' });
+    assert.equal(stewardChip.props['aria-pressed'], true);
+    assert.equal(stewardChip.findAllByProps({ className: 'sidebar-ws-dot is-waiting' }).length, 1);
+    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-filter-all' }).props['aria-pressed'], false);
+    assert.equal(stewardRenderer.root.findByProps({ 'data-testid': 'sidebar-filter-loop' }).props['aria-pressed'], false);
+    await act(async () => { stewardChip.props.onClick(); });
     assert.equal(stewardOpened, 1);
     stewardRenderer.unmount();
   } finally {
