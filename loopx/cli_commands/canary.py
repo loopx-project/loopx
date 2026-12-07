@@ -62,12 +62,11 @@ def _resolve_optional_premerge_runtime_root(
 ) -> Path | None:
     """Resolve runtime root for optional premerge advisories without failing on broken registries."""
 
-    explicit_runtime_root = runtime_root_arg.strip() if isinstance(runtime_root_arg, str) else None
-    if explicit_runtime_root:
+    if runtime_root_arg is not None and str(runtime_root_arg) != "":
         try:
             return resolve_runtime_root(
                 {},
-                explicit_runtime_root,
+                runtime_root_arg,
                 registry_path=registry_path,
             )
         except (ProjectRegistryError, OSError, TypeError, ValueError):

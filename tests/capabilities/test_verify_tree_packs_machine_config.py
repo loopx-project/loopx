@@ -1100,3 +1100,33 @@ def test_canary_premerge_cli_preserves_registry_relative_runtime_root_from_other
     corrupt_registry.write_text("{corrupt-registry-json", encoding="utf-8")
     payload_corrupt_rel = _run_premerge(corrupt_registry, rel_runtime)
     assert payload_corrupt_rel["verify_tree_pack_advisory"] == advisory_abs
+
+    # Trailing whitespace in explicit --runtime-root (both absolute and registry-relative)
+    # must be preserved verbatim under both valid and corrupt registries.
+    trailing_rel = "runtime-root "
+    trailing_abs = owner_root / trailing_rel
+    _configure_verify_tree_packs(
+        valid_registry,
+        trailing_abs,
+        tmp_path,
+        [
+            {
+                "pack_id": "vt-pack",
+                "repository": "loopx-project/loopx-private-verify",
+                "local_path": str(pack_dir),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            }
+        ],
+    )
+    payload_trailing_abs = _run_premerge(valid_registry, str(trailing_abs))
+    payload_trailing_rel = _run_premerge(valid_registry, trailing_rel)
+    payload_trailing_corrupt_abs = _run_premerge(corrupt_registry, str(trailing_abs))
+    payload_trailing_corrupt_rel = _run_premerge(corrupt_registry, trailing_rel)
+    for trailing_payload in (
+        payload_trailing_abs,
+        payload_trailing_rel,
+        payload_trailing_corrupt_abs,
+        payload_trailing_corrupt_rel,
+    ):
+        assert trailing_payload["verify_tree_pack_advisory"] == advisory_abs
