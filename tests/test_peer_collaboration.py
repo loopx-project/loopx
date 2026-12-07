@@ -2481,6 +2481,7 @@ def test_cold_conversion_requires_matching_delivery_and_consumption_turn(scenari
 @pytest.mark.parametrize("source_kind", ["sqlite", "retained-file"])
 @pytest.mark.parametrize(("field", "value", "error"), [
     ("request_id", "d" * 64, "peer delivery receipt identity conflict"),
+    ("result_key", None, "peer delivery receipt identity conflict"),
     ("model_turn.read_token", "invalid", "peer delivery receipt has invalid Turn evidence"),
 ])
 def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source_kind, field, value, error):
@@ -2517,6 +2518,8 @@ def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source
             retained.write_text(json.dumps(receipt), encoding="utf-8")
             db.execute("UPDATE results SET delivery=NULL WHERE request_id=?", (rid,))
 
+    receipt_paths = [database, retained] if source_kind == "retained-file" else [database]
+    original = [path.read_bytes() for path in receipt_paths]
     restored = root / "restored-unconsumed"
     restored_owner = _root(restored)
     restored_owner.parent.mkdir(parents=True)
@@ -2525,15 +2528,17 @@ def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source
                                            caller_goal_ref=None, cursor=None)
     restored_item, = restored_page["items"]
     assert restored_item["request_id"] == rid and restored_item["read_token"] == offered["read_token"]
+    assert [path.read_bytes() for path in receipt_paths] == original
 
     if source_kind == "retained-file":
         receipt = json.loads(retained.read_text(encoding="utf-8"))
         if field == "model_turn.read_token":
             receipt["model_turn"]["read_token"] = value
+        elif field == "result_key":
+            del receipt["result_key"]
         else:
             receipt[field] = value
         retained.write_text(json.dumps(receipt), encoding="utf-8")
-        damaged = retained
     else:
         with closing(sqlite3.connect(database)) as db, db:
             assert db.execute("UPDATE results SET delivery=json_set(delivery, ?, ?) WHERE request_id=? "
@@ -2541,13 +2546,12 @@ def test_cold_conversion_validates_unconsumed_delivery(scenario, backend, source
                               ("$." + field, value, rid)).rowcount == 1
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        damaged = database
-    original = damaged.read_bytes()
+    damaged = [path.read_bytes() for path in receipt_paths]
     rejected = root / "rejected-unconsumed"
     with pytest.raises(ValueError, match=error):
         convert(source, rejected, backend)
     assert not rejected.exists()
-    assert damaged.read_bytes() == original
+    assert [path.read_bytes() for path in receipt_paths] == damaged
 
 
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):

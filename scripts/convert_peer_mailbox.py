@@ -88,7 +88,7 @@ def _effective_consumption(path: Path, stored: dict | None) -> dict | None:
 
 def _validate_sqlite_result_receipts(owner: Path, db: sqlite3.Connection) -> None:
     delivery_column = "result.delivery" if db.execute("PRAGMA user_version").fetchone()[0] >= 3 else "NULL"
-    for rid, key, consumed, delivery, body in db.execute(f"""
+    for rid, key, consumed, delivery, request_body in db.execute(f"""
         SELECT result.request_id, result.result_key, result.consumed, {delivery_column}, request.body
         FROM results AS result JOIN requests AS request USING (request_id)
     """):
@@ -104,12 +104,13 @@ def _validate_sqlite_result_receipts(owner: Path, db: sqlite3.Connection) -> Non
                    _record(delivery_path) if delivery_path.exists() else None)
         if terminal is None and receipt is None:
             continue
-        request = peer_mailbox._decode(body)
+        request = peer_mailbox._decode(request_body)
         if request.get("request_id") != rid:
             raise ValueError("peer request identity conflict")
         if receipt is not None:
             if delivery is None:
-                _validate_file_delivery(receipt, request, key)
+                result_body, = db.execute(peer_mailbox._QUERIES["result"], (rid, key)).fetchone()
+                _validate_file_delivery(receipt, request, key, result=peer_mailbox._decode(result_body))
             else:
                 _validate_sqlite_delivery(receipt, request, key)
         if terminal is not None:
@@ -280,23 +281,26 @@ def _validate_sqlite_delivery(receipt: dict, request: dict, key: str) -> dict:
     return identity
 
 
-def _validate_file_delivery(receipt: dict, request: dict, key: str) -> None:
-    # Retained File records may predate explicit request and result binding.
+def _validate_file_delivery(receipt: dict, request: dict, key: str, *, result: dict) -> None:
+    # Mirror Inbox: request-bound receipts must identify the result. An
+    # older unbound receipt may omit the key only for an unkeyed result.
     identity = {"status": "delivered", "goal_ref": request.get("goal_ref")}
-    for field, expected in (("request_id", request["request_id"]), ("result_key", key)):
-        if field in receipt:
-            identity[field] = expected
+    bound = "request_id" in receipt
+    if bound:
+        identity["request_id"] = request["request_id"]
+    if bound or "result_key" in receipt or "result_key" in result:
+        identity["result_key"] = key
     if any(receipt.get(field) != value for field, value in identity.items()):
         raise ValueError("peer delivery receipt identity conflict")
     _validate_delivery_turn_evidence(receipt)
 
 
-def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None) -> None:
+def _export_delivery(path: Path, request: dict, key: str, consumed: dict | None, *, result: dict) -> None:
     receipt = peer_mailbox.delivery_receipt(path)
     if receipt is None:
         if path.exists():
             retained = _record(path)
-            _validate_file_delivery(retained, request, key)
+            _validate_file_delivery(retained, request, key, result=result)
             if consumed is not None:
                 _validate_terminal_turn(consumed, retained)
         return
@@ -354,7 +358,8 @@ def _export(owner: Path) -> tuple[int, int]:
                     peer_mailbox.validate_consumption_identity(receipt, row, result_key)
                     if not consumed.exists():
                         _write_file(consumed, receipt)
-                _export_delivery(result_path.with_name(result_key + ".delivery.json"), row, result_key, receipt)
+                _export_delivery(result_path.with_name(result_key + ".delivery.json"), row, result_key, receipt,
+                                 result=value)
                 results += 1
             decision_path = owner / "decisions" / (rid + ".json")
             decision = peer_mailbox.receiver_decision(decision_path)
