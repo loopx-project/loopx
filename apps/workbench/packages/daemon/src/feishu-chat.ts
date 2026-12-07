@@ -435,6 +435,21 @@ export class FeishuChat {
     }
   }
 
+  /** Bind an automatic reply-recovery turn to the original Feishu message after daemon restart. */
+  bindRecoveredTurn(turnId: string, messageId: string): void {
+    if (!turnId || !messageId) return;
+    this.bound.set(turnId, messageId);
+  }
+
+  /** Deliver an upstream-adopted answer directly to the original Feishu thread with idempotency. */
+  async deliverRecoveredAnswer(threadId: string, messageId: string, key: string, answer: string): Promise<void> {
+    if (this.stopped || !this.getSettings().enabled || !messageId || !answer.trim()) return;
+    const title = this.store.getThread(threadId)?.title ?? '';
+    let body = answer.slice(0, MAX_REPLY);
+    if (answer.length > MAX_REPLY) body += `\n\n…（已截断）${this.link(threadId)}`;
+    await this.reply(messageId, body, key, threadId, title);
+  }
+
   /** Send the owner a line, so a person can see the path works before relying on it. */
   async test(): Promise<FeishuRecord> {
     const owner = this.getSettings().owner;
