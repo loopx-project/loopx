@@ -82,46 +82,46 @@
     <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
   </defs>
   <rect x="0" y="0" width="1440" height="718" class="bg" />
-  <text x="24" y="34" class="title">LoopX OAR 分层架构 · 12 月 6 日 08:20 UTC 评审时点</text>
-  <text x="24" y="57" class="subtitle">#9854 已合入共享宿主、安全网关与按轮次签发的 MCP 写授权。图中以 PR 编号标注后续提案。</text>
+  <text x="24" y="34" class="title">LoopX OAR 分层架构（2026 年 12 月 7 日 main 主干形态）</text>
+  <text x="24" y="57" class="subtitle">共享宿主（#9854）、多路复用直连（#10241）、旧路径清理（#10251）、LOOPX_NODE_BIN 直传（#10368）与生产加固（#10275–#10366）均已合入</text>
   <rect x="1126" y="17" width="290" height="28" rx="6" class="pill-muted" />
   <text x="1271.0" y="35.5" text-anchor="middle" class="pill-muted-t">多路复用 · Fail-Closed · Turn 写隔离</text>
   <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
-  <text x="24" y="95" class="sec-hdr">一、上层调用方与传输改进提案</text>
+  <text x="24" y="95" class="sec-hdr">一、上层调用方与直连传输（已合入 main）</text>
   <rect x="24" y="106" width="448" height="72" rx="8" class="box-i" />
   <circle cx="46" cy="129" r="10" fill="#4F46E5" /><text x="46" y="133" text-anchor="middle" class="step-n">1</text>
   <text x="64" y="133" class="bt-i">Python Core / CLI / Chat / Turn</text>
-  <text x="38" y="154" class="bs">run_guarded_turn() · #10251 提议清理旧执行路径</text>
+  <text x="38" y="154" class="bs">loopx/hosts/oar_client.py · 单轨切换已落地（#10251）</text>
   <rect x="496" y="106" width="448" height="72" rx="8" class="box-p" />
   <circle cx="518" cy="129" r="10" fill="#7C3AED" /><text x="518" y="133" text-anchor="middle" class="step-n">2</text>
   <text x="536" y="133" class="bt-p">Workbench Daemon (Node)</text>
-  <text x="510" y="154" class="bs">main 使用 Python 桥接 · #10241 提议 Node 直连</text>
+  <text x="510" y="154" class="bs">OarHostClient 纯 Node 多路复用直连（#10241 / #10334）</text>
   <rect x="968" y="106" width="448" height="72" rx="8" class="box-a" />
   <circle cx="990" cy="129" r="10" fill="#D97706" /><text x="990" y="133" text-anchor="middle" class="step-n">3</text>
   <text x="1008" y="133" class="bt-a">opencode2_goal_worker.py</text>
-  <text x="982" y="154" class="bs">#10241 提议通过父进程桥接 Python 配额服务</text>
+  <text x="982" y="154" class="bs">父进程 Loopback 长连接桥接 Python 配额权威（#10241）</text>
   <line x1="248" y1="178" x2="248" y2="224" class="wire-i" marker-end="url(#ai)" />
   <text x="260" y="206" class="lbl lbl-i">Loopback TCP NDJSON</text>
   <line x1="720" y1="178" x2="720" y2="224" class="wire-p" marker-end="url(#ap)" />
-  <text x="732" y="206" class="lbl lbl-p">#10241 · TCP 直连</text>
+  <text x="732" y="206" class="lbl lbl-p">TCP 直连 · 0 Python 进程</text>
   <line x1="1272" y1="178" x2="1272" y2="432" class="wire-a" marker-start="url(#aa-start)" marker-end="url(#aa)" />
-  <text x="1284" y="206" class="lbl lbl-a">#10241 · 配额通道</text>
+  <text x="1284" y="206" class="lbl lbl-a">父进程配额通道</text>
   <rect x="24" y="226" width="1392" height="290" rx="10" class="panel" />
   <rect x="24" y="226" width="4" height="40" rx="2" fill="#2563EB" />
-  <text x="40" y="252" class="p-title">二、共享常驻 TS OAR 会话宿主（#9854）</text>
+  <text x="40" y="252" class="p-title">二、共享常驻 TS OAR 会话宿主（#9854 + #10241 + #10275/#10336）</text>
   <rect x="1270" y="235" width="132" height="24" rx="5" class="tag-b" />
-  <text x="1336.0" y="251" text-anchor="middle" class="tag-t-s" fill="#1D4ED8">OAR RPC</text>
+  <text x="1336.0" y="251" text-anchor="middle" class="tag-t-s" fill="#1D4ED8">22 OAR RPC</text>
   <line x1="24" y1="268" x2="1416" y2="268" class="rule-soft" />
   <rect x="44" y="280" width="1136" height="46" rx="8" class="box-b" />
-  <text x="58" y="308" class="bt-b">session_host_server.ts   ·   共享宿主与令牌校验   ·   #10241 提议在每条连接上并发处理请求（最多 64 个）</text>
+  <text x="58" y="308" class="bt-b">session_host_server.ts · 每连接 64 并发 · abort 保留控制槽 · 增量帧校验与防流水线走私</text>
   <rect x="44" y="342" width="362" height="74" rx="8" class="box-i" />
   <circle cx="66" cy="365" r="10" fill="#4F46E5" /><text x="66" y="369" text-anchor="middle" class="step-n">A</text>
   <text x="84" y="369" class="bt-i">session_policy.ts · 安全网关</text>
-  <text x="58" y="390" class="bs">4 档权限 · Fail-Closed · 无条件密钥剥离</text>
+  <text x="58" y="390" class="bs">4 档权限 · Fail-Closed · MCP/插件/恢复拦截</text>
   <rect x="430" y="342" width="366" height="74" rx="8" class="box-b" />
   <circle cx="452" cy="365" r="10" fill="#2563EB" /><text x="452" y="369" text-anchor="middle" class="step-n">B</text>
   <text x="470" y="369" class="bt-b">session_hub.ts · 会话中枢</text>
-  <text x="444" y="390" class="bs">超时：①先撤 Grant → ②abort → ③5s dispose</text>
+  <text x="444" y="390" class="bs">O(1) 环形缓冲 · 先撤 Grant → abort → 5s dispose</text>
   <rect x="820" y="342" width="360" height="74" rx="8" class="box-t" />
   <circle cx="842" cy="365" r="10" fill="#0F766E" /><text x="842" y="369" text-anchor="middle" class="step-n">C</text>
   <text x="860" y="369" class="bt-t">control_plane_mcp.ts · MCP 桥</text>
@@ -130,11 +130,11 @@
   <line x1="430" y1="379" x2="408" y2="379" class="wire-i" marker-end="url(#ai)" />
   <line x1="796" y1="379" x2="818" y2="379" class="wire-t" marker-end="url(#at)" />
   <rect x="44" y="434" width="560" height="66" rx="8" class="box-n" />
-  <text x="58" y="461" class="bt">session_sqlite_store.ts（WAL 持久化）</text>
-  <text x="58" y="482" class="bs">oar_sessions / oar_records + 降级上报 ｜ 中期迁 openVoyage / 批量事务</text>
+  <text x="58" y="461" class="bt">session_sqlite_store.ts（WAL 持久化 · #10336）</text>
+  <text x="58" y="482" class="bs">64 MiB WAL 上限 · 禁扩展 · 保 0400/0600 ｜ 后续迁 openVoyage</text>
   <rect x="626" y="434" width="770" height="66" rx="8" class="box-a" />
   <text x="640" y="461" class="bt-a">goal_worker.ts（长程 Goal 执行器）</text>
-  <text x="640" y="482" class="bs">#10241 提议接入父进程配额通道 ｜ 后续补充锁、fsync 与停滞检测</text>
+  <text x="640" y="482" class="bs">父进程 _GoalQuotaLoopbackBridge · capability_context 前缀确定性（#10325）</text>
   <line x1="510" y1="416" x2="510" y2="432" class="wire-k" marker-end="url(#ak)" />
   <line x1="710" y1="416" x2="710" y2="432" class="wire-a" marker-end="url(#aa)" />
   <line x1="460" y1="516" x2="460" y2="558" class="wire-g" marker-end="url(#ag)" />
@@ -151,9 +151,10 @@
   <text x="514" y="608" class="bs-r">setpriv + dynamic_tools + config/read 审计</text>
   <text x="514" y="627" class="bs-r">dsh_operation_host · 自定义 ACP · 桌面附着</text>
   <rect x="976" y="560" width="440" height="94" rx="8" class="box-i" />
-  <text x="990" y="587" class="bt-i">上游贡献与 Node 24 提案</text>
-  <text x="990" y="608" class="bs">上游 6 PR 已合 main，待 0.145 发版卸载 shim</text>
-  <text x="990" y="627" class="bs">#10244 提议统一 Node 24.21+ 并内嵌 Desktop Sidecar</text>
+  <text x="990" y="587" class="bt-i">上游 v0.145 与 Node 24 LOOPX_NODE_BIN</text>
+  <text x="990" y="608" class="bs">Core 0.144 / WB 0.142 · 升 0.145+ 后原子删 shim</text>
+  <text x="990" y="627" class="bs">Node 24.21+ 基线（#10244）· 随附 Sidecar（#10368）</text>
+  <text x="990" y="646" class="bs">Fail-Closed LOOPX_NODE_BIN · 告别 PATH[0] 劫持</text>
   <rect x="24" y="670" width="1392" height="32" rx="7" class="foot-bar" />
-  <text x="720" y="690.5" text-anchor="middle" class="foot-t">截至 2026-12-06，#9854 已合入 main。#10241、#10244 与 #10251 各自以 main 为目标。</text>
+  <text x="720" y="690.5" text-anchor="middle" class="foot-t">main@6eddb0700（2026-12-07）· #9854、#10241、#10242、#10244、#10251 及加固波次 #10275–#10368 均已合入。</text>
 </svg>
