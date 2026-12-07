@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from ...file_lock import (
@@ -751,10 +754,24 @@ def _result_observation(key, value):
     }
 
 
-def iter_result_paths(folder: Path):
-    for request_folder in sorted(folder.glob("*")):
-        if request_folder.is_dir():
-            # The external return pump never sends peer-to-peer results.
+def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
+    # A Chat return needs a registered File route even when its peer database
+    # is unavailable. Route-less peer history cannot be delivered by this pump.
+    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    folders = sorted(path for path in folder.glob("*") if path.name in routes)
+    request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
+    peer_requests = set()
+    if request_ids:
+        try:
+            peer_requests = peer_mailbox.matching_request_ids(folder.parent, request_ids)
+        except (OSError, ValueError):
+            # The original route checks still apply when ownership cannot be read.
+            logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
+    start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
+    for index in chain(range(start, len(folders)), range(start)):
+        request_folder = folders[index]
+        if request_folder.name not in peer_requests and request_folder.is_dir():
+            # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sqlite3
 import tempfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -19,6 +20,19 @@ from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.document_io import fsync_state_directory
 from loopx.control_plane.runtime.file_paths import windows_extended_path
 from loopx.turn_identity import TURN_INSTANCE_ID_RE
+
+
+def _validate_database(db: sqlite3.Connection) -> None:
+    tables = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('requests', 'results')"
+    ).fetchall()
+    if len(tables) != 2:
+        raise ValueError("SQLite snapshot is missing the peer mailbox tables")
+    if (
+        db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
+        or db.execute("PRAGMA foreign_key_check").fetchone()
+    ):
+        raise ValueError("SQLite mailbox integrity check failed")
 
 
 def _record(path: Path) -> dict:
@@ -36,11 +50,6 @@ def _store(path: Path, value: dict) -> None:
             raise ValueError("conflicting file in snapshot")
     else:
         _write_file(path, value)
-
-
-def _validate_database(db: sqlite3.Connection) -> None:
-    if db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone():
-        raise ValueError("SQLite mailbox integrity check failed")
 
 
 def _validate_result_routes(db: sqlite3.Connection) -> None:
@@ -88,6 +97,7 @@ def _require_result_identity(value: dict, request: dict, key: str) -> None:
 def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
+    peer_mailbox._database(owner)  # Reject an incomplete snapshot before importing File records.
     count = results = 0
     verified_routes: set[str] = set()
     original_recipients: dict[str, dict] = {}
@@ -189,6 +199,10 @@ def _import(owner: Path) -> tuple[int, int]:
         operation = old_lock.name.removesuffix(".lock.lock")
         if old_lock.is_file() and all(BARE_SHA256_PATTERN.fullmatch(k) for k in (old_lock.parent.name, operation)):
             old_lock.unlink()
+    database = peer_mailbox._database(owner)
+    if database is not None:
+        with peer_mailbox._connection(database) as db:
+            _validate_database(db)
     return count, results
 
 
@@ -269,6 +283,7 @@ def _export(owner: Path) -> tuple[int, int]:
             count += 1
     database.unlink()
     database.parent.rmdir()  # Unexpected files block publication of the staging copy.
+    (owner / peer_mailbox.PROVISIONED).unlink(missing_ok=True)
     return count, results
 
 
