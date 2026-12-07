@@ -344,7 +344,12 @@ export class OarAdapter implements AgentAdapter {
   };
   private runtime?: Promise<Runtime>;
   private probe?: { at: number; pending: boolean; value: Promise<AvailableInstallation | null> };
-  private modelsCache?: { at: number; pending: boolean; value: Promise<ModelOption[]> };
+  private modelsCache?: {
+    probe: NonNullable<OarAdapter['probe']> | undefined;
+    at: number;
+    pending: boolean;
+    value: Promise<ModelOption[]>;
+  };
   private lastSnapshot: InstallationSnapshot | null = null;
   private readonly probeTimeouts: Required<OarProbeTimeouts>;
 
@@ -447,9 +452,15 @@ export class OarAdapter implements AgentAdapter {
     probe.value = value.finally(() => {
       probe.at = Date.now();
       probe.pending = false;
-      if (clearCache && this.probe === probe) this.probe = undefined;
+      if (clearCache && this.probe === probe) {
+        this.probe = undefined;
+        if (this.modelsCache?.probe === probe) this.modelsCache = undefined;
+      }
     });
     this.probe = probe;
+    if (this.modelsCache && this.modelsCache.probe !== probe) {
+      this.modelsCache = undefined;
+    }
     return probe.value;
   }
 
@@ -462,12 +473,31 @@ export class OarAdapter implements AgentAdapter {
 
   async models(refresh = false, options?: { reuseInstallation?: boolean }): Promise<ModelOption[]> {
     const now = Date.now();
-    if (!refresh && this.modelsCache && (this.modelsCache.pending || now - this.modelsCache.at < 30_000)) {
+    const activeProbe = this.probe;
+    const probeUsable = Boolean(
+      activeProbe &&
+        (activeProbe.pending || options?.reuseInstallation || now - activeProbe.at < 30_000),
+    );
+    if (
+      !refresh &&
+      probeUsable &&
+      this.modelsCache &&
+      this.modelsCache.probe === activeProbe &&
+      (this.modelsCache.pending || now - this.modelsCache.at < 30_000)
+    ) {
       return this.modelsCache.value;
     }
-    const entry = { at: now, pending: true, value: null as unknown as Promise<ModelOption[]> };
+    const installPromise =
+      options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh);
+    const boundProbe = this.probe;
+    const entry = {
+      probe: boundProbe,
+      at: now,
+      pending: true,
+      value: null as unknown as Promise<ModelOption[]>,
+    };
     const value = (async (): Promise<ModelOption[]> => {
-      const installed = await (options?.reuseInstallation && this.probe ? this.probe.value : this.installation(refresh));
+      const installed = await installPromise;
       if (!installed) return [];
       const runtime = await this.engine();
       const result = runtime.listModels

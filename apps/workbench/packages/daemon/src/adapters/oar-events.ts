@@ -176,8 +176,7 @@ export function projectOarEvent(event: Event, hooks: TurnHooks, rootSessionId: s
     case 'tool_call_input_delta': {
       const input = (toolText.get('input:' + id) ?? '') + (typeof event.delta === 'string' ? event.delta : '');
       toolText.set('input:' + id, input);
-      const parsed = toolInput(input);
-      if (parsed !== undefined) emit({ type: 'tool.update', data: { id, input: parsed } });
+      emit({ type: 'tool.update', data: { id, input: toolInput(input) } });
       break;
     }
     case 'tool_call_progress': {

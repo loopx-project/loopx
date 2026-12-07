@@ -1468,4 +1468,65 @@ test('SkillsManager blocks symlink-parent read-only escapes, coalesces concurren
   // Calling checkImages on a cold-start OAR adapter must lazily probe available() instead of rejecting with HTTP 400.
   await threads.checkImages('grok', null, [{ name: 'pic.png', mimeType: 'image/png', data: 'iVBORw0KGgo=' }]);
   assert.equal(coldAdapter.capabilities.images, true, 'checkImages must lazily probe available() on cold start');
+
+  // 4. Managed skill with contained SKILL.md -> guide.md symlink preserves description & detail,
+  //    while escaping SKILL.md -> ../outside/SKILL.md stays rejected.
+  const writableRoot = join(dir, 'managed-skills');
+  const containedDir = join(writableRoot, 'contained-link');
+  const escapingDir = join(writableRoot, 'escaping-link');
+  mkdirSync(containedDir, { recursive: true });
+  mkdirSync(escapingDir, { recursive: true });
+  writeFileSync(
+    join(containedDir, 'guide.md'),
+    '---\nname: contained-link\ndescription: Contained symlink description\n---\n# Contained Body\n',
+  );
+  symlinkSync('guide.md', join(containedDir, 'SKILL.md'));
+  symlinkSync(join(secretDir, 'SKILL.md'), join(escapingDir, 'SKILL.md'));
+
+  const writableAdapter = {
+    id: 'local',
+    label: 'Local',
+    icon: 'bot',
+    capabilities: coldAdapter.capabilities,
+    available: async () => true,
+    models: async () => [],
+    start: async () => { throw new Error('unused'); },
+    skillDirs: () => [{ path: writableRoot, scope: 'personal' as const }],
+  } as unknown as AgentAdapter;
+  const managedSkills = new SkillsManager(new Map<string, AgentAdapter>([['local', writableAdapter]]));
+  const managedList = await managedSkills.listing();
+  const containedSummary = managedList.skills.find((s) => s.name === 'contained-link');
+  assert.equal(containedSummary?.description, 'Contained symlink description');
+  const containedDetail = await managedSkills.detail('contained-link', writableRoot);
+  assert.match(containedDetail.skillMd, /# Contained Body/);
+  const escapingSummary = managedList.skills.find((s) => s.name === 'escaping-link');
+  assert.equal(escapingSummary?.description ?? '', '');
+  if (escapingSummary) {
+    const escapingDetail = await managedSkills.detail('escaping-link', writableRoot);
+    assert.equal(escapingDetail.skillMd, '');
+  }
+
+  // 5. OarAdapter.models() cache is bound to the installation probe: after missing -> available(true),
+  //    ordinary models() immediately returns recovered models instead of stale cached [].
+  let installedNow = false;
+  let recoveryModelCalls = 0;
+  const recoveringAdapter = new OarAdapter('grok', [], {}, async () => ({
+    ...base,
+    installation: async () =>
+      installedNow
+        ? executableInstall('/usr/bin/grok', '1.0.0')
+        : { kind: 'missing', reason: 'not installed' },
+    listModels: async () => {
+      recoveryModelCalls += 1;
+      return { kind: 'ok', models: [{ id: 'recovered', displayName: 'Recovered Model', default: true }] };
+    },
+  }));
+  assert.deepEqual(await recoveringAdapter.models(), []);
+  assert.equal(recoveryModelCalls, 0);
+  installedNow = true;
+  assert.equal(await recoveringAdapter.available(true), true);
+  const [rec1, rec2] = await Promise.all([recoveringAdapter.models(), recoveringAdapter.models()]);
+  assert.equal(rec1.map((m) => m.id).join(','), 'recovered');
+  assert.equal(rec2.map((m) => m.id).join(','), 'recovered');
+  assert.equal(recoveryModelCalls, 1, 'fresh installation probe must invalidate empty modelsCache while preserving coalescing');
 });

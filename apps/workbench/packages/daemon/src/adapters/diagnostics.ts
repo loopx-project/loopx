@@ -61,7 +61,7 @@ export async function probeWithDeadline<T>(run: () => Promise<T>, close: () => u
   runPromise.catch(() => {});
   try {
     return await Promise.race([runPromise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { void close(); reject(new Error('模型读取超时')); }, timeoutMs);
+      timer = setTimeout(() => { void Promise.resolve().then(() => close()).catch(() => {}); reject(new Error('模型读取超时')); }, timeoutMs);
       timer.unref?.();
     })]);
   } finally { clearTimeout(timer); }

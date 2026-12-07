@@ -164,8 +164,7 @@ function walkSkill(root: string, limit = MAX_FILES, strict = false): FileFact[] 
         const relPath = rel ? `${rel}/${entry.name}` : entry.name;
         try {
           const resolved = realpathSync(full);
-          const inside = relative(rootPath, resolved);
-          if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) {
+          if (!isPathInsideRoot(rootPath, resolved)) {
             throw new HttpError(400, `技能文件链接指向目录外：${relPath}`);
           }
           const stat = statSync(full);
@@ -710,7 +709,11 @@ export class SkillsManager {
   /** The frontmatter of one copy, read where it stands (bounded to maxBytes without full-file buffering). */
   private readMeta(dir: string, maxBytes = 64 * 1024): { description: string; text: string } {
     try {
-      const text = this.readBoundedRegularFile(join(dir, 'SKILL.md'), maxBytes);
+      const md = join(dir, 'SKILL.md');
+      const rootReal = realpathSync(dir);
+      const mdReal = realpathSync(md);
+      if (!isPathInsideRoot(rootReal, mdReal)) return { description: '', text: '' };
+      const text = this.readBoundedRegularFile(mdReal, maxBytes);
       if (text === null) return { description: '', text: '' };
       return { description: parseFrontmatter(text).description ?? '', text };
     } catch {
