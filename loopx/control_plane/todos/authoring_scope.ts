@@ -375,10 +375,12 @@ export function planTodoAuthoringScope(value: unknown): JsonObject {
   const resume = intent.resume_when ? normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
     resume_when: intent.resume_when}) : null;
   if (intent.resume_when && !resume) fail(UNSUPPORTED_TODO_RESUME_CONDITION_MESSAGE);
-  if (resume && intent.clear_resume_when) fail("todo update accepts either resume_when or clear_resume_when, not both");
+  if (resume && intent.clear_resume_when && !resume.startsWith("monitor_changed:")) {
+    fail("todo update accepts either --resume-when or --clear-resume-when, not both");
+  }
   const existingResume = todo.resume_when ? normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
     resume_when: todo.resume_when}) : null;
-  const effectiveResume = intent.clear_resume_when ? null : resume || existingResume;
+  const effectiveResume = resume || (intent.clear_resume_when ? null : existingResume);
   if (status === "deferred" && !effectiveResume) fail("transition to deferred requires --resume-when with a supported condition");
   return {schema_version: TODO_AUTHORING_SCOPE_RESULT_SCHEMA, ...scope, task_class: taskClass,
     ...(command === "create" ? {actor_agent_id: actor, claimed_by: claim} : {}),
