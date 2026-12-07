@@ -313,6 +313,19 @@ def test_contract_rejects_a_history_audit_from_another_runtime(
     ({"classification": "quota_slot_spent"}, "accounting"),
     ({"classification": "operator_gate_approved"}, "decision"),
     ({"classification": "state_refreshed"}, "state"),
+    ({
+        "classification": "state_refreshed",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+    }, "state"),
+    ({
+        "classification": "public_harness_healthy",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+    }, "state"),
+    ({
+        "classification": "state_refreshed",
+        "monitor_event": {"event_type": "quota_monitor_poll"},
+        "waiting_on": "external_evidence",
+    }, "evidence"),
 ])
 def test_status_ledger_uses_monitor_observation_facts(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], run: dict[str, Any], category: str,
