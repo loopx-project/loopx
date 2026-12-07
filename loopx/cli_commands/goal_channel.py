@@ -93,6 +93,7 @@ def register_goal_channel_commands(
     setup.add_argument("--provider", default="lark", choices=["lark"])
     setup.add_argument("--chat-id", help="Reuse an existing Lark group chat.")
     setup.add_argument("--chat-name")
+    setup.add_argument("--notifications-only", action="store_true", help="Bind notifications to an existing named group target.")
     setup.add_argument("--base-url", help="Reuse an existing Lark Base URL.")
     setup.add_argument("--base-token", help=argparse.SUPPRESS)
     setup.add_argument("--table-id", help=argparse.SUPPRESS)
@@ -697,6 +698,7 @@ def handle_goal_channel_command(
                             provider_target=provider_target,
                             chat_id=args.chat_id,
                             chat_name=args.chat_name,
+                            notifications_only=getattr(args, "notifications_only", False),
                             base_url=args.base_url,
                             base_token=args.base_token,
                             table_id=args.table_id,
