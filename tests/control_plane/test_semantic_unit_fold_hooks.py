@@ -107,8 +107,9 @@ def test_turn_envelope_semantic_unit_anchor_and_fold_contract(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("hook_name", ["PreCompact", "PostCompact"])
+@pytest.mark.parametrize("already_observed", [False, True])
 def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_name: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hook_name: str, already_observed: bool,
 ) -> None:
     ctx_dir = tmp_path / f"codex-{hook_name}"
     ctx_dir.mkdir(mode=0o700)
@@ -160,6 +161,13 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
 
     monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
 
+    observation: dict[str, object] = {
+        "command": ["cat", str(obs_target)],
+        "max_output_bytes": 4096,
+    }
+    if already_observed:
+        observation.update(output=obs_target.read_text(), exit_code=0)
+
     fold_event = {
         "session_id": "s1",
         "cwd": str(tmp_path),
@@ -182,7 +190,7 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
                 "open_obligations": ["run final canary"],
                 "source_ref": source_ref,
             },
-            "obs_next_cmd": {"command": ["cat", str(obs_target)], "max_output_bytes": 4096},
+            "obs_next_cmd": observation,
         },
     }
     res1 = codex_context.codex_context_hook(str(ctx_dir), fold_event)
@@ -191,10 +199,10 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
     assert fold_out1["status"] == "committed"
     assert fold_out1["preserves_prefix_kv"] is True
     assert fold_out1["reclaim_range"] == [2, 9]
-    assert fold_out1["executed"] is True
+    assert fold_out1["executed"] is not already_observed
     assert fold_out1["replayed"] is False
     assert "NEXT_OBS=ready" in res1["hookSpecificOutput"]["additionalContext"]
-    assert len(exec_calls) == 1
+    assert len(exec_calls) == (0 if already_observed else 1)
 
     # Duplicate hook delivery MUST replay committed receipt without re-spawning obs_next_cmd.
     res2 = codex_context.codex_context_hook(str(ctx_dir), fold_event)
@@ -202,12 +210,20 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
     assert fold_out2["operator"] == "FoldToReceipt"
     assert fold_out2["replayed"] is True
     assert fold_out2["executed"] is False
-    assert len(exec_calls) == 1
+    assert len(exec_calls) == (0 if already_observed else 1)
 
 
 @pytest.mark.parametrize(
     "case_name",
-    ["command_error", "missing_executable", "negative_savings"],
+    [
+        "command_error",
+        "missing_executable",
+        "negative_savings",
+        "zero_savings",
+        "unavailable_baseline",
+        "empty_tokenizer",
+        "mismatched_tokenizer",
+    ],
 )
 def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str,
@@ -291,6 +307,20 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
         obs_cmd["command"] = ["cat", str(tmp_path / "missing-obs-file.txt")]
     elif case_name == "negative_savings":
         fold_spec["baseline_text"] = "short"
+    elif case_name == "zero_savings":
+        fold_spec.update(
+            baseline_tokens=100,
+            replacement_tokens=100,
+            tokenizer={"name": "fixture", "encoding": "o200k_base"},
+        )
+    elif case_name == "unavailable_baseline":
+        monkeypatch.setattr(hook_mod, "count_verifiable_tokens", lambda *args, **kwargs: None)
+    elif case_name in {"empty_tokenizer", "mismatched_tokenizer"}:
+        fold_spec.update(
+            baseline_tokens=1000,
+            replacement_tokens=100,
+            tokenizer={} if case_name == "empty_tokenizer" else {"name": "fixture", "encoding": "cl100k_base"},
+        )
     elif case_name == "prefix_mismatch":
         fold_spec["prefix_digest"] = "9" * 64
 
@@ -309,6 +339,16 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
         assert len(obs_spawns) == 1
         assert fold_out["executed"] is False
         assert fold_out["fallback_reason"] == "command_error"
+    if case_name == "zero_savings":
+        assert fold_out["fallback_reason"] == "negative_net_savings"
+        assert fold_out["baseline_tokens"] == fold_out["replacement_tokens"] == 100
+        assert fold_out["net_savings_tokens"] == 0
+    if case_name in {"unavailable_baseline", "empty_tokenizer", "mismatched_tokenizer"}:
+        assert fold_out["fallback_reason"] == "token_estimation_unavailable"
+        assert fold_out["net_savings_tokens"] is None
+        assert fold_out["bytes_saved"] == 0
+        assert obs_spawns == []
+        assert fold_out["executed"] is False
     saved_state = codex_context._state(ctx_dir)
     assert "todo_fail_1" in saved_state["semantic_unit_anchors"]
     assert not saved_state.get("semantic_unit_folds")
@@ -407,7 +447,7 @@ def _completion_callbacks(todo_id: str, observed_requests: list[dict], *, result
 
 @pytest.mark.parametrize(
     "failure_case",
-    ["recovery_conflict"],
+    ["recovery_conflict", "failure_facts_overflow", "obligations_overflow"],
 )
 def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     tmp_path: Path, failure_case: str,
@@ -423,18 +463,24 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
 
     plan1 = _plan_turn(route, "turn-fail-1")
     seen1: list[dict] = []
-    turn1_result_kind = "validated_progress" if failure_case == "progress_not_settled" else "validated_completion"
-    cb1 = _completion_callbacks("todo_fixture0001", seen1, result_kind=turn1_result_kind)
+    cb1 = _completion_callbacks("todo_fixture0001", seen1)
+    failure_facts = ["keep raw failure fact"]
+    obligations = ["keep raw open obligation"]
+    if failure_case == "failure_facts_overflow":
+        failure_facts.append("f" * 512 + " exact failure suffix")
+    if failure_case == "obligations_overflow":
+        obligations.extend(f"active obligation {index}" for index in range(1, 65))
+    receipt_only = failure_case != "recovery_conflict"
     fold_cfg_1: dict[str, object] = {
         "enabled": True,
         "todo_id": "todo_fixture0001",
         "context_epoch": "epoch-fail-turn",
         "parent_prefix": parent_prefix,
         "exploratory_context": turn1_exp,
-        "baseline_text": "tiny" if failure_case == "negative_savings" else raw_bloat,
-        "obs_next_cmd": {"command": ["cat", str(tmp_path / "missing.txt" if failure_case == "obs_command_error" else obs_ok)]},
-        "failure_facts": ["keep raw failure fact"],
-        "open_obligations": ["keep raw open obligation"],
+        "baseline_text": raw_bloat,
+        "obs_next_cmd": {"command": ["cat", str(obs_ok)]},
+        "failure_facts": failure_facts,
+        "open_obligations": obligations,
     }
     res1 = run_loopx_turn_once(
         plan1,
@@ -448,11 +494,9 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
     assert res1["ok"] is True
 
-    if failure_case in {"obs_command_error", "negative_savings"}:
+    if receipt_only:
         assert res1["semantic_unit_fold"]["operator"] == "KeepRaw"
         assert res1["semantic_unit_fold"]["preserves_raw_state"] is True
-    elif failure_case == "progress_not_settled":
-        assert "semantic_unit_fold" not in res1
 
     added = add_goal_todo(
         registry_path=registry,
@@ -473,7 +517,9 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
 
     plan2 = _plan_turn(route, "turn-fail-2")
-    if failure_case == "recovery_conflict":
+    if receipt_only:
+        assert plan2["session"]["action"] == "start_new"
+    else:
         plan2["unsettled_host_turn_recovery"] = {"state": "attention_required"}
     seen2: list[dict] = []
     cb2 = _completion_callbacks(todo2_id, seen2, result_kind="validated_progress")
@@ -488,25 +534,28 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
             "enabled": True,
             "todo_id": todo2_id,
             "context_epoch": "epoch-fail-turn",
-            "parent_prefix": {"goal_policy": "mutated Q!"} if failure_case == "prefix_drift" else parent_prefix,
-            "exploratory_context": turn1_exp,
+            "parent_prefix": parent_prefix,
+            **({} if receipt_only else {"exploratory_context": turn1_exp}),
         },
         **cb2,
     )
     assert res2["ok"] is True
     assert len(seen2) == 1
     delivered2 = seen2[0]
-    # Every fail-closed case MUST preserve raw exploratory_context intact!
-    assert delivered2["exploratory_context"] == turn1_exp
-    if failure_case != "progress_not_settled":
-        fold2 = delivered2["semantic_unit_fold"]
-        assert fold2["operator"] == "KeepRaw"
-        assert fold2["preserves_raw_state"] is True
-        assert "keep raw failure fact" in fold2["preserved_failure_facts"]
-        assert "keep raw open obligation" in fold2["preserved_open_obligations"]
-        assert "KeepRaw" in codex_cli_prompt(delivered2)
+    fold2 = delivered2["semantic_unit_fold"]
+    assert fold2["operator"] == "KeepRaw"
+    assert fold2["preserves_raw_state"] is True
+    assert fold2["preserved_failure_facts"] == failure_facts
+    assert set(obligations) <= set(fold2["preserved_open_obligations"])
+    prompt = codex_cli_prompt(delivered2)
+    assert "KeepRaw" in prompt
+    if receipt_only:
+        assert not delivered2.get("exploratory_context")
+        assert failure_facts[-1] in prompt
+        assert obligations[-1] in prompt
+        assert raw_bloat not in prompt
     else:
-        assert "semantic_unit_fold" not in delivered2
+        assert delivered2["exploratory_context"] == turn1_exp
 
 
 def test_run_loopx_turn_once_todo_fold_default_off_zero_drift(tmp_path: Path) -> None:

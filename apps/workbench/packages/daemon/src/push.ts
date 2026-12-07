@@ -135,6 +135,7 @@ export class PushService {
     // completions never push. A failure still does — that is worth hearing about.
     const proactive = started?.data.proactive === true || ev.data.proactive === true;
     const origin = turnOrigin(started ?? { data: ev.data });
+    if (ev.data.silent === true) return;
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     const settings = this.settings();
     if (!settings.enabled) return;

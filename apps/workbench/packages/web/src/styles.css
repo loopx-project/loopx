@@ -11177,9 +11177,6 @@ div.file-card:hover { background: var(--surface); }
 .topbar-agents.attention .topbar-badge { background: var(--warn); color: var(--on-color); }
 .topbar-team-note { margin-right: 4px; color: var(--faint); font-size: 12.5px; white-space: nowrap; }
 .topbar-team-note.attention { color: var(--warn); }
-/* A member's subtitle names the lead's thread it came from, and goes back there. */
-.topbar-lead-link { display: block; max-width: 100%; padding: 0; border: 0; background: none; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
-@media (hover: hover) { .topbar-lead-link:hover { color: var(--text); } }
 /* The thread at a glance: one top-bar button opens a narrow panel with the team, the plan, what
    changed, the pictures and the files. Every row is one line, a long group shows its first few and
    keeps the full list on a separate page. The panel reduces previews from three to one when
@@ -13656,6 +13653,36 @@ button.trace-step-head:hover { background: var(--hover); }
 /* A turn a channel started: a quiet centred line where a bubble would be. */
 .row.channel-note { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 .row.channel-note > svg { flex-shrink: 0; }
+/* A background child-task report waking Main Conversation: quiet left-aligned strip, never a user bubble. */
+.row.child-report-note { display: flex; flex-direction: row; align-items: center; gap: 6px; min-width: 0; padding: 2px 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.row.child-report-note.expandable { display: block; padding: 0; }
+.row.child-report-note + .row.assistant,
+.row.child-report-note + .row.work { margin-top: -8px; }
+.child-report-line { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; min-height: 28px; padding: 2px 6px; margin: 0 -6px; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.child-report-line:hover { background: var(--hover); }
+.child-report-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.child-report-dot.completed { background: var(--positive); }
+.child-report-dot.idle { background: var(--muted); }
+.child-report-dot.needs_user { background: var(--warn); }
+.child-report-dot.failed { background: var(--danger); }
+.child-report-tag { flex: none; color: var(--muted); white-space: nowrap; }
+.child-report-sep { flex: none; color: var(--faint); }
+.child-report-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); opacity: 0.78; }
+.child-report-status { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.child-report-status.completed { color: var(--positive); }
+.child-report-status.needs_user { color: var(--warn); }
+.child-report-status.failed { color: var(--danger); }
+.child-report-toggle { flex: none; display: inline-flex; color: var(--faint); transition: transform 0.15s; }
+.child-report-toggle.open { transform: rotate(180deg); }
+.child-report-open { flex: none; padding: 1px 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.child-report-open:hover { background: var(--hover); color: var(--text); }
+.child-report-list { list-style: none; margin: 4px 0 4px 12px; padding: 4px 0 4px 10px; border-left: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
+.child-report-item { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; line-height: 1.45; }
+.child-report-item-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); opacity: 0.84; }
+@media (max-width: 640px) {
+  .child-report-line { min-height: 38px; padding: 4px 6px; }
+  .child-report-open { min-height: 32px; padding: 4px 8px; }
+}
 @media (max-width: 640px) {
   .personal-plan .todo-line { flex-wrap: wrap; gap: 4px 6px; }
   .personal-plan .todo-title { flex: 1 1 0; }
@@ -16001,13 +16028,18 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .steward-tray .main-dock-tray-title { font-size: 14px; }
 .steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
 .steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
-.steward-tray-body { max-height: min(52dvh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.steward-tray-body {
+  max-height: min(52dvh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
 .steward-tray-list {
   margin: 0;
   padding: 0;
-  overflow-y: auto;
   list-style: none;
-  overscroll-behavior: contain;
 }
 .steward-tray-item + .steward-tray-item { border-top: 1px solid var(--border); }
 .steward-tray-row {

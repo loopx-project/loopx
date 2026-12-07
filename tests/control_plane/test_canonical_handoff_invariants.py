@@ -869,6 +869,27 @@ def test_bound_user_action_completes_without_gate_or_execution_claim(
     assert _agent_todo(state, todo["todo_id"])["status"] == "done"
 
 
+def test_goal_bound_user_action_completes_by_any_registered_agent(
+    tmp_path, canonical_workspace
+):
+    # A User action can never hold an execution lease, so on a multi-agent
+    # hard-lease goal a goal-wide reminder must close administratively too.
+    registry, state = canonical_workspace(tmp_path, handoff_mode="hard_lease")
+    todo = add_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        role="user",
+        text="Owner follow-up for the whole goal",
+        task_class="user_action",
+        goal_bound=True,
+        agent_id=AGENT_A,
+    )
+    result = _terminal(registry, todo["todo_id"], role="user", agent_id=AGENT_B)
+    assert result["task_lease_fence"]["lease_fence"] == "not_required"
+    assert _snapshot(registry)["leases"] == []
+    assert _agent_todo(state, todo["todo_id"])["status"] == "done"
+
+
 @pytest.mark.parametrize("mode", ["soft_claim", "hard_lease"])
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_force_bootstrap_cannot_erase_canonical_policy_or_work(

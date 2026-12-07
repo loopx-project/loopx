@@ -686,6 +686,149 @@ def test_pr_review_skill_tracks_the_capability_policy_revision() -> None:
     assert re.search(r"policy_revision\s*==\s*\d+", skill) is None, skill
 
 
+def test_pr_review_autonomous_queue_guidance_preserves_goal_multirepo_tiers() -> None:
+    """Autonomous queue guidance must not tell Goal-managed callers to pass --repo.
+
+    Passing --repo owner/repo overrides Goal-configured pull_request_review.repositories
+    and silently bypasses multi-repository priority tiers on recurring observation.
+    """
+    from loopx.capabilities.pr_review_queue.catalog_entry import PR_REVIEW_CATALOG_ENTRY
+
+    repo_root = Path(__file__).resolve().parents[2]
+    skill = (repo_root / "skills/loopx-pr-review/SKILL.md").read_text(encoding="utf-8")
+    readme = (repo_root / "loopx/capabilities/pr_review_queue/README.md").read_text(encoding="utf-8")
+
+    autonomous_section = skill.split("## Autonomous Queue", 1)[1].split("## Failure", 1)[0]
+    normalized_section = " ".join(autonomous_section.split())
+    assert "pull_request_review.repositories" in normalized_section
+    assert "omit `--repo`" in normalized_section
+    assert "--goal-id GOAL" in normalized_section
+    assert "single-repository filtering" in normalized_section
+    assert "disambiguating `--target-exact-head` / `--check-merge-readiness`" in normalized_section
+    assert "Reordering the same configured repository set reuses that checkpoint" in normalized_section
+    assert "new scope-bound `--observation-state-file` path" in normalized_section
+    assert "preserve the prior checkpoint file" in normalized_section
+    assert "omit `--projected-exact-head` and `--handled-exact-head` on the initial run in the new scope" in normalized_section
+    assert "carry over" not in normalized_section
+    assert re.search(r"--repo\s+owner/repo[^\n`]*--autonomous-observation", skill) is None
+
+    normalized_readme = " ".join(readme.split())
+    assert "pull_request_review.repositories" in normalized_readme
+    assert "omit `--repo`" in normalized_readme
+    assert "reordering the same configured repository member set" in normalized_readme
+    assert "new scope-bound `--observation-state-file` path" in normalized_readme
+    assert "preserve the prior checkpoint file" in normalized_readme
+    assert "omit both `--projected-exact-head` and `--handled-exact-head` on the initial run in the new scope" in normalized_readme
+    assert "carry over" not in normalized_readme
+    assert re.search(r"--repo\s+owner/repo[^`]*--autonomous-observation", readme) is None
+
+    autonomous_commands = [
+        PR_REVIEW_CATALOG_ENTRY["entry_command"],
+        *(
+            entry["command"]
+            for entry in PR_REVIEW_CATALOG_ENTRY["commands"]
+            if "--autonomous-observation" in entry["command"]
+        ),
+    ]
+    assert autonomous_commands
+    for command in autonomous_commands:
+        assert "[--repo <owner/repo>]" in command, command
+        assert re.search(r"(?<!\[)--repo\s+<owner/repo>", command) is None, command
+
+
+def test_pr_review_new_scope_checkpoint_rejects_unobserved_ack_flags_until_initialized() -> None:
+    """Initializing a new repository-membership scope must omit ACK flags first."""
+    from loopx.capabilities.pr_review_queue.core import (
+        build_pull_request_review_queue_observation,
+    )
+
+    tier0_head = "b" * 40
+    tier0_exact = f"7@{tier0_head}"
+    tier1_head = "a" * 40
+    tier1_exact = f"42@{tier1_head}"
+    pull_requests = [
+        {
+            "number": 7,
+            "repository": "loopx-project/loopx-verify-trees",
+            "title": "Private verify-tree PR",
+            "state": "open",
+            "head_oid": tier0_head,
+            "exact_head": tier0_exact,
+            "review_action_kind": "review_pull_request_exact_head",
+            "review_priority_bucket": "other_developer",
+        },
+        {
+            "number": 42,
+            "repository": "loopx-project/loopx",
+            "title": "Public core PR",
+            "state": "open",
+            "head_oid": tier1_head,
+            "exact_head": tier1_exact,
+            "review_action_kind": "review_pull_request_exact_head",
+            "review_priority_bucket": "other_developer",
+        },
+    ]
+    repos = ["loopx-project/loopx-verify-trees", "loopx-project/loopx"]
+    completeness = {"complete": True, "complete_open_queue": True}
+
+    for kwargs in (
+        {"projected_exact_heads": [tier1_exact]},
+        {"handled_exact_heads": [tier1_exact]},
+    ):
+        with pytest.raises(ValueError, match="must match the prior candidate"):
+            build_pull_request_review_queue_observation(
+                repository="loopx-project/loopx-verify-trees,loopx-project/loopx",
+                repositories=repos,
+                pull_requests=pull_requests,
+                result_completeness=completeness,
+                previous_observation=None,
+                **kwargs,
+            )
+
+    initial = build_pull_request_review_queue_observation(
+        repository="loopx-project/loopx-verify-trees,loopx-project/loopx",
+        repositories=repos,
+        pull_requests=pull_requests,
+        result_completeness=completeness,
+        previous_observation=None,
+    )
+    assert initial["pending_candidate_exact_head"] == tier0_exact
+    assert initial["candidate"]["repository"] == "loopx-project/loopx-verify-trees"
+
+    # Even after initialization, an old-scope head not yet selected in this scope is rejected.
+    with pytest.raises(ValueError, match="must match the prior candidate"):
+        build_pull_request_review_queue_observation(
+            repository="loopx-project/loopx-verify-trees,loopx-project/loopx",
+            repositories=repos,
+            pull_requests=pull_requests,
+            result_completeness=completeness,
+            previous_observation=initial,
+            handled_exact_heads=[tier1_exact],
+        )
+
+    projected = build_pull_request_review_queue_observation(
+        repository="loopx-project/loopx-verify-trees,loopx-project/loopx",
+        repositories=repos,
+        pull_requests=pull_requests,
+        result_completeness=completeness,
+        previous_observation=initial,
+        projected_exact_heads=[tier0_exact],
+    )
+    assert tier0_exact in projected["projected_candidate_exact_heads"]
+
+    handled = build_pull_request_review_queue_observation(
+        repository="loopx-project/loopx-verify-trees,loopx-project/loopx",
+        repositories=repos,
+        pull_requests=pull_requests,
+        result_completeness=completeness,
+        previous_observation=projected,
+        handled_exact_heads=[tier0_exact],
+    )
+    assert tier0_exact in handled["handled_exact_heads"]
+    assert handled["pending_candidate_exact_head"] == tier1_exact
+    assert handled["candidate"]["repository"] == "loopx-project/loopx"
+
+
 def test_motivation_publishes_existing_problem_context_before_implementation():
     contract = build_review_execution_contract()
     context = next(row for row in contract["evidence_requirements"]

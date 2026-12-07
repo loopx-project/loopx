@@ -235,6 +235,11 @@ export function sameRequest(receipt: JsonObject | null, request: JsonObject, sou
     && (!source || receipt.source_id === request.source_id);
 }
 
+export function legacyReceiverReadAt(receipt: JsonObject | null, request: JsonObject): string | null {
+  return sameRequest(receipt, request, false) && receipt.kind === "receiver_cli_read"
+    && typeof receipt.read_at === "string" ? receipt.read_at : null;
+}
+
 export function receiverDecision(value: unknown): ReceiverDecision | null {
   switch (value) {
     case "adopt": case "defer": case "reject": case "no_change": return value;

@@ -56,6 +56,13 @@
    - **生产 CLI 入口验证（`quota should-run --agent-id agent-a`）：** `blocked_successor_wait_candidates == []`、`effective_action == "autonomous_replan_required"`、`should_run is True`，且 `autonomous_replan_obligation` 携带 `vision_acceptance_gap`。
    - **正例对照（TS 单测 `resume_planning.test.ts`）：** 当 `agent-a` 显式认领等待 `todo_peer_c1` 的后继任务时，`blocked_successor_items` 正确保留该等待。
 
+尚未关闭的愿景在推进策略为 `as_needed` 或省略该策略，且缺少因果等待时，已接受的复查确认
+自记录时间起保留一小时的复查窗口。显式 `repeat_until_closed` 继续沿用原有处理。调度可等到
+窗口截止或更早的已知状态变化，未变的愿景在窗口内无需启动模型。
+到期时，仍存在的缺口可以再次触发重规划。关联等待继续使用原条件，独立就绪的工作和更新
+的证据可以提前进入调度。File 和 SQLite 从正常 Codex 入口覆盖到期前后、无关监控、精确等待
+和原 Turn 重放。
+
 ## 3. 面向下一次重写（Loop 3）的减法验收契约
 
 后续向单一 TypeScript 控制面核心推进减法与重写（Issue #9852 / Loop 3）时，任何候选实现在删除旧 Python 投影代码前，必须对冻结的 Verify Tree 守住以下 4 条硬约束：

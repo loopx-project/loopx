@@ -215,6 +215,42 @@ test('failed, timed-out, policy-denied, truncated-strict, or negative-savings pr
   assert.equal(incompletePage.bytes_saved, 0);
 });
 
+test('EpochReset retains every supplied fact when the replacement receipt cannot fit', () => {
+  const request = {
+    epoch_prefetch: {enabled: true, prefetch_command: ['cat', 'observation.txt']},
+    context_epoch: 'epoch-receipt-facts', reclaimed_turns: 1,
+    exit_code: 0, prefetched_output: 'next observation', baseline_bytes: 100_000,
+  };
+  const obligations = Array.from({length: 64}, (_, i) => `retain distinct obligation ${i}`);
+  const limitFact = 'e'.repeat(512);
+  const complete = evaluateEpochPrefetchSwap({
+    ...request, open_obligations: [...obligations, obligations[0]], failure_facts: [limitFact],
+  });
+  assert.equal(complete.operator, 'EpochReset');
+  assert.deepEqual(complete.preserved_open_obligations, obligations);
+  assert.deepEqual(complete.preserved_failure_facts, [limitFact]);
+
+  const lastObligation = 'last obligation must survive';
+  const longFailure = `${limitFact} failure cause must survive`;
+  const overflows = [
+    {open_obligations: [...obligations, lastObligation]},
+    {failure_facts: [longFailure]},
+  ];
+  for (const facts of overflows) {
+    const kept = evaluateEpochPrefetchSwap({...request, ...facts});
+    assert.equal(kept.operator, 'KeepRaw');
+    assert.equal(kept.preserves_raw_state, true);
+    assert.equal(kept.bytes_saved, 0);
+    assert.equal(kept.round_trips_saved, 0);
+    assert.equal(kept.hydrated_text, null);
+    for (const [key, values] of Object.entries(facts)) {
+      assert.deepEqual(kept[`preserved_${key}`], values);
+    }
+  }
+  const invalid = evaluateEpochPrefetchSwap({...request, open_obligations: [true]});
+  assert.equal(invalid.operator, 'KeepRaw');
+});
+
 test('native lifecycle keeps epoch_prefetch across idempotent PostCompact and clears on new epoch rotation', () => {
   const afterPre = updateNativeContextLifecycle({
     state: {
@@ -747,6 +783,10 @@ test('semantic-unit anchor & FoldToReceipt contract preserves parent KV prefix a
 
   // 3. Atomic fail-closed KeepRaw rollback across critical invariants.
   const failures: Array<[Record<string, unknown>, string]> = [
+    [{
+      completion_receipt: {...validReceipt, failure_facts: [true]},
+      baseline_tokens: 1800, replacement_tokens: 160, tokenizer: validTokenizer,
+    }, 'invalid_completion_receipt'],
     [{completion_receipt: null, baseline_tokens: 1800, replacement_tokens: 160, tokenizer: validTokenizer}, 'missing_completion_receipt'],
     [{completion_receipt: {...validReceipt, exit_code: 2}, baseline_tokens: 1800, replacement_tokens: 160, tokenizer: validTokenizer}, 'command_error'],
     [{

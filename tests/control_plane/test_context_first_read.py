@@ -1223,6 +1223,7 @@ def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_pat
     ("warm", "provider", "scope_count", "page_budget", "checkpoint_count", "requested_count"),
     [
         pytest.param(False, "file", 165, 12000, 0, 0, id="cold-file-split"),
+        pytest.param(True, "sqlite", 290, 10000, 30, 0, id="warm-sqlite-packed-remainder"),
         pytest.param(True, "sqlite", 290, 12000, 30, 355, id="warm-sqlite-large-scopes-with-approvals"),
     ],
 )
@@ -1398,6 +1399,13 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     assert len(pages) > 1
     if not (warm and requested_scopes):
         assert remaining["/goal_boundary/write_scope"] == scopes
+    if warm and not requested_scopes:
+        packed = "".join(page["content"] for page in pages)
+        assert json.loads(packed)["schema_version"] == "context_capture_selection_v2"
+        flat = json.dumps({"schema_version": "context_capture_selection_v1",
+                           "selections": selected_context_rows(packed)},
+                          ensure_ascii=False, separators=(",", ":"))
+        assert len(packed.encode()) < len(flat.encode())
     if checkpoint_count:
         entries = source["goal_boundary"]["checkpointed_boundary_authority"]["entries"]
         assert len(entries) == checkpoint_count
@@ -1425,6 +1433,9 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
         codex_context.codex_context_hook(str(journal), {**event, "hook_event_name": "PostCompact"})
         recovery_pages, restored = read(view["remaining_read_command"])
         assert "previously_delivered_fields" not in recovery_pages[0]
+        if not requested_scopes:
+            fallback = json.loads("".join(page["content"] for page in recovery_pages))
+            assert fallback["schema_version"] == "context_capture_selection_v2"
         assert not opening.keys() & restored.keys()
         assert leaves(opening | restored) == leaves(ordinary)
         assert restored["/goal_boundary/write_scope"] == scopes

@@ -17,7 +17,6 @@ import {
   computeTurnParentPrefixDigest,
   evaluateHostHistoryErasureSafety,
   indexSourceNumberTokens,
-  mergeSemanticUnitFactLists,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
   sha256Hex,
@@ -494,13 +493,6 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
   const recordedBaseline = rawInput.recorded_baseline ?? null;
   const sourceNumbers = resolveSourceNumbers(rawInput);
 
-  const failureFacts = mergeSemanticUnitFactLists(
-    Array.isArray(foldCfg.failure_facts) ? foldCfg.failure_facts : [],
-  );
-  const openObligations = mergeSemanticUnitFactLists(
-    Array.isArray(foldCfg.open_obligations) ? foldCfg.open_obligations : [],
-  );
-
   let completionReceipt: JsonObject | null;
   if (foldCfg.completion_receipt === false) {
     completionReceipt = null;
@@ -512,8 +504,8 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
       completion_receipt_id: receiptId,
       exit_code: 0,
       sha256: sha256Hex(stableJsonStringify(completionRecord, sourceNumbers)),
-      failure_facts: failureFacts,
-      open_obligations: openObligations,
+      failure_facts: foldCfg.failure_facts ?? [],
+      open_obligations: foldCfg.open_obligations ?? [],
       source_ref: sourceRef,
     };
   }
