@@ -87,8 +87,12 @@ def test_outgoing_request_and_return_require_explicit_consumption(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("location", ["default", "root", "directory"])
-def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path, monkeypatch, provider, location):
+@pytest.mark.parametrize(("location", "claim_via_hook"), [
+    ("default", False), ("root", False), ("directory", False), ("root", True),
+])
+def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
+    tmp_path, monkeypatch, provider, location, claim_via_hook,
+):
     from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
@@ -146,8 +150,9 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
             root.mkdir(mode=0o700)
             location_args = ("--codex-context-root", str(root))
         context = codex_context_directory(root=str(root), create=True)
-    codex_context_hook(context, {"session_id": session, "cwd": str(project),
-        "hook_event_name": "SessionStart", "source": "startup"})
+    event = {"session_id": session, "cwd": str(project),
+        "hook_event_name": "SessionStart", "source": "startup"}
+    codex_context_hook(context, event)
     args = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
 
     def lease(action, *extra):
@@ -181,14 +186,31 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
         *args, "--turn-instance-id", TURN_ID, cwd=workspace)
     assert code == 0 and preview["ok"], preview
     assert "acknowledge_command" not in preview["peer_returns"]["items"][0]
-    code, claim = _run_cli(registry, runtime, "todo", "claim", *args, "--todo-id", TODO_ID,
-        "--claimed-by", AGENT_ID, cwd=workspace)
-    assert code == 0 and claim["ok"], claim
+    if not claim_via_hook:
+        code, claim = _run_cli(registry, runtime, "todo", "claim", *args, "--todo-id", TODO_ID,
+            "--claimed-by", AGENT_ID, cwd=workspace)
+        assert code == 0 and claim["ok"], claim
     code, decision = _run_cli(registry, runtime, "quota", "should-run", *args, "--todo-id", TODO_ID,
         "--codex-app", "--turn-instance-id", TURN_ID, "--context-delivery", "on",
         "--decision-output-root", str(capture), *location_args, cwd=workspace)
     assert code == 0 and decision["ok"], decision
     assert decision["schema_version"] == "context_capture_navigation_v1"
+    if claim_via_hook:
+        initial = selected_context_values(read_capture(decision["first_read_command"]))
+        assert initial["/interaction_contract/agent_channel/delivery_allowed"] is False
+        completed = subprocess.run([
+            sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", "quota", "context-hook",
+            "--context-delivery", "on", "--runtime-profile", "codex_app_heartbeat", *location_args,
+        ], cwd=project, input=json.dumps({**event, "hook_event_name": "PostToolUse"}),
+            capture_output=True, text=True, timeout=60)
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        guidance = json.loads(completed.stdout)["hookSpecificOutput"]["additionalContext"]
+        receipt = json.loads(guidance.rsplit("Receipt: ", 1)[1])
+        assert receipt["event"] == "host_execution_prepared"
+        assert receipt["execution_preparation"]["state"] == "ready"
+        decision = receipt["context"]
+        assert decision["ok"], decision
     opening = selected_context_values(read_capture(decision["first_read_command"]))
     assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
     if "remaining_read_command" in decision:
@@ -248,7 +270,8 @@ raise SystemExit(main())
     assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
     different_location = tmp_path / "unregistered native location"
     different_location.mkdir(mode=0o700)
-    location_flag = location_args[0] if location_args else "--codex-context-dir"
+    location_flag = next((arg for arg in inbox_argv if arg in {"--codex-context-dir", "--codex-context-root"}),
+        "--codex-context-dir")
     assert "acknowledge_command" not in inbox(location_flag, str(different_location))
     with monkeypatch.context() as other:
         other.setenv("CODEX_THREAD_ID", "5f7143c7-0187-48ae-843c-a4434c545eef")
@@ -607,6 +630,16 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
                     assert int(argv[argv.index(option) + 1]) == reader_output_bytes
             before = read_receipts()
             raw = bytearray()
+            if reader_output_bytes == 5_000:
+                first = page["first_page"]
+                assert len(stdout.encode("utf-8")) <= 5_000
+                assert first["sha256"] == pinned and first["offset"] == 0 and not first["eof"]
+                raw.extend(first["content"].encode("utf-8"))
+                assert first["next_offset"] == len(raw) > 0
+                reader = shlex.split(first["next_command"])
+                assert int(reader[reader.index("--offset") + 1]) == len(raw)
+            else:
+                assert "first_page" not in page
             while reader:
                 stdout = invoke(reader, reader_output_bytes)
                 largest_reader_output = max(largest_reader_output, len(stdout.encode("utf-8")))

@@ -27,6 +27,23 @@ from .native_context_profile import (
     private_capture_supported as private_capture_supported,
 )
 
+from .native_selection_layout import PREFIX_SELECTION_SCHEMA, prefix_selection_document
+
+SelectionPaths = list[list[str | int]] | dict[str, Any]
+
+
+class _SelectionLayoutUnavailable(ValueError):
+    pass
+
+
+def _selection_addresses(value: SelectionPaths) -> tuple[list[list[str | int]], bool]:
+    if isinstance(value, list):
+        return value, False
+    if (isinstance(value, dict) and set(value) == {"schema_version", "paths"}
+            and value["schema_version"] == PREFIX_SELECTION_SCHEMA and isinstance(value["paths"], list)):
+        return value["paths"], True
+    raise ValueError("reader selection layout is unsupported; use the original capture recovery command")
+
 
 def private_capture_uid() -> int:
     """Fail closed until this IO boundary has a qualified non-POSIX ACL reader.
@@ -395,7 +412,7 @@ def context_capture_read_command(path: Path, digest: str, *, offset: int = 0,
 
 def write_context_read_reference(path: Path, digest: str, *, selection: dict[str, Any] | None = None,
                                  navigation: dict[str, Any] | None = None, observed_read: dict[str, Any] | None = None,
-                                 selection_paths: list[list[str | int]] | None = None,
+                                 selection_paths: SelectionPaths | None = None,
                                  reference_file: Path | None = None,
                                  reader_argv: list[str] | None = None) -> Path:
     """Immutable reader IO metadata.
@@ -419,6 +436,8 @@ def write_context_read_reference(path: Path, digest: str, *, selection: dict[str
         with_paths = {**payload, "selection_paths": selection_paths}
         if len(_decision_json(with_paths).encode("utf-8")) <= MAX_REQUEST_BYTES:
             payload = with_paths
+        elif isinstance(selection_paths, dict):
+            raise _SelectionLayoutUnavailable("packed selection reference exceeds the existing transport limit")
     suffix = ("." + hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
               if selection is not None or navigation is not None else "")
     if reference_file is not None and selection is not None:
@@ -464,9 +483,10 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
             or not isinstance(payload.get("path"), str) or not isinstance(payload.get("sha256"), str)
             or BARE_SHA256_PATTERN.fullmatch(payload["sha256"]) is None
             or ("selection" in payload and not isinstance(payload["selection"], dict))
-            or ("selection_paths" in payload and (
-                "selection" not in payload or not isinstance(payload["selection_paths"], list)))):
+            or ("selection_paths" in payload and "selection" not in payload)):
         raise ValueError("reader reference is incomplete or unsupported")
+    if "selection_paths" in payload:
+        _selection_addresses(payload["selection_paths"])
     if "reader_argv" in payload:
         from ...command_invocation import validate_context_reader_route
 
@@ -476,7 +496,9 @@ def read_context_read_reference(value: str) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
-def read_context_capture_file(value: str, digest: str, *, private: bool = False) -> tuple[Path, bytes, dict[str, Any]]:
+def read_context_capture_file(
+    value: str, digest: str, *, private: bool = False, allow_oversized: bool = False,
+) -> tuple[Path, bytes, dict[str, Any]]:
     """One bounded physical-file/hash check for readers and native observations."""
     from ..effect_runtime import MAX_REQUEST_BYTES
 
@@ -492,7 +514,7 @@ def read_context_capture_file(value: str, digest: str, *, private: bool = False)
     descriptor = open_regular_capture(path)
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if metadata.st_size > MAX_REQUEST_BYTES:
+        if not allow_oversized and metadata.st_size > MAX_REQUEST_BYTES:
             raise ValueError("capture must be a regular JSON file within the existing transport size limit")
         if private and (metadata.st_uid != uid or metadata.st_mode & 0o077):
             raise ValueError("native context requires a private capture owned by this user")
@@ -546,15 +568,59 @@ def capture_context_projection(payload: dict[str, Any], *, directory: Path,
     }
 
 
+def capture_context_recovery(value: dict[str, Any], *, runtime_root: Path,
+                             index_and_select: bool = True) -> dict[str, Any]:
+    """Publish exact write-time facts through the existing generic file reader.
+
+    This does not present a delta, advance a native baseline or rerun admission.
+    A failed publication leaves the rejected operation and any earlier effects
+    unchanged; retry that same operation after repairing its private transport.
+    """
+    try:
+        from ..runtime.private_permissions import protect_private_path, require_private_path
+
+        # This is a write-once recovery file, not native continuity. Reuse the
+        # cross-platform private IO owner without enabling a native baseline.
+        runtime_root = runtime_root.expanduser().resolve()
+        runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = runtime_root / "context-delivery"
+        try:
+            root.mkdir(mode=0o700)
+        except FileExistsError:
+            try:
+                require_private_path(root, directory=True)  # Never repair an existing leaf.
+            except OSError as error:
+                raise ValueError("machine context transport requires a private physical directory owned by this user") from error
+        else:
+            protect_private_path(root, directory=True)
+        directory = Path(tempfile.mkdtemp(prefix="recovery-", dir=root))
+        protect_private_path(directory, directory=True)
+        reference = capture_context_projection(value, directory=directory, filename="required-context.json")
+        protect_private_path(Path(reference["path"]))
+        if not index_and_select:
+            return {key: reference[key] for key in ("path", "sha256", "command")}
+        path, digest = Path(reference["path"]), reference["sha256"]
+        return {"path": str(path), "sha256": digest,
+            "index_command": context_capture_read_command(path, digest, list_fields=True, list_depth=2),
+            "select_command": context_capture_read_command(path, digest, select=["<pointer>"])}
+    except (OSError, ValueError) as error:
+        return {"available": False, "error_kind": type(error).__name__,
+            "instruction": "Repair the private context transport, then retry the original unchanged operation "
+                "to obtain its current recovery reference. Do not rerun admission, substitute an old capture, "
+                "or repeat an already committed effect."}
+
+
 def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 surface: str = "quota_packet",
                                 selection_command_args_template: str | None = None,
                                 captured_decision: dict[str, str] | None = None,
                                 replan_reader_argv: list[str] | None = None,
                                 max_page_output_bytes: int | None = None,
+                                include_initial_read_plan: bool = False,
+                                initial_read: bool = False,
                                 include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
-                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                                include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Publish the complete current source before optional stateless presentation.
 
     The typed owner applies the shrink guard. This neither creates a native
@@ -572,14 +638,17 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_vision_detail=include_vision_detail,
+    }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,
+        include_vision_detail=include_vision_detail,
         include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
+    navigation = transaction.get("navigation_plan")
     if not transaction["projected"]:
-        return payload, source
+        return payload, source, navigation
     required = transaction["context"]
-    return required, capture_context_projection(required, directory=directory, filename="required-context.json",
+    reference = capture_context_projection(required, directory=directory, filename="required-context.json",
         max_page_output_bytes=max_page_output_bytes)
+    return required, reference, navigation
 
 
 def project_captured_context(
@@ -745,7 +814,8 @@ def _context_selection_bytes(payload: dict[str, Any], selections: list[dict[str,
                              *, list_fields: bool, list_depth: int | None,
                              present_goal_narrative: bool,
                              text_append: dict[str, Any] | None = None,
-                             opening_context_instruction: str | None = None) -> tuple[bytes, list[str]]:
+                             opening_context_instruction: str | None = None,
+                             prefix_layout: bool = False) -> tuple[bytes, list[str]]:
     """Render TS-verified addresses from the original, digest-checked values."""
     if text_append is not None and (list_fields or not isinstance(text_append, dict)):
         raise ValueError("observed text append requires a selected value")
@@ -789,8 +859,11 @@ def _context_selection_bytes(payload: dict[str, Any], selections: list[dict[str,
     if text_append is not None and not append_rendered:
         raise ValueError("observed text append does not match a selected value")
     view_options = {"list_depth": list_depth} if list_depth is not None and list_depth != 1 else {}
-    raw = json.dumps({"schema_version": "context_capture_index_v1" if list_fields else "context_capture_selection_v1",
-        "selections": views, **view_options}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    document = (prefix_selection_document(views) if prefix_layout else {
+        "schema_version": "context_capture_index_v1" if list_fields else "context_capture_selection_v1",
+        "selections": views, **view_options,
+    })
+    raw = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     return raw, presented
 
 
@@ -814,7 +887,8 @@ def initial_context_selection_bytes(payload: dict[str, Any], selections: list[di
 def write_initial_context_read_reference(path: Path, digest: str, payload: dict[str, Any],
                                         selections: list[dict[str, Any]], *,
                                         observed_read: dict[str, Any] | None = None,
-                                        opening_context_instruction: str | None = None) -> tuple[Path, bytes]:
+                                        opening_context_instruction: str | None = None,
+                                        prefix_layout_minimum_bytes: int | None = None) -> tuple[Path, bytes]:
     """Pin the shared rendered selection and return its exact rendered bytes."""
     text_append = observed_read.get("text_append") if observed_read else None
     raw, presented = initial_context_selection_bytes(payload, selections, text_append=text_append,
@@ -822,13 +896,27 @@ def write_initial_context_read_reference(path: Path, digest: str, payload: dict[
     instruction_presented = (opening_context_instruction
         if opening_context_instruction is not None and "/context_details/instruction" in presented else None)
     goal_presented = any(pointer != "/context_details/instruction" for pointer in presented)
-    reference = write_context_read_reference(path, digest,
-        selection=context_selection_binding([item["pointer"] for item in selections], list_fields=False,
-            list_depth=None, sha256=hashlib.sha256(raw).hexdigest(), presented=goal_presented,
-            opening_context_instruction=instruction_presented),
-        selection_paths=[item["path"] for item in selections],
-        observed_read=observed_read)
-    return reference, raw
+    paths = [item["path"] for item in selections]
+    pointers = [item["pointer"] for item in selections]
+
+    def pin(content: bytes, addresses: SelectionPaths) -> tuple[Path, bytes]:
+        reference = write_context_read_reference(path, digest,
+            selection=context_selection_binding(pointers, list_fields=False,
+                list_depth=None, sha256=hashlib.sha256(content).hexdigest(), presented=goal_presented,
+                opening_context_instruction=instruction_presented),
+            selection_paths=addresses, observed_read=observed_read)
+        return reference, content
+
+    if prefix_layout_minimum_bytes is not None and len(raw) >= prefix_layout_minimum_bytes:
+        packed, _ = _context_selection_bytes(payload, selections, list_fields=False, list_depth=None,
+            present_goal_narrative=True, text_append=text_append,
+            opening_context_instruction=opening_context_instruction, prefix_layout=True)
+        if len(packed) < len(raw):
+            try:
+                return pin(packed, {"schema_version": PREFIX_SELECTION_SCHEMA, "paths": paths})
+            except _SelectionLayoutUnavailable:
+                pass  # Keep the existing replayable view if its layout cannot be pinned.
+    return pin(raw, paths)
 
 
 def _pinned_selection_plan(select: list[str] | None, paths: list[list[str | int]]) -> dict[str, Any]:
@@ -883,17 +971,19 @@ def context_selection_view(payload: dict[str, Any], *, select: list[str] | None,
                            initial_read: bool, list_fields: bool, list_depth: int | None,
                            expected_sha256: str | None, preserve_selection_order: bool = False,
                            present_goal_narrative: bool | None = None,
-                           selection_paths: list[list[str | int]] | None = None,
+                           selection_paths: SelectionPaths | None = None,
                            text_append: dict[str, Any] | None = None,
                            opening_context_instruction: str | None = None,
                            ) -> tuple[dict[str, Any], bytes | None, str | None]:
     """Render the digest-pinned view from a new or previously resolved plan."""
     if text_append is not None and (initial_read or list_fields or expected_sha256 is None):
         raise ValueError("observed text append requires a pinned value selection")
+    prefix_layout = False
     if selection_paths is not None:
         if initial_read or list_fields or list_depth is not None or not preserve_selection_order or expected_sha256 is None:
             raise ValueError("reader selection paths require a pinned value selection")
-        plan = _pinned_selection_plan(select, selection_paths)
+        paths, prefix_layout = _selection_addresses(selection_paths)
+        plan = _pinned_selection_plan(select, paths)
     else:
         from ..quota.turn_envelope import _turn_envelope_result
 
@@ -912,7 +1002,7 @@ def context_selection_view(payload: dict[str, Any], *, select: list[str] | None,
     def render(plan: dict[str, Any], present: bool) -> tuple[bytes, str, list[str]]:
         raw, displayed = _context_selection_bytes(payload, plan["selections"], list_fields=list_fields,
             list_depth=list_depth, present_goal_narrative=present, text_append=text_append,
-            opening_context_instruction=opening_context_instruction)
+            opening_context_instruction=opening_context_instruction, prefix_layout=prefix_layout)
         return raw, hashlib.sha256(raw).hexdigest(), displayed
 
     raw, digest, displayed = render(plan, presentation)

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
+from glob import escape as escape_glob
 import hashlib
 import json
 import os
@@ -20,6 +21,10 @@ from typing import Any
 
 from ...control_plane.capability_hooks import TurnContextHookRegistration
 from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
+from ...control_plane.quota.codex_session_usage import (
+    CodexSessionUsageError,
+    read_captured_codex_session_usage,
+)
 from ...control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
     parse_context_strategy_proposal,
@@ -27,8 +32,10 @@ from ...control_plane.quota.turn_envelope import (
 )
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
+from ...control_plane.turn_driver.codex_input_trace import read_native_trace_file
 from ...control_plane.turn_driver.codex_sessions import (
     _read_codex_cli_session_document,
+    _select_codex_cli_session_snapshot,
     _session_path,
     restore_codex_cli_session_if_current,
 )
@@ -52,6 +59,8 @@ HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS = 2_400
 _DEFAULT_PREFETCH_TIMEOUT_MS = 5_000
 _DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16_384
 _MAX_ROLLOUT_INSPECT_BYTES = 8 * 1024 * 1024
+_NATIVE_HANDOFF_HOSTS = {"codex-cli", "dsh"}
+_READ_LIVE_BINDING = object()
 
 
 def _now_iso() -> str:
@@ -294,50 +303,40 @@ def _save_context_strategy_state(
     _write_sqlite_state(sqlite_path, scope_key, payload)
 
 
-def _find_codex_rollout_metrics(session_id: str | None) -> dict[str, Any] | None:
-    """Inspect native Codex rollout JSONL for actual UTF-8 size, tokens, and cache counters."""
+def _find_codex_rollout_metrics(
+    session_id: str | None, *, estimate_tokens: bool = True,
+) -> dict[str, Any] | None:
+    """Read one bounded rollout owned by the selected native session."""
     if not session_id:
         return None
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-    sessions_dir = codex_home / "sessions"
+    sessions_dir = (codex_home / "sessions").resolve()
     if not sessions_dir.is_dir():
         return None
-    matches = sorted(sessions_dir.rglob(f"*{session_id}*.jsonl"))
-    if not matches:
+    suffix = f"-{session_id}.jsonl"
+    matches = (
+        path for path in sessions_dir.rglob(f"rollout-*{escape_glob(session_id)}.jsonl")
+        if path.name.endswith(suffix)
+    )
+    rollout_path = next(matches, None)
+    if rollout_path is None:
         return None
-    rollout_path = matches[-1]
-    try:
-        if rollout_path.stat().st_size > _MAX_ROLLOUT_INSPECT_BYTES:
-            return None
-        raw_bytes = rollout_path.read_bytes()
-    except OSError:
-        return None
-    text = raw_bytes.decode("utf-8", errors="replace")
-    counted = count_verifiable_tokens(text, encoding_name=DEFAULT_TOKENIZER_ENCODING)
-    input_tokens_total = 0
-    cached_tokens_total = 0
-    saw_usage = False
-    for line in text.splitlines():
-        if "token_count" not in line and "usage" not in line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        payload = _as_dict(row.get("payload"))
-        info = _as_dict(payload.get("info"))
-        last_usage = _as_dict(info.get("last_token_usage") or payload.get("usage") or row.get("usage"))
-        if isinstance(last_usage.get("input_tokens"), int):
-            input_tokens_total += int(last_usage["input_tokens"])
-            cached_tokens_total += int(last_usage.get("cached_input_tokens") or 0)
-            saw_usage = True
+    if next(matches, None) is not None or not rollout_path.resolve(strict=True).is_relative_to(sessions_dir):
+        raise CodexSessionUsageError("Native rollout source is ambiguous or outside its session store")
+    raw_bytes = read_native_trace_file(rollout_path)
+    usage = read_captured_codex_session_usage(
+        rollout_path, raw_bytes, expected_session_id=session_id,
+    ) or {}
+    counted = count_verifiable_tokens(
+        raw_bytes.decode("utf-8"), encoding_name=DEFAULT_TOKENIZER_ENCODING,
+    ) if estimate_tokens else None
     return {
         "rollout_path": str(rollout_path),
         "rollout_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "rollout_bytes": len(raw_bytes),
         "rollout_tokens": counted[0] if counted is not None else None,
-        "provider_input_tokens": input_tokens_total if saw_usage else None,
-        "provider_cached_input_tokens": cached_tokens_total if saw_usage else None,
+        "provider_input_tokens": usage.get("input_tokens"),
+        "provider_cached_input_tokens": usage.get("cache_tokens"),
     }
 
 
@@ -348,6 +347,18 @@ def _session_lineage_for_backup(
     todo_id: str,
 ) -> dict[str, str]:
     return {"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id}
+
+
+def _read_handoff_binding(
+    runtime_root: Path, lineage: Mapping[str, str], session_scope: str, host: str,
+) -> dict[str, Any] | None:
+    document, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, session_scope=session_scope, host=host,
+        session_file=builtin_native_session_file(host), read_only=True,
+    )
+    if document is not None and binding is None:
+        raise ValueError("invalid native session binding for context handoff")
+    return document
 
 
 def _verify_source_file_digest(ref: Mapping[str, Any] | None) -> bool:
@@ -385,6 +396,7 @@ def verify_staged_handoff_provenance(
     session_scope: str = "agent",
     host_id: str = "codex-cli",
     check_live_native_binding: bool = True,
+    _observed_binding: object = _READ_LIVE_BINDING,
 ) -> tuple[bool, str | None]:
     """Revalidate staged handoff scope, source digest, and native session/rollout provenance."""
     if not isinstance(pending, Mapping) or not pending:
@@ -420,40 +432,45 @@ def verify_staged_handoff_provenance(
     ):
         return False, "epoch_goal_mismatch"
 
+    rollout_ref = _as_dict(prov.get("native_rollout_ref")) or None
+    # Older DSH handoffs could carry a same-ID Codex rollout. Only Codex
+    # owns that evidence, including when it was saved by an older version.
+    if host_id != "codex-cli" and (rollout_ref is not None or prov.get("native_rollout_present") is True):
+        return False, "native_rollout_host_mismatch"
+
     source_ref = _as_dict(pending.get("source_ref")) or _as_dict(prov.get("source_ref"))
     if not _verify_source_file_digest(source_ref):
         return False, "source_ref_digest_mismatch"
 
-    rollout_ref = _as_dict(prov.get("native_rollout_ref")) or None
     if rollout_ref is not None and not _verify_source_file_digest(rollout_ref):
         return False, "native_rollout_digest_mismatch"
 
-    if check_live_native_binding and host_id in {"codex-cli", "dsh"} and (
+    if check_live_native_binding and host_id in _NATIVE_HANDOFF_HOSTS and (
         session_scope != "todo" or bool(todo_id)
     ):
         try:
-            current_doc = _read_codex_cli_session_document(
-                runtime_root,
-                lineage=_session_lineage_for_backup(
-                    goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-                ),
-                session_scope=session_scope,
-                session_file=builtin_native_session_file(host_id),
+            current_doc = (
+                _read_handoff_binding(
+                    runtime_root, _session_lineage_for_backup(
+                        goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+                    ), session_scope, host_id,
+                )
+                if _observed_binding is _READ_LIVE_BINDING else _observed_binding
             )
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError):
             return False, "native_session_read_failed"
-        if isinstance(current_doc, Mapping) and current_doc.get("malformed"):
-            return False, "native_session_malformed"
-        current_session_id = (
-            current_doc.get("session_id")
-            if isinstance(current_doc, Mapping) and isinstance(current_doc.get("session_id"), str)
-            else None
-        )
-        if "had_native_session" in prov:
-            if current_session_id != prov.get("native_session_id"):
-                return False, "native_session_binding_changed"
+        if "native_binding_sha256" in prov and (
+            _sha256_text(_stable_json(current_doc)) != prov["native_binding_sha256"]
+        ):
+            return False, "native_session_binding_changed"
+        current_session_id = current_doc["session_id"] if isinstance(current_doc, dict) else None
+        if "had_native_session" in prov and current_session_id != prov.get("native_session_id"):
+            return False, "native_session_binding_changed"
         if host_id == "codex-cli" and current_session_id is not None:
-            live_rollout = _find_codex_rollout_metrics(current_session_id)
+            try:
+                live_rollout = _find_codex_rollout_metrics(current_session_id, estimate_tokens=False)
+            except (OSError, ValueError, RuntimeError):
+                return False, "native_rollout_changed"
             if prov.get("native_rollout_present") is False and live_rollout is not None:
                 return False, "unexpected_native_rollout_appeared"
             if prov.get("native_rollout_present") is True:
@@ -546,15 +563,31 @@ def prepare_planned_iteration_context_for_strategy(
         ):
             return requested_iteration_context, None
 
-        valid, reason = verify_staged_handoff_provenance(
-            pending,
-            runtime_root=runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            todo_id=todo_id,
-            session_scope=session_scope,
-            host_id=host,
+        lineage = _session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id)
+        session_file = builtin_native_session_file(host)
+        session_path = (
+            _session_path(runtime_root, lineage, session_scope, session_file=session_file)
+            if host in _NATIVE_HANDOFF_HOSTS and (session_scope != "todo" or todo_id)
+            else None
         )
+        existing_doc = None
+        try:
+            if session_path is not None:
+                existing_doc = _read_handoff_binding(runtime_root, lineage, session_scope, host)
+            valid, reason = verify_staged_handoff_provenance(
+                pending, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+                todo_id=todo_id, session_scope=session_scope, host_id=host,
+                _observed_binding=existing_doc,
+            )
+            if valid and session_path is not None:
+                with exclusive_file_lock(session_path):
+                    locked_document = _read_codex_cli_session_document(
+                        runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
+                    )
+                    if locked_document != existing_doc:
+                        valid, reason = False, "native_session_binding_changed"
+        except (OSError, ValueError):
+            valid, reason = False, "native_session_read_failed"
         if not valid:
             state["last_invalidated_epoch_reset"] = {
                 **pending,
@@ -569,43 +602,18 @@ def prepare_planned_iteration_context_for_strategy(
             )
             return requested_iteration_context, None
 
-        # Snapshot existing native session binding under the native session lock before
-        # launching a fresh candidate (#9717 safety + conditional CAS rollback).
-        if host in {"codex-cli", "dsh"}:
-            try:
-                lineage = _session_lineage_for_backup(
-                    goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
-                )
-                ordinary_dsh = host == "dsh"
-                session_file = builtin_native_session_file(host)
-                sess_file = _session_path(
-                    runtime_root, lineage, session_scope, session_file=session_file,
-                )
-                with exclusive_file_lock(sess_file):
-                    existing_doc = _read_codex_cli_session_document(
-                        runtime_root,
-                        lineage=lineage,
-                        session_scope=session_scope,
-                        session_file=session_file,
-                    )
-                if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
-                    state["prior_session_binding_backup"] = {
-                        "session_file_path": str(sess_file),
-                        "host": host,
-                        "ordinary_dsh": ordinary_dsh,
-                        "session_scope": session_scope,
-                        "lineage": dict(lineage),
-                        "document": existing_doc,
-                        "candidate_turn_key": candidate_turn_key,
-                        "candidate_document": None,
-                    }
-                else:
-                    state.pop("prior_session_binding_backup", None)
-                _save_context_strategy_state(
-                    runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
-                )
-            except Exception:  # noqa: BLE001 - non-fatal if no prior session exists
-                pass
+        if session_path is not None:
+            state["prior_session_binding_backup"] = {
+                "session_file_path": str(session_path),
+                "host": host,
+                "ordinary_dsh": host == "dsh",
+                "session_scope": session_scope,
+                "lineage": lineage,
+                "document": existing_doc,
+                "candidate_turn_key": candidate_turn_key,
+                "candidate_document": None,
+            }
+            _save_context_strategy_state(runtime_root, goal_id=goal_id, scope_key=scope_key, state=state)
 
         return "fresh", pending
 
@@ -885,6 +893,7 @@ def _append_epoch_ledger_and_measure_baseline(
     result: Mapping[str, Any],
     strategy_config: Mapping[str, Any],
     active_session_id: str | None,
+    host_id: str,
     token_counter: Callable[[str], int] | None = None,
 ) -> tuple[dict[str, str], int | None, int, dict[str, Any]]:
     """Persist settled Turn record to the active epoch ledger and measure baseline history tokens."""
@@ -921,7 +930,11 @@ def _append_epoch_ledger_and_measure_baseline(
     )
     ledger_tokens = counted_ledger[0] if counted_ledger is not None else None
 
-    rollout_meta = _find_codex_rollout_metrics(active_session_id)
+    try:
+        rollout_meta = _find_codex_rollout_metrics(active_session_id) if host_id == "codex-cli" else None
+    except (OSError, ValueError, RuntimeError):
+        # The ledger remains a bound source when the optional native one fails.
+        rollout_meta = None
     baseline_tokens = ledger_tokens
     if rollout_meta is not None and isinstance(rollout_meta.get("rollout_tokens"), int):
         # Prefer the larger verified native rollout token count when Codex CLI rollout is present.
@@ -1042,20 +1055,21 @@ def evaluate_and_commit_turn_context_strategy(
         active_epoch = str(state.get("active_epoch") or f"epoch:{goal_id}:{epoch_index}")
         next_epoch = f"epoch:{goal_id}:{epoch_index + 1}"
 
-        # Resolve active native session ID when available for rollout measurement.
+        # Only an ordinary binding can supply handoff provenance.
         active_session_id: str | None = None
-        if host_id in {"codex-cli", "dsh"}:
+        native_binding_sha256: str | None = None
+        has_native_binding_slot = host_id in _NATIVE_HANDOFF_HOSTS and (session_scope != "todo" or bool(todo_id))
+        if has_native_binding_slot:
             try:
-                doc = _read_codex_cli_session_document(
-                    runtime_root,
-                    lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
-                    session_scope=session_scope,
-                    session_file=builtin_native_session_file(host_id),
+                doc = _read_handoff_binding(
+                    runtime_root, _session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
+                    session_scope, host_id,
                 )
-                if isinstance(doc, Mapping) and isinstance(doc.get("session_id"), str):
+                native_binding_sha256 = _sha256_text(_stable_json(doc))
+                if doc is not None:
                     active_session_id = doc["session_id"]
-            except Exception:  # noqa: BLE001
-                active_session_id = None
+            except (OSError, ValueError):
+                pass
 
         source_ref, baseline_tokens, parent_prefix_tokens, io_telemetry = _append_epoch_ledger_and_measure_baseline(
             cs_dir=cs_dir,
@@ -1065,6 +1079,7 @@ def evaluate_and_commit_turn_context_strategy(
             result=result,
             strategy_config=strategy_config,
             active_session_id=active_session_id,
+            host_id=host_id,
             token_counter=token_counter,
         )
 
@@ -1165,6 +1180,7 @@ def evaluate_and_commit_turn_context_strategy(
             "source_ref": dict(source_ref),
             "had_native_session": active_session_id is not None,
             "native_session_id": active_session_id,
+            **({"native_binding_sha256": native_binding_sha256} if has_native_binding_slot else {}),
             "native_rollout_present": rollout_meta is not None,
             "native_rollout_ref": (
                 {

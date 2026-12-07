@@ -167,3 +167,32 @@ test("API is opt-in and strictly after every measured subscription; recovery ret
     observations: exhausted})).action, "all_unavailable",
   "An exhausted API pool is never projected as actively callable");
 });
+
+test("downgraded free plans are plan_ineligible and never trap rotation or outrank paid slots", () => {
+  const freeZero = sample("c", 0, { plan_type: "free" });
+  const paidNearFull = sample("d", 98, { plan_type: "pro" });
+  const paidExhausted = sample("b", 100, { plan_type: "pro" });
+  const freeRow = account(freeZero, now);
+  assert.equal(freeRow.availability, "plan_ineligible");
+  assert.equal(freeRow.plan_type, "free");
+  // Credits override free-plan ineligibility just like exhausted windows.
+  const freeWithCredits = account(sample("c", 0, { plan_type: "free", credits: { has_credits: true, balance: "15" } }), now);
+  assert.equal(freeWithCredits.availability, "available");
+
+  // When b exhausts, scheduler must pick paid slot d (2% left), never zombie free slot c (100% left).
+  const policy = { enabled: true, slots: ["b", "c", "d"], cooldown_seconds: 300, api_fallback: true };
+  assert.equal(decide(input({ policy, active: "b", observations: [paidExhausted, freeZero, paidNearFull] })).target, "d");
+
+  // If already stuck on downgraded free slot c, scheduler must rotate off immediately to paid slot d.
+  assert.equal(decide(input({ policy, active: "c", observations: [paidExhausted, freeZero, paidNearFull] })).target, "d");
+
+  // When all paid slots exhaust and only a free slot remains, API fallback activates cleanly.
+  const api = { slot: "openai-api", ready: true };
+  const allPaidExhausted = [paidExhausted, freeZero, sample("d", 100, { plan_type: "pro" })];
+  assert.equal(decide(input({ policy, api, active: "d", observations: allPaidExhausted })).target, "openai-api");
+
+  // Removing the active slot from policy.slots rotates onto an allowed available slot instead of staying ready.
+  const trimmedPolicy = { enabled: true, slots: ["b", "d"], cooldown_seconds: 300, api_fallback: true };
+  assert.equal(decide(input({ policy: trimmedPolicy, active: "c",
+    observations: [sample("c", 0, { plan_type: "pro" }), paidExhausted, paidNearFull] })).target, "d");
+});

@@ -17,7 +17,7 @@ before(async () => {
   mkdirSync(remoteHome);
   added = join(remoteHome, '手动添加的项目');
   mkdirSync(added);
-  remote = await startDaemon({ HOME: remoteHome, LOOCHAT_SOCKET: join(remoteHome, '.local/state/loochat/daemon.sock') });
+  remote = await startDaemon({ HOME: remoteHome, LOOPX_WORKBENCH_SOCKET: join(remoteHome, '.local/state/loochat/daemon.sock') });
   mkdirSync(join(remote.workdir, '子目录'));
   hub = await startDaemon({  });
   await linkDaemon(hub, remote);
@@ -29,11 +29,11 @@ after(async () => {
 });
 
 async function shot(page, name) {
-  if (!process.env.LOOCHAT_E2E_SHOTS_DIR) return;
+  if (!process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) return;
   // A shot taken mid-fade shows a half-built dialog; let the entry animation land first.
   await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
-  mkdirSync(process.env.LOOCHAT_E2E_SHOTS_DIR, { recursive: true });
-  await page.screenshot({ path: join(process.env.LOOCHAT_E2E_SHOTS_DIR, `${name}.png`) });
+  mkdirSync(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: join(process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR, `${name}.png`) });
 }
 
 /** An address in the one input is submitted with Enter. */

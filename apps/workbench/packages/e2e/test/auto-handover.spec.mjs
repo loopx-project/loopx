@@ -30,7 +30,7 @@ const shots = join(repoRoot, 'e2e', 'shots', 'auto-handover');
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'loochat-auto-e2e-')); mkdirSync(shots, { recursive: true });
   for (const id of ['agy', 'agy2', 'agy3']) quota(id);
-  daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+  daemon = await startDaemon({ LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [
     ...['agy', 'agy2', 'agy3'].map((id, i) => ({ id, adapter: 'agy', label: `Agent ${i + 1}`, command: ['fake-agy'], env: { FAKE_HANDOVER_QUOTA: join(dir, `${id}.json`) } })),
     { id: 'offline', adapter: 'agy', label: 'Offline', command: ['missing-auto-fixture'] },
   ] }) });
@@ -59,7 +59,7 @@ test('plan exhaustion auto-forks to a lightweight continuation with 0-token anch
     assert.equal(fork.forkTag, '自动续跑');
 
     const starts = (await request(`/api/threads/${fork.id}/events`)).filter(e => e.type === 'turn.started');
-    assert.match(starts[0].data.text, /<loochat-fork-anchor>/);
+    assert.match(starts[0].data.text, /<loopx-context kind="fork-anchor">/);
     assert.match(starts[0].data.text, /quota-near/);
     assert.equal(starts[0].data.displayText ?? starts[0].data.text, 'quota-exhausted');
     assert.equal(starts[1].data.displayText ?? starts[1].data.text, 'next queued step');
@@ -127,9 +127,9 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
 
 test('a turn stopped by a plan that ran out offers another account of the same type, which forks and continues in one click', async () => {
   const hub = await startDaemon({
-    LOOCHAT_CLAUDE_QUOTA_BIN: join(repoRoot, 'daemon', 'test', 'fixtures', 'fake-claude-usage.sh'),
+    LOOPX_WORKBENCH_CLAUDE_QUOTA_BIN: join(repoRoot, 'daemon', 'test', 'fixtures', 'fake-claude-usage.sh'),
     FAKE_CLAUDE_SESSION_USED: '10',
-    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+    LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [
       { id: 'claude', adapter: 'claude', command: ['fake-claude'] },
       { id: 'claude2', adapter: 'claude', label: 'Claude 备用', command: ['fake-claude'] },
     ] }),

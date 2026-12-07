@@ -66,6 +66,12 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
   const [rows, setRows] = useState<ReportReviewRow[]>([]);
   const [selected, setSelected] = useState<ReportReviewRead | null>(null);
   const [reading, setReading] = useState<string | null>(focusTodoId ?? null);
+  const [searchDraft, setSearchDraft] = useState("");
+  const [search, setSearch] = useState("");
+  const searchScope = useRef<string | null>(null);
+  const catalogAvailable = useRef(false);
+  const [total, setTotal] = useState(0);
+  const searchTooLong = [...searchDraft].length > 200;
   const [cursor, setCursor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -74,6 +80,7 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
   const generation = useRef(0);
   const completedRead = useRef(0);
   const navigation = useRef("");
+  const observedRefresh = useRef<string | null>(null);
   const selectedId = useRef<string | null>(focusTodoId ?? null);
   const focus = useResultCatalogFocus();
   const storageKey = JSON.stringify(["loopx-report-reading", sourceId ?? location.origin, goalId]);
@@ -84,10 +91,19 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
       if (todoId) sessionStorage.setItem(storageKey, todoId);
       else sessionStorage.removeItem(storageKey);
     } catch { /* Reading works without storage. */ }
+    navigation.current = JSON.stringify([storageKey, todoId]);
     onSelectionChange?.(todoId);
   }
   useEffect(() => {
+    let query = search;
+    if (searchScope.current !== storageKey) {
+      searchScope.current = storageKey;
+      catalogAvailable.current = false;
+      query = ""; setSearch(""); setSearchDraft("");
+    }
     const destination = JSON.stringify([storageKey, focusTodoId]);
+    if (navigation.current === destination && observedRefresh.current === refreshKey) return;
+    observedRefresh.current = refreshKey;
     if (navigation.current !== destination) {
       navigation.current = destination;
       let saved: string | null = null;
@@ -96,9 +112,9 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
       setReading(selectedId.current); setRows([]); setLoaded(false); setTextOnly(false);
       if (selectedId.current) pendingFocus.current = {scope: storageKey};
     }
-    void load();
-    return () => {generation.current++;};
+    void load(undefined, query);
   }, [goalId, sourceId, focusTodoId, refreshKey]);
+  useEffect(() => () => {generation.current++;}, [storageKey]);
   useEffect(() => {focus.cancel();}, [storageKey]);
   useEffect(() => {
     const target = pendingFocus.current;
@@ -120,19 +136,20 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
     setSelected(value);
     rememberSelection(todoId);
   }
-  async function load(next?: string) {
+  async function load(next?: string, query = search) {
     const current = ++generation.current;
     setBusy(true); setError(""); setSelected(null);
     try {
-      const page = await fetchReportReviews(goalId, next);
+      const page = await fetchReportReviews(goalId, next, query);
       if (current !== generation.current) return;
       if (!page.available) {
-        setRows([]); setCursor(null); setLoaded(true);
-        if (selectedId.current) setError(zh ? "请先按 Goal 的提示完成权威存储迁移，再刷新原材料。" : "Complete the Goal's authority migration, then refresh the original material.");
+        setRows([]); setCursor(null); setTotal(0); setLoaded(true);
+        if (selectedId.current || query || catalogAvailable.current) setError(zh ? "请先按 Goal 的提示完成权威存储迁移，再刷新原材料。" : "Complete the Goal's authority migration, then refresh the original material.");
         return;
       }
+      catalogAvailable.current = true;
       setRows(previous => next ? [...previous, ...page.items] : page.items);
-      setCursor(page.next_cursor); setLoaded(true);
+      setCursor(page.next_cursor); setTotal(page.total); setLoaded(true);
       if (selectedId.current) await read(selectedId.current, current);
     } catch {
       if (current === generation.current) setError(zh ? "材料或审阅状态暂不可读，请重试。" : "Material or review state is unavailable. Retry the read.");
@@ -160,11 +177,14 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
     generation.current++; setReading(null); setSelected(null); setBusy(false); setError("");
     completedRead.current = generation.current;
     rememberSelection();
+    // Leaving a deep-linked reader invalidates its in-flight first page too.
+    // Keep an existing catalog, but replace a page that has not arrived yet.
+    if (!loaded) void load();
   }
   const attention: WorkspaceAttention | null = selected ? {goalId, sourceId, todoId: selected.review.todo_id,
     text: selected.review.title, blocking: false, decisionSource: "todo", details: {...attentionDetails(selected.todo),
       ...(selected.source_session_id ? {reportSessionId: selected.source_session_id} : {})}} : null;
-  if (loaded && !rows.length && !reading && !error) return null;
+  if (loaded && !rows.length && !reading && !error && !search && !searchDraft) return null;
   return <section ref={focus.root} className="goal-report-reviews" aria-label={zh ? "审阅材料" : "Review materials"} aria-busy={busy}>
     <header data-result-reader={reading ? "" : undefined} tabIndex={reading ? -1 : undefined}>{reading ? <ResultCatalogReturn zh={zh} onReturn={returnToCatalog}/> : <h3>{zh ? "审阅材料" : "Review materials"}</h3>}
       <div className="report-review-tools"><ContextHelp label={zh ? "审阅与验收范围" : "Review scope"}>
@@ -175,6 +195,25 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
     }}><RefreshCw size={14}/>{zh ? "刷新" : "Refresh"}</button></div></header>
     {busy ? <p role="status">{zh ? "正在读取材料…" : "Reading material…"}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
+    {!reading ? <form className="report-review-search" role="search" aria-label={zh ? "查找审阅材料" : "Find review materials"} onSubmit={event => {
+      event.preventDefault();
+      if (searchTooLong) return;
+      const next = searchDraft.trim();
+      setSearch(next); setRows([]); setCursor(null); setLoaded(false);
+      void load(undefined, next);
+    }}>
+      <input type="search" aria-label={zh ? "材料标题或 Agent" : "Material title or Agent"}
+        placeholder={zh ? "材料标题或 Agent" : "Material title or Agent"} value={searchDraft}
+        aria-invalid={searchTooLong || undefined} onChange={event => setSearchDraft(event.target.value)}/>
+      <button type="submit" disabled={searchTooLong}>{zh ? "查找" : "Search"}</button>
+      {search || searchDraft ? <button type="button" onClick={() => {
+        setSearchDraft(""); setSearch(""); setRows([]); setCursor(null); setLoaded(false); void load(undefined, "");
+      }}>{zh ? "清除" : "Clear"}</button> : null}
+      {searchTooLong ? <p role="alert">{zh ? "请输入不超过 200 个字符。" : "Enter at most 200 characters."}</p> : null}
+    </form> : null}
+    {!reading && loaded && !busy && !error && search ? <p role="status">{total
+      ? (zh ? `找到 ${total} 份材料` : `${total} ${total === 1 ? "material" : "materials"} found`)
+      : (zh ? "没有匹配的材料。请更换关键词或清除查找。" : "No matching materials. Change the search or clear it.")}</p> : null}
     <nav data-result-catalog tabIndex={-1} hidden={Boolean(reading)} aria-label={zh ? "材料目录" : "Material catalog"}>
       {rows.map(row => <ResultCatalogRow key={row.todo_id} resultKey={row.todo_id} title={row.title}
         source={row.created_by ?? row.bound_agent ?? ""} status={label(row)} time={row.updated_at} zh={zh} disabled={busy}

@@ -96,7 +96,9 @@ export function todoUpdateAdmissionRejection(
     // admission failures use a provider-neutral explanation.
     const reason = code === "update_owner_mismatch"
       ? "Todo update cannot edit another claim owner's work"
-      : "Todo update is outside the actor's registered owner/binding scope";
+      : code === "handoff_mode_requires_lease"
+        ? "Todo update requires an active execution lease for this hard_lease Goal"
+        : "Todo update is outside the actor's registered owner/binding scope";
     return {...reject(code, reason), handoff_mode: mode,
       recovery: {action: "reconcile_lease_owner", reason,
         todo_status: todo.status, claimed_by: todo.claimed_by ?? null,

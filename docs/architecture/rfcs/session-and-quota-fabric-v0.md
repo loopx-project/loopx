@@ -43,7 +43,7 @@ This RFC is **Superseded** by [Issue #9852](https://github.com/loopx-project/loo
 | **Phase 2** | P1 | Research, Explore, and trajectory deep-dive; delivery review and periodic reports; Goal-level governance settings; consolidation of the three Lark channel paths. |
 | **Follow-on** | P2 | Benchmark and Frontstage tools; C2 retirement of the four Python `ThreadingHTTPServer` instances; C4 slimming of the Tauri Desktop wrapper. |
 
-**V1 acceptance criteria:** Running `apps/workbench` alone completes the daily Goal lifecycle end to end: create, inspect, approve, and modify.
+**V1 acceptance criteria:** Running `apps/workbench` alone completes the daily Goal lifecycle end to end: create, inspect, approve, and modify. Module-level `F1`–`F6` convergence tracking from `apps/presentation/dashboard` into `apps/workbench`, the three retired legacy surface classes, and the five digital-worker product paths and six human–agent interaction scenarios are maintained in the [digital-worker Workbench, frontend convergence, and Feishu collaboration roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md) (strictly separating merged baselines such as [#9891](https://github.com/loopx-project/loopx/pull/9891), [#9892](https://github.com/loopx-project/loopx/pull/9892), [#9955](https://github.com/loopx-project/loopx/pull/9955), [#10045](https://github.com/loopx-project/loopx/pull/10045), and [#10072](https://github.com/loopx-project/loopx/pull/10072) from open candidate slices).
 
 ---
 

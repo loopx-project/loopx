@@ -82,7 +82,7 @@ loopx workflow-skills
 
 Use [Installing LoopX](https://loopx-project.github.io/loopx/docs/guides/installing-loopx/)
 for the supported prerequisites and channel-specific procedure. Current source
-requires Python 3.11+ and Node.js 22.22.3+; Node.js 24 LTS is recommended.
+requires Python 3.11+ and Node.js 24.21.0+ (24 LTS).
 Validate the requirements for the release actually being installed.
 
 For an authorized first install into a suitable Python environment:

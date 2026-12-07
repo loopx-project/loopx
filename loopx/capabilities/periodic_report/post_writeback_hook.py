@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sys
-import warnings
 from collections.abc import Mapping, Sequence
 from importlib import import_module
 from pathlib import Path
@@ -13,11 +12,10 @@ from ...control_plane.capability_hooks import (
     PostWritebackHookRegistration,
 )
 from ...control_plane.digest_envelope import enveloped_sha256, sha256_envelope
-from ...history import collect_history, load_index_snapshot, load_registry
-from ...paths import resolve_runtime_root
-from ...registry import registry_goals
-from .machine_defaults import resolve_goal_periodic_report_subscription
-from .machine_store import read_periodic_report_machine_defaults
+from ...history import collect_history, load_index_snapshot
+from .runtime_hooks import (
+    periodic_report_post_writeback_hooks_for_goal as periodic_report_post_writeback_hooks_for_goal,
+)
 
 
 # Subscription validation stays on the composition path. Construction and
@@ -74,76 +72,9 @@ def _result(*, status: str, intent: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _goal_config(registry_path: Path, goal_id: str) -> Mapping[str, Any]:
-    registry = load_registry(registry_path)
-    goal = next(
-        (
-            item
-            for item in registry_goals(registry)
-            if str(item.get("id") or "").strip() == str(goal_id or "").strip()
-        ),
-        None,
-    )
-    if not isinstance(goal, Mapping):
-        return {}
-    control_plane = goal.get("control_plane")
-    if not isinstance(control_plane, Mapping):
-        return {}
-    value = control_plane.get("periodic_report")
-    return value if isinstance(value, Mapping) else {}
-
-
-def periodic_report_post_writeback_hooks_for_goal(
-    *, registry_path: Path, goal_id: str, runtime_root: Path | None = None
+def build_periodic_report_post_writeback_hooks(
+    preset: str,
 ) -> tuple[PostWritebackHookRegistration, ...]:
-    """Resolve a Goal override or live machine-default profile at composition.
-
-    Both branches resolve through the canonical subscription resolver, so an
-    invalid Goal override is reported here the same way the delivery paths
-    report it. Store read and subscription validation failures degrade to no
-    hooks with one warning: composition happens outside the dispatch
-    isolation boundary, so optional hooks never alter the primary truth of
-    the CLI command that composes them.
-    """
-
-    registry = load_registry(registry_path)
-    effective_runtime_root = runtime_root or resolve_runtime_root(
-        registry,
-        registry_path=registry_path,
-    )
-    goal = next(
-        (
-            item
-            for item in registry_goals(registry)
-            if str(item.get("id") or "").strip() == str(goal_id or "").strip()
-        ),
-        None,
-    )
-    if not isinstance(goal, Mapping):
-        return ()
-    goal_override = _goal_config(registry_path, goal_id)
-    try:
-        subscription = resolve_goal_periodic_report_subscription(
-            goal,
-            (
-                None
-                if goal_override
-                else read_periodic_report_machine_defaults(effective_runtime_root)
-            ),
-        )
-    except (TypeError, ValueError) as exc:
-        warnings.warn(
-            f"periodic-report subscription for goal {goal_id} failed to resolve; "
-            f"post-writeback hooks are disabled: {exc}",
-            UserWarning,
-            stacklevel=2,
-        )
-        return ()
-    if subscription.get("enabled") is not True:
-        return ()
-    preset = str(subscription.get("profile_preset") or "").strip()
-    if not preset:
-        return ()
     activation = _report_export("build_periodic_report_preset_activation")(preset)
     if activation.get("active") is not True:
         return ()

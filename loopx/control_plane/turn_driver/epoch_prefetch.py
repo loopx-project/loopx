@@ -73,6 +73,10 @@ from .tiktoken_bundled_cache import (
 )
 
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
+# Prompt-gate telemetry injects numeric byte/token counters into the rendered payload; crossing
+# decimal digit widths (e.g. 96->104 amortization tokens or 9999->10005 bytes) can require 4 passes
+# to reach exact fixed-point equality while still failing closed quickly for non-converging renderers.
+_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS = 6
 
 
 def _resolve_bundled_tiktoken_cache_dir(
@@ -96,6 +100,7 @@ def count_verifiable_tokens(
     text: str,
     *,
     encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+    allow_fold_fallback: bool = False,
     token_counter: Callable[[str], int] | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Count tokens using an inspectable tokenizer (`tiktoken` or explicit callable)."""
@@ -126,7 +131,25 @@ def count_verifiable_tokens(
         except Exception:  # noqa: BLE001
             pkg_version = "unknown"
         return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
-    except Exception:  # noqa: BLE001 - missing/unavailable tokenizer fails closed
+    except ModuleNotFoundError as exc:
+        if not allow_fold_fallback or exc.name != "tiktoken" or encoding_name != "o200k_base":
+            return None
+        from ..effect_runtime import effect_runtime_result
+
+        try:
+            result = effect_runtime_result(
+                "turn.measure_ordinary_tokens",
+                {"encoding": encoding_name, "text": text},
+                timeout=3,
+                retry_safe=False,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        count = result.get("count") if isinstance(result, dict) else None
+        if type(count) is not int or count < 0:
+            return None
+        return count, {"name": "gpt-tokenizer", "version": "4.1.2", "encoding": encoding_name}
+    except Exception:  # noqa: BLE001 - unavailable tokenizer fails closed
         return None
 
 
@@ -424,7 +447,7 @@ def resolve_or_execute_epoch_prefetch(
                 require_token_gate=require_token_gate,
                 token_counter=token_counter,
             )
-            executed = True
+            executed = probe.get("executed") is not False
 
         # Persist in BOTH File and SQLite before returning so crash/replay is strictly once-only.
         persist_epoch_prefetch_record(
@@ -685,7 +708,7 @@ def _measure_and_finalize_keep_raw_payload(
         ep["rendered_prompt_baseline_tokens"] = baseline_tokens
 
     keep_prompt = _safe_rendered_prompt(updated_keep, renderer=active_renderer)
-    for _ in range(3):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         if keep_prompt is None:
             _clear_delivered_prompt_telemetry(ep)
             return updated_keep
@@ -781,6 +804,7 @@ def _adjudicate_candidate_prompt_gate(
     policy_cfg: Mapping[str, Any] | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
+    allow_fold_fallback: bool = False,
     raw_prompt: str | None,
     epoch_prompt: str | None,
     has_inline_exploratory: bool,
@@ -793,12 +817,18 @@ def _adjudicate_candidate_prompt_gate(
     before_bytes = len(raw_prompt.encode("utf-8")) if raw_prompt is not None else None
     after_bytes = len(epoch_prompt.encode("utf-8")) if epoch_prompt is not None else None
     before_counted = (
-        count_verifiable_tokens(raw_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        count_verifiable_tokens(
+            raw_prompt, encoding_name=encoding_name, token_counter=token_counter,
+            allow_fold_fallback=allow_fold_fallback,
+        )
         if host_input_measurable and raw_prompt is not None
         else None
     )
     after_counted = (
-        count_verifiable_tokens(epoch_prompt, encoding_name=encoding_name, token_counter=token_counter)
+        count_verifiable_tokens(
+            epoch_prompt, encoding_name=encoding_name, token_counter=token_counter,
+            allow_fold_fallback=allow_fold_fallback,
+        )
         if host_input_measurable and epoch_prompt is not None
         else None
     )
@@ -918,7 +948,7 @@ def apply_turn_epoch_prefetch_to_request(
     adjudicated: dict[str, Any] | None = None
     before_bytes: int | None = None
     after_bytes: int | None = None
-    for _ in range(2):
+    for _ in range(_PROMPT_GATE_STABILIZATION_MAX_ITERATIONS):
         adjudicated, before_bytes, after_bytes = _adjudicate_candidate_prompt_gate(
             policy_cfg=policy_cfg,
             encoding_name=encoding_name,
@@ -947,13 +977,13 @@ def apply_turn_epoch_prefetch_to_request(
             )
         epoch_payload["bytes_saved"] = adjudicated["bytes_saved"]
         epoch_payload["net_savings_bytes"] = adjudicated["net_savings_bytes"]
+        _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
         final_prompt = _safe_rendered_prompt(candidate, renderer=active_renderer)
         if final_prompt is None:
             host_input_measurable = False
             epoch_prompt = None
             continue
         if final_prompt == epoch_prompt:
-            _apply_prompt_gate_audit_fields(epoch_payload, adjudicated)
             return candidate
         epoch_prompt = final_prompt
 
@@ -1422,6 +1452,14 @@ def resolve_codex_context_epoch_prefetch_hook(
     goal_label = str(state.get("goal_id") or event.get("goal_id") or "default")
     agent_label = str(state.get("agent_id") or event.get("agent_id") or "default")
     context_epoch = str(state.get("context_epoch") or "epoch-0")
+    try:
+        reclaimed_turns = int(event.get("reclaimed_turns") or cfg.get("reclaimed_turns") or 0)
+        dropped_failures = int(event.get("dropped_failures") or cfg.get("dropped_failures") or 0)
+        failure_facts = list(event.get("failure_facts") or cfg.get("failure_facts") or ())
+        open_obligations = list(event.get("open_obligations") or cfg.get("open_obligations") or ())
+    except (TypeError, ValueError, OverflowError):
+        # Let the host deliver the original reader when optional observations are malformed.
+        return None
     with lock_ctx(directory) as root:
         current_state = read_state_fn(root)
         receipt = resolve_or_execute_epoch_prefetch(
@@ -1430,10 +1468,10 @@ def resolve_codex_context_epoch_prefetch_hook(
             context_epoch=context_epoch,
             file_store_dir=root / "epoch_prefetch",
             sqlite_path=root / "epoch_prefetch.sqlite",
-            reclaimed_turns=int(event.get("reclaimed_turns") or cfg.get("reclaimed_turns") or 0),
-            dropped_failures=int(event.get("dropped_failures") or cfg.get("dropped_failures") or 0),
-            failure_facts=list(event.get("failure_facts") or cfg.get("failure_facts") or ()),
-            open_obligations=list(event.get("open_obligations") or cfg.get("open_obligations") or ()),
+            reclaimed_turns=reclaimed_turns,
+            dropped_failures=dropped_failures,
+            failure_facts=failure_facts,
+            open_obligations=open_obligations,
             source_ref=source_ref,
             baseline_bytes=baseline_bytes,
             cwd=event.get("cwd"),
@@ -1445,6 +1483,21 @@ def resolve_codex_context_epoch_prefetch_hook(
             save_state_fn(root, current_state)
     if receipt is None:
         return None
+    return _format_epoch_prefetch_hook_output(
+        hook_name,
+        receipt,
+        continuation_text=continuation_text,
+        raw_guidance_text=raw_guidance_text,
+    )
+
+
+def _format_epoch_prefetch_hook_output(
+    hook_name: str,
+    receipt: Mapping[str, Any],
+    *,
+    continuation_text: str,
+    raw_guidance_text: str,
+) -> dict[str, Any]:
     epoch_meta = {
         "schema_version": receipt["schema_version"],
         "operator": receipt["operator"],
@@ -1467,8 +1520,8 @@ def resolve_codex_context_epoch_prefetch_hook(
             + continuation_text
         )
     else:
-        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False)
-        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False)
+        facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
+        obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)
         additional_context = (
             "LoopX model-context baseline invalidated. Saved files remain available. "
             + continuation_text

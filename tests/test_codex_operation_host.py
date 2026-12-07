@@ -292,14 +292,14 @@ Path({str(marker)!r}).touch()
 def _claimed_native_fixture(tmp_path: Path):
     from examples import operation_action_fixtures as fixtures
     from loopx.control_plane.turn_driver.managed_operation_host import operation_tool_handler
+    from test_dsh_goal_mode import _signed_request
 
     service, store = fixtures.service(tmp_path, goal_id="fixture-goal")
     executable = tmp_path / "fake-codex-operation"
     executable.write_text(FAKE_SERVER)
     executable.chmod(0o700)
-    request = _request()
-    request["turn_envelope"]["agent_id"] = "finance-fixture-agent"
-    request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo-managed"
+    request = _signed_request(goal_id="fixture-goal", agent_id="finance-fixture-agent", todo_id="todo-managed")
+    request["session"]["action"] = "start_new"
     options = dict(runtime_root=store.root.parent.parent, registry_path=service.registry_path,
                    project=service.registry_path.parent.parent, codex_bin=str(executable),
                    model="test-model", reasoning_effort="xhigh", timeout_seconds=5)
@@ -327,10 +327,25 @@ def _claimed_native_fixture(tmp_path: Path):
     return store, claimed, request, options
 
 
+def _enable_default_oar_for_codex(monkeypatch, executable: Path) -> None:
+    from loopx.control_plane.turn_driver import codex_cli
+
+    monkeypatch.delenv("LOOPX_EXECUTION_ENGINE", raising=False)
+    # The fixture implements app-server locally. Represent an already
+    # successful OAR binary probe without running a second model provider.
+    executable = executable.resolve()
+    monkeypatch.setitem(
+        codex_cli._OAR_CODEX_BINARY_CACHE,
+        (str(executable), executable.stat().st_mtime_ns),
+        True,
+    )
+
+
 def test_confirmed_operation_is_automatically_carried_into_accepted_native_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
+    _enable_default_oar_for_codex(monkeypatch, Path(options["codex_bin"]))
     prompt = tmp_path / "native-prompt.txt"
     monkeypatch.setenv("FAKE_OPERATION_PROMPT_FILE", str(prompt))
     result = run_codex_operation_host(request, **options)
@@ -625,12 +640,16 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         service,
     )
     from loopx.chat_agent import CodexChatAgentSession
+    from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
     from loopx.thread_agent_binding import (
         bind_thread_agent_in_registry,
         resolve_registry_thread_agent_binding,
     )
 
+    retained_directory = tmp_path / "retained-journals"
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(retained_directory))
     api, store = service(tmp_path)
     route = {"host_surface": "custom-host", "thread_id": thread_id}
     for source in [
@@ -730,6 +749,13 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
             replay["proposal"]["proposal_id"] == persisted["proposal_id"]
             and len(store.list()) == 1
         )
+        journal = OperationDeliveryJournal(store.root.parent.parent)
+        assert journal.root.parent == retained_directory
+        (entry,) = journal.root.glob("*.json")
+        retained = json.loads(entry.read_text())
+        assert retained["proposal_id"] == persisted["proposal_id"]
+        assert retained["request_digest"] == persisted["request_digest"]
+        assert retained["dispatch"] is None
         assert refused["ok"] is False
 
 
@@ -820,15 +846,20 @@ def test_owned_app_server_refuses_to_publish_unpersisted_thread(tmp_path, monkey
     assert not prompt.exists()
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_admitted_turn_cli_launches_owned_transport_without_plain_cli_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     from loopx.cli import main as cli_main
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    project, runtime, registry = _write_live_fixture(tmp_path)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable = tmp_path / "fake-codex-operation"
     executable.write_text(FAKE_SERVER)
     executable.chmod(0o700)
+    _enable_default_oar_for_codex(monkeypatch, executable)
 
     def forbidden_plain_cli(*args, **kwargs):
         pytest.fail("Operation opt-in must not downgrade to plain Codex exec")

@@ -127,6 +127,10 @@ export function collaborationResultObservations(request: JsonObject, observation
         || typeof record.text_sha256 !== "string" || !BARE_SHA256_PATTERN.test(record.text_sha256)) {
       throw new EffectRuntimeRequestError("result receipt identity or content conflict");
     }
+    if (value.provider_delivery_id !== undefined
+        && value.provider_delivery_id !== returnMessageId(String(request.request_id), record.key)) {
+      throw new EffectRuntimeRequestError("result provider delivery identity conflict");
+    }
     return { key: record.key, value, textSha256: record.text_sha256,
       attachments: resultAttachments(value.attachments), remainingWork };
   });
@@ -220,6 +224,8 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("reply and remaining work must fit the existing 20000-character result budget");
   }
   const key = old?.key ?? (isUpdate ? `conclusion-${String(updates.length + 1).padStart(8, "0")}` : initialKey);
+  // Existing publications must continue using the provider key under which they may already have been sent.
+  if (!old || old.value.provider_delivery_id !== undefined) value.provider_delivery_id = returnMessageId(String(request.request_id), key);
   if (phase === "decision" && key !== phase) value.result_key = key;
   if (isUpdate) Object.assign(value, { result_key: key, update_id: updateId, previous_result_key: old?.value.previous_result_key ?? previous });
   if (old && (old.textSha256 !== createHash("sha256").update(String(value.text)).digest("hex") || old.value.phase !== phase

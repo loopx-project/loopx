@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AgentAdapter, McpServerInfo } from './adapters/types.js';
 import { HttpError } from './errors.js';
@@ -17,6 +18,7 @@ export interface McpAgentListing {
   /** Whether this instance's MCP config can also be written (install/remove). */
   writable: boolean;
   servers: McpServerInfo[];
+  partial?: boolean;
   /** Why the servers could not be read; one broken agent must not hide the others. */
   error?: string;
 }
@@ -97,22 +99,68 @@ export class McpRegistry {
 }
 
 export class McpManager {
-  constructor(private readonly adapters: Map<string, AgentAdapter>, readonly entries: McpRegistry) {}
+  private readonly cache = new Map<string, { at: number; pending: boolean; value: Promise<McpListing> }>();
 
-  /** Every instance whose adapter knows where its MCP config lives. */
-  listing(): McpListing {
-    const agents: McpAgentListing[] = [];
-    for (const [id, adapter] of this.adapters) {
-      if (!adapter.mcpServers) continue;
-      const writable = Boolean(adapter.mcpInstall && adapter.mcpRemove);
-      try {
-        agents.push({ agent: id, writable, servers: adapter.mcpServers() });
-      } catch (e) {
-        // One unreadable config must not hide the machine's other agents.
-        agents.push({ agent: id, writable, servers: [], error: e instanceof Error ? e.message : String(e) });
-      }
+  constructor(
+    private readonly adapters: Map<string, AgentAdapter>,
+    readonly entries: McpRegistry,
+    private readonly defaultCwd?: () => string | undefined,
+  ) {}
+
+  /** Every instance whose adapter exposes either a config-backed or read-only MCP inventory. */
+  listing(cwd?: string): Promise<McpListing> {
+    const effectiveCwd = cwd ? resolve(cwd) : this.defaultCwd?.();
+    const cacheKey = effectiveCwd ?? '';
+    // Match SkillsManager's short TTL + in-flight coalescing so concurrent polls do not
+    // stampede read-only OAR inventory probes. Mutating install/remove clears the cache.
+    const now = Date.now();
+    for (const [key, entry] of this.cache) {
+      if (!entry.pending && now - entry.at >= 3_000) this.cache.delete(key);
     }
-    return { agents };
+    const hit = this.cache.get(cacheKey);
+    if (hit) return hit.value;
+    const entry = { at: now, pending: true, value: null as unknown as Promise<McpListing> };
+    const value = this.computeListing(effectiveCwd).then(
+      (result) => {
+        entry.pending = false;
+        entry.at = Date.now();
+        return result;
+      },
+      (err) => {
+        if (this.cache.get(cacheKey) === entry) this.cache.delete(cacheKey);
+        throw err;
+      },
+    );
+    entry.value = value;
+    this.cache.set(cacheKey, entry);
+    return value;
+  }
+
+  private async computeListing(effectiveCwd?: string): Promise<McpListing> {
+    const results = await Promise.all(
+      [...this.adapters.entries()].map(async ([id, adapter]): Promise<McpAgentListing | null> => {
+        if (adapter.mcpServers) {
+          const writable = Boolean(adapter.mcpInstall && adapter.mcpRemove);
+          try {
+            return { agent: id, writable, servers: adapter.mcpServers() };
+          } catch (e) {
+            // One unreadable config must not hide the machine's other agents.
+            return { agent: id, writable, servers: [], error: e instanceof Error ? e.message : String(e) };
+          }
+        }
+        if (adapter.listMcpServers) {
+          try {
+            const inventory = await adapter.listMcpServers(effectiveCwd);
+            if (!inventory) return null;
+            return { agent: id, writable: false, servers: inventory.items, ...(inventory.partial ? { partial: true } : {}) };
+          } catch (e) {
+            return { agent: id, writable: false, servers: [], error: e instanceof Error ? e.message : String(e) };
+          }
+        }
+        return null;
+      }),
+    );
+    return { agents: results.filter((item): item is McpAgentListing => item !== null) };
   }
 
   /** Write one server into the config of each listed instance. `exists` and `same` keep a
@@ -148,6 +196,7 @@ export class McpManager {
         outcomes.push({ agent: target, status: 'error', error: e instanceof Error ? e.message : String(e) });
       }
     }
+    this.cache.clear();
     return outcomes;
   }
 
@@ -158,5 +207,6 @@ export class McpManager {
     if (!adapter?.mcpServers || !adapter.mcpRemove) throw new HttpError(400, '此 agent 的 MCP 配置不支持写入');
     if (!adapter.mcpServers().some((s) => s.name === name)) throw new HttpError(404, `${agent} 没有名为 ${name} 的 MCP 服务`);
     adapter.mcpRemove(name);
+    this.cache.clear();
   }
 }

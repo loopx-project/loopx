@@ -66,7 +66,7 @@ type DialogState =
   | { kind: 'rename-section'; section: Section }
   | { kind: 'delete-section'; section: Section };
 
-export type ThreadAction = 'rename' | 'pin' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
+export type ThreadAction = 'rename' | 'pin' | 'done' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
 
 /** Why a thread cannot be forked right now, or null when it can. */
 export function forkBlocked(thread: Thread, turnId?: string): string | null {
@@ -245,6 +245,8 @@ export function useThreadActions(deps: Deps) {
         return setDialog({ kind: 'rename', thread });
       case 'pin':
         return void patch(thread, { pinned: !thread.pinned });
+      case 'done':
+        return void patch(thread, { done: !thread.doneAt });
       case 'archive':
         // The row is about to vanish; the undo is offered where the thread was noticed.
         return void patch(thread, { archived: true }, () => onArchived(thread));
@@ -314,6 +316,7 @@ export function useThreadActions(deps: Deps) {
       ...(!thread.archivedAt ? [
         { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
         { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
+        { id: 'done', label: thread.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), icon: IconCheck, onSelect: () => run('done', thread) },
       ] : []),
       { id: 'pin', label: thread.pinned ? t('actions.unpin') : t('actions.pin'), icon: IconPin, onSelect: () => run('pin', thread) },
       {

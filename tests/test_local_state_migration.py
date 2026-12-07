@@ -99,6 +99,25 @@ def test_default_route_keeps_one_existing_legacy_registry(monkeypatch: pytest.Mo
         paths.resolve_runtime_root({})
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_default_route_reports_a_runtime_root_it_cannot_list(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    source, target, _ = _fixture(tmp_path, projects=0)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", target)
+    _write_json(target / "extensions/state.json", {"extensions": {}})
+    # 0o111: searchable but not listable, as inside a host sandbox; 0o000: neither.
+    for mode in (0o111, 0o000):
+        target.chmod(mode)
+        try:
+            route = paths.default_runtime_route()
+            with pytest.raises(ValueError, match="cannot be inspected"):
+                paths.select_default_runtime_root()
+        finally:
+            target.chmod(0o700)
+        assert route["status"] == "invalid"
+        assert "--runtime-root" in str(route["recommended_action"])
+
+
 def test_observations_and_consumer_locks_do_not_claim_a_second_runtime(tmp_path, monkeypatch):
     source, target, _ = _fixture(tmp_path, projects=0)
     monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
@@ -1320,11 +1339,11 @@ def test_windows_junction_goal_source_never_reads_or_moves_outside_project(
     original_digest = migration._digest
     original_copy = migration._copy
 
-    def reject_external_read(path: Path) -> str:
+    def reject_external_read(path: Path, **options) -> str:
         resolved = path.resolve()
         if resolved == external_root or external_root in resolved.parents:
             raise AssertionError("migration read external Goal source bytes")
-        return original_digest(path)
+        return original_digest(path, **options)
 
     def reject_external_copy(original: Path, copied: Path) -> None:
         resolved = original.resolve()
@@ -1664,3 +1683,25 @@ def test_cli_preview_execute_and_rollback_readback(tmp_path: Path) -> None:
     assert invoke("--rollback-receipt", receipt_path)["status"] == "rollback_ready"
     assert invoke("--rollback-receipt", receipt_path, "--execute")["status"] == "rolled_back"
     assert source.exists() and not target.exists()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_unsearchable_project_registry_directory_stops_instead_of_falling_back(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / ".loopx").mkdir(parents=True)
+    (project / ".loopx" / "registry.json").write_text('{"goals": []}', encoding="utf-8")
+    # A readable global registry is the one a silent fallback would select.
+    (tmp_path / "home" / ".loopx").mkdir(parents=True)
+    (tmp_path / "home" / ".loopx" / "registry.global.json").write_text('{"goals": []}', encoding="utf-8")
+    (project / ".loopx").chmod(0o000)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "status"],
+            cwd=project, env={**os.environ, "HOME": str(tmp_path / "home"), "LOOPX_USAGE_PING": "0"},
+            capture_output=True, text=True, timeout=120,
+        )
+    finally:
+        (project / ".loopx").chmod(0o700)
+    # Treating the unreadable project registry as missing would silently select another registry.
+    assert result.returncode == 1 and "Traceback" not in result.stderr
+    assert "Cannot inspect registry" in result.stderr

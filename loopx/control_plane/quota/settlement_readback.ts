@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
+import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
@@ -48,6 +49,7 @@ import {
   isAcceptedProgressWriteback,
   isAcceptedReplanWriteback,
   isCapabilityRetirementWriteback,
+  needsCheckpointSupplement,
   receiptBoundMonitorPhase,
   receiptBoundReplayPhase,
   type ReceiptBoundReplayPhase,
@@ -701,7 +703,8 @@ function requalifyHeartbeatReceipt(
 
   const upgraded = {...originalDetails};
   for (const field of ["semantic_replan_review_kind", "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id"]) {
+    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id",
+    "semantic_replan_review_frontier_revision"]) {
     if (currentDetails[field] !== undefined) upgraded[field] = currentDetails[field]!;
   }
   upgraded.settlement_receipt_revision = "review_guard_upgrade";
@@ -1525,8 +1528,15 @@ function readQuotaSettlementFromRequest(
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
     jsonObject(writebackRun.blocked_retry)?.schema_version === EXECUTION_LOSS_CLOSEOUT_SCHEMA);
-  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt
+  const readsNextActionBasis = identity.binding_kind === "todo" &&
+    typeof request.refresh_retry?.mutation?.next_action === "string";
+  const originalPreparedReceipt = executionLoss || includeOriginalPreparedReceipt || readsNextActionBasis
     ? heartbeatValidationEvent(events, heartbeatReceipt, identity) : null;
+  const nextActionBasis = readsNextActionBasis && originalPreparedReceipt
+    ? details(originalPreparedReceipt).admission_next_action_basis : undefined;
+  if (nextActionBasis !== undefined && (typeof nextActionBasis !== "string" || !ENVELOPED_SHA256_PATTERN.test(nextActionBasis))) {
+    throw new EffectRuntimeRequestError("Turn admission Next Action basis is malformed", "malformed_settlement_state");
+  }
   if (executionLoss && writebackRun !== null) {
     const closeout = jsonObject(writebackRun.execution_loss_closeout);
     const commit = jsonObject(writebackRun.execution_loss_commit);
@@ -1639,14 +1649,14 @@ function readQuotaSettlementFromRequest(
   const spendPendingAfterWriteback = writeback.failure === null && spend.failure !== null;
   const receiptProgress = settlementProgress(identityResult, writeback, spend, writebackRun, spendRun,
     receiptDetails.quota_spend_source ?? spendRun?.source, noSpendKind);
-  const progress = missingBlockedReplanQualification
+  const replanProgress = missingBlockedReplanQualification
     ? {...receiptProgress, state: "writeback_required", next_step: "durable_writeback",
       checkpoint_recovery_required: true}
     : receiptProgress;
   // The Run can commit before the CLI records its refresh event. Its original
   // Todo still owes receipt repair even when the Todo itself remains open.
-  const pendingTodoReceipt = identity.binding_kind === "todo" && progress.state === "writeback_receipt_required";
-  const replayPhase = monitorPhase === "settled" ? "settled"
+  const pendingTodoReceipt = identity.binding_kind === "todo" && receiptProgress.state === "writeback_receipt_required";
+  const receiptPhase = monitorPhase === "settled" ? "settled"
     : pendingTodoReceipt ? "settlement_pending" : receiptBoundReplayPhase({
     binding_kind: identity.binding_kind,
     writeback_completes_binding: todoBoundReplan || noSpendKind !== null || progressWriteback ||
@@ -1659,17 +1669,26 @@ function readQuotaSettlementFromRequest(
     no_spend_closeout_present: noSpendKind !== null,
   });
 
+  // Accounting may be complete while the exact open Todo Turn still owes its
+  // explicitly required semantic checkpoint. Never reopen work or debit again.
+  const paidMissingCheckpoint = identity.binding_kind === "todo" && receiptPhase === "open" &&
+    writeback.failure === null && spend.failure === null && writebackRun?.delivery_outcome === "outcome_progress" &&
+    needsCheckpointSupplement(writebackRun.vision_checkpoint);
+  // Reuse the refresh owner's supersession fence. Once a later judgment exists
+  // the paid original can neither overwrite it nor run its business work again.
+  const laterAgentVision = (paidMissingCheckpoint || request.refresh_retry !== null) && writebackRun !== null &&
+    snapshot.runs.slice((snapshot.runPositions.get(writebackRun) ?? -1) + 1).some(run =>
+      quotaOwnerOwnsProjection(request.owner, run.goal_ref) &&
+      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
+      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true));
+  const progress = paidMissingCheckpoint && !laterAgentVision
+    ? {...receiptProgress, checkpoint_recovery_required: true} : replanProgress;
+  let replayPhase = receiptPhase;
+  if (paidMissingCheckpoint) replayPhase = laterAgentVision ? "settled" : "settlement_pending";
+
   const refreshDecision = request.refresh_retry === null ? null : refreshRecovery(
     request.refresh_retry, writebackRun, writeback.failure === null,
-    workspaceCausality?.requirement,
-    writebackRun !== null && snapshot.runs.slice(
-      (snapshot.runPositions.get(writebackRun) ?? -1) + 1,
-    ).filter((run) =>
-      quotaOwnerOwnsProjection(request.owner, run.goal_ref)
-    ).some((run) =>
-      run.goal_id === identity.goal_id && run.agent_id === identity.agent_id &&
-      (jsonObject(run.agent_vision) !== null || jsonObject(run.vision_checkpoint)?.required === true)
-    ),
+    workspaceCausality?.requirement, laterAgentVision,
     missingBlockedReplanQualification,
   );
   // A non-material poll need not appear as findWriteback's advancement run.
@@ -1710,6 +1729,7 @@ function readQuotaSettlementFromRequest(
     ...(includeOriginalPreparedReceipt && originalPreparedReceipt &&
       heartbeatPreparedWorkAdmission(originalPreparedReceipt, identity)
       ? {original_prepared_receipt: originalPreparedReceipt} : {}),
+    ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
@@ -1922,7 +1942,7 @@ function originalSpendRejection(
   ledger: SpendTerms, receipt: SpendTerms,
 ): SettlementResult<JsonObject> | null {
   const progress = requireJsonObject(readback.progress, "quota settlement progress");
-  if (progress.checkpoint_recovery_required === true) {
+  if (progress.checkpoint_recovery_required === true && progress.state !== "settled") {
     return rejectedSpend("the original blocked writeback requires replan qualification; run checkpoint-context for this same Turn");
   }
   const guard = jsonObject(readback.heartbeat_receipt);

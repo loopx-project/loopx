@@ -20,6 +20,7 @@ BENCHMARK_TOOLKIT_STARTUP_MODULES = (
     "loopx.cli_commands.benchmark_concurrency",
     "loopx.cli_commands.benchmark_continuation",
     "loopx.cli_commands.benchmark_experiment_board",
+    "loopx.cli_commands.benchmark_golden_cases",
     "loopx.cli_commands.benchmark_rebalance",
     "loopx.cli_commands.benchmark_study",
     "loopx.cli_commands.benchmark_token_capacity",
@@ -1279,6 +1280,21 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
             "module": "loopx.capabilities.benchmark_toolkit.catalog_entry",
             "doc": "loopx/capabilities/benchmark_toolkit/README.md",
         },
+        {
+            "schema_version": "benchmark_golden_cases_catalog_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
+            "schema_version": "benchmark_golden_cases_curation_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
+        {
+            "schema_version": "benchmark_golden_cases_selection_v0",
+            "module": "loopx.capabilities.benchmark_toolkit.golden_cases",
+            "doc": "loopx/capabilities/benchmark_toolkit/README.md",
+        },
     ],
     "smokes": [
         (
@@ -1286,6 +1302,7 @@ BENCHMARK_TOOLKIT_CATALOG_ENTRY: dict[str, Any] = {
             "tests/capabilities/test_benchmark_concurrency_envelope.py "
             "tests/capabilities/test_benchmark_token_capacity.py "
             "tests/capabilities/test_benchmark_experiment_board.py "
+            "tests/capabilities/test_benchmark_golden_cases.py "
             "tests/capabilities/test_benchmark_source_revision_fence.py -q"
         )
     ],

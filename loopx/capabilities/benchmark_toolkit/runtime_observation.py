@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
 from enum import Enum
-from typing import Any
+
+from .experiment_identity import Payload, PayloadView, experiment_run_key
 
 BENCHMARK_RUNTIME_OBSERVATION_SCHEMA_VERSION = "benchmark_runtime_observation_v0"
+
+_RUN_STATUSES = {"planned", "running", "completed", "runner_invalid", "cancelled"}
+_RUN_STATUS_TRANSITIONS = {
+    "planned": _RUN_STATUSES,
+    "running": {"running", "completed", "runner_invalid", "cancelled"},
+    "completed": {"completed"},
+    # A runner may fail closed before post-run evidence is fully reconciled.
+    # Permit the same stable run to advance once to a validated completed row;
+    # completed and cancelled rows remain immutable.
+    "runner_invalid": {"runner_invalid", "completed"},
+    "cancelled": {"cancelled"},
+}
+_TERMINAL_RUN_STATUSES = {"completed", "runner_invalid", "cancelled"}
+
+
+class BenchmarkExperimentBoardValidationError(ValueError):
+    """A board rejection whose diagnostic is safe for caller-facing output.
+
+    Messages must contain only fixed contract text or normalized status values,
+    never paths, raw field names, or values from unvalidated input.
+    """
 
 
 class BenchmarkJobReceiptState(str, Enum):
@@ -59,6 +83,127 @@ def _require_bool(value: bool, *, field: str) -> bool:
     return value
 
 
+def benchmark_run_status_is_terminal(value: object) -> bool:
+    """Return whether a normalized run status closes its lifecycle."""
+
+    return isinstance(value, str) and value in _TERMINAL_RUN_STATUSES
+
+
+def _validate_benchmark_run_status_transition(
+    existing: PayloadView, candidate: PayloadView
+) -> None:
+    existing_status = str(existing.get("status") or "")
+    candidate_status = str(candidate.get("status") or "")
+    if candidate_status not in _RUN_STATUS_TRANSITIONS.get(existing_status, set()):
+        raise BenchmarkExperimentBoardValidationError(
+            f"benchmark run status cannot move from {existing_status} to {candidate_status}"
+        )
+
+
+def _benchmark_experiment_board_observed_at(payload: PayloadView) -> datetime:
+    return datetime.fromisoformat(str(payload["observed_at"]))
+
+
+def _advance_reconciled_benchmark_experiment_board_row(
+    selected: Payload,
+    candidate: Payload,
+) -> tuple[Payload, bool]:
+    if selected == candidate:
+        return selected, False
+
+    selected_status = str(selected["status"])
+    candidate_status = str(candidate["status"])
+    if (
+        selected_status in _TERMINAL_RUN_STATUSES
+        and candidate_status in _TERMINAL_RUN_STATUSES
+        and candidate_status != selected_status
+    ):
+        raise ValueError(
+            "benchmark experiment board sources contain conflicting terminal states"
+        )
+
+    selected_at = _benchmark_experiment_board_observed_at(selected)
+    candidate_at = _benchmark_experiment_board_observed_at(candidate)
+    if candidate_at == selected_at:
+        raise ValueError(
+            "benchmark experiment board sources contain ambiguous rows at "
+            "the same observed_at timestamp"
+        )
+    if candidate_at < selected_at:
+        return selected, True
+    if selected_status in _TERMINAL_RUN_STATUSES:
+        if candidate_status in _TERMINAL_RUN_STATUSES:
+            return candidate, False
+        return selected, True
+    if candidate_status not in _RUN_STATUS_TRANSITIONS[selected_status]:
+        return selected, True
+    return candidate, False
+
+
+def _select_reconciled_benchmark_experiment_board_row(
+    current: Payload | None,
+    candidates: list[Payload],
+) -> tuple[Payload, int]:
+    ordered = sorted(candidates, key=_benchmark_experiment_board_observed_at)
+    selected = current
+    stale_skipped = 0
+    for candidate in ordered:
+        if selected is None:
+            selected = candidate
+            continue
+        selected, skipped = _advance_reconciled_benchmark_experiment_board_row(
+            selected,
+            candidate,
+        )
+        stale_skipped += int(skipped)
+
+    if selected is None:
+        raise ValueError("benchmark experiment board reconcile requires source rows")
+    return selected, stale_skipped
+
+
+def reconcile_normalized_benchmark_experiment_board_rows(
+    normalized_rows: Sequence[Payload],
+    normalized_sources: Sequence[Payload],
+) -> tuple[list[Payload], dict[str, int]]:
+    """Fold normalized provider board shards into one monotonic canonical projection."""
+
+    if not normalized_sources:
+        raise ValueError("benchmark experiment board reconcile requires source rows")
+
+    existing_by_key = {experiment_run_key(row): row for row in normalized_rows}
+    candidates_by_key: dict[tuple[str, str, str, str], list[Payload]] = {}
+    for row in normalized_sources:
+        candidates_by_key.setdefault(experiment_run_key(row), []).append(row)
+
+    result_by_key = dict(existing_by_key)
+    counts = {
+        "source_row_count": len(normalized_sources),
+        "candidate_run_count": len(candidates_by_key),
+        "inserted": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "stale_skipped": 0,
+    }
+    for key, candidates in candidates_by_key.items():
+        current = existing_by_key.get(key)
+        selected, stale_skipped = _select_reconciled_benchmark_experiment_board_row(
+            current, candidates
+        )
+        counts["stale_skipped"] += stale_skipped
+        result_by_key[key] = selected
+        if current is None:
+            counts["inserted"] += 1
+        elif current == selected:
+            counts["unchanged"] += 1
+        else:
+            counts["updated"] += 1
+
+    ordered_keys = [experiment_run_key(row) for row in normalized_rows]
+    ordered_keys.extend(key for key in candidates_by_key if key not in existing_by_key)
+    return [result_by_key[key] for key in ordered_keys], counts
+
+
 def build_benchmark_runtime_observation(
     *,
     admission_active: bool,
@@ -66,7 +211,7 @@ def build_benchmark_runtime_observation(
     runner_owner_state: str | BenchmarkRunnerOwnerState,
     terminal_result_present: bool = False,
     typed_fatal_runner_error: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Reduce provider facts without treating the admission ledger as liveness.
 
     The caller owns process discovery, startup-grace policy, terminal writes, and

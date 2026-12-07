@@ -1,6 +1,6 @@
 {
   "schema_version": "loopx_release_evaluation_v0",
-  "rubric_version": "rubric_v0",
+  "rubric_version": "rubric_v1",
   "generation_status": "superseded",
   "evaluation_mode": "retrospective_git_audit",
   "semver": {
@@ -33,17 +33,17 @@
     ]
   },
   "a_scale": {
-    "score": 41.3,
-    "delta_from_prior": 3.8,
+    "score": 40.2,
+    "delta_from_prior": 3.6,
     "domain_scores": {
-      "D1": 45.0,
-      "D2": 37.0,
+      "D1": 43.8,
+      "D2": 35.5,
       "D3": 35.0,
-      "D4": 39.0,
-      "D5": 48.0,
-      "D6": 47.0,
-      "D7": 34.0,
-      "D8": 52.0
+      "D4": 38.8,
+      "D5": 46.0,
+      "D6": 45.0,
+      "D7": 33.8,
+      "D8": 49.0
     }
   },
   "b_scale": {
@@ -52,10 +52,36 @@
     "score": null,
     "delta_from_prior": null,
     "domain_scores": null,
-    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+    "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 31-line 2.x b-Scale started at v2.3.0."
   },
   "battleline_breakdown_scope": "domain_aggregate",
   "battlelines": [],
+  "archived_assessments": {
+    "rubric_v0": {
+      "a_scale": {
+        "score": 41.3,
+        "delta_from_prior": 3.8,
+        "domain_scores": {
+          "D1": 45.0,
+          "D2": 37.0,
+          "D3": 35.0,
+          "D4": 39.0,
+          "D5": 48.0,
+          "D6": 47.0,
+          "D7": 34.0,
+          "D8": 52.0
+        }
+      },
+      "b_scale": {
+        "generation_major": 2,
+        "battleline_count": null,
+        "score": null,
+        "delta_from_prior": null,
+        "domain_scores": null,
+        "note": "Retrospective git audit calibrated on the unified 41-battleline a-Scale; formal 30-line 2.x b-Scale started at v2.3.0."
+      }
+    }
+  },
   "summary": "Unknown-effect upgrade recovery gate retention, Turn inbox context preservation, and book checkpoint synchronization through v2.1.1 (#7107).",
   "summary_zh": "强化升级未知副作用恢复门禁、保留 Turn 收件箱上下文并完成 v2.1.1 书目检查点同步（#7107）。"
 }

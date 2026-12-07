@@ -28,6 +28,7 @@ from ...file_lock import (
     LockAcquisitionPolicy,
     LockAcquireTimeoutError,
     exclusive_file_lock,
+    write_bytes_atomic,
 )
 from ...control_plane.collaboration import conversation_scope
 from ...control_plane.collaboration.goal_instance_scope import (
@@ -47,12 +48,14 @@ from ...control_plane.collaboration.inbox import (
     _read_peer_return_route,
     _registered_chat_route,
     _request_lock,
+    return_witness_directory,
     iter_result_paths,
     DELIVERY_STATUSES as DELIVERY_STATUSES,
     DELIVERY_ERRORS as DELIVERY_ERRORS,
     reply_status as reply_status,
 )
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
+from ...control_plane.runtime.file_paths import windows_extended_path
 from ...control_plane.collaboration.source_chat_observation import original_delivery_facts
 from ..native_chat.file_discovery import file_change_fingerprint
 
@@ -630,6 +633,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
 
 
 RETURN_DELIVERY_TRANSACTION = "manager_return_delivery_transaction_v0"
+CHECKPOINT_BEFORE_EFFECT = "checkpoint_before_effect_v1"
 
 
 def _hold_return_source_fence(root, route, effects):
@@ -695,11 +699,17 @@ def _return_transaction(host, path, phase, request):
     }.items():
         if isinstance(observed.get(field), dict):
             observed[field] = {key: observed[field][key] for key in keys if key in observed[field]}
+    witness = {}
+    if str(observed.get("entry", {}).get("source_id", "")).startswith("lark:"):
+        try:
+            witness["witness_directory"] = return_witness_directory(root)
+        except (OSError, ValueError, RuntimeError):
+            pass  # The typed owner holds an enrolled return when its evidence is unavailable.
     result = effect_runtime_result("manager.return_delivery.transact", {
         "schema_version": RETURN_DELIVERY_TRANSACTION,
         "runtime_root": str(root), "request_id": path.parent.name,
         "result_key": path.stem, "phase": phase, "now": host["clock"]().isoformat(),
-        "exact": exact, "facts": observed, **payload,
+        "exact": exact, "facts": observed, **witness, **payload,
     }, retry_safe=False)
     if (not isinstance(result, dict) or result.get("schema_version") != RETURN_DELIVERY_TRANSACTION
             or result.get("action") not in {"skip", "private", "verify", "send", "reconcile_private"}
@@ -708,11 +718,12 @@ def _return_transaction(host, path, phase, request):
     return result
 
 
-def _return_provider(plan, source, sender, record_attempt):
+def _return_provider(plan, source, sender, record_attempt, checkpointed_send=None):
     route, session, turn = (source[key] for key in ("route", "session", "turn"))
     # The typed transaction owns the canonical result identity. Transports may
     # verify a mirror of this message, never guess its identity from its body.
-    route = {**route, "return_message_id": plan["message_id"]}
+    route = {**route, "return_message_id": plan["message_id"],
+             "provider_delivery_id": plan.get("provider_delivery_id")}
     attachments = plan.get("attachments") or []
     if attachments:
         if getattr(sender, "supports_result_files", False) is not True:
@@ -729,7 +740,13 @@ def _return_provider(plan, source, sender, record_attempt):
             return {"kind": "verify_unavailable"}
         return {"kind": "verified", "verification": verifier(
             {**route, "original_publisher": plan.get("original_publisher")}, session, turn, plan["text"], attempt)}
-    provider = getattr(sender, "send_with_attempt", None)
+    if plan.get("dispatch_protocol") == CHECKPOINT_BEFORE_EFFECT:
+        select = getattr(sender, "checkpointed_return_sender", None)
+        if not callable(checkpointed_send) or not callable(select) or select(route, session) != checkpointed_send:
+            raise ReturnTransportUnavailable("checkpointed return transport changed")
+        provider = checkpointed_send
+    else:
+        provider = getattr(sender, "send_with_attempt", None)
     if callable(provider):
         sent = provider(route, session, turn, plan["text"], record_attempt)
     elif callable(sender):
@@ -762,6 +779,7 @@ class _ReturnAttemptRecorder:
         self.transact = transact
         self.checkpoint = checkpoint
         self.exact = exact
+        self.dispatch_started = False
 
     def _save(self, phase, **payload):
         result = self.transact(phase, **payload)
@@ -769,16 +787,20 @@ class _ReturnAttemptRecorder:
         return result
 
     def before_provider_send(self):
-        # Exact returns already persisted their sending admission at prepare.
-        if not self.exact:
-            self._save("dispatch")
+        self.before_provider_dispatch(None)
 
     def before_provider_dispatch(self, provider):
-        if not self.exact:
-            result = self._save("dispatch", dispatch_provider=provider,
-                                original_dispatch_provider=self.original_provider)
-            if result.get("dispatch_allowed") is not True:
-                raise _PriorDispatchUnknown
+        check_transcript = provider is not None and not self.exact
+        dispatch: dict[str, object] = {"replay": self.dispatch_started}
+        if check_transcript:
+            dispatch.update(
+                dispatch_provider=provider,
+                original_dispatch_provider=self.original_provider,
+            )
+        result = self._save("dispatch", **dispatch)
+        self.dispatch_started = True
+        if check_transcript and result.get("dispatch_allowed") is not True:
+            raise _PriorDispatchUnknown
 
     def __call__(self, attempt):
         self._save("attempt", attempt=dict(attempt))
@@ -802,7 +824,14 @@ def _deliver_return(host, path, sender, frozen_route):
 
     store, cancelled = host["store"], host["cancelled"]
     with _return_source(host, path, frozen_route) as facts:
-        plan = _return_transaction(host, path, "prepare", {"facts": facts})
+        select = getattr(sender, "checkpointed_return_sender", None)
+        checkpointed_send = None
+        if host["exact"] and not facts.get("error") and callable(select) and facts.get("session"):
+            checkpointed_send = select(facts["route"], facts["session"])
+        request = {"facts": facts}
+        if callable(checkpointed_send):
+            request["dispatch_protocol"] = CHECKPOINT_BEFORE_EFFECT
+        plan = _return_transaction(host, path, "prepare", request)
         source = dict(facts)
     if plan.get("source_unavailable") is True:
         logging.getLogger(__name__).warning("Exact manager return admission unavailable")
@@ -845,7 +874,7 @@ def _deliver_return(host, path, sender, frozen_route):
             original_provider=original_message.get("return_dispatch_provider") if isinstance(original_message, dict) else None)
         if cancelled():
             return 0
-        outcome = _return_provider(plan, source, sender, record_attempt)
+        outcome = _return_provider(plan, source, sender, record_attempt, checkpointed_send)
         if outcome["kind"] == "private" and source["turn"].get("origin") == "native_loopx":
             outcome["original_message"] = original_message
     except _PriorDispatchUnknown:
@@ -886,10 +915,29 @@ def _delivery_fingerprint(path: Path) -> tuple[int, ...] | None:
 
 
 class _TerminalReturnScanCache:
-    """Skip already-verified terminal `.delivery.json` records while their stat fingerprint holds."""
+    """Retain verified terminal fingerprints and the hosted scan position between ticks."""
 
-    def __init__(self) -> None:
+    def __init__(self, position_path: Path | None = None) -> None:
         self._terminal: dict[tuple[bool, Path], tuple[int, ...]] = {}
+        self._position_path = position_path
+        self.after_request_id: str | None = None
+        if position_path is not None:
+            try:
+                with position_path.open("rb") as stream:
+                    saved = stream.read(66).decode("ascii").removesuffix("\n")
+                if BARE_SHA256_PATTERN.fullmatch(saved):
+                    self.after_request_id = saved
+            except (OSError, UnicodeError):
+                pass  # The scan can start from the beginning without a scheduling hint.
+
+    def advance(self, request_id: str) -> None:
+        self.after_request_id = request_id
+        if self._position_path is not None:
+            try:
+                write_bytes_atomic(self._position_path, (request_id + "\n").encode("ascii"),
+                                   directory_mode=0o700, fsync_directory=True, replace_retry_seconds=0.5)
+            except OSError:
+                logging.getLogger(__name__).warning("Manager return scan position unavailable")
 
     def matches(self, key: tuple[bool, Path], fp: tuple[int, ...]) -> bool:
         return self._terminal.get(key) == fp
@@ -980,7 +1028,10 @@ def drain(root, registry, store, external_sender, *, now=None, cancelled=lambda:
         "root": root, "registry": registry, "store": store,
         "scan_at": scan_at, "clock": clock, "exact": exact, "cancelled": cancelled,
     }
-    paths = iter_result_paths(_root(root) / "replies")
+    paths = iter_result_paths(
+        _root(root) / "replies",
+        after_request_id=scan_cache.after_request_id if scan_cache is not None else None,
+    )
     for path in _pending_return_paths(host, paths, scan_cache=scan_cache):
         progress()
         if cancelled():
@@ -1000,6 +1051,8 @@ def drain(root, registry, store, external_sender, *, now=None, cancelled=lambda:
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             logging.getLogger(__name__).warning("Manager return transaction unavailable")
         if processed >= 20:
+            if scan_cache is not None:
+                scan_cache.advance(path.parent.name)
             break
     return processed
 
@@ -1062,7 +1115,9 @@ class ReturnService:
     def __init__(self, root, registry, store, external_sender):
         self.args = (root, registry, store, external_sender)
         self.stop = threading.Event()
-        self._scan_cache = _TerminalReturnScanCache()
+        scope = _hash([str(root.resolve()), str(registry.resolve())])
+        position = windows_extended_path(store.root / "manager-return-scan" / (scope + ".txt"))
+        self._scan_cache = _TerminalReturnScanCache(position)
         self._execution_pump = None
         self._return_worker = HostedWorker(target=self.run, stop=self.stop,
                                           name="loopx-manager-returns", retry_seconds=3)

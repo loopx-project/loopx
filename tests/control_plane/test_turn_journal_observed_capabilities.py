@@ -516,6 +516,22 @@ def test_unreadable_neighbor_cannot_lend_capabilities(tmp_path: Path) -> None:
     assert _observed(tmp_path) is None
 
 
+@pytest.mark.parametrize("journal_ref", [None, GOAL_REF_A])
+def test_receipt_replay_locator_requires_the_same_todo_and_goal_lifetime(tmp_path: Path, journal_ref) -> None:
+    _write_journal(tmp_path, _journal(goal_ref=journal_ref))
+
+    def lookup(todo_id, goal_ref):
+        return journal_store.find_loopx_turn_key_by_instance(
+            tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
+            receipt_todo_id=todo_id, receipt_goal_ref=goal_ref,
+        )
+
+    assert lookup(TODO_ID, journal_ref) == TURN_KEY
+    assert lookup(OTHER_TODO_ID, journal_ref) is None
+    assert lookup(TODO_ID, GOAL_REF_B) is None
+    assert lookup(TODO_ID, GOAL_REF_A if journal_ref is None else None) is None
+
+
 def test_instance_recovery_refuses_two_todos_at_the_same_wake(tmp_path: Path) -> None:
     def lookup(agent_id: str) -> str | None:
         return journal_store.find_loopx_turn_key_by_instance(

@@ -211,13 +211,14 @@ def test_cli_desktop_and_source_bundle_versions_are_independent(monkeypatch, tmp
     source_bundle = _file(source / "apps" / "zcode-cli" / "packages" / "cli" / "dist" / "zcode.cjs")
     (source / "package.json").write_text(json.dumps({"name": "zcode", "version": "9.9.9"}), encoding="utf-8")
     versions = {str(executable): "1.2.3", str(desktop_bundle): "4.5.6", str(source_bundle): "7.8.9"}
-    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "synthetic-node" if name == "node" else None)
+    node = str(tmp_path / "synthetic-node")
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: node if name == "node" else None)
     monkeypatch.setattr(diagnostics, "_desktop_version", lambda *args: {"value": "2.3.4", "evidence": "executable ProductVersion"})
 
     def probe(command, **kwargs):
         if "loopx-doctor-invalid" in command:
             return _probe("Invalid format", status="failed")
-        target = command[1] if command[0] == "synthetic-node" else command[0]
+        target = command[1] if command[0] == node else command[0]
         return _probe(HELP if "--help" in command else versions[target])
 
     monkeypatch.setattr(diagnostics, "_run_probe", probe)

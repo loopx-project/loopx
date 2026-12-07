@@ -397,13 +397,18 @@ def test_scan_runtime_source_snapshot_matches_walk_and_skips_pycache(tmp_path: P
     real_root = effect_runtime._control_plane_root().resolve()
     reference: list[tuple[str, int, int, int]] = []
     for directory, child_directories, filenames in os.walk(real_root):
-        child_directories[:] = [name for name in sorted(child_directories) if name != "__pycache__"]
+        child_directories[:] = [name for name in sorted(child_directories) if name not in {"__pycache__", "node_modules"}]
         relative_directory = os.path.relpath(directory, real_root)
         relative_prefix = "" if relative_directory == "." else relative_directory.replace(os.sep, "/") + "/"
         for filename in sorted(filenames):
             relative = relative_prefix + filename
             dot = filename.rfind(".")
-            if (dot <= 0 or filename[dot:] not in effect_runtime._RUNTIME_SOURCE_SUFFIXES) and relative not in effect_runtime._RUNTIME_SOURCE_PATHS:
+            is_meter_module = filename.endswith(".js") and relative_prefix.startswith("meter_assets/cjs/")
+            if (
+                (dot <= 0 or filename[dot:] not in effect_runtime._RUNTIME_SOURCE_SUFFIXES)
+                and relative not in effect_runtime._RUNTIME_SOURCE_PATHS
+                and not is_meter_module
+            ):
                 continue
             metadata = (Path(directory) / filename).stat()
             if stat.S_ISREG(metadata.st_mode):
@@ -425,13 +430,18 @@ def test_scan_runtime_source_snapshot_matches_walk_and_skips_pycache(tmp_path: P
     (root / "runtime").mkdir()
     (root / "__pycache__").mkdir()
     (root / "__pycache__" / "cached.json").write_text("{}", encoding="utf-8")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "types.d.ts").write_text("export {};\n", encoding="utf-8")
     (root / "runtime" / "private_permissions.py").write_text("pass\n", encoding="utf-8")
     (root / "runtime" / "other.py").write_text("pass\n", encoding="utf-8")
+    (root / "meter_assets" / "cjs").mkdir(parents=True)
+    (root / "meter_assets" / "cjs" / "vendored.js").write_text("module.exports = {};\n", encoding="utf-8")
+    (root / "ignored.js").write_text("module.exports = {};\n", encoding="utf-8")
     (root / "linked.ts").symlink_to(linked_target)
     (root / "linked_dir").symlink_to(outside_dir, target_is_directory=True)
 
     names = [relative for relative, *_meta in effect_runtime._scan_runtime_source_snapshot(root)]
-    assert names == ["linked.ts", "runtime/private_permissions.py"]
+    assert names == ["linked.ts", "meter_assets/cjs/vendored.js", "runtime/private_permissions.py"]
 
 
 def test_scan_runtime_source_snapshot_preserves_path_is_file_error_policy(

@@ -16,8 +16,9 @@ export function isWorkbenchDependency(command: string): boolean {
 }
 
 /** Resolve only a known directory setting; never include arbitrary instance environment in a handover. */
-export function configDirectory(env: Record<string, string>, key: string, fallback: string[], cwd: string): string {
-  const value = env[key] ?? process.env[key];
+export function configDirectory(env: Record<string, string>, key: string | readonly string[], fallback: string[], cwd: string): string {
+  const keys = typeof key === 'string' ? [key] : key;
+  const value = keys.map((k) => env[k]).find(Boolean) ?? keys.map((k) => process.env[k]).find(Boolean);
   return value ? resolve(cwd, value) : resolve(env.HOME ?? process.env.HOME ?? homedir(), ...fallback);
 }
 

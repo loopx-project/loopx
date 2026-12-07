@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
+
+from ..control_plane.turn_driver.host_binding import dsh_operation_module_path
 
 
 def register_dsh_turn_options(parser: argparse.ArgumentParser) -> None:
@@ -53,11 +54,12 @@ def register_dsh_turn_options(parser: argparse.ArgumentParser) -> None:
         "--dsh-context-pages",
         action="store_true",
         help="Use the built-in DSH read tool for line-sized pages of the original Turn context. "
+        "A verified native resume can also read a saved-file delta. "
         "Available on the ordinary DSH SDK route. Omit to use the existing reader.",
     )
     parser.add_argument(
         "--dsh-operation-module",
-        help="Opt in to the owned DSH operation transport with this absolute compiled native-operation module. Requires the real SDK, not --dsh-runner; installation grants no execution permission.",
+        help="Select an absolute compiled native-operation module for the DSH SDK, or 'oar' for built-in OAR tools. Custom --dsh-cordis patches require a native module.",
     )
     parser.add_argument(
         "--dsh-runner",
@@ -79,6 +81,6 @@ def validate_dsh_turn_options(args: argparse.Namespace) -> tuple[str | None, boo
         raise ValueError("--dsh-context-pages requires the ordinary DSH SDK host")
     if operation_module and (not selected or runner):
         raise ValueError("--dsh-operation-module requires the dsh SDK host without --dsh-runner")
-    if operation_module and not Path(operation_module).is_absolute():
-        raise ValueError("--dsh-operation-module must be an absolute compiled module path")
+    if operation_module:
+        dsh_operation_module_path(operation_module, getattr(args, "dsh_cordis", None))
     return operation_module, ordinary_session

@@ -201,9 +201,21 @@ def acquire_steward_task_lease(
     version = retained["version"] if retained else 0
     suffix = (".validation-recovery." + str(version) if recovery else
         ".admission-retry." + turn_id if admission_retry else "")
-    return native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
-        "--idempotency-key", request["turn_instance_id"] + suffix, "--ttl-seconds", "3600",
-        "--expected-version", str(version)])["lease"]
+    idempotency_key = request["turn_instance_id"] + suffix
+    if (
+        not suffix
+        and observed.get("active") is not True
+        and isinstance(retained, Mapping)
+        and int(version) > 0
+        and retained.get("idempotency_key") == idempotency_key
+    ):
+        idempotency_key = f"{request['turn_instance_id']}.admission-retry.{turn_id}"
+    acquired = native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
+        "--idempotency-key", idempotency_key, "--ttl-seconds", "3600",
+        "--expected-version", str(version)]).get("lease")
+    if not isinstance(acquired, dict):
+        raise ValueError("native task lease unavailable")
+    return acquired
 
 
 _AUDIENCE_KEYS = ("binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref")

@@ -261,18 +261,28 @@ rl.on('line', (line) => {
       }
       return reply({ sessionId, isStreaming: running, model: currentModel });
     case 'prompt': {
-      if (process.env.FAKE_PI_INBOUND_RECEIPTS && cmd.message.includes('<loochat-lark-signals>')) {
+      if (process.env.FAKE_PI_INBOUND_RECEIPTS && (cmd.message.includes('<loopx-context kind="lark-signals">') || cmd.message.includes('<loochat-lark-signals>'))) {
         const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
         appendFileSync(process.env.FAKE_PI_INBOUND_RECEIPTS, JSON.stringify({ method: 'prompt', lines }) + '\n');
       }
+      if (process.env.FAKE_LARK_WORKER_WIRE) {
+        const matter = cmd.message.match(/以下是你在跟的事项（([^）]+)）的订阅来源新消息/);
+        const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":') || line.startsWith('{"delivered":'));
+        const entry = { worker: basename(process.cwd()), matter: matter?.[1] ?? null, lines };
+        appendFileSync(process.env.FAKE_LARK_WORKER_WIRE, JSON.stringify(entry) + '\n');
+        if (matter && process.env.FAKE_LARK_HOLD_SOURCE && lines.some(line => JSON.parse(line).source?.ref === process.env.FAKE_LARK_HOLD_SOURCE)) {
+          running = true;
+          return reply({});
+        }
+      }
       if (running) return reply(null, false, 'already streaming');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
-      if (cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);
+      if (cmd.message.includes('[LoopX interrupted-turn context]\n') || cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);
       // Strip fork context envelopes before matching fixture triggers (e.g. "slow", "fail"),
       // while preserving cmd.message for echo assertions in tests.
       const askBody = cmd.message
-        .replace(/<loochat-fork-anchor>[\s\S]*?<\/loochat-fork-anchor>/g, '')
-        .replace(/<loochat-forks>[\s\S]*?<\/loochat-forks>/g, '');
+        .replace(/<loopx-context kind="(?:fork-anchor|forks)">[\s\S]*?<\/loopx-context>/g, '')
+        .replace(/<loochat-(?:fork-anchor|forks)>[\s\S]*?<\/loochat-(?:fork-anchor|forks)>/g, '');
       if (cmd.message.startsWith('auto-compact')) {
         reply({ disposition: 'started' });
         const prefix = cmd.message.includes('legacy') ? 'auto_' : '';
@@ -286,7 +296,7 @@ rl.on('line', (line) => {
         return;
       }
       // A file gate lets team tests keep a reviewer working across pause/continue without timing races.
-      if (cmd.message.split('<loochat-team>')[0].trim().endsWith('TEAM_REVIEW_WAIT')) {
+      if (cmd.message.split(/<loopx-context kind="team">|<loochat-team>/)[0].trim().endsWith('TEAM_REVIEW_WAIT')) {
         reply({ disposition: 'started' });
         out({ type: 'agent_start' });
         running = true;
@@ -533,7 +543,7 @@ rl.on('line', (line) => {
             out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() - 200 } });
             out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'hi ' } });
             const marker = process.env.FAKE_PI_LABEL ? `[${process.env.FAKE_PI_LABEL}] ` : '';
-            out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: marker + 'there ' + (process.env.FAKE_PI_VISIBLE_ECHO === '1' ? cmd.message.split(/\n\n<loochat-/)[0] : cmd.message) } });
+            out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: marker + 'there ' + (process.env.FAKE_PI_VISIBLE_ECHO === '1' ? cmd.message.split(/\n\n<(?:loopx-context|loochat-)/)[0] : cmd.message) } });
             if (/\bfail\b/.test(askBody)) {
               out({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'provider exploded' } });
               running = false;
@@ -555,7 +565,7 @@ rl.on('line', (line) => {
       if (process.env.FAKE_TELEMETRY) out({ type: 'message_start', message: { role: 'assistant', timestamp: Date.now() - 250 } });
       out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'hi ' } });
       const marker = process.env.FAKE_PI_LABEL ? `[${process.env.FAKE_PI_LABEL}] ` : '';
-      out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: marker + 'there ' + (process.env.FAKE_PI_VISIBLE_ECHO === '1' ? cmd.message.split(/\n\n<loochat-/)[0] : cmd.message) } });
+      out({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: marker + 'there ' + (process.env.FAKE_PI_VISIBLE_ECHO === '1' ? cmd.message.split(/\n\n<(?:loopx-context|loochat-)/)[0] : cmd.message) } });
       // Whole word only: protocol envelopes (the Router's INTRO names push.failure) must not
       // turn an unrelated reply into a failure, while fail markers anywhere (work fail,
       // router-fixture-fail in a signal ref) still do.
