@@ -118,6 +118,7 @@ import { useLoopxStatus } from './loopx/use-status';
 import { failureLabel, needsYouGoalIds, resolveStewardMonitorGoal, sortGoalTree } from './loopx/status';
 import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
+import { GoalDetails } from './components/GoalDetails';
 import { LoopxGoalGroup } from './components/LoopxGoalGroup';
 import { ControllerConversation, ControllerTurnNotice, resolveMainConversationGoalId, suppressOrdinaryActionSheet, useControllerTurn } from './loopx/controller-turn';
 import { drivenByApp } from './loopx/session';
@@ -439,7 +440,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [token, authKindRead.error, onToken]);
   // A browser alert for each Goal that newly waits on the person. The first read is only the baseline.
   const alertSeen = useRef<Set<string> | null>(null);
-  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null, clearRequest?: boolean) => void>(() => undefined);
+  const openGoalRef = useRef<(goalId: string | null, section?: GoalSection | null, reportId?: string | null) => void>(() => undefined);
   useEffect(() => {
     if (!loopxStatus) return;
     const { now, fresh } = newlyWaiting(alertSeen.current, loopxStatus.attention);
@@ -1038,7 +1039,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [api, selectedId, threads]);
   useEffect(() => { setAgentsOpen(false); setDraftCollaboration(false); setCollaborationDirectories([]); }, [selectedId, hostId]);
   const onSettings = view === 'settings';
-  const onSteward = view === 'steward' && !selectedId;
+  // The managed conversation directory is scoped by Core Goal and employee. A host thread
+  // can share that Goal while retaining an entirely different transcript.
+  const readerGoalId = view === 'steward' && !selectedId && token && !api.demo && !hostId
+    && goalRequest?.section === 'conversations' ? goalRequest.goalId : null;
+  const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
+  const onSteward = view === 'steward' && !selectedId && !readerGoalId;
   const onSchedules = view === 'schedules' && !selectedId;
   const onActivity = view === 'activity' && !selectedId;
   const onAgents = view === 'agents' && !selectedId;
@@ -1053,7 +1059,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const extOpen = onExt && extensions && extTarget ? resolveExtensionRoute(extTarget, extensions) : null;
   const extName = extOpen ? extensions?.find((e) => e.manifest.id === extOpen.extensionId)?.manifest.name[locale()] ?? extOpen.extensionId : '';
   /** The name of the page the main area shows instead of a thread, for the top bar; null on a thread. */
-  const viewTitle = onSettings ? t('sidebar.settings') : onSteward ? t('loopx.steward') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onSchedules
+  const viewTitle = readerGoalId ? readerGoal?.title || readerGoalId : onSettings ? t('sidebar.settings') : onSteward ? t('loopx.steward') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onSchedules
       ? t('sidebar.schedules')
       : onActivity
         ? t('activity.title')
@@ -1123,12 +1129,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const extWant = onExt ? (extOpen ? extensionHash(extOpen) : extTarget ?? '') : '';
   useEffect(() => {
     if (threadLink) return;
-    const want = onSettings ? `#/settings${settingsPath ? `/${settingsPath}` : ''}` : onSteward ? stewardWant : onObservability ? OBSERVABILITY_HASH : onMachines ? `${MACHINES_HASH}${machinePath ? `/${machinePath}` : ''}` : onAgents ? AGENTS_HASH : onTeams ? TEAMS_HASH : onSchedules ? `${SCHEDULES_HASH}${schedulePath ? `/${schedulePath}` : ''}` : onActivity ? ACTIVITY_HASH : onSkills ? SKILLS_HASH : onMcp ? MCP_HASH : onExtensions ? EXTENSIONS_HASH : extWant;
+    const want = onSettings ? `#/settings${settingsPath ? `/${settingsPath}` : ''}` : onSteward || readerGoalId ? stewardWant : onObservability ? OBSERVABILITY_HASH : onMachines ? `${MACHINES_HASH}${machinePath ? `/${machinePath}` : ''}` : onAgents ? AGENTS_HASH : onTeams ? TEAMS_HASH : onSchedules ? `${SCHEDULES_HASH}${schedulePath ? `/${schedulePath}` : ''}` : onActivity ? ACTIVITY_HASH : onSkills ? SKILLS_HASH : onMcp ? MCP_HASH : onExtensions ? EXTENSIONS_HASH : extWant;
     if (window.location.hash !== want) {
       window.history.replaceState(window.history.state, '', want || window.location.pathname + window.location.search);
     }
     appHref.current = window.location.pathname + window.location.search + window.location.hash;
-  }, [stewardWant, goalRequest, goalDetailFocus, api, boardEntry, schedulePath, machinePath, onSettings, settingsPath, onSteward, onObservability, onMachines, onAgents, onTeams, onActivity, onSkills, onSchedules, onMcp, onExtensions, extWant, threadLink]);
+  }, [stewardWant, readerGoalId, goalRequest, goalDetailFocus, api, boardEntry, schedulePath, machinePath, onSettings, settingsPath, onSteward, onObservability, onMachines, onAgents, onTeams, onActivity, onSkills, onSchedules, onMcp, onExtensions, extWant, threadLink]);
 
   // Whether the directory a new thread would start in is a git repository. Asked once per directory picked.
   useEffect(() => {
@@ -2634,10 +2640,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     setBoardEntry(value => value + 1);
     setThreadLink(null); setSelectedId(null); setView('ext'); setDrawer(false);
   });
-  const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null, clearRequest = false) => {
+  const openGoal = (goalId: string | null, section: GoalSection | null = null, reportId: string | null = null) => {
     const target = goalDestination(goalId, threads);
     navigate(() => {
-      if (clearRequest) setGoalRequest(null);
+      if (goalId && section === 'conversations' && token && !api.demo && !hostId) {
+        setGoalRequest({ goalId, section });
+        setGoalDetailFocus(null); setThreadLink(null); setSelectedId(null);
+        setView('steward'); setDrawer(false);
+        return;
+      }
+      setGoalRequest(null);
       setThreadLink(null);
       if (target.threadId) {
         openThread(threads.find(thread => thread.id === target.threadId)!);
@@ -2655,7 +2667,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // Bookmarks only select a reader; they never create a conversation or start Goal work.
   useEffect(() => {
     if (!goalRequest || !onSteward || !observedAt && !api.demo) return;
-    openGoalRef.current(goalRequest.goalId, goalRequest.section, goalRequest.reportId ?? null, true);
+    openGoalRef.current(goalRequest.goalId, goalRequest.section, goalRequest.reportId ?? null);
   }, [goalRequest, onSteward, observedAt, api.demo, threads]);
   const [exploreOpen, setExploreOpen] = useState(false);
   const [setupNeeded, setSetupNeeded] = useState<boolean | null>(null);
@@ -3772,6 +3784,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             pending: !loopxStatus && !loopxRead.failure,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
+            selectedGoalId: readerGoalId,
             open: goalId => openGoal(goalId, 'conversations'),
           } : undefined}
           members={teamMembers}
@@ -4185,6 +4198,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               onOpenThread={(id) => pick(id)}
               onError={handleError}
             />
+          </div>
+        ) : readerGoalId ? (
+          <div key={readerGoalId} className="scroller">
+            <article className="managed-goal-page">
+              {loopxRead.failure ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
+                : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
+                : <GoalDetails token={token} goalId={readerGoalId} goal={readerGoal} threads={threads}
+                    section="conversations" directReader onChanged={goalsChanged}
+                    onBrowseFiles={id => { setFilesThreadId(id); setFiles({ path: null, seq: ++filesSeq.current }); }} />}
+            </article>
           </div>
         ) : onSteward ? (
           <div key="steward" className="scroller">

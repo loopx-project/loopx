@@ -78,6 +78,7 @@ interface Props {
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
   coreDirectory?: {
+    selectedGoalId?: string | null;
     goals: readonly Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents'>[];
     pending: boolean;
     failure: string | null;
@@ -323,6 +324,10 @@ export function Sidebar({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
+  useEffect(() => {
+    if (coreDirectory?.selectedGoalId) chooseKindFilter('main');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coreDirectory?.selectedGoalId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current) {
       chooseKindFilter('main');
@@ -1353,11 +1358,11 @@ export function Sidebar({
             )}
           </div>
         )}
-        {coreGoals.length > 0 && <nav aria-label={t('loopx.original.title')} className="thread-groups">
-          {kindFilteredRows.length > 0 && <div className="group-label">{t('loopx.original.title')}</div>}
+        {coreGoals.length > 0 && <nav aria-label={t('loopx.goalsGroup')} className="thread-groups">
+          <div className="group-label">{t('loopx.goalsGroup')}</div>
           {coreGoals.map(goal => <button type="button" className="goal-files-row sidebar-core-goal" key={goal.goalId}
-            data-core-goal={goal.goalId} onClick={() => directory?.open(goal.goalId)}>
-            <strong>{goal.title || goal.goalId}</strong><small>{goal.registeredAgents?.join(', ')}</small>
+            data-core-goal={goal.goalId} aria-current={directory?.selectedGoalId === goal.goalId ? 'page' : undefined} onClick={() => directory?.open(goal.goalId)}>
+            <strong>{goal.title || goal.goalId}</strong>{goal.title && goal.title !== goal.goalId && <small>{goal.goalId}</small>}
           </button>)}
         </nav>}
         {directory?.pending && <p className="group-empty top" role="status">{t('sidebar.loading')}</p>}

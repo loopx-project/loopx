@@ -14,9 +14,10 @@ import type { GoalBinding } from '../loopx/launch';
 
 type View = { kind: 'loading' | 'error' } | { kind: 'list'; rows: OriginalConversation[] } | { kind: 'history'; messages: ManagerMessage[] };
 
-function AgentConversations({ goalId, agentId, token, binding }: { binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
+function AgentConversations({ goalId, agentId, token, binding, directReader }: { directReader?: boolean; binding?: GoalBinding | null; goalId: string; agentId: string; token?: string }) {
   const [selected, select] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
+  const [showList, setShowList] = useState(false);
   const [attempt, retry] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
@@ -33,7 +34,10 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
           }
         } else {
           const rows = await originalConversations(goalId, agentId, token, controller.signal);
-          if (!controller.signal.aborted) setView({ kind: 'list', rows });
+          if (!controller.signal.aborted) {
+            if (directReader && !showList && rows.length === 1) select(rows[0]);
+            else setView({ kind: 'list', rows });
+          }
         }
       } catch {
         lastUpdate = null;
@@ -48,10 +52,11 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
     }
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [goalId, agentId, selected, token, attempt]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList]);
 
   function choose(row: OriginalConversation | null) {
     setView({ kind: 'loading' });
+    setShowList(!row);
     select(row);
   }
 
@@ -67,7 +72,7 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
         <strong>{row.updatedAt && Number.isFinite(Date.parse(row.updatedAt)) ? formatDateTime(row.updatedAt) : row.agentId}</strong>
         <small>{row.sessionId}</small>
       </button></li>)}</ul> : <p className="goal-empty">{t('loopx.original.empty')}</p>)}
-    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{view.messages.map(message =>
+    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader ? [...view.messages].reverse() : view.messages).map(message =>
       <li key={message.id}><strong>{message.role === 'user' ? t('markdown.you') : agentId}</strong><p>{message.text}</p></li>)}</ol>
       : <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
@@ -81,14 +86,15 @@ function AgentConversations({ goalId, agentId, token, binding }: { binding?: Goa
   </div>;
 }
 
-export function OriginalConversations({ goalId, agents, token, binding }: { binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
+export function OriginalConversations({ goalId, agents, token, binding, directReader }: { directReader?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string }) {
   const [chosen, choose] = useState<string | null>(null);
   if (!agents) return <p role="alert" className="goal-failure">{t('loopx.goal.stateUnavailable')}</p>;
   if (!agents.length) return <p className="goal-empty">{t('loopx.original.noAgents')}</p>;
   const agent = agents.length === 1 ? agents[0]! : chosen && agents.includes(chosen) ? chosen : null;
   return <>
+    {directReader && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
     {agents.length > 1 && <div role="group" aria-label={t('loopx.original.choose')}>{agents.map(id =>
       <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => choose(id)}>{id}</button>)}</div>}
-    {agent && <AgentConversations key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
+    {agent && <AgentConversations directReader={directReader} key={JSON.stringify([agent, token])} binding={binding} goalId={goalId} agentId={agent} token={token} />}
   </>;
 }

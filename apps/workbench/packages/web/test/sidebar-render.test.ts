@@ -712,10 +712,16 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     };
     await act(async () => { renderer.update(createElement(Sidebar, { ...baseProps, selectedId: null, threads: [], coreDirectory })); });
     const employee = renderer.root.findByProps({ 'data-core-goal': 'g-managed' });
-    assert.equal(employee.findByType('small').children.join(''), 'release-reviewer');
+    assert.equal(employee.findByType('small').children.join(''), 'g-managed');
     assert.equal(renderer.root.findAllByProps({ className: 'group-empty top' }).length, 0);
     await act(async () => { employee.props.onClick(); });
     assert.deepEqual(opened, ['g-managed']);
+    await act(async () => { renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick(); });
+    await act(async () => { renderer.update(createElement(Sidebar, {
+      ...baseProps, selectedId: null, threads: [], coreDirectory: { ...coreDirectory, selectedGoalId: 'g-managed' },
+    })); });
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-seg-loop' }).props['aria-pressed'], true);
+    assert.equal(renderer.root.findByProps({ 'data-core-goal': 'g-managed' }).props['aria-current'], 'page');
     const bound = { ...loopThread, loopxInfo: { ...loopThread.loopxInfo!, goalId: 'g-managed' } };
     const external: ExternalSession[] = [{ agent: 'codex', sessionId: 'prior-run', title: 'Prior chat',
       cwd: '/workspace/project', updatedAt: null, loopx: { goalId: 'g-managed', goalTitle: 'Release checks', basis: 'core', source: 'binding' } }];
