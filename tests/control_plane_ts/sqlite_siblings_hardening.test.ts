@@ -21,7 +21,7 @@ import test from "node:test";
 
 import {
   peerMessage,
-  peerMessageNames,
+  peerRequestCandidates,
   updatePeerReceiver,
   withPeerMailbox,
 } from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
@@ -204,7 +204,9 @@ function createPeerMailboxFixture(root: string, options: { wal?: boolean; mode?:
   return dbPath;
 }
 
-function assertAllHandlesHardenedAndClosed(handles: readonly ObservedHandle[], label: string): void {
+function assertAllHandlesHardenedAndClosed(
+  handles: readonly ObservedHandle[], label: string, busyTimeout = SQLITE_HARDENED_BUSY_TIMEOUT_MS,
+): void {
   assert.ok(handles.length > 0, `${label}: expected at least one observed DatabaseSync handle`);
   for (const [index, handle] of handles.entries()) {
     assert.equal(
@@ -219,7 +221,7 @@ function assertAllHandlesHardenedAndClosed(handles: readonly ObservedHandle[], l
     );
     assert.equal(handle.closed, true, `${label}[${index}] (${handle.location}) leaked an unclosed handle`);
     assert.ok(handle.pragmas !== null, `${label}[${index}] (${handle.location}) must configure PRAGMAs before close`);
-    assert.equal(handle.pragmas.busyTimeout, SQLITE_HARDENED_BUSY_TIMEOUT_MS, `${label}[${index}] busy_timeout`);
+    assert.equal(handle.pragmas.busyTimeout, busyTimeout, `${label}[${index}] busy_timeout`);
     assert.equal(handle.pragmas.tempStore, 2, `${label}[${index}] temp_store must be MEMORY (2)`);
     assert.equal(handle.pragmas.foreignKeys, 1, `${label}[${index}] foreign_keys must be ON (1)`);
     if (handle.readOnly) {
@@ -310,7 +312,7 @@ test("all 4 sibling SQLite modules enforce allowExtension: false, hardened PRAGM
   // 4. inbox_sqlite_reader.ts (RO + RW)
   const beforeInbox = observed.length;
   await withPeerMailbox(mailboxRoot, false, async () => {
-    assert.deepEqual(peerMessageNames(join(mailboxRoot, "entries", "receiver-a")), ["req-001.json"]);
+    assert.deepEqual([...peerRequestCandidates(join(mailboxRoot, "entries", "receiver-a"), "", [], "inbox")], ["req-001"]);
     assert.throws(
       () => updatePeerReceiver(join(mailboxRoot, "entries", "receiver-a", "req-001.json"), { seen: true }),
       /readonly|read-only/i,
@@ -324,7 +326,8 @@ test("all 4 sibling SQLite modules enforce allowExtension: false, hardened PRAGM
   const inboxHandles = observed.slice(beforeInbox);
   assert.equal(inboxHandles.filter((h) => h.readOnly).length, 1, "inbox reader opens 1 RO handle");
   assert.equal(inboxHandles.filter((h) => !h.readOnly).length, 1, "inbox reader opens 1 RW handle");
-  assertAllHandlesHardenedAndClosed(inboxHandles, "inbox_sqlite_reader");
+  // Retrying outside the shared Effect loop preserves other mailbox work.
+  assertAllHandlesHardenedAndClosed(inboxHandles, "inbox_sqlite_reader", 0);
 
   // 5. Error paths must also close every handle (no leaks).
   const beforeErr = observed.length;
@@ -594,14 +597,14 @@ test("POSIX inbox reader hardening preserves mode on RO, tightens loose/special 
   const roRoot = join(dir, "ro-mailbox");
   const roDb = createPeerMailboxFixture(roRoot, { mode: 0o644 });
   await withPeerMailbox(roRoot, false, async () => {
-    assert.deepEqual(peerMessageNames(join(roRoot, "entries", "receiver-a")), ["req-001.json"]);
+    assert.deepEqual([...peerRequestCandidates(join(roRoot, "entries", "receiver-a"), "", [], "inbox")], ["req-001"]);
   });
   assert.equal(statSync(roDb).mode & 0o7777, 0o644, "read-only inbox reader must not mutate 0644 mode");
 
   chmodSync(roDb, 0o400);
   try {
     await withPeerMailbox(roRoot, false, async () => {
-      assert.deepEqual(peerMessageNames(join(roRoot, "entries", "receiver-a")), ["req-001.json"]);
+      assert.deepEqual([...peerRequestCandidates(join(roRoot, "entries", "receiver-a"), "", [], "inbox")], ["req-001"]);
     });
     assert.equal(statSync(roDb).mode & 0o7777, 0o400);
 
