@@ -297,6 +297,7 @@ def todo_stride_meta_goal_index(
 def read_todo_stride_meta_goal(
     *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
     goal_ref: Mapping[str, Any] | None = None, include_evidence: bool | Literal["latest_verification"] = False,
+    yardstick_sources: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     index_path = todo_stride_meta_goal_index(runtime_root=runtime_root, goal_id=goal_id,
         todo_id=todo_id, agent_id=agent_id, goal_ref=goal_ref)
@@ -309,6 +310,7 @@ def read_todo_stride_meta_goal(
         goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, goal_ref=goal_ref,
         runs=load_index_snapshot(index_path, include_artifact_status=False).records,
         history_newest_first=False, runtime_root=runtime_root, include_evidence=include_evidence,
+        **({"yardstick_sources": yardstick_sources} if yardstick_sources else {}),
     )
     return cast(dict[str, Any] | None, projection["current"])
 

@@ -192,7 +192,9 @@ def _read_managed_marker(
     return payload
 
 
-def _assert_project_boundary(project_root: Path, target: Path) -> None:
+def _assert_project_boundary(
+    project_root: Path, target: Path, *, allow_shared: bool = False,
+) -> None:
     skills_root = target.parent
     existing_ancestor = skills_root
     while (
@@ -209,6 +211,11 @@ def _assert_project_boundary(project_root: Path, target: Path) -> None:
                 f"project skill root escapes the project boundary: {skills_root}"
             ) from exc
     if target.is_symlink():
+        if allow_shared:
+            from .worktrees import is_shared_skill_link
+
+            if is_shared_skill_link(project_root, target):
+                return
         raise ValueError(f"project skill target cannot be a symlink: {target}")
 
 
@@ -220,7 +227,7 @@ def _inspect_surface(
     surface: str,
 ) -> dict[str, Any]:
     target = project_skill_target(project_root, skill_id, surface)
-    _assert_project_boundary(project_root, target)
+    _assert_project_boundary(project_root, target, allow_shared=True)
     status = "missing"
     managed = False
     installed_digest: str | None = None
@@ -327,6 +334,32 @@ def install_project_skill(
         raise ValueError(
             "project is not connected: expected .loopx/registry.json before skill install"
         )
+    return _install_copies(status, execute=execute)
+
+
+def _stage_managed_copy(
+    source: Path, staged: Path, *, skill_id: str, surface: str, source_digest: str
+) -> None:
+    shutil.copytree(source, staged)
+    marker = {
+        "schema_version": PROJECT_SKILL_MARKER_SCHEMA_VERSION,
+        "skill_id": skill_id,
+        "surface": surface,
+        "delivery": "project_managed_copy",
+        "loopx_version": __version__,
+        "source_digest": source_digest,
+    }
+    (staged / PROJECT_SKILL_MANAGED_MARKER).write_text(
+        json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    if project_skill_digest(staged) != source_digest:
+        raise ValueError("staged project skill digest does not match its source")
+
+
+def _install_copies(status: dict[str, Any], *, execute: bool) -> dict[str, Any]:
+    """Materialize inspected copies; callers own connection and writer scope."""
+    if any(Path(item["target"]).is_symlink() for item in status["surfaces"]):
+        raise ValueError("shared skills must be managed with --all-worktrees")
     blocked = [
         item
         for item in status["surfaces"]
@@ -367,22 +400,14 @@ def install_project_skill(
                 )
             )
             staged_target = stage_parent / str(status["skill_id"])
-            shutil.copytree(source, staged_target)
-            marker = {
-                "schema_version": PROJECT_SKILL_MARKER_SCHEMA_VERSION,
-                "skill_id": status["skill_id"],
-                "surface": item["surface"],
-                "delivery": "project_managed_copy",
-                "loopx_version": __version__,
-                "source_digest": status["source_digest"],
-            }
-            (staged_target / PROJECT_SKILL_MANAGED_MARKER).write_text(
-                json.dumps(marker, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-            if project_skill_digest(staged_target) != status["source_digest"]:
-                raise ValueError("staged project skill digest does not match its source")
             staged.append((item, stage_parent, staged_target))
+            _stage_managed_copy(
+                source,
+                staged_target,
+                skill_id=status["skill_id"],
+                surface=item["surface"],
+                source_digest=status["source_digest"],
+            )
 
         for item, _, staged_target in staged:
             target = Path(str(item["target"]))
@@ -456,6 +481,12 @@ def uninstall_project_skill(
         surfaces=surfaces,
         source_root=source_root,
     )
+    return _uninstall_copies(status, execute=execute)
+
+
+def _uninstall_copies(status: dict[str, Any], *, execute: bool) -> dict[str, Any]:
+    if any(Path(item["target"]).is_symlink() for item in status["surfaces"]):
+        raise ValueError("shared skills must be managed with --all-worktrees")
     blocked = [
         item
         for item in status["surfaces"]

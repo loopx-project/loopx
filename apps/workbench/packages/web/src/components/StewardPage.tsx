@@ -12,6 +12,8 @@ export function StewardPage({
   ledgerCapture = true,
   onPeekSession,
   waitingGoals,
+  stewardGoalId,
+  stewardMonitorCount,
   onOpenGoal,
   onOpenThread,
   onOpenGoalsOverview,
@@ -24,6 +26,8 @@ export function StewardPage({
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
+  stewardGoalId?: string | null;
+  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenGoalsOverview?: () => void;
@@ -38,6 +42,8 @@ export function StewardPage({
       ledgerCapture={ledgerCapture}
       onPeekSession={onPeekSession}
       waitingGoals={waitingGoals}
+      stewardGoalId={stewardGoalId}
+      stewardMonitorCount={stewardMonitorCount}
       onOpenGoal={onOpenGoal}
       onOpenThread={onOpenThread}
       onOpenGoalsOverview={onOpenGoalsOverview}

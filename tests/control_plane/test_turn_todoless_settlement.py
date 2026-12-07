@@ -191,12 +191,17 @@ def test_bound_todoless_planning_executes_and_settles_once(tmp_path, monkeypatch
     detail = request["detail_ref"]
     reader = assert_host_capture_readback(detail, journal["plan"]["detail_ref"])
     if reader is not None:
-        pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
-        result_page = subprocess.run([*reader, "--select", pointer], capture_output=True, check=True, timeout=15)
+        hash_pointer = "/contract_binding/content_hash"
+        identity_pointer = "/interaction_contract/cli_channel/settlement_plan/identity"
+        result_page = subprocess.run([*reader, "--select", hash_pointer, "--select", identity_pointer],
+                                     capture_output=True, check=True, timeout=15)
         assert len(result_page.stdout) <= 12_000
         page = json.loads(result_page.stdout)
         assert page["eof"] and page["sha256"] == detail["captured_decision"]["sha256"]
-        assert json.loads(page["content"])["selections"] == [{"pointer": pointer, "value": identity}]
+        assert json.loads(page["content"])["selections"] == [
+            {"pointer": hash_pointer, "value": request["source_decision_hash"]},
+            {"pointer": identity_pointer, "value": identity},
+        ]
     # Recover the original signed source from the compatible full reader,
     # without re-entering quota or requiring the model to carry a second copy.
     full_reader = (

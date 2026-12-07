@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {AuthorityStoreProtocolError} from "./authority_store_codec.ts";
 
 const require = createRequire(import.meta.url);
@@ -106,18 +107,49 @@ function servingManagedRuntime(): boolean {
     process.env.LOOPX_EFFECT_RUNTIME_TRANSPORT !== "stdio";
 }
 
+function sqliteQualificationError(
+  message: string,
+  managed: boolean,
+  publicSummary = "SQLite authority is unavailable.",
+): AuthorityStoreProtocolError {
+  const runtimeRequirement = "Use Node 24.21.0 or newer with a qualified embedded SQLite driver.";
+  const action = managed
+    ? "Then run loopx doctor --restart-runtime to replace the current managed runtime."
+    : "Rerun this command with the qualified runtime on PATH.";
+  return new AuthorityStoreProtocolError(message, {
+    cause: new EffectRuntimeRequestError(
+      `${publicSummary} ${runtimeRequirement} ${action}`,
+      "sqlite_runtime_unqualified",
+    ),
+  });
+}
+
+function unqualifiedVersionSummary(identity: SqliteRuntimeIdentity): string {
+  const nodeOk = /^v\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(identity.node_version);
+  const sqliteOk = typeof identity.sqlite_version === "string" &&
+    /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(identity.sqlite_version);
+  return nodeOk && sqliteOk
+    ? `SQLite authority runtime is not qualified (Node ${identity.node_version}, SQLite ${identity.sqlite_version}).`
+    : "SQLite authority runtime is not qualified.";
+}
+
 /** Probe only an in-memory database before any authority path is created. */
 export function sqliteAuthorityRuntime(): {driver: typeof import("node:sqlite"); info: SqliteRuntimeInfo} {
   if (cached) return cached;
   const {identity, driver} = probeSqliteRuntime();
-  const repairGuidance = servingManagedRuntime()
+  const managed = servingManagedRuntime();
+  const repairGuidance = managed
     ? `This managed Effect runtime (pid ${process.pid}, Node ${identity.node_version}) is the one serving this goal; it keeps its Node until it exits. Install the qualified Node on PATH, then run \`loopx doctor --restart-runtime\` (or wait for its idle shutdown) so the next request starts a new runtime.`
     : "Rerun this command on a PATH whose Node is the qualified runtime.";
   if (!identity.sqlite_available || !driver) {
-    throw new AuthorityStoreProtocolError(`SQLite authority requires a runtime with node:sqlite (${identity.unavailable_reason}); use Node 24.21.0 or newer with a qualified embedded SQLite driver. ${repairGuidance}`);
+    throw sqliteQualificationError(`SQLite authority requires a runtime with node:sqlite (${identity.unavailable_reason}); use Node 24.21.0 or newer with a qualified embedded SQLite driver. ${repairGuidance}`, managed);
   }
   if (identity.sqlite_authority_qualified !== true) {
-    throw new AuthorityStoreProtocolError(`SQLite authority runtime is not qualified (SQLite ${identity.sqlite_version}, synchronous statement finalization=${identity.synchronous_statement_finalization}); require the WAL-reset fix in SQLite 3.51.3+, 3.50.7+ or 3.44.6+ and finalized statements on close. Use Node 24.21.0 or newer with a qualified embedded SQLite driver. ${repairGuidance}`);
+    throw sqliteQualificationError(
+      `SQLite authority runtime is not qualified (SQLite ${identity.sqlite_version}, synchronous statement finalization=${identity.synchronous_statement_finalization}); require the WAL-reset fix in SQLite 3.51.3+, 3.50.7+ or 3.44.6+ and finalized statements on close. Use Node 24.21.0 or newer with a qualified embedded SQLite driver. ${repairGuidance}`,
+      managed,
+      unqualifiedVersionSummary(identity),
+    );
   }
   const info = {node_version: identity.node_version, sqlite_version: String(identity.sqlite_version),
     sqlite_source_id: String(identity.sqlite_source_id),
