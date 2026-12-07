@@ -16,8 +16,11 @@ from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decisi
 from loopx.control_plane.turn_driver.host_candidate import (
     complete_host_input, extract_turn_authority, extract_turn_work_identity,
 )
-from tests.control_plane.host_process_fixture import assert_host_capture_readback, assert_host_task_context
+from tests.control_plane.host_process_fixture import (
+    assert_host_capture_readback, assert_host_task_context, write_python_host_fixture,
+)
 from tests.control_plane.test_turn_host_decision_capture import (
+    _fixture_module,
     complete_host_request as complete_host_request,
 )
 
@@ -56,7 +59,7 @@ def test_complete_wire_roundtrip_has_one_source_and_original_readers(complete_ho
 
 @pytest.mark.parametrize("mode", ["optional_attachment", "optional_inline", "required_explore", "required_attachment", "custom"])
 def test_measured_host_reads_optional_explore_guidance_from_original_capture(
-    complete_host_request, tmp_path, mode,
+    complete_host_request, tmp_path, monkeypatch, mode,
 ):
     from loopx.capabilities.explore.turn_context import project_settlement_attachment
     from loopx.configure_goal import configure_goal
@@ -167,6 +170,40 @@ def test_measured_host_reads_optional_explore_guidance_from_original_capture(
     finally:
         path.chmod(original_mode)
     assert render()[1] == graph
+
+    if mode == "optional_attachment":
+        from loopx.control_plane.turn_driver.codex_cli import run_codex_cli_host
+        from loopx.hosts.oar_client import OarSessionClient
+
+        project = tmp_path / "native"
+        (project / "docs").mkdir(parents=True)
+        executable = _fixture_module()._write_fake_codex(project)
+        source = executable.read_text(encoding="utf-8").replace(
+            "turn_output_schema = params.get(\"outputSchema\")",
+            'pathlib.Path("received.txt").write_text(prompt, encoding="utf-8")',
+        )
+        write_python_host_fixture(executable, source)
+        open_session = OarSessionClient.open_session
+
+        def open_then_remove_capture(client, *args, **kwargs):
+            opened = open_session(client, *args, **kwargs)
+            path.rename(unavailable)
+            return opened
+
+        monkeypatch.setattr(OarSessionClient, "open_session", open_then_remove_capture)
+        result = run_codex_cli_host(
+            request, project=project, runtime_root=tmp_path / "native-runtime",
+            codex_bin=str(executable), timeout_seconds=25,
+        )
+        assert result["turn_key"] == request["turn_key"]
+        received = (project / "received.txt").read_text(encoding="utf-8")
+        model = json.loads(received.split("Turn request:\n", 1)[1])
+        model_context = model["task_context"]["interaction_contract"]["agent_channel"]["work_context"]
+        assert model_context["stride_meta_goal"] == measurement
+        dispatched = model_context["sources"][-1]["content"]["graph"]
+        assert dispatched["result_writeback_guidance"] == guidance
+        assert "result_writeback_guidance_cold_read_command" not in dispatched
+        assert "context_read" not in model["detail_ref"]
 
 
 def test_powershell_model_reads_the_literal_original_capture(complete_host_request, tmp_path, monkeypatch):

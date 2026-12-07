@@ -249,7 +249,8 @@ def turn_host_source_check_wire(request: Mapping[str, Any], *, operation: str) -
     return wire
 
 
-def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+def original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+    """Return a reader only while the admitted capture remains private and exact."""
     if os.name == "nt":
         return None
     capture = _wire_mapping(_wire_mapping(request.get("detail_ref")).get("captured_decision"))
@@ -292,7 +293,7 @@ def complete_turn_host_source(
             raise ValueError("A Codex write directory requires the complete admitted work source.")
         return None
     wire = turn_host_source_check_wire(request, operation=operation)
-    reader = (_original_host_context_reader(request)
+    reader = (original_host_context_reader(request)
               if include_model_context and "complete_host_request" in wire else None)
     if reader is not None:
         from ...command_invocation import current_loopx_cli_argv

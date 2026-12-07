@@ -1201,6 +1201,8 @@ def _run_codex_via_oar(
     verify_oar_binary: bool = False,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
+    from ..quota.turn_envelope import original_host_context_reader
+
     mcp_env = collaboration_mcp_turn_environment(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
@@ -1230,6 +1232,9 @@ def _run_codex_via_oar(
 
     observed_session: list[str] = []
     prepared_input: str | None = input_text
+    recheck_original_capture = (
+        input_text is not None and "work_contract" in request and isinstance(capture.get("sha256"), str)
+    )
     with capture_codex_input_source(
         project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
     ):
@@ -1274,6 +1279,10 @@ def _run_codex_via_oar(
 
         def _prepare_prompt_payload() -> dict[str, object]:
             nonlocal prepared_input
+            # The pre-rendered prompt may have deferred guidance to the original
+            # capture. Recheck under the dispatch guard after session startup.
+            if recheck_original_capture and original_host_context_reader(request) is None:
+                prepared_input = None
             if prepared_input is None:
                 source = finalize_request(request) if finalize_request is not None else request
                 prepared_input = _prepare_codex_cli_prompt(source, **write_context)
