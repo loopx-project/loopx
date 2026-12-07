@@ -30,7 +30,7 @@ def test_source_reference_contract_reaches_native_project_turn_without_expanding
     assert "why a result occurred or whether it is expected" in text
     assert "evidence-supported mechanism and what matches or departs from expectations" in text
     assert "Separate confirmed causes from hypotheses and unresolved triggers" in text
-    assert "a data table, test checklist or PR status does not replace it" in text
+    assert "Measurements support that explanation" in text
     assert "repository-relative Markdown destinations are not source URLs in chat" in text
     assert "canonical repository and the exact revision actually read" in text
     assert "private, ignored, unpublished or modified local content" in text
@@ -62,6 +62,26 @@ def test_steward_and_collaboration_preserve_the_same_receiver_source_boundaries(
     assert steward in MANAGER_AGENT_OBJECTIVE
     assert "evidence-supported mechanism and what matches or departs from expectations" in steward
     assert "Separate confirmed causes from hypotheses and unresolved triggers" in steward
-    assert "a data table, test checklist or PR status does not replace it" in collaboration
+    assert "Measurements support that explanation" in collaboration
     assert "Preparation, saving, delivery, adoption, execution and acceptance are distinct" in steward
     assert "Preserve the original author, audience and facts" in steward
+
+
+def test_project_model_discovery_uses_the_selected_workspace(ordinary, monkeypatch):  # noqa: F811
+    store, runtime, contexts, request, _, _, workspace = ordinary
+    ref = contexts.available()[0]["project_ref"]
+    calls = []
+
+    def discover(agent_id, *, work_dir):
+        calls.append((agent_id, work_dir))
+        return {"agent_id": agent_id, "supported": True}
+
+    monkeypatch.setattr(runtime, "inspect_agent_model_options", discover)
+    path = "/api/chat/agent-model-options"
+    body = {"agent_id": "grok", "project_ref": ref}
+    status, response = request(path, body)
+    assert status == 200, response
+    assert request(path, {**body, "project_ref": "unknown-project"})[0] == 400
+    assert request(path, {**body, "goal_id": "goal"})[0] == 400
+    assert calls == [("grok", workspace)]
+    assert not store.list_sessions()

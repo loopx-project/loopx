@@ -72,6 +72,14 @@ def _write_logging_python_stub(path: Path, *, label: str) -> None:
     path.chmod(0o755)
 
 
+def _link_dashboard_shell_tools(bin_dir: Path) -> None:
+    """Provide the launcher's shell utilities inside an isolated PATH."""
+    for utility in ("bash", "dirname", "sort", "uname", "uniq"):
+        executable = shutil.which(utility)
+        assert executable is not None
+        (bin_dir / utility).symlink_to(executable)
+
+
 def _copy_dashboard_launcher(scripts_dir: Path) -> None:
     source_scripts = Path(__file__).resolve().parents[1] / "scripts"
     for name in ("dashboard-dev.sh", "loopx-python.sh"):
@@ -501,35 +509,25 @@ def test_launch_dashboard_reuses_existing_matching_chat_service(
     assert opened == ["http://127.0.0.1:8767/chat/?goalId=demo-goal"]
 
 
-def test_launch_dashboard_rejects_foreign_chat_service(
+@pytest.mark.parametrize(
+    ("service", "error"),
+    [("foreign", "not LoopX Chat"), ("stale", "different installed runtime")],
+)
+def test_launch_dashboard_rejects_incompatible_chat_service(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    service: str,
+    error: str,
 ) -> None:
     from loopx.dashboard_launcher import launch_dashboard
 
     monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(tmp_path))
     monkeypatch.setattr(
         "loopx.dashboard_launcher._probe_existing_chat",
-        lambda _host, _port, **_kwargs: "foreign",
+        lambda _host, _port, **_kwargs: service,
     )
 
-    with pytest.raises(RuntimeError, match="not LoopX Chat"):
-        launch_dashboard(open_browser=False)
-
-
-def test_launch_dashboard_rejects_stale_chat_service(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from loopx.dashboard_launcher import launch_dashboard
-
-    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(tmp_path))
-    monkeypatch.setattr(
-        "loopx.dashboard_launcher._probe_existing_chat",
-        lambda _host, _port, **_kwargs: "stale",
-    )
-
-    with pytest.raises(RuntimeError, match="different installed runtime"):
+    with pytest.raises(RuntimeError, match=error):
         launch_dashboard(open_browser=False)
 
 
@@ -869,6 +867,7 @@ def test_dashboard_launcher_ignores_stale_recorded_python(
     release_root, dashboard_script, fake_bin = _prepare_dashboard_runtime_fixture(
         tmp_path
     )
+    _link_dashboard_shell_tools(fake_bin)
     discovered_python = fake_bin / "python3.13"
 
     command_log = tmp_path / "commands.log"
@@ -880,7 +879,7 @@ def test_dashboard_launcher_ignores_stale_recorded_python(
 
     env = {
         **os.environ,
-        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "PATH": str(fake_bin),
         "LOOPX_COMMAND_LOG": str(command_log),
     }
     env.pop("LOOPX_PYTHON", None)
@@ -917,11 +916,7 @@ def test_dashboard_launcher_discovers_agent_bins_outside_restricted_path(
     fake_bin.mkdir()
     npm_global.mkdir(parents=True)
     nvm_bin.mkdir(parents=True)
-    # Keep shell utilities available without admitting host-installed agents.
-    for utility in ("bash", "dirname", "sort", "uniq"):
-        executable = shutil.which(utility)
-        assert executable is not None
-        (fake_bin / utility).symlink_to(executable)
+    _link_dashboard_shell_tools(fake_bin)
     _copy_dashboard_launcher(scripts_dir)
     (dashboard_dir / "node_modules" / ".bin").mkdir(parents=True)
     (dashboard_dir / "node_modules" / ".bin" / "vite").touch()

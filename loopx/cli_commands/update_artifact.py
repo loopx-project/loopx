@@ -28,9 +28,13 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..control_plane.content_digest import BARE_SHA256_PATTERN as HASH
-from ..capabilities.issue_fix.repository_snapshot import _REPO_PATTERN as REPOSITORY_PATTERN
+from ..capabilities.issue_fix.github_public import _REPO_PATTERN as REPOSITORY_PATTERN
 
 RUNTIME_ARTIFACT_SCHEMA_VERSION = "loopx_runtime_artifact_v1"
+QUALIFIED_DEFAULT_CONTRACT_FIELD = "qualified_default_contract"
+PUBLIC_DEFAULT_CONTRACT = json.loads(
+    Path(__file__).with_name("public_default_contract.json").read_text(encoding="utf-8")
+)
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_MANIFEST = 256 * 1024
 MAX_ARCHIVE = 256 * 1024 * 1024
@@ -43,8 +47,8 @@ def standalone_source() -> str:
     for statement, owner_path, symbol, alias in (
         ("from ..control_plane.content_digest import BARE_SHA256_PATTERN as HASH",
          "control_plane/content_digest.py", "BARE_SHA256_PATTERN", "HASH"),
-        ("from ..capabilities.issue_fix.repository_snapshot import _REPO_PATTERN as REPOSITORY_PATTERN",
-         "capabilities/issue_fix/repository_snapshot.py", "_REPO_PATTERN", "REPOSITORY_PATTERN"),
+        ("from ..capabilities.issue_fix.github_public import _REPO_PATTERN as REPOSITORY_PATTERN",
+         "capabilities/issue_fix/github_public.py", "_REPO_PATTERN", "REPOSITORY_PATTERN"),
     ):
         owner = (Path(__file__).resolve().parents[1] / owner_path).read_text(encoding="utf-8")
         assignments = [node for node in ast.parse(owner).body if isinstance(node, ast.Assign)
@@ -59,7 +63,15 @@ def standalone_source() -> str:
         if source.count(old) != 1:
             raise ValueError("Bootstrap grammar binding no longer matches its source import")
         source = source.replace(old, "\n" + binding + "\n", 1)
-    return source
+    # The public installer is one file, so embed the policy that the Python
+    # publishers and the native updater read from the distribution contract.
+    binding_start = source.index("\nPUBLIC_DEFAULT_CONTRACT = ")
+    binding_end = source.index("\nSHA = ", binding_start)
+    return (
+        source[:binding_start]
+        + f"\nPUBLIC_DEFAULT_CONTRACT = {PUBLIC_DEFAULT_CONTRACT!r}"
+        + source[binding_end:]
+    )
 
 
 def safe_url(url: str) -> str:
@@ -96,6 +108,16 @@ def read_json(url: str) -> dict[str, Any]:
     return result
 
 
+def validate_default_contract(value: object) -> dict[str, Any]:
+    """Require the current engineering default on newly published artifacts."""
+    if not isinstance(value, dict) or value != PUBLIC_DEFAULT_CONTRACT:
+        raise ValueError(
+            "Runtime default contract is unqualified for public adoption; "
+            "the observed default must match the complete Turn distribution contract"
+        )
+    return dict(value)
+
+
 def validate_manifest(value: dict[str, Any], *, revision: str | None = None) -> dict[str, Any]:
     if value.get("schema_version") != RUNTIME_ARTIFACT_SCHEMA_VERSION:
         raise ValueError("Unsupported runtime artifact metadata")
@@ -114,7 +136,50 @@ def validate_manifest(value: dict[str, Any], *, revision: str | None = None) -> 
         raise ValueError("Runtime artifact has no bounded download sources")
     for url in urls:
         safe_url(url)
-    return dict(value)
+    manifest = dict(value)
+    if QUALIFIED_DEFAULT_CONTRACT_FIELD in manifest:
+        if "default_contract" in manifest:
+            raise ValueError("Runtime artifact declares two default contracts")
+        # The v1 manifest reserves default_contract for old readers' known
+        # profile. New readers normalize the publication attestation so the
+        # existing archive identity comparison still binds the exact contract.
+        manifest["default_contract"] = validate_default_contract(
+            manifest.pop(QUALIFIED_DEFAULT_CONTRACT_FIELD)
+        )
+    elif "default_contract" in manifest:
+        validate_default_contract(manifest["default_contract"])
+    return manifest
+
+
+def validate_published_manifest(value: dict[str, Any]) -> dict[str, Any]:
+    """Require the compatible, qualified descriptor before publishing a new archive."""
+    if not isinstance(value, dict) or QUALIFIED_DEFAULT_CONTRACT_FIELD not in value:
+        raise ValueError("Runtime publication requires a qualified default contract attestation")
+    return validate_manifest(value)
+
+
+def verify_runtime_installation_qualification(
+    manifest: dict[str, Any], qualification: dict[str, Any], archive: Path, *, channel: str,
+) -> None:
+    checks = (
+        "ok", "clean_install", "upgrade", "doctor", "skills", "frontend_bundle_contract",
+        "frontend_http", "no_frontend_build_tools", "license_notices", "activation_failure_restored",
+    )
+    if not isinstance(qualification, dict) or any(qualification.get(check) is not True for check in checks):
+        raise ValueError("Runtime installation qualification is missing or failed")
+    if manifest.get("default_contract") is None or qualification.get("default_contract") != manifest["default_contract"]:
+        raise ValueError("Runtime default-contract qualification is missing or mismatched")
+    if manifest.get("channel") != channel or any(
+        qualification.get(key) != manifest[key] for key in ("source_revision", "channel", "sha256")
+    ):
+        raise ValueError("Runtime qualification does not match the candidate")
+    if (
+        type(qualification.get("bytes")) is not int
+        or qualification["bytes"] != manifest["size"]
+        or archive.stat().st_size != manifest["size"]
+        or file_hash(archive) != manifest["sha256"]
+    ):
+        raise ValueError("Qualified runtime bytes differ from the candidate")
 
 
 def resolve_artifact(repo: str, ref: str) -> dict[str, Any]:
@@ -138,10 +203,12 @@ def resolve_artifact(repo: str, ref: str) -> dict[str, Any]:
         if not (SHA.fullmatch(ref) and isinstance(exc.__cause__, HTTPError) and exc.__cause__.code == 404):
             raise
         metadata = read_json(f"https://github.com/{repo}/releases/download/runtime-main/loopx-runtime-{ref}.json")
-    artifact = validate_manifest(metadata, revision=ref if SHA.fullmatch(ref) else None)
-    if ref in {"main", "stable"} and artifact.get("channel") != ref:
-        raise ValueError("Runtime artifact belongs to another channel")
-    return artifact
+    if ref in {"main", "stable"}:
+        artifact = validate_published_manifest(metadata)
+        if artifact.get("channel") != ref:
+            raise ValueError("Runtime artifact belongs to another channel")
+        return artifact
+    return validate_manifest(metadata, revision=ref if SHA.fullmatch(ref) else None)
 
 
 def target_direction(repo: str, current: str | None, target: str) -> str:
@@ -385,6 +452,7 @@ def run_installer(command: list[str], *, env: dict[str, str], timeout: float,
 
 def install_artifact(manifest: dict[str, Any], *, env: dict[str, str], timeout_seconds: int,
                      progress=lambda _event: None):
+    manifest = validate_manifest(manifest)
     started = time.monotonic()
     archive = download_artifact(manifest, progress=progress, timeout=timeout_seconds)
     progress({"stage": "verify"})
@@ -393,6 +461,8 @@ def install_artifact(manifest: dict[str, Any], *, env: dict[str, str], timeout_s
         identity = json.loads((root / "runtime-artifact.json").read_text(encoding="utf-8"))
         if identity.get("source_revision") != manifest["source_revision"] or identity.get("package_version") != manifest["package_version"]:
             raise ValueError("Runtime identity disagrees with its release metadata")
+        if "default_contract" in manifest and identity.get("default_contract") != manifest["default_contract"]:
+            raise ValueError("Runtime default contract disagrees with its release metadata")
         selected = dict(env)
         selected.update({"LOOPX_RESOLVED_SOURCE_GIT_COMMIT": manifest["source_revision"],
             "LOOPX_ARCHIVE_SHA256": manifest["sha256"], "LOOPX_ARCHIVE_URL": manifest["urls"][0],

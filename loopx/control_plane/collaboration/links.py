@@ -39,8 +39,10 @@ def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None)
     return cached_todos
 
 
-def read_linked_work(root, registry_path, item, todos_cache, *, include_core_details):
-    """Read explicit links and current receiver-owned Core facts, never copied progress."""
+def read_linked_work(
+    root, registry_path, item, todos_cache, *, include_core_details, observe_peer_handoffs=False,
+):
+    """Read explicit links and current Core facts under the caller's projection scope."""
     links, error = _receipt(root, "links", item)
     tids = links.get("todo_ids", [])
     if not include_core_details:
@@ -72,9 +74,14 @@ def read_linked_work(root, registry_path, item, todos_cache, *, include_core_det
             todos_cache[cache_key] = None
     core = todos_cache.get(cache_key)
     linked = []
+    observe_peer_handoffs = observe_peer_handoffs and item.get("source_kind") == "peer"
     for tid in tids:
         todo = core.get(tid) if core is not None else None
         belongs = todo and aid in (todo.get("claimed_by"), todo.get("bound_agent"))
+        if (observe_peer_handoffs and todo and not belongs and todo.get("status") in {"open", "done"}
+                and (todo.get("claimed_by") or todo.get("bound_agent"))):
+            linked.append({"todo_id": tid, "status": todo["status"], "handoff_confirmed": True})
+            continue
         linked.append({
             "todo_id": tid,
             "status": todo.get("status") if belongs else "unknown",
@@ -93,11 +100,16 @@ def receiver_work_observations(root, registry_path, items):
     """Cache the active queue and exact linked reads within each Goal instance."""
     todos_cache, observations = {}, []
     for item in items:
-        work = read_linked_work(root, registry_path, item, todos_cache, include_core_details=True)
+        work = read_linked_work(root, registry_path, item, todos_cache,
+                                include_core_details=True, observe_peer_handoffs=True)
         observations.append({
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
+            "peer_input_unavailable": item.get("source_kind") == "peer" and any(
+                observed["status"] in {"changed", "unavailable", "outside_workspace"}
+                for observed in item.get("input_readiness", [])
+            ),
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])

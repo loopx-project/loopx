@@ -3,9 +3,8 @@ import { z } from "zod";
 // Mirrors loopx/presentation/codex_activity.py. A step is what the executor did, already
 // redacted by the adapter; "completed" means the host item ended, not that a
 // check passed.
-export const TURN_STEP_KINDS = ["reasoning", "command", "tool", "search", "file_change"] as const;
-export const TURN_STEP_STATES = ["running", "completed", "failed"] as const;
-export const TURN_COMMAND_VERBS = ["read", "search", "list", "run"] as const;
+import { TURN_STEP_KINDS, TURN_STEP_STATES, TURN_COMMAND_VERBS, type TurnStep } from './turn-step-contract';
+export { TURN_STEP_KINDS, TURN_STEP_STATES, TURN_COMMAND_VERBS, type TurnStep } from './turn-step-contract';
 const TURN_STEP_LIMIT = 80;
 
 const turnStepSchema = z.object({
@@ -19,9 +18,32 @@ const turnStepSchema = z.object({
   duration_ms: z.number().int().nonnegative().optional(),
   exit_code: z.number().int().optional(),
   count: z.number().int().nonnegative().optional(),
-});
+}) satisfies z.ZodType<TurnStep>;
 
-export type TurnStep = z.infer<typeof turnStepSchema>;
+const outcomeSchema = turnStepSchema.pick({ id: true, kind: true, exit_code: true }).extend({
+  state: z.enum(["completed", "failed"]),
+});
+export type TurnStepOutcome = z.infer<typeof outcomeSchema>;
+
+export function parseTurnStepOutcomes(value: unknown): TurnStepOutcome[] {
+  if (!Array.isArray(value) || value.length > TURN_STEP_LIMIT) return [];
+  return value.flatMap(item => {
+    const outcome = outcomeSchema.safeParse(item);
+    return outcome.success ? [outcome.data] : [];
+  });
+}
+
+/** A compacted checkpoint carries states, never historical command text or reasoning. */
+export function applyTurnStepOutcomes(steps: readonly TurnStep[] | undefined, outcomes: readonly TurnStepOutcome[]): TurnStep[] {
+  const items = new Map((steps ?? []).map(step => [step.id, step]));
+  for (const outcome of outcomes) {
+    const previous = items.get(outcome.id);
+    if (!previous || previous.kind === outcome.kind) {
+      items.set(outcome.id, { title: "", ...previous, ...outcome });
+    }
+  }
+  return [...items.values()].slice(-TURN_STEP_LIMIT);
+}
 
 /** An unknown or malformed step is dropped; its legacy label still renders. */
 export function parseTurnStep(value: unknown): TurnStep | null {
@@ -43,6 +65,7 @@ export function mergeTurnStep(steps: readonly TurnStep[] | undefined, step: Turn
   const index = current.findIndex(item => item.id === step.id);
   if (index < 0) return [...current, step].slice(-TURN_STEP_LIMIT);
   const previous = current[index];
+  if (previous.kind === step.kind && previous.state !== "running" && step.state === "running") return [...current];
   // A legacy unqualified update may not inherit a public-summary marker, nor
   // may a later summary promote unqualified text retained by an older client.
   if (step.kind === "reasoning" && !step.reasoning_summary) {

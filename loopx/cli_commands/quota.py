@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import (
     CloseoutQueryUnavailableError,
     HeartbeatReceiptIdentityConflictError,
@@ -17,8 +18,6 @@ from ..control_plane.quota.error_codes import (
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
 from .quota_capture import handle_native_context_command, prepare_quota_capture
 from .quota_presentation import (
-    _compose_explicit_turn_context as _compose_explicit_turn_context,
-    _project_native_cli_settlement as _project_native_cli_settlement,
     _project_quota_cli_payload as _project_quota_cli_payload,
     _quota_renderer as _quota_renderer,
     project_scheduler_observation as project_scheduler_observation,
@@ -29,6 +28,9 @@ from .quota_registration import (
 from .quota_reward_memory import attach_reward_memory_ingest_after_spend
 
 if TYPE_CHECKING:
+    from ..control_plane.scheduler.execution_context import (
+        SchedulerExecutionContextResolution,
+    )
     from .quota_action_selection import RequestedQuotaActionSelection
     from .quota_context import QuotaCommandContext
     from .quota_should_run import ShouldRunExecutionState
@@ -42,7 +44,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "loopx.capabilities.explore.composition_frontier": (
             "project_live_explore_composition_frontier",
         ),
-        "loopx.capabilities.periodic_report.pending_intent": (
+        "loopx.capabilities.periodic_report.runtime_hooks": (
             "periodic_report_pending_intent_interaction_hook",
         ),
         "loopx.capabilities.repository_change_window": (
@@ -255,22 +257,37 @@ def _prepare_quota_command_execution(
     return goal_ref, turn_start_hook_dispatch, context
 
 
-def _prepare_quota_result_context(
-    payload: dict[str, object],
+def _turn_peer_digest_delivery_callback(
+    payload: Mapping[str, object],
     args: argparse.Namespace,
     *,
+    preview: bool,
+    preflight_failed: bool,
+    closeout_unavailable: bool,
+    context: QuotaCommandContext | None,
     registry_path: Path,
     heartbeat_turn_id: str | None,
-    capture_directory: Path | None,
-) -> tuple[dict[str, object], dict[str, Any]]:
-    from .quota_result_delivery import prepare_quota_result_context
+) -> Callable[[Mapping[str, object]], None]:
+    """Create post-delivery cursor commit callback bound to the emitted channel view."""
+    from ..control_plane.goals.peer_coordination_digest_source import (
+        maybe_commit_turn_peer_coordination_cursor,
+    )
 
-    return prepare_quota_result_context(
+    turn_id = heartbeat_turn_id or getattr(args, "turn_instance_id", None)
+    return lambda delivered: maybe_commit_turn_peer_coordination_cursor(
         payload,
-        args,
+        quota_command=args.quota_command,
+        preview=preview,
+        scheduler_observation=bool(getattr(args, "scheduler_observation", False)),
+        preflight_failed=preflight_failed,
+        closeout_unavailable=closeout_unavailable,
+        status_payload=context.status_payload if context is not None else None,
         registry_path=registry_path,
-        heartbeat_turn_id=heartbeat_turn_id,
-        capture_directory=capture_directory,
+        runtime_root=context.runtime_root if context is not None else None,
+        goal_id=args.goal_id,
+        agent_id=args.agent_id,
+        delivered_payload=delivered,
+        turn_instance_id=turn_id,
     )
 
 
@@ -285,6 +302,7 @@ def _emit_quota_result(
     capture_directory: Path | None,
     detail_sections: frozenset[str],
     print_payload: PrintPayload,
+    on_delivered: Callable[[Mapping[str, object]], None] | None = None,
 ) -> int:
     from .quota_result_delivery import emit_quota_result
 
@@ -299,6 +317,7 @@ def _emit_quota_result(
         capture_directory=capture_directory,
         detail_sections=detail_sections,
         print_payload=print_payload,
+        on_delivered=on_delivered,
     )
 
 
@@ -373,6 +392,17 @@ def _record_non_guard_quota_event(
         )
 
 
+def _quota_goal_source(
+    registry_path: Path, runtime_root_arg: str | None, goal_id: str | None,
+) -> tuple[Path, str | None]:
+    from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+
+    try:
+        return resolve_goal_command_source(registry_path, runtime_root_arg, goal_id)
+    except ValueError as exc:
+        raise QuotaCommandValidationError(str(exc)) from exc
+
+
 def handle_quota_command(
     args: argparse.Namespace,
     *,
@@ -384,14 +414,21 @@ def handle_quota_command(
     retained_action_selection_todo_id: str | None = None,
 ) -> int:
     if args.quota_command == "receipt":
-        from .quota_receipt import read_quota_receipt, render_quota_receipt
+        from .quota_receipt import QUOTA_RECEIPT_READBACK_SCHEMA, read_quota_receipt, render_quota_receipt
 
-        payload = read_quota_receipt(
-            args,
-            registry_path=registry_path,
-            runtime_root_arg=runtime_root_arg,
-            goal_ref_resolver=lambda: _quota_goal_ref(args, registry_path=registry_path),
-        )
+        try:
+            registry_path, runtime_root_arg = _quota_goal_source(
+                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            )
+        except QuotaCommandValidationError as exc:
+            payload = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA, "error": str(exc)}
+        else:
+            payload = read_quota_receipt(
+                args,
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_ref_resolver=lambda: _quota_goal_ref(args, registry_path=registry_path),
+            )
         print_payload(payload, args.format, render_quota_receipt)
         return 0 if payload["ok"] else 1
     native_result = handle_native_context_command(
@@ -402,20 +439,45 @@ def handle_quota_command(
     )
     if native_result is not None:
         return native_result
-    limit = getattr(args, "max_page_output_bytes", None)
+    is_guard = args.quota_command == "should-run"
+    budgeted = args.format == "json" and args.quota_command in {"should-run", "spend-slot"}
+    limit = getattr(args, "max_page_output_bytes", None) if budgeted else None
 
     def execute() -> int:
+        try:
+            source_registry, source_runtime = _quota_goal_source(
+                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            )
+        except QuotaCommandValidationError as exc:
+            blocked = _export("quota_validation_failure_payload")(
+                args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                max_output_bytes=limit,
+            )
+            if blocked:
+                print_payload(blocked, args.format, _quota_renderer(args, failure=True))
+            return 1
+        if is_guard:
+            with effect_runtime_request_scope():
+                return _execute_quota_command(
+                    args,
+                    registry_path=source_registry,
+                    runtime_root_arg=source_runtime,
+                    print_payload=print_payload,
+                    append_cli_rollout_event=append_cli_rollout_event,
+                    capture_directory=capture_directory,
+                    retained_action_selection_todo_id=retained_action_selection_todo_id,
+                )
         return _execute_quota_command(
             args,
-            registry_path=registry_path,
-            runtime_root_arg=runtime_root_arg,
+            registry_path=source_registry,
+            runtime_root_arg=source_runtime,
             print_payload=print_payload,
             append_cli_rollout_event=append_cli_rollout_event,
             capture_directory=capture_directory,
             retained_action_selection_todo_id=retained_action_selection_todo_id,
         )
 
-    if args.quota_command != "should-run" or args.format != "json" or limit is None:
+    if not is_guard or limit is None:
         return execute()
     from .quota_failure_report import run_with_quota_failure_reader
 
@@ -446,7 +508,11 @@ def _execute_quota_command(
     heartbeat_stall_observation = "not_evaluated"
     detail_sections: frozenset[str] = frozenset()
     context: QuotaCommandContext | None = None
+    scheduler_context: (
+        Mapping[str, object] | SchedulerExecutionContextResolution | None
+    ) = None
     goal_ref: dict[str, str] | None = None
+    status_payload: Mapping[str, object] | None = None
     reentry: tuple[argparse.Namespace, str | None] | None = None
     should_run_state: ShouldRunExecutionState | None = None
     try:
@@ -512,6 +578,19 @@ def _execute_quota_command(
                     include_presentation_projections=False,
                 ),
             )
+            if bool(args.execute) and payload.get("ok") and args.available_capabilities:
+                from ..control_plane.agents.capability_memory import (
+                    record_verified_agent_capability_observation,
+                )
+
+                record_verified_agent_capability_observation(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    available=args.available_capabilities,
+                    preserve_unavailable=False,
+                )
         elif args.quota_command in {
             "scheduler-ack",
             "scheduler-ack-current",
@@ -549,6 +628,19 @@ def _execute_quota_command(
                 registry_path=registry_path,
                 goal_ref=goal_ref,
             )
+            if bool(args.execute) and payload.get("ok") and args.available_capabilities:
+                from ..control_plane.agents.capability_memory import (
+                    record_verified_agent_capability_observation,
+                )
+
+                record_verified_agent_capability_observation(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    available=args.available_capabilities,
+                    preserve_unavailable=False,
+                )
         elif args.quota_command == "void-slot":
             payload = _export("void_quota_slot")(
                 status_payload,
@@ -592,6 +684,8 @@ def _execute_quota_command(
             args,
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
+            resolved_runtime_root=context.runtime_root if context else None,
+            goal_ref=goal_ref,
             error=exc,
         )
     if should_run_state is not None:
@@ -640,6 +734,8 @@ def _execute_quota_command(
             args,
             todo_id=rollout_todo_id,
             replan_obligation_id=rollout_replan_obligation_id,
+            scheduler_execution_context=scheduler_context,
+            status_payload=status_payload,
         )
         if heartbeat_turn_id and args.quota_command == "should-run":
             from .quota_should_run import record_should_run_heartbeat_receipt
@@ -703,4 +799,14 @@ def _execute_quota_command(
         capture_directory=capture_directory,
         detail_sections=detail_sections,
         print_payload=print_payload,
+        on_delivered=_turn_peer_digest_delivery_callback(
+            payload,
+            args,
+            preview=preview,
+            preflight_failed=action_selection_preflight_failed,
+            closeout_unavailable=closeout_query_unavailable,
+            context=context,
+            registry_path=registry_path,
+            heartbeat_turn_id=heartbeat_turn_id,
+        ),
     )

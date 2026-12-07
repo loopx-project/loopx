@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import shlex
 from typing import Any
@@ -14,10 +14,13 @@ from ..capabilities.todo_replan_cadence.machine_defaults import (
 from ..control_plane.agents.capability_gate import (
     runtime_capabilities_for_cli_projection,
 )
+from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.capability_hooks import PostWritebackHookRegistration
 from ..control_plane.coordination.local_authority import (
-    read_canonical_todo_fields_if_promoted,
+    read_canonical_todos_if_promoted,
 )
+from ..control_plane.effect_program import SettlementBindingKind
+from ..control_plane.goals.goal_frontier.ack_policy import replan_successor_transition_ack
 from ..control_plane.quota.settlement import (
     QuotaSettlementReadback,
     SettlementIdentity,
@@ -30,10 +33,14 @@ from ..control_plane.quota.settlement import (
 )
 from ..control_plane.runtime.time import chronology_key
 from ..control_plane.todos.contract import replan_successor_semantic_binding
+from ..control_plane.todos.goal_todo_projection import summary_items
+from ..control_plane.todos.resume_condition import TodoResumeRolloutEvents, evaluate_todo_resume_conditions
+from ..control_plane.todos.todo_semantics import todo_item_is_actionable_open
 from ..control_plane.turn_driver.journal_store import turn_journal_observed_capabilities
 from ..control_plane.work_items.replan_history_codec import (
     effective_turn_cadence_context,
 )
+from ..control_plane.work_items.replan_semantics_codec import receipt_bound_successor_review
 from ..control_plane.work_items.semantic_replan_writeback import (
     qualify_replan_writeback,
 )
@@ -72,6 +79,171 @@ def _read_todo_turn_settlement(
         operation = "completion" if args.todo_command == "complete" else "supersede"
         raise ValueError(f"turn-scoped Todo {operation} has no identity")
     return readback
+
+
+def _turn_completion_delivery_workspace() -> dict[str, Any] | None:
+    """Snapshot the caller's worktree for a Turn-scoped completion that precedes its writeback."""
+    return capture_delivery_workspace(
+        Path.cwd(),
+        peer_independent_worktree_required=True,
+        repository_source="todo.complete.turn_settlement",
+    )
+
+
+def _unsettled_turn_holding_todo(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+) -> tuple[str, str, list[str], tuple[str, str] | None] | None:
+    """Name the agent's open Turn whose prepared lease an unscoped completion would release.
+
+    An unscoped `todo complete` releases the hard lease without writing a
+    Turn-scoped completion receipt, so the Turn that prepared that lease can no
+    longer settle. Return `(turn_instance_id, agent_id, missing_receipts,
+    workspace_blocker)` only when all of these hold:
+    - the agent holds the Todo's live hard lease;
+    - the two-stage closeout owner names the agent's newest unsettled Turn,
+      bound to this advancement Todo (a monitor cycle closes by its lifecycle,
+      so completing it does not strand the Turn);
+    - that Turn has no completion, supersede, or writeback receipt yet;
+    - the live lease is exactly that Turn's prepared lease, so completing inside
+      the Turn passes its first-writeback lease check. A later generation is
+      left alone: whether the Turn can take it over depends on the full
+      completed-lease takeover rule, which this check does not duplicate;
+    - the Goal is not stopped (a stopped Goal owes no prior-Turn closeout, and
+      its Turns can no longer write back), the request targets an agent Todo,
+      and it does not hand the claim to another agent (the Turn's first
+      writeback then finds no retired lease proof);
+    - Goal acceptance does not already block the Todo's completion.
+    `workspace_blocker` is `(status, task_repository)` when the Todo declares a
+    `task_repository`, its completion runs validation (its own declared check
+    or Goal acceptance criteria bound to it), and the validation-workspace
+    owner would reject the caller's directory for the Turn-scoped retry: before
+    its first writeback that retry validates in a clean independent git
+    worktree of the repository. The completion is still refused, since it would
+    strand the Turn from any directory; the caller names the worktree first.
+    The check is best effort: its queries are read-only and run before any
+    write, so a query that is unavailable, times out, or finds unreadable or
+    conflicting history fails open. The completion then proceeds as it would
+    without the check, and the Turn's own closeout still reports that history.
+    """
+    from ..agent_registry import load_goal_from_registry
+    from ..control_plane.goals.activation import goal_is_stopped
+    from ..control_plane.quota.execution_preparation import (
+        active_task_lease_matches_prepared_receipt,
+        agent_holds_live_hard_lease,
+    )
+    from ..control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+    from ..control_plane.todos.completion_validation import (
+        completion_validation_workspace_status,
+    )
+    from ..control_plane.todos.contract import normalize_todo_claimed_by
+    from ..control_plane.todos.list_readback import list_goal_todos
+
+    # The completion owner lowercases the actor but takes the Todo id as given,
+    # rejecting one that is not already trimmed; leave that error to it.
+    agent_id = normalize_todo_claimed_by(args.agent_id)
+    todo_id = args.todo_id if isinstance(args.todo_id, str) else ""
+    if not agent_id or not todo_id or todo_id != todo_id.strip():
+        return None
+    if getattr(args, "role", None) not in (None, "agent"):
+        return None
+    handoff = getattr(args, "claimed_by", None)
+    if handoff and not getattr(args, "clear_claim", False) and normalize_todo_claimed_by(handoff) != agent_id:
+        return None
+    try:
+        goal = load_goal_from_registry(registry_path, args.goal_id)
+        if goal is None or goal_is_stopped(goal):
+            return None
+        if not agent_holds_live_hard_lease(
+            runtime_root=runtime_root, goal_id=args.goal_id, todo_id=todo_id, agent_id=agent_id,
+        ):
+            return None
+        todo = list_goal_todos(
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            todo_id=todo_id,
+            project=Path(args.project).expanduser() if getattr(args, "project", None) else None,
+            state_file=Path(args.state_file).expanduser() if getattr(args, "state_file", None) else None,
+            runtime_root_arg=str(runtime_root),
+        ).get("todo")
+        if not isinstance(todo, dict):
+            return None
+        acceptance = todo.get("goal_acceptance_guard")
+        if isinstance(acceptance, dict) and acceptance.get("allowed") is False:
+            # Goal acceptance rejects this completion before any write, with
+            # or without the Turn, so the lease stays; leave that error to it.
+            return None
+        recovery = owed_host_turn_recovery(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            agent_id=agent_id,
+        )
+        if (
+            recovery is None
+            or recovery.get("binding_kind") != "todo"
+            or recovery.get("binding_id") != todo_id
+            or recovery.get("binding_task_class") != "advancement_task"
+        ):
+            return None
+        turn_instance_id = recovery.get("prior_turn_instance_id")
+        if not isinstance(turn_instance_id, str) or not turn_instance_id:
+            return None
+        readback = read_heartbeat_settlement(
+            runtime_root,
+            goal_id=args.goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+            registry_path=registry_path,
+        )
+        if (
+            readback is None
+            or readback.completion_event is not None
+            or readback.supersede_event is not None
+            or readback.writeback_run is not None
+            or readback.writeback_event is not None
+            or not active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                todo_id=todo_id,
+                agent_id=agent_id,
+                prepared_lease=readback.prepared_lease,
+            )
+        ):
+            return None
+        workspace_blocker = None
+        task_repository = todo.get("task_repository")
+        if task_repository and (
+            todo.get("completion_validation_required") is True
+            or isinstance(acceptance, dict)
+        ):
+            # The snapshot the Turn-scoped completion takes before its first
+            # writeback, judged by the owner that will validate the retry.
+            status = completion_validation_workspace_status(
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                task_repository=str(task_repository),
+                delivery_workspace=_turn_completion_delivery_workspace(),
+                validation_workspace_path=Path.cwd(),
+            )
+            if status == "workspace_unavailable":
+                # No Goal repository: validation fails with or without the Turn.
+                return None
+            if status is not None:
+                workspace_blocker = (status, str(task_repository))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        # Read-only and before any write, as in the execution-preparation read.
+        return None
+    missing = recovery.get("missing_receipts")
+    return (
+        turn_instance_id,
+        agent_id,
+        [str(name) for name in missing] if isinstance(missing, list) else [],
+        workspace_blocker,
+    )
 
 
 def _completion_settlement_error(
@@ -131,6 +303,7 @@ def _todo_settlement_plan(
         writeback_path_args=path_args,
         goal_ref=goal_ref,
         quota_spend_source=quota_spend_source,
+        composed_settlement=True,
     ).as_dict()
 
     from ..capabilities.explore.turn_context import project_settlement_attachment
@@ -140,15 +313,75 @@ def _todo_settlement_plan(
     )
 
 
+def require_runnable_recovered_successor(
+    preview: Mapping[str, Any], *, runtime_root: Path, goal_id: str,
+) -> None:
+    """Qualify the planned Todo before binding or committing its transition."""
+    todo = preview.get("todo")
+    if isinstance(todo, dict) and todo.get("status") == "open" and todo.get("resume_when"):
+        snapshot = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
+        if snapshot.get("provider_revision") != preview.get("provider_revision"):
+            raise ValueError("canonical Todo revision changed before successor validation")
+        condition = evaluate_todo_resume_conditions(
+            [todo], source_items=snapshot["todos"],
+            rollout_events=TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id),
+        ).get(todo["todo_id"])
+        todo = {**todo, "resume_ready": (condition or {}).get("satisfied") is True}
+    if not isinstance(todo, dict) or not todo_item_is_actionable_open(todo):
+        raise ValueError("a receipt-bound replan successor must be runnable before creation")
+
+
+def _original_successor_obligation(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_ref: dict[str, str] | None,
+    requested: str,
+) -> dict[str, Any] | None:
+    turn_id = getattr(args, "turn_instance_id", None)
+    if not turn_id:
+        return None
+    receipt = read_heartbeat_settlement(
+        runtime_root,
+        goal_id=args.goal_id,
+        agent_id=args.claimed_by,
+        todo_id=None,
+        turn_instance_id=turn_id,
+        resolve_original_binding=True,
+        registry_path=registry_path,
+        goal_ref=goal_ref,
+    )
+    if receipt is None or receipt.identity.failure is not None or not receipt.replan_execution_pending:
+        return None
+    identity = receipt.identity.value
+    guard = receipt.semantic_replan_guard or {}
+    review = guard.get("selected_review_source")
+    if (
+        identity is None
+        or identity.binding_kind is not SettlementBindingKind.AUTONOMOUS_REPLAN
+        or identity.replan_obligation_id != requested
+        or guard.get("scope") != "turn_guard"
+        or guard.get("selected_obligation_id") != requested
+    ):
+        return None
+    return receipt_bound_successor_review(
+        obligation_id=requested,
+        agent_id=identity.agent_id,
+        review=review if isinstance(review, dict) else None,
+    )
+
+
 def _validated_replan_successor_obligation(
     args: argparse.Namespace,
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
-) -> str | None:
+    goal_ref: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
     requested = str(getattr(args, "replan_obligation_id", None) or "").strip()
     if not requested:
-        return None
+        return None, None
     if not (
         args.role == "agent"
         and args.task_class == "advancement_task"
@@ -172,10 +405,10 @@ def _validated_replan_successor_obligation(
         )
     registry = load_registry(registry_path)
     runtime_root = resolve_runtime_root(registry, runtime_root_arg)
-    todo_fields = read_canonical_todo_fields_if_promoted(
-        runtime_root=runtime_root,
-        goal_id=args.goal_id,
+    canonical = read_canonical_todos_if_promoted(
+        runtime_root=runtime_root, goal_id=args.goal_id, include_summary=True,
     )
+    todo_fields = canonical["_todo_fields"]
     state_text = ""
     existing_runs, _ = load_index(
         runtime_root / "goals" / args.goal_id / "runs" / "index.jsonl"
@@ -227,6 +460,28 @@ def _validated_replan_successor_obligation(
             registry_path=registry_path,
         ),
     )
+    expected_provider_revision = None
+    if (obligation or {}).get("obligation_id") != requested:
+        recovered = _original_successor_obligation(
+            args,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_ref=goal_ref,
+            requested=requested,
+        )
+        if recovered is not None and not replan_successor_transition_ack(
+            todo_fields.get("agent_todos"),
+            agent_id=args.claimed_by,
+            replan_obligation=recovered,
+            agent_todo_items=summary_items(todo_fields, "agent"),
+        ):
+            # Compare against the snapshot used to establish that a successor
+            # is still owed, including when a second creator races this one.
+            revision = canonical.get("provider_revision")
+            if not isinstance(revision, str) or not revision:
+                raise ValueError("receipt-bound successor requires a canonical provider revision")
+            obligation = recovered
+            expected_provider_revision = revision
     current = str((obligation or {}).get("obligation_id") or "").strip()
     if not current:
         raise ValueError(
@@ -261,7 +516,7 @@ def _validated_replan_successor_obligation(
                 },
             },
         )
-    return current
+    return current, expected_provider_revision
 
 
 def reconcile_todo_complete_settlement(

@@ -1,6 +1,7 @@
 """Isolated private Lark ingress with real bound Core and synthetic provider wire."""
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import queue
@@ -269,7 +270,7 @@ def test_visible_steward_card_can_be_clicked_during_sender_readback(steward, mon
         return provider_runner(args, cwd, timeout)
 
     monkeypatch.setattr(transport, "runner", delay_first_card_readback)
-    try:
+    with closing(service):
         # A lost Send reply is still ambiguous even if the provider shows a card.
         lost[0] = True
         assert transport.reconcile_request(path) == 0
@@ -323,8 +324,6 @@ def test_visible_steward_card_can_be_clicked_during_sender_readback(steward, mon
         assert not transport.pending_body_paths() and len(writes) == 2
         assert not store.list_sessions() and not capture.exists()
         assert not list(transport.core.root.glob("*.json"))
-    finally:
-        service.close()
 
 
 def test_private_callback_consumer_dispatches_the_steward_action_on_its_original_stream(tmp_path: Path):
@@ -523,7 +522,7 @@ def test_chat_callback_service_preserves_operation_owner_and_private_session(ste
         }},
         runtime_root=transport.runtime_root, runtime_controller=runtime, private_conversations=transport,
     )
-    try:
+    with closing(service):
         service.refresh()
         assert entered.wait(3) and len(handlers) == 1
         callback = handlers[0]
@@ -546,8 +545,6 @@ def test_chat_callback_service_preserves_operation_owner_and_private_session(ste
         with pytest.raises(ValueError):
             callback({**operation_event, "event_id": "after-revoke"})
         assert executed == [proposal["proposal_id"]]
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize("authority_provider", ["file", "sqlite"])
@@ -622,7 +619,7 @@ def test_triage_reads_declared_source_before_shared_runtime(steward, monkeypatch
         assert "Stale shared progress" not in contents
         assert "1 个项目暂时读不到" in contents and "全部正常" not in contents
 
-    try:
+    with closing(service):
         _, text_card = send("source-text", "/triage all")
         require_source_result(text_card)
         menu_id, menu = send("source-menu", "/triage")
@@ -647,8 +644,6 @@ def test_triage_reads_declared_source_before_shared_runtime(steward, monkeypatch
         assert disconnected["header"]["template"] == "orange"
         assert "暂时读不到项目状态" in contents
         assert "Stale shared progress" not in contents and "全部正常" not in contents
-    finally:
-        service.close()
     assert not store.list_sessions() and not capture.exists()
     assert not list(transport.core.root.glob("*.json"))
 
@@ -778,7 +773,7 @@ def test_private_callback_recovers_without_restarting_messages(steward, monkeypa
     monkeypatch.setattr(goal_topic_runtime, "_default_process_factory", start)
     monkeypatch.setattr("loopx.extensions.lark.goal_topic_runtime_service.try_exclusive_file_lock", isolate_consumer_lock)
     service.start()
-    try:
+    with closing(service):
         messages.ready()
         assert failed_spawn.wait(5)
         eventually(lambda: callback_error() == "lark_review_callback_source_start_failed")
@@ -858,8 +853,6 @@ def test_private_callback_recovers_without_restarting_messages(steward, monkeypa
         health = service.health_snapshot()[profile]
         assert health["status"] == "listening" and health["restart_count"] == 0
         eventually(lambda: service.health_snapshot()[profile].get("callback_error_code") is None)
-    finally:
-        service.close()
     assert not transport.steward_callback_streams
     assert all(child.poll() is not None for child in children)
     with try_exclusive_file_lock(lock_path, operation="next_listener") as lease:

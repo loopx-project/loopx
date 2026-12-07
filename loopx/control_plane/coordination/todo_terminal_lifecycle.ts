@@ -1,4 +1,5 @@
-import {claimExecutionReference, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {ClaimWorkspaceMismatch, claimExecutionReference, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
 import {executeCoordinationTodoClaim} from "./todo_claim.ts";
 import {HANDOFF_MODE_RETIRED_REASON} from "./handoff_mode_policy.ts";
@@ -20,7 +21,8 @@ import {todoUpdateAdmissionRejection} from "./todo_update_admission.ts";
 import { createHash } from "node:crypto";
 import {acceptanceWorkGuard, acceptanceCompletionRequirements, acceptanceCompletionEvidence,
   acceptanceCriterionFailure, acceptanceSourceBinding, acceptedCompletionResult,
-  acceptanceValidationEffects, type AcceptanceCompletionRequirements} from "../goals/acceptance_contract.ts";
+  acceptanceValidationEffects, selectedWorkCompletionVerification,
+  type AcceptanceCompletionRequirements} from "../goals/acceptance_contract.ts";
 import {CoordinationCommandReceipt, commandReceiptResult} from "./command_receipt.ts";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -135,6 +137,7 @@ interface CoordinationTodoTerminalLifecycleBaseInput {
   readonly completion_policy_request: JsonObject | null;
   readonly auto_archive_completed?: boolean;
   readonly dry_run: boolean;
+  readonly observed_at?: string;
   readonly now: Date;
 }
 
@@ -590,6 +593,15 @@ async function commitTerminalResult(
       events: [],
       receipts: [],
     };
+  if (result.changed === true && result.goal_acceptance_completion !== undefined) {
+    const verified = selectedWorkCompletionVerification(commit.next_projection, input.goal_id, input.todo_id,
+      input.operation_id, canonicalAuthorityObject(result.goal_acceptance_completion, "task acceptance evidence"));
+    if (verified !== null) {
+      commit.next_projection = {...commit.next_projection, goal_acceptance: verified};
+      const projectionDigest = canonicalAuthoritySha256(commit.next_projection);
+      commit.events = commit.events.map(event => ({...event, next_projection_sha256: projectionDigest}));
+    }
+  }
   commit.receipts = [{
     schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA,
     operation_id: input.operation_id,
@@ -867,8 +879,9 @@ export async function executeCoordinationTodoTerminalLifecycle(
   }
   const claimReference = input.claim_operation_id;
   if (claimReference !== undefined) {
-    try { input = {...input, ...await claimExecutionProof(store, head.head, input, claimReference, input.requested_no_followup), claim_operation_id: undefined}; }
+    try { input = {...input, ...await claimExecutionProof(store, head.head, input, claimReference, observeWorkspace, input.requested_no_followup), claim_operation_id: undefined}; }
     catch (error) {
+      if (error instanceof ClaimWorkspaceMismatch) return terminalFailure(LEASE_WORKSPACE_DIVERGENCE.code, error.message);
       const recovery = input.command === "complete" ? await claimExecutionRecovery(store,
         {...input, claim_operation_id: claimReference, expected_provider_revision: head.provider_revision},
         "complete", error, authoritySourcesCurrent, observeWorkspace) : undefined;
@@ -1299,6 +1312,7 @@ export async function executeCoordinationTodoTerminalLifecycle(
         schema_version: COORDINATION_TODO_TERMINAL_LIFECYCLE_RESULT_SCHEMA,
         status: "execute_validation",
         changed: false,
+        operation_id: input.operation_id,
         todo_id: input.todo_id,
         command: input.command,
         validation_effect: completion.decision === "execute_validation" ? completion.validation_effect : null,
@@ -1401,6 +1415,7 @@ export async function executeCoordinationTodoTerminalLifecycle(
     completionPolicy,
     completionPolicyRequest: input.completion_policy_request,
     domainReadModel,
+    createdAt: input.observed_at ?? input.now.toISOString(),
     now: input.now,
   });
   if (successorPrep.status === "failed") {

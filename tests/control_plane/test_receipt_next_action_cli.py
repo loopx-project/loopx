@@ -230,7 +230,7 @@ def test_todoless_replan_refuses_step_and_recovers_original_settlement(
 ) -> None:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
-    fixture._configure_autonomous_replan_fixture(project, runtime, registry, stride_strategy="off")
+    fixture._configure_autonomous_replan_fixture(project, runtime, registry)
     state = project / f".codex/goals/{fixture.GOAL_ID}/ACTIVE_GOAL_STATE.md"
 
     def run(*args: str) -> tuple[int, dict]:
@@ -262,7 +262,8 @@ def test_todoless_replan_refuses_step_and_recovers_original_settlement(
             "prior_assumption": "The monitor might need another early observation.",
             "observed_reality": "Independent evidence retains its future observation window.",
             "retained": ["Original monitor identity, state and deadline."],
-            "evidence_refs": ["evidence:replan-recommendation"]}}), encoding="utf-8")
+            "evidence_refs": ["evidence:replan-recommendation"]},
+        "stride_decision": guard["replan_action_packet"]["stride_control"]["minimal_example"]}), encoding="utf-8")
     refresh = ("refresh-state", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
         "--replan-obligation-id", identity["replan_obligation_id"], "--turn-instance-id", turn,
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "single_surface",
@@ -295,3 +296,60 @@ def test_todoless_replan_refuses_step_and_recovers_original_settlement(
     assert code == 0 and cold["effective_action"] == "heartbeat_settled_skip", cold
     code, after_todos = run("todo", "list", "--goal-id", fixture.GOAL_ID)
     assert code == 0 and after_todos["todos"] == before_todos["todos"], after_todos
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("intervening_change", [None, "lane", "todo"])
+def test_managed_next_action_checks_original_read_basis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    provider: str, intervening_change: str | None,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = fixture._write_fixture(tmp_path)
+    fixture._configure_read_only_todo(project)
+    canonical = fixture._initialize_fixture_authority(project, runtime, provider=provider)
+    monkeypatch.chdir(project)
+
+    def run(*args: str) -> tuple[int, dict]:
+        code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args])
+        return code, json.loads(capsys.readouterr().out)
+
+    actor = ("--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID)
+    turn = ("--todo-id", fixture.TODO_ID, "--turn-instance-id", "admission-fence")
+    guard_args = ("quota", "should-run", "--context-delivery", "off", "--codex-app", *actor, *turn)
+    code, original = run(*guard_args)
+    assert code == 0 and original["normal_delivery_allowed"], original
+    lane = original["agent_lane_next_action"]
+    assert "next_step" not in lane
+    original_basis = lane["next_action_basis"]
+    refresh = ("refresh-state", *actor, "--no-global-sync", "--suppress-external-sinks")
+    if intervening_change == "lane":
+        code, changed = run(*refresh, "--next-action", "Inspect the new artifact.",
+                            "--next-action-basis", original_basis)
+        assert code == 0, changed
+    elif intervening_change == "todo":
+        code, changed = run("todo", "update", *actor, "--todo-id", fixture.TODO_ID,
+                            "--text", "Validate the replacement artifact.", "--update-operation-id", "edit-after-admission",
+                            "--update-expected-provider-revision", canonical["provider_revision"])
+        assert code == 0, changed
+    # A read-only reentry cannot rebase the original Turn onto changed facts.
+    if intervening_change:
+        code, replay = run(*guard_args)
+        assert code == 0 and replay["heartbeat_receipt"]["event_id"] == original["heartbeat_receipt"]["event_id"], replay
+    index = runtime / "goals" / fixture.GOAL_ID / "runs" / "index.jsonl"
+    before = index.read_bytes() if index.exists() else None
+    args = (*refresh, *turn, "--classification", "artifact_validated", "--delivery-batch-scale", "implementation",
+            "--delivery-outcome", "outcome_progress", "--next-action", "Inspect the retained integration result.")
+    code, written = run(*args)
+    if intervening_change:
+        assert code == 1 and written["error_code"] == "next_action_basis_conflict", written
+        assert (index.read_bytes() if index.exists() else None) == before
+        assert fixture._spend_run_count(runtime) == 0
+    else:
+        assert code == 0 and written["appended"], written
+        assert written["settlement_identity"] == original["heartbeat_receipt"]["settlement_identity"]
+        resolution = written["recommended_action_resolution"]
+        assert resolution["read_basis"] == original_basis
+        assert resolution["recommended_action"] == args[-1]
+        code, replay = run(*args)
+        assert code == 0 and replay["idempotent_replay"], replay

@@ -44,8 +44,13 @@ the same registry, Goal, Agent and Turn through host-approved access; do not
 enable optional capabilities, replace authority or spend before guard success.
 A method such as `capabilities.pr_review.configuration` can be called to
 normalize stored configuration during generic collection; its name is not
-evidence that PR review ran. Failures after dispatch retain the existing
-ambiguous-response fence and require receipt recovery before replay.
+evidence that PR review ran. When this method or `explore.configuration.plan`
+loses a response, repeat the configuration calculation with current inputs.
+The calculation returns a value in memory and has no durable receipt.
+On POSIX, a read-only diagnostic can use the supported process-local
+`LOOPX_EFFECT_RUNTIME_TRANSPORT=stdio` transport if the shared runtime
+times out. Check any enclosing command for its own effects. For operations
+that may have written state, recover the original receipt before replay.
 
 In v0.1, quota means **compute quota only**.
 
@@ -167,11 +172,17 @@ loopx configure-goal --goal-id example --clear-execution-replan-after-turns --ex
 The Dashboard exposes **Goal review and stride** in the Capability Center for
 both the device and selected Goal. The existing machine namespace
 `todo_replan_cadence_machine_defaults_v2` stores `count_unit` (`effective_turns`
-or `completed_todos`), `count` and optional strategy selection. Existing v0/v1
-configurations remain readable without migrating them on inspection. The
-strategy defaults off; `evidence_conditioned_v1` adds evidence-conditioned scope
-and route advice, with unchanged admission and semantic exits. See the
-[versioned strategy configuration and rollback](reference/protocols/goal-vision-replan-contract-v0.md#configure-and-roll-back-the-stride-strategy). It is built into the control plane and needs
+or `completed_todos`) and `count`. Existing v0/v1 configurations remain readable
+without migrating them on inspection. The stride strategy is not configurable:
+`evidence_conditioned_v1` is always on and adds evidence-conditioned scope and
+route advice, with unchanged admission and semantic exits. There is no
+`--execution-stride-strategy` flag, Dashboard selector or device field. A
+`stride_strategy` value saved by an earlier release (`off` or
+`evidence_conditioned_v1`) in a v2 device file or Goal profile still loads.
+Device v2 saves retain the serialized field for runtime rollback. The editor
+accepts cadence and planning settings. After upgrade, pending writebacks use
+the current policy. See the
+[review cadence contract](reference/protocols/goal-vision-replan-contract-v0.md#configure-review-cadence). It is built into the control plane and needs
 no provider installation. The CLI, settings readback, quota decision and
 writeback validation use the same effective configuration.
 
@@ -276,6 +287,35 @@ Controller 停止或恢复均沿用该记录。对已启用的 Goal 再次恢复
 重新判定。未绑定的等待 Turn 在恢复后取得资格时，在同一把锁内追加首次准入回执，
 后续重放复用该回执。
 
+When the prepared lease generation changes in canonical File or SQLite before
+writeback or debit starts, retry `quota should-run` with the original Turn ID.
+The guard can recover the Todo ID from the original receipt. The Agent holding
+the new generation can resume that Turn only when the current lease proof and
+original binding qualify for [lease takeover](reference/protocols/turn-envelope-v0.md).
+The new preparation retains the original settlement identity and requires
+current validation before spend.
+
+When recovery projects `execution_loss_closeout`, read the current Todo lease
+and use the projected `refresh-state --execution-loss-closeout --dry-run` with
+the original Goal, Agent, Todo and Turn plus the current control-writer proof.
+The preview checks the same fences as commit. Execute the same command without
+`--dry-run` after the preview qualifies, then read back
+`typed_blocked_writeback_no_spend`. The original work admission stays intact
+and the Todo remains open for a separately admitted Turn. An absent or
+foreign control-writer proof holds settlement.
+
+原 Turn 尚未开始写回或扣额，且 File 或 SQLite 权威源确认准入租约已换代时，
+用原 Turn ID 重试 `quota should-run`。省略 Todo ID 时，系统从原回执读取绑定的 Todo。
+持有新一代租约的 Agent 必须通过[租约接续校验](reference/protocols/turn-envelope-v0.md)，
+由当前租约凭据和原绑定共同确认有权恢复该 Turn。新准入准备沿用原结算身份，
+扣额前须通过当前验证。
+
+恢复投影返回 `execution_loss_closeout` 时，先读当前 Todo 租约，用原 Goal、Agent、
+Todo 与 Turn 身份及当前控制写入凭据运行投影的
+`refresh-state --execution-loss-closeout --dry-run`。预览通过后再去掉
+`--dry-run` 提交，读回 `typed_blocked_writeback_no_spend`。原准入回执保留，
+Todo 仍可由新 Turn 依法接续。当前控制写入凭据缺失或归属其他 Agent 时保持等待。
+
 An admitted advancement Todo can also become persistently `blocked` through
 its ordinary owner-authorized lifecycle. Its original Turn then offers the
 same blocked writeback command. The settlement owner freezes the current
@@ -304,6 +344,15 @@ Canonical waits, source observations, ordinary outcome/checkpoint gates and
 selection of independent work remain unchanged. A previously committed debit
 is retained, and neither a bare blocker declaration nor an unqualified ACK
 closes the Turn.
+
+When a newly received delegation is the only replan trigger, the admission
+retains its exact request revision and original stop condition on the review
+receipt. Linking a successor can change the live frontier. The original Turn
+still qualifies its own writeback and debit. A newer request revision remains
+eligible for an independent review.
+
+仅由新委派触发重规划时，准入回执保留原请求修订和停止条件。关联后继待办可能改变
+当前工作前沿，原 Turn 仍按自己的回执完成写回和扣额。更新的请求修订仍可独立评估。
 
 History selection also distinguishes this accepted administrative blocked replan
 from a delivered milestone. The existing TypeScript settlement owner qualifies
@@ -386,13 +435,40 @@ When a quota spend remains owed after verified writeback,
 obligation, Turn, registry/runtime route and spend source. Execute it unchanged.
 The typed blocked no-spend closeout has no spend command. In
 `spend_receipt_required`, the same idempotent spend
-writer restores the receipt without another debit. Refresh and recovery never
-spend automatically. JSON and normal/recovery Markdown expose the same step.
-Rejected recovery reports observed progress without offering a spend command.
+writer restores the receipt without another debit. Ordinary refresh and recovery
+report the remaining step. An explicit `refresh-state --settle-turn` may execute
+that command after verified writeback. A definitive `index_digest_conflict` with
+`appended=false` allows one retry of the same command within the original timeout.
+The retry rereads the original Turn and can replay a concurrent settlement. If
+the retry also loses its index comparison and readback verifies the exact debit
+from another writer, the adapter returns a settled replay. For an ambiguous
+outcome, it reads the receipts and returns any step still owed. JSON and normal/recovery Markdown expose the same step. Rejected recovery
+reports observed progress without offering a spend command.
+
+普通刷新与恢复返回原轮次剩余操作。显式指定 `refresh-state --settle-turn` 时，写回
+核验后可执行原结算命令。若确认 `index_digest_conflict` 且 `appended=false`，则在
+原超时窗口内用同一命令重试一次，重新读取原轮次。若重试也遇到索引冲突，但读回确认
+另一写入者已完成原轮次扣额，则返回结算成功的幂等结果。结果不明时读取回执并返回仍
+待执行的步骤。
 The raw Python refresh API returns `writeback_receipt_required` until its CLI
 caller appends the refresh receipt and rereads the chain; it must not offer a
-spend command before that point. Older guards without a persisted spend source
+spend command before that point. If the CLI stops in this interval, re-entering
+the same Todo-bound Turn returns receipt recovery even while the Todo is open
+and runnable. Replay the original delivery fields and sink options to finish
+the writeback receipt. The composed command can then settle that Turn.
+Older guards without a persisted spend source
 retain the existing heartbeat default.
+
+When a bound `quota spend-slot` returns `index_digest_conflict`, run the
+guard in `settlement_recovery.next_cli_actions`. It reads the original Turn.
+Execute its `settlement_owed.command` only when present. If another writer
+already settled the debit, the retry ends there. An unbound spend requires a
+fresh preview.
+
+已绑定轮次的 `quota spend-slot` 遇到索引冲突时，执行
+`settlement_recovery.next_cli_actions` 中的命令以核对原轮次。仅当返回
+`settlement_owed.command` 时才执行该命令。如果其他写入者已完成扣额，本次重试
+到此结束。未绑定轮次的扣额须重新预演。
 
 A rejected `refresh-state`, or an Agent's state-only maintenance update, also
 returns `settlement_recovery` when a persisted Turn still owes closeout. Its
@@ -784,23 +860,35 @@ loopx --format json quota should-run \
   --available-capability benchmark_runner
 ```
 
-A live `quota should-run` or executing `turn run-once` automatically remembers,
-through the admitted turn-start capability hook, these five runtime observations
-for the registered Agent on this host:
+A live `quota should-run`, executing `turn run-once`, committed `refresh-state` /
+`quota spend-slot` / `quota monitor-poll` settlement, or verified live external
+capability execution (such as Goal-bound `pr-review` or `issue-fix pr-lifecycle --fetch-metadata`)
+automatically remembers these five runtime observations for the registered Agent
+on this host:
 `network`, `benchmark_runner`, `external_evidence_poll`, `worker_bridge`, and
-`cli_bridge`. Later decisions, including `quota spend-slot` and `monitor-poll`
-rechecks, read that Agent's observations without repeating flags. Goal/project
-`available_capabilities` declarations are inherited dynamically; Agent observations
-never write back into Goal configuration or propagate to peer Agents.
+`cli_bridge`. In addition, when the host is not in a network-disabled sandbox
+(`CODEX_SANDBOX_NETWORK_DISABLED=1` / `LOOPX_OFFLINE=1`) and local GitHub CLI
+polling readiness (`gh` + configured auth/token) is detected, LoopX probes
+`external_evidence_poll` automatically by default (`probed`) so fresh Goals and
+Agents observe upstream PR/evidence dependencies out of the box without manual
+`agent-capabilities --execute` or `--available-capability` ceremony. Later
+decisions, including `heartbeat-prompt` pre-quota projection, `quota spend-slot`,
+and `monitor-poll` rechecks, read that Agent's effective availability without
+repeating flags. Goal/project `available_capabilities` declarations are
+inherited dynamically; Agent observations never write back into Goal configuration
+or propagate to peer Agents.
 The hook declares only its Agent-private write scope, returns no private payload,
 and fails in isolation; quota selection itself performs no provider or memory write.
 
-The scope is the resolved runtime root, registry path, Goal id and registered
-Agent id. Separate hosts/runtimes or registries do not inherit these observations.
-A reused Agent id in the same scope refers to the same runtime declaration;
-use distinct Agent identities for environments with different tools. Observations
-are caller declarations, not independently verified probe receipts. They persist
-until corrected or forgotten; omission of a flag does not revoke them.
+The scope is the resolved runtime root, canonical project `source_registry` path
+(unifying synced `registry.global.json` mirrors with the project's `.loopx/registry.json`),
+Goal id and registered Agent id. Separate hosts/runtimes or unrelated registries do
+not inherit these observations. A reused Agent id in the same scope refers to the
+same runtime declaration; use distinct Agent identities for environments with
+different tools. Explicit negative observations (`--unavailable-capability`)
+override both Goal inheritance and automatic host probes (`probed`), and are
+preserved across passive task-facing executions until explicitly cleared or replaced.
+Explicit and verified observations persist until corrected or forgotten. A forget masks the old mirror value on subsequent reads. Local readiness probes apply to the current invocation. A network-disabled host suppresses PR polling even with an earlier positive observation.
 
 ```bash
 # Read current Agent observations and inherited/effective declarations.
@@ -1159,6 +1247,19 @@ deferred-successor selection runs again. Missing vision checkpoints, closed
 stage succession, unsupported conditions, and continuous-monitor-as-gate
 repairs remain fail-closed and are not hidden by this wait path.
 
+An ordinary blocked advancement Todo without a qualified resume condition
+holds its own execution. It does not satisfy an ongoing Vision's acceptance
+gap when the recorded policy is `repeat_until_closed` or unspecified. Likewise,
+`pr_merged` conditions and `todo_done` successors pointing at an unclaimed or
+same-agent `blocked` advancement Todo hold only those specific items rather
+than entering `blocked_successor_items` or covering `vision_acceptance_gap`,
+preventing an active Goal lane from spinning idly on open PRs or self-owned
+blocked prerequisites. With no selectable work and no covering exact wait or
+declared blocker, the existing scoped Vision-gap replan lets the Agent review
+the actual blocker and find independent work. An explicit `as_needed` Vision
+can still wait on its blocked frontier. Background monitors keep their clocks
+and no-spend policy.
+
 For a single exact scheduled successor, the interaction contract allows a
 quiet no-op while the canonical `resume_at` condition has positive runtime-clock
 proof that it is still pending. It does not require a `monitor-poll` from an
@@ -1205,7 +1306,10 @@ an external-evidence observation, or a due `continuous_monitor` todo selected
 by `work_lane_contract.obligation=attempt_due_monitor`. For due monitor todos,
 pass `--todo-id` or `--target-key` plus a public `--result-hash`; unchanged
 polls update `last_checked_at`, `next_due_at`, and
-`consecutive_no_change` without appending `quota_slot_spent`:
+`consecutive_no_change` without appending `quota_slot_spent`.
+For an `attempt_due_monitor` lane, a target key identifies the selected Todo.
+To observe another due Monitor claimed by the same Agent, supply its exact
+`--todo-id`. Existing User gates and Turn bindings still apply.
 
 ```bash
 loopx quota monitor-poll --goal-id <GOAL_ID> \
@@ -1616,6 +1720,10 @@ so agent executors know to write newly discovered user/owner work with
 hiding it in `Next Action`, review docs, or chat. Multi-agent writes must also
 name `--bound-agent <registered-agent>` or `--goal-bound`; agent-scoped
 `user_gate` writes bind to the same agent named by `--blocks-agent`.
+For one blocked action, the template also sets `--unblocks-todo-id`. The Agent
+links the smallest Todo that actually needs the owner's action, splitting it
+from any independent work bundled in the same Todo. The gate's notice and
+independent work can both be admitted by the next guard.
 When available, `quota should-run` keeps next-action signals separate:
 `active_state_next_action` is the compatibility `## Next Action` display,
 `latest_run_recommended_action` is a historical run recommendation, and
@@ -1655,13 +1763,19 @@ The basis binds the complete registered roster, source Goal identity/lifecycle/
 routing and narrative facts, the selected task's semantic facts, and the actor's
 latest bound step. It is a source-facts fence, **not a canonical Goal intent
 revision**. Ordinary peer Todo edits and peer step receipts do not change this
-actor's basis. Same-actor concurrent writers using one basis cannot both commit;
-`next_action_basis_conflict` returns the current basis and selected task for
-reread and rejudgment. The writer rechecks the source under existing locks before
-appending the receipt. This does not CAS or lock the canonical Todo transaction;
-a concurrent provider commit may leave an obsolete historical step, which the
-next read discards. Without the optional flag, it captures a fresh invocation
-basis; it cannot detect a model's older planning read outside that invocation.
+actor's basis. Same-actor concurrent writers using one basis cannot both commit.
+A Todo-bound managed Turn retains the basis in its work admission receipt, even
+when this is the first step on the lane. `refresh-state --turn-instance-id`
+checks that basis against current facts. A conflict returns
+`next_action_basis_conflict`; settle the original Turn without a step update and
+start the next step from a fresh guard. The complete captured lane remains
+available for inspection. Historical receipts without an admission basis can
+use a fresh explicit `--next-action-basis`. Outside a Turn, omitting the flag
+checks the facts read during the command invocation.
+
+The writer rechecks the source under existing locks before appending the
+receipt. The canonical Todo transaction commits separately. If it commits
+concurrently, the next read discards any obsolete historical step.
 
 **Default behavior change:** `refresh-state --next-action` now requires a
 registered `--agent-id` and an eligible selected advancement Todo, for both
@@ -1798,6 +1912,11 @@ trigger uses a fresh Turn identity to evaluate the live frontier; it never
 re-executes or spends for the closed Turn. Native Goal runtimes continue to that
 fresh guard instead of blocking the Goal. Explicit Goal stop or quota pause
 still takes precedence. Actual fresh-Turn waits retain their existing backoff.
+New scheduler decisions expose App cadence, applicability, and follow-up
+commands only under `scheduler_hint.app_automation`. This includes shutdown,
+minimum-interval waits, and the explicit unavailable state for schedulers owned
+outside the App. A saved decision retains its original representation. Older
+Codex state still uses its recorded state key when it is the selected authority.
 For Codex App and local schedulers, `recommended_interval_minutes` is the next
 target interval. For Codex App heartbeats, `recommended_rrule` is emitted only
 when `app_automation.stateful_backoff.apply_needed=true`; if the desired RRULE is
@@ -1806,7 +1925,7 @@ If that match still needs a reset-token/identity binding,
 `stateful_backoff.ack_needed=true` and the bound ack runs without a host update.
 When an apply is required but `automation_update` is unavailable in the
 session, `app_automation.fallback_hint` carries the bounded `loopx-apply-rrule`
-command for the resolved automation (backup `codex-dev.db`, sync TOML+SQLite,
+command for the resolved automation (back up the selected App database, sync TOML+SQLite,
 run the bound ACK). Direct SQLite edits bypass the app API, so the fallback is
 projected only for this gap and never as the routine path; an unresolved
 automation id projects `available=false` and requires the pasteable heartbeat
@@ -1823,10 +1942,16 @@ CLI-produced ACK hints bind that argument vector to the exact registry and
 effective runtime root that produced `quota should-run`. Hosts must execute the
 complete vector; stripping its leading global options can route a
 project-launched ACK into project-local scheduler state instead of the shared
-control plane. `fallback_hint.cli_args` receives the same registry binding, and
-its `--turn-instance-id` value is always the reference the current host shell can
-expand: `"${LOOPX_TURN:?}"` on POSIX and `$LOOPX_TURN` on native Windows, so a
-PowerShell host does not replay an empty Turn. When the decision is
+control plane. `fallback_hint.cli_args` receives the same registry and runtime
+root bindings. The bridge reads `scheduler_hint.app_automation` from the
+complete decision. It accepts a legacy `codex_app` packet from an earlier CLI
+version. An executable-bound guard also passes its selected CLI to the
+bridge. When that installation ships an executable POSIX fallback launcher
+beside the CLI, the command also names that launcher. For older saved commands
+without a runtime root, the registry route supplies it. When the Turn is still
+expressed as a shell variable, the
+fallback's `--turn-instance-id` uses `"${LOOPX_TURN:?}"` on POSIX and
+`$LOOPX_TURN` on native Windows. When the decision is
 heartbeat-receipted, ACK, failure, and fallback hints also bind the originating
 concrete `turn_instance_id`, and `fallback_hint.route_binding.turn_instance_bound`
 records whether that binding is present. The follow-up rebuilds the same
@@ -2107,7 +2232,7 @@ Codex turn actually consumes quota. The smallest public-safe event is
 ```
 
 The public fixture is
-[`examples/quota-slot-spend-event.example.json`](https://github.com/huangruiteng/loopx/blob/main/examples/quota-slot-spend-event.example.json).
+[`examples/quota-slot-spend-event.example.json`](https://github.com/loopx-project/loopx/blob/main/examples/quota-slot-spend-event.example.json).
 
 Validation rule:
 

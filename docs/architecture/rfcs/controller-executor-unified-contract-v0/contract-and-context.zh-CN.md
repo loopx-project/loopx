@@ -14,14 +14,52 @@ Turn 的 ready 决策。Host 将该原件交给既有 saved-capture 展示/reade
 readiness 路径，不补造 Turn。这只是有界的 Host 交接修复，不代表 C1 切换、已安装
 采用，或模型费用与长程收益已取得资格。
 
-源码实际共享的部分比输出名称体现的更多。`_emit_quota_result` 在
-`_project_quota_cli_payload` 选择普通 CLI 压缩或 `buildTurnEnvelope` **之前**，
-已经捕获完整决策。后者委托 TypeScript owner，Python 模块是传输 adapter。
+普通 CLI 切换让每个已形成决策的 `quota should-run` 在 capture **之前**复用既有
+TypeScript `composeCompleteTurnDecision` owner。当前 guard 使用同一来源，
+已退役 `--turn-envelope` 和 `--complete-turn`。显式关闭 context delivery 时，
+完整来源以内联形式返回，不选择旧格式，也不打开渐进交付；完整 Goal 材料的取得与
+此展示选择分开。CLI 中选择 compactor 或 `buildTurnEnvelope` 的活跃分支删除。
+Status、plan 与 scheduler-observation 保留各自用途。已保存捕获保留原版本、摘要
+与恢复身份。
+普通 CLI 切换同时删除准入上下文收集和捕获前组合里仅为 JSON 调用保留的格式例外。
+调度观察继续使用独立的只读展示。新运行时包独立核对提交源码和安装端默认 C1。
+受支持配置采用、匹配单会话成果及全成本仍各自需要验收证据。
+
+当前 model-behavior portfolio 的 should-run 输入也复用该完整来源 owner，不再把
+已退役 CLI compactor 当作产品默认路径。候选上下文、规划关系、任务续接与诊断事实
+保留。Crowded 回归的 pretty JSON 从压缩后的 86,172 字节变为完整的 121,318 字节
+（原来源 120,963 字节）；旧 90,000 字节压缩输出允许量只刻画历史 fixture，不约束
+新的完整 carrier。Wire/page 上限和终态 actor 的十次调用预算不变。冻结的 raw/v0
+模型对照继续独立保留。
+
+Benchmark worker 在启动模型前拒绝显式历史交付选项。历史实验使用原记录的产品
+与 runner 版本复现；当前 heartbeat 和 checkpoint 准备共用 C1 producer。
+
+Todo 验收完成、replan-successor 返回及 blocked-completion 恢复的当前续接计划复用
+既有 TypeScript 结算 composer，保留原身份、路由与已提供的 lease 证明。JSON 与
+Markdown 展示随写回执行的运行时扣额，不再要求模型执行第二条 spend 命令。
+当前终态 qualifier 校验原 effect 的已提交回执，拒绝缺失、其他身份、未知或未提交
+的回执及模型重复 spend。副作用之后的命令失败仍停止 actor；独立提交的写回／扣额
+回执不回滚，也不能报告为不存在。历史 plan 展示／解码继续支持；这些工程检查
+不代表真实模型采用或成本收益。
 Quota capture 与 Turn journal capture 都调用
 [`decision_capture.py`](../../../../loopx/control_plane/turn_driver/decision_capture.py)
 中的 `write_decision_capture`。原生上下文交付与显式宿主 handoff 也复用该模块和既有
 context-delivery owner。C1 应收敛剩余的组合逻辑与消费者假设，不另建 capture service，
-也不重写已经共享的差分与 native-resume 逻辑。
+也不重写已经共享的差分与 native-resume 逻辑。请求保存原 capture 时，公布的
+`detail_ref.full_decision` 复用既有不可变 reader sidecar：先将路由纳入签名，再在
+capture 发布后写入最终字节摘要，避免循环自哈希。Reader 发布失败仍保留已提交
+来源和回执；读取不重新准入或结算工作。
+
+同一份冻结的 `ef099ae3` small/crowded/multi-agent quota fixture，JSON 字符数为
+**23,289/42,965/25,514 → 24,984/53,441/29,574**，Markdown 为
+**7,476/8,143/6,441 → 25,083/53,543/29,674**。完整 Goal 字节此前需要另行读取，
+完整 Markdown carrier 现保留所有来源字段。这些只是 stdout 测量，不代表模型费用、
+时延或验收成果。保留原 JSON 25k/51k/26.5k 与 Markdown 10k/17k/7k 上限失败。
+新有界上限两种格式均为 26k/55k/31k，行数限制不变。Crowded 减 small 的 JSON
+增长为 19,676 → 28,457 字符：每 Todo 允许量调整为 600，固定 9,700 允许量不变。
+此工程校准不豁免独立的匹配单会话成果／完整成本 gate、其他 Host、打包、安装采用
+或原生 Windows 验收。
 
 可选 host poll 也是该次原始观测的一部分。来源保真切片在 capture 前仅记录一次
 `--record-host-poll`，普通 CLI、envelope 与原生上下文交付复用同一回执；恢复读取不再
@@ -79,6 +117,13 @@ settlement plan 在投影中保留，改变其 Turn 身份会改变 action signa
 排除了直接把现有有界 envelope 原样提升成完整契约的路线，**不证明当前发生权限丢失**：
 recommendation 属于诊断，未知字段是合成输入，完整来源承诺仍能区分两份输入。
 没有测量模型收益。
+
+发布用宿主提示决策探针的真实 external-wait 场景，经既有完整来源 TypeScript owner
+组合。Thin 与 brief 在每批探针中接收同一份已检查来源，保留完整任务和停止正文；
+场景校验器直接读取来源 portfolio，不再构造旧压缩包。四个独立的小型决策对照仍为
+合成输入，冻结的 raw/v0 模型语料和受支持历史 reader 不变。这只迁移资格验证输入，
+不切换普通 CLI writer，也不证明已安装 Host 采用；provider 执行仍须显式 release
+opt-in，脚本探针通过不代表模型行为、结算、验收成果或完整成本已经取得资格。
 
 ### 差分上下文
 
@@ -323,6 +368,13 @@ context delivery 开关组合下的完整来源相等；可选 full recovery 保
 不代表原生 session 捕获或 benchmark/模型成果。此前只要外层 source hash 相符，
 `replan-view` 就会接受不支持的版本或无效的内部绑定；现在复用既有完整契约 validator，
 未版本化的历史读取保留原解码器。
+捕获中的合同已共享 Vision 写入指引所有者时，校验摘要的分阶段写回读取会引用
+结算方案内的完整指引，引用在同一响应内解析。可执行步骤与原捕获保留原绑定和正文。
+显式请求详情或读取时未校验捕获摘要，写回合同保留内联指引。
+已绑定待办的定期重规划复用首读使用的已验证成果导航。复审展开相关成果，
+为可独立推进的成果给出状态计数和精确读取引用。原 capture 仍提供全部要求、
+工作关联和证据来源。关系缺失或冲突、来源修订变化、待办尚未绑定或有其他重规划
+触发时，继续交付完整复审索引。这只改变复审交付，保留原行动、写入和结算契约。
 successor 写入指引现已在完整 capture 前绑定到已决定的 Turn，复用历史 staged
 读取的同一格式化 owner。完整契约包含原 Turn/Goal 绑定，以及结束前完成创建回执
 所返原结算、不得执行 successor 的义务；后续现代材料读取不再追加第二次绑定。
@@ -394,6 +446,16 @@ Draft，不是仅等待评审。尚无模型或成本收益证据。历史 effec
 | `turn_driver/decision_capture.py` 与 `cli_commands/quota_capture.py` | 复用不可变 capture、校验读取器和 full/delta 交付。首次交付和保存后恢复必须重建同一契约；不能仅因 Turn 身份相同，就把某投影的 continuity baseline 用于另一投影。 |
 | `benchmark/runtime/worker.py`、`benchmark/runtime/sessions.py` 与 `scripts/external_scheduler_worker.py` | 迁移它们实际调用的产品入口。保留评估配置与外层唤醒归属，不新增 benchmark 专用转换，也不把 managed-host 测试算作 attached-host 验收。 |
 
+当前 heartbeat 生成器通过 `interaction_contract` 交付目标选择、必读和原 Turn
+结算。已保存的 bootstrap 在唤醒时重新调用该生成器。树内所有生成调用都已采用
+此路径，因此退役旧 envelope 专用指令和额外提示词预算。已有 capture 中的工作
+继续由记录的恢复 reader 读取。
+
+普通 quota 和 Turn producer 现在都调用 `compose_turn_decision`。
+[File/SQLite 旧 packet 退役回归](../../../../tests/control_plane/test_protocol_packet_retirement_cli.py)
+从默认 quota 输出补读原 Complete Turn，再交给生产 Host 请求与提示组装器，
+覆盖首次输出与沿用原结算身份的重放。旧 envelope 继续服务历史恢复和模型行为语料的旧版对照组。
+
 替换任一接缝前，实现 PR 记录源路径、字段或指令条款、当前 reader、目标 owner、表示、
 恢复与退役条件。字段搬迁须包含引用解析；删除诊断须证明其中不含动作、权限、必读或
 验收义务。未知数据不得静默消失；未知的必需执行语义也不能靠转发 JSON 就变安全，
@@ -451,17 +513,47 @@ reader；这个分阶段边界保留普通 quota writer 和 thin-heartbeat 的�
 decoder 前证明 export、旧版本 readback 与降级行为；满足受支持保留/升级边界前保留旧
 reader。本文不单独授权破坏性迁移。
 
+#### C1 切片：Host 请求装配归一个模块
+
+**提案。** 让现有 Turn Host 请求构造器统一负责新派发和绑定原 capture 的恢复请求。
+Core 和 Host 要能独立演进，改一次请求形状就应只改一处。这个切片的收益是减少版本或
+来源绑定发生偏差的位置。延迟、token 和任务成果收益尚无依据。
+
+| `225eb7a244` 的现状 | 拟定职责 |
+| --- | --- |
+| [执行器](../../../../loopx/control_plane/turn_driver/executor.py#L202) 装配请求字段，另有一条为派发预检准备输入的路径。 | 现有构造器在预检前从选定 plan 和绑定来源准备请求，派发校验这份请求。此后若发生涉及校验范围的字段变动，须沿用现有校验再次检查。 |
+| [Capture 发布](../../../../loopx/control_plane/turn_driver/decision_capture.py#L134) 发布原始来源，同时合并请求字段，按版本移除或恢复字段。 | Capture 负责暂存、核对和发布原记录，再返回绑定后的 plan。删除发布环节的请求装配，由构造器通过现有按版本读取的入口处理历史请求。 |
+| [Generic stdio 序列化](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) 看到 `work_contract` 后再次调用请求形状转换。 | 序列化已准备好的请求，删除 stdio 的形状选择，保留现有传输限制和内部审计字段过滤。 |
+
+复用现有 TypeScript 来源、身份和权限校验、Python 请求构造器及历史版本 reader。
+保留各处校验的权威依据与时机。传输拒绝和 Quiet-Turn 跳过在暂存 capture 前处理。
+在保留执行名额和发布 capture 前，校验暂存来源，并确认最终请求版本与所选 generic
+adapter 匹配。恢复时，工作来源取自原 capture，会话绑定和重试指引沿用本次尝试的核验结果。
+请求和结果的版本、字段、CLI 选项、journal 格式、默认行为及 effect/结算权威沿用
+当前实现。无需引入协商、
+新协议族或新的实现层。回退只需还原重构，无数据迁移。
+
+验收要求 capture 发布和 stdio 两处分别删掉请求装配与形状推断，Host adapter 无需补写
+同类分支。按基线与候选对比内置 Codex 和 generic stdio，覆盖新 v1、可恢复的历史 v0/v1、
+无效或缺失原始来源、不兼容的 adapter 版本。核对版本、Turn 身份、来源摘要、材料引用和
+任务原文，包括原标量值。覆盖原生 Host 失败后按重新核验的会话绑定重试，以及
+Quiet-Turn 跳过时未发布 capture、未启动 Host。已保存结果的恢复无需再次调用 Host，
+已结算 Turn 重放读回原回执且只写回、扣额一次。
+优先复用现有 Host 切换、decision capture 和 journal 重放用例
+（`test_complete_host_request_cutover.py`、`test_turn_host_decision_capture.py` 和既有
+journal replay 覆盖）。如果无法在保全上述行为的前提下删除两处分支，则撤回该切片。
+
 #### Turn 消费方准备与指令保真
 
 独立 Turn 提案让普通 quota producer 保持已记录契约；更广的 quota／heartbeat 切换
 仍归父提案。未迁移 producer 的测试须守住这个边界。当前 Turn 规划直接消费完整来源，
 发布自己的不可变 capture；新组合来源与较早 executor envelope 错配时继续拒绝。
 
-原生所选 Task 的准备阶段仍把同一经校验来源私下适配给
-`StewardTurnHost.prepare_native_task` 及其现有验证 receiver。该临时 v0 adapter
-不会成为第二份发布的 Host 输入或保存的候选 decision。这个共同部署的准备 API
-仍由父提案在 active-reader 退役时迁移；lease 规则继续归原 owner，正常请求和
-capture 只使用完整来源。
+原生所选 Task 的准备阶段把经校验的完整 Turn 来源作为 `work_contract` 交给现有
+验证接收端，后者通过 `turn_host_lineage` 解析所选 Todo。携带历史 `turn_envelope`
+的请求仍使用保留的解码器。当前的准备、Host 输入和 capture 均使用完整来源。认领、
+拒绝和恢复继续由现有 lease owner 负责。
+[原生托管会话回归](../../../../tests/test_native_steward_turn_host.py)
 
 原生所选 Task 在 kernel delivery guard 之前准备普通 managed lease，并在模型后验证时
 复用该 proof。claim 标签本身不足，不能借用另一次执行的 lease。来源检查先于独立

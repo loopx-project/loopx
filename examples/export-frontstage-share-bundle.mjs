@@ -7,9 +7,11 @@ import { existsSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveTestPython } from "../scripts/test-python.mjs";
+import { legacyDashboardDir, legacyDashboardRelpath } from "./legacy-dashboard-paths.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const dashboardDir = resolve(repoRoot, "apps/presentation/dashboard");
+const dashboardRelpath = legacyDashboardRelpath(repoRoot);
+const dashboardDir = legacyDashboardDir(repoRoot);
 const homepageDir = resolve(repoRoot, "apps/presentation/site");
 const defaultOutDir = resolve("/tmp", "loopx-frontstage-share-bundle");
 const statusFileName = "status.frontstage-share.json";
@@ -188,7 +190,7 @@ async function copyInteractiveCasePages(siteDir) {
       if (/^(?:https?:|\/)/.test(href)) return match;
       const source = relative(repoRoot, resolve(dirname(sourcePath), href));
       if (source === showcaseCatalogPath || source.startsWith("../")) return match;
-      return `href="https://github.com/huangruiteng/loopx/blob/main/${source}"`;
+      return `href="https://github.com/loopx-project/loopx/blob/main/${source}"`;
     });
     await writeFile(targetPath, html);
   }
@@ -468,7 +470,7 @@ async function main() {
   }
 
   if (!existsSync(resolve(dashboardDir, "node_modules"))) {
-    throw new Error("apps/presentation/dashboard/node_modules is missing; run `npm ci` in apps/presentation/dashboard first");
+    throw new Error(`${dashboardRelpath}/node_modules is missing; run \`npm ci\` in ${dashboardRelpath} first`);
   }
 
   await rm(outDir, { force: true, recursive: true });

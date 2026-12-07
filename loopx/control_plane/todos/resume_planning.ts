@@ -7,7 +7,7 @@ import {
 } from "../runtime_decode.ts";
 import {
   diagnoseTodoResumeCondition, type ResumeConditionDiagnosis,
-  evaluateTodoResumeConditions, TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+  evaluateTodoResumeConditions, todoResumeClockDeadline, TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
   resumeConditionHasKnownPendingTarget,
 } from "./resume_condition.ts";
 
@@ -178,9 +178,20 @@ function successorWaits(resumeBlocked: readonly Item[], deferredItems: readonly 
     .filter((entry) => {
       const lane = claimLane(entry, agent);
       const condition = jsonObject(entry.payload.resume_condition);
+      const targetClaim = readAgent(condition?.target_claimed_by);
+      const selfBlockedAdvancementTarget = entry.diagnosis?.kind === "todo_done" &&
+        (condition?.target_status ?? entry.targetStatus) === "blocked" &&
+        (condition?.target_task_class ?? entry.targetClass) === "advancement_task" &&
+        (targetClaim === null || targetClaim === agent);
+      const unclaimedWaitingOnOtherPeer = lane === "unclaimed" &&
+        entry.diagnosis?.kind === "todo_done" &&
+        targetClaim !== null && targetClaim !== agent;
       return entry.payload.task_class === "advancement_task" &&
         (lane === "current_agent" || lane === "unclaimed") && entry.resume !== null &&
         condition?.satisfied === false && entry.diagnosis?.state === "pending" &&
+        entry.diagnosis.kind !== "pr_merged" &&
+        !selfBlockedAdvancementTarget &&
+        !unclaimedWaitingOnOtherPeer &&
         (entry.diagnosis.kind !== "monitor_changed" ||
           resumeConditionHasKnownPendingTarget(condition, entry.payload));
     }).map((entry) => ({ ...entry, payload: {
@@ -316,12 +327,34 @@ interface DisplayOptions {
   count: JsonObject[string];
 }
 
+function fairBoundedItems(items: readonly Item[], baseLimit: number): Item[] {
+  if (baseLimit <= 0) return [];
+  if (items.length <= baseLimit) return [...items];
+  const buckets = new Map<string, number[]>();
+  for (const [index, entry] of items.entries()) {
+    const key = entry.claim ? `agent:${entry.claim}` : "__unclaimed__";
+    const bucket = buckets.get(key) ?? [];
+    bucket.push(index); buckets.set(key, bucket);
+  }
+  const effectiveLimit = Math.max(baseLimit, buckets.size);
+  if (items.length <= effectiveLimit) return [...items];
+  const perBucket = Math.max(1, Math.floor(effectiveLimit / buckets.size));
+  const selected = new Set<number>();
+  for (const bucket of buckets.values()) {
+    for (const idx of bucket.slice(0, perBucket)) {
+      if (selected.size < effectiveLimit) selected.add(idx);
+    }
+  }
+  for (let idx = 0; idx < items.length; idx++) if (selected.size < effectiveLimit) selected.add(idx);
+  return items.filter((_, idx) => selected.has(idx));
+}
+
 function deferredVisibility(items: Item[], candidates: Item[], options: DisplayOptions): JsonObject {
   const { agent, limit, hasCount, hasVisibleCount, count } = options;
   return items.length || candidates.length || hasVisibleCount ? {
     deferred_count: hasCount ? count : items.length,
     deferred_visibility_limit: limit, deferred_items: payloads(items, limit),
-    deferred_resume_candidates: payloads(candidates, limit),
+    deferred_resume_candidates: payloads(fairBoundedItems(candidates, limit)),
     ...(agent ? claimLanes(candidates, agent, limit, "deferred_resume") : {}),
   } : {};
 }
@@ -338,10 +371,7 @@ function blockedVisibility(resumeBlocked: Item[], monitorItems: Item[], options:
   } : {};
 }
 
-/** One read-only decision for quota lanes, replan candidates and exact waits.
- * No mutation, claim, lease grant, monitor poll, or recovery effect is emitted. */
-export function projectTodoResumePlanning(value: unknown): JsonObject {
-  const request = requireJsonObject(value, "resume planning request");
+function planningSources(request: JsonObject) {
   if (request.schema_version !== RESUME_PLANNING_REQUEST &&
       request.schema_version !== REFERENCED_RESUME_PLANNING_REQUEST) {
     throw new EffectRuntimeRequestError("resume planning schema mismatch");
@@ -354,7 +384,30 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
       return request.records.map(item);
     })()
     : null;
-  const sources = decodeSources(request.sources, records);
+  return decodeSources(request.sources, records);
+}
+
+/** Read candidates from the compact history snapshot, including deadlines now due. */
+export function blockedSuccessorDeadlines(request: JsonObject, agent: string) {
+  const sources = planningSources(request);
+  return unique([...sources.items, ...sources.backlog_items, ...sources.first_open_items,
+    ...sources.resume_blocked_items]).flatMap(entry => {
+    const lane = claimLane(entry, agent);
+    const todoId = id(entry.id);
+    if (!todoId || !entry.resume || entry.status !== "blocked" || entry.done ||
+        entry.payload.task_class !== "advancement_task" ||
+        (entry.payload.archive_state != null && entry.payload.archive_state !== "active") ||
+        (lane !== "current_agent" && lane !== "unclaimed")) return [];
+    const deadline = todoResumeClockDeadline({...entry.payload, resume_when: entry.resume});
+    return deadline === null ? [] : [{todoId, resumeWhen: entry.resume, deadline}];
+  });
+}
+
+/** One read-only decision for quota lanes, replan candidates and exact waits.
+ * No mutation, claim, lease grant, monitor poll, or recovery effect is emitted. */
+export function projectTodoResumePlanning(value: unknown): JsonObject {
+  const request = requireJsonObject(value, "resume planning request");
+  const sources = planningSources(request);
   diagnoseSources(sources);
   const display: DisplayOptions = {
     agent: optionalNonEmptyString(request.agent_id, "agent_id"),
@@ -389,12 +442,13 @@ export function projectTodoResumePlanning(value: unknown): JsonObject {
   const resumeBlocked = blocked(sources.resume_blocked_items.length ? sources.resume_blocked_items
     : [...sources.items, ...sources.backlog_items, ...sources.first_open_items]);
   const blockedWaitItems = display.agent ? ordered(unique([
-    ...sources.items, ...sources.backlog_items, ...sources.first_open_items,
+    ...resumeBlocked, ...sources.items, ...sources.backlog_items, ...sources.first_open_items,
   ])).filter(entry => {
     const lane = claimLane(entry, display.agent!);
-    return entry.status === "blocked" && !entry.done && entry.ready !== true &&
-      ["blocker", "advancement_task"].includes(String(entry.payload.task_class)) &&
-      (lane === "current_agent" || lane === "unclaimed");
+    if (entry.done || entry.ready === true || (lane !== "current_agent" && lane !== "unclaimed")) return false;
+    return (entry.status === "blocked" && ["blocker", "advancement_task"].includes(String(entry.payload.task_class))) ||
+      (entry.status === "open" && entry.payload.task_class === "advancement_task" && entry.ready === false &&
+        entry.diagnosis?.kind === "pr_merged" && entry.diagnosis.state === "pending");
   }) : [];
   const monitorItems = monitorBlocked(resumeBlocked);
   const waits = payloads(successorWaits(resumeBlocked, deferredItems, display.agent));

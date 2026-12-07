@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+import os
+from pathlib import Path
 from typing import Any
 
 from .review_body import (
     AUTHOR_OWNED_APPROVAL_FALLBACK_TITLE,
     AUTHOR_OWNED_REQUEST_CHANGES_FALLBACK_TITLE,
     REQUIRED_FINAL_SECTIONS,
+    REVIEWER_DECLARATION_SOURCES,
     REVIEW_SECTION_TITLES,
     review_body_requirements,
 )
@@ -16,7 +19,77 @@ from .architecture_assessment import ARCHITECTURE_ASSESSMENT
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 26
+REVIEW_POLICY_REVISION = 27
+
+PRIVATE_VERIFY_TREES_MOUNT_ENV = "LOOPX_PRIVATE_VERIFY_TREES_DIR"
+PRIVATE_VERIFY_TREE_MOUNT_SCHEMA = "private_verify_tree_mount_v0"
+
+
+def resolve_private_verify_tree_mount(
+    *,
+    mount_dir: str | Path | None = None,
+    goal: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve optional private VerifyTree pack mount without leaking local paths."""
+    raw_dir: object = mount_dir
+    if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
+        raw_dir = os.environ.get(PRIVATE_VERIFY_TREES_MOUNT_ENV)
+    if (raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip())) and isinstance(goal, Mapping):
+        metadata = goal.get("metadata")
+        if isinstance(metadata, Mapping):
+            raw_dir = metadata.get("private_verify_trees_dir")
+        if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
+            raw_dir = goal.get("private_verify_trees_dir")
+    text = str(raw_dir).strip() if isinstance(raw_dir, (str, Path)) else ""
+    if not text:
+        return {
+            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+            "status": "skipped_unmounted_public_contributor",
+            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+            "public_redaction_required": True,
+        }
+    try:
+        root = Path(text).expanduser()
+        if not root.is_dir():
+            return {
+                "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+                "status": "unavailable_unmounted",
+                "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+                "public_redaction_required": True,
+            }
+        packs_dir = root / "packs"
+        if packs_dir.is_dir():
+            pack_entries = [
+                entry for entry in packs_dir.iterdir()
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.suffix in {".json", ".py"})
+            ]
+            has_content = bool(pack_entries)
+            pack_count = len(pack_entries)
+        else:
+            root_entries = [entry for entry in root.iterdir() if not entry.name.startswith(".")]
+            has_content = bool(root_entries)
+            pack_count = 0
+    except OSError:
+        return {
+            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+            "status": "unavailable_unmounted",
+            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+            "public_redaction_required": True,
+        }
+    if not has_content:
+        return {
+            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+            "status": "unavailable_empty_mount",
+            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+            "public_redaction_required": True,
+        }
+    return {
+        "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+        "status": "mounted_available",
+        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+        "pack_count": pack_count,
+        "public_redaction_required": True,
+    }
 
 # Agent-consumed prose is observable behavior even when JSON shape is stable.
 # Reuse the existing semantic verdicts; this is evidence within the same review.
@@ -271,7 +344,7 @@ SCOPE_COVERAGE_ASSESSMENT = {
 # so a gap here makes the result unpublishable rather than blocking the author.
 REVIEWER_DECLARATION = {
     "actor_kinds": ["model_agent", "human_operator"],
-    "declaration_sources": ["runtime_reported", "self_reported"],
+    "declaration_sources": list(REVIEWER_DECLARATION_SOURCES),
     "fields": ["actor_kind", "declaration_source"],
     "model_agent_fields": ["declared_model", "declared_provider"],
     "body_marker": "Reviewer:",
@@ -279,7 +352,8 @@ REVIEWER_DECLARATION = {
         "Every result names who wrote it. actor_kind is model_agent or human_operator. "
         "A model_agent gives declared_model and declared_provider in ordinary "
         "product-family wording, and the published body repeats actor_kind, model and "
-        "provider on exactly one visible `Reviewer:` line, so a reader on another host "
+        "provider as separate fields on exactly one visible `Reviewer:` line "
+        "(for example, `Reviewer: model_agent · MODEL · PROVIDER · self_reported`), so a reader on another host "
         "or organization can tell a model wrote the review and weigh it without private "
         "context. declaration_source records whether the host runtime reported the "
         "identity or the reviewer stated it; a reviewer that cannot observe its exact "
@@ -1465,7 +1539,11 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
     }
 
 
-def build_review_plan(item: Mapping[str, Any]) -> dict[str, Any]:
+def build_review_plan(
+    item: Mapping[str, Any],
+    *,
+    private_verify_tree_mount: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     areas = {
         str(area) for area, count in _as_mapping(item.get("areas")).items() if count
     }
@@ -1513,15 +1591,25 @@ def build_review_plan(item: Mapping[str, Any]) -> dict[str, Any]:
     number = item.get("number")
     head_oid = str(item.get("head_oid") or "").strip()
     target_key = f"{number}@{head_oid}" if number and head_oid else None
+    item_repository = str(item.get("repository") or "").strip() or None
+    mount_status = (
+        dict(private_verify_tree_mount)
+        if isinstance(private_verify_tree_mount, Mapping)
+        else dict(item["private_verify_tree_mount"])
+        if isinstance(item.get("private_verify_tree_mount"), Mapping)
+        else resolve_private_verify_tree_mount()
+    )
     return {
         "schema_version": "pull_request_review_plan_v1",
         "contract_ref": "agent_response_contract.review_execution_contract",
         "target": {
+            **({"repository": item_repository} if item_repository else {}),
             "number": number,
             "base_ref": item.get("base_ref"),
             "head_oid": head_oid or None,
             "exact_head_key": target_key,
         },
+        "private_verify_tree_mount": mount_status,
         "applicability": {
             "areas": sorted(areas),
             "code_change": code_change,
@@ -1564,6 +1652,7 @@ def build_review_plan(item: Mapping[str, Any]) -> dict[str, Any]:
         "result_template": {
             "schema_version": "pull_request_review_result_v1",
             "review_policy_revision": REVIEW_POLICY_REVISION,
+            **({"target_repository": item_repository} if item_repository else {}),
             "target_exact_head": target_key,
             "evidence": {
                 evidence_id: {"status": "unverified"}

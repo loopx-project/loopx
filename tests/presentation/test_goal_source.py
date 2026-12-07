@@ -260,3 +260,67 @@ raise SystemExit(main(['--format','json','--registry',sys.argv[1],'registry']))
     latest = inspect_registry(registry)["goals"][0]
     assert latest["state_file_abs"] == str(second.resolve())
     assert latest["state_file_exists"] == (not first_exists)
+
+
+def test_goal_source_document_and_catalog_status_share_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import loopx.registry as registry_mod
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.status import goal_source
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_effect(method, payload):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "presentation.goal_sources.document_plan":
+            return {"path": "README.md", "repo": str(tmp_path)}
+        if method == "presentation.goal_sources.document":
+            return {"document": payload["document"]["text"]}
+        if method == "presentation.goal_sources.project":
+            ns = payload["links"][0]["namespace"]
+            return {"goals": [{"id": "linked-1", "source_access": {"namespace": ns}}]}
+        if method == "presentation.goal_sources.status":
+            return {"ok": True, "goal_id": payload["row"]["id"]}
+        raise AssertionError(f"unexpected method: {method}")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_effect)
+
+    reader = goal_source.GoalSourceReader.__new__(goal_source.GoalSourceReader)
+    reader.source = SimpleNamespace(
+        namespace="n0",
+        python=sys.executable,
+        goal_document_snapshot=None,
+        describe=lambda: {"namespace": "n0"},
+        read_registry_goal=lambda _gid: {"id": "g1"},
+        check_access=lambda _gid: None,
+        _execute=lambda _argv: json.dumps({"text": "ok"}),
+    )
+    reader.registered_status = lambda *_a, **_kw: {}
+    doc = reader.document("g1")
+    assert doc["document"] == "ok"
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    revisions.clear()
+    raw_source = manifest()
+    parsed = goal_source.GoalSource.parse(raw_source)
+    monkeypatch.setattr(registry_mod, "registry_goals", lambda _reg: [])
+    catalog = goal_source.GoalSourceCatalog(
+        tmp_path / "registry.json", tmp_path, history_projector=explore_history_rows,
+    )
+    catalog._readers[parsed.namespace] = SimpleNamespace(
+        source=parsed,
+        registered_status=lambda _gid: {
+            "run_history": {"goals": [{"id": parsed.goal_id, "registry_member": True, "latest_runs": []}]},
+        },
+    )
+    status = catalog.status(
+        "linked-1",
+        registry={"goal_source_links": [{"parent_goal_id": "parent-1", "source": raw_source, "workspace_goal_id": "linked-1"}]},
+    )
+    assert status == {"ok": True, "goal_id": "linked-1"}
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

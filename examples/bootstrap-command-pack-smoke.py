@@ -19,19 +19,23 @@ from loopx.control_plane.testing.continuation_verb_guard import (  # noqa: E402
 
 
 def run_json(*args: str, env: dict[str, str] | None = None) -> dict[str, object]:
-    process_env = os.environ.copy()
-    process_env.pop("CODEX_THREAD_ID", None)
-    if env:
-        process_env.update(env)
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
-        cwd=REPO_ROOT,
-        env=process_env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="bootstrap-command-pack-home-") as isolated_home:
+        process_env = os.environ.copy()
+        for key in ("CODEX_THREAD_ID", "CODEX_HOME", "LOOPX_RUNTIME_ROOT", "LOOPX_REGISTRY"):
+            process_env.pop(key, None)
+        process_env["HOME"] = isolated_home
+        process_env["USERPROFILE"] = isolated_home
+        if env:
+            process_env.update(env)
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
+            cwd=REPO_ROOT,
+            env=process_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert isinstance(payload, dict)
@@ -719,6 +723,8 @@ def test_start_goal_guided_requires_explicit_goal_for_multi_goal_project() -> No
             "activation_state": "goal_selection_required",
             "activation_allowed": False,
             "activation_required_after_todo_write": False,
+            "host_surface": None,
+            "activation_method": None,
         }, payload
         assert payload["safety_contract"]["writes_registry"] is False, payload
         assert payload["safety_contract"]["creates_heartbeat"] is False, payload

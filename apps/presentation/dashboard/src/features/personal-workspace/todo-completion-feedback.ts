@@ -21,7 +21,7 @@ export function parseTodoCompletionProof(text: string): {
   } catch { return null; }
 }
 
-/** Present the terminal owner's refusal; neither inspect nor acquire a lease. */
+/** Present the terminal owner's refusal; */
 export function todoCompletionProofRequired(error: unknown): boolean {
   return error instanceof ChatApiError && (error.payload.error_code === "handoff_mode_requires_lease"
     || error.payload.error_code === "lease_fence_required");
@@ -44,6 +44,10 @@ export function completedActionFeedback(
 ): string {
   if (proposal.actionKind === "todo.create") {
     return t(proposal.reviewPlan?.taskExecution ? "feedback.taskStartRequested" : "feedback.taskCreated");
+  }
+  if ((proposal.actionKind === "monitor.create" || proposal.actionKind === "monitor.update")
+    && proposal.reviewPlan?.monitorSignalScope?.status === "preserved_current") {
+    return t("feedback.monitorScopePreserved", { title: proposal.title });
   }
   return proposal.actionKind === "todo.update" && proposal.todoOperation === "complete"
     ? t("feedback.todoMarkedComplete")

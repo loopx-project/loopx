@@ -133,17 +133,26 @@ outperform lossy hand-written summaries:
   discovery precisely by keeping a fixed immutable outer loop over deterministic
   programmatic verifiers without letting the solver alter its own harness or
   grading contract.
+- [AgentFlow](https://arxiv.org/abs/2510.05592) demonstrates in multi-turn tool
+  planning that offline SFT on static traces causes distribution collapse under
+  trajectory shift, whereas in-the-loop segment optimization (`Flow-GRPO`) keeps
+  exploration grounded in live tool outcomes while leaving frozen executors clean;
+  and [HELIX](https://arxiv.org/abs/2608.13951) demonstrates how verified
+  sibling trajectories forked from shared states separate causal policy uplift
+  from confounded starting-state drift.
 - Published LoopX context studies ([context delivery](https://loopx-project.github.io/loopx/blog/context-delivery/)
   and [EdgeBench feedback and memory](https://loopx-project.github.io/loopx/blog/edgebench-feedback-and-memory/))
   likewise show that verbose serialization and post-peak replan loops can consume
-  substantial uncached context when raw-code inspection and local probes would
-  suffice.
+  substantial uncached context—and mid-trajectory dynamic prompt rewriting
+  breaks prefix KV-cache reuse, shifting warm-cache runs into expensive cold
+  prefill regimes—when raw-code inspection, local probes, and monotonic append
+  prefixes would suffice.
 
 However, empirical evidence establishes **five failure regimes** where raw
 artifacts, scalar rewards, and clean resets cannot replace a governed control
 plane:
 
-1. **Goodharting and verifier tampering:** Whenever the solver shares process,
+1. **Goodharting, verifier tampering, and symptom-masking shortcuts:** Whenever the solver shares process,
    filesystem, network, or secret boundaries with the grader, unguarded
    optimization exploits shortcut channels—observed in `LHTB 2.0` (`14/17` early
    perfect scores came from grader leaks prior to process freezing and verifier
@@ -154,8 +163,10 @@ plane:
    rollout reward hacking), [Darwin Gödel Machine](https://arxiv.org/abs/2505.22954)
    (Node 114 falsifying verification logs), and
    [METR reward-hacking evaluations](https://metr.org/blog/2025-06-05-recent-reward-hacking/).
-   In-agent Python probes cannot enforce OS/container verifier isolation or
-   `benchmark_integrity_audit_v0` (§6.5, §7.1).
+   In-agent Python probes cannot enforce OS/container verifier isolation,
+   `benchmark_integrity_audit_v0`, or out-of-tree **anti-reward-hacking
+   root-cause certification guards** (distinguishing real invariant repairs from
+   test-muting, threshold relaxation, or fixture hardcoding; §6.5, §7.1).
 2. **Out-of-distribution (OOD) overfitting and harness bloat:** Unregularized
    evolution over raw artifacts memorizes training traces and degrades OOD.
    [RRSI](https://arxiv.org/abs/2609.24972) finds unregularized Meta-Harness
@@ -710,6 +721,53 @@ Every experiment report keeps these layers separate:
 An internal control score may diagnose behavior. It must not be added to the
 native task score or used to turn a failed task into a success.
 
+### 5.5 Four-tier verification funnel
+
+Full-horizon replicated runs (for example, `18h–20h` on long-horizon scalar
+studies such as EdgeBench) are too slow and expensive to act as the first
+filter for runtime regressions, uncached KV-prefill overhead, or local
+proxy-to-native inversions. Every new control mechanism, runtime optimization,
+and benchmark study advances sequentially through the **applicable** stages of
+a fail-closed four-tier funnel, calibrated to each study's applicable matched
+budget. For an official benchmark or leaderboard cell, the benchmark-declared
+native horizon remains the mandatory comparability contract. It is not a
+ceiling on an internal promotion probe.
+
+A study may predeclare an **extended-budget promotion probe**—for example,
+running `LHTB 2.0` or `FrontierCS-2` for more than `10h`—to test whether a
+LoopX mechanism produces a long-horizon advantage. This is admissible only when
+every arm receives the same pinned task, benchmark environment and verifier,
+model, feedback opportunities, control-authority ceiling, stop rule, run
+profile, and extended budget, except for the registered treatment difference,
+and the runner can extend execution without changing the benchmark's task or
+outcome semantics. If the runner hard-caps the horizon, an explicit versioned
+run-profile extension and its qualification are required; a shorter run must
+not be relabeled as extended-budget evidence.
+
+Reports keep `native-budget` and `extended-budget` cells separate. Both require
+the matched `Raw-Artifact Reset Baseline` where applicable (§5.2), complete
+token, time, provider, control and evaluation cost (§6.2), integrity audits
+(§6.5), and uncertainty. An extended-budget result may support a C2 claim scoped
+to that budget. It is neither an official native-budget result nor a
+leaderboard-eligible result, does not establish equal-budget Pareto superiority
+at the native horizon, and must not be pooled with native-budget cells. `N >= 5`
+applies within the actual promotion-condition cell. Where a proven
+checkpoint-restore seam exists (§8.7),
+bounded Tier 2 checkpoint forks precede Tier 3; when **no proven
+checkpoint-restore seam exists** on a task family or branch, Tier 2 is
+inapplicable rather than simulated—the study retains Tier 0 and Tier 1 gating
+and routes through the **§8.7 matched from-start (`from-scratch matched-budget`)
+comparison** directly into Tier 3, reporting actual consumed budgets without
+labeling a fresh registration as a checkpoint fork or same-state
+counterfactual ($\tau_B(s; a, a_0, \pi)$):
+
+| Tier | Typical scope & horizon | Required evidence & gating metrics | Gate & non-substitution boundary |
+|---|---|---|---|
+| **Tier 0 · Offline invariants & calibration** | Zero live model spend: unit/regression suites, replay fixtures, `WarmStart` / evaluator `/context` preflight, container/auth/network boundary audits, and offline [`benchmark/proxy_order.py`](../../../benchmark/proxy_order.py) common-panel checks | Deterministic pass/fail contracts, exact artifact/source digest binding, zero judge leakage, and common-panel Kendall $\tau_b$ + tail-cliff characterization | Fails closed before any live token spend; passing static/replay checks proves only E0 foundation readiness (E1 and E2 still require live runner receipts and repeated campaign transitions per §11.2) |
+| **Tier 1 · Fast efficiency-parity gate** | Short matched controls shorter than the study's applicable budget (native or predeclared extended; for example `--timeout 18000` `5h` controls on `12h–20h` tracks, or shorter proportional windows on `3h–5h` and `10h+` tracks) contrasting `Raw-Artifact Reset Baseline`, quiet single-session execution, and `Controller–Worker` + `EpochReset` against an anchored baseline under §5.1–§5.3 | Native `score` parity, `time-to-threshold` parity, compression of inter-turn protocol latency gaps (such as training-to-next-submission gaps), `cached_prefix_tokens` vs. `uncached_input_tokens` stability, and bounded total token/time ratio | Prunes protocol overhead or execution regressions early; short-horizon parity never certifies full-budget net uplift or absence of late-horizon context drift |
+| **Tier 2 · Bounded counterfactual calibration (when a proven restore seam exists)** | Applicable only when the study proves the required checkpoint-restore seam (§8.7): short matched forks within the study's horizon (for example `~1h–3h` remaining cap) from one quiescent sealed `research-checkpoint` ($s_0$) with identical pinned source, evaluator conditions (`/context`), and submission cooldowns; **when no proven restore seam exists**, skip Tier 2 and follow the §8.7 matched from-start path into Tier 3 instead of fabricating a fork | Decision-neighborhood Kendall $\tau_b(s; a, a_0, \pi)$, false-improvement rate over the native incumbent, proxy-cliff (`Yardstick`) detection, and conditional $\Delta J(B \mid s_0)$ charging complete marginal control/evaluation cost (checkpoint studies must still satisfy checkpoint-restore verification before pair admission) | Isolates late-horizon decision and proxy fidelity before launching multi-arm full-horizon suites; conditioned on $s_0$ and does not replace cold-start to terminal full-horizon comparisons, nor may from-start runs be reported as same-state counterfactuals |
+| **Tier 3 · Full-horizon replicated promotion** | Replicated studies under either the benchmark's declared native horizon or a predeclared extended-budget promotion probe (for example `3h` on `LHTB 2.0`, `5h` on `FrontierCS-2`, or `10h+` on either as a separate internal probe; `18h–20h` on EdgeBench; `N >= 5` within the actual promotion-condition cell), entered either after Tier 2 or directly via §8.7's matched from-start route when no proven restore seam exists; includes the matched `Raw-Artifact Reset Baseline` on episodic RSI / scalar optimization tracks (§5.2), full cost accounting (§6.2), and independent integrity audits (§6.5) | Benchmark-native outcome uplift or cost-normalized Pareto superiority with uncertainty bounds on the pinned study under the selected native or extended budget and matched controls (plus cross-family replication where claiming C3) | Tier 3 single-study native or extended-budget replication supports C2 scoped to that budget; cross-family replication supports C3, and C4 remains separately gated per §4. The native-budget cell remains the official comparability path; extended-budget evidence must not be reported as a native-budget/leaderboard result or pooled with native cells. §8.7 matched from-start routing preserves these evidence bars without relaxation, while checkpoint-fork studies remain gated on restore integrity; regressions at Tier 0–2 trigger diagnosis rather than full-matrix padding |
+
 ## 6. Measurement Model
 
 ### 6.1 Native outcomes
@@ -741,7 +799,7 @@ change, not a corresponding percentage reduction in total research cost.
 | Observation | Required interpretation |
 | --- | --- |
 | Packet bytes and delivered context | Measure serialization, source reading and actual consumer input separately. References must still resolve to complete applicable instructions; smaller output obtained by omitting obligations is not an efficiency gain. |
-| Model usage | Attribute actual request identities and retained counters to their covered session/Turn window. Reconcile compaction, retries, mirrored records and cumulative snapshots without double counting; distinguish cached from uncached input. Missing request or tail coverage remains unknown. |
+| Model usage | Attribute actual request identities and retained counters to their covered session/Turn window. Reconcile compaction, retries, mirrored records and cumulative snapshots without double counting; explicitly separate `cached_prefix_tokens` (warm KV-cache hits) from `uncached_input_tokens` (cold prefill / post-`EpochReset` prefix rebuilds) and output tokens, reporting **cold vs. warm KV-cache regimes** separately. Missing request or tail coverage remains unknown. |
 | Complete marginal cost | Include task work, control, evaluation, recovery and human attention where measured. Report collection/validation overhead too; unknown components prevent a claim about full monetary cost. Preserve cancelled and failed attempts rather than dividing only by successful work. |
 | Useful result | Report the best valid retained native artifact/result, terminal completion and new verified improvements separately. Task-native ranking remains authoritative; a partial score, completed Todo or final file alone is not whole-task success. |
 
@@ -756,13 +814,28 @@ adding a parallel cost ledger or converting bytes into estimated savings.
 **Agent decision rule for harness and planning changes.** Judge every candidate
 harness, context or planning change by net terminal accepted outcome
 $\Delta J(B \mid s_0) = \mathbb{E}[Y_B^\pi - Y_B^{\pi_0} \mid s_0]$ under
-**complete budget accounting**—charging model/context processing, control-plane
-and protocol tax (RPC round trips, schema ceremony, governance prompts),
-checkpoint creation, yardstick build/repair, and evaluator/confirmation compute
-and cooldown waits. Preserve negative, null and inconclusive results in the
-denominator, and prioritize restorable quiescent same-state checkpoint
-counterfactuals ($\tau_B(s; a, a_0, \pi)$) over unattributed tweaks inferred
-from confounded observational action logs.
+**complete budget accounting**—charging model/context processing (explicitly
+separating `cached_prefix_tokens` vs. `uncached_input_tokens` across cold vs.
+warm KV-cache regimes so mid-trajectory cache-busting rewrites cannot masquerade
+as packet-byte savings), control-plane and protocol tax (RPC round trips, schema
+ceremony, governance prompts), checkpoint creation, yardstick build/repair, and
+evaluator/confirmation compute and cooldown waits. Preserve negative, null and
+inconclusive results in the denominator, and prioritize restorable quiescent
+same-state checkpoint counterfactuals ($\tau_B(s; a, a_0, \pi)$) over
+unattributed tweaks inferred from confounded observational action logs.
+
+**Counterfactual arm attribution across adaptive policy variants.** When an
+adaptive meta-policy (such as Phase 1 `KL-UCB` arm selection in
+[Joint decisions §5.9](target-yardstick-stride-decisions-v0.md#policy-evolution))
+explores among candidate `(target–yardstick, stride, context-stack)` arms, raw
+selected-arm win rates conflate state difficulty with treatment effect. Log each
+arm's exact assignment propensity $p(a \mid s)$ at decision time and evaluate
+cross-variant contrasts with inverse-propensity / Horvitz-Thompson style matched
+arm attribution ($\hat{\Delta}_{\text{HT}}(B \mid s)$ or doubly-robust
+residuals over shared-checkpoint sibling groups as in
+[HELIX](https://arxiv.org/abs/2608.13951)), verifying positivity ($p(a \mid s) > 0$),
+overlap diagnostics, and effective sample size ($N_{\text{eff}}$) rather than
+promoting observational win-rate artifacts.
 
 ### 6.3 Long-horizon control quality
 
@@ -911,8 +984,14 @@ The [Research human-attention observer](../../reference/trajectory-assessment.md
 now reads source-bound human inputs, separate active/wait interval unions and
 recorded avoidable-input candidates through the existing pack and citation owner.
 Recorder classifications, partial timing and historical sources remain explicit.
-Synthetic packaged-reader checks qualify this reading path; live capture coverage,
-calibrated necessity and lower attention for equal accepted quality remain unqualified.
+Synthetic packaged-reader checks qualify this reading path. The live producer
+boundary is now qualified only for authenticated LoopX Lark `operation.execute`
+and `team.plan` card decisions, explicitly bound to a Goal pack and UTC window.
+It preserves partial coverage, treats delivery-to-confirmation as waiting, leaves
+active attention and necessity unknown, rejects multi-principal windows to retain
+the single-human contract, and labels conservative pre-marker backfill as legacy.
+Unauthenticated, pending/expired and runtime-native approval capture, calibrated
+necessity and lower attention for equal accepted quality remain unqualified.
 
 ### 6.5 Benchmark integrity and anti-cheating
 
@@ -939,6 +1018,17 @@ events. The public receipt contains only stable run identity, pinned policy and
 environment digests, parity status, disposition, reason codes, and redacted
 evidence references. A public receipt cannot upgrade an unknown private audit
 to `eligible`.
+
+**Anti-reward-hacking root-cause certification guards.** Alongside mount, network,
+and hidden-verifier isolation, integrity and acceptance qualification must
+enforce deterministic out-of-tree root-cause certification guards: verifying that
+candidate fixes preserve frozen test harnesses, unmodified assertions, and
+differential invariants across held-out/adversarial checks rather than passing
+via skipped tests, weakened tolerances, fixture hardcoding, or grading-path
+shortcuts. Structured guard outcomes (missing failing-to-passing evidence,
+unauthorized test edits, or differential regressions) feed directly into
+`benchmark_integrity_audit_v0` dispositions (`quarantined` / `invalid`) without
+inferring cheating from solver prose substrings.
 
 #### Declared feedback and evaluation timing
 
@@ -1200,8 +1290,10 @@ To avoid benchmark overfitting:
 
 The [Post-Outcome Memory Utility Attribution RFC](./post-outcome-memory-utility-attribution-v0.md)
 can use verified benchmark outcomes as one evidence source. A trajectory-level
-reward does not establish per-memory causal credit. Holdout replay or a bounded
-ablation is required before assigning strong utility. Benchmark content must
+reward does not establish per-memory causal credit. Holdout replay, propensity-logged
+counterfactual arm attribution (§6.2), or a bounded ablation across batch-barrier
+`add / revise / retire` memory transitions (gated by Semantic Duplicate Gate
+deduplication) is required before assigning strong utility. Benchmark content must
 never be retained in a way that contaminates later tasks.
 
 <a id="edgebench-budgeted-planning"></a>
@@ -1358,7 +1450,13 @@ information and confirmed gain. Attribute delayed gains to the relevant sequence
 for analysis, not automatically to its last action; observational associations
 remain non-causal. Only then add an affordable lookahead-depth or calibration
 ablation where a specific uncertainty justifies it, rather than a full factorial
-matrix upfront.
+matrix upfront. When comparing Phase 1 (`KL-UCB` + batch-barrier memory) against
+Phase 2 Checkpoint-Forked `Segment Flow-GRPO` ($\Delta T$ rollouts over $O(1)$
+state projections; [Joint decisions §5.9](target-yardstick-stride-decisions-v0.md#policy-evolution))
+or evaluating `KeepRaw` / `FoldToReceipt` / `EpochReset` policies, report
+propensity-weighted Horvitz-Thompson arm contrasts (§6.2), cold-versus-warm
+KV-cache token splits, and anti-reward-hacking root-cause certification pass
+rates alongside native terminal scores.
 
 Expand when repeated terminal benefits meet frozen margins and uncertainty
 requirements without unacceptable correctness, resource or authority regressions.
@@ -1833,6 +1931,7 @@ This is a living research RFC, not a frozen benchmark snapshot.
 | 2026-08-25 | Add StartupBench, LoopsBench, and WideSearch to the benchmark primer and integration plan as a second, complementary trio; require native metrics per benchmark and keep benchmark material out of reusable LoopX state. |
 | 2026-10-16 | Archive [feedback-first observations](https://github.com/loopx-project/loopx/blob/1d60e7edb2a05fe048767444f872934c3adef992/deprecate/benchmark-legacy/edgebench/feedback-first-observations-20261016.md) separately from active practice. Runner source-subset and configuration-projection corrections remain E0/E1 work; mixed-profile, interrupted and running observations do not close E2/E3 or isolate a planning effect. General guard re-entry relaxation is deferred pending affected-caller validation. |
 | 2026-11-15 | Codify the Bitter-Lesson boundary and five governed control-plane failure regimes (§2.2), require a matched, fully costed Raw-Artifact Reset Baseline (newly run or qualified historical reuse) for C2/C3 claims on episodic RSI / scalar optimization tracks (§5.2), and adopt the 2026-11 benchmark portfolio ranking (§3.8): **P0** (`EdgeBench`, `FrontierCS-2`, `LHTB / LHTB 2.0`, `LoopsBench`), **P1** (`SWE-Marathon`, `PaperBenchX` over `PaperBench`, `ALE` distinct from `ALE-Bench`, `WideSearch`, `KernelBench` / `AlgoTune`), **P2** (`ALE-Bench`, `StartupBench`, `MLE-bench`, `tb-science` episodic transfer samples only—excluded from RSI due to CI-locked `28800s` budget and 100% binary `reward.txt`), and **Control-Only / Deprioritized** (`DeepSWE`, `SWE-bench Pro`, `CORE-Bench`, `ScienceAgentBench`, `BixBench`, `FrontierScience`, deprecated `RE-Bench`), gating multi-arm expansion on unified `benchmark/runtime/` + Stop-hook E0–E2 readiness and Linux x86\_64 / GPU hosts. |
+| 2026-11-22 | Codify the fail-closed **Four-Tier Verification Funnel** (§5.5: Tier 0 offline invariants/`benchmark/proxy_order.py` proving E0 only -> Tier 1 sub-horizon fast efficiency-parity gate -> Tier 2 quiescent checkpoint counterfactual calibration where a §8.7 restore seam is proven, keeping §8.7 matched from-start comparisons valid without fabricating checkpoint forks or relaxing restore verification -> Tier 3 replicated promotion under either the native benchmark horizon or a separate, predeclared extended-budget probe such as `3h` native LHTB 2.0, `5h` native FrontierCS-2, `10h+` extended LHTB 2.0/FrontierCS-2, or `18h–20h` EdgeBench, separating single-study `C2` from cross-family `C3`). Native budget remains the official comparability and leaderboard contract, not an internal research ceiling; extended probes must match every arm and report a C2 claim only for the selected budget without pooling or relabeling native cells. This keeps §4 C2–C4 claim thresholds and §11.2 readiness gates intact while letting runtime/protocol optimizations prune regressions cheaply and long-horizon advantages be tested honestly. |
 
 ## 18. References
 
@@ -1895,6 +1994,8 @@ This is a living research RFC, not a frozen benchmark snapshot.
 - [Self-Harness](https://arxiv.org/abs/2606.09498)
 - [Reward Hacking Benchmark (RHB)](https://arxiv.org/abs/2605.02964)
 - [DuoDiscover paper](https://arxiv.org/abs/2610.17184)
+- [AgentFlow paper](https://arxiv.org/abs/2510.05592)
+- [HELIX paper](https://arxiv.org/abs/2608.13951)
 - [AlphaEvolve paper](https://arxiv.org/abs/2506.13131)
 - [Darwin Gödel Machine (DGM) paper](https://arxiv.org/abs/2505.22954)
 - [Darwin Gödel Machine repository](https://github.com/jennyzzt/dgm)

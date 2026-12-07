@@ -850,25 +850,14 @@ def test_peer_claimed_affected_todo_still_admits(tmp_path: Path) -> None:
     assert record["canonical_effect"] == "none"
 
 
-def test_nonexistent_affected_todo_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("todo_id", ["todo_missing", "todo_stage2_done"])
+def test_affected_todo_must_be_open(tmp_path: Path, todo_id: str) -> None:
     paths = _write_fixture(tmp_path)
 
     with pytest.raises(ValueError, match="not open on goal"):
         _admit(
             paths,
-            _proposal(paths, {"affected_todo_ids": ["todo_missing"]}),
-        )
-
-    assert _journal_rows(paths) == []
-
-
-def test_done_affected_todo_fails_closed(tmp_path: Path) -> None:
-    paths = _write_fixture(tmp_path)
-
-    with pytest.raises(ValueError, match="not open on goal"):
-        _admit(
-            paths,
-            _proposal(paths, {"affected_todo_ids": ["todo_stage2_done"]}),
+            _proposal(paths, {"affected_todo_ids": [todo_id]}),
         )
 
     assert _journal_rows(paths) == []

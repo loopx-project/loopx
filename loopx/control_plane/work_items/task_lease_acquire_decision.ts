@@ -9,6 +9,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject, requireStringLiteral} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 import type {TodoFact, LeaseRecord} from "./task_lease_acquire.ts";
+import {leaseEventTimestamp} from "./task_lease_record.ts";
 import {normalizeTodoRepository} from "../todos/work_requirements.ts";
 import {leaseWriteRepository, leaseRepositoryRejection, repositoryScopesMayOverlap} from "./task_lease_repository.ts";
 
@@ -133,7 +134,7 @@ function singleCodePoint(value: string): string | null {
 
 type GlobToken =
   | {kind: "literal"; folded: string}
-  | {kind: "star"}
+  | {kind: "star"; directories?: true}
   | {kind: "question"}
   | {kind: "class"; body: string; negated: boolean; members?: CharacterClass};
 
@@ -149,6 +150,14 @@ function globTokens(pattern: string, fold = true): GlobToken[] {
     const character = pattern[index];
     if (character === "*") {
       flushLiteral();
+      // Lease overlap reads a whole-segment `**/` as zero or more directories,
+      // so `src/**/*.py` also reaches `src/a.py`. The case-sensitive coverage
+      // view (fold === false) keeps plain fnmatch stars.
+      if (fold && pattern.startsWith("**/", index) && (index === 0 || pattern[index - 1] === "/")) {
+        tokens.push({kind: "star", directories: true});
+        index += 2;
+        continue;
+      }
       tokens.push({kind: "star"});
       continue;
     }
@@ -390,7 +399,12 @@ function fnmatchcase(value: string, pattern: string, descendants = false, fold =
       result = valueIndex === symbols.length;
     } else {
       const token = tokens[tokenIndex];
-      if (token.kind === "star") {
+      if (token.kind === "star" && token.directories) {
+        result = match(valueIndex, tokenIndex + 1);
+        for (let end = valueIndex + 1; !result && end <= symbols.length; end += 1) {
+          result = symbols[end - 1] === "/" && match(end, tokenIndex + 1);
+        }
+      } else if (token.kind === "star") {
         result = match(valueIndex, tokenIndex + 1) ||
           (valueIndex < symbols.length && match(valueIndex + 1, tokenIndex));
       } else if (valueIndex === symbols.length) {
@@ -484,7 +498,7 @@ export function evaluateTaskLeaseWriteScopesOverlap(value: unknown): JsonObject 
 }
 
 /** Literal segments before the first wildcard, folded for comparison. */
-function schedulingScopeRoot(scope: string): string {
+export function schedulingScopeRoot(scope: string): string {
   const parts: string[] = [];
   for (const part of scope.replace(/^\/+|\/+$/gu, "").split("/")) {
     if (part.includes("*") || part.includes("?") || part.includes("[")) break;
@@ -493,7 +507,7 @@ function schedulingScopeRoot(scope: string): string {
   return caseFold(parts.join("/"));
 }
 
-function schedulingScopePairOverlaps(left: string, right: string): boolean {
+export function schedulingScopePairOverlaps(left: string, right: string): boolean {
   if (scopePairOverlaps(left, right)) return true;
   const leftRoot = schedulingScopeRoot(left);
   const rightRoot = schedulingScopeRoot(right);
@@ -717,20 +731,17 @@ export function decideTaskLeaseAcquire(input: AcquireDecisionInput): AcquireDeci
   if (workspace && workspace.repository.toLowerCase() !== repository?.toLowerCase()) {
     return acquireDecisionResult("rejected", "lease_workspace_repository_mismatch");
   }
-  const advisoryIndexes: number[] = [], conflictIndexes: number[] = [];
+  const conflictIndexes: number[] = [];
   for (const [index, other] of input.other_leases.entries()) {
     if (!other.active || !other.effective) continue;
-    const sameCheckout = workspace !== null && sameLeaseCheckout(workspace, other.write_workspace);
-    if ((!sameCheckout && !repositoryScopesMayOverlap(repository, other.write_repository)) ||
-        !writeScopesOverlap(command.write_scopes, other.write_scopes)) continue;
-    // Verified code-edit mode coordinates integration, rather than requesting
-    // cross-checkout file exclusivity. Unknown legacy workspaces stay unknown;
-    // neither their records nor their execution ownership are changed.
-    if (workspace && !sameCheckout) advisoryIndexes.push(index);
-    else conflictIndexes.push(index);
+    // Lease isolation is keyed on Todo ownership plus same physical checkout/worktree
+    // exclusivity; per-path write_scopes conflicts are retired.
+    if (workspace !== null && sameLeaseCheckout(workspace, other.write_workspace)) {
+      conflictIndexes.push(index);
+    }
   }
   if (conflictIndexes.length > 0) {
-    return acquireDecisionResult("conflict", "write_scope_conflict", {
+    return acquireDecisionResult("conflict", "workspace_lease_conflict", {
       conflictIndexes,
     });
   }
@@ -738,7 +749,7 @@ export function decideTaskLeaseAcquire(input: AcquireDecisionInput): AcquireDeci
     return acquireDecisionResult("rejected", "lease_generation_exhausted");
   }
   return acquireDecisionResult("apply", "lease_acquire", {
-    advisoryIndexes,
+    advisoryIndexes: [],
     nextLease: {
       present: true,
       active: true,
@@ -767,7 +778,7 @@ export function materializeTaskLeaseAcquire(identity: {goal_id: string; todo_id:
   if (decision.outcome !== "apply" || decision.next_lease === null) {
     throw new EffectRuntimeRequestError("lease materialization requires an apply decision");
   }
-  const at = now.toISOString().replace(/\.\d{3}Z$/u, "Z");
+  const at = leaseEventTimestamp(now);
   return {schema_version: "task_lease_v0", goal_id: identity.goal_id, todo_id: identity.todo_id,
     owner: command.owner, idempotency_key: command.idempotency_key,
     ...(decision.next_lease.write_workspace ? {write_workspace: leaseWorkspace(decision.next_lease.write_workspace)} : {}),

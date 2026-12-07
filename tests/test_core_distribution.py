@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -54,16 +55,186 @@ def _prepare_module():
     return module
 
 
+def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
+    from loopx import __version__
+
+    staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
+    assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
+    dependencies = (staged / "requires-release.txt").read_text(encoding="utf-8").splitlines()
+    assert dependencies == [
+        f"loopx-core=={__version__}",
+        f"loopx-workspace=={__version__}",
+        f"loopx-capability-agent-turn-recall=={__version__}",
+        f"loopx-capability-benchmark-toolkit=={__version__}",
+        f"loopx-capability-issue-fix=={__version__}",
+        f"loopx-capability-pull-request-review=={__version__}",
+        f"loopx-capability-research=={__version__}",
+    ]
+    assert not (staged / "loopx").exists()
+
+
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     staged = _prepare_module().prepare_core_source(tmp_path / "source")
     for name in ("chat", "web", "canary", "cli.py", "chat.py"):
         assert not (staged / "loopx" / name).exists()
-    assert not list((staged / "loopx").glob("chat_*.py"))
-    for name in ("entrypoint.py", "control_plane/turn_driver/executor.py",
-                 "control_plane/coordination/sqlite_authority_store.ts"):
+    # Chat UI/store modules are excluded; the typed action authority is Core-owned.
+    assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
+    package = staged / "loopx"
+    assert {file.name for file in (package / "capabilities/benchmark_toolkit").iterdir()} == {
+        "README.md", "catalog_entry.py", "four_arm_contract.py",
+    }
+    assert not list((package / "cli_commands").glob("benchmark_*.py"))
+    assert not (package / "presentation/research_analysis_api.py").exists()
+    assert not (package / "presentation/runtime_workspace.py").exists()
+    for name in (
+        "steward_turn.py",
+        "steward_turn_common.py",
+        "steward_turn_context.py",
+        "steward_turn_execution.py",
+        "steward_turn_recovery.py",
+    ):
+        assert not (package / "capabilities/native_chat" / name).exists()
+    for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
+                 "control_plane/coordination/sqlite_authority_store.ts",
+                 "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()
     assert not (staged / "tests").exists()
+    skill = Path("skills/loopx-project/SKILL.md")
+    assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
+    assert not (staged / "skills/loopx-pr-merge").exists()
+    recall = staged / "loopx/capabilities/agent_turn_recall"
+    for name in ("core.py", "cli.py"):
+        assert not (recall / name).exists()
+    for name in ("catalog_entry.py", "runtime.py"):
+        assert (recall / name).is_file()
+    review = staged / "loopx/capabilities/pr_review_queue"
+    assert {path.name for path in review.iterdir()} == {
+        "__init__.py", "catalog_entry.py", "goal_configuration.py", "machine_defaults.py",
+        "order.py", "review_body.py", "scheduling.py", "README.md",
+    }
+    assert not (staged / "loopx/cli_commands/pr_review.py").exists()
+    assert not (staged / "loopx/pr_review.py").exists()
+    assert not (staged / "loopx/pr_review_merge_readiness.py").exists()
+
+
+def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
+    import ast
+
+    prepare = _prepare_module()
+    staged = prepare.prepare_core_source(tmp_path / "source")
+    optional_sources = set().union(*prepare._optional_capability_sources(
+        prepare._tracked_loopx_sources(REPOSITORY)
+    ).values())
+
+    def _mod_name(path: Path) -> str:
+        parts = list(path.with_suffix("").parts)
+        return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+    optional_modules = {_mod_name(p) for p in optional_sources if p.suffix == ".py"}
+
+    def _imported_targets(node: ast.AST, mod_parts: list[str]) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [alias.name for alias in node.names]
+        if isinstance(node, ast.ImportFrom):
+            base = mod_parts[:-node.level] if node.level else []
+            mod = ".".join([*base, *([node.module] if node.module else [])])
+            return [mod, *(f"{mod}.{a.name}" for a in node.names if mod)]
+        return []
+
+    def _scan(stmts: list[ast.stmt], mod_parts: list[str], offenders: list[str], rel: str) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for target in _imported_targets(stmt, mod_parts):
+                    if target in optional_modules:
+                        offenders.append(f"{rel}:{stmt.lineno}->{target}")
+            elif isinstance(stmt, ast.ClassDef):
+                _scan(stmt.body, mod_parts, offenders, rel)
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.While)):
+                if isinstance(stmt, ast.If) and ast.unparse(stmt.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+                    continue
+                _scan(stmt.body, mod_parts, offenders, rel)
+                if not isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    _scan(stmt.orelse, mod_parts, offenders, rel)
+            elif isinstance(stmt, ast.Try):
+                handlers = [ast.unparse(h.type) if h.type else "" for h in stmt.handlers]
+                if any("ModuleNotFoundError" in h or "ImportError" in h for h in handlers):
+                    continue
+                _scan(stmt.body, mod_parts, offenders, rel)
+                _scan(stmt.orelse, mod_parts, offenders, rel)
+                _scan(stmt.finalbody, mod_parts, offenders, rel)
+
+    offenders: list[str] = []
+    for py_file in sorted((staged / "loopx").rglob("*.py")):
+        rel = py_file.relative_to(staged)
+        parts = list(rel.with_suffix("").parts)
+        mod_parts = parts[:-1] if parts[-1] == "__init__" else parts
+        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, mod_parts, offenders, rel.as_posix())
+    assert offenders == []
+
+
+def test_installed_core_retains_module_imports_without_optional_wheels(core_python, tmp_path):
+    script = '''
+import importlib, importlib.metadata as m
+try:
+    m.distribution("loopx-capability-issue-fix")
+except m.PackageNotFoundError:
+    pass
+else:
+    raise SystemExit(0)
+for name in (
+    "loopx.cli_commands.update_artifact",
+    "loopx.capabilities.reward_memory.cli",
+    "loopx.capabilities.content_ops.cli",
+    "loopx.extensions.lark.reviewer_notification",
+    "loopx.capabilities.issue_fix.pr_lifecycle",
+    "loopx.capabilities.native_chat.github_pr_evidence",
+):
+    importlib.import_module(name)
+from loopx.cli_commands.update_artifact import standalone_source
+assert "REPOSITORY_PATTERN = " in standalone_source()
+'''
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
+def test_installed_core_meters_opt_in_folds_without_tiktoken(core_python, tmp_path):
+    if shutil.which("node") is None:
+        pytest.skip("installed offline fold metering requires Node")
+    script = """
+from importlib.metadata import distribution
+from pathlib import Path
+import sys
+
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.turn_driver.epoch_prefetch import count_verifiable_tokens
+
+sys.modules["tiktoken"] = None
+base = "loopx/control_plane/"
+entries = {str(item) for item in distribution("loopx-core").files or ()}
+for relative in ("measure-worker.cjs", "meter_assets/LICENSE", "meter_assets/data/Unicode-LICENSE.txt"):
+    assert base + relative in entries, relative
+assert count_verifiable_tokens("hello world") is None
+assert not list(Path.cwd().glob("loopx-effect-runtime-*"))
+try:
+    result = count_verifiable_tokens("hello world", allow_fold_fallback=True)
+    assert result == (2, {"name": "gpt-tokenizer", "version": "4.1.2", "encoding": "o200k_base"}), result
+    assert count_verifiable_tokens("x" * (1024 * 1024 + 1), allow_fold_fallback=True) is None
+finally:
+    effect_runtime.restart_effect_runtime(wait_for_exit=True)
+"""
+    env = _environment(core_python, {
+        "LOOPX_EFFECT_RUNTIME_TRANSPORT": "tcp",
+        "TMPDIR": str(tmp_path), "TMP": str(tmp_path), "TEMP": str(tmp_path),
+    })
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
 
 
 @pytest.fixture
@@ -109,6 +280,14 @@ def _command(python, arguments):
         # CLI and replay rather than inferring their closure from helper tests.
         source += ("assert 'loopx.capabilities.reward_memory.runtime_hooks' not in sys.modules;"
                    "assert 'loopx.capabilities.reward_memory.read_authority' not in sys.modules;")
+        # The same fixture has no report subscription. The original Turn and replay
+        # must both finish without loading report scheduling or delivery.
+        report_modules = tuple(
+            f"loopx.capabilities.periodic_report.{module}"
+            for module in ("cadence_runtime", "pending_intent", "post_writeback_hook")
+        )
+        source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
+        source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
@@ -119,6 +298,46 @@ def _environment(python, overrides=None):
     return env
 
 
+@pytest.mark.parametrize("global_mirror", [False, True])
+def test_installed_core_inspects_remote_authority_without_checkout(core_python, tmp_path, global_mirror):
+    from tests.control_plane.remote_authority_inspection_fixture import (
+        CREDENTIAL, bind_remote_authority, remote_authority_service, write_global_registry_mirror,
+    )
+
+    registry = tmp_path / "projects.json"
+    runtime = tmp_path / "runtime"
+    with remote_authority_service(tmp_path, "fixture-actor") as (config, control):
+        # A synthetic registered binding is all inspection needs; no local task
+        # creation, cloud package, examples tree or editable source installation.
+        registry.write_text(json.dumps({"goals": [{"id": "fixture-goal",
+            "registered_agents": ["fixture-actor"], "remote_authority": config}]}), encoding="utf-8")
+        invoked_registry = write_global_registry_mirror(registry, tmp_path / "shared-runtime") if global_mirror else registry
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        arguments = ["--registry", str(invoked_registry), "--runtime-root", str(runtime),
+                     "remote-authority", "inspect", "--goal-id", "fixture-goal",
+                     "--agent-id", "fixture-actor", "--format", "json"]
+        for mode, reason in (("found", "read_verified"), ("denied", "scope_denied"),
+                             ("http", "http"), ("invalid", "response_invalid")):
+            control["mode"] = mode
+            result = _run(core_python, arguments, tmp_path,
+                environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=0 if mode == "found" else 1)
+            packet = json.loads(result.stdout)
+            assert packet["reason_code"] == f"remote_authority_{reason}"
+            assert packet["execution_admitted"] is False
+            assert CREDENTIAL not in result.stdout + result.stderr
+            assert config["endpoint"] not in result.stdout + result.stderr
+            assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+            assert not runtime.exists()
+        assert len(control["requests"]) == 4
+        bind_remote_authority(registry, "fixture-goal", {**config, "enabled": False})
+        before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        disabled = _run(core_python, arguments, tmp_path,
+            environment={"LOOPX_AUTHORITY_CREDENTIAL": CREDENTIAL}, expected=1)
+        assert json.loads(disabled.stdout)["reason_code"] == "remote_authority_disabled"
+        assert len(control["requests"]) == 4
+        assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+
 def _run(python, arguments, cwd, *, environment=None, expected=0):
     result = subprocess.run(_command(python, arguments), cwd=cwd,
         env=_environment(python, environment),
@@ -127,10 +346,108 @@ def _run(python, arguments, cwd, *, environment=None, expected=0):
     return result
 
 
+@pytest.fixture
+def without_node(case_mktemp):
+    directory = case_mktemp("no-node")
+    empty_path = directory / "bin"
+    empty_path.mkdir()
+    # A separate runtime locator also excludes a previously started daemon.
+    return {
+        "PATH": str(empty_path),
+        "TMPDIR": str(directory),
+        "TEMP": str(directory),
+        "TMP": str(directory),
+        "LOOPX_REGISTRY": "",
+    }
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, without_node, configured):
+    registry = tmp_path / "registry.json"
+    prefix = ["--runtime-root", str(tmp_path / "runtime")]
+    if configured:
+        registry.write_text('{"schema_version": 1, "goals": []}', encoding="utf-8")
+        prefix += ["--registry", str(registry)]
+    arguments = [*prefix, "status", "--format", "json"]
+
+    payload = json.loads(_run(core_python, arguments, tmp_path, environment=without_node).stdout)
+    assert payload["ok"] is True
+    assert payload["goal_count"] == 0
+    assert payload["diagnostic_code"] == "node_unavailable"
+    assert "projection_envelope" not in payload
+    assert not (tmp_path / ".loopx").exists()
+
+    if configured:
+        full = json.loads(_run(
+            core_python, [*arguments, "--write-projection-cache"], tmp_path,
+            environment=without_node, expected=1,
+        ).stdout)
+        assert full["diagnostic_code"] == "node_unavailable"
+        assert "projection_cache" not in full
+
+
+def test_installed_core_connect_reports_missing_node_before_writes(core_python, tmp_path, without_node):
+    registry = tmp_path / ".loopx" / "registry.json"
+    result = _run(core_python, [
+        "--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "connect", "--project", str(tmp_path), "--goal-id", GOAL, "--no-global-sync",
+    ], tmp_path, environment=without_node, expected=1)
+    assert json.loads(result.stdout)["diagnostic_code"] == "node_unavailable"
+    assert not registry.exists()
+
+
+def _resume_without_adapter(arguments, turn_key, *, needs_validator):
+    omit = {"--host-adapter-command-json", "--host-adapter-request-schema"}
+    if not needs_validator:
+        omit.add("--validation-command-json")
+    return [
+        argument for index, argument in enumerate(arguments)
+        if argument not in omit and (index == 0 or arguments[index - 1] not in omit)
+    ] + ["--resume-turn-key", turn_key]
+
+
+def test_installed_core_preserves_published_console_scripts(core_python, tmp_path, without_node):
+    published = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
+    probe = """import json
+from importlib.metadata import distribution
+print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core").entry_points
+                  if entry.group == "console_scripts"}))
+"""
+    environment = _environment(core_python, without_node)
+    scripts = subprocess.run([core_python, "-I", "-c", probe], cwd=tmp_path, env=environment,
+                             capture_output=True, text=True, check=True, timeout=30)
+    assert json.loads(scripts.stdout) == published
+
+    for command in published:
+        launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
+        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
+        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        if arguments == ["--help"]:
+            assert "usage:" in result.stdout.lower(), (command, result.stdout)
+
+
+def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
+    result = subprocess.run(
+        [core_python, "-P", "-m", "loopx.control_plane.turn_driver.delegated_cli", "--help"],
+        cwd=tmp_path, env=_environment(core_python, without_node),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "usage:" in result.stdout.lower()
+
+
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
 for name in ('loopx.cli','loopx.chat','loopx.web','loopx.canary'):assert u.find_spec(name) is None,name
+for name in ('loopx.capabilities.benchmark_toolkit.native_codex_goal',
+             'loopx.capabilities.benchmark_toolkit.experiment_board',
+             'loopx.capabilities.benchmark_toolkit.trajectory_assessment_store',
+             'loopx.cli_commands.benchmark_dispatch','loopx.presentation.research_analysis_api',
+             'loopx.presentation.runtime_workspace'):
+    assert u.find_spec(name) is None,name
 from loopx.release_manifest import _distribution_runtime_fingerprint
 assert _distribution_runtime_fingerprint() is not None
 from loopx import doctor
@@ -147,12 +464,38 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     reference = json.loads(_run(core_python, ["commands", "--format", "json"], tmp_path).stdout)
     commands = [entry["command"] for group in reference["groups"] for entry in group["commands"]]
     assert "loopx configure-goal --help" in commands
-    assert not any(command.startswith(("loopx dashboard", "loopx chat", "loopx canary")) for command in commands)
+    assert not any(
+        command.startswith(("loopx dashboard", "loopx chat", "loopx canary", "loopx explore"))
+        for command in commands
+    )
     _run(core_python, ["--version"], tmp_path, environment={"PATH": str(tmp_path)})
     _run(core_python, ["--format", "json", "--version"], tmp_path)
     invalid = _run(core_python, ["--format", "invalid", "--version"], tmp_path, expected=2)
     assert "invalid choice" in invalid.stderr
-    refusal = _run(core_python, ["dashboard"], tmp_path, expected=2)
+    for blocked in (["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"]):
+        refusal = _run(core_python, blocked, tmp_path, expected=2)
+        assert "unavailable in the standalone core" in refusal.stderr
+    reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
+    assert "--result-revision" in reader_help.stdout
+    assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):
+    catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path,
+                             environment={"PATH": str(tmp_path)}).stdout)
+    records = {record["id"]: record for record in catalog["capabilities"]}
+    detail = json.loads(_run(core_python, ["capability", "show", "benchmark-toolkit", "--format", "json"],
+                            tmp_path).stdout)["capability"]
+    unavailable = {"declared": True, "installed": False, "enabled": False, "ready": False}
+    assert records["decision-context"]["provider_state"]["ready"] is True
+    for record in (records["benchmark-toolkit"], detail):
+        assert record["provider_id"] == "loopx-capability-benchmark-toolkit"
+        assert record["provider_state"] == unavailable
+        assert "ordinary LoopX installation" in record["next_real_step"]
+    provider = next(provider for provider in catalog["providers"]
+                    if provider["id"] == "loopx-capability-benchmark-toolkit")
+    assert {key: provider[key] for key in unavailable} == unavailable
+    refusal = _run(core_python, ["benchmark", "--help"], tmp_path, expected=2)
     assert "unavailable in the standalone core" in refusal.stderr
     assert not list(tmp_path.iterdir())
 
@@ -297,6 +640,53 @@ for name in ('workflow_plan','candidate_preflight','acceptance_loop','metadata_p
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("arguments", [
+    ["capability", "--help"],
+    ["capability", "list", "--format", "json"],
+    ["capability", "show", "benchmark-toolkit", "--format", "json"],
+    ["capability", "show", "issue-fix", "--format", "json"],
+])
+def test_installed_core_discovers_capabilities_without_benchmark_execution(core_python, tmp_path, arguments):
+    from tests.capabilities.test_benchmark_toolkit_loading import DISCOVERY_SCRIPT
+
+    result = subprocess.run([core_python, "-I", "-c", DISCOVERY_SCRIPT,
+        json.dumps(["--registry", str(tmp_path / "registry.json"),
+                    "--runtime-root", str(tmp_path / "runtime"), *arguments])],
+        cwd=tmp_path, env=_environment(core_python, {"PATH": ""}),
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    if arguments[-1] == "json":
+        assert json.loads(result.stdout)["ok"] is True
+    assert not list(tmp_path.iterdir())
+
+
+def test_installed_core_applies_only_the_previewed_machine_configuration(core_python, tmp_path):
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    base = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "machine-config"]
+    catalog = json.loads(_run(core_python, [*base, "describe"], tmp_path).stdout)
+    context = next(item for item in catalog["namespaces"] if item["namespace"] == "context_delivery")
+    assert "context_delivery_machine_defaults_v1" in context["schema_versions"]
+
+    settings = tmp_path / "context.json"
+    policy = {"schema_version": "context_delivery_machine_defaults_v1", "mode": "off", "delta_delivery": "auto"}
+    settings.write_text(json.dumps(policy), encoding="utf-8")
+    arguments = ["--namespace", "context_delivery", "--config-json", str(settings)]
+    preview = json.loads(_run(core_python, [*base, "preview", *arguments], tmp_path).stdout)
+    stored = runtime / "machine/configuration.json"
+    assert not stored.exists() and not registry.exists()
+
+    apply = [*base, "apply", *arguments, "--expected-plan-revision", preview["plan_revision"], "--execute"]
+    applied = json.loads(_run(core_python, apply, tmp_path).stdout)
+    assert applied["readback_verified"] is True
+    before = stored.read_bytes()
+    assert json.loads(before)["namespaces"]["context_delivery"] == policy
+
+    settings.write_text(json.dumps({**policy, "delta_delivery": "off"}), encoding="utf-8")
+    refused = json.loads(_run(core_python, apply, tmp_path, expected=2).stdout)
+    assert refused["ok"] is False
+    assert stored.read_bytes() == before and not registry.exists()
+
+
 def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp_path):
     reference = json.loads(_run(core_python, ["commands", "--format", "json"], tmp_path).stdout)
     for group in reference["groups"]:
@@ -309,6 +699,59 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                         break
                     prefix.append(token)
                 _run(core_python, [*prefix, "--help"], tmp_path)
+
+
+def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
+    from loopx.skill_install_readback import (
+        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        PACKAGED_HOST_SKILL_IDS,
+        SKILL_INSTALL_READBACK_FILENAME,
+    )
+
+    skills = tmp_path / "host skills"
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "workflow-skills", "--skills-dir", str(skills), "--format", "json",
+    ]
+
+    def workflow(*options):
+        result = _run(core_python, [*arguments, *options], tmp_path, environment=without_node)
+        return json.loads(result.stdout)
+
+    preview = workflow("--install", "--dry-run")
+    assert preview["source"]["kind"] == "python_distribution"
+    assert preview["operation"] == "inspect"
+    assert not skills.exists()
+
+    installed = workflow("--install")
+    assert installed["after"]["ready"]
+    assert set(installed["installed"]) == set(PACKAGED_HOST_SKILL_IDS)
+    assert (skills / "loopx-self-repair/scripts/lexical_retrieval.py").is_file()
+    manifest = json.loads((skills / SKILL_INSTALL_READBACK_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["loopx_version"] == installed["source"]["distribution_version"]
+    repeated = workflow("--install")
+    assert set(repeated["installed"].values()) == {"unchanged"}
+    assert repeated["entry"]["status"] == "unchanged"
+
+    removed = workflow("--uninstall")
+    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
+    assert not registry.exists() and not runtime.exists()
+
+
+def test_installed_core_reports_optional_turn_recall(core_python, tmp_path):
+    detail = _run(core_python, ["capability", "show", "agent-turn-recall", "--format", "json"], tmp_path)
+    record = json.loads(detail.stdout)["capability"]
+    assert record["provider_id"] == "loopx"
+    assert record["default_enabled"] is False
+    assert record["provider_state"] == {"declared": True, "installed": False, "enabled": False, "ready": False}
+    assert "loopx-capability-agent-turn-recall" in record["next_real_step"]
+    refusal = _run(core_python, ["agent-turn-recall", "--help"], tmp_path, expected=2)
+    assert "unavailable in the standalone core" in refusal.stderr
+    assert "loopx-capability-agent-turn-recall" in refusal.stderr
+    assert not list(tmp_path.iterdir())
 
 
 def test_installed_core_deep_doctor_verifies_distribution_ownership(core_python, tmp_path, monkeypatch):
@@ -401,6 +844,10 @@ def test_installed_core_module_doctor_requires_recorded_entrypoints(core_python,
 
 @pytest.fixture(params=["sqlite", "file"])
 def task(tmp_path, monkeypatch, core_python, request):
+    return _prepare_task(tmp_path, monkeypatch, core_python, provider=request.param, claim=True)
+
+
+def _prepare_task(tmp_path, monkeypatch, core_python, *, provider, claim):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -409,7 +856,7 @@ def task(tmp_path, monkeypatch, core_python, request):
     registry = project / ".loopx/registry.json"
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
 
-    if request.param == "file":
+    if provider == "file":
         # Configure the existing installed owner before creating synthetic
         # state; never migrate or edit a live Goal for qualification.
         setup = '''import json,sys
@@ -436,7 +883,7 @@ assert result['readback_verified']
     created = command("connect", "--project", str(project), "--goal-id", GOAL,
         "--objective", "Produce and independently check squared integers zero through seven.",
         "--write-scope", "docs/**", "--no-global-sync")
-    assert created["storage_selection"]["provider"] == request.param
+    assert created["storage_selection"]["provider"] == provider
     assert created["storage_selection"]["handoff_mode"] == "hard_lease"
     command("configure-goal", "--goal-id", GOAL, "--registered-agent", AGENT,
         "--quota-compute", "1", "--execute")
@@ -444,8 +891,9 @@ assert result['readback_verified']
         "--text", "Produce and independently validate squares.json.", "--priority", "P1",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--operation-id", "core-create-task")
-    command("todo", "claim", "--goal-id", GOAL, "--todo-id", added["todo_id"],
-        "--agent-id", AGENT, "--claimed-by", AGENT, "--claim-operation-id", "core-new-task")
+    if claim:
+        command("todo", "claim", "--goal-id", GOAL, "--todo-id", added["todo_id"],
+            "--agent-id", AGENT, "--claimed-by", AGENT, "--claim-operation-id", "core-new-task")
     workspace = project / "docs/isolated-work"
     workspace.mkdir(parents=True)
     arguments = ["--registry", str(registry), "--runtime-root", str(runtime),
@@ -459,10 +907,81 @@ assert result['readback_verified']
     return workspace, runtime, registry, arguments
 
 
+def test_installed_core_registered_status_and_quota_report_missing_node(
+    core_python, tmp_path, monkeypatch, without_node,
+):
+    workspace, runtime, registry, _ = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider="sqlite", claim=False,
+    )
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    status = json.loads(_run(
+        core_python, [*prefix, "status"], workspace, environment=without_node, expected=1,
+    ).stdout)
+    assert status["diagnostic_code"] == "node_unavailable"
+    assert "projection_envelope" not in status
+
+    quota = json.loads(_run(
+        core_python, [*prefix, "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT],
+        workspace, environment=without_node, expected=1,
+    ).stdout)
+    assert quota["should_run"] is False
+    assert quota["diagnostic_code"] == "node_unavailable"
+
+
 def _spends(runtime):
     index = runtime / "goals" / GOAL / "runs/index.jsonl"
     return sum(json.loads(line).get("classification") == "quota_slot_spent"
                for line in index.read_text().splitlines()) if index.exists() else 0
+
+
+def test_installed_core_inspects_goal_capabilities_without_writes(core_python, task):
+    workspace, runtime, registry, _ = task
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "capability", "inspect", "--goal-id", GOAL,
+    ]
+    before = registry.read_bytes(), _spends(runtime)
+
+    observed = json.loads(_run(core_python, arguments, workspace).stdout)
+    assert observed["schema_version"] == "loopx_goal_capability_inspection_v0"
+    assert observed["read_only"] is True
+    assert observed["configuration"]["goal_id"] == GOAL
+    assert observed["agent_context_status"] == "not_requested"
+    assert observed["agent_context"] is None
+
+    invalid = json.loads(_run(
+        core_python, [*arguments, "--phase", "before_plan"], workspace, expected=2,
+    ).stdout)
+    assert invalid == {"ok": False, "read_only": True, "error": "--agent-id and --phase must be provided together"}
+    assert (registry.read_bytes(), _spends(runtime)) == before
+
+
+def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, task, tmp_path, monkeypatch):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    workspace, runtime, _registry, arguments = task
+    isolated = tmp_path / "loads"
+    isolated.mkdir()
+    isolate_sqlite_runtime(isolated, monkeypatch)
+    trace, observer = isolated / "modules.txt", isolated / "observe.mjs"
+    observer.write_text("""import {appendFileSync} from "node:fs";
+import {registerHooks} from "node:module";
+const tracked = new Set(["turn_envelope.ts", "yardstick_decision.ts", "explore_result_writeback.ts",
+  "explore_turn_context.ts", "explore_measurements.ts"]);
+registerHooks({load(url, context, next) {
+  const name = url.split("/").at(-1);
+  if (tracked.has(name)) appendFileSync(process.env.LOOPX_TEST_MODULE_TRACE, name + "\\n");
+  return next(url, context);
+}});
+""", encoding="utf-8")
+    monkeypatch.setenv("LOOPX_TEST_MODULE_TRACE", str(trace))
+    monkeypatch.setenv("NODE_OPTIONS", f"{os.environ['NODE_OPTIONS']} --import={observer.as_uri()}")
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    key = _assert_committed(core_python, workspace, runtime, result)
+    replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", key], workspace).stdout)
+    assert replay["resume_turn_key"] == key
+    assert not any(replay["effects"][name] for name in ("host_invoked", "state_written", "quota_spent"))
+    assert set(trace.read_text(encoding="utf-8").splitlines()) == {"turn_envelope.ts"}
 
 
 def test_installed_core_goal_lifecycle_preserves_work_and_resumes_execution(core_python, task):
@@ -547,6 +1066,32 @@ def test_installed_core_goal_lifecycle_respects_outer_controller(core_python, ta
     assert _spends(runtime) == 0 and not (workspace / "host-invocations").exists()
 
 
+@pytest.mark.parametrize("ingest", [False, True])
+def test_installed_core_completes_turn_with_configured_optional_recall(core_python, task, ingest):
+    from tests.control_plane.reward_memory_host_fixture import enable_live_memory
+
+    workspace, runtime, registry, arguments = task
+    enable_live_memory(registry, ingest=ingest)
+    host_index = arguments.index("--host-adapter-command-json") + 1
+    host = workspace / "recall-host.py"
+    host.write_text(HOST_SOURCE.replace(
+        "request=json.load(sys.stdin)\n", """request=json.load(sys.stdin)
+pathlib.Path('recall-readback.json').write_text(json.dumps(request.get('reward_memory_recall')))
+""",
+    ))
+    arguments[host_index] = json.dumps([core_python, "-I", str(host)])
+    execution = subprocess.run([core_python, "-I", "-m", "loopx.entrypoint", *arguments],
+        cwd=workspace, env=_environment(core_python), capture_output=True, text=True, timeout=90)
+    assert execution.returncode == 0, (execution.stdout, execution.stderr)
+    _assert_committed(core_python, workspace, runtime, json.loads(execution.stdout))
+    recall = json.loads((workspace / "recall-readback.json").read_text())
+    assert recall["status"] == "runtime_unavailable"
+    assert recall["reason_code"] == "automatic_recall_not_installed"
+    assert recall["provider_call_count"] == 0 and recall["context"] is None
+    assert recall["experiment"]["automatic_ingest"] is ingest
+    assert ("outcome_ingest_reconciliation" in recall) is ingest
+
+
 def _assert_committed(core_python, workspace, runtime, result):
     assert result["status"] == "committed", result
     assert result["validation"]["status"] == "passed"
@@ -564,6 +1109,47 @@ def _assert_committed(core_python, workspace, runtime, result):
         "--todo-id", contract["selected_todo"]["todo_id"]], workspace).stdout)
     assert readback["todo"]["status"] == "done"
     return result["resume_turn_key"]
+
+
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_installed_core_prepares_generic_cli_first_turn(core_python, tmp_path, monkeypatch, provider):
+    workspace, runtime, registry, arguments = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider=provider, claim=False,
+    )
+    configure_cadence = '''import sys
+from loopx.control_plane.effect_runtime import effect_runtime_result
+
+runtime, goal, agent = sys.argv[1:]
+result = effect_runtime_result("quota.automation_cadence.manage", {
+    "runtime_root": runtime, "goal_id": goal, "agent_id": agent,
+    "operation": "configure", "min_interval_minutes": 1440,
+    "expected_revision": 0, "owner_reference": "fixture-owner", "execute": True,
+})
+assert result["ok"] and result["min_interval_minutes"] == 1440
+'''
+    configured = subprocess.run([core_python, "-I", "-c", configure_cadence, str(runtime), GOAL, AGENT],
+        cwd=workspace, env=_environment(core_python), capture_output=True, text=True, timeout=30)
+    assert configured.returncode == 0, configured.stderr
+
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    before = json.loads(_run(core_python, [*prefix, "quota", "should-run", "--goal-id", GOAL,
+        "--agent-id", AGENT, "--context-delivery", "off"], workspace).stdout)
+    preparation = before["execution_preparation"]
+    assert preparation["state"] == "claim_required" and preparation["reason_code"] == "task_lease_missing"
+    lease_args = [*prefix, "task-lease", "inspect", "--goal-id", GOAL, "--todo-id", preparation["todo_id"]]
+
+    refused = json.loads(_run(core_python, [*arguments, "--host-adapter-command-json", "[]"],
+                              workspace, expected=1).stdout)
+    assert not any(value is True for value in refused["effects"].values())
+    assert json.loads(_run(core_python, lease_args, workspace).stdout)["active"] is False
+    assert not (workspace / "host-invocations").exists() and _spends(runtime) == 0
+
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    key = _assert_committed(core_python, workspace, runtime, result)
+    assert result["admission"]["reason"] == "resumed_unstarted_reservation"
+    replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", key], workspace).stdout)
+    assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
+    _assert_committed(core_python, workspace, runtime, replay)
 
 
 @pytest.mark.parametrize("checkpoint", [None, "continue", "no_change"])
@@ -594,7 +1180,8 @@ def test_installed_core_executes_checks_and_replays_once(core_python, task, chec
     assert history["ok"] is True
     result = json.loads(_run(core_python, arguments, workspace).stdout)
     key = _assert_committed(core_python, workspace, runtime, result)
-    replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", key], workspace).stdout)
+    resume = _resume_without_adapter(arguments, key, needs_validator=False)
+    replay = json.loads(_run(core_python, resume, workspace).stdout)
     _assert_committed(core_python, workspace, runtime, replay)
     assert replay["effects"]["host_invoked"] is False
     assert replay["effects"]["state_written"] is False
@@ -610,12 +1197,119 @@ def test_installed_core_executes_checks_and_replays_once(core_python, task, chec
         assert journal["host_result"]["agent_vision"]["path_delta"]["outcome"] == checkpoint
 
 
+def test_installed_core_reports_the_update_owner_without_replacing_packages(
+    core_python, tmp_path, without_node, monkeypatch,
+):
+    operation_root = tmp_path / "updates"
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(operation_root))
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def update(*args, expected=0):
+        return json.loads(_run(
+            core_python, [*route, *args], tmp_path, environment=without_node, expected=expected,
+        ).stdout)
+
+    checked = update("update", "check")
+    assert checked["source_version_check"]["status"] == "delegated"
+    assert checked["install_lifecycle"]["owner"] == "python_package_manager"
+    assert checked["install_lifecycle"]["distribution_name"] == "loopx-core"
+    assert checked["source"] == {"distribution": "loopx-core"}
+    planned = update("update", "plan")
+    assert not planned["plan"]["apply_supported"]
+    assert planned["commands"]["apply"] is None
+    assert planned["commands"]["owner_upgrade"] is None
+    assert "separate environment" in planned["recommended_action"]
+    for command in (("update", "apply", "--background"), ("upgrade",)):
+        refused = update(*command, expected=1)
+        assert refused["changes_applied"] is False
+        assert not refused["plan"]["apply_supported"]
+    assert "separate environment" in update("update", "--rollback", "previous", expected=1)["error"]
+    assert update("update", "status")["status"] == "none"
+    assert not registry.exists()
+    assert not operation_root.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="state archive verification requires POSIX")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_installed_core_backs_up_and_verifies_isolated_recovery(core_python, tmp_path, monkeypatch, provider):
+    _, runtime, registry, _ = _prepare_task(tmp_path, monkeypatch, core_python, provider=provider, claim=False)
+    project = registry.parent.parent
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def backup(*arguments, expected=0):
+        return json.loads(_run(core_python, [*route, *arguments], tmp_path, expected=expected).stdout)
+
+    snapshot = tmp_path / "configuration.json"
+    export = ("configuration-backup", "export", "--goal-id", GOAL, "--output", str(snapshot))
+    assert backup(*export)["written"] is False
+    assert not snapshot.exists()
+    assert backup(*export, "--execute")["written"] is True
+
+    archives = tmp_path / "archives"
+    capture = (
+        "backup-state", "--project", str(project), "--output-dir", str(archives),
+        "--current-project-only", "--no-automations", "--no-skills",
+    )
+    assert backup(*capture)["dry_run"] is True
+    assert not archives.exists()
+    saved = backup(*capture, "--execute")
+
+    # Both recovery commands must work using only their exported artifacts.
+    project.rename(tmp_path / "unavailable-project")
+    runtime.rename(tmp_path / "unavailable-runtime")
+    verified = backup("configuration-backup", "verify", "--input", str(snapshot))
+    assert verified["goal_count"] == 1
+    checkpoint = tmp_path / "checkpoint"
+    restore = ("configuration-backup", "restore", "--input", str(snapshot), "--destination", str(checkpoint))
+    rejected = backup(*restore, "--expected-sha256", "changed", "--execute", expected=1)
+    assert rejected["error"] == "reviewed configuration backup digest changed"
+    assert not checkpoint.exists()
+    restored = backup(*restore, "--expected-sha256", verified["sha256"], "--execute")
+    assert restored["readback_verified"] is True
+    assert restored["activation_performed"] is False
+    assert json.loads((checkpoint / "configuration-backup.json").read_bytes()) == json.loads(snapshot.read_bytes())
+
+    destination = tmp_path / "inert"
+    audit = backup(
+        "backup-state", "verify", "--archive", saved["archive_path"], "--manifest", saved["manifest_path"],
+        "--destination", str(destination), "--execute",
+    )
+    assert audit["status"] == "held"
+    assert audit["workspace"] == {"isolation": "inert", "registered": False}
+    assert audit["execution_authority_granted"] is False
+    assert audit["activation_eligible"] is False
+    [authority] = [row for row in audit["components"] if row["owner_kind"] == "coordination_authority"]
+    assert authority["state"] == "readable"
+    assert authority["facts"]["provider"] == provider
+    assert authority["facts"]["todo_count"] == 1
+    assert not (destination / "registry.global.json").exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="this qualification injects a POSIX SIGKILL")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
 @pytest.mark.parametrize("lease_change", [None, "renew", "release"])
-def test_installed_core_recovers_confirmed_result_after_process_loss(core_python, task, lease_change):
-    workspace, runtime, registry, arguments = task
+def test_installed_core_recovers_confirmed_result_after_process_loss(
+    core_python, tmp_path, monkeypatch, provider, lease_change,
+):
+    workspace, runtime, registry, arguments = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider=provider, claim=False,
+    )
     pause = workspace / "pause-validator"
     pause.touch()
+    adapter = workspace / "original-adapter.py"
+    adapter.write_text(HOST_SOURCE)
+    arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([core_python, "-I", str(adapter)])
+    watched_validator = VALIDATOR_SOURCE.replace(
+        "json.load(sys.stdin)\n",
+        "json.load(sys.stdin)\n"
+        "with pathlib.Path('validator-invocations').open('a') as log:\n"
+        "    log.write('called\\n')\n",
+        1,
+    )
+    arguments[arguments.index("--validation-command-json") + 1] = json.dumps(
+        [core_python, "-I", "-c", watched_validator],
+    )
     process = subprocess.Popen(_command(core_python, arguments), cwd=workspace,
         env=_environment(core_python), stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
@@ -644,8 +1338,12 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(core_python
             process.wait(timeout=10)
         pause.unlink(missing_ok=True)
         process.communicate(timeout=10)
+    adapter.unlink()
     assert not journal.get("quota_spend")
     assert _spends(runtime) == 0
+    validator_invocations = workspace / "validator-invocations"
+    assert validator_invocations.read_text().splitlines() == ["called"]
+    resume = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=True)
     if lease_change:
         todo_id = journal["plan"]["work_contract"]["selected_todo"]["todo_id"]
         prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
@@ -654,9 +1352,11 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(core_python
         _run(core_python, [*prefix, "task-lease", lease_change, "--goal-id", GOAL,
             "--todo-id", todo_id, "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
             "--expected-version", str(lease["version"])], workspace)
-        rejected = json.loads(_run(core_python, [*arguments, "--resume-turn-key", journal["turn_key"]],
-            workspace, expected=1).stdout)
+        rejected = json.loads(_run(core_python, resume, workspace, expected=1).stdout)
         assert rejected["status"] == "failed"
+        assert validator_invocations.read_text().splitlines() == ["called"]
+        assert rejected["validation"]["status"] == "unavailable"
+        assert "original task lease" in rejected["validation"]["summary"].lower()
         assert rejected["effects"]["host_invoked"] is False
         assert rejected["effects"]["state_written"] is False
         assert rejected["effects"]["quota_spent"] is False
@@ -666,11 +1366,40 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(core_python
         assert readback["todo"]["status"] == "open"
         assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
         return
-    result = json.loads(_run(core_python, [*arguments, "--resume-turn-key", journal["turn_key"]], workspace).stdout)
+    journal_path = runtime / "goals" / GOAL / "turns" / f"{journal['turn_key'].removeprefix('sha256:')}.json"
+    before = journal_path.read_bytes()
+    replay = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=False)
+    missing_validator = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
+    assert missing_validator["status"] == "unavailable"
+    assert "--validation-command-json" in missing_validator["reason"]
+    assert all(value is False for value in missing_validator["effects"].values())
+    assert journal_path.read_bytes() == before
+    result = json.loads(_run(core_python, resume, workspace).stdout)
     _assert_committed(core_python, workspace, runtime, result)
     assert result["effects"]["host_invoked"] is False
-    replay = json.loads(_run(core_python, [*arguments, "--resume-turn-key", journal["turn_key"]], workspace).stdout)
-    assert replay["effects"]["quota_spent"] is False
+    settled = json.loads(_run(core_python, replay, workspace).stdout)
+    assert settled["replayed"] is True and all(value is False for value in settled["effects"].values())
+    assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
+    assert validator_invocations.read_text().splitlines() == ["called", "called"]
+
+
+def test_installed_core_resume_without_adapter_refuses_new_host_attempt(core_python, task):
+    workspace, runtime, _, arguments = task
+    host_script = workspace / "invalid-adapter.py"
+    host_script.write_text(HOST_SOURCE.replace("'result_kind':'validated_completion'", "'result_kind':'invalid'"))
+    arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([core_python, "-I", str(host_script)])
+    launch = json.loads(_run(core_python, arguments, workspace, expected=1).stdout)
+    assert launch["validation_stage"] == "host_result_contract" and launch["effects"]["host_invoked"] is True
+    key = launch["resume_turn_key"]
+    journal = runtime / "goals" / GOAL / "turns" / f"{key.removeprefix('sha256:')}.json"
+    before = journal.read_bytes()
+    recovery = _resume_without_adapter(arguments, key, needs_validator=True)
+    refused = json.loads(_run(core_python, [*recovery, "--retry-failed-turn"], workspace, expected=1).stdout)
+    assert refused["status"] == "unavailable"
+    assert "--host-adapter-command-json" in refused["reason"]
+    assert all(value is False for value in refused["effects"].values())
+    assert journal.read_bytes() == before
+    assert _spends(runtime) == 0
     assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
 
 
@@ -691,6 +1420,7 @@ def test_installed_core_rejects_unverified_artifact_without_settlement(core_pyth
 
 
 def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_python, task, tmp_path, monkeypatch):
+    from tests.control_plane.host_process_fixture import assert_host_task_context
     from tests.test_loopx_turn_codex_cli import _fake_codex
 
     workspace, runtime, registry, _ = task
@@ -703,11 +1433,22 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         "--owner", AGENT, "--idempotency-key", lease["idempotency_key"],
         "--expected-version", str(lease["version"])], workspace)
     binary, log = _fake_codex(tmp_path)
-    binary.write_text(binary.read_text().replace('output_path = ',
-        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\noutput_path = '))
+    binary.write_text(binary.read_text().replace(
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+        'pathlib.Path("worker-prompt.txt").write_text(prompt, encoding="utf-8")\n'
+        'turn_key = re.search(r\'"turn_key":"([^"]+)"\', prompt).group(1)',
+    ).replace(
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+        'pathlib.Path("squares.json").write_text(json.dumps([n*n for n in range(8)]))\n'
+        'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))',
+    ))
     home = tmp_path / "codex-home"
     home.mkdir()
-    environment = {"FAKE_CODEX_LOG": str(log), "CODEX_HOME": str(home)}
+    prompt_path = tmp_path / "worker-prompt.txt"
+    environment = {
+        "FAKE_CODEX_LOG": str(log), "CODEX_HOME": str(home),
+        "FAKE_CODEX_PROMPT_CAPTURE": str(prompt_path),
+    }
     command = [*prefix, "turn", "run-once", "--host", "codex-cli", "--goal-id", GOAL,
         "--agent-id", AGENT, "--todo-id", todo_id, "--project", str(workspace),
         "--codex-bin", str(binary), "--codex-model", "fixture-model", "--codex-reasoning-effort", "high",
@@ -723,11 +1464,587 @@ def test_installed_core_codex_prepares_only_an_admitted_valid_request(core_pytho
         workspace, environment=environment).stdout)
     assert result["status"] == "committed" and result["validation"]["status"] == "passed", result
     assert json.loads((workspace / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
+    prompt = (workspace / "worker-prompt.txt").read_text(encoding="utf-8")
+    instructions, task_context_json = prompt.split("Turn request:\n", 1)
+    assert "one_step means one work segment, not one operation" in instructions
+    assert "largest coherent work segment you can reliably complete and verify with your capabilities" in instructions
+    assert "same verifiable outcome in one Todo" in instructions
+    assert "dependency, approval or validation boundaries" in instructions
+    assert "isolate the smallest blocked Todo" in instructions
+    assert "exact blocking action and verification check" in instructions
+    assert "continue runnable independent work" in instructions
+    model_input = json.loads(task_context_json)
+    capture = Path(model_input["detail_ref"]["captured_decision"]["path"])
+    original = json.loads(capture.read_text(encoding="utf-8"))
+    for field in ("agent_todo_command_template", "user_action_command_template", "user_gate_command_template"):
+        command_template = original["todo_write_hint"][field]
+        assert command_template.startswith("loopx todo add")
+        assert command_template not in prompt
+    assert original["promotion_readiness_warning"]["requires_readiness_run"] is True
+    spend_policy = original["heartbeat_recommendation"]["spend_policy"]
+    assert "append exactly one heartbeat spend" in spend_policy
+    assert "one_step: mode, not an operation limit" in spend_policy
+    assert "append exactly one heartbeat spend" not in prompt
+    captured_bytes = capture.read_bytes()
+    assert original["execution_preparation"]["lease_proof"]["expected_version"] > 0
+    assert original["interaction_contract"]["cli_channel"]["execution_preparation"] == original["execution_preparation"]
+    model_task = model_input["task_context"]
+    assert "promotion_readiness_warning" not in model_task
+    assert "execution_preparation" not in model_task
+    assert "execution_preparation" not in model_task["interaction_contract"]["agent_channel"]
+    context = assert_host_task_context(model_input, original)
+    assert "todo_write_hint" not in context
+    assert "spend_policy" not in context["heartbeat_recommendation"]
+    assert context["execution_profile"] == original["execution_profile"]
+    users = context["interaction_contract"]["agent_channel"]["work_context"]["user_todos"]
+    model_proof = users["authority_read"]["todo_read_model"]
+    assert model_proof["schema_version"] == "loopx_todo_domain_read_record_v0"
+    assert model_proof["records_sha256"] and "contract_fields" not in model_proof
+    original_reader = json.loads(_run(core_python, [*prefix, "todo", "list", "--goal-id", GOAL, "--role", "user",
+        "--status", "open", "--agent-id", AGENT], workspace).stdout)
+    assert original_reader["authority_read"]["todo_read_model"]["contract_fields"]
     assert len(log.read_text().splitlines()) == 1 and _spends(runtime) == 1
     resume_command = [item for index, item in enumerate(command)
                       if item != "--todo-id" and (index == 0 or command[index - 1] != "--todo-id")]
     replay = json.loads(_run(core_python, [*resume_command, "--resume-turn-key", result["resume_turn_key"],
         "--validation-command-json", json.dumps([core_python, "-I", "-c", VALIDATOR_SOURCE])],
         workspace, environment=environment).stdout)
+    model_input = json.loads(prompt_path.read_text(encoding="utf-8").split("Turn request:\n", 1)[1])
+    capture = Path(model_input["detail_ref"]["captured_decision"]["path"])
+    original = json.loads(capture.read_text(encoding="utf-8"))
+    context = model_input["task_context"]
+    assert original["agent_todo_summary"]["monitor_due_items"] == []
+    assert original["user_todo_summary"]["gate_open_items"] == []
+    assert "monitor_due_items" not in context["agent_todo_summary"]
+    assert "gate_open_items" not in context["user_todo_summary"]
+    assert (
+        context["agent_todo_summary"]["first_executable_items"]
+        == original["agent_todo_summary"]["first_executable_items"]
+    )
+    assert context["user_todo_summary"]["work_counts"] == original["user_todo_summary"]["work_counts"]
+    assert model_input["source_decision_hash"] == original["contract_binding"]["content_hash"]
     assert replay["replayed"] is True and all(value is False for value in replay["effects"].values())
     assert len(log.read_text().splitlines()) == 1 and _spends(runtime) == 1
+    assert capture.read_bytes() == captured_bytes
+
+
+def test_installed_core_starts_one_checked_task_from_goal_text(core_python, tmp_path, monkeypatch):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = tmp_path / "first-work"
+    project.mkdir()
+    objective = "生成并独立检查从零到七的平方值。"
+    adapter = HOST_SOURCE.replace("request=json.load(sys.stdin)\n",
+        f"request=json.load(sys.stdin)\nassert {objective!r} in json.dumps(request,ensure_ascii=False)\n")
+    arguments = ["--format", "json", "start-goal", "--project", str(project),
+        "--goal-text", objective, "--execute", "--host-adapter-command-json",
+        json.dumps([core_python, "-I", "-c", adapter]), "--validation-command-json",
+        json.dumps([core_python, "-I", "-c", VALIDATOR_SOURCE])]
+    empty_path = tmp_path / "no-node"
+    empty_path.mkdir()
+    environment = {"PATH": str(empty_path)}
+    refused = json.loads(_run(core_python, arguments, tmp_path, environment=environment, expected=1).stdout)
+    assert refused["ok"] is False and refused["diagnostic_code"] == "node_unavailable"
+    assert refused["runtime_requirement"]["runtime"] == "node"
+    assert "Node.js" in refused["recommended_action"] and "original command" in refused["recommended_action"]
+    markdown = _run(core_python, ["--format", "markdown", *arguments[2:]],
+                    tmp_path, environment=environment, expected=1).stdout
+    assert "Install or activate Node.js" in markdown and "repeat the original command" in markdown
+    assert not list(project.iterdir())
+
+    first = json.loads(_run(core_python, arguments, tmp_path).stdout)
+    assert first["status"] == "committed" and first["validation"]["status"] == "passed"
+    assert first["goal_id"] == "first-work-goal" and first["agent_id"] == "local-worker"
+    assert first["effects"]["host_invoked"] and first["effects"]["quota_spent"]
+    runtime = project / ".loopx/runtime"
+    registry = project / ".loopx/registry.json"
+    readback = json.loads(_run(core_python, ["--registry", str(registry), "--format", "json",
+        "todo", "list", "--goal-id", first["goal_id"], "--todo-id", first["todo_id"]], project).stdout)
+    assert readback["todo"]["status"] == "done"
+    assert json.loads((project / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
+    repeated = json.loads(_run(core_python, arguments, tmp_path).stdout)
+    assert repeated["replayed"] and repeated["resume_turn_key"] == first["resume_turn_key"]
+    assert repeated["todo_id"] == first["todo_id"]
+    assert all(value is False for value in repeated["effects"].values())
+    rendered = _run(core_python, ["--format", "markdown", *arguments[2:]], tmp_path).stdout
+    assert "Task completed and checked." in rendered and "artifact:squares.json" in rendered
+    assert "quota_spent" not in rendered and "turn_instance_id" not in rendered
+    changed = list(arguments)
+    changed[changed.index("--goal-text") + 1] = "Start an unrelated task."
+    registry_before = registry.read_bytes()
+    denied = json.loads(_run(core_python, changed, tmp_path, expected=1).stdout)
+    assert "already connected" in denied["error"]
+    assert registry.read_bytes() == registry_before
+    assert (project / "host-invocations").read_text().splitlines() == ["called"]
+    spends = runtime / "goals" / first["goal_id"] / "runs/index.jsonl"
+    assert spends.read_text().count("quota_slot_spent") == 1
+
+
+def _warm_effect_runtime_without_caller_node(core_python, cwd, path):
+    command = [core_python, "-I", "-c",
+        "from loopx.control_plane.effect_runtime import effect_runtime_result; "
+        "assert effect_runtime_result('runtime.ping', {})['ready'] is True"]
+    for overrides in (None, {"PATH": path}):
+        ping = subprocess.run(command, cwd=cwd, env=_environment(core_python, overrides),
+            capture_output=True, text=True, timeout=60)
+        assert ping.returncode == 0, (ping.stdout, ping.stderr)
+
+
+@pytest.mark.parametrize("host", ["generic-cli", "codex-cli"])
+@pytest.mark.parametrize("warm", [False, True], ids=["cold-runtime", "warm-runtime"])
+def test_installed_core_first_task_preflights_caller_node(core_python, tmp_path, monkeypatch, host, warm):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    project = tmp_path / "project"
+    binaries = tmp_path / "bin"
+    outdated = tmp_path / "outdated-node"
+    for directory in (project, binaries, outdated):
+        directory.mkdir()
+    write_python_host_fixture(outdated / "node", "#!/usr/bin/env python3\nprint('v22.22.2')\n")
+    fixture_path = os.pathsep.join([str(binaries), str(Path(core_python).parent)])
+    environment = {}
+    arguments = ["--format", "json", "start-goal", "--project", str(project), "--host", host,
+        "--goal-text", "Independently check the requested result.", "--execute"]
+    if host == "generic-cli":
+        arguments += ["--host-adapter-command-json", json.dumps([core_python, "-I", "-c", HOST_SOURCE])]
+        check = VALIDATOR_SOURCE
+        log = project / "host-invocations"
+    else:
+        fake, log = _fake_codex(tmp_path)
+        script = fake if os.name != "nt" else fake.with_suffix(".py")
+        write_python_host_fixture(binaries / "codex", script.read_text(encoding="utf-8"))
+        environment = {
+            "CODEX_HOME": str(tmp_path / "codex-home"),
+            "FAKE_CODEX_LOG": str(log),
+            "FAKE_CODEX_RESULT_FIELDS": json.dumps({
+                "result_kind": "validated_completion", "summary": "Inventory total: 19",
+                "work_evidence": ["artifact:fixture-inventory"], "validation_evidence": ["check:fixture-sum"],
+            }),
+        }
+        check = "import json,sys; assert json.load(sys.stdin)['summary'] == f'Inventory total: {sum([2, 6, 11])}'"
+    arguments += ["--validation-command-json", json.dumps([core_python, "-I", "-c", check])]
+
+    if warm:
+        _warm_effect_runtime_without_caller_node(core_python, tmp_path, fixture_path)
+
+    for path in (fixture_path, os.pathsep.join([str(outdated), fixture_path])):
+        refused = json.loads(_run(core_python, arguments, tmp_path,
+            environment={**environment, "PATH": path}, expected=1).stdout)
+        assert refused.get("diagnostic_code") == "node_unavailable", (
+            refused.get("status"), refused.get("error_code"), refused.get("validation_stage")
+        )
+        assert "repeat the original command" in refused["recommended_action"]
+        assert not list(project.iterdir()) and not log.exists()
+
+    environment["PATH"] = fixture_path + os.pathsep + os.environ["PATH"]
+    first = json.loads(_run(core_python, arguments, tmp_path, environment=environment).stdout)
+    assert first["status"] == "committed" and first["validation"]["status"] == "passed"
+    replay = json.loads(_run(core_python, arguments, tmp_path, environment=environment).stdout)
+    assert replay["replayed"] and replay["resume_turn_key"] == first["resume_turn_key"]
+    assert not any(replay["effects"].values()) and len(log.read_text().splitlines()) == 1
+    spends = project / ".loopx/runtime/goals" / first["goal_id"] / "runs/index.jsonl"
+    assert spends.read_text().count("quota_slot_spent") == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("write", [False, True], ids=["read-only", "write-report"])
+def test_installed_core_starts_and_replays_a_checked_codex_goal(core_python, tmp_path, monkeypatch, provider, write):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime = tmp_path / "inventory", tmp_path / "runtime"
+    project.mkdir()
+    (project / "inventory.json").write_text("[2, 6, 11]", encoding="utf-8")
+    _configure_first_goal_storage(core_python, project, runtime, provider)
+    objective = "Read the inventory and independently check the total."
+    check = """import json,pathlib,sys
+record = json.load(sys.stdin)
+expected = sum(json.loads(pathlib.Path('inventory.json').read_text()))
+assert record['summary'] == f'Inventory total: {expected}'
+assert record['result_kind'] == 'validated_completion'
+"""
+    if write:
+        check += "assert pathlib.Path('reports/total.txt').read_text() == str(expected)\n"
+    command = ["--runtime-root", str(runtime), "--format", "json", "start-goal", "--execute",
+        "--host", "codex-cli", "--project", str(project), "--goal-text", objective,
+        "--validation-command-json", json.dumps([core_python, "-I", "-c", check])]
+    if write:
+        command += ["--write-dir", "reports"]
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    node = shutil.which("node")
+    assert node is not None
+    isolated_node = binaries / Path(node).name
+    if os.name == "nt":
+        shutil.copy2(node, isolated_node)
+    else:
+        isolated_node.symlink_to(node)
+    fake, log = _fake_codex(tmp_path)
+    environment = {
+        "PATH": os.pathsep.join([str(binaries), str(Path(core_python).parent)]),
+        "CODEX_HOME": str(home),
+        "FAKE_CODEX_LOG": str(log),
+    }
+    assert shutil.which("codex", path=environment["PATH"]) is None
+    missing = json.loads(_run(core_python, command, tmp_path, environment=environment, expected=1).stdout)
+    assert "Codex CLI executable is unavailable" in missing["error"]
+    assert not (project / ".loopx").exists() and not log.exists()
+
+    source = fake if os.name != "nt" else fake.with_suffix(".py")
+    behavior = [f"assert {objective!r} in prompt",
+                "total = sum(json.loads(pathlib.Path('inventory.json').read_text()))"]
+    if write:
+        behavior.extend([
+            "import tomllib",
+            "settings = tomllib.loads('\\n'.join(args[i+1] for i,a in enumerate(args) if a == '-c'))",
+            "profile = settings['permissions'][settings['default_permissions']]",
+            "assert profile['extends'] == ':read-only' and settings['approval_policy'] == 'never'",
+            "assert profile['filesystem'] == {str(pathlib.Path('reports').resolve()): 'write'}",
+            "assert '--sandbox' not in args and '--strict-config' in args and '--ignore-rules' in args",
+            "task = json.loads(prompt.split('Turn request:\\n', 1)[1])['task_context']",
+            "assert task['goal_boundary']['write_scope'] == ['reports/**']",
+            "pathlib.Path('reports').mkdir()",
+            "pathlib.Path('reports/total.txt').write_text(str(total))",
+        ])
+    else:
+        behavior.extend([
+            "import tomllib",
+            "settings = tomllib.loads('\\n'.join(args[i+1] for i,a in enumerate(args) if a == '-c'))",
+            "assert settings['sandbox_mode'] == 'read-only' and settings['approval_policy'] == 'never'",
+            "assert os.environ.get('OAR_CODEX_SANDBOX') == 'read-only'",
+            "assert '--sandbox' not in args",
+        ])
+    behavior.append(
+        "result.update(result_kind='validated_completion', summary=f'Inventory total: {total}', "
+        "work_evidence=['artifact:inventory.json'], validation_evidence=['check:inventory-total'])"
+    )
+    executable = write_python_host_fixture(binaries / "codex", source.read_text(encoding="utf-8").replace(
+        "result.update(json.loads(os.environ.get(\"FAKE_CODEX_RESULT_FIELDS\", \"{}\")))",
+        "\n".join(behavior),
+    ))
+    if write:
+        for scope in (".loopx/runtime", ".", "../outside", "two words"):
+            denied = json.loads(_run(core_python, [*command[:-1], scope], tmp_path,
+                environment=environment, expected=1).stdout)
+            assert "--write-dir must" in denied["error"]
+        scoped_runtime = list(command)
+        scoped_runtime[1] = str(project / "reports/runtime")
+        denied = json.loads(_run(core_python, scoped_runtime, tmp_path, environment=environment, expected=1).stdout)
+        assert "separate from the goal and runtime state" in denied["error"]
+        (project / "reports").mkdir()
+        mutable = write_python_host_fixture(project / "reports/checker", "raise SystemExit(0)\n")
+        scoped_checker = list(command)
+        scoped_checker[scoped_checker.index("--validation-command-json") + 1] = json.dumps([str(mutable)])
+        denied = json.loads(_run(core_python, scoped_checker, tmp_path, environment=environment, expected=1).stdout)
+        assert "Keep the independent checker outside" in denied["error"]
+        mutable.unlink()
+        mutable.with_suffix(".py").unlink(missing_ok=True)
+        (project / "reports").rmdir()
+        assert not (project / ".loopx").exists() and not log.exists()
+    # Stop after the native result is durable and before the independent check.
+    interrupted = os.name == "posix"
+    if interrupted:
+        command_with_fault = _command(core_python, command)
+        command_with_fault[3] = """import os, signal
+from loopx.control_plane.turn_driver import command_validation
+def interrupt_validator(*args, **kwargs):
+    return lambda *_: os.kill(os.getpid(), signal.SIGKILL)
+command_validation.build_loopx_turn_command_validator = interrupt_validator
+""" + command_with_fault[3]
+        stopped = subprocess.run(command_with_fault, cwd=tmp_path, env=_environment(core_python, environment),
+            capture_output=True, text=True, timeout=90)
+        assert stopped.returncode == -signal.SIGKILL, (stopped.stdout, stopped.stderr)
+        (journal,) = [path for path in (runtime / "goals/inventory-goal/turns").glob("*.json")
+                      if not path.name.endswith(".lock.holder.json")]
+        recorded = json.loads(journal.read_text())
+        assert recorded["host_result"]["summary"] == "Inventory total: 19"
+        assert "typed_result" in recorded["completed_phases"]
+        executable.unlink()
+
+    first = json.loads(_run(core_python, command, tmp_path, environment=environment).stdout)
+    assert first["status"] == "committed" and first["validation"]["status"] == "passed"
+    assert first["result_kind"] == "validated_completion"
+    assert first["effects"]["host_invoked"] is (not interrupted)
+    assert first["effects"]["quota_spent"]
+    registry = project / ".loopx/registry.json"
+    registry_bytes = registry.read_bytes()
+    receipt = json.loads(_run(core_python, ["--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "todo", "list", "--goal-id", first["goal_id"], "--todo-id", first["todo_id"]],
+        project, environment=environment).stdout)
+    assert receipt["todo"]["status"] == "done"
+    executable.unlink(missing_ok=True)
+    replay = json.loads(_run(core_python, command, tmp_path, environment=environment).stdout)
+    assert replay["replayed"] and replay["resume_turn_key"] == first["resume_turn_key"]
+    assert replay["todo_id"] == first["todo_id"] and not any(replay["effects"].values())
+    different = list(command)
+    if write:
+        different[-1] = "different-report"
+    else:
+        different[different.index("--host") + 1] = "generic-cli"
+        different += ["--host-adapter-command-json", json.dumps([core_python])]
+    denied = json.loads(_run(core_python, different, tmp_path, environment=environment, expected=1).stdout)
+    assert "already connected" in denied["error"] and registry.read_bytes() == registry_bytes
+    assert len(log.read_text().splitlines()) == 1
+    assert (runtime / "goals" / first["goal_id"] / "runs/index.jsonl").read_text().count("quota_slot_spent") == 1
+
+
+@pytest.mark.parametrize("invalid", ["missing-validator", "invalid-adapter", "owned-goal"])
+def test_installed_core_start_goal_preflights_before_creation(core_python, tmp_path, invalid):
+    arguments = ["--format", "json", "start-goal", "--project", str(tmp_path),
+        "--goal-text", "Produce a checked report.", "--execute"]
+    environment = None
+    if invalid == "owned-goal":
+        arguments += ["--goal-id", "native-owned-goal", "--host-adapter-command-json", json.dumps([core_python]),
+                      "--validation-command-json", json.dumps([core_python])]
+        environment = {"LOOPX_KUNLUNCODE_OUTER_CONTROLLER": "1", "LOOPX_KUNLUNCODE_OUTER_GOAL_ID": "native-owned-goal"}
+    elif invalid == "missing-validator":
+        arguments += ["--host-adapter-command-json", json.dumps([core_python])]
+    else:
+        arguments += ["--host-adapter-command-json", "[]",
+                      "--validation-command-json", json.dumps([core_python])]
+    refused = json.loads(_run(core_python, arguments, tmp_path, expected=1, environment=environment).stdout)
+    assert refused["ok"] is False
+    if invalid == "owned-goal":
+        assert refused["error_code"] == "kunluncode_outer_controller_write_owned"
+    assert not (tmp_path / ".loopx").exists()
+
+
+@pytest.mark.parametrize("unavailable_option", ["--host-adapter-command-json", "--validation-command-json"])
+def test_installed_core_first_task_can_retry_after_correcting_an_unavailable_program(
+    core_python, tmp_path, monkeypatch, unavailable_option,
+):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    arguments = ["--format", "json", "start-goal", "--project", str(tmp_path),
+        "--goal-text", "Produce and independently check the squares from zero to seven.", "--execute",
+        "--host-adapter-command-json", json.dumps([core_python, "-I", "-c", HOST_SOURCE]),
+        "--validation-command-json", json.dumps([core_python, "-I", "-c", VALIDATOR_SOURCE])]
+    unavailable = list(arguments)
+    unavailable[unavailable.index(unavailable_option) + 1] = json.dumps([str(tmp_path / "missing.exe")])
+
+    refused = json.loads(_run(core_python, unavailable, tmp_path, expected=1).stdout)
+    assert not (tmp_path / ".loopx").exists()
+    assert not (tmp_path / "host-invocations").exists()
+    assert unavailable_option in refused["error"] and "unavailable" in refused["error"]
+
+    result = json.loads(_run(core_python, arguments, tmp_path).stdout)
+    assert result["status"] == "committed" and result["validation"]["status"] == "passed"
+    assert json.loads((tmp_path / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
+    assert (tmp_path / "host-invocations").read_text().splitlines() == ["called"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX project-relative executable resolution")
+def test_installed_core_first_task_uses_project_tools_and_replays_after_they_are_removed(
+    core_python, tmp_path, monkeypatch,
+):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    scripts = project / "tools"
+    scripts.mkdir(parents=True)
+    runner, check = scripts / "fixture-task-runner", scripts / "fixture-task-check"
+    for path, source in ((runner, HOST_SOURCE), (check, VALIDATOR_SOURCE)):
+        path.write_text("#!/usr/bin/env python3\n" + source)
+        path.chmod(0o700)
+    environment = {"PATH": "tools" + os.pathsep + os.environ["PATH"]}
+    arguments = ["--format", "json", "start-goal", "--project", str(project),
+        "--goal-text", "Produce and independently check the squares from zero to seven.", "--execute",
+        "--host-adapter-command-json", json.dumps(["./tools/fixture-task-runner"]),
+        "--validation-command-json", json.dumps(["fixture-task-check"])]
+
+    first = json.loads(_run(core_python, arguments, tmp_path, environment=environment).stdout)
+    assert first["status"] == "committed" and first["validation"]["status"] == "passed"
+    runner.unlink()
+    check.unlink()
+    replay = json.loads(_run(core_python, arguments, tmp_path, environment=environment).stdout)
+    assert replay["replayed"] and replay["resume_turn_key"] == first["resume_turn_key"]
+    assert not any(replay["effects"].values())
+    assert (project / "host-invocations").read_text().splitlines() == ["called"]
+
+
+def _configure_first_goal_storage(core_python, project, runtime, provider):
+    setup = '''import sys
+from pathlib import Path
+from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
+from loopx.capabilities.machine_configuration.contract import MACHINE_CONFIGURATION_SCHEMA
+from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+configuration={'schema_version':MACHINE_CONFIGURATION_SCHEMA,'namespaces':{'goal_storage':{
+'schema_version':'loopx_goal_storage_defaults_v1','new_goal_provider':sys.argv[2],
+'canonical_creation':True,'new_goal_handoff_mode':'hard_lease'}}}
+arguments={'runtime_root':Path(sys.argv[1]),'configuration':configuration,
+'registry':build_builtin_machine_configuration_registry()}
+preview=configure_machine_configuration(**arguments)
+result=configure_machine_configuration(**arguments,execute=True,expected_plan_revision=preview['plan_revision'])
+assert result['readback_verified']
+'''
+    configured = subprocess.run([core_python, "-I", "-c", setup, str(runtime), provider], cwd=project,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45)
+    assert configured.returncode == 0, configured.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a stand-alone executable checker")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+def test_installed_core_retries_saved_first_turn(core_python, tmp_path, monkeypatch, provider):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project = tmp_path / "first-work"
+    project.mkdir()
+    runtime = project / ".loopx/runtime"
+    registry = project / ".loopx/registry.json"
+    check = tmp_path / "independent-check"
+    index = runtime / "goals/first-work-goal/runs/index.jsonl"
+    checker_source = VALIDATOR_SOURCE.replace("json.load(sys.stdin)",
+        "json.load(sys.stdin)\nwith pathlib.Path('checker-invocations').open('a') as f:f.write('checked\\n')")
+    check.write_text(f"#!{core_python}\n{checker_source}")
+    check.chmod(0o700)
+    parts = HOST_SOURCE.split("json.dump({", 1)
+    adapter = f"{parts[0]}pathlib.Path({str(check)!r}).unlink()\njson.dump({{{parts[1]}"
+    arguments = ["--format", "json", "start-goal", "--project", str(project),
+        "--goal-text", "Produce and independently check the first report.", "--execute",
+        "--host-adapter-command-json", json.dumps([core_python, "-I", "-c", adapter]),
+        "--validation-command-json", json.dumps([str(check)])]
+    retry = [*arguments, "--retry-failed-turn"]
+
+    def run(argv, expected=0):
+        return json.loads(_run(core_python, argv, project, expected=expected).stdout)
+
+    refused = run(retry, expected=1)
+    assert "No matching first Turn" in refused["error"]
+    assert not list(project.iterdir())
+    if provider == "file":
+        _configure_first_goal_storage(core_python, project, runtime, provider)
+    first = run(arguments, expected=1)
+    key, todo_id = first["resume_turn_key"], first["todo_id"]
+    assert first["validation"]["status"] == "inconclusive"
+    assert first["effects"]["host_invoked"] and not first["effects"]["quota_spent"]
+    assert "--retry-failed-turn" in first["recommended_action"]
+    assert not (project / "checker-invocations").exists()
+    assert not index.exists() or "quota_slot_spent" not in index.read_text()
+    original_checker = f"#!{core_python}\n{checker_source}"
+    check.write_text(original_checker)
+    check.chmod(0o700)
+    markdown = _run(core_python, ["--format", "markdown", *arguments[2:]], project, expected=1).stdout
+    assert key in markdown and "with --retry-failed-turn" in markdown
+    plain = run(arguments, expected=1)
+    assert plain["replayed"] and not any(plain["effects"].values())
+    assert not (project / "checker-invocations").exists()
+
+    changed = list(retry)
+    changed[changed.index("--validation-command-json") + 1] = json.dumps([str(check), "different-command"])
+    refused = run(changed, expected=1)
+    assert "No matching first Turn" in refused["error"]
+    assert not (project / "checker-invocations").exists()
+    before_registry = registry.read_bytes()
+    recovered = run(retry)
+    assert recovered["status"] == "committed" and recovered["validation"]["status"] == "passed"
+    assert recovered["resume_turn_key"] == key and recovered["todo_id"] == todo_id
+    assert recovered["turn_instance_id"] == first["turn_instance_id"]
+    assert recovered["effects"]["quota_spent"] and not recovered["effects"]["host_invoked"]
+    readback = run(["--registry", str(registry), "--format", "json",
+        "todo", "list", "--goal-id", first["goal_id"], "--todo-id", todo_id])
+    assert readback["todo"]["status"] == "done"
+    assert readback["authority_read"]["source_authority"] == f"{provider}_v0"
+    replay = run(retry)
+    assert replay["replayed"] and not any(replay["effects"].values())
+    assert replay["todo_id"] == todo_id and replay["resume_turn_key"] == key
+    assert registry.read_bytes() == before_registry
+    assert (project / "host-invocations").read_text().splitlines() == ["called"]
+    assert (project / "checker-invocations").read_text().splitlines() == ["checked"]
+    assert index.read_text().count("quota_slot_spent") == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX SIGKILL")
+@pytest.mark.parametrize("provider", ["sqlite", "file"])
+@pytest.mark.parametrize("phase", ["registration", "initial-source"])
+def test_installed_core_recovers_first_goal_publication(core_python, tmp_path, monkeypatch, provider, phase):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+    project = tmp_path / "first-work"
+    project.mkdir()
+    runtime = project / ".loopx/runtime"
+    registry = project / ".loopx/registry.json"
+    state = project / ".loopx/goals/first-work-goal/ACTIVE_GOAL_STATE.md"
+    if provider == "file":
+        _configure_first_goal_storage(core_python, project, runtime, provider)
+    arguments = ["--format", "json", "start-goal", "--project", str(project),
+        "--goal-text", "Produce and independently check the first report.", "--execute",
+        "--host-adapter-command-json", json.dumps([core_python, "-I", "-c", HOST_SOURCE]),
+        "--validation-command-json", json.dumps([core_python, "-I", "-c", VALIDATOR_SOURCE])]
+    hook = """import os,signal
+def kill_after(effect):
+    def run(*args, **kwargs):
+        effect(*args, **kwargs)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return run
+"""
+    if phase == "registration":
+        hook += """from loopx.control_plane.projects.registry_codec import ProjectRegistryTransaction
+ProjectRegistryTransaction.commit=kill_after(ProjectRegistryTransaction.commit)
+"""
+    else:
+        hook += """from loopx import bootstrap
+bootstrap.atomic_write_state_text=kill_after(bootstrap.atomic_write_state_text)
+"""
+    command = _command(core_python, arguments)
+    command[3] = hook + command[3]
+    interrupted = subprocess.run(command, cwd=project, env=_environment(core_python),
+        capture_output=True, text=True, timeout=90)
+    assert interrupted.returncode == -signal.SIGKILL, (interrupted.stdout, interrupted.stderr)
+    before = registry.read_bytes()
+    (goal,) = json.loads(before)["goals"]
+    assert goal["id"] == "first-work-goal" and goal["coordination"]["storage_target"]["provider"] == provider
+    assert state.exists() == (phase == "initial-source")
+    assert not (project / "host-invocations").exists()
+
+    no_node = str(Path(core_python).parent)
+    assert shutil.which("node", path=no_node) is None
+    _warm_effect_runtime_without_caller_node(core_python, tmp_path, no_node)
+    before_state = state.read_bytes() if state.is_file() else None
+    refused = json.loads(_run(core_python, arguments, project,
+        environment={"PATH": no_node}, expected=1).stdout)
+    assert refused.get("diagnostic_code") == "node_unavailable", (
+        refused.get("status"), refused.get("error_code"), refused.get("validation_stage")
+    )
+    assert "repeat the original command" in refused["recommended_action"]
+    assert registry.read_bytes() == before
+    assert (state.read_bytes() if state.is_file() else None) == before_state
+    assert not list((runtime / "goals/first-work-goal/turns").glob("*.json"))
+    assert not (project / "host-invocations").exists()
+
+    _configure_first_goal_storage(core_python, project, runtime, "file" if provider == "sqlite" else "sqlite")
+    changed = list(arguments)
+    changed[changed.index("--goal-text") + 1] = "Start an unrelated task."
+    denied = json.loads(_run(core_python, changed, project, expected=1).stdout)
+    assert "already connected" in denied["error"] and registry.read_bytes() == before
+    assert state.exists() == (phase == "initial-source")
+    assert not (project / "host-invocations").exists()
+
+    recovered = json.loads(_run(core_python, arguments, project).stdout)
+    assert recovered["status"] == "committed" and recovered["validation"]["status"] == "passed"
+    assert recovered["effects"]["host_invoked"] and recovered["effects"]["quota_spent"]
+    assert recovered["turn_instance_id"] == goal["creation_operation_id"]
+    assert state.is_file() and registry.read_bytes() == before
+    readback = json.loads(_run(core_python, ["--registry", str(registry), "--format", "json",
+        "todo", "list", "--goal-id", goal["id"], "--todo-id", recovered["todo_id"]], project).stdout)
+    assert readback["todo"]["status"] == "done"
+    assert readback["authority_read"]["source_authority"] == f"{provider}_v0"
+    assert json.loads((project / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
+    replay = json.loads(_run(core_python, arguments, project, environment={"PATH": no_node}).stdout)
+    assert replay["todo_id"] == recovered["todo_id"] and replay["resume_turn_key"] == recovered["resume_turn_key"]
+    assert replay["replayed"] and not any(replay["effects"].values())
+    assert (project / "host-invocations").read_text().splitlines() == ["called"]
+    assert (runtime / "goals/first-work-goal/runs/index.jsonl").read_text().count("quota_slot_spent") == 1

@@ -4,6 +4,9 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .control_plane.presentation.global_manager_contract import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from .control_plane.goals.contract_health import (
     CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
     contract_error_views,
@@ -26,7 +29,6 @@ from .status import collect_status
 
 
 COMMAND = "/loopx-global-todos"
-SCHEMA_VERSION = "global_manager_command_response_v0"
 SOURCE_WARNING_LIMIT = 8
 SOURCE_SURFACES = [
     "status attention queue",

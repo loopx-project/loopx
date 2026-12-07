@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
-from loopx.chat_codex_goal import (
+from loopx.chat.codex_goal import (
     CodexGoalDriver,
     parse_native_goal_command,
     validate_goal_chat,
@@ -177,13 +177,17 @@ def test_resume_keeps_objective_and_accounting(tmp_path, monkeypatch):
         goal=native_goal("budgetLimited"),
         events=[begin("one"), complete, end("one")],
     )
+    owner_resumes = []
     host.driver.run(
-        parse_native_goal_command("/goal resume --tokens 2000"), lambda *a: None
+        parse_native_goal_command("/goal resume --tokens 2000"),
+        lambda *a: None,
+        on_resume_activated=lambda: owner_resumes.append("recorded"),
     )
     activation = next(p for m, p in host.calls if m == "thread/goal/set")
     assert "objective" not in activation
     assert host.goal["objective"] == "Original objective"
     assert host.goal["tokensUsed"] == 500 and host.goal["createdAt"] == 123
+    assert owner_resumes == ["recorded"]
 
 
 @pytest.mark.parametrize(
@@ -296,6 +300,14 @@ def test_stop_during_event_wait_does_not_deliver_late_turn_or_resume_context(
     assert not host.closed
 
 
+def _create_native_goal_session(store, host):
+    return store.create_session(
+        goal_id="fixture", agent_id="codex", adapter_kind="codex_app_server",
+        upstream_thread_id=host.session.thread_id, upstream_mode="chat_native_goal",
+        channel_id="goal.fixture",
+    )
+
+
 def test_cold_recovery_rejects_ack_without_pause_effect(tmp_path, monkeypatch):
     host = Host(tmp_path, monkeypatch, goal=native_goal("active"))
     request = host.request
@@ -308,11 +320,7 @@ def test_cold_recovery_rejects_ack_without_pause_effect(tmp_path, monkeypatch):
     monkeypatch.setattr(host.session, "_request", ack_only)
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="codex")
-    session = store.create_session(
-        goal_id="fixture", agent_id="codex", adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id, upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     monkeypatch.setattr(controller, "_start_adapter", lambda **kw: CodexAppServerAdapter(host.session))
     with pytest.raises(CodexChatAgentError, match="could not be restored"):
         controller.resume_session(session_id=session["session_id"], work_dir=tmp_path, objective="Research")
@@ -386,20 +394,179 @@ def test_runtime_replay_and_native_state_use_existing_chat_turn(tmp_path, monkey
     controller.close()
 
 
+def test_runtime_records_owner_resume_only_after_native_resume_activation(
+    tmp_path, monkeypatch
+):
+    import loopx.agent_registry as agent_registry
+    import loopx.control_plane.goals.activation_service as activation_service
+
+    host = Host(
+        tmp_path,
+        monkeypatch,
+        goal=native_goal("paused"),
+        events=[begin("one"), complete, end("one")],
+    )
+    registry_path = tmp_path / "registry.json"
+    monkeypatch.setattr(
+        agent_registry,
+        "load_goal_from_registry",
+        lambda path, goal_id: {"id": goal_id},
+    )
+    activations = []
+
+    def record_activation(**kwargs):
+        activations.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        activation_service, "set_goal_activation_state", record_activation
+    )
+    store = ChatSessionStore(tmp_path / "runtime" / "chat")
+    controller = ChatRuntimeController(
+        store=store, registry_path=registry_path, codex_bin="codex"
+    )
+    session = _create_native_goal_session(store, host)
+    sid = session["session_id"]
+    controller.adapters[sid] = CodexAppServerAdapter(
+        host.session, goal_driver=host.driver
+    )
+    turn, created = controller.submit_turn(
+        session_id=sid,
+        client_turn_id="resume-one",
+        message="/goal resume --tokens 2000",
+        work_dir=tmp_path,
+        objective="Research",
+    )
+    done = controller.wait_for_turn(
+        session_id=sid, turn_id=turn["turn_id"], timeout_sec=5
+    )
+    assert created and done["status"] == "completed", done
+    assert len(activations) == 1
+    assert activations[0]["goal_id"] == "fixture"
+    assert activations[0]["state"] == "active"
+    assert activations[0]["actor_kind"] == "owner"
+    assert activations[0]["owner_resume_action"] is True
+    assert activations[0]["execute"] is True
+    controller.close()
+
+
+def test_runtime_delegation_wake_does_not_advance_owner_resume(
+    tmp_path, monkeypatch
+):
+    import loopx.agent_registry as agent_registry
+    import loopx.control_plane.goals.activation_service as activation_service
+
+    host = Host(
+        tmp_path,
+        monkeypatch,
+        goal=native_goal("paused"),
+        events=[begin("one"), complete, end("one")],
+    )
+    registry_path = tmp_path / "registry.json"
+    monkeypatch.setattr(
+        agent_registry,
+        "load_goal_from_registry",
+        lambda path, goal_id: {"id": goal_id},
+    )
+    activations = []
+    monkeypatch.setattr(
+        activation_service,
+        "set_goal_activation_state",
+        lambda **kwargs: activations.append(kwargs) or {"ok": True},
+    )
+    store = ChatSessionStore(tmp_path / "runtime" / "chat")
+    controller = ChatRuntimeController(
+        store=store, registry_path=registry_path, codex_bin="codex"
+    )
+    session = _create_native_goal_session(store, host)
+    sid = session["session_id"]
+    original_load_turn = store.load_turn
+
+    def load_wake_turn(session_id, turn_id):
+        turn = original_load_turn(session_id, turn_id)
+        if turn is not None and turn.get("client_turn_id") == "delegation-wake-one":
+            return {**turn, "loopx_request": {"operation": "wake"}}
+        return turn
+
+    monkeypatch.setattr(store, "load_turn", load_wake_turn)
+    controller.adapters[sid] = CodexAppServerAdapter(
+        host.session, goal_driver=host.driver
+    )
+
+    turn, created = controller.submit_turn(
+        session_id=sid,
+        client_turn_id="delegation-wake-one",
+        message="/goal resume --tokens 2000",
+        work_dir=tmp_path,
+        objective="Research",
+        loopx_request={"operation": "wake"},
+    )
+    done = controller.wait_for_turn(
+        session_id=sid, turn_id=turn["turn_id"], timeout_sec=5
+    )
+
+    assert created and done["status"] == "completed", done
+    assert activations == []
+    controller.close()
+
+
+def test_runtime_goal_resume_preserves_owner_stopped_state(
+    tmp_path, monkeypatch
+):
+    import loopx.agent_registry as agent_registry
+    import loopx.control_plane.goals.activation_service as activation_service
+
+    host = Host(
+        tmp_path,
+        monkeypatch,
+        goal=native_goal("paused"),
+        events=[begin("one"), complete, end("one")],
+    )
+    registry_path = tmp_path / "registry.json"
+    monkeypatch.setattr(
+        agent_registry,
+        "load_goal_from_registry",
+        lambda path, goal_id: {"id": goal_id, "activation_state": "stopped"},
+    )
+    activations = []
+    monkeypatch.setattr(
+        activation_service,
+        "set_goal_activation_state",
+        lambda **kwargs: activations.append(kwargs) or {"ok": True},
+    )
+    store = ChatSessionStore(tmp_path / "runtime" / "chat")
+    controller = ChatRuntimeController(
+        store=store, registry_path=registry_path, codex_bin="codex"
+    )
+    session = _create_native_goal_session(store, host)
+    sid = session["session_id"]
+    controller.adapters[sid] = CodexAppServerAdapter(
+        host.session, goal_driver=host.driver
+    )
+
+    turn, created = controller.submit_turn(
+        session_id=sid,
+        client_turn_id="stopped-resume-one",
+        message="/goal resume --tokens 2000",
+        work_dir=tmp_path,
+        objective="Research",
+    )
+    done = controller.wait_for_turn(
+        session_id=sid, turn_id=turn["turn_id"], timeout_sec=5
+    )
+
+    assert created and done["status"] == "completed", done
+    assert activations == []
+    controller.close()
+
+
 def test_recovery_pauses_exact_thread_without_forking_or_resetting_goal(
     tmp_path, monkeypatch
 ):
     host = Host(tmp_path, monkeypatch, goal=native_goal("active"))
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="codex")
-    session = store.create_session(
-        goal_id="fixture",
-        agent_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id,
-        upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     starts = []
 
     def start(**kwargs):
@@ -566,3 +733,77 @@ def test_mismatched_adapter_is_typed_rejection_and_recovery_closes_it(tmp_path, 
         controller.resume_session(session_id=sid, work_dir=tmp_path, objective="Research")
     assert caught.value.__cause__.error_code == "native_goal_adapter_mismatch"
     assert closed == [True]
+
+
+def test_stop_with_unbounded_default_exits_quiet_real_queue_after_pause_and_interrupt(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+
+    goal = None
+    turn_status = "inProgress"
+    interrupted = []
+    closed = []
+    sent_begin = False
+    session = CodexChatAgentSession(
+        process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(),
+        thread_id="thread-fixture",
+        work_dir=tmp_path,
+    )
+    assert session.idle_timeout_sec is None
+
+    def fake_write(payload, **_kwargs):
+        nonlocal goal, turn_status, sent_begin
+        rid, method, params = payload.get("id"), payload.get("method"), payload.get("params") or {}
+        if method == "thread/goal/get":
+            session.messages.put({"id": rid, "result": {"goal": dict(goal) if goal else None}})
+        elif method == "thread/goal/set":
+            if goal is None:
+                goal = native_goal("active")
+            goal.update(params)
+            session.messages.put({"id": rid, "result": {"goal": dict(goal)}})
+            if params.get("status") == "active" and not sent_begin:
+                sent_begin = True
+                session.messages.put(begin("turn-live"))
+        elif method == "thread/turns/list":
+            session.messages.put({"id": rid, "result": {"data": [{"id": "turn-live", "status": turn_status}]}})
+        elif method == "turn/interrupt":
+            interrupted.append(params.get("turnId"))
+            turn_status = "interrupted"
+            session.messages.put({"id": rid, "result": {}})
+        elif method in {"thread/items/list", "thread/backgroundTerminals/list"}:
+            session.messages.put({"id": rid, "result": {"data": []}})
+        else:
+            raise AssertionError(f"unexpected wire method: {method}")
+
+    monkeypatch.setattr(session, "_write", fake_write)
+    monkeypatch.setattr(session, "close", lambda: closed.append(True))
+    driver = CodexGoalDriver(session)
+    result = {}
+    errors = []
+
+    def worker():
+        try:
+            result["response"] = driver.run(
+                parse_native_goal_command("/goal start --tokens 1000 quiet stop"),
+                lambda *_a: None,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    wait_until = time.monotonic() + 3.0
+    while session.current_turn_id != "turn-live":
+        assert time.monotonic() < wait_until and not errors
+        time.sleep(0.01)
+
+    driver.pause()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert not errors
+    assert interrupted == ["turn-live"]
+    assert "Codex Goal: paused" in result["response"]["message"]
+    assert not closed

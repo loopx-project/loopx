@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ..control_plane.quota.settlement import (
+    QuotaSettlementReadback,
     SettlementIdentity,
     SettlementStepKind,
     read_heartbeat_settlement,
@@ -182,24 +183,30 @@ def build_turn_settlement_resolvers(
             )
         return completion
 
+    def original_settlement() -> QuotaSettlementReadback:
+        readback = read_heartbeat_settlement(
+            runtime_root,
+            goal_id=settlement_identity.goal_id,
+            agent_id=settlement_identity.agent_id,
+            todo_id=settlement_identity.todo_id,
+            turn_instance_id=settlement_identity.turn_instance_id,
+            replan_obligation_id=settlement_identity.replan_obligation_id,
+            registry_path=registry_path,
+            goal_ref=goal_ref,
+        )
+        if readback is None:
+            raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+        if readback.identity.failure is not None:
+            raise ValueError("original settlement identity unavailable")
+        return readback
+
     def writeback_resolver(effect_ref: str) -> dict[str, object]:
         try:
             require_effect_ref(
                 effect_ref,
                 SettlementStepKind.DURABLE_WRITEBACK,
             )
-            readback = read_heartbeat_settlement(
-                runtime_root,
-                goal_id=settlement_identity.goal_id,
-                agent_id=settlement_identity.agent_id,
-                todo_id=settlement_identity.todo_id,
-                turn_instance_id=settlement_identity.turn_instance_id,
-                replan_obligation_id=settlement_identity.replan_obligation_id,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
-            )
-            if readback is None:
-                raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+            readback = original_settlement()
             run = readback.writeback_run
             event = readback.writeback_event
             if run is None and event is None:
@@ -249,18 +256,7 @@ def build_turn_settlement_resolvers(
     def spend_resolver(effect_ref: str) -> dict[str, object]:
         try:
             require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-            readback = read_heartbeat_settlement(
-                runtime_root,
-                goal_id=settlement_identity.goal_id,
-                agent_id=settlement_identity.agent_id,
-                todo_id=settlement_identity.todo_id,
-                turn_instance_id=settlement_identity.turn_instance_id,
-                replan_obligation_id=settlement_identity.replan_obligation_id,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
-            )
-            if readback is None:
-                raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+            readback = original_settlement()
             run = readback.spend_run
             event = readback.spend_event
             if run is not None and run.get("effect_ref") != effect_ref:
@@ -297,18 +293,7 @@ def build_turn_settlement_resolvers(
                 effect_ref,
                 SettlementStepKind.TERMINAL_CLOSEOUT,
             )
-            readback = read_heartbeat_settlement(
-                runtime_root,
-                goal_id=settlement_identity.goal_id,
-                agent_id=settlement_identity.agent_id,
-                todo_id=settlement_identity.todo_id,
-                turn_instance_id=settlement_identity.turn_instance_id,
-                replan_obligation_id=settlement_identity.replan_obligation_id,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
-            )
-            if readback is None:
-                raise RuntimeError(EXACT_SETTLEMENT_READBACK_NOT_FOUND)
+            readback = original_settlement()
             event = readback.completion_event
             completion = terminal_completion_readback()
             if event is None and completion is None:

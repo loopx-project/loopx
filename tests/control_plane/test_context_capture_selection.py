@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -562,3 +563,72 @@ def test_cli_recovery_command_uses_current_capture_and_nearest_container(tmp_pat
     assert code != 0 and not changed["ok"] and "content" not in changed
     assert "recovery_command" not in changed
     assert not registry.exists() and not runtime.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Private capture references require POSIX")
+@pytest.mark.parametrize("limit", [10_000, 22_000])
+def test_cli_rejected_batch_pages_the_exact_parent_within_host_budget(tmp_path, limit):
+    import subprocess
+
+    key = "验/~" * (limit // 5)
+    parent = "/" + key.replace("~", "~0").replace("/", "~1")
+    capture = tmp_path / "capture.json"
+    raw = json.dumps({key: {"stop": "unreturned value"}, "other": "unreturned value"}).encode()
+    capture.write_bytes(raw)
+    registry, runtime = tmp_path / "empty.json", tmp_path / "runtime"
+    start = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+        "--runtime-root", str(runtime), "--format", "json", "quota", "context-read",
+        "--capture-file", str(capture), "--capture-sha256", hashlib.sha256(raw).hexdigest(),
+        "--select", "/other", "--select", parent + "/absent", "--max-page-output-bytes", str(limit)]
+
+    def invoke(command, code):
+        result = subprocess.run(command, capture_output=True, check=False, timeout=30)
+        assert result.returncode == code, result.stderr
+        assert 0 < len(result.stdout) <= limit
+        return json.loads(result.stdout)
+
+    refused = invoke(start, 1)
+    assert refused["diagnostic_code"] == "context_selection_missing_pointer" and "content" not in refused
+    retry = shlex.split(refused["recovery_command"])
+    command = retry
+    body = bytearray()
+    while True:
+        page = invoke(command, 0)
+        assert page["offset"] == len(body) and page["content"]
+        body.extend(page["content"].encode())
+        if page["eof"]:
+            assert len(body) == page["total_bytes"]
+            break
+        assert 0 < len(body) == page["next_offset"] < page["total_bytes"]
+        command = shlex.split(page["next_command"])
+    listing, = json.loads(body)["selections"]
+    assert listing["pointer"] == parent
+    assert [field["pointer"] for field in listing["fields"]] == [parent + "/stop"]
+    assert b"unreturned value" not in body
+
+    capture.write_bytes(raw + b" ")
+    assert "content" not in invoke(retry, 1)
+    assert not registry.exists() and not runtime.exists()
+
+
+@pytest.mark.parametrize("limit", [10_000, 14])
+def test_rejected_selection_without_writable_reference_stays_bounded(tmp_path, monkeypatch, limit):
+    from loopx.cli_commands import quota_context_reader
+
+    def read_only(*args, **kwargs):
+        raise PermissionError("read-only capture directory")
+
+    monkeypatch.setattr(quota_context_reader, "write_context_read_reference", read_only)
+    parent = "x" * 10_000
+    raw = json.dumps({parent: {"child": "private"}}).encode()
+    path = tmp_path / "capture.json"
+    path.write_bytes(raw)
+    request = args(path, raw)
+    request.select = ["/" + parent + "/absent"]
+    request.max_page_output_bytes = limit
+    failure = read_context_capture(request)
+    assert not failure["ok"] and "content" not in failure and "recovery_command" not in failure
+    assert len((json.dumps(failure, separators=(",", ":")) + "\n").encode()) <= limit
+    if limit > 14:
+        assert failure["diagnostic_code"] == "context_selection_missing_pointer"
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == raw

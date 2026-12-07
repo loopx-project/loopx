@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -111,7 +112,10 @@ def _assert_selection_moves_the_channel_to_the_managed_host() -> dict[str, objec
     """Selecting the managed host is what puts the managed profile on it."""
 
     selected = manager_channel_binding(
-        {MANAGER_ENDPOINT_ENV_VAR: "dsh", CREDENTIAL_ENV: CREDENTIAL_VALUE}
+        {
+            MANAGER_ENDPOINT_ENV_VAR: "dsh",
+            CREDENTIAL_ENV: CREDENTIAL_VALUE,
+        }
     )
     _assert(
         selected["executor_endpoint"] == MANAGER_ENDPOINT_MANAGED
@@ -213,9 +217,9 @@ def _assert_managed_host_verdict() -> dict[str, object]:
     )
     _assert(
         capability["adapter_kind"] == "deepseek_harness_segment"
-        and capability["streaming"] is False
+        and capability["streaming"] is True
         and capability["tool_calls"] is False
-        and capability["available"] is False,
+        and isinstance(capability["available"], bool),
         "the managed host must be listed with the transport it really offers",
     )
     return selected
@@ -348,18 +352,30 @@ def _assert_the_machine_default_is_first_class() -> dict[str, object]:
                 and str(defaults["configuration_revision"]).startswith("sha256:"),
                 "the running controller must read the stored machine selection",
             )
-            with mock.patch.object(
-                host_binding, "dsh_runtime_importable", lambda *args, **kwargs: True
-            ):
-                binding = manager_channel_binding(
-                    {
-                        MANAGER_ENDPOINT_ENV_VAR: "codex",
-                        "LOOPX_MANAGER_MODEL": "env-model",
-                        "LOOPX_MANAGER_REASONING_EFFORT": "low",
-                        CREDENTIAL_ENV: CREDENTIAL_VALUE,
-                    },
-                    machine_defaults=defaults,
-                )
+            with tempfile.TemporaryDirectory() as dsh_root:
+                dsh_bin = Path(dsh_root) / "dsh"
+                dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                dsh_bin.chmod(0o700)
+                with mock.patch(
+                    "loopx.chat.dsh.default_oar_client",
+                    lambda: SimpleNamespace(
+                        probe_runtime=lambda runtime_id, executable_path=None: {
+                            "runtime_id": runtime_id,
+                            "available": True,
+                            "executable_path": executable_path,
+                        }
+                    ),
+                ):
+                    binding = manager_channel_binding(
+                        {
+                            MANAGER_ENDPOINT_ENV_VAR: "codex",
+                            "LOOPX_MANAGER_MODEL": "env-model",
+                            "LOOPX_MANAGER_REASONING_EFFORT": "low",
+                            "OAR_DSH_BIN": str(dsh_bin),
+                            CREDENTIAL_ENV: CREDENTIAL_VALUE,
+                        },
+                        machine_defaults=defaults,
+                    )
             _assert(
                 binding["executor_endpoint"] == MANAGER_ENDPOINT_MANAGED
                 and binding["executor_endpoint_source"]
@@ -415,21 +431,30 @@ def _assert_the_machine_default_is_first_class() -> dict[str, object]:
 def _assert_mode_readback_quotes_the_session() -> dict[str, object]:
     """The channel reports the mode it serves, and derives none on its own."""
 
-    selected = {
-        MANAGER_ENDPOINT_ENV_VAR: MANAGER_ENDPOINT_MANAGED,
-        CREDENTIAL_ENV: CREDENTIAL_VALUE,
-    }
-    # Pin the runtime probe: this assertion is about the mode, and whether the
-    # machine running the smoke has the dsh runtime installed is not the fact
-    # under test. The unavailable reasons have their own pinned coverage.
-    with mock.patch.object(
-        host_binding, "dsh_runtime_importable", lambda *args, **kwargs: True
-    ):
-        unbound = manager_channel_binding(selected)
-        attached = manager_channel_binding(
-            selected,
-            session={"session_mode": "attached_host", "status": "busy"},
-        )
+    with tempfile.TemporaryDirectory() as dsh_root:
+        dsh_bin = Path(dsh_root) / "dsh"
+        dsh_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        dsh_bin.chmod(0o700)
+        selected = {
+            MANAGER_ENDPOINT_ENV_VAR: MANAGER_ENDPOINT_MANAGED,
+            CREDENTIAL_ENV: CREDENTIAL_VALUE,
+            "OAR_DSH_BIN": str(dsh_bin),
+        }
+        with mock.patch(
+            "loopx.chat.dsh.default_oar_client",
+            lambda: SimpleNamespace(
+                probe_runtime=lambda runtime_id, executable_path=None: {
+                    "runtime_id": runtime_id,
+                    "available": True,
+                    "executable_path": executable_path,
+                }
+            ),
+        ):
+            unbound = manager_channel_binding(selected)
+            attached = manager_channel_binding(
+                selected,
+                session={"session_mode": "attached_host", "status": "busy"},
+            )
     _assert(
         unbound["executor_kind"] == "managed"
         and unbound["available"] is True

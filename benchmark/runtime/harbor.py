@@ -9,7 +9,7 @@ import shlex
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from typing import Iterable
+from typing import Any, Iterable
 
 from harbor.agents.installed.base import with_prompt_template
 from harbor.environments.base import BaseEnvironment
@@ -17,11 +17,20 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import FinalMetrics, Trajectory
 from harbor.utils.trajectory_utils import format_trajectory_json
 
-from loopx.control_plane.work_items.stride_policy_codec import normalize_stride_strategy
+from loopx.control_plane.work_items.stride_policy_codec import LIVE_STRIDE_STRATEGY
 from loopx.control_plane.goals.goal_vision_policy import DEFAULT_PLANNING_HORIZON_GOAL
 
 from .codex_offline import MODEL_CATALOG_REMOTE, CodexOffline, stage_portable_python
-from .codex import DEFAULT_REPLAN_AFTER_TURNS, Execution, turn_envelope_receipt
+from .codex import (
+    DEFAULT_REPLAN_AFTER_TURNS,
+    Execution,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    aggregate_control_telemetry,
+    normalize_claim_ttl_seconds,
+    read_wake_receipts,
+    wake_directories,
+)
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
 from .scheduler import phase_work_reserve
 
@@ -67,7 +76,6 @@ class BenchmarkCodex(CodexOffline):
         scheduler_timeout_sec=5080,
         replan_after_todos=None,
         replan_after_turns=None,
-        stride_strategy=None,
         planning_horizon_goal=None,
         checkpoint_request_path=None,
         checkpoint_request=None,
@@ -84,13 +92,23 @@ class BenchmarkCodex(CodexOffline):
         agent_id=_AGENT_ID,
         defer_codex_home=False,
         complete_turn=False,
+        official_stop_hook=False,
+        official_stop_hook_mode=None,
+        claim_ttl_seconds=None,
+        semantic_unit_fold_json=None,
+        context_strategy_mode="off",
         **kwargs,
     ):
         if "research_loop" in kwargs:
             raise ValueError(
                 "research_loop has been removed; remove it from the adapter kwargs. "
-                "Use ordinary Goal/Todo planning, choose stride_strategy independently, "
-                "and select execution_observation='local_probe' only when needed."
+                "Use ordinary Goal/Todo planning and select "
+                "execution_observation='local_probe' only when needed."
+            )
+        if "stride_strategy" in kwargs:
+            raise ValueError(
+                "stride_strategy has been removed; remove it from the adapter kwargs. "
+                f"LoopX execution modes always run {LIVE_STRIDE_STRATEGY}."
             )
         if isinstance(validation_command, str):
             raise ValueError("validation_command must be an argv list, not shell text")
@@ -105,6 +123,10 @@ class BenchmarkCodex(CodexOffline):
             context_delivery,
             native_child_limit,
             complete_turn=complete_turn,
+            official_stop_hook=official_stop_hook,
+            official_stop_hook_mode=official_stop_hook_mode,
+            semantic_unit_fold_json=semantic_unit_fold_json,
+            context_strategy_mode=context_strategy_mode,
         )
         if type(provider_request_admission) is not bool:
             raise ValueError("provider_request_admission must be a boolean opt-in")
@@ -136,10 +158,8 @@ class BenchmarkCodex(CodexOffline):
         self.replan_after_todos = int(3 if replan_after_todos is None else replan_after_todos)
         if not 1 <= self.replan_after_todos <= 5:
             raise ValueError("replan_after_todos must be between 1 and 5")
-        if stride_strategy is not None and not self.execution.uses_loopx:
-            raise ValueError("stride_strategy requires a LoopX execution mode")
-        self.stride_strategy = (normalize_stride_strategy(stride_strategy)
-                                if stride_strategy is not None else None)
+        # Recorded, not selected: LoopX always runs the live stride policy.
+        self.stride_strategy = LIVE_STRIDE_STRATEGY if self.execution.uses_loopx else None
         if planning_horizon_goal is not None:
             if not isinstance(planning_horizon_goal, bool):
                 raise ValueError("planning_horizon_goal must be a boolean")
@@ -177,9 +197,11 @@ class BenchmarkCodex(CodexOffline):
         self.native_goal_continue = native_goal_continue
         self.goal_id, self.agent_id = goal_id, agent_id
         self.defer_codex_home = defer_codex_home
+        self.claim_ttl_seconds = normalize_claim_ttl_seconds(claim_ttl_seconds)
         self._task_path = "/usr/local/bin:/usr/bin:/bin"
         self._phase_number = 0
         self._seeded_todo_id: str | None = None
+        self._last_phase_telemetry: dict[str, float | bool | str | None] | None = None
         if task_objective is not None and (not isinstance(task_objective, str)
                                           or not task_objective.strip()):
             raise ValueError("Task objective must be a non-empty string")
@@ -193,9 +215,8 @@ class BenchmarkCodex(CodexOffline):
             if (self._get_env("CODEX_WIRE_API") or "responses") != "responses":
                 raise ValueError("provider_request_admission requires the Responses wire API")
 
-    def _turn_envelope_receipt(self) -> dict:
-        return {**turn_envelope_receipt(explicit=self.execution.turn_envelope, complete=self.execution.complete_turn),
-                **({"native_child_limit": self.execution.native_child_limit}
+    def _host_context_receipt(self) -> dict:
+        return {**({"native_child_limit": self.execution.native_child_limit}
                    if self.execution.native_child_limit is not None else {}),
                 **({"context_delivery": "on"} if self.execution.context_delivery != "off" else {})}
 
@@ -334,9 +355,23 @@ class BenchmarkCodex(CodexOffline):
             timeout_sec=180,
         )
         actual_commit = await self._stage_source(environment, loopx_src)
-        await stage_portable_python(environment, _PYTHON)
+        self._tiktoken_cache_dir = await stage_portable_python(
+            environment, _PYTHON, include_tiktoken_cache=self.execution.uses_loopx
+        )
         if self.execution.uses_loopx:
             await environment.upload_dir(node_root, _NODE)
+        owner = shlex.quote(str(environment.default_user or "root"))
+        owned_dirs = " ".join(
+            path
+            for path in (
+                _SRC,
+                _LOOPX_RUNTIME,
+                _CONTROL,
+                _PROFILE,
+                None if self.defer_codex_home else _CODEX_HOME,
+            )
+            if path
+        )
         await self.exec_as_root(
             environment,
             command=(
@@ -346,7 +381,9 @@ class BenchmarkCodex(CodexOffline):
                 f"-name '*.dist-info' \\) -exec rm -rf {{}} +; "
                 # The formal source installer builds generated frontend assets
                 # as the environment user; the archive is extracted by root.
-                f"chown -R {shlex.quote(str(environment.default_user or 'root'))} {_SRC}; "
+                # Runtime, control, profile, and Codex home dirs must also stay
+                # owned by the environment user so atomic 0o700 writes succeed.
+                f"chown -R {owner} {owned_dirs}; "
                 f"chmod -R a+rX {_SRC} {_PYTHON} {_NODE}; "
                 f"chmod -R a+rwX {_PROFILE} {_CONTROL} {'' if self.defer_codex_home else _CODEX_HOME} {_WAKE_LOG_DIR}"
             ),
@@ -412,8 +449,12 @@ class BenchmarkCodex(CodexOffline):
             "task_entry": self.execution.task_entry,
             **({"execution_observation": self.execution_observation}
                if self.execution_observation is not None else {}),
-            **self._turn_envelope_receipt(),
+            **self._host_context_receipt(),
             **self._planning_receipt(),
+            **({"official_stop_hook": True} if self.execution.official_stop_hook else {}),
+            **({"official_stop_hook_mode": self.execution.official_stop_hook_mode}
+               if self.execution.official_stop_hook_mode is not None else {}),
+            **self.execution.context_strategy_receipt(),
             **({"provider_request_admission": "on"} if self.provider_request_admission else {}),
             "home_scope": "trial",
             "loopx_usage_ping_enabled": False,
@@ -499,10 +540,9 @@ class BenchmarkCodex(CodexOffline):
         self, environment: BaseEnvironment, instruction: str, *, cwd: str
     ) -> None:
         key, option, expected = self._replan_configuration()
-        stride_args = (["--execution-stride-strategy", self.stride_strategy]
-                       if self.stride_strategy is not None else [])
+        horizon_args = []
         if self.planning_horizon_goal is not None:
-            stride_args.append("--execution-planning-horizon-goal" if self.planning_horizon_goal
+            horizon_args.append("--execution-planning-horizon-goal" if self.planning_horizon_goal
                                else "--no-execution-planning-horizon-goal")
         pending = await environment.exec(
             command=f"test -e {_LOOPX_RUNTIME}/benchmark-pending-turn.json"
@@ -562,7 +602,7 @@ class BenchmarkCodex(CodexOffline):
                     "trial-workspace",
                     option,
                     str(expected),
-                    *stride_args,
+                    *horizon_args,
                     "--agent-work-mode",
                     f"{self.agent_id}=active",
                     "--execute",
@@ -579,7 +619,7 @@ class BenchmarkCodex(CodexOffline):
                     self.goal_id,
                     option,
                     str(expected),
-                    *stride_args,
+                    *horizon_args,
                     "--execute",
                 ],
                 cwd=cwd,
@@ -606,11 +646,6 @@ class BenchmarkCodex(CodexOffline):
         actual_horizon = configured_state.get("execution_profile", {}).get("planning_horizon_goal")
         if type(actual_horizon) is not bool or actual_horizon != self.planning_horizon_goal:
             raise RuntimeError("planning_horizon_goal readback mismatch")
-        strategy = configured_state.get("execution_profile", {}).get("stride_strategy", "off")
-        if strategy != (self.stride_strategy or "off"):
-            raise RuntimeError(
-                f"stride strategy readback mismatch: expected {self.stride_strategy or 'off'}, got {strategy!r}"
-            )
 
     def _verify_native_child_configuration(self, configured_state: dict) -> None:
         if self.execution.native_child_limit is None:
@@ -673,6 +708,8 @@ class BenchmarkCodex(CodexOffline):
         env = self._profile_env()
         if not self.execution.uses_loopx:
             env["PATH"] = self._task_path
+        if self.execution.semantic_unit_fold_json is None:
+            env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -692,9 +729,9 @@ class BenchmarkCodex(CodexOffline):
                    if self.execution_observation is not None else {}),
                 **({"LOOPX_CHECKPOINT_REQUEST": self.checkpoint_request_path}
                    if self.checkpoint_request_path is not None else {}),
-                **({"LOOPX_TURN_ENVELOPE": "1"} if self.execution.turn_envelope else {}),
-                "LOOPX_COMPLETE_TURN": "1" if self.execution.complete_turn else "0",
                 "LOOPX_CONTEXT_DELIVERY": self.execution.context_delivery,
+                "LOOPX_OFFICIAL_STOP_HOOK": "1" if self.execution.official_stop_hook else "0",
+                "LOOPX_OFFICIAL_STOP_HOOK_MODE": self.execution.official_stop_hook_mode or "",
                 # A trial's explicit None must not inherit a container opt-in.
                 "LOOPX_NATIVE_CHILD_LIMIT": (
                     str(self.execution.native_child_limit)
@@ -709,6 +746,12 @@ class BenchmarkCodex(CodexOffline):
                 ),
                 **({"LOOPX_CODEX_TURN_TIMEOUT_SEC": str(self.execution.timeout_seconds)}
                    if self.execution.timeout_seconds is not None else {}),
+                **({"LOOPX_BENCHMARK_CLAIM_TTL_SECONDS": str(self.claim_ttl_seconds)}
+                   if self.claim_ttl_seconds is not None else {}),
+                **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
+                   if self.execution.semantic_unit_fold_json is not None else {}),
+                # Always set "off"|"auto" explicitly so container-inherited "auto" cannot leak into an off trial.
+                LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode,
                 "CODEX_BIN": "/usr/local/bin/codex",
                 "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
                 "REASONING_EFFORT": str(
@@ -720,6 +763,11 @@ class BenchmarkCodex(CodexOffline):
                 "LOOPX_WEB_SEARCH": self._web_search,
                 "LOOPX_MODEL_CATALOG": (
                     MODEL_CATALOG_REMOTE if self._model_catalog_staged else ""
+                ),
+                **(
+                    {"TIKTOKEN_CACHE_DIR": str(self._tiktoken_cache_dir)}
+                    if getattr(self, "_tiktoken_cache_dir", None)
+                    else {}
                 ),
             }
         )
@@ -802,6 +850,15 @@ class BenchmarkCodex(CodexOffline):
         )
         return trajectories
 
+    def _wake_dirs(self) -> set[Path]:
+        return wake_directories(self.logs_dir / "wakes")
+
+    def _read_wake_receipts(
+        self, *, exclude: Iterable[Path] = ()
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Collect current-phase wake receipt dicts alongside missing/corrupt wake count."""
+        return read_wake_receipts(self.logs_dir / "wakes", exclude=exclude)
+
     def _populate_context(
         self, context: AgentContext, before: dict | None = None
     ) -> None:
@@ -821,6 +878,14 @@ class BenchmarkCodex(CodexOffline):
             value = delta(key)
             return value if type(value) is int else None
 
+        telemetry = self._last_phase_telemetry
+        if telemetry is None:
+            wakes, missing_wakes = self._read_wake_receipts()
+            if wakes or missing_wakes:
+                telemetry = aggregate_control_telemetry(
+                    wakes, missing_receipts=missing_wakes,
+                )
+
         context.n_input_tokens = token_delta("prompt")
         context.n_output_tokens = token_delta("completion")
         context.n_cache_tokens = token_delta("cached")
@@ -829,12 +894,17 @@ class BenchmarkCodex(CodexOffline):
             "execution_mode": self.execution.mode,
             "iteration_context": self.execution.context,
             "task_entry": self.execution.task_entry,
-            **self._turn_envelope_receipt(),
+            **self._host_context_receipt(),
             **self._planning_receipt(),
+            **({"official_stop_hook": True} if self.execution.official_stop_hook else {}),
+            **({"official_stop_hook_mode": self.execution.official_stop_hook_mode}
+               if self.execution.official_stop_hook_mode is not None else {}),
+            **self.execution.context_strategy_receipt(),
             **({"provider_request_admission": "on"} if self.provider_request_admission else {}),
             "home_scope": "trial",
             **self._replan_receipt(),
             "benchmark_phase": self._phase_number,
+            **(telemetry if telemetry is not None else {}),
         }
         self._write_aggregate_trajectory(trajectories)
 
@@ -851,6 +921,9 @@ class BenchmarkCodex(CodexOffline):
         if not self.model_name:
             raise ValueError("model_name is required")
         self._phase_number += 1
+        self._last_phase_telemetry = None
+        before_wakes = self._wake_dirs()
+        prep_elapsed = 0.0
         deadline = time.monotonic() + self.scheduler_timeout
         pwd = await self.exec_as_agent(environment, command="pwd", timeout_sec=30)
         cwd = (pwd.stdout or "").strip()
@@ -865,10 +938,14 @@ class BenchmarkCodex(CodexOffline):
         if not any(self.logs_dir.glob("sessions/**/*.jsonl")):
             before = None
         try:
-            if self.execution.uses_loopx:
-                await self._prepare_phase(environment, instruction, cwd=cwd)
-            else:
-                await self._write_task_document(environment, instruction)
+            prep_started = time.monotonic()
+            try:
+                if self.execution.uses_loopx:
+                    await self._prepare_phase(environment, instruction, cwd=cwd)
+                else:
+                    await self._write_task_document(environment, instruction)
+            finally:
+                prep_elapsed = max(0.0, time.monotonic() - prep_started)
             wake_command = [f"{_PYTHON}/bin/python3", "-m", _WORKER_MODULE]
             env = self._worker_env(cwd=cwd)
             if self.execution.task_entry == "loopx-planned":
@@ -897,7 +974,7 @@ class BenchmarkCodex(CodexOffline):
                 if entry["status"] == "blocked":
                     return
             remaining = int(deadline - time.monotonic())
-            reserve = phase_work_reserve(self.execution.mode)
+            reserve = phase_work_reserve(self.execution.mode, official_stop_hook=self.execution.official_stop_hook)
             if remaining <= reserve:
                 raise TimeoutError("Task budget exhausted before execution handoff")
             # Planning, admission and work share one absolute phase clock.
@@ -913,11 +990,12 @@ class BenchmarkCodex(CodexOffline):
                 resume_budget_stop=self._phase_number > 1,
             )
             phase_log = f"/logs/agent/worker-phase-{self._phase_number:03d}.log"
+            supervisor_timeout = remaining + (30 if self.execution.official_stop_hook else 0)
             shell = (
                 "set +e; "
                 # Use the task environment's clock, including remote backends.
                 f"export LOOPX_PHASE_DEADLINE_EPOCH=$(( $(date +%s) + {remaining} )); "
-                f"timeout --signal=TERM --kill-after=30 {remaining}s "
+                f"timeout --signal=TERM --kill-after=30 {supervisor_timeout}s "
                 f"{shlex.join(command)} >> {shlex.quote(phase_log)} 2>&1; "
                 "rc=$?; "
                 # Budget exhaustion retains partial artifacts for native scoring.
@@ -928,7 +1006,7 @@ class BenchmarkCodex(CodexOffline):
                 command=shell,
                 env=env,
                 cwd=cwd,
-                timeout_sec=remaining + 60,
+                timeout_sec=supervisor_timeout + 60,
             )
         finally:
             # Remote Harbor backends download logs after run(). Read them now
@@ -938,4 +1016,13 @@ class BenchmarkCodex(CodexOffline):
                 mounted = environment.capabilities.mounted
             if not mounted:
                 await environment.download_dir("/logs/agent", self.logs_dir)
-            self._populate_context(context, before)
+            new_wakes, missing_wakes = self._read_wake_receipts(exclude=before_wakes)
+            self._last_phase_telemetry = aggregate_control_telemetry(
+                new_wakes,
+                extra_control_seconds=prep_elapsed,
+                missing_receipts=missing_wakes,
+            )
+            try:
+                self._populate_context(context, before)
+            finally:
+                self._last_phase_telemetry = None

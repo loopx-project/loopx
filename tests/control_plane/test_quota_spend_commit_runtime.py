@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from loopx.control_plane.quota.spend_commit import (
     QuotaRunIndexConflict,
     build_quota_slot_spend_event,
     record_quota_slot_spend_from_preview,
+    replay_quota_spend_by_effect_ref,
 )
 from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
@@ -208,6 +210,53 @@ def test_python_facade_serializes_concurrent_exact_effect_retries(
     assert sum(bool(result["idempotent_replay"]) for result in results) == 1
     index_path = Path(results[0]["index_path"])
     assert len(index_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_stdio_lost_spend_response_recovers_exact_receipt_without_a_second_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
+    effect_ref = "stdio-ambiguous-spend#quota_spend"
+    preview = _preview(effect_ref=effect_ref)
+    exchange = effect_runtime.EffectRuntimeStdio.exchange
+    delivered: list[str] = []
+
+    def lose_commit_reply(pipe, frame, timeout, limit):
+        response = exchange(pipe, frame, timeout, limit)
+        request = json.loads(frame)
+        if request["method"] == "quota.spend.commit" and request["params"].get("execute") is True:
+            delivered.append(request["request_id"])
+            if len(delivered) == 1:
+                assert json.loads(response)["result"]["payload"]["appended"] is True
+                raise EOFError("simulated disconnect after the durable commit")
+        return response
+
+    monkeypatch.setattr(effect_runtime.EffectRuntimeStdio, "exchange", lose_commit_reply)
+    try:
+        original = effect_runtime.effect_runtime_result("runtime.ping", {})
+        with pytest.raises(effect_runtime.EffectRuntimeResponseAmbiguous, match="quota.spend.commit"):
+            _commit(tmp_path, preview)
+        assert len(delivered) == 1
+        recovered = replay_quota_spend_by_effect_ref(
+            tmp_path, goal_id=GOAL_ID, effect_ref=effect_ref, agent_id=AGENT_ID, read_only=True,
+        )
+        assert recovered["ok"] and recovered["replay_found"]
+        assert recovered["effect_ref"] == effect_ref
+        assert recovered["appended"] is False and recovered["idempotent_replay"] is True
+        current = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert current["pid"] != original["pid"]
+        index = tmp_path / "goals" / GOAL_ID / "runs" / "index.jsonl"
+        rows = index.read_bytes()
+        assert len(rows.splitlines()) == 1
+        assert json.loads(rows)["quota_spend_commit"]["effect_id"] == effect_ref
+        assert len(delivered) == 1
+        replayed = _commit(tmp_path, preview)
+        assert replayed["appended"] is False and replayed["idempotent_replay"] is True
+        assert index.read_bytes() == rows and len(delivered) == 2
+    finally:
+        effect_runtime.restart_effect_runtime(wait_for_exit=True)
 
 
 @pytest.mark.parametrize("context_size", [128, 1_100_000])
@@ -419,3 +468,99 @@ def test_python_facade_rejects_unsafe_goal_before_filesystem_effect(
             execute=True,
         )
     assert not (tmp_path / "goals").exists()
+
+
+def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.quota.unsettled_host_turn as unsettled_mod
+
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}),
+        encoding="utf-8",
+    )
+
+    fingerprint_calls = 0
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return "fp-quota-scoped"
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+
+    raise_on_recover = False
+
+    def fake_rpc(method: str, _params: dict, **_kwargs):
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-quota-scoped"
+        if method == "quota.prior_host_turn_closeout.preflight":
+            return {
+                "schema_version": "loopx_prior_host_turn_closeout_preflight_result_v0",
+                "status": "candidate",
+                "turns_validated": 1,
+                "candidate": {
+                    "prior_turn_instance_id": "turn-0",
+                    "event_id": "evt-0",
+                    "binding_kind": "todo",
+                    "binding_id": "todo_missing",
+                    "settlement_effect_id": "eff-0",
+                },
+                "missing_receipts": ["durable_writeback_receipt"],
+                "recovery_admissions": {"count": 0, "owner_action_id": None, "checkpoint": {}},
+            }
+        if method == unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_METHOD:
+            if raise_on_recover:
+                raise RuntimeError("synthetic recovery failure")
+            return {
+                "schema_version": unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA,
+                "status": "none",
+            }
+        raise AssertionError(f"unexpected method: {method}")
+
+    for target in (effect_runtime, unsettled_mod):
+        monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
+    monkeypatch.setattr(
+        unsettled_mod,
+        "_bound_todo_item",
+        lambda **_k: {"todo_id": "todo_missing", "status": "open"},
+    )
+
+    # 1. unsettled recovery preflight -> recover chain shares one request scope
+    payload: dict[str, object] = {"should_run": True, "blocked_priority_fallback": False}
+    assert (
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="goal-scoped",
+            agent_id="antigravity",
+            current_turn_instance_id="turn-1",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
+        )
+        is False
+    )
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    # 2. exception during recovery unwinds request scope cleanly
+    raise_on_recover = True
+    with pytest.raises(RuntimeError, match="synthetic recovery failure"):
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="goal-scoped",
+            agent_id="antigravity",
+            current_turn_instance_id="turn-2",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
+        )
+    assert fingerprint_calls == 2
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

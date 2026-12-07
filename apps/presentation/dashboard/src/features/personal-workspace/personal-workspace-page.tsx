@@ -69,7 +69,7 @@ import { GoalOverview, goalOverviewAttentionId } from "./goal-overview";
 import { GoalVitals, GoalVitalsSkeleton, type GoalVitalRegion } from "./goal-masthead";
 import { GoalWorkspacePanels } from "./goal-workspace-panels";
 import {GoalWorkBrowseProvider, readGoalWorkBrowse, type GoalWorkBrowseState} from "./goal-work-browse";
-import { localizedGoalState, localizedSessionStatus, useWorkspaceI18n, type WorkspaceTranslate } from "./i18n";
+import { localizedSessionStatus, useWorkspaceI18n, type WorkspaceTranslate } from "./i18n";
 import {returnedAnswerStart} from "./message-reading";
 import type {
   PersonalWorkspaceCallbacks,
@@ -129,7 +129,9 @@ function dedupeProposals(proposals: WorkspaceActionPreview[]): WorkspaceActionPr
   const latest = new Map<string, WorkspaceActionPreview>();
   proposals.forEach((proposal) => {
     const subject = proposal.fields.find((field) => field.key === "todo_id")?.value ?? "";
-    const key = proposal.actionKind === "operation.execute" || proposal.reviewPlan?.taskExecution ? proposal.previewId
+    const ownConfirmation = proposal.reviewPlan?.retryOriginal === true
+      && (proposal.actionKind === "todo.create" || proposal.actionKind === "monitor.create");
+    const key = proposal.actionKind === "operation.execute" || proposal.reviewPlan?.taskExecution || ownConfirmation ? proposal.previewId
       : [proposal.actionKind, proposal.goalId ?? "", subject, proposal.title].join(":");
     // Two records can describe the same draft; keep the newest by its stored
     // time rather than whichever one this list happened to end with, since a
@@ -556,6 +558,26 @@ function workspaceBindingText(binding: NonNullable<TypedActionProposal["workspac
   return binding.selection === "default" ? t("proposal.workspace.default", { workspace: named }) : named;
 }
 
+function formatMonitorSignalScope(scope: Record<string, unknown>, t: WorkspaceTranslate): string {
+  const parts: string[] = [];
+  if (typeof scope.include_inbox === "boolean") {
+    parts.push(t(scope.include_inbox ? "proposal.signalScope.inboxOn" : "proposal.signalScope.inboxOff"));
+  }
+  if (typeof scope.include_portfolio === "boolean") {
+    parts.push(t(scope.include_portfolio ? "proposal.signalScope.portfolioOn" : "proposal.signalScope.portfolioOff"));
+  }
+  for (const [key, value] of Object.entries(scope)) {
+    if (key === "schema_version" || key === "include_inbox" || key === "include_portfolio" || value === undefined || value === null) continue;
+    const formatted = Array.isArray(value)
+      ? value.join(", ")
+      : typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
+    parts.push(`${key}: ${formatted}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : JSON.stringify(scope);
+}
+
 function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTranslate,
   workspaceBinding?: TypedActionProposal["workspace_binding"]) {
   const fieldLabels: Record<string, string> = {
@@ -570,6 +592,7 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
     operation: t("proposal.field.operation"),
     permission: t("proposal.field.permission"),
     reason: t("proposal.field.reason"),
+    signal_scope: t("proposal.field.signalScope"),
     stop_condition: t("proposal.field.stopCondition"),
     target: t("proposal.field.target"),
     timezone: t("proposal.field.timezone"),
@@ -593,6 +616,8 @@ function proposalFields(parameters: Record<string, unknown>, t: WorkspaceTransla
       : value === "current"
         ? t("proposal.workspace.current")
         : t("proposal.workspace.named", { workspace: String(value ?? "current") })
+      : key === "signal_scope" && typeof value === "object" && value !== null && !Array.isArray(value)
+      ? formatMonitorSignalScope(value as Record<string, unknown>, t)
       : Array.isArray(value) ? value.join(" · ") : typeof value === "object" && value !== null
       ? JSON.stringify(value)
       : String(value ?? "—"),
@@ -688,8 +713,14 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
     : "";
   const operationFrame = reviewPlan.operationFrame;
   const decision = reviewPlan.decisionFrame?.decision;
+  const retryGate = reviewPlan.retryOriginal && proposal.gate?.kind === "canonical_authority_required"
+    ? [proposal.gate.summary, proposal.gate.next_action].filter(value => typeof value === "string").join(" ")
+    : "";
   const operationTitle = operationFrame?.content.title ?? proposal.summary;
-  const localizedSummary = proposal.action_kind === "operation.execute"
+  const taskText = proposal.normalized_parameters.text;
+  const localizedSummary = reviewPlan.reason === "canonical_create_projection_pending"
+    && proposal.action_kind === "todo.create" && typeof taskText === "string" ? taskText
+    : proposal.action_kind === "operation.execute"
     ? operationTitle
     : proposal.action_kind === "team.plan"
     ? proposal.status === "applied"
@@ -723,13 +754,29 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       : proposal.action_kind === "team.plan"
       ? teamPlanFields(proposal.normalized_parameters, t)
       : decision ? []
-      : proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
-        .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
-        .filter(field => !reviewPlan.creationProgress?.goalId
-        || proposal.status === "applied"
-        || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+      : [
+        ...proposalFields(proposal.normalized_parameters, t, proposal.workspace_binding)
+          .filter(field => !(reviewPlan.creationExecution && ["permission", "title", "heartbeat", "stop_condition", "initial_todos", "goal_id"].includes(field.key)))
+          .filter(field => !reviewPlan.creationProgress?.goalId
+          || proposal.status === "applied"
+          || ["objective", "completion_criteria", "execution_boundary", "permission", "workspace_ref"].includes(field.key)),
+        ...(reviewPlan.monitorSignalScope ? [
+          {
+            key: "signal_scope_status",
+            label: t("proposal.field.signalScopeDisposition"),
+            value: t(`proposal.signalScopeStatus.${reviewPlan.monitorSignalScope.status}`),
+          },
+          ...(reviewPlan.monitorSignalScope.currentScope ? [{
+            key: "current_signal_scope",
+            label: t("proposal.field.currentSignalScope"),
+            value: formatMonitorSignalScope(reviewPlan.monitorSignalScope.currentScope, t),
+          }] : []),
+        ] : []),
+      ],
     goalId: typeof proposal.normalized_parameters.goal_id === "string" ? proposal.normalized_parameters.goal_id : undefined,
-    impact: reviewPlan.retryOriginal ? t(`actionReview.${reviewPlan.reason}`) : proposal.action_kind === "operation.execute"
+    impact: reviewPlan.retryOriginal ? retryGate || t(`actionReview.${reviewPlan.reason}`)
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("actionReview.monitor_signal_scope_preserved")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(operationFrame.executionState === "consumed_outcome_pending"
@@ -774,7 +821,9 @@ function workspaceProposal(proposal: TypedActionProposal, t: WorkspaceTranslate)
       summary: proposal.summary,
     } : undefined,
     workspaceCandidates,
-    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal") : proposal.action_kind === "operation.execute"
+    primaryLabel: reviewPlan.retryOriginal ? t("drawer.retryOriginal")
+      : reviewPlan.reason === "monitor_signal_scope_preserved" ? t("proposal.signalScopeStatus.preserved_current")
+      : proposal.action_kind === "operation.execute"
       ? operationFrame?.kind === "inactive" ? t(`actionReview.${operationFrame.reason}`)
         : operationFrame?.kind === "pending" && operationFrame.executionState
         ? t(`proposal.operationState.${operationFrame.executionState}`)
@@ -869,7 +918,6 @@ export function PersonalWorkspacePage({
   model,
   researchApi,
   readOnly: sourceReadOnly = false,
-  typedActionsRevision = 0,
   selectedAgentId: controlledAgentId,
   selectedAgentModelId,
   selectedAgentModelReadback,
@@ -984,6 +1032,7 @@ export function PersonalWorkspacePage({
   const managerChatOpen = selectedWorkspaceRef !== null || selectedGoalTab === "chat";
   const workspaceUnavailable = selectedWorkspaceRef !== null && workspaceConversations?.projects != null && !selectedWorkspaceProject;
   const workspaceTitle = selectedWorkspaceRef ? selectedWorkspaceProject?.title ?? t("workspace.unknownTitle") : null;
+  const [verificationVisit, setVerificationVisit] = useState<{scope: string; count: number} | null>(null);
   function setSelectedGoalTab(view: WorkspaceGoalTab) {
     if (view === "chat" && originalConversation && workspaceConversations?.onOpenOriginal) {
       workspaceConversations.onOpenOriginal(originalConversation.target);
@@ -1024,6 +1073,11 @@ export function PersonalWorkspacePage({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const channelScrollRef = useRef<HTMLDivElement>(null);
   const followConversationRef = useRef(true);
+  const [followingConversation, setFollowingConversation] = useState(true);
+  const setConversationFollowing = useCallback((following: boolean) => {
+    followConversationRef.current = following;
+    setFollowingConversation(following);
+  }, []);
   const readReturnRef = useRef<string | undefined>(undefined);
   const conversationScrollTopRef = useRef(0);
   const [showLatestMessage, setShowLatestMessage] = useState(false);
@@ -1144,17 +1198,23 @@ export function PersonalWorkspacePage({
   }
   // A draft for another Goal waits until that Goal's composer is the visible one.
   const [composerPrefill, setComposerPrefill] = useState<{ goalId: string; text: string; workAgentId?: string; workSessionId?: string; statusUrl?: string } | null>(null);
+  const reportFeedback = agentWorkActive && composerPrefill?.workAgentId && composerPrefill.workAgentId === selectedWorkAgentId
+    && composerPrefill.goalId === selectedGoalId && composerPrefill.statusUrl === (statusSourceControl?.activeSource.statusUrl ?? "/status.json")
+    ? composerPrefill : null;
+  const previousReportFeedback = useRef(reportFeedback);
   useEffect(() => {
+    const leftFeedbackDirectory = previousReportFeedback.current && previousReportFeedback.current === composerPrefill && !reportFeedback;
+    previousReportFeedback.current = reportFeedback;
+    if (leftFeedbackDirectory) {setComposerPrefill(null); return;}
     if (!composerPrefill || composerPrefill.goalId !== selectedGoalId) return;
     if (composerPrefill.statusUrl && composerPrefill.statusUrl !== (statusSourceControl?.activeSource.statusUrl ?? "/status.json")) {
       setComposerPrefill(null); return;
     }
-    if (composerPrefill.workAgentId && (selectedWorkAgentId !== composerPrefill.workAgentId || !selectedWorkSessionId)) return;
-    if (composerPrefill.workSessionId && (selectedWorkSessionId !== composerPrefill.workSessionId
-        || !workspaceConversations?.managed || `managed:${workspaceConversations.managed.target.sessionId}` !== composerPrefill.workSessionId)) return;
+    if (composerPrefill.workAgentId && (!reportFeedback?.workSessionId || selectedWorkSessionId !== reportFeedback.workSessionId
+        || !workspaceConversations?.managed || `managed:${workspaceConversations.managed.target.sessionId}` !== reportFeedback.workSessionId)) return;
     setComposerPrefill(null);
     suggestReply(composerPrefill.text);
-  }, [composerPrefill, selectedGoalId, selectedWorkAgentId, selectedWorkSessionId, conversationKey, statusSourceControl?.activeSource.statusUrl]);
+  }, [composerPrefill, reportFeedback, selectedGoalId, selectedWorkSessionId, workspaceConversations?.managed?.target.sessionId, conversationKey, statusSourceControl?.activeSource.statusUrl]);
   function draftAttentionMessage(attention: WorkspaceAttention, intent: "reply" | "explain") {
     // A display summary is not a usable reply context: it may cut through a URL.
     const task = attention.details?.requestText ?? attention.text;
@@ -1449,7 +1509,7 @@ export function PersonalWorkspacePage({
     adjust: focusTurnComposer,
     cancel: canCancelTimelineTurn ? () => callbacks.onCancelConversationPreparation?.(timelineActionTarget) : undefined,
     interrupt: canInterruptTimelineTurn ? (turnId: string) => callbacks.onInterruptConversationTurn?.(timelineActionTarget, turnId) : undefined,
-    openEvidence: (goalId: string) => { selectGoal(goalId, "chat"); },
+    openGoalChat: (goalId: string, target?: ManagedConversationTarget) => { selectGoal(goalId, "chat", target); },
   };
   useLayoutEffect(() => { currentTimelineActions.current = nextTimelineActions; });
   const timelineActions = useMemo(() => {
@@ -1466,12 +1526,12 @@ export function PersonalWorkspacePage({
       onAdjustTurn: (turnId: string) => current()?.adjust(turnId),
       onCancelPreparation: () => current()?.cancel?.(),
       onInterruptTurn: async (turnId: string) => { await current()?.interrupt?.(turnId); },
-      onOpenGoalEvidence: (goalId: string) => current()?.openEvidence(goalId),
+      onOpenGoalChat: (goalId: string, target?: ManagedConversationTarget) => current()?.openGoalChat(goalId, target),
     };
   }, [timelineKey, goalDraftTargetChanged]);
   const conversationOpen = (!agentWorkActive || managedWorkActive) && (selectedGoal ? selectedGoalTab === "chat" : managerChatOpen);
   const boundHistory = Boolean(originalConversation);
-  const onReadTimelineMessage = useCallback(() => { followConversationRef.current = false; }, []);
+  const onReadTimelineMessage = useCallback(() => { setConversationFollowing(false); }, [setConversationFollowing]);
   const historyPositionScope = JSON.stringify([selectionScope, conversationKey, selectedAgentId,
     conversationMessageFocus?.sessionId, conversationMessageFocus?.messageId]);
   const [positionedHistoryScope, setPositionedHistoryScope] = useState<string | null>(null);
@@ -1486,7 +1546,7 @@ export function PersonalWorkspacePage({
   const latestMessage = managerMessages.at(-1);
   const latestMessageTextLength = latestMessage?.text.length ?? 0;
   function scrollToLatestMessage() {
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     const scroller = channelScrollRef.current;
     if (scroller) {
@@ -1500,7 +1560,7 @@ export function PersonalWorkspacePage({
     const start = scroller ? returnedAnswerStart(scroller) : null;
     if (!scroller || !start || start.key === readReturnRef.current) return false;
     readReturnRef.current = start.key;
-    followConversationRef.current = false;
+    setConversationFollowing(false);
     scroller.scrollTop = start.top;
     conversationScrollTopRef.current = scroller.scrollTop;
     setShowLatestMessage(false);
@@ -1508,7 +1568,7 @@ export function PersonalWorkspacePage({
   }
   useLayoutEffect(() => {
     readReturnRef.current = undefined;
-    followConversationRef.current = !conversationMessageFocus;
+    setConversationFollowing(!conversationMessageFocus);
     conversationScrollTopRef.current = channelScrollRef.current?.scrollTop ?? 0;
     setPositionedHistoryScope(null);
     setShowLatestMessage(false);
@@ -1541,7 +1601,7 @@ export function PersonalWorkspacePage({
     const readQuote = (event: Event) => {
       const details = event.target;
       if (!(details instanceof HTMLDetailsElement) || !details.open || !details.classList.contains("conversation-reply-context")) return;
-      followConversationRef.current = false;
+      setConversationFollowing(false);
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(() => details.querySelector("summary")?.scrollIntoView({block: "nearest"}));
     };
@@ -1711,7 +1771,7 @@ export function PersonalWorkspacePage({
     if (selection?.kind === "attention") return { kind: "attention", item: refreshAttention(selection.item, model.attentionHistory ?? model.userTodos) };
     if (selection?.kind === "goal") {
       const currentGoal = workspaceGoals.find((goal) => goal.goalId === selection.item.goalId);
-      return currentGoal ? { item: currentGoal, kind: "goal" } : selection;
+      return currentGoal ? { ...selection, item: currentGoal } : selection;
     }
     if (selection?.kind === "todo") {
       const goal = workspaceGoals.find((goal) => goal.goalId === selection.item.goalId);
@@ -1824,6 +1884,9 @@ export function PersonalWorkspacePage({
         || compileActionReviewPlan(proposal).retryOriginal === true
         || (proposal.action_kind === "team.plan" && proposal.status === "applied")
         || (proposal.action_kind === "todo.create" && proposal.status === "applied")
+        || ((proposal.action_kind === "monitor.create" || proposal.action_kind === "monitor.update")
+          && proposal.status === "applied"
+          && compileActionReviewPlan(proposal).monitorSignalScope?.status === "preserved_current")
         || goalCreatedManagedSession(proposal) !== undefined
         // Terminal operations replace cached gated cards, including in an
         // already-open drawer. They never authorize local execution.
@@ -1833,10 +1896,21 @@ export function PersonalWorkspacePage({
       // not have a Turn to revisit.
       .filter(proposal => proposal.actionKind !== "todo.create" || proposal.status !== "applied"
         || Boolean(proposal.reviewPlan?.taskExecution));
-    const restored = Object.fromEntries(restoreable.map((proposal) => [proposal.previewId, proposal]));
     const previousIds = restoredProposalIdsRef.current;
-    restoredProposalIdsRef.current = new Set(Object.keys(restored));
-    setProposals((current) => ({...Object.fromEntries(Object.entries(current).filter(([id]) => !previousIds.has(id))), ...restored}));
+    restoredProposalIdsRef.current = new Set(restoreable.map(proposal => proposal.previewId));
+    setProposals((current) => {
+      const next = Object.fromEntries(Object.entries(current).filter(([id]) => !previousIds.has(id)));
+      for (const proposal of restoreable) {
+        const previous = current[proposal.previewId];
+        // The stored confirmation outlives a failed dispatch attempt.
+        // Keep the local reason until readback observes a different confirmation.
+        const retryError = proposal.reviewPlan?.retryOriginal && previous?.reviewPlan?.retryOriginal
+          && previous.actionKind === proposal.actionKind && previous.goalId === proposal.goalId
+          && previous.updatedAt === proposal.updatedAt ? previous.errorMessage : undefined;
+        next[proposal.previewId] = retryError ? { ...proposal, errorMessage: retryError } : proposal;
+      }
+      return next;
+    });
     // The manager conversation shows the cards this channel offered: a team
     // plan the steward proposed from here is confirmed here, instead of the
     // owner hunting for the Goal whose workspace happens to hold the card.
@@ -2123,6 +2197,7 @@ export function PersonalWorkspacePage({
     if (proposal.reviewPlan && !proposal.reviewPlan.canApply) return proposal;
     if (proposal.actionKind === "team.plan" && proposal.status === "error"
       && !proposal.reviewPlan?.retryOriginal) return proposal;
+    const isTodoCreation = proposal.actionKind === "todo.create" || proposal.actionKind === "monitor.create";
     const matchesTodoTarget = (observed: TypedActionProposal) => proposal.actionKind !== "todo.update" || (
       observed.normalized_parameters.goal_id === proposal.goalId
       && (!proposal.sourceRequest || observed.normalized_parameters.todo_id === proposal.sourceRequest.normalizedParameters.todo_id)
@@ -2141,7 +2216,7 @@ export function PersonalWorkspacePage({
       : null;
     const lifecycleChange = options.lifecycleProjection ?? inferredLifecycleChange;
     setActionFeedback(t("feedback.applying", { title: proposal.title }));
-    const applying = { ...proposal, reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, interaction: "pending" as const, reason: "apply_pending" as const, canApply: false as const } : undefined, status: "applying" as const };
+    const applying = { ...proposal, errorMessage: undefined, reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, interaction: "pending" as const, reason: "apply_pending" as const, canApply: false as const } : undefined, status: "applying" as const };
     setProposals((current) => ({ ...current, [proposal.previewId]: applying }));
     if (showDrawer) setSelection({ item: applying, kind: "proposal" });
     let applyingSelection = selectionRevision.current;
@@ -2180,6 +2255,7 @@ export function PersonalWorkspacePage({
       if (result.proposal.proposal_id !== proposal.previewId
         || result.proposal.action_kind !== proposal.actionKind
         || !matchesTodoTarget(result.proposal)
+        || (isTodoCreation && result.proposal.normalized_parameters.goal_id !== proposal.goalId)
         || (proposal.actionKind === "goal.lifecycle" && (
           result.proposal.normalized_parameters.goal_id !== proposal.goalId
           || lifecycleOperationFor(result.proposal) !== proposal.lifecycleOperation
@@ -2207,7 +2283,7 @@ export function PersonalWorkspacePage({
       setActionFeedback(completedActionFeedback(applied, t));
       // Keep the success receipt visible for reviewed actions. Direct actions
       // surface the same result through the persistent feedback receipt.
-      if (applied.actionKind === "todo.create" || applied.actionKind === "goal.create") {
+      if (isTodoCreation || applied.actionKind === "goal.create" || applied.actionKind === "team.plan") {
         await callbacks.onRefresh?.();
       }
       if (applied.actionKind === "goal.lifecycle" && (applied.lifecycleOperation === "delete" || (applied.lifecycleOperation === "stop" && !options.keepGoalSelected))) {
@@ -2231,17 +2307,23 @@ export function PersonalWorkspacePage({
         const observed = returned.success && returned.data.proposal_id === proposal.previewId
           && returned.data.action_kind === proposal.actionKind && returned.data.normalized_parameters.goal_id === proposal.goalId
           ? workspaceProposal(returned.data, t) : proposal;
+        const retryOriginal = returned.success && returned.data.status === "gated"
+          && observed !== proposal && observed.reviewPlan?.retryOriginal === true
+          && observed.reviewPlan.sourceFingerprint === proposal.reviewPlan?.sourceFingerprint;
+        if (retryOriginal) await actionReadback.acceptProposal(returned.data);
         const gated = {
           ...observed,
-          reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: "gated" as const, reason: "authority_gate" as const, canApply: false as const } : undefined,
-          impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
-          primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
+          ...(retryOriginal ? {} : {
+            reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: "gated" as const, reason: "authority_gate" as const, canApply: false as const } : undefined,
+            impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
+            primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
+            status: "gated" as const,
+          }),
           gate: {
             kind: String(gate.kind ?? "protected_action"),
             nextAction: typeof gate.next_action === "string" ? gate.next_action : undefined,
             summary: String(gate.summary ?? error.message),
           },
-          status: "gated" as const,
         };
         setProposals((current) => ({ ...current, [proposal.previewId]: gated }));
         // A newly discovered authority gate always deserves review. Preserve
@@ -2261,7 +2343,13 @@ export function PersonalWorkspacePage({
       const returned = error instanceof ChatApiError
         ? typedActionProposalSchema.safeParse(error.payload.proposal) : null;
       let stored = returned?.success ? returned.data : undefined;
-      const scopedReadback = ["team.plan", "goal.create", "todo.update", "todo.create"].includes(proposal.actionKind);
+      const scopedReadback = isTodoCreation || ["team.plan", "goal.create", "todo.update"].includes(proposal.actionKind);
+      if (!stored && isTodoCreation && !readbackMismatch && !stale) {
+        try {
+          // The Goal list can fail independently of a single confirmation.
+          stored = await loadTypedAction(proposal.previewId, AbortSignal.timeout(8000));
+        } catch { /* The Goal list may still be readable. */ }
+      }
       if (!stored && scopedReadback && !readbackMismatch) {
         const readback = await actionReadback.refetch();
         // Query errors retain cached data; it cannot certify this attempt.
@@ -2279,12 +2367,27 @@ export function PersonalWorkspacePage({
         if (observed.reviewPlan?.creationProgress?.goalId) void callbacks.onRefresh?.();
         setActionFeedback(stored.status === "stale" ? t("feedback.stale")
           : observed.reviewPlan?.interaction === "completed" ? completedActionFeedback(observed, t)
+          : observed.reviewPlan?.retryOriginal ? t(`actionReview.${observed.reviewPlan.reason}`)
+          : isTodoCreation ? t("actionReview.readback_unverified")
           : t("feedback.executionFailed", { error: error instanceof Error ? error.message : String(error) }));
         return reconciled;
       }
+      const httpStatus = error instanceof ChatApiError ? error.payload.http_status : undefined;
+      const interruptedResponse = error instanceof ChatApiError && error.payload.error_code === "chat_api_unavailable"
+        && (httpStatus === undefined || (typeof httpStatus === "number"
+          && (httpStatus < 400 || (httpStatus >= 500 && httpStatus < 600))));
+      if (!stored && !stale && !readbackMismatch && interruptedResponse
+          && isTodoCreation && proposal.reviewPlan?.reason === "canonical_create_projection_pending") {
+        // A lost response or gateway 5xx without a typed result cannot erase
+        // an observed commitment. The original apply rechecks its authority.
+        setProposals(current => ({ ...current, [proposal.previewId]: proposal }));
+        if (options.presentation !== "inline") selectReceipt(proposal);
+        setActionFeedback(t("actionReview.readback_unverified"));
+        return proposal;
+      }
       const failed = {
         ...proposal,
-        reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: stale ? "refresh" as const : "repair" as const, reason: readbackMismatch ? "readback_unverified" as const : stale ? "stale_proposal" as const : "apply_failed" as const, canApply: false as const } : undefined,
+        reviewPlan: proposal.reviewPlan ? { ...proposal.reviewPlan, retryOriginal: undefined, interaction: stale ? "refresh" as const : "repair" as const, reason: readbackMismatch || (isTodoCreation && !stale) ? "readback_unverified" as const : stale ? "stale_proposal" as const : "apply_failed" as const, canApply: false as const } : undefined,
         impact: proposal.reviewPlan?.retryOriginal ? "" : proposal.impact,
         primaryLabel: proposal.reviewPlan?.retryOriginal ? undefined : proposal.primaryLabel,
         errorMessage: error instanceof Error ? error.message : String(error),
@@ -2292,7 +2395,7 @@ export function PersonalWorkspacePage({
       };
       setProposals((current) => ({ ...current, [proposal.previewId]: failed }));
       if (options.presentation !== "inline") selectReceipt(failed);
-      setActionFeedback(t("feedback.executionFailed", { error: failed.errorMessage }));
+      setActionFeedback(isTodoCreation && !stale ? t("actionReview.readback_unverified") : t("feedback.executionFailed", { error: failed.errorMessage }));
       return failed;
     }
   }
@@ -2605,7 +2708,7 @@ export function PersonalWorkspacePage({
       return;
     }
     if (sending) return;
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     if (loopxMode?.session_id === conversationSessionId && loopxMode?.enabled && loopxMode.active_turn_id && conversationSessionId) {
       if (pendingImages.length) {
@@ -2623,6 +2726,9 @@ export function PersonalWorkspacePage({
     }
     if (conversationTurnRunning) return;
     if (!messageOverride) {
+      if (!selectedGoalId && !managerChatOpen && model.onboarding?.kind === "no_goals" && workspaceGoals.length === 0) {
+        setSelectedGoalTab("chat");
+      }
       setComposer("");
       setImageAttachments([]);
     }
@@ -2649,7 +2755,6 @@ export function PersonalWorkspacePage({
     }
   }
 
-  const selectedAgentLabel = agents.find((agent) => agent.agentId === selectedAgentId)?.label ?? selectedAgentId;
 
 
   async function selectImages(files: FileList | readonly File[] | null) {
@@ -2926,7 +3031,14 @@ export function PersonalWorkspacePage({
     ? <GoalResearchWorkbench goalId={selectedGoal.goalId} goals={workspaceGoals} onSelectGoal={id => selectGoal(id, "research")}
         onOpenTasks={() => setSelectedGoalTab("tasks")} active={!settingsOpen && selectedGoalTab === "research"}
         zh={locale === "zh-CN"} refreshRevision={historyRefreshRevision} readSourceUrl={researchReadSourceUrl}
-        directoryReadSourceUrl={directoryReadSourceUrl} statusNotice={goalStatusNotice} />
+        directoryReadSourceUrl={directoryReadSourceUrl} statusNotice={goalStatusNotice}
+        showVerification={verificationVisit?.scope === selectionScope ? verificationVisit.count : undefined}
+        verification={{
+          acceptance: workspaceReview.usable ? workspaceReview.snapshot?.acceptance ?? selectedGoal.acceptanceObservation
+            : selectedGoal.acceptanceObservation,
+          lifecycle: selectedGoal.artifactLifecycle,
+          liveAcceptance: !readOnly && !selectedGoal.sourceAccess,
+        }} />
     : goalStatusNotice ?? <ContextHelp label={locale === "zh-CN" ? "来源无研究读取入口" : "Research source unavailable"} icon={CircleHelp}><p role="status">{locale === "zh-CN" ? "此来源尚未提供研究记录的读取入口。" : "This source does not provide a research history endpoint."}</p></ContextHelp>;
   return (
     <>
@@ -3009,7 +3121,7 @@ export function PersonalWorkspacePage({
             mobileNavigationOpen={mobileSidebarOpen}
             allWorkOpen={railScope === selectionScope}
             onOpenAllWork={selectedGoal ? () => {setSelectedGoalTab("overview"); setRailScope(selectionScope);} : undefined}
-            onOpenGoalDetails={selectedGoal ? () => setSelection({ kind: "goal", item: selectedGoal }) : undefined}
+            onOpenGoalDetails={selectedGoal ? (openingControl) => setSelection({ kind: "goal", item: selectedGoal, openingControl }) : undefined}
             onOpenGoalCapabilities={selectedGoal && !readOnly ? () => openSettings({ goalId: selectedGoal.goalId, kind: "settings", tab: "capabilities" }) : undefined}
             onOpenManagerSettings={!readOnly ? () => openSettings({ kind: "settings", tab: "steward" }) : undefined}
             onRefresh={callbacks.onRefresh && !runtimeSourceUnavailable ? () => void refreshWorkspace() : undefined}
@@ -3056,13 +3168,17 @@ export function PersonalWorkspacePage({
               onExecute={(operation, settings) => callbacks.onStartLoopX?.(operation, selectedAgentId, selectedGoalId, settings)}
             /> : null}
           <div className="personal-channel-scroll" data-agent-work={agentWorkActive && !managedWorkActive || undefined} data-active-goal-view={selectedGoal ? selectedGoalTab : undefined} ref={channelScrollRef}
+            // The app owns return/latest anchoring while following. Browser
+            // anchoring can otherwise look like an upward reader scroll when
+            // native history grows. Restore native anchoring while reading.
+            style={conversationOpen && followingConversation ? {overflowAnchor: "none"} : undefined}
             onScroll={(event) => {
               if (!conversationOpen) return;
               const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
               const nearBottom = scrollHeight - scrollTop - clientHeight < 64;
               // Growing content or a shorter viewport is not a reader moving up.
-              if (nearBottom) followConversationRef.current = true;
-              else if (scrollTop < conversationScrollTopRef.current) followConversationRef.current = false;
+              if (nearBottom) setConversationFollowing(true);
+              else if (scrollTop < conversationScrollTopRef.current) setConversationFollowing(false);
               conversationScrollTopRef.current = scrollTop;
               setShowLatestMessage(!nearBottom);
             }}>
@@ -3099,7 +3215,10 @@ export function PersonalWorkspacePage({
                   overview: null, tasks: null, research: researchPanel, files: null, chat: null,
                 } : {
                   overview: <GoalOverview sinceYouLooked={sinceYouLooked?.goalId === selectedGoal.goalId ? sinceYouLooked.delta : null} onMarkSeen={markSeen} onOpenAgentConversation={callbacks.onSelectWorkAgent} railOpen={railScope === selectionScope} onCloseRail={() => setRailScope(null)} digest={workspaceDigest} review={workspaceReview} active={!settingsOpen && selectedGoalTab === "overview"} goal={selectedGoal} items={items} userTodos={model.userTodos} readOnly={readOnly}
-                    onOpenDetails={() => setSelection({ kind: "goal", item: selectedGoal })} onSelect={setSelection} onView={setSelectedGoalTab}
+                    onOpenDetails={(openingControl) => setSelection({ kind: "goal", item: selectedGoal, openingControl })} onSelect={setSelection} onView={setSelectedGoalTab} onOpenVerification={() => {
+                      setVerificationVisit(previous => ({scope: selectionScope, count: (previous?.count ?? 0) + 1}));
+                      setSelectedGoalTab("research");
+                    }}
                     selectedTodoId={drawerSelection?.kind === "todo" ? drawerSelection.item.todoId : null}
                     board={taskBoard(!settingsOpen && selectedGoalTab === "overview")}
                     historyRefreshRevision={historyRefreshRevision} proposals={proposals} onPreview={createPreview} />,
@@ -3107,7 +3226,15 @@ export function PersonalWorkspacePage({
                   research: researchPanel,
                   files: goalResults(selectedGoalTab === "files" && !settingsOpen),
                   chat: agentWorkActive ? <GoalAgentWorkPage key={`${selectionScope}:${selectedWorkAgentId}`} goal={selectedGoal} agentId={selectedWorkAgentId!} readOnly={readOnly}
-                    sessionId={selectedWorkSessionId} onSession={(id, replace) => callbacks.onSelectWorkSession?.(id, replace)}
+                    sessionId={selectedWorkSessionId} requireSessionChoice={Boolean(reportFeedback && !reportFeedback.workSessionId)}
+                    attachedFeedback={reportFeedback && selectedWorkSessionId && selectedWorkSessionId === reportFeedback.workSessionId
+                      ? {sessionId: selectedWorkSessionId, text: reportFeedback.text, onApplied: () => setComposerPrefill(null)} : undefined}
+                    onSession={(id, replace) => {
+                      if (reportFeedback && !replace && id !== reportFeedback.workSessionId) {
+                        setComposerPrefill(reportFeedback.workSessionId ? null : {...reportFeedback, workSessionId: id});
+                      }
+                      callbacks.onSelectWorkSession?.(id, replace);
+                    }}
                     onRetryManagedSession={workspaceConversations?.managed?.retry}
                     onSelect={id => callbacks.onSelectWorkAgent?.(id)} onClose={() => callbacks.onSelectWorkAgent?.(null)}>
                     {workspaceConversations?.managed?.error ? <p role="alert">{workspaceConversations.managed.error} <button type="button" onClick={workspaceConversations.managed.retry}>{t("history.retry")}</button></p> : null}
@@ -3128,6 +3255,7 @@ export function PersonalWorkspacePage({
                       onReviewGoalDraft={readOnly ? undefined : timelineActions.onReviewGoalDraft}
                       onApplyGoalDraft={readOnly ? undefined : timelineActions.onApplyGoalDraft}
                       onSuggestReply={readOnly ? undefined : timelineActions.onSuggestReply}
+                      onOpenGoalChat={timelineActions.onOpenGoalChat}
                       items={visibleTimelineItems} onSelect={timelineActions.onSelect} selectedGoal={selectedGoal}
                       onAdjustTurn={steeringTurnId ? timelineActions.onAdjustTurn : undefined}
                       onCancelPreparation={canCancelTimelineTurn ? timelineActions.onCancelPreparation : undefined}
@@ -3152,7 +3280,7 @@ export function PersonalWorkspacePage({
                 onAdjustTurn={steeringTurnId ? timelineActions.onAdjustTurn : undefined}
                 onCancelPreparation={canCancelTimelineTurn ? timelineActions.onCancelPreparation : undefined}
                 onInterruptTurn={canInterruptTimelineTurn ? timelineActions.onInterruptTurn : undefined}
-                onOpenGoalEvidence={timelineActions.onOpenGoalEvidence} />
+                onOpenGoalChat={timelineActions.onOpenGoalChat} />
             ))}
             </> : null}
           </div>
@@ -3329,7 +3457,8 @@ export function PersonalWorkspacePage({
             {loopxMode?.session_id === conversationSessionId && loopxMode?.enabled && loopxMode.active_turn_id ? <label className="goal-loopx-message-mode"><select aria-label={locale === "zh-CN" ? "消息处理方式" : "Message delivery mode"} value={loopxDelivery} onChange={event => setLoopxDelivery(event.target.value as typeof loopxDelivery)}><option value="queue">{locale === "zh-CN" ? "下一轮处理" : "Next turn"}</option><option value="inbox">{locale === "zh-CN" ? "放入收件箱" : "Inbox"}</option><option value="steer">{locale === "zh-CN" ? "立即纠偏" : "Steer now"}</option></select></label> : null}
                 {(selectedGoal || selectedWorkspaceRef || originalConversation) ? <ComposerRuntimeControls
                   key={`${conversationKey}:${selectedAgentId}`} agents={agents} agentId={selectedAgentId}
-                  goalId={selectedGoal?.goalId} original={Boolean(originalConversation || managedWorkActive)}
+                  goalId={selectedWorkspaceRef ? undefined : selectedGoal?.goalId} projectRef={selectedWorkspaceRef ?? undefined}
+                  original={Boolean(originalConversation || managedWorkActive)}
                   model={selectedAgentModelId} effort={selectedAgentReasoningEffort} readback={selectedAgentModelReadback}
                   onAgent={selectAgent} onModel={model => saveModelSettings(() => callbacks.onSelectAgentModel?.(selectedAgentId, model))}
                   onEffort={effort => saveModelSettings(() => callbacks.onSelectAgentReasoningEffort?.(selectedAgentId, effort))}

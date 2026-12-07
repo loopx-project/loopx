@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { isSupportedNodeVersion } from "../../loopx/control_plane/runtime/node_version.ts";
+import { isSupportedNodeVersion, isSupportedOarNodeVersion } from "../../loopx/control_plane/runtime/node_version.ts";
 
 type CleanupContext = {
   after(callback: () => void | Promise<void>): void;
@@ -23,11 +23,41 @@ const agentId = "agent-followup-cli";
 const turnId = "turn-followup-cli";
 
 test("heartbeat follow-up CLI applies minimum Node prerelease precedence", () => {
-  assert.equal(isSupportedNodeVersion("22.22.2"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3-rc.1"), false);
-  assert.equal(isSupportedNodeVersion("22.22.3"), true);
-  assert.equal(isSupportedNodeVersion("22.22.4-rc.1"), true);
-  assert.equal(isSupportedNodeVersion("22.22.3+build.1"), true);
+  const cases: Array<[string, boolean]> = [
+    ["22.22.3", false],
+    ["24.20.9", false],
+    ["24.21.0-rc.1", false],
+    ["v24.21.0-0+build.1", false],
+    ["24.21.0", true],
+    [" v24.21.0\n", true],
+    ["24.21.1-rc.1", true],
+    ["24.21.0+build.1", true],
+    ["24.21.0+build-5.0", true],
+    ["25.0.0-alpha.1", true],
+    ["", false],
+    ["v24.21.0-", false],
+    ["v24.22.0-", false],
+    ["v24.21.0+", false],
+    ["v24.21.0+bad space!", false],
+    ["v24.21.0+a+b", false],
+    ["v24.22.0-rc 1", false],
+    ["v24.22.0-rc..1", false],
+    ["v24.22.0-.rc", false],
+    ["v24.22.0-rc.", false],
+    ["v24.21.0+..", false],
+    ["v24.21.0+.a", false],
+    ["v24.21.0+a.", false],
+    ["v+24.21.0", false],
+    ["V24.21.0", false],
+    ["v\u0662\u0664.\u0662\u0661.\u0660", false],
+    ["\ufeffv24.21.0", false],
+    ["\x85v24.21.0", false],
+    ["\u00a0v24.21.0", false],
+  ];
+  for (const [version, expected] of cases) {
+    assert.equal(isSupportedNodeVersion(version), expected, `isSupportedNodeVersion(${JSON.stringify(version)})`);
+    assert.equal(isSupportedOarNodeVersion(version), expected, `isSupportedOarNodeVersion(${JSON.stringify(version)})`);
+  }
 });
 
 async function tempRuntime(t: CleanupContext): Promise<string> {
@@ -36,7 +66,10 @@ async function tempRuntime(t: CleanupContext): Promise<string> {
   return runtimeRoot;
 }
 
-async function writeReceipt(runtimeRoot: string): Promise<void> {
+async function writeReceipt(
+  runtimeRoot: string,
+  goalRef?: Record<string, string>,
+): Promise<void> {
   const path = join(runtimeRoot, "goals", goalId, "rollout-event-log.jsonl");
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, `${JSON.stringify({
@@ -45,12 +78,25 @@ async function writeReceipt(runtimeRoot: string): Promise<void> {
     goal_id: goalId,
     agent_id: agentId,
     run_id: turnId,
+    ...(goalRef === undefined ? {} : { goal_ref: goalRef }),
   })}\n`, "utf8");
 }
 
-function hintPayload(): Record<string, unknown> {
+const goalRefA = {
+  goal_id: goalId,
+  goal_instance_id: `ginst_${"a".repeat(32)}`,
+};
+const goalRefB = {
+  goal_id: goalId,
+  goal_instance_id: `ginst_${"b".repeat(32)}`,
+};
+
+function hintPayload(
+  goalRef?: Record<string, string>,
+): Record<string, unknown> {
   return {
     schema_version: "loopx_scheduler_host_followup_hint_v0",
+    ...(goalRef === undefined ? {} : { goal_ref: goalRef }),
     before: {
       should_run: true,
       normal_delivery_allowed: true,
@@ -115,8 +161,12 @@ function argv(runtimeRoot: string, format = "json", hint = hintPayload()): strin
   return result;
 }
 
-function failureArgv(runtimeRoot: string, format = "json"): string[] {
-  const payload = hintPayload();
+function failureArgv(
+  runtimeRoot: string,
+  format = "json",
+  goalRef?: Record<string, string>,
+): string[] {
+  const payload = hintPayload(goalRef);
   const facts = payload.host_facts as Record<string, unknown>;
   payload.use_current_hint = false;
   payload.host_facts = {
@@ -312,6 +362,44 @@ test("native host-failure CLI preserves the legacy Markdown surface", async (t) 
   assert.match(child.stdout, /- observed_host_rrule: `FREQ=MINUTELY;INTERVAL=3`/);
   assert.match(child.stdout, /- failure_kind: `timeout`/);
   assert.match(child.stdout, /- failure_count: `1`/);
+});
+
+test("native scheduler CLI carries the hint Goal instance into ACK and failure writeback", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  await writeReceipt(runtimeRoot, goalRefA);
+
+  const acknowledged = runCli(argv(runtimeRoot, "json", hintPayload(goalRefA)));
+  assert.equal(acknowledged.status, 0, acknowledged.stderr);
+  const ack = JSON.parse(acknowledged.stdout) as Record<string, unknown>;
+  assert.equal((ack.scheduler_commit as Record<string, unknown>).status, "written");
+
+  const failed = runCli(failureArgv(runtimeRoot, "json", goalRefA));
+  assert.equal(failed.status, 0, failed.stderr);
+  const failure = JSON.parse(failed.stdout) as Record<string, unknown>;
+  assert.equal(failure.ok, true);
+  assert.equal(failure.failure_count, 1);
+});
+
+test("native scheduler CLI rejects a receipt from another Goal instance without writing", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  await writeReceipt(runtimeRoot, goalRefA);
+
+  const child = runCli(argv(runtimeRoot, "json", hintPayload(goalRefB)));
+
+  assert.notEqual(child.status, 0);
+  const result = JSON.parse(child.stdout) as Record<string, unknown>;
+  assert.equal(result.status, "heartbeat_receipt_missing");
+  assert.equal(
+    result.error_code,
+    "SCHEDULER_FOLLOWUP_HEARTBEAT_RECEIPT_MISSING",
+  );
+  assert.equal(result.scheduler_state_mutated, false);
+  assert.equal(result.write_performed, false);
+  assert.equal(result.appended, false);
+  assert.deepEqual(
+    await readdir(join(runtimeRoot, "goals", goalId)),
+    ["rollout-event-log.jsonl"],
+  );
 });
 
 test("native host-followup CLI returns the legacy receipt failure without writing", async (t) => {

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..command_invocation import loopx_cli_argv
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.work_items.local_lease_record import TaskLeaseError
 from ..control_plane.work_items.task_lease import (
     inspect_task_lease,
@@ -75,7 +76,7 @@ def render_task_lease_markdown(payload: dict[str, object]) -> str:
                 f"- status: `{lease.get('status')}`",
                 f"- expires_at: `{lease.get('expires_at')}`",
                 f"- write_scopes: `{', '.join(lease.get('write_scopes') or [])}`",
-                f"- write_repository: `{lease.get('write_repository') or 'unknown (conservative overlap)'}`",
+                f"- write_repository: `{lease.get('write_repository') or 'unknown'}`",
             ]
         )
     advisories = payload.get("integration_overlap_advisories")
@@ -136,7 +137,7 @@ def register_task_lease_command(
     parser.add_argument(
         "--ttl-seconds",
         type=int,
-        help="Lease TTL in seconds. Defaults to 45 minutes and is capped at 24 hours.",
+        help="Lease TTL in seconds. Defaults to 3 hours and is capped at 24 hours.",
     )
     parser.add_argument(
         "--write-scope",
@@ -170,10 +171,13 @@ def handle_task_lease_command(
         return None
     try:
         validate_task_lease_arguments(args)
-        runtime_root = runtime_root_from_registry(registry_path, runtime_root_arg)
+        source_registry, source_runtime_arg = resolve_goal_command_source(
+            registry_path, runtime_root_arg, args.goal_id,
+        )
+        runtime_root = runtime_root_from_registry(source_registry, source_runtime_arg)
         if args.task_lease_command == "acquire":
             payload = execute_native_task_lease_acquire(
-                registry_path=registry_path,
+                registry_path=source_registry,
                 runtime_root=runtime_root,
                 goal_id=args.goal_id,
                 owner=args.owner,
@@ -186,7 +190,7 @@ def handle_task_lease_command(
             )
         elif args.task_lease_command == "renew":
             payload = renew_task_lease(
-                registry_path=registry_path,
+                registry_path=source_registry,
                 runtime_root=runtime_root,
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
@@ -197,7 +201,7 @@ def handle_task_lease_command(
             )
         elif args.task_lease_command == "transfer":
             payload = transfer_task_lease(
-                registry_path=registry_path,
+                registry_path=source_registry,
                 runtime_root=runtime_root,
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
@@ -217,11 +221,11 @@ def handle_task_lease_command(
                 owner=args.owner,
                 idempotency_key=args.idempotency_key,
                 expected_version=args.expected_version,
-                registry_path=registry_path,
+                registry_path=source_registry,
             )
         else:
             payload = inspect_task_lease(
-                registry_path=registry_path,
+                registry_path=source_registry,
                 runtime_root=runtime_root,
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
@@ -268,8 +272,8 @@ def handle_task_lease_command(
         }
     if payload.get("ok") is not True:
         # Presentation only: retain every native refusal and explicit proof.
-        # An exact read is useful for both grammar and semantic failures; it
-        # neither chooses another owner nor retries a mutation with new proof.
+        # An exact read is useful for both grammar and semantic failures.
+
         route_args = [*loopx_cli_argv()[1:], f"--registry={registry_path}", "--format", "json"]
         if runtime_root_arg is not None:
             route_args.append(f"--runtime-root={runtime_root_arg}")

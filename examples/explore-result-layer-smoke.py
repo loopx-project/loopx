@@ -152,7 +152,10 @@ def check_result_log_contract() -> dict[str, object]:
 
         mermaid = projection["mermaid"]
         assert mermaid.startswith("flowchart TD"), mermaid
-        assert "node_kcg" in mermaid and ":::blocked" in mermaid, mermaid
+        assert (
+            result_log.explore_mermaid_node_id("node_kcg") in mermaid
+            and ":::blocked" in mermaid
+        ), mermaid
         assert "-->|subtopic_of|" in mermaid, mermaid
 
         focused = result_log.build_explore_graph_view(
@@ -250,6 +253,16 @@ def lark_value_list_fixture(
     }
 
 
+def _sync_fixture_results(config, projection, config_path, fake_runner):
+    return explore_results.sync_explore_results_to_lark(
+        config,
+        projection=projection,
+        config_path=config_path,
+        execute=True,
+        runner=fake_runner,
+    )
+
+
 def check_lark_sync_contract() -> None:
     goal_id = "explore-smoke-goal"
     events = build_sample_events(goal_id)
@@ -345,13 +358,7 @@ def check_lark_sync_contract() -> None:
                 }
             raise AssertionError(args)
 
-        interrupted = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        interrupted = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert interrupted["ok"] is False, interrupted
         assert len(upsert_calls) == 2, upsert_calls
         stored = json.loads(config_path.read_text(encoding="utf-8"))
@@ -360,13 +367,7 @@ def check_lark_sync_contract() -> None:
         # Resume skips the delivered row and fills only the missing records.
         upsert_calls.clear()
         fail_on_upsert_attempt = -1
-        first = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        first = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert first["ok"] is True, first
         assert first["readback"]["verified"] is True, first
         assert first["readback"]["source"] == "post_write_scan", first
@@ -382,13 +383,7 @@ def check_lark_sync_contract() -> None:
         # Second executed sync discovers all pages and performs no unchanged writes.
         stored_before_second = config_path.read_text(encoding="utf-8")
         upsert_calls.clear()
-        second = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        second = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert second["ok"] is True, second
         assert second["readback"]["verified"] is True, second
         assert second["readback"]["source"] == "initial_scan", second
@@ -402,13 +397,7 @@ def check_lark_sync_contract() -> None:
 
         # A remote single-row drift is repaired without rewriting the full graph.
         remote_records["tblN"]["rec_new_1"]["Title"] = "manually drifted title"
-        third = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        third = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert third["ok"] is True, third
         assert len(upsert_calls) == 1, upsert_calls
         assert "--record-id" in upsert_calls[0], upsert_calls
@@ -750,7 +739,7 @@ def check_todo_branch_prediction_contract() -> None:
             "required_write_scopes": ["examples/**"],
         },
         {
-            "todo_id": "todo_conflict",
+            "todo_id": "todo_overlapping_scope",
             "index": 3,
             "status": "open",
             "text": "[P1] Edit alternate topology predictor",
@@ -786,10 +775,10 @@ def check_todo_branch_prediction_contract() -> None:
     assert plan["ab_result"]["baseline_serial_theta"] > 0, plan
     assert plan["ab_result"]["estimated_speedup_vs_baseline"] > 0, plan
     selected_ids = [item["todo_id"] for item in plan["selected_branches"]]
-    assert selected_ids[:2] == ["todo_primary", "todo_parallel"], plan
+    assert selected_ids[0] == "todo_primary", selected_ids
+    assert set(selected_ids) == {"todo_primary", "todo_parallel", "todo_overlapping_scope"}, selected_ids
     assert all("expected_evidence_units" in item for item in plan["selected_branches"]), plan
     rejected = {item["todo_id"]: item for item in plan["rejected_candidates"]}
-    assert rejected["todo_conflict"]["selection_status"] == "rejected_hazard", plan
     assert rejected["todo_other"]["selection_status"] == "blocked_claimed_by_other", plan
     assert not any("task-lease" in command for command in plan["selected_branches"][0]["suggested_commands"]), plan
 
@@ -1146,7 +1135,7 @@ def check_cli_surface() -> None:
             "- [ ] [P0] Continue CLI topology experiment.\n"
             "  <!-- loopx:todo todo_id=todo_cli_primary status=open task_class=advancement_task claimed_by=codex-main-control required_write_scopes=loopx/capabilities/explore/** required_capabilities=resource_lane:long_pool -->\n"
             "- [ ] [P1] Add CLI branch prediction smoke.\n"
-            "  <!-- loopx:todo todo_id=todo_cli_parallel status=open task_class=advancement_task required_write_scopes=examples/** required_capabilities=resource_lane:short_pool -->\n",
+            "  <!-- loopx:todo todo_id=todo_cli_parallel status=open task_class=advancement_task required_write_scopes=loopx/capabilities/explore/result_log.py required_capabilities=resource_lane:short_pool -->\n",
             encoding="utf-8",
         )
         registry.parent.mkdir(parents=True, exist_ok=True)
@@ -1289,6 +1278,7 @@ def check_cli_surface() -> None:
             goal_id,
             "--agent-id",
             "codex-main-control",
+            "--no-allow-unscoped-parallel",
             "--width",
             "2",
         )

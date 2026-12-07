@@ -32,8 +32,7 @@ Once the runner has durably proved that the solver and its token-producing
 session stopped, it may mark the group `solver_capacity_released`. That group no longer
 blocks another reclaim decision even when an accepted evaluator or scorer still
 drains in the background. The runner must preserve that scoring process and its
-artifacts; process liveness alone neither proves live solver capacity nor proves
-capacity release.
+artifacts.
 
 The command is read-only. It sends no signal, changes no concurrency envelope,
 and does not classify runtime liveness. The runner must build the complete live
@@ -62,8 +61,7 @@ variable interface in this toolkit.
   [Turn contract](../../../docs/reference/protocols/loopx-turn-v0.md):
   inspect `loopx turn plan`, then explicitly execute
   `loopx turn run-once --execute` with a supported host or typed host adapter
-  and independent validator. Turn is not an argv-compatible alias for
-  `agent-phase`, and does not replace benchmark isolation or scoring.
+  and independent validator.
 
 Integrations using `LOOPSBENCH_EXTERNAL_AGENT_REQUEST`,
 `LOOPSBENCH_EXTERNAL_AGENT_RESULT`, or
@@ -813,8 +811,7 @@ loopx benchmark four-arm-contract \
 
 The default CLI receipt contains prompt hashes but not prompt text. Its
 `qualified` field covers factor design and within-pair prompt parity only;
-`execution_qualified` remains `false`. The listed runner obligations are requirements,
-not evidence that launch-time parity, input pinning, or board registration occurred.
+`execution_qualified` remains `false`. The listed runner obligations are requirements.
 A trusted local
 runner may use the Python builder or explicitly pass `--include-prompt-text`. At
 launch it must compare the final task-goal hash with the selected arm, pin every
@@ -976,8 +973,7 @@ The TypeScript policy checks the exact admission generation (`admitted_at` as
 well as run/case/role). The existing local ledger transports lock the concurrency
 envelope and board in that order, recheck the policy's input snapshot, write and
 read back the terminal row, then release and read back that original slot.
-An intervening write requires retrying the original proof; it does not authorize
-a replacement admission. A process interruption after the board write can be
+An intervening write requires retrying the original proof. A process interruption after the board write can be
 replayed. Same-terminal replay preserves later scores, insight and observation
 time, and an already released run is idempotent. This is process-crash recovery,
 not a new power-loss durability guarantee. New state transitions use the actual
@@ -988,8 +984,7 @@ running shard can therefore be merged again without an equal-time ambiguity.
 This command never stops workers, deletes artifacts, restarts an experiment,
 changes duration allowances or upgrades score qualification. Keep accepted
 grading alive until it drains. The provider/controller owns bounded retry after
-an unavailable writer; no scheduler or polling loop is installed. A terminal
-board row alone is not a release receipt. Read `board_readback_verified` and
+an unavailable writer; no scheduler or polling loop is installed. Read `board_readback_verified` and
 `slot_readback_verified`; new admission still needs its own resource checks.
 Standalone board upserts and explicit `concurrency-release` retain their
 existing behavior. The managed command additionally requires a registered Goal
@@ -1206,7 +1201,7 @@ Upsert now returns the complete normalized affected `row` and `write` receipt
 by default, for both preview and execution. Check `write.dry_run` and
 `write.write_performed` before treating a preview as a saved update. The receipt
 retains metrics, countability, protocol identity and total ledger `row_count`;
-it does not imply a matched comparison or replace whole-study inspection.
+
 Consumers of the previous board-shaped response can add `--include-board`.
 `--benchmark-id` and `--study-id` filter that optional board projection; they do
 not constrain the write or hide the affected row in the default receipt.
@@ -1239,9 +1234,12 @@ scopes. Duplicate full identities must be reconciled before board readback.
 Study provenance and case insights bind to this same identity. Dashboard run
 links retain the case; a legacy run-id-only link resolves only when unambiguous.
 Matched comparisons require compatible benchmark, study, case, model, primary
-metric, comparison protocol, score countability, and treatment fidelity. Exact
-protocol revisions remain visible as a warning even when a declared comparison
-protocol says an older credible score remains semantically comparable.
+metric, comparison protocol, score countability, and treatment fidelity. An
+Explore comparison using a control or treatment as its anchor requires qualified
+fidelity on both runs. A pending or failed anchor keeps its observed score and
+leaves the pair ineligible. Exact protocol revisions remain visible as a warning
+even when a declared comparison protocol says an older credible score remains
+semantically comparable.
 
 Metric comparisons preserve the raw `delta` (candidate value minus baseline
 value). When both metrics have positive totals, `delta_rate` determines improvement
@@ -1367,8 +1365,7 @@ solver progress. `git status` observes only uncommitted changes. Bind the readba
 to the exact job, compare its current `HEAD` with the start revision recorded at
 admission, and combine that committed delta with the current worktree status.
 Correlate those facts with Goal/event freshness, typed runner errors, and the
-solver's trajectory phase. A clean worktree or a high raw log-error count alone is
-not evidence that a run is stuck. The provider-owned classifier may mark a run
+solver's trajectory phase. The provider-owned classifier may mark a run
 stalled only when committed and uncommitted progress are both absent and either the
 trajectory is stale or typed fatal runner evidence is present.
 
@@ -1569,6 +1566,11 @@ A simple baseline/treatment study normally declares one two-level factor. A
 factorized study declares each factor independently and assigns every arm to one
 level of every factor.
 
+The study manifest fixes each arm's role. Uploads validate that binding when
+the manifest or run is registered, and dashboard readback applies the same check.
+Correct a conflicting historical run with a superseding upload for its original
+run identity, using the role supported by its execution evidence.
+
 Validate the public-safe manifest before producing upload records:
 
 ```bash
@@ -1598,8 +1600,7 @@ loopx benchmark upload-envelope \
 
 Before implementing a remote provider, exercise the transport lifecycle against
 the built-in local simulation. Preview is the default and performs no write;
-`--execute` appends to the explicitly named JSONL store under a file lock. Neither
-mode performs network access or grants upload/submission authority.
+`--execute` appends to the explicitly named JSONL store under a file lock.
 
 ```bash
 loopx benchmark upload-local \
@@ -1673,6 +1674,12 @@ coverage, while delegating scores and matched comparisons to the experiment boar
 For a qualified Goal/LoopX four-arm study, pass the compact four-arm contract to
 reuse the existing factorial reducer.
 
+Arm `effort` summarizes selected score-countable runs. Arm `terminal_effort`
+sums reported duration, tokens, and estimated USD across closed runs, including
+failed and cancelled attempts. Each field's `measured_run_count` is relative to
+the arm's `terminal_run_count`. The observed sum covers measured runs only. It
+is null when no run reported the field or the sum exceeds the numeric range.
+
 ```bash
 loopx benchmark study-dashboard \
   --manifest-json <study-manifest.json> \
@@ -1696,6 +1703,48 @@ It requires no complete study or run-row upload and has no score authority.
 `loopx benchmark behavior-report` projects active findings through the existing
 local provider. See [the bilingual contract and workflow](../../../docs/reference/benchmark-behavior-findings.md)
 for the required fields, evidence boundary and revision commands.
+
+## Cross-benchmark Golden Cases curation and selection
+
+To avoid single-benchmark tunnel vision while preventing cherry-picking,
+`benchmark-toolkit` validates cross-benchmark `benchmark_golden_cases_catalog_v0`
+portfolios, distills case-level discrimination and concentration diagnostics from
+`experiment-board` history, and selects balanced multi-benchmark waves:
+
+```bash
+loopx benchmark golden-cases-validate \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --require-balanced \
+  --format json
+
+loopx benchmark golden-cases-curate \
+  --goal-id <GOAL_ID> \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --format json
+
+loopx benchmark golden-cases-select \
+  --catalog-json benchmark/golden-cases/catalog.v0.json \
+  --goal-id <GOAL_ID> \
+  --budget-tier short \
+  --max-cases 6 \
+  --format json
+```
+
+Each curated case declares its `benchmark_id`, `case_id`, `domain_axis`,
+`selection_role` (`uplift_discriminator`, `regression_sentinel`,
+`capability_probe`, or `fast_gate`), `budget_tiers` (`smoke`, `short`, `medium`,
+`long_horizon`), `harness_signal_axes`, `primary_metric`, `rationale`, and
+public-safe `historical_basis` with explicit `limitations`. Non-smoke selections
+with `max_cases >= 2` anchor both a `regression_sentinel` and an
+`uplift_discriminator` or `capability_probe` task (never letting `fast_gate`
+displace the second balanced role) unless `--allow-unbalanced-diagnostic` is
+explicitly passed; `claim_scope_recommendation` is `matched_study` only when the
+final selected wave is non-`smoke` and includes both role classes, otherwise
+`diagnostic_only`. In `golden-cases-curate`, catalog cases with only `planned`,
+`running`, or non-completed terminal rows remain in `untested_catalog_cases`
+with their board status counts until a `completed` or `score_countable` result
+exists. None of these read-only commands grant runner, launch, or score
+authority.
 
 ## Related commands
 

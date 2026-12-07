@@ -229,7 +229,7 @@ def test_a_foreign_host_holder_is_unknown(monkeypatch, tmp_path):
     plan = {"turn_envelope": {"agent_id": "peer"}}
     with turn_lane_singleflight(runtime_root=runtime_root, goal_id=GOAL, plan=plan):
         pass
-    _rewrite_holder(_lane(runtime_root), host="another-machine")
+    _rewrite_holder(_lane(runtime_root), host="another-machine", machine_id="foreign-machine-id")
     packet, _ = build_projection(monkeypatch, age=0, binding=True, runtime_root=runtime_root)
     row = packet["agents"][0]
     assert row["state"] == "unknown"

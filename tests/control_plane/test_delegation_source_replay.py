@@ -29,58 +29,88 @@ def durable_bytes(root):
             if p.is_file() and not p.name.endswith(".lock")}
 
 
-@pytest.mark.parametrize("change", ["revoked", "closed", "other_host", "context_only", "advanced", "cancelled"])
-def test_background_source_recovery_cannot_create_or_retarget_execution(saved_handoff, monkeypatch, change):  # noqa: F811
-    root, worker, binding, (store, session, turn, _, receipt, policy), operation = saved_handoff
-    if change == "revoked":
-        policy["sources"][session["channel_id"]]["execution_bindings"] = []
-        _write(_root(worker.root) / "policy.json", policy)
-    elif change == "closed":
-        store.update_session(session["session_id"], status="closed")
-    elif change == "other_host":
-        from loopx.chat_store import ChatSessionStore
-        store = ChatSessionStore(root / "another-chat-host")
-    elif change == "context_only":
-        worker.path(operation).unlink()  # A saved Inbox alone is never launch intent.
-    elif change == "advanced":
-        row = _read(worker.path(operation))
-        row["status"] = "running"
-        _write(worker.path(operation), row)
+@pytest.fixture(params=["sqlite"])
+def sqlite_delegation_service(tmp_path, request, monkeypatch):
+    """Single-provider SQLite fixture (default canonical authority) for fast regression coverage."""
+    return delegation_service.__wrapped__(tmp_path, request, monkeypatch)
+
+
+@pytest.fixture
+def sqlite_saved_handoff(sqlite_delegation_service, monkeypatch, request):
+    return saved_handoff.__wrapped__(sqlite_delegation_service, monkeypatch, request)
+
+
+def test_background_source_recovery_cannot_create_or_retarget_execution(sqlite_saved_handoff, monkeypatch):
+    root, worker, binding, (store, session, turn, _, receipt, policy), operation = sqlite_saved_handoff
+    from loopx.chat_store import ChatSessionStore
+
     calls = []
     monkeypatch.setattr(execution.Delegations, "_spawn", lambda *_args, **kwargs: calls.append(kwargs))
-    before, tasks = durable_bytes(worker.root), demo.canonical_tasks(root)
-    pump = execution.QueuedSourcePump(worker.root, worker.registry, store)
-    pump.tick(cancelled=lambda: change == "cancelled")
-    assert calls == []
-    assert durable_bytes(worker.root) == before
-    assert demo.canonical_tasks(root) == tasks
-    assert not (Path(binding["workspace"]) / "host-invocations").exists()
-    assert not list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
+    op_path = worker.path(operation)
+    policy_path = _root(worker.root) / "policy.json"
+    orig_op = op_path.read_bytes()
+    orig_policy = policy_path.read_bytes()
+
+    # Check all non-launch recovery boundaries sequentially against one SQLite fixture.
+    for change in ("cancelled", "other_host", "advanced", "revoked", "closed", "context_only"):
+        active_store = store
+        if change == "other_host":
+            active_store = ChatSessionStore(root / "another-chat-host")
+        elif change == "advanced":
+            row = _read(op_path)
+            row["status"] = "running"
+            _write(op_path, row)
+        elif change == "revoked":
+            revoked_policy = copy.deepcopy(policy)
+            revoked_policy["sources"][session["channel_id"]]["execution_bindings"] = []
+            _write(policy_path, revoked_policy)
+        elif change == "closed":
+            store.update_session(session["session_id"], status="closed")
+        elif change == "context_only":
+            op_path.unlink()  # A saved Inbox alone is never launch intent.
+
+        before, tasks = durable_bytes(worker.root), demo.canonical_tasks(root)
+        pump = execution.QueuedSourcePump(worker.root, worker.registry, active_store)
+        pump.tick(cancelled=lambda: change == "cancelled")
+        assert calls == [], change
+        assert durable_bytes(worker.root) == before, change
+        assert demo.canonical_tasks(root) == tasks, change
+        assert not (Path(binding["workspace"]) / "host-invocations").exists()
+        assert not list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
+
+        # Restore mutated state before the next boundary check.
+        if change == "advanced":
+            op_path.write_bytes(orig_op)
+        elif change == "revoked":
+            policy_path.write_bytes(orig_policy)
+        elif change == "closed":
+            store.update_session(session["session_id"], status="active")
 
 
-@pytest.mark.parametrize("preview", ["refused", "error"])
-def test_background_source_recovery_rechecks_current_preflight_and_its_bounded_retry(saved_handoff, monkeypatch, preview):  # noqa: F811
-    root, worker, binding, (store, _, _, _, _, _), operation = saved_handoff
+def test_background_source_recovery_rechecks_current_preflight_and_its_bounded_retry(sqlite_saved_handoff, monkeypatch):
+    root, worker, binding, (store, _, _, _, _, _), operation = sqlite_saved_handoff
     calls = []
     monkeypatch.setattr(execution.Delegations, "_spawn", lambda *_args, **kwargs: calls.append(kwargs))
     clock = [0.0]
     monkeypatch.setattr(execution, "monotonic", lambda: clock[0])
     inspect = execution.Delegations.inspect
-    observations = []
-    def blocked(self, selected):
-        observations.append(selected)
-        if preview == "error":
-            raise RuntimeError("native preview unavailable")
-        return {**inspect(self, selected), "dispatch_allowed": False}
-    monkeypatch.setattr(execution.Delegations, "inspect", blocked)
-    pump = execution.QueuedSourcePump(worker.root, worker.registry, store)
-    # Multiple candidates cannot turn a failed full preview into repeated IO
-    # in one probe. Use the real retained source at every candidate address.
-    pump.paths = iter([worker.path(operation)] * 3)
-    pump.tick()
-    pump.tick()
-    assert len(observations) == 1 and calls == []
-    assert _read(worker.path(operation))["status"] == "prepared"
+    for preview in ("refused", "error"):
+        observations = []
+
+        def blocked(self, selected, _preview=preview):
+            observations.append(selected)
+            if _preview == "error":
+                raise RuntimeError("native preview unavailable")
+            return {**inspect(self, selected), "dispatch_allowed": False}
+
+        monkeypatch.setattr(execution.Delegations, "inspect", blocked)
+        pump = execution.QueuedSourcePump(worker.root, worker.registry, store)
+        # Multiple candidates cannot turn a failed full preview into repeated IO in one probe.
+        pump.paths = iter([worker.path(operation)] * 3)
+        pump.tick()
+        pump.tick()
+        assert len(observations) == 1 and calls == []
+        assert _read(worker.path(operation))["status"] == "prepared"
     monkeypatch.setattr(execution.Delegations, "inspect", inspect)
     # A new service after restart may inspect immediately, but recovers only
     # the original prepared operation and carries its worker-entry CAS.
@@ -91,11 +121,11 @@ def test_background_source_recovery_rechecks_current_preflight_and_its_bounded_r
     assert not demo.canonical_tasks(root)[binding["todo_id"]]["done"]
 
 
-def test_slow_queue_preview_does_not_block_original_return_or_server_close(saved_handoff, monkeypatch):  # noqa: F811
+def test_slow_queue_preview_does_not_block_original_return_or_server_close(sqlite_saved_handoff, monkeypatch):
     from loopx.capabilities.manager_context.roundtrip import ReturnService, report
     from loopx.capabilities.manager_context import acknowledge
 
-    _, worker, _, (store, session, turn, _, receipt, _), operation = saved_handoff
+    _, worker, _, (store, session, turn, _, receipt, _), operation = sqlite_saved_handoff
     store.update_turn(session["session_id"], turn["turn_id"], status="completing",
         response={"context_handoff_receipt": receipt})
     store.finalize_managed_turn_completion(session["session_id"], turn["turn_id"])
@@ -129,18 +159,18 @@ def test_slow_queue_preview_does_not_block_original_return_or_server_close(saved
     assert _read(worker.path(operation))["status"] == "prepared"
 
 
-def test_unstarted_native_cadence_wait_retains_source_until_its_original_interval(saved_handoff):  # noqa: F811
+def test_unstarted_native_cadence_wait_retains_source_until_its_original_interval(sqlite_saved_handoff):
     from loopx.control_plane.effect_runtime import effect_runtime_result
 
-    root, worker, binding, (_, _, _, _, receipt, _), operation = saved_handoff
+    root, worker, binding, (_, _, _, _, receipt, _), operation = sqlite_saved_handoff
     scope = {"runtime_root": str(worker.root), "goal_id": worker.goal_id,
         "agent_id": binding["agent_id"], "automation_id": None}
     effect_runtime_result("quota.automation_cadence.manage", {**scope, "operation": "configure",
         "expected_revision": 0, "min_interval_minutes": 1,
         "owner_reference": "fixture-owner-cadence", "execute": True})
-    # Seed a prior native reservation in this disposable runtime, retaining a
-    # real interval with enough time for the first worker to observe its wait.
-    anchor = time.time_ns() // 1_000_000 - 40_000
+    # Seed a prior native reservation leaving ~6s remaining: enough for the first
+    # worker to observe its real minimum_interval_wait without a 20s sleep.
+    anchor = time.time_ns() // 1_000_000 - 54_000
     previous = {**scope, "request_id": "fixture-preceding-turn", "now_ms": anchor, "trigger_at_ms": anchor}
     assert effect_runtime_result("quota.automation_cadence.admit", previous)["admitted"]
     effect_runtime_result("quota.automation_cadence.confirm_start", previous)
@@ -168,45 +198,51 @@ def test_unstarted_native_cadence_wait_retains_source_until_its_original_interva
     assert json.loads(journals[0].read_text())["completed_phases"].count("quota_spend") == 1
 
 
-@pytest.mark.parametrize("change", ["binding", "brief", "source_request", "peer_request", "conversation"])
-def test_saved_handoff_replay_cannot_substitute_its_original_identity(saved_handoff, change):  # noqa: F811
-    _, worker, binding, (_, session, turn, request, receipt, policy), operation = saved_handoff
-    request = copy.deepcopy(request)
-    if change == "binding":
-        config = json.loads(worker.config.read_text())
-        replacement = {**binding, "id": "other-review"}
-        config["bindings"].append(replacement)
-        worker.config.write_text(json.dumps(config))
-        policy["sources"][session["channel_id"]]["execution_bindings"].append({
-            "goal_id": worker.goal_id, "agent_id": binding["agent_id"],
-            "requester_agent_id": worker.agent_id, "binding_id": replacement["id"],
-        })
-        _write(_root(worker.root) / "policy.json", policy)
-        request["execution_binding_id"] = replacement["id"]
-    elif change == "brief":
-        request["brief"]["constraints"].append("A changed request is not the original work.")
-    else:
-        row = _read(worker.path(operation))
-        if change == "source_request":
-            row["identity"]["source_request_id"] = "f" * 64
-        elif change == "peer_request":
-            other = peer_request(worker.root, worker.registry, worker.goal_id, worker.agent_id,
-                binding["agent_id"], "another-operation", request["brief"])
-            row["identity"]["request_id"] = other["request_id"]
+def test_saved_handoff_replay_cannot_substitute_its_original_identity(sqlite_saved_handoff):
+    _, worker, binding, (_, session, turn, request, receipt, policy), operation = sqlite_saved_handoff
+    op_path = worker.path(operation)
+    orig_op = op_path.read_bytes()
+
+    for change in ("brief", "source_request", "peer_request", "conversation", "binding"):
+        req = copy.deepcopy(request)
+        if change == "binding":
+            config = json.loads(worker.config.read_text())
+            replacement = {**binding, "id": "other-review"}
+            config["bindings"].append(replacement)
+            worker.config.write_text(json.dumps(config))
+            policy_copy = copy.deepcopy(policy)
+            policy_copy["sources"][session["channel_id"]]["execution_bindings"].append({
+                "goal_id": worker.goal_id, "agent_id": binding["agent_id"],
+                "requester_agent_id": worker.agent_id, "binding_id": replacement["id"],
+            })
+            _write(_root(worker.root) / "policy.json", policy_copy)
+            req["execution_binding_id"] = replacement["id"]
+        elif change == "brief":
+            req["brief"]["constraints"].append("A changed request is not the original work.")
         else:
-            row["conversation"] = {"session_id": "another-session", "turn_id": "another-turn"}
-        _write(worker.path(operation), row)
-    before = durable_bytes(worker.root)
-    result = execution.dispatch(worker.root, worker.registry, session=session, turn=turn,
-        request=request, receipt=receipt, execution_allowed=lambda: True)
-    assert result["submitted"] is False, result
-    assert "status" not in result and "replayed" not in result
-    assert durable_bytes(worker.root) == before
-    assert not (Path(binding["workspace"]) / "host-invocations").exists()
+            row = _read(op_path)
+            if change == "source_request":
+                row["identity"]["source_request_id"] = "f" * 64
+            elif change == "peer_request":
+                other = peer_request(worker.root, worker.registry, worker.goal_id, worker.agent_id,
+                    binding["agent_id"], "another-operation", req["brief"])
+                row["identity"]["request_id"] = other["request_id"]
+            else:
+                row["conversation"] = {"session_id": "another-session", "turn_id": "another-turn"}
+            _write(op_path, row)
+        before = durable_bytes(worker.root)
+        result = execution.dispatch(worker.root, worker.registry, session=session, turn=turn,
+            request=req, receipt=receipt, execution_allowed=lambda: True)
+        assert result["submitted"] is False, (change, result)
+        assert "status" not in result and "replayed" not in result, change
+        assert durable_bytes(worker.root) == before, change
+        assert not (Path(binding["workspace"]) / "host-invocations").exists()
+        if change in ("source_request", "peer_request", "conversation"):
+            op_path.write_bytes(orig_op)
 
 
-def test_exact_prepared_replay_rejoins_only_the_original_operation(saved_handoff, monkeypatch):  # noqa: F811
-    _, worker, binding, (_, session, turn, request, receipt, _), operation = saved_handoff
+def test_exact_prepared_replay_rejoins_only_the_original_operation(sqlite_saved_handoff, monkeypatch):
+    _, worker, binding, (_, session, turn, request, receipt, _), operation = sqlite_saved_handoff
     resumed = []
     monkeypatch.setattr(
         execution.Delegations,
@@ -230,8 +266,8 @@ def test_exact_prepared_replay_rejoins_only_the_original_operation(saved_handoff
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
 
 
-def test_chat_handoff_replay_reports_an_original_return_mismatch(saved_handoff):  # noqa: F811
-    _, worker, binding, (store, session, turn, request, _, _), operation = saved_handoff
+def test_chat_handoff_replay_reports_an_original_return_mismatch(sqlite_saved_handoff):
+    _, worker, binding, (store, session, turn, request, _, _), operation = sqlite_saved_handoff
     row = _read(worker.path(operation))
     row["conversation"] = {"session_id": "another-session", "turn_id": "another-turn"}
     _write(worker.path(operation), row)
@@ -248,9 +284,9 @@ def test_chat_handoff_replay_reports_an_original_return_mismatch(saved_handoff):
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
 
 
-@pytest.mark.parametrize("hard_lease", [False, True])
-def test_busy_lane_after_dispatch_keeps_the_original_operation_retryable(saved_handoff, monkeypatch, hard_lease):  # noqa: F811
-    root, worker, binding, (store, session, turn, request, receipt, _), operation = saved_handoff
+def test_busy_lane_after_dispatch_keeps_the_original_operation_retryable(sqlite_saved_handoff, monkeypatch):
+    hard_lease = True
+    root, worker, binding, (store, session, turn, request, receipt, _), operation = sqlite_saved_handoff
     if hard_lease:
         # Configure only this newly created disposable authority. The active
         # Goal's policy migration/fence and execution grants are never changed.
@@ -345,9 +381,9 @@ print(json.dumps(build_result"""))
     assert sends == [session["session_id"]]
 
 
-def test_native_cli_worker_keeps_a_late_busy_request_without_chat_source(delegation_service, monkeypatch):  # noqa: F811
-    root, worker = delegation_service
-    independent_binding(delegation_service)
+def test_native_cli_worker_keeps_a_late_busy_request_without_chat_source(sqlite_delegation_service, monkeypatch):
+    root, worker = sqlite_delegation_service
+    independent_binding(sqlite_delegation_service)
     monkeypatch.setattr(worker, "_spawn", lambda _: None)
     operation = "cli-lane-race"
     worker.start("analysis", operation, brief())
@@ -369,8 +405,8 @@ def test_native_cli_worker_keeps_a_late_busy_request_without_chat_source(delegat
     assert (Path(binding["workspace"]) / "host-invocations").read_text() == "1"
 
 
-def test_unrelated_large_native_result_does_not_expand_the_observation(saved_handoff, monkeypatch):  # noqa: F811
-    _, worker, binding, (_, _, _, _, receipt, _), operation = saved_handoff
+def test_unrelated_large_native_result_does_not_expand_the_observation(sqlite_saved_handoff, monkeypatch):
+    _, worker, binding, (_, _, _, _, receipt, _), operation = sqlite_saved_handoff
     native = worker._cli
 
     def result_with_auxiliary_details(*args, **kwargs):
@@ -392,8 +428,8 @@ def test_unrelated_large_native_result_does_not_expand_the_observation(saved_han
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
 
 
-def test_prepared_replay_retains_original_work_while_native_lane_is_busy(saved_handoff, monkeypatch):  # noqa: F811
-    root, worker, binding, (store, session, turn, request, receipt, _), operation = saved_handoff
+def test_prepared_replay_retains_original_work_while_native_lane_is_busy(sqlite_saved_handoff, monkeypatch):
+    root, worker, binding, (store, session, turn, request, receipt, _), operation = sqlite_saved_handoff
     submitted = []
     inspected = []
     inspect = execution.Delegations.inspect

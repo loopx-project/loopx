@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from ..quota.spend_sources import (
     VISIBLE_GOAL_SLOT_SPEND_SOURCE,
 )
 from ..scheduler.execution_context import (
+    HostSurface,
     SchedulerRuntimeProfile,
     render_scheduler_execution_args,
 )
@@ -94,6 +96,8 @@ def _select_task_body_renderer(
     thin: bool,
     brief: bool,
     compact: bool,
+    resumed_codex_session: bool,
+    turn_instance_id: str | None,
 ) -> Any:
     if traex_visible_goal:
         return render_traex_visible_goal_task_body
@@ -102,6 +106,8 @@ def _select_task_body_renderer(
     if native_goal_host:
         return render_visible_goal_task_body
     if thin:
+        if resumed_codex_session and turn_instance_id:
+            return partial(render_thin_heartbeat_task_body, resumed_codex_session=True)
         return render_thin_heartbeat_task_body
     if brief:
         return render_brief_heartbeat_task_body
@@ -165,6 +171,7 @@ def _heartbeat_prompt_commands(
     registry_path: str | Path | None,
     normalized_agent_id: str | None,
     normalized_available_capabilities: tuple[str, ...],
+    effective_available_capabilities: tuple[str, ...],
     task_body_available_capabilities: tuple[str, ...],
     runtime_profile: str | None,
     scheduler_execution_context: Any,
@@ -179,9 +186,7 @@ def _heartbeat_prompt_commands(
     codex_context_dir: str | None,
     codex_context_root: str | None,
     context_delivery: str | None,
-    turn_envelope: bool,
     delta_delivery: str | None = None,
-    complete_turn: bool = False,
 ) -> dict[str, str | None]:
     quota_guard_command = render_quota_guard_command(
         goal_id,
@@ -253,7 +258,7 @@ def _heartbeat_prompt_commands(
         f"heartbeat-prequota -g {shlex.quote(goal_id)} "
         f"-a {shlex.quote(normalized_agent_id)}"
         if normalized_agent_id
-        and "external_evidence_poll" in normalized_available_capabilities
+        and "external_evidence_poll" in effective_available_capabilities
         else None
     )
     commands = {
@@ -297,13 +302,8 @@ def _heartbeat_prompt_commands(
     if delta_delivery == "off" or (context_delivery == "off" and delta_delivery == "auto"):
         capture_arg += " --delta-delivery " + shlex.quote(delta_delivery)
     if capture_arg:
-        display_arg = " --turn-envelope" if turn_envelope else ""
-        for key in ("quota_guard_command", "task_body_quota_guard_command"):
-            commands[key] = str(commands[key]) + display_arg + capture_arg
-        commands["thin_prompt_command"] = str(commands["thin_prompt_command"]) + display_arg + capture_arg
-    if complete_turn:
         for key in ("quota_guard_command", "task_body_quota_guard_command", "thin_prompt_command"):
-            commands[key] = str(commands[key]) + " --complete-turn"
+            commands[key] = str(commands[key]) + capture_arg
     return commands
 
 
@@ -327,6 +327,34 @@ def _heartbeat_context_capture_activation(*, context_delivery: str | None, delta
     return activation, effective, codex_context_dir, codex_context_root
 
 
+def _finalize_heartbeat_task_body(
+    task_body: str,
+    *,
+    turn_instance_id: str | None,
+    fine_grained: bool,
+    native_goal_host: bool,
+    ark_managed_agent_goal: bool,
+    traex_visible_goal: bool,
+) -> str:
+    """Bind settlement and check the complete body against the host limit."""
+    task_body = bind_exact_turn_settlement_task_body(task_body, turn_instance_id=turn_instance_id)
+    if fine_grained:
+        task_body = f"{task_body}\n\n{FINE_GRAINED_TURN_RULE}"
+    if native_goal_host and len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
+        host_limit = (
+            "Ark Managed Agent goal prompt"
+            if ark_managed_agent_goal
+            else "visible TraeX /goal task body"
+            if traex_visible_goal
+            else "visible Codex /goal task body"
+        )
+        raise ValueError(
+            f"generated {host_limit} exceeds the 4000-character host budget; "
+            "shorten agent scopes or project-specific prompt rules"
+        )
+    return task_body
+
+
 def build_heartbeat_prompt(
     *,
     goal_id: str,
@@ -347,20 +375,20 @@ def build_heartbeat_prompt(
     agent_profile: dict[str, Any] | None = None,
     registered_agents: list[str] | tuple[str, ...] | None = None,
     available_capabilities: list[str] | tuple[str, ...] | None = None,
+    effective_available_capabilities: list[str] | tuple[str, ...] | None = None,
     runtime_profile: str | None = None,
     scheduler_execution_context: dict[str, Any] | None = None,
     visible_goal_host: str | None = None,
     turn_granularity: str | None = None,
     turn_instance_id: str | None = None,
     reward_memory_enabled: bool = True,
+    resumed_codex_session: bool = False,
     decision_output_root: str | Path | None = None,
     decision_handoff_socket: str | None = None,
     codex_context_dir: str | None = None,
     codex_context_root: str | None = None,
     context_delivery: str | None = None,
     delta_delivery: str | None = None,
-    turn_envelope: bool = False,
-    complete_turn: bool = False,
 ) -> dict[str, Any]:
     if not (full or compact or brief or thin):
         thin = True
@@ -432,8 +460,7 @@ def build_heartbeat_prompt(
         codex_context_dir=codex_context_dir,
         codex_context_root=codex_context_root,
         context_delivery=effective_context_delivery,
-        turn_envelope=turn_envelope,
-        complete_turn=complete_turn,
+        captured_file=bool(activation.get("captured_file_host")),
     )
     explicit_agent_scopes = normalize_agent_scopes(agent_scopes)
     if explicit_agent_scopes:
@@ -478,6 +505,11 @@ def build_heartbeat_prompt(
     normalized_available_capabilities = normalize_required_capabilities(
         available_capabilities
     )
+    resolved_effective_capabilities = (
+        normalize_required_capabilities(effective_available_capabilities)
+        if effective_available_capabilities is not None
+        else normalized_available_capabilities
+    )
     initial_runtime_capability_projection = (
         build_visible_goal_initial_runtime_capability_projection(
             normalized_available_capabilities
@@ -510,8 +542,9 @@ def build_heartbeat_prompt(
         runtime_root=runtime_root,
         registry_path=registry_path,
         normalized_agent_id=normalized_agent_id,
-        normalized_available_capabilities=normalized_available_capabilities,
-        task_body_available_capabilities=task_body_available_capabilities,
+        normalized_available_capabilities=tuple(normalized_available_capabilities),
+        effective_available_capabilities=tuple(resolved_effective_capabilities),
+        task_body_available_capabilities=tuple(task_body_available_capabilities),
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
         native_goal_host=native_goal_host,
@@ -526,8 +559,6 @@ def build_heartbeat_prompt(
         codex_context_root=codex_context_root,
         context_delivery=context_delivery,
         delta_delivery=delta_delivery,
-        turn_envelope=turn_envelope,
-        complete_turn=complete_turn,
     )
     cli_preflight = render_cli_preflight(cli_bin=cli_bin)
     task_body_renderer = _select_task_body_renderer(
@@ -537,12 +568,22 @@ def build_heartbeat_prompt(
         thin=thin,
         brief=brief,
         compact=compact,
+        resumed_codex_session=resumed_codex_session,
+        turn_instance_id=normalized_turn_instance_id,
     )
     reward_memory_rule_kwargs = _reward_memory_rule_kwargs(
         full=full,
         reward_memory_enabled=reward_memory_enabled,
         native_goal_host=native_goal_host,
         ark_managed_agent_goal=ark_managed_agent_goal,
+    )
+    is_antigravity_app = (
+        runtime_profile == SchedulerRuntimeProfile.ANTIGRAVITY_APP.value
+        or (
+            isinstance(scheduler_execution_context, dict)
+            and scheduler_execution_context.get("host_surface")
+            == HostSurface.ANTIGRAVITY_APP.value
+        )
     )
     task_body = task_body_renderer(
         goal_id=goal_id,
@@ -563,29 +604,22 @@ def build_heartbeat_prompt(
         compact_prompt_command=str(commands["compact_prompt_command"]),
         brief_prompt_command=str(commands["brief_prompt_command"]),
         thin_prompt_command=str(commands["thin_prompt_command"]),
-        **({"captured_envelope": True} if turn_envelope else {}),
         **({"captured_context": True} if native_goal_host and effective_context_delivery == "on" else {}),
+        **(
+            {"antigravity_app": True}
+            if is_antigravity_app and not (traex_visible_goal or ark_managed_agent_goal or native_goal_host)
+            else {}
+        ),
         **reward_memory_rule_kwargs,
     )
-    task_body = bind_exact_turn_settlement_task_body(
+    task_body = _finalize_heartbeat_task_body(
         task_body,
         turn_instance_id=normalized_turn_instance_id,
-        captured_envelope=turn_envelope,
+        fine_grained=fine_grained,
+        native_goal_host=native_goal_host,
+        ark_managed_agent_goal=ark_managed_agent_goal,
+        traex_visible_goal=traex_visible_goal,
     )
-    if fine_grained:
-        task_body = f"{task_body}\n\n{FINE_GRAINED_TURN_RULE}"
-    if native_goal_host and len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
-        host_limit = (
-            "Ark Managed Agent goal prompt"
-            if ark_managed_agent_goal
-            else "visible TraeX /goal task body"
-            if traex_visible_goal
-            else "visible Codex /goal task body"
-        )
-        raise ValueError(
-            f"generated {host_limit} exceeds the 4000-character host budget; "
-            "shorten agent scopes or project-specific prompt rules"
-        )
     payload = {
         "ok": True,
         "goal_id": goal_id,
@@ -651,7 +685,6 @@ def build_heartbeat_prompt(
             brief=brief,
             thin=thin,
             native_goal_host=native_goal_host,
-            captured_envelope=turn_envelope,
         ),
         "task_body": task_body,
     }
@@ -694,13 +727,20 @@ def _prune_prompt_metadata(
             if not payload.get(key):
                 payload.pop(key, None)
     elif brief:
-        # The brief task body already embeds its compact-detail command. Keep
-        # only the selected brief command as top-level regeneration metadata;
-        # repeating the other mode commands can exceed the registered output
-        # budget when the CLI/runtime paths are long.
+        # The brief task body already embeds its compact-detail command and
+        # rule/profile prose. Keep regeneration metadata and markdown-rendered
+        # diagnostic fields while omitting duplicate non-command copies.
         payload.pop("expanded_prompt_command", None)
         payload.pop("compact_prompt_command", None)
         payload.pop("thin_prompt_command", None)
+        for key in (
+            "material_queue_rule",
+            "permission_rule",
+            "agent_profile",
+            "registered_agents",
+            "reward_memory_enabled",
+        ):
+            payload.pop(key, None)
         if payload.get("pr_review_pre_quota_command") is None:
             payload.pop("pr_review_pre_quota_command", None)
     return payload

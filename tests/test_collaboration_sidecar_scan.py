@@ -8,10 +8,11 @@ import pytest
 
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.control_plane.collaboration.peers import request, returns
+from scripts.convert_peer_mailbox import convert
 
 
-def test_sidecars(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp("x")
+def test_sidecars(case_mktemp):
+    tmp_path = case_mktemp("x")
     registry = tmp_path / "registry.json"
     registry.write_text(
         json.dumps(
@@ -40,9 +41,11 @@ def test_sidecars(tmp_path_factory):
         tmp_path, registry, "delivery", "sender", "receiver", "review-1", brief
     )
     store = tmp_path / ".local" / "manager-context"
+    # Use a real File snapshot for the legacy operation and its sidecar.
+    assert convert(store.rename(store.with_name("sqlite-snapshot")), store, "file") == (1, 0)
     entry = next((store / "entries").glob(f"*/{receipt['request_id']}.json"))
     operation_id = json.loads(entry.read_text(encoding="utf-8"))["source_id"][5:]
-    operation = next((store / "peer-operations").glob(f"*/{operation_id}.json"))
+    operation, = (store / "peer-operations").glob(f"*/{operation_id}.json")
 
     for record in (entry, operation):
         sidecar = record.with_name(f"{record.stem}.lock.lock.holder.json")

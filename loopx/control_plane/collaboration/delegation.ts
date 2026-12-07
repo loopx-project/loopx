@@ -4,6 +4,7 @@ import {executionRequestSubject, type JsonObject} from "../effect_program.ts";
 import {requireInteger, requireJsonObject, requireStringArray} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {acceptanceCriterionFailure} from "../goals/acceptance_contract.ts";
 import {canonicalTaskValidationPlan} from "../goals/task_validation_plan.ts";
 import {normalizeTodoCompletionValidationDeclaration} from "../todos/completion_validation_declaration.ts";
 import {readTurnSelectionRejection, turnSelectionRejectionState} from "../turn_driver/selection_rejection.ts";
@@ -80,7 +81,13 @@ function currentOracleChecks(basis: JsonObject, effects: JsonObject[]): JsonObje
   return {oracle_checks: checks};
 }
 
-/** Fresh host check observation, not an independent-verifier or persisted receipt.
+export function delegationValidationFailure(params: JsonObject): JsonObject | null {
+  const failure = acceptanceCriterionFailure(params.receipts);
+  return failure === null ? null : {...failure,
+    next_action: "Inspect the configured validator, then recheck the original delegation."};
+}
+
+/** Fresh host check observation.
  * Host IO brackets the actual checks; only stable declared output versions return. */
 export function delegationCheckedArtifacts(params: JsonObject): JsonObject {
   const binding = requireJsonObject(params.binding, "delegation binding");
@@ -151,7 +158,7 @@ export function selectDelegationBinding(params: JsonObject): JsonObject {
   return binding.todo_id === undefined ? {...binding, todo_id: null} : binding;
 }
 
-/** An operation locator is not proof that a new selection owns its result.
+/**
  * Recover only the original source, peer work, binding and return conversation.
  * The host observes these records through the existing exact-Goal Inbox owner.
  */
@@ -236,6 +243,7 @@ export function delegationRequestDecision(params: JsonObject): JsonObject {
   cli.spend_policy = "spend once after independent request validation and durable writeback";
   const contract = requireJsonObject(packet.interaction_contract, "interaction contract");
   const agent = requireJsonObject(contract.agent_channel, "agent channel");
+  for (const key of ["selection_required", "action_portfolio_ref", "suggested_action_count"]) delete agent[key];
   const work = requireJsonObject(agent.work_context, "work context");
   if (Array.isArray(work.sources)) work.sources = work.sources.filter(raw =>
     requireJsonObject(raw, "work source").source !== "selected_todo");

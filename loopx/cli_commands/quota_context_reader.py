@@ -8,7 +8,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from ..command_invocation import current_loopx_cli_argv, same_context_reader_route
+from ..command_invocation import current_loopx_cli_argv, same_context_reader_route, validate_context_reader_route
 from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..control_plane.quota.error_codes import QuotaDecisionTransportError
@@ -17,6 +17,7 @@ from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_PAGE_GUIDANCE,
     CONTEXT_CAPTURE_READ_GUIDANCE,
     ContextSelectionDigestChanged,
+    private_capture_uid,
     context_capture_read_command,
     context_selection_binding,
     context_selection_view as _context_selection_view,
@@ -34,22 +35,34 @@ from ..control_plane.turn_driver.native_context_profile import (
 
 
 def _capture_selection_transport_template(payload: dict[str, Any], args: argparse.Namespace, *,
-                                          capture_root: Path) -> str | None:
+                                          capture_root: Path,
+                                          selection_output_limit_allowed: bool | None = None) -> str | None:
     """Derive display argv without editing the captured decision."""
     interaction = payload.get("interaction_contract")
-    cli = interaction.get("cli_channel") if isinstance(interaction, dict) else None
-    selection = cli.get("selection_command") if isinstance(cli, dict) else None
+    if not isinstance(interaction, dict):
+        return None
+    cli = interaction.get("cli_channel")
+    if not isinstance(cli, dict):
+        return None
+    selection = cli.get("selection_command")
     if not isinstance(selection, dict):
         return None
     presentation = {**payload, "interaction_contract": {**interaction,
         "cli_channel": {**cli, "selection_command": dict(selection)}}}
-    bind_capture_selection_transport(presentation, args, capture_root=capture_root)
-    return presentation["interaction_contract"]["cli_channel"]["selection_command"].get("command_args_template")
+    bind_capture_selection_transport(
+        presentation,
+        args,
+        capture_root=capture_root,
+        selection_output_limit_allowed=selection_output_limit_allowed,
+    )
+    rendered = presentation["interaction_contract"]["cli_channel"]["selection_command"].get("command_args_template")
+    return rendered if isinstance(rendered, str) else None
 
 
 def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Namespace, *,
                                      capture_root: Path | None = None,
-                                     capture_directory: Path | None = None) -> None:
+                                     capture_directory: Path | None = None,
+                                     selection_output_limit_allowed: bool | None = None) -> None:
     """Retain caller display/capture options in the existing selection command.
 
     Only transport argv is composed here; the typed quota owner still selects the
@@ -70,12 +83,15 @@ def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Nam
     template = selection.get("command_args_template")
     if not isinstance(template, str):
         return
-    words = shlex.split(template)
+    # A saved capture can still carry the old boolean selectors. Rebind only
+    # the presented command to the current CLI; the original bytes stay intact.
+    words = [word for word in shlex.split(template) if word not in {"--turn-envelope", "--complete-turn"}]
     options: dict[str, str] = {}
     # A saved guard already carries its capture root. Preserve it unless this
     # caller explicitly selects another; otherwise use the validated cache.
     if root is not None or "--decision-output-root" not in words:
         selected_root = root if root is not None else capture_root
+        assert selected_root is not None
         options["--decision-output-root"] = str(Path(selected_root).expanduser().absolute())
     if getattr(args, "decision_handoff_socket", None):
         options["--decision-handoff-socket"] = args.decision_handoff_socket
@@ -88,9 +104,16 @@ def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Nam
         options["--codex-context-dir"] = args.codex_context_dir
     if getattr(args, "codex_context_root", None):
         options["--codex-context-root"] = args.codex_context_root
-    if getattr(args, "max_page_output_bytes", None) is not None:
+    if selection_output_limit_allowed is None:
+        selection_output_limit_allowed = not (
+            getattr(args, "context_delivery", None) == "off"
+            and getattr(args, "delta_delivery", None) != "auto"
+        )
+    if selection_output_limit_allowed and getattr(args, "max_page_output_bytes", None) is not None:
         options["--max-page-output-bytes"] = str(args.max_page_output_bytes)
     replaced = set(options)
+    if not selection_output_limit_allowed:
+        replaced.add("--max-page-output-bytes")
     if replaced & {"--codex-context-dir", "--codex-context-root"}:
         replaced.update(("--codex-context-dir", "--codex-context-root"))
     for option in replaced:
@@ -99,10 +122,6 @@ def bind_capture_selection_transport(payload: dict[str, Any], args: argparse.Nam
             del words[index:index + 2]
     for option, value in options.items():
         words.extend((option, value))
-    if getattr(args, "turn_envelope", False) and "--turn-envelope" not in words:
-        words.append("--turn-envelope")
-    if getattr(args, "complete_turn", False) and "--complete-turn" not in words:
-        words.append("--complete-turn")
     selection["command_args_template"] = shlex.join(words)
 
 
@@ -260,27 +279,72 @@ def _validate_context_page_window(offset: int, size: int, output_limit: int | No
 
 
 def _validate_pinned_selection(selection: dict[str, Any]) -> None:
-    if (set(selection) - {"present_goal_narrative"} != {"select", "initial_read", "list_fields", "list_depth", "sha256"}
+    if (set(selection) - {"present_goal_narrative", "opening_context_instruction"}
+            != {"select", "initial_read", "list_fields", "list_depth", "sha256"}
             or type(selection["initial_read"]) is not bool or type(selection["list_fields"]) is not bool
             or ("present_goal_narrative" in selection and (
                 selection["present_goal_narrative"] is not True
                 or selection["list_fields"] or selection["initial_read"]))
+            or ("opening_context_instruction" in selection and (
+                not isinstance(selection["opening_context_instruction"], str)
+                or not selection["opening_context_instruction"]
+                or selection["list_fields"] or selection["initial_read"]
+                or "/context_details/instruction" not in (selection.get("select") or ())))
             or not isinstance(selection["sha256"], str)
             or BARE_SHA256_PATTERN.fullmatch(selection["sha256"]) is None):
         raise ValueError("reader selection reference is incomplete or unsupported")
 
 
+def _selection_refusal(payload: dict[str, Any], rejection: dict[str, Any], *,
+                       parent: str, path: Path, digest: str, page_bytes: int,
+                       limit: int | None, next_limit: int | None, reader_argv: list[str] | None) -> dict[str, Any]:
+    recovery_limit = next_limit or limit
+    command = context_capture_read_command(path, digest, select=[parent], list_fields=True,
+        page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=reader_argv)
+    diagnostic = {"ok": False, "schema_version": "context_capture_page_v1",
+        "error_kind": "request_rejected", "diagnostic_code": rejection["code"]}
+    failure = {**diagnostic, "reason": rejection["message"], "recovery_command": command,
+        "recovery": "Use recovery_command to --list the nearest verified container in the same capture, "
+            "then retry the corrected batch. No values were delivered and no guard, admission or spend was performed."}
+    if limit is None or _page_output_size(failure) <= limit:
+        return failure
+
+    # A long escaped parent can exceed the host's complete tool output. Pin
+    # its listing exactly as for a normal selected page, on the original route.
+    try:
+        private_capture_uid()
+        route = validate_context_reader_route(reader_argv or current_loopx_cli_argv())
+        validate_compact_recovery_budget(path.with_suffix(".reader.json"), recovery_limit or limit, route)
+        _, _, listing_digest = _context_selection_view(payload, select=[parent], initial_read=False,
+            list_fields=True, list_depth=None, expected_sha256=None)
+        if listing_digest is not None:
+            reference = write_context_read_reference(path, digest, reader_argv=route,
+                selection=context_selection_binding([parent], list_fields=True, list_depth=None, sha256=listing_digest))
+            command = context_capture_read_command(path, digest, reference_file=reference, compact=True,
+                page_bytes=page_bytes, max_page_output_bytes=recovery_limit, reader_argv=route)
+    except (OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+        pass  # Read-only captures can still use the explicit parent if it fits.
+    for result in ({**failure, "recovery_command": command}, {**diagnostic, "recovery_command": command},
+                   {**diagnostic, "reason": "Increase the output limit and retry this read on the same capture."},
+                   diagnostic):
+        if _page_output_size(result) <= limit:
+            return result
+    return {"ok": False}
+
+
 def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, Any] | None = None,
                          next_page_bytes: int | None = None,
                          next_page_output_bytes: int | None = None,
-                         reader_argv: list[str] | None = None) -> dict[str, Any]:
-    """Bounded local IO over immutable JSON, not a new context/authority owner.
+                         reader_argv: list[str] | None = None,
+                         delivery_proof: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Bounded local IO over immutable JSON.
 
     Verify the complete byte digest on every page. The cursor addresses bytes
     in that capture or its separately digest-bound selection, so a replacement
     cannot silently mix two decisions or detail views.
     EOF describes this page, never a model's complete-consumption receipt.
     """
+    runtime_retry_command: str | None = None
     try:
         digest = getattr(args, "capture_sha256", None)
         value = getattr(args, "capture_file", None)
@@ -397,7 +461,9 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     present_goal_narrative=(pinned_selection.get("present_goal_narrative") is True
                         if pinned_selection is not None else None),
                     selection_paths=reference.get("selection_paths") if pinned_selection is not None else None,
-                    text_append=text_append)
+                    text_append=text_append,
+                    opening_context_instruction=(pinned_selection.get("opening_context_instruction")
+                        if pinned_selection is not None else None))
             except ContextSelectionDigestChanged as exc:
                 # A verified file digest only binds bytes. Preserve an explicit
                 # selection or listing, including a receipt-only diagnostic.
@@ -410,21 +476,33 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     "recovery": ("Use recovery_command to read the original capture from offset zero; "
                         if initial_read else "Use recovery_command to restart the original selected read from offset zero; ")
                     + "this read performs no guard, admission or spend."}
+            except EffectRuntimeStartupError:
+                # Retry the verified source, even if the native session later
+                # points to another capture. Pinned references own their scope.
+                unpinned = pinned_selection is None
+                compact = bound_route is not None
+                runtime_retry_command = context_capture_read_command(
+                    path, digest, offset=offset,
+                    page_bytes=args.page_bytes if compact else size,
+                    max_page_output_bytes=getattr(args, "max_page_output_bytes", None) if compact else output_limit,
+                    select=selectors if unpinned else None,
+                    selection_sha256=selection_digest if unpinned else None,
+                    list_fields=list_fields if unpinned else False,
+                    list_depth=list_depth if unpinned else None,
+                    initial_read=initial_read if unpinned else False,
+                    reference_file=reference_file, reader_argv=reader_argv, compact=compact,
+                )
+                raise
             if rejection := plan.get("rejected_selection"):
                 # TS alone resolves the nearest container. Reuse the original
                 # escaped tokens, without parsing diagnostic prose or traversing
                 # the payload again in Python. A failed batch delivers no body.
+                assert selectors is not None
                 pointer = selectors[rejection["argument_index"] - 1]
                 parent = "/".join(pointer.split("/")[:rejection["parent_token_count"] + 1])
-                command = context_capture_read_command(path, digest, select=[parent], list_fields=True,
-                    page_bytes=next_page_bytes or size,
-                    max_page_output_bytes=next_page_output_bytes or output_limit,
+                return _selection_refusal(payload, rejection, parent=parent, path=path, digest=digest,
+                    page_bytes=next_page_bytes or size, limit=output_limit, next_limit=next_page_output_bytes,
                     reader_argv=reader_argv)
-                return {"ok": False, "schema_version": "context_capture_page_v1",
-                    "error_kind": "request_rejected", "diagnostic_code": rejection["code"],
-                    "reason": rejection["message"], "recovery_command": command,
-                    "recovery": "Use recovery_command to --list the nearest verified container in the same capture, "
-                        "then retry the corrected batch. No values were delivered and no guard, admission or spend was performed."}
             if selected_raw is None or expected is None:
                 raise ValueError("selected view is unavailable")
             raw = selected_raw
@@ -447,12 +525,29 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     reference_file, bound_route = None, None
         if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
             raise ValueError("capture offset is outside the file or not a UTF-8 boundary; use the returned next offset")
-        return _capture_page(path, raw, digest, offset=offset, size=size,
+        page = _capture_page(path, raw, digest, offset=offset, size=size,
             output_limit=output_limit, instruction=bool(context_dir),
             presentation=presentation, next_page_bytes=next_page_bytes,
             next_page_output_bytes=next_page_output_bytes, select=selectors, selection_sha256=selection_digest,
             list_fields=list_fields, list_depth=list_depth, initial_read=initial_read, reference_file=reference_file,
             reader_argv=reader_argv, compact_reader=bound_route is not None)
+        if delivery_proof is not None and page.get("ok") is True:
+            from ..control_plane.goals.peer_coordination_digest_source import (
+                prove_page_delivered_peer_digest,
+            )
+
+            delivered_digest = prove_page_delivered_peer_digest(
+                payload,
+                raw=raw,
+                content=str(page.get("content") or ""),
+                offset=int(page["offset"]),
+                list_fields=list_fields,
+                is_selection=selectors is not None or initial_read,
+            )
+            if delivered_digest is not None:
+                delivery_proof["delivered_digest"] = delivered_digest
+                delivery_proof["captured_payload"] = payload
+        return page
     except (OSError, ValueError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         # Recovery is presentation-only: keep failures separate from quota's
         # collection error path and retain the existing receipt/capture.
@@ -464,6 +559,8 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
             result["diagnostic_code"] = exc.diagnostic_code
             result["recovery"] = ("Resolve the reported runtime failure, then retry reading the same digest-bound capture; "
                 "no guard, admission or spend was performed.")
+        if runtime_retry_command is not None:
+            result["recovery_command"] = runtime_retry_command
         if isinstance(exc, EffectRuntimeRemoteError):
             result["error_kind"] = exc.error_kind
             if exc.error_kind == "request_rejected":
@@ -508,14 +605,17 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
             page_bytes=page_bytes, max_page_output_bytes=output_bytes, reference_file=reader,
             reader_argv=reader_argv)}
 
-    result = {"ok": True, "schema_version": "context_capture_navigation_v1", "mode": view["mode"],
-        **reference(view, navigation=True), "total_bytes": view["total_bytes"], "recovery": reference(view["recovery"]),
-        "instruction": view["instruction"]}
-    if "context_delivery" in view:
-        result["context_delivery"] = view["context_delivery"]
-    if "baseline_reference" in view:
-        result["baseline_reference"] = reference(view["baseline_reference"])
-        result["continuity_basis"] = view["continuity_basis"]
+    try:
+        result = {"ok": True, "schema_version": "context_capture_navigation_v1", "mode": view["mode"],
+            **reference(view, navigation=True), "total_bytes": view["total_bytes"], "recovery": reference(view["recovery"]),
+            "instruction": view["instruction"]}
+        if "context_delivery" in view:
+            result["context_delivery"] = view["context_delivery"]
+        if "baseline_reference" in view:
+            result["baseline_reference"] = reference(view["baseline_reference"])
+            result["continuity_basis"] = view["continuity_basis"]
+    except OSError:
+        return view
     if "first_read_command" in view:
         recovery = view["recovery"]
         first_page_bytes, first_output_bytes = command_budget(view["first_read_command"])
@@ -527,12 +627,12 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
                 reference_file=Path(view["first_read_reference"]), reader_argv=reader_argv)
         else:
             result["first_read_command"] = context_capture_read_command(Path(recovery["path"]), recovery["sha256"],
-                page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes, initial_read=True,
+                page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
+                initial_read="--initial-read" in shlex.split(view["first_read_command"]),
                 reference_file=Path(result["recovery"]["reference_file"]), reader_argv=reader_argv)
         if "remaining_read_command" in view:
             result["remaining_read_command"] = view["remaining_read_command"]
-    result["instruction"] += (" Append --select '<pointer>' or --list to recovery.command for current fields. "
-        "Reader references keep complete digests locally; the CLI checks them on every page. "
+    result["instruction"] += (" Reader references keep complete digests locally; the CLI checks them on every page. "
         "A reference or digest grants no authority or freshness.")
     if len(_native_output_bytes(result)) > min(output_bytes, 7900):
         return view  # Preserve usable legacy recovery under a very small ceiling.
@@ -549,6 +649,7 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
                               first_read_budget: tuple[int, int],
                               page_attached: bool = False,
                               first_read_requested: bool = False,
+                              include_vision_detail: bool = False,
                               reader_argv: list[str] | None = None) -> dict[str, Any]:
     """Build the bounded native reference without publishing or registering it."""
     target = projected.get("target") if projected.get("schema_version") == "context_delivery_v1" else None
@@ -564,7 +665,12 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         page_bytes=page_bytes, output_bytes=output_bytes, reader_argv=reader_argv))
     if mode != "full" and projected.get("continuity_basis") == "captured_file":
         result["continuity_basis"] = "captured_file"
-        result["baseline_reference"] = dict(projected["baseline_reference"])
+        baseline = projected["baseline_reference"]
+        result["baseline_reference"] = {
+            **baseline,
+            **_capture_read_reference(baseline, page_bytes=page_bytes, output_bytes=output_bytes,
+                reader_argv=reader_argv),
+        }
     result["total_bytes"] = total_bytes
     result["index_command"] = context_capture_read_command(current_path, current["sha256"],
         page_bytes=min(page_bytes, 24000), max_page_output_bytes=min(output_bytes, 24000), list_fields=True,
@@ -578,19 +684,24 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         if value is None or isinstance(value, (str, bool, int, float))
         and len(json.dumps(value, ensure_ascii=False).encode("utf-8")) <= 240}
     result["instruction"] = CONTEXT_CAPTURE_NAVIGATION_GUIDANCE if progressive_enabled else CONTEXT_CAPTURE_READ_GUIDANCE
+    result["instruction"] += " Use --select or --list on recovery.command."
+    if progressive_enabled:
+        result["instruction"] += " Deferred fields use context_details."
     if mode != "full":
         result["instruction"] += (" command reads the delta; baseline_reference identifies its exact saved base when file-backed. "
             "recovery.command reads current facts directly without that baseline.")
     # The reference must fit even under an explicit small caller ceiling.
     def fits() -> bool:
         return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= min(output_bytes, 7900)
-    if first_read_requested or initial_read_pointers:
+    if first_read_requested or initial_read_pointers or include_vision_detail:
         overview = result.pop("overview")
         instruction = result["instruction"]
-        if first_read_requested:
+        if first_read_requested and not include_vision_detail:
             instruction = ("If the initial selection names a Vision authoring step, select the complete vision_authoring object "
                 "at that step before composing a Vision. " + instruction)
-        elif any(pointer.endswith("/vision_authoring/rule") for pointer in (initial_read_pointers or ())):
+        elif not include_vision_detail and any(
+            pointer.endswith("/vision_authoring/rule") for pointer in (initial_read_pointers or ())
+        ):
             instruction = ("Before composing a Vision, read this step's full vision_authoring from this capture, "
                 "or reuse it if the exact field is in previously_delivered_fields and its full text is available. "
                 + instruction)
@@ -601,9 +712,11 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         result["instruction"] = (first_read + ", without reading an older baseline. "
             "Read each complete optional attachment from its captured step before using it. " + instruction)
         first_page_bytes, first_output_bytes = first_read_budget
+        # If the explicit selection cannot be pinned, use the bounded full
+        # capture. The ordinary initial selector omits authoring detail.
         result["first_read_command"] = context_capture_read_command(current_path, current["sha256"],
             page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
-            initial_read=True, reader_argv=reader_argv)
+            initial_read=not include_vision_detail, reader_argv=reader_argv)
         if not fits():
             result.pop("first_read_command")  # A complete optional selection or the existing generic recovery.
             result["overview"] = overview
@@ -627,7 +740,6 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         result["baseline_reference"].pop("command", None)  # Exact path/hash remain usable.
     if not fits():
         result.pop("index_command")
-        result["instruction"] += " Append --list or --select to recovery.command to discover or read current fields."
     if not fits():
         raise QuotaDecisionTransportError("Native context reference exceeds the output limit; "
             "read the saved original decision and receipt without rerunning admission.")
@@ -679,13 +791,13 @@ def _contains_ordinary_opening(content: str, document: dict[str, Any], plan: dic
 
 
 def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
-                           document: dict[str, Any], content: bytes, *,
+                           path: Path, document: dict[str, Any], content: bytes, *,
                            page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                            context_directory: str | None,
                            observation: dict[str, Any] | None) -> dict[str, Any]:
     """Keep the ordinary reader when its actual first page carries the controls."""
     capture = plan["capture"]
-    path, digest = Path(capture["path"]), capture["sha256"]
+    digest = capture["sha256"]
     if observation is not None:
         content = observation["content"]
     reference = navigation.get("first_read_reference")
@@ -708,27 +820,35 @@ def budgeted_ready_opening(navigation: dict[str, Any], plan: dict[str, Any],
         remaining = observed_remaining_read_reference(context_directory, navigation["target"],
             capture, document, observation, plan["remaining"])
     return _bounded_initial_read(navigation, plan, page_bytes=page_bytes, output_bytes=output_bytes,
-        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining) or navigation
+        reader_argv=reader_argv, attach_page=False, remaining_reference=remaining, verified_capture=(path, document)) or navigation
 
 
 def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
                           page_bytes: int, output_bytes: int, reader_argv: list[str] | None,
                           attach_page: bool = True, remaining_reference: Path | None = None,
-                          ordinary_page: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                          ordinary_page: dict[str, Any] | None = None,
+                          verified_capture: tuple[Path, dict[str, Any]] | None = None,
+                          delivery_proof: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """Try the typed opening and keep the remainder pinned to the same capture."""
     if "opening" not in plan or "first_read_command" not in navigation:
         return None
     try:
-        path, _, document = _read_capture(plan["capture"]["path"], plan["capture"]["sha256"])
-        digest = plan["capture"]["sha256"]
+        path, digest = Path(plan["capture"]["path"]), plan["capture"]["sha256"]
+        if verified_capture is None:
+            path, _, document = _read_capture(str(path), digest)
+        else:
+            path, document = verified_capture
         if ordinary_page and _contains_ordinary_opening(ordinary_page["content"], document, plan):
             return None
-        opening, content = write_initial_context_read_reference(path, digest, document, plan["opening"]["selections"])
+        opening_instruction = plan.get("opening_context_instruction")
+        opening, content = write_initial_context_read_reference(path, digest, document, plan["opening"]["selections"],
+            opening_context_instruction=opening_instruction)
         if len(content) > page_bytes or len(content) >= output_bytes:
             return None
         remaining = remaining_reference
         if remaining is None:
-            remaining, _ = write_initial_context_read_reference(path, digest, document, plan["remaining"]["selections"])
+            remaining, _ = write_initial_context_read_reference(path, digest, document, plan["remaining"]["selections"],
+                opening_context_instruction=opening_instruction)
 
         def command(reference: Path) -> str:
             return context_capture_read_command(path, digest, page_bytes=page_bytes,
@@ -753,30 +873,59 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
             "and its next_command cursor through the remaining initial context. Both views pin the same capture. "
             "EOF does not establish retention, authority or freshness.")
         page["navigation"] = navigation
-        return page if len(_native_output_bytes(page)) <= output_bytes else None
+        if len(_native_output_bytes(page)) > output_bytes:
+            return None
+        if delivery_proof is not None:
+            from ..control_plane.goals.peer_coordination_digest_source import (
+                prove_page_delivered_peer_digest,
+            )
+
+            delivered_digest = prove_page_delivered_peer_digest(
+                document,
+                raw=content,
+                content=str(page.get("content") or ""),
+                offset=int(page["offset"]),
+                list_fields=False,
+                is_selection=True,
+            )
+            if delivered_digest is not None:
+                delivery_proof["delivered_digest"] = delivered_digest
+                delivery_proof["captured_payload"] = document
+        return page
     except (OSError, ValueError):
         return None  # The same-capture ordinary reader is already available.
 
 
 def _saved_context_read_page(args: argparse.Namespace, navigation: dict[str, Any], *,
                              initial_reference: str | None, initial_read_plan: dict[str, Any] | None,
-                             output_limit: int | None, reader_argv: list[str]) -> dict[str, Any]:
+                             output_limit: int | None, reader_argv: list[str],
+                             include_vision_detail: bool = False,
+                             fallback_capture: dict[str, str] | None = None,
+                             delivery_proof: dict[str, Any] | None = None) -> dict[str, Any]:
     """Use the ordinary verified reader; the first page and navigation share its output budget."""
     recovery = navigation["recovery"]
     pinned = initial_reference if args.initial_read else None
+    if pinned and not Path(pinned).is_file():
+        pinned = None
     reference = pinned or recovery.get("reference_file")
+    if reference and not Path(reference).is_file():
+        reference = None
+    capture_source = recovery if "path" in recovery and "sha256" in recovery else (fallback_capture or {})
     read_args = argparse.Namespace(**{**vars(args), "quota_command": "context-read",
-        "reference_file": reference, "capture_file": None if reference else recovery["path"],
-        "capture_sha256": None if reference else recovery["sha256"],
+        "reference_file": reference, "capture_file": None if reference else capture_source.get("path"),
+        "capture_sha256": None if reference else capture_source.get("sha256"),
         "max_page_output_bytes": output_limit,
-        "codex_context_dir": None, "codex_context_root": None, "initial_read": bool(args.initial_read and not pinned)})
-    page = read_context_capture(read_args, presentation={"navigation": navigation}, reader_argv=reader_argv)
+        "codex_context_dir": None, "codex_context_root": None,
+        "initial_read": bool(args.initial_read and not pinned and not include_vision_detail)})
+    page = read_context_capture(read_args, presentation={"navigation": navigation}, reader_argv=reader_argv,
+        delivery_proof=delivery_proof)
     if page["ok"]:
         if (pinned and initial_read_plan and output_limit is not None and not page["eof"]
                 and "previously_delivered_fields" not in page
                 and (opening := _bounded_initial_read(navigation, initial_read_plan,
                     page_bytes=args.page_bytes if args.page_bytes is not None else output_limit,
-                    output_bytes=output_limit, reader_argv=reader_argv, ordinary_page=page)) is not None):
+                    output_bytes=output_limit, reader_argv=reader_argv, ordinary_page=page,
+                    delivery_proof=delivery_proof)) is not None):
             return opening
         # Keep the already-budgeted page and cursor ahead of recovery metadata.
         page["navigation"] = page.pop("navigation")

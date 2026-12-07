@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { applyManagerEvent, parseManagerHistory, parseSseFrame, proxyPathOfCorePath, streamManagerEvents, type ManagerTurn } from '../src/loopx/manager.js';
+
+test('the Steward requests terminal recovery only when resuming and stops at the first terminal', async t => {
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  t.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const queries: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: URL) => {
+    queries.push(input.search);
+    const after = input.searchParams.get('after');
+    const end = { payload: { response: { message: 'original' } }, ...(after ? { replay_after: after } : {}) };
+    const stale = after ? 'id: 15\nevent: turn.completed\ndata: {"replay_after":"7","payload":{}}\n\n' : '';
+    return new Response(stale + `id: 8\nevent: turn.completed\ndata: ${JSON.stringify(end)}\n\nid: 10\nevent: agent.phase\ndata: {}\n\n`);
+  });
+  for (const after of [undefined, '9']) {
+    const ids: string[] = [];
+    let state = { ...idle, answer: 'partial' };
+    await streamManagerEvents(undefined, '/api/loopx/api/chat/sessions/s/turns/t/events', {
+      signal: new AbortController().signal, after, onEvent: event => { ids.push(event.id); state = applyManagerEvent(state, event); },
+    });
+    assert.deepEqual(ids, ['8']);
+    assert.equal(state.answer, 'original');
+    assert.equal(state.state, 'idle');
+  }
+  assert.deepEqual(queries, ['', '?after=9&recover=terminal']);
+});
+
+test('the manager history keeps user and agent text and drops blank rows', () => {
+  const messages = parseManagerHistory([
+    { message_id: 'm1', role: 'user', text: '现在有几个 Goal？', created_at: '2026-11-15T10:00:00Z', turn_id: 't1' },
+    { message_id: 'm2', role: 'agent', text: '4 个。', created_at: '2026-11-15T10:00:05Z', turn_id: 't1' },
+    { message_id: 'm3', role: 'system', text: 'not a conversation row' },
+    { message_id: 'm4', role: 'user', text: '   ' },
+  ]);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0]!.role, 'user');
+  assert.equal(messages[0]!.text, '现在有几个 Goal？');
+  assert.equal(messages[1]!.turnId, 't1');
+});
+
+test('the history of an unknown shape is empty, not a crash', () => {
+  assert.deepEqual(parseManagerHistory(undefined), []);
+  assert.deepEqual(parseManagerHistory({}), []);
+});
+
+test('one SSE frame becomes one event; heartbeats stay null', () => {
+  const event = parseSseFrame('id: 12\nevent: answer.delta\ndata: {"schema_version":"loopx_chat_event_v1","kind":"answer.delta","payload":{"text":"你好"}}');
+  assert.ok(event);
+  assert.equal(event.id, '12');
+  assert.equal(event.kind, 'answer.delta');
+  assert.equal((event.payload as { text: string }).text, '你好');
+  assert.equal(parseSseFrame('id: 3\nevent: heartbeat\ndata: {"kind":"heartbeat"}'), null);
+  assert.equal(parseSseFrame(''), null);
+});
+
+test('a frame without an event field but with a payload kind is still only what the frame said', () => {
+  const event = parseSseFrame('id: 5\ndata: {"kind":"agent.phase","payload":{"label":"思考"}}');
+  assert.equal(event, null, 'no event field is not a conversation event');
+});
+
+const idle: ManagerTurn = { turnId: 't', eventsPath: '/api/loopx/api/chat/sessions/x/turns/t/events', state: 'streaming', steps: [], answer: '', error: null };
+
+test('activity events append one step per label, folding repeats', () => {
+  let turn = idle;
+  turn = applyManagerEvent(turn, { id: '1', kind: 'agent.phase', payload: { label: 'Agent 已开始处理' } });
+  turn = applyManagerEvent(turn, { id: '2', kind: 'agent.phase', payload: { label: 'Agent 已开始处理' } });
+  turn = applyManagerEvent(turn, { id: '3', kind: 'agent.phase', payload: { label: 'Agent 正在思考' } });
+  assert.deepEqual(turn.steps, ['Agent 已开始处理', 'Agent 正在思考']);
+});
+
+test('deltas accumulate and the final answer replaces the stream text', () => {
+  let turn = idle;
+  turn = applyManagerEvent(turn, { id: '1', kind: 'answer.delta', payload: { text: 'LoopX ' } });
+  turn = applyManagerEvent(turn, { id: '2', kind: 'answer.delta', payload: { text: '管家管着 4 个。' } });
+  assert.equal(turn.answer, 'LoopX 管家管着 4 个。');
+  turn = applyManagerEvent(turn, { id: '3', kind: 'answer.final', payload: { response: { message: 'LoopX 管家目前管着 4 个 Goal。' } } });
+  assert.equal(turn.answer, 'LoopX 管家目前管着 4 个 Goal。');
+});
+
+test('completion rests the turn; failure keeps the partial answer and says why', () => {
+  let done = applyManagerEvent(idle, { id: '1', kind: 'answer.delta', payload: { text: '部分回答' } });
+  done = applyManagerEvent(done, { id: '2', kind: 'turn.completed', payload: {} });
+  assert.equal(done.state, 'idle');
+  assert.deepEqual(done.steps, []);
+  let failed = applyManagerEvent(idle, { id: '1', kind: 'turn.failed', payload: { error: 'executor closed' } });
+  assert.equal(failed.state, 'idle');
+  assert.equal(failed.error, 'executor closed');
+});
+
+test('an unknown event kind passes through unchanged', () => {
+  const before = idle;
+  const after = applyManagerEvent(before, { id: '9', kind: 'some.future.kind', payload: { anything: true } });
+  assert.equal(after, before);
+});
+
+test('the core event URL becomes the proxy path', () => {
+  assert.equal(proxyPathOfCorePath('/api/chat/sessions/x/turns/t/events'), '/api/loopx/api/chat/sessions/x/turns/t/events');
+  assert.equal(proxyPathOfCorePath('/status.json'), '/status.json');
+});
+
+test('live Core steps retain details, update by identity and reject malformed details', () => {
+  const step = { id: 'read-1', kind: 'command', state: 'running', title: 'Read fixture', detail: 'Synthetic details' };
+  const event = (value: unknown, label = '') => ({ id: '1', kind: 'agent.phase', payload: { label, step: value } });
+  let turn = applyManagerEvent(idle, event(step, 'Reading'));
+  assert.deepEqual(turn.workSteps, [step]);
+  turn = applyManagerEvent(turn, event({ ...step, state: 'failed', detail: '', exit_code: 1 }, 'Reading'));
+  assert.equal(turn.workSteps?.length, 1);
+  assert.equal(turn.workSteps?.[0].detail, step.detail);
+  assert.equal(turn.workSteps?.[0].exit_code, 1);
+  const before = JSON.stringify(turn);
+  for (const invalid of [step, { ...step, kind: 'reasoning', reasoning_summary: true },
+    { ...step, id: 'new', detail: 'x'.repeat(4201) }, { ...step, kind: 'unknown' }, { ...step, kind: ['command'] },
+    { ...step, id: '' }, { ...step, state: 'unknown' }, { ...step, title: 'x'.repeat(201) }]) {
+    assert.equal(JSON.stringify(applyManagerEvent(turn, event(invalid))), before);
+  }
+  assert.deepEqual(idle.steps, [], 'folding cannot mutate the previous turn');
+});
+
+test('live details are bounded and terminal events hand back to stored history', () => {
+  let turn = idle;
+  for (let n = 0; n < 90; n++) turn = applyManagerEvent(turn, { id: String(n), kind: 'agent.phase',
+    payload: { step: { id: String(n), kind: 'tool', state: 'completed', title: 'Tool', detail: 'Public synthetic result' } } });
+  assert.equal(turn.workSteps?.length, 80);
+  assert.equal(turn.workSteps?.[0].id, '10');
+  for (const kind of ['turn.completed', 'turn.failed', 'turn.interrupted']) {
+    assert.deepEqual(applyManagerEvent(turn, { id: 'end', kind, payload: {} }).workSteps, []);
+  }
+  assert.equal('workSteps' in parseManagerHistory([{ role: 'agent', text: 'Stored answer' }])[0], false);
+});

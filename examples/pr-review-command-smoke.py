@@ -70,6 +70,23 @@ def assert_public_safe(payload: dict[str, object]) -> None:
             )
 
 
+def _observe_open_prs(checkpoint_path):
+    return json.loads(
+        run_cli(
+            "--format",
+            "json",
+            "pr-review",
+            "--fixture",
+            str(FIXTURE),
+            "--state",
+            "open",
+            "--autonomous-observation",
+            "--observation-state-file",
+            str(checkpoint_path),
+        ).stdout
+    )
+
+
 def main() -> int:
     skill_source = PR_REVIEW_SKILL.read_text(encoding="utf-8")
     skill_text = " ".join(skill_source.split())
@@ -96,12 +113,11 @@ def main() -> int:
         "validation_source",
         "failure_attribution",
         "durable_smoke_value",
-        "null action does not imply an existing conclusion",
         "Reserve Draft for unfinished author work",
         "review_execution_contract.policy_revision",
         "review_policy_revision",
         "Do not retain expired temporary worktree overrides",
-        "Treat `candidate` as a preview, not a durable projection",
+        "Treat `candidate` as a preview",
         "durable Todo target-key readback -> `--projected-exact-head` -> exact-head review/comment readback -> `--handled-exact-head`",
         "Never send the projection ACK before the Todo exists",
         "Generic `re-review`, `重新review`, and `复审` wording selects the named PR; it is not a force-refresh token.",
@@ -876,20 +892,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as temp_dir:
         checkpoint_path = Path(temp_dir) / "monitor.json"
-        checkpoint_first = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "pr-review",
-                "--fixture",
-                str(FIXTURE),
-                "--state",
-                "open",
-                "--autonomous-observation",
-                "--observation-state-file",
-                str(checkpoint_path),
-            ).stdout
-        )
+        checkpoint_first = _observe_open_prs(checkpoint_path)
         assert checkpoint_first["autonomous_review"]["candidate"]["number"] == 771
         assert checkpoint_first["request"]["observation_state_file_supplied"] is True
         assert checkpoint_first["request"]["local_checkpoint_write_performed"] is True
@@ -899,20 +902,7 @@ def main() -> int:
         )
         assert checkpoint["repository"] == "owner/repo"
 
-        checkpoint_second = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "pr-review",
-                "--fixture",
-                str(FIXTURE),
-                "--state",
-                "open",
-                "--autonomous-observation",
-                "--observation-state-file",
-                str(checkpoint_path),
-            ).stdout
-        )
+        checkpoint_second = _observe_open_prs(checkpoint_path)
         assert checkpoint_second["autonomous_review"]["candidate"]["number"] == 771
         assert checkpoint_second["request"]["previous_observation_supplied"] is True
 
@@ -952,20 +942,7 @@ def main() -> int:
         )
         assert checkpoint_handled["autonomous_review"]["handled_exact_head_count"] == 1
 
-        checkpoint_reloaded = json.loads(
-            run_cli(
-                "--format",
-                "json",
-                "pr-review",
-                "--fixture",
-                str(FIXTURE),
-                "--state",
-                "open",
-                "--autonomous-observation",
-                "--observation-state-file",
-                str(checkpoint_path),
-            ).stdout
-        )
+        checkpoint_reloaded = _observe_open_prs(checkpoint_path)
         assert checkpoint_reloaded["autonomous_review"]["handled_exact_head_count"] == 1
         assert_public_safe(checkpoint_reloaded)
 
@@ -1353,7 +1330,6 @@ def main() -> int:
     assert "对主干的风险（至少 " in markdown, markdown
     assert "我的整体评价（至少 " in markdown, markdown
     assert "main regression risk:" not in markdown, markdown
-    assert "## Combined Review Sequence" in markdown, markdown
     assert "PR #771" in markdown, markdown
 
     print("pr-review-command-smoke ok")

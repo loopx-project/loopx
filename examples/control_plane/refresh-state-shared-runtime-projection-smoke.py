@@ -95,8 +95,6 @@ def write_fixture(root: Path) -> tuple[Path, Path, Path, Path]:
     goal = {
         "id": GOAL_ID,
         "domain": "refresh-state-shared-runtime-smoke",
-        # This fixture qualifies routing/writeback, not a Stride review.
-        "execution_profile": {"stride_strategy": "off"},
         "status": "active",
         "repo": str(project),
         "state_file": str(state_file.relative_to(project)),
@@ -317,6 +315,18 @@ def main() -> None:
             no_sync_unqualified["error"]
         ), no_sync_unqualified
 
+        no_sync_guard = run_cli(
+            "--registry",
+            str(source_registry),
+            "quota",
+            "should-run",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            cwd=project,
+            shared_runtime=shared_runtime,
+        )
         no_change_vision = Path(tmp) / "no-change-vision.json"
         no_change_vision.write_text(
             json.dumps(
@@ -342,6 +352,9 @@ def main() -> None:
                         "retained": ["Keep the shared-runtime projection boundary."],
                         "evidence_refs": ["evidence:shared-runtime-projection-verified"],
                     },
+                    "stride_decision": no_sync_guard["replan_action_packet"][
+                        "stride_control"
+                    ]["minimal_example"],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -652,6 +665,15 @@ def main() -> None:
         audit = quota["interaction_contract"]["agent_channel"][
             "vision_continuation_audit"
         ]
+        if "projection_ref" in audit:
+            # Complete decisions retain the full audit once in the same capture.
+            assert quota["schema_version"] == "loopx_turn_envelope_v1"
+            assert audit["projection_ref"] == "$.vision_continuation_audit"
+            owner = quota["vision_continuation_audit"]
+            assert "projection_ref" not in owner
+            assert audit["required"] == owner["required"]
+            assert audit["decision"] == owner["decision"]
+            audit = owner
         assert audit["acceptance_gaps"][0]["acceptance_summary"] == VISION_ACCEPTANCE
 
     print("refresh-state shared-runtime projection smoke passed")

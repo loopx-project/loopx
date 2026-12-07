@@ -72,7 +72,7 @@ CASES = [
     Case('monitor_route_material_guard_removed', (('loopx/control_plane/scheduler/monitor_successor.ts', replacement(
         'if ((agentTodo || userTodo) && !material)', 'if (false)')),),
          'tests/control_plane_ts/monitor_successor.test.ts', 'invalid successor intent is rejected'),
-    Case('monitor_route_rewrites_fingerprint', (('loopx/control_plane/quota/monitor_poll_commit.ts', replacement(
+    Case('monitor_route_rewrites_fingerprint', (('loopx/control_plane/quota/monitor_poll_codec.ts', replacement(
         '  monitorSuccessorIntent(result);', '  Object.assign(result, monitorSuccessorIntent(result));')),),
          'tests/control_plane_ts/quota_monitor_poll_commit.test.ts', 'preserves the legacy pending observation fingerprint'),
     Case('governance_exclusion_ignored', (('loopx/control_plane/goals/shared_goal_work.ts', replacement(
@@ -136,6 +136,7 @@ def remove_native_update_maintenance(source: str) -> str:
 
 
 WRITER_TEST = "tests/control_plane/test_shadow_writer_boundaries.py::"
+ARCHIVE_MOVE_COUNT = "Math.min(movable.length, Math.max(0, completed.length - maxActiveDone))"
 CASES.extend([
     Case("management_result_binding", ((COORDINATION + "shadow_management.ts", replacement(
         "  await validateReplayResult(request, manifest, prior.result, state);",
@@ -145,7 +146,8 @@ CASES.extend([
          remove_native_update_maintenance),),
          "tests/control_plane/test_shadow_native_todo_update_e2e.py::test_native_update_holds_before_primary_for_management[native-bootstrapping-cli]"),
     Case("archive_oldest_selection", ((COORDINATION + "todo_archive_selection.ts", replacement(
-        "movable.slice(0, moveCount)", "movable.slice(-moveCount)")),),
+        f"movable.slice(0, {ARCHIVE_MOVE_COUNT})",
+        f"movable.slice(movable.length - {ARCHIVE_MOVE_COUNT})")),),
          "tests/control_plane_ts/todo_archive_selection.test.ts",
          "archive selection preserves imported order"),
     Case("remove_refresh_source_recheck", (("loopx/state_refresh.py", replacement(
@@ -153,8 +155,8 @@ CASES.extend([
         "            if False and normalized_next_action:  # DELIBERATE MUTANT: bypass source recheck.")),),
          "tests/control_plane/test_next_action_writeback.py::test_final_commit_rechecks_relevant_source_facts[task]"),
     Case("public_refresh_writes_owned_paragraph", (("loopx/state_refresh.py", replacement(
-        "if not dry_run:\n                runs_dir.mkdir(parents=True, exist_ok=True)\n                json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)",
-        "if not dry_run:\n                resolved_state_file.write_text(\n                    current_text + \"\\n- \" + normalized_next_action, encoding=\"utf-8\"\n                )\n                runs_dir.mkdir(parents=True, exist_ok=True)\n                json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)")),),
+        "runs_dir.mkdir(parents=True, exist_ok=True)\n                json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)",
+        "resolved_state_file.write_text(\n                    current_text + \"\\n- \" + normalized_next_action, encoding=\"utf-8\"\n                )\n                runs_dir.mkdir(parents=True, exist_ok=True)\n                json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)")),),
          WRITER_TEST + "test_public_refresh_step_does_not_write_owned_paragraph"),
     Case("fence_unshared_state_lock", ((COORDINATION + "legacy_writer_fence.ts", replacement(
         "withFileMutationLock(statePath, () =>",

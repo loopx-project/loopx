@@ -62,7 +62,7 @@ def add_tree(tar: tarfile.TarFile, root: Path, name: str) -> None:
     path = root / name
     if path.is_dir():
         for child in sorted(path.rglob("*")):
-            if ".git" in child.parts or "__pycache__" in child.parts:
+            if any(part in {".git", "__pycache__", "node_modules", "dist"} for part in child.parts):
                 continue
             tar.add(
                 child,
@@ -220,6 +220,9 @@ def main() -> None:
                 "skills",
                 "docs",
                 "examples",
+                "apps/presentation/dashboard",
+                "package.json",
+                "package-lock.json",
                 "README.md",
                 "pyproject.toml",
                 "LICENSE",
@@ -228,6 +231,10 @@ def main() -> None:
 
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
+        if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
+            host_npm_cache = Path.home() / ".npm"
+            if host_npm_cache.is_dir():
+                env["npm_config_cache"] = str(host_npm_cache)
         env.update(
             {
                 "HOME": str(home),

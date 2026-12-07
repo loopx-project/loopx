@@ -12,7 +12,7 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
+import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
 import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 
 export const VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0";
@@ -55,6 +55,11 @@ const GOAL_PATH_DELTA_OUTCOMES = [
   "stop",
   "wait",
 ] as const;
+const OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES = [
+  "continue",
+  "no_change",
+  "replan",
+] as const;
 const GOAL_PATH_DELTA_SCALAR_LIMITS = {
   prior_assumption: 320,
   observed_reality: 320,
@@ -70,11 +75,11 @@ const GOAL_PATH_DELTA_LIST_LIMITS = {
 
 // Guidance for the existing material-closeout qualification, not a new gate.
 export const VISION_MATERIAL_CLOSEOUT_HINT =
-  "For material semantic_closeout, provide " +
-  "vision_patch.acceptance_summary and top-level path_delta (outcome=continue/no_change/replan, " +
+  "Progress semantic_closeout: provide vision_patch.acceptance_summary and path_delta " +
+  `(outcome=${OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES.join("/")}; ` +
   "prior_assumption, observed_reality, retained/changed/stopped, evidence_refs). " +
-  "An unchanged reason only reuses an already evidence-linked current vision. " +
-  "Checkpoint satisfied alone does not qualify the outcome.";
+  "An unchanged reason only reuses a current evidence-linked vision. " +
+  "Checkpoint satisfaction alone does not qualify.";
 
 /** Authoring hints share the validator's limits; they grant no transition authority. */
 export function visionAuthoringContract(autonomousReplan = false): JsonObject {
@@ -86,6 +91,7 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
       todo_delta: {
         max_retained_items: VISION_TODO_DELTA_ENTRY_LIMIT,
         max_item_chars: VISION_TODO_DELTA_TEXT_LIMIT,
+        retain_existing: "retain:todo_<id>",
       },
     },
     common_states: ["vision_patch_proposed", "vision_closed", "no_followup"],
@@ -100,15 +106,15 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
         evidence_refs: ["evidence:verified-result"],
       },
     },
-    authoring_hint: "Adapt the example to observed evidence. Use its public-safe IDs or aliases in evidence_refs. " +
-      "Keep raw paths with the artifact. Follow the live contract and total limit. " +
-      "Use retain:todo_<id> for existing work in todo_delta. Verbs are activate, create, reopen, resume and retain. " +
-      "Use a verified Todo ID after normal authoring/readback. These entries describe plans and grant no Todo mutation, claim or execution authority. " +
-      "For ordinary CLI writeback, pass --agent-vision-json <file>. " +
+    authoring_hint: "Adapt the example to observed evidence; use public-safe IDs in evidence_refs and keep raw paths with artifacts. " +
+      "Follow the live contract and total limit. Use retain:todo_<id> for verified acceptance Todos, including deferred work. " +
+      "Valid verbs: activate/create/reopen/resume/retain; IDs require authoring/readback. " +
+      "These plans grant no Todo mutation, claim, or execution authority. " +
+      "CLI writeback: --agent-vision-json <file>; JSON replaces the complete packet. " +
       (autonomousReplan
-        ? "JSON replaces the complete packet. For an existing Vision, the sparse minimal_example shows syntax. " +
-          "Use the current Agent's complete packet and full vision_patch. Read canonical status/history if unavailable. Never reconstruct intent from summaries. " +
-          "Edit only deliberately reviewed fields and supply a fresh path_delta. Keep the current state and all other fields. " +
+        ? "Existing Vision: minimal_example shows syntax. Use the current Agent's complete packet and full vision_patch; " +
+          "read canonical status/history if unavailable. Never infer intent from summaries. " +
+          "Review edits, supply a fresh path_delta, and keep the current state and other fields. " +
           "path_delta.retained text does not merge omitted fields. "
         : "") +
       "checkpoint-context is only for recovery after the original committed Turn writeback; " +
@@ -118,6 +124,7 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
     path_delta: {
       schema_version: GOAL_PATH_DELTA_SCHEMA_VERSION,
       outcomes: [...GOAL_PATH_DELTA_OUTCOMES],
+      open_progress_outcomes: [...OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES],
       required: ["outcome", "prior_assumption", "observed_reality"],
       require_any: ["retained", "changed", "stopped"],
       scalar_limits: {...GOAL_PATH_DELTA_SCALAR_LIMITS},
@@ -126,6 +133,7 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
       )),
     },
     rule: "Material closeout: acceptance_summary + evidence-linked path_delta. " +
+      "Progress wait: set resume_when and path_delta.reentry_condition; blocked gap allows wait. " +
       (autonomousReplan
         ? `Autonomous review: changing ${GOAL_VISION_DURABLE_FIELDS.join(", ")} requires outcome=replan, even when the Goal objective stays unchanged. Retaining these fields permits continue/no_change. `
         : "Changed mainline: outcome=replan. ") +
@@ -184,9 +192,9 @@ const BASIC_CREDENTIAL_VALUE =
 // value shape. The tie between the quantifier and OPAQUE_VALUE_MIN_LENGTH is
 // asserted in the corpus test instead of built into the pattern here.
 export const CONNECTED_CREDENTIAL_VALUE_SHAPE =
-  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
+  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
 export const QUOTED_CREDENTIAL_VALUE_SHAPE =
-  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*["'][^"'\n]+["']/i;
+  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*["'][^"'\n]+["']/i;
 const LABELED_CREDENTIAL_ASSIGNMENT = /\b(?:Bearer|token|password|secret)["']?\s*[:=]/i;
 // Ported from the Python owner's two in-policy shape detectors, so one corpus
 // yields one verdict in both runtimes (Refs #5136, direction 4). The third
@@ -194,10 +202,14 @@ const LABELED_CREDENTIAL_ASSIGNMENT = /\b(?:Bearer|token|password|secret)["']?\s
 // outside the internal-state policy, and the per-face URL decision is the
 // caller-migration work still open in #5136.
 const SECRET_LIKE_SHAPE = new RegExp("(?:\\bbearer\\s+[a-z0-9._~+/=-]{16,}|\\b[a-z][a-z0-9+.-]*://[^/\\s:@`'\\\"<>]+:[^/\\s@`'\\\"<>]+@[^\\s`'\\\"<>]*|\\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|\\b(?:ak|sk)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]+|(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|\\bgh[pousr]_[a-z0-9]{16,}\\b|\\bgithub_pat_[a-z0-9_]{20,}|\\b(?:akia|asia)[a-z0-9]{16}\\b|\\bxox[baprs]-[a-z0-9-]{10,}|\\baiza[a-z0-9_-]{20,}|\\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\\bsk-ant-[a-z0-9_-]{20,}|\\bnpm_[a-z0-9]{20,}|\\bpypi-[a-z0-9_-]{20,}|\\beyj[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\.[a-z0-9_-]{10,}\\b|\\b(?:access|refresh)[_-]?token[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|\\b(?:password|secret)[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,}|-{3,}\\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\\s\\S]*?(?:-{3,}\\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|\\btoken[\\\"']?\\s*[=:]\\s*[\\\"']?[^\\s`'\\\"<>]{12,})", "i");
-const LOCAL_PATH_SHAPE = new RegExp("(?<![:/A-Za-z0-9])(?:/(?:Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data|workspace|workspaces)/[^\\s`'\\\"<>]+|[A-Za-z]:[\\\\/][^\\s`'\\\"<>]+|\\\\\\\\[A-Za-z0-9_.-]+\\\\[^\\s`'\\\"<>]+)", "i");
+const LOCAL_PATH_SHAPE = new RegExp("(?<![:/A-Za-z0-9])(?:/{1,}(?:Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data|workspace|workspaces)/(?:[^\\s`'\\\"<>]+)?|[A-Za-z]:[\\\\/](?:[^\\s`'\\\"<>]+)?|\\\\\\\\[A-Za-z0-9_.-]+\\\\[^\\s`'\\\"<>]+)", "i");
+const HTTP_URL_SURFACE = /\bhttps?:\/\/[^\s`'"<>]+/giu;
+const maskHttpUrlPaths = (value: string): string =>
+  value.replace(HTTP_URL_SURFACE, match => " ".repeat(match.length));
 export const CREDENTIAL_WORD_PATTERNS: RegExp[] = [/\bBearer\b/i, /\bpassword\b/i, /\bsecret\b/i];
+const HOME_DIRECTORY_TEXT_PATTERN = /\/Users\//;
 export const PRIVATE_TEXT_PATTERNS: RegExp[] = [
-  /\/Users\//,
+  HOME_DIRECTORY_TEXT_PATTERN,
   /\/ext[_]data\//, // Preserve the matcher without matching its own policy source.
   /lark[o]ffice/i, // Equivalent matcher avoids matching its own policy source.
   /docs\.internal/i,
@@ -227,7 +239,6 @@ interface VisionRefreshPrepareRequest {
   existing_agent_vision: JsonObject | null;
   merge_patch: boolean;
   require_path_delta_for_durable_change: boolean;
-  allow_terminal_stride_path: boolean;
 }
 
 interface VisionRefreshFinalizeRequest {
@@ -354,7 +365,15 @@ function publicSafeTextGuidance(label: string): string {
 
 function validatePublicSafeText(label: string, value: string): void {
   for (const pattern of INTERNAL_STATE_PRIVATE_TEXT_PATTERNS) {
-    if (pattern.test(value)) {
+    // The local-path arms read the URL-masked text: an ordinary http(s) link
+    // may legitimately carry a /Users/ or /home/ segment, which is URL syntax
+    // rather than a home-directory reference. Publication-tier callers keep
+    // reading the raw value.
+    const candidate =
+      pattern === LOCAL_PATH_SHAPE || pattern === HOME_DIRECTORY_TEXT_PATTERN
+        ? maskHttpUrlPaths(value)
+        : value;
+    if (pattern.test(candidate)) {
       throw new EffectRuntimeRequestError(
         `${label} contains a private-looking value; ${publicSafeTextGuidance(label)}`,
       );
@@ -662,8 +681,6 @@ function decodePrepareRequest(request: JsonObject): VisionRefreshPrepareRequest 
       request.require_path_delta_for_durable_change,
       "require_path_delta_for_durable_change",
     ),
-    allow_terminal_stride_path: request.allow_terminal_stride_path === undefined ? false
-      : requiredBoolean(request.allow_terminal_stride_path, "allow_terminal_stride_path"),
   };
 }
 
@@ -755,9 +772,8 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
   Object.assign(fieldUsage, pathDeltaUsage);
   const [strideDecision, strideUsage] = normalizeStrideDecision(updatePacket.stride_decision,
     (field, value, limit) => boundedPublicText(field, value, limit, diagnostics));
-  const allowedStridePaths = request.allow_terminal_stride_path
-    ? ["continue", "no_change", "replan", "stop"]
-    : ["continue", "no_change", "replan"];
+  // The live stride strategy always admits a supported terminal stop path.
+  const allowedStridePaths = ["continue", "no_change", "replan", "stop"];
   // An oversized list has not supplied a validated evidence set yet; report its
   // count first rather than diagnosing the temporary placeholder as missing.
   if (diagnostics.completeUsage && strideDecision && (!pathDelta || !allowedStridePaths.includes(String(pathDelta.outcome)) ||
@@ -819,6 +835,9 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
       fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
     }
     if (strideDecision.previous_review) fieldLimits["stride_decision.previous_review.lesson"] = STRIDE_REVIEW_LIMIT;
+    if (strideDecision.meta_goal) for (const [field, limit] of Object.entries(STRIDE_META_GOAL_LIMITS)) {
+      if (Object.hasOwn(strideDecision.meta_goal as JsonObject, field)) fieldLimits[`stride_decision.meta_goal.${field}`] = limit;
+    }
     if (strideDecision.explore_review) fieldLimits["stride_decision.explore_review.reason"] = STRIDE_REVIEW_LIMIT;
   }
   fieldLimits["fallback_declarations"] = VISION_FALLBACK_DECLARATION_ENTRY_LIMIT;
@@ -881,6 +900,25 @@ function existingVisionContinuityBasis(
     kind: "existing_vision_unchanged",
     vision_generated_at: generatedAt.trim(),
   };
+}
+
+function materialOutcomeCheckpointFailures(
+  vision: JsonObject,
+): string[] {
+  let closed = false;
+  try {
+    closed = lifecycle.closed_states.includes(normalizeGoalVisionState(vision.state));
+  } catch {
+    // Invalid lifecycle state is not evidence of a closed frontier.
+  }
+  if (closed) return [];
+
+  const path = optionalObject(vision.path_delta, "agent_vision.path_delta");
+  if (path === null) return [];
+  const outcome = compactText(path.outcome);
+  return (OUTCOME_CHECKPOINT_CONTINUATION_OUTCOMES as readonly string[]).includes(outcome)
+    ? []
+    : ["path_outcome_valid"];
 }
 
 function deliveryBoundary(value: unknown): DeliveryBoundary {
@@ -1018,17 +1056,38 @@ export function buildVisionCheckpoint(value: unknown): JsonObject {
     trigger.kind !== "in_flight_continuation"
   );
   const required = requiredTriggers.length > 0 || unchanged !== null;
+  const materialCloseout = request.delivery_outcome !== "outcome_gap" && triggers.some((trigger) =>
+    trigger.kind === "material_delivery_outcome"
+  );
+  const patchedFailures = request.agent_vision !== null && materialCloseout
+    ? materialOutcomeCheckpointFailures(
+      request.agent_vision,
+    )
+    : [];
+  const unchangedBasis = unchanged !== null
+    ? existingVisionContinuityBasis(request.existing_agent_vision)
+    : null;
+  const unchangedFailures =
+    unchanged !== null && request.existing_agent_vision !== null && materialCloseout
+      ? materialOutcomeCheckpointFailures(
+        request.existing_agent_vision,
+      )
+      : [];
   let decision: VisionCheckpointDecision;
   let satisfied: boolean;
-  if (request.agent_vision !== null) {
+  let unqualifiedComponents: string[] = [];
+  if (request.agent_vision !== null && patchedFailures.length === 0) {
     decision = "patched";
     satisfied = true;
-  } else if (unchanged !== null && request.existing_agent_vision !== null) {
+  } else if (unchanged !== null && request.existing_agent_vision !== null && unchangedFailures.length === 0) {
     decision = "unchanged_with_reason";
     satisfied = true;
   } else if (unchanged !== null || required) {
     decision = "missing_required";
     satisfied = false;
+    unqualifiedComponents = patchedFailures.length > 0
+      ? patchedFailures
+      : unchangedFailures;
   } else {
     decision = "not_required";
     satisfied = true;
@@ -1046,14 +1105,14 @@ export function buildVisionCheckpoint(value: unknown): JsonObject {
   if (request.agent_vision !== null) {
     checkpoint.agent_vision_state = request.agent_vision.state;
   }
+  if (unqualifiedComponents.length > 0) {
+    checkpoint.unqualified_components = unqualifiedComponents;
+  }
   if (unchanged !== null && request.existing_agent_vision !== null) {
     checkpoint.unchanged_reason = unchanged;
     checkpoint.agent_vision_state = request.existing_agent_vision.state;
-    const continuityBasis = existingVisionContinuityBasis(
-      request.existing_agent_vision,
-    );
-    if (continuityBasis !== null) {
-      checkpoint.continuity_basis = continuityBasis;
+    if (unchangedBasis !== null) {
+      checkpoint.continuity_basis = unchangedBasis;
     }
   } else if (unchanged !== null) {
     checkpoint.missing_baseline = true;

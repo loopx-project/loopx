@@ -20,13 +20,14 @@ export const researchSourceRecoveryScenario = {
   async run({browser}: {browser: Pick<Browser, "newPage">}) {
     const temporary = await mkdtemp(resolve(tmpdir(), "loopx-research-recovery-"));
     const fault = resolve(temporary, "unavailable");
-    const fixturePaths = ["on", "off"].map(arm => resolve(root,
-      `apps/presentation/dashboard/src/data/fixtures/edgebench-grid-context-${arm}-20261103-history.json`));
+    const fixturePaths = ["on", "off"].map(arm => legacyDashboardPath(root,
+      `src/data/fixtures/edgebench-grid-context-${arm}-20261103-history.json`));
     const originals = await Promise.all(fixturePaths.map(path => readFile(path, "utf8")));
     const captures: CapturedHistory[] = originals.map(value => JSON.parse(value));
     assert.equal(captures[0].goal_id, captures[1].goal_id, "Physical sources can share one logical Goal id");
     const backend = spawn(resolveTestPython(), ["-u", "-c", `
 import json, pathlib, sys, threading
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 from loopx.presentation.runtime_workspace import RuntimeWorkspaceServer
 from loopx.presentation.chat_bundle import validate_bundle
 from loopx.control_plane.status.goal_source import GoalSource
@@ -113,7 +114,9 @@ threading.Event().wait()
         await page.screenshot({path:resolve(output, `source-recovered-${language}-1440.png`)});
         // Recovered data must be the new source's original records, including its
         // negative findings, rather than a renamed or summarized old snapshot.
-        await page.getByRole("button", {name:zh ? "搜索研究记录" : "Search research records",exact:true}).click();
+        const searchName = zh ? "搜索研究记录" : "Search research records";
+        const searchButton = page.getByRole("button", {name:searchName,exact:true});
+        await searchButton.click();
         const records = page.locator(".research-record-search");
         const downloading = page.waitForEvent("download");
         await records.getByRole("button", {name:zh ? "下载匹配记录（JSON）" : "Download matches (JSON)",exact:true}).click();
@@ -126,11 +129,34 @@ threading.Event().wait()
           }
           assert.deepEqual(exported.records[index].measurements ?? [], original.measurements ?? []);
         }
+        const firstRecord = records.locator(".research-history-records > li:first-child > details");
+        await firstRecord.locator(":scope > summary").press("Enter");
+        const expandedRecord = records.locator(".research-history-records > li:first-child > details[open]");
+        await expandedRecord.waitFor();
+        await page.waitForURL(url => {
+          const reading = url.searchParams.get("research_records");
+          return reading !== null && JSON.parse(reading).expanded.length === 1;
+        });
+        const readingUrl = page.url();
+        const drawerSummary = page.locator(".research-history-all-records > summary");
+        await drawerSummary.press("Enter");
+        await records.waitFor({state:"detached"});
+        await searchButton.press("Enter");
+        await expandedRecord.waitFor();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await page.getByRole("searchbox", {name:searchName,exact:true}).evaluate(
+          input => input === document.activeElement), true, "Reopening from the search button focuses the search input");
+        assert.equal(page.url(), readingUrl, "Opening search preserves the previously expanded record");
         await page.goBack();
         await page.getByRole("heading", {name:captures[0].display_name,exact:true}).waitFor();
         await coverage.filter({hasText:"33 / 33"}).waitFor();
+        assert.equal(await records.count(), 0, "Back returns to the previous source's closed drawer");
         await page.goForward();
         await coverage.filter({hasText:"11 / 11"}).waitFor();
+        await expandedRecord.waitFor();
+        assert.equal(page.url(), readingUrl, "Forward restores the saved drawer and record in their source");
+        await page.waitForFunction(() => document.activeElement?.matches(
+          ".research-history-records > li:first-child > details[open] > summary"));
 
         const empty = analysisReadback("c");
         empty.pack.result = null;

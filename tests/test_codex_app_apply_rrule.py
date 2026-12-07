@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import build_parser
+from loopx.control_plane.quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION
 from scripts.codex_app_apply_rrule import (
     _load_scheduler_hint,
     _now_ms,
@@ -53,7 +55,7 @@ def _write_toml(path: Path) -> None:
 
 def _write_db(path: Path, *, rrule: str = "FREQ=MINUTELY;INTERVAL=3") -> None:
     connection = sqlite3.connect(str(path))
-    try:
+    with closing(connection):
         connection.execute(
             "CREATE TABLE automations ("
             "id TEXT PRIMARY KEY, name TEXT, prompt TEXT, status TEXT, "
@@ -76,8 +78,6 @@ def _write_db(path: Path, *, rrule: str = "FREQ=MINUTELY;INTERVAL=3") -> None:
             ),
         )
         connection.commit()
-    finally:
-        connection.close()
 
 
 def _hint_payload(*, apply_needed: bool, ack_needed: bool = False) -> dict:
@@ -167,6 +167,37 @@ def test_scheduler_hint_replays_parent_turn_without_synthetic_capabilities(
     assert "--available-capability" not in calls[0]
 
 
+@pytest.mark.parametrize("has_canonical_hint", [True, False])
+def test_complete_hint_uses_only_canonical_scheduler_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_canonical_hint: bool
+) -> None:
+    payload = _hint_payload(apply_needed=True)
+    payload["schema_version"] = COMPLETE_TURN_DECISION_VERSION
+    canonical = {"stateful_backoff": {"apply_needed": False, "ack_needed": True}}
+    if has_canonical_hint:
+        payload["scheduler_hint"]["app_automation"] = canonical
+    bound_root = tmp_path / "original-runtime"
+
+    def fake_run(command, **kwargs):
+        option = command.index("--runtime-root")
+        assert command[option + 1] == str(bound_root)
+        assert command[option + 2 : option + 4] == ["quota", "should-run"]
+        return _FakeCompleted(payload)
+
+    monkeypatch.setattr("scripts.codex_app_apply_rrule.subprocess.run", fake_run)
+    app, state = _load_scheduler_hint(
+        loopx="loopx",
+        registry=tmp_path / "registry.json",
+        goal_id="loopx-meta",
+        agent_id="codex-fixture",
+        parent_turn_instance_id="original-turn",
+        capabilities=[],
+        runtime_root=bound_root,
+    )
+    assert app == (canonical if has_canonical_hint else {})
+    assert state.get("apply_needed") is not True
+
+
 def test_default_app_stores_follow_codex_home_and_capabilities_are_explicit(
     tmp_path: Path,
     monkeypatch,
@@ -176,7 +207,14 @@ def test_default_app_stores_follow_codex_home_and_capabilities_are_explicit(
 
     defaults = _parse_args(["--agent-id", "codex-fixture"])
     assert defaults.automations_root == codex_home / "automations"
-    assert defaults.db_path == codex_home / "sqlite/codex-dev.db"
+    assert defaults.db_path == codex_home / "sqlite/codex.db"
+    defaults.db_path.parent.mkdir(parents=True)
+    legacy = codex_home / "sqlite/codex-dev.db"
+    legacy.touch()
+    assert _parse_args(["--agent-id", "codex-fixture"]).db_path == legacy
+    defaults.db_path.touch()
+    assert _parse_args(["--agent-id", "codex-fixture"]).db_path == defaults.db_path
+    assert _parse_args(["--agent-id", "codex-fixture", "--db-path", str(legacy)]).db_path == legacy
     assert defaults.capability == []
 
     explicit = _parse_args(
@@ -279,12 +317,10 @@ def test_apply_updates_toml_db_and_runs_ack(
         encoding="utf-8"
     )
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=5",)
     assert calls and calls[0][0] == "loopx"
     assert any("scheduler-ack-current" in call for call in calls)
@@ -324,12 +360,10 @@ def test_dry_run_writes_nothing(tmp_path: Path, monkeypatch) -> None:
         encoding="utf-8"
     )
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=3",)
     assert not list(tmp_path.glob("codex-dev.db.bak-*"))
     assert all("scheduler-ack-current" not in call for call in calls)
@@ -388,12 +422,10 @@ def test_update_toml_and_sqlite_helpers(tmp_path: Path) -> None:
     )
     assert (tmp_path / "store.db.bak").exists()
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT rrule FROM automations WHERE id='loopx'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row == ("FREQ=MINUTELY;INTERVAL=10",)
 
 
@@ -404,6 +436,7 @@ def test_apply_creates_missing_automation_toml_and_sqlite(
     automations_root = tmp_path / "automations"
     db_path = tmp_path / "codex-dev.db"
     registry_path = tmp_path / "registry.json"
+    runtime_root = tmp_path / "original-runtime"
     sqlite3.connect(str(db_path)).close()
     registry_path.write_text(
         json.dumps(
@@ -429,6 +462,9 @@ def test_apply_creates_missing_automation_toml_and_sqlite(
     calls: list[list[str]] = []
 
     def fake_run(command, **kwargs):
+        if "should-run" in command or "heartbeat-prompt" in command:
+            option = command.index("--runtime-root")
+            assert command[option + 1] == str(runtime_root)
         if "should-run" in command:
             return _FakeCompleted(_hint_payload(apply_needed=True))
         if "heartbeat-prompt" in command:
@@ -454,6 +490,8 @@ def test_apply_creates_missing_automation_toml_and_sqlite(
             str(db_path),
             "--registry",
             str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
             "--goal-id",
             "goal",
             "--agent-id",
@@ -476,13 +514,11 @@ def test_apply_creates_missing_automation_toml_and_sqlite(
     )
 
     connection = sqlite3.connect(str(db_path))
-    try:
+    with closing(connection):
         row = connection.execute(
             "SELECT id, rrule, prompt, cwds FROM automations "
             "WHERE id='loopx-goal-agent'"
         ).fetchone()
-    finally:
-        connection.close()
     assert row is not None
     assert row[1] == "FREQ=MINUTELY;INTERVAL=5"
     assert "Advance `goal`" in row[2]

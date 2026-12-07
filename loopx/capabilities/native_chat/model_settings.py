@@ -20,11 +20,22 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         executor_model: Mapping[str, Any] | None, agent_config: Mapping[str, str] | None,
         execution_mode: bool) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Share native-provider selection; the existing manager owner decides policy."""
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_agent_objective, manager_model_config
+    from ...chat_manager import (
+        MANAGER_AGENT_GOAL_ID,
+        is_private_global_manager_scope,
+        manager_agent_objective,
+        manager_model_config,
+    )
     profile = (dict(manager_runtime or controller.manager_runtime_profile())
                if goal_id == MANAGER_AGENT_GOAL_ID else None)
     if profile is not None:
-        objective = manager_agent_objective(str(profile["runtime_profile"]))
+        raw_scope = profile.get("conversation_scope")
+        objective = manager_agent_objective(
+            str(profile["runtime_profile"]),
+            private_global_scope=is_private_global_manager_scope(
+                raw_scope if isinstance(raw_scope, Mapping) else None
+            ),
+        )
     model = (executor_model or manager_model_config(
         endpoint=agent_id, machine_defaults=controller.steward_executor_defaults())
         if goal_id == MANAGER_AGENT_GOAL_ID and not execution_mode else executor_model or {})
@@ -106,7 +117,7 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
     The temporary upstream session is closed before returning.
     """
     from ...chat_agent import CodexChatAgentError, agent_endpoint_error
-    from ... import chat_providers as providers
+    from ...chat import providers
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults
     capability = next((row for row in controller.capabilities() if row["agent_id"] == agent_id), None)
     if capability is None or not capability.get("available"):
@@ -133,14 +144,16 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
             },
         }
     if agent_id == "antigravity":
-        from .antigravity_adapter import ANTIGRAVITY_DEFAULT_MODEL, ANTIGRAVITY_MODEL_OPTIONS
+        from .antigravity_adapter import ANTIGRAVITY_DEFAULT_MODEL, offered_antigravity_model_options
+        options = offered_antigravity_model_options()
         return {
             "agent_id": agent_id,
             "supported": True,
             "model": {
                 "id": "model",
                 "label": "Model",
-                "selected": ANTIGRAVITY_DEFAULT_MODEL,
+                "selected": (ANTIGRAVITY_DEFAULT_MODEL
+                             if any(item["id"] == ANTIGRAVITY_DEFAULT_MODEL for item in options) else None),
                 "options": [
                     {
                         "value": str(item["id"]),
@@ -154,10 +167,14 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
                             if isinstance(effort, dict) and effort.get("reasoning_effort")
                         ],
                     }
-                    for item in ANTIGRAVITY_MODEL_OPTIONS
+                    for item in options
                 ],
             },
         }
+    if capability.get("adapter_kind") == "oar_runtime" and capability.get("oar_runtime_id") == "grok":
+        from ...chat.oar_chat_adapter import grok_chat_model_options
+
+        return grok_chat_model_options(work_dir)
     if str(capability.get("adapter_kind")) != "acp":
         return {"agent_id": agent_id, "model": None, "supported": False}
     adapter = controller._start_adapter(
@@ -182,7 +199,7 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
     owner confirms the requested settings on the same upstream thread.
     """
     from ...chat_agent import CodexChatAgentError
-    from ... import chat_providers as providers
+    from ...chat import providers
     from . import codex_context
     model = normalize_agent_model_id(model)
     if effort is not None:
@@ -217,16 +234,29 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
 
 def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str | None = None,
                              requested_model: str | None = None) -> dict[str, Any]:
-    from ...chat_acp import ACPStdioAdapter
+    from ...chat.acp import ACPStdioAdapter
     from .antigravity_adapter import AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
     from ...chat_agent import CodexChatAgentError
-    settings = adapter.model_settings if isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter)) else {}
+    from ...chat.oar_chat_adapter import OarChatAdapter
+
+    settings = (
+        adapter.model_settings
+        if isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter, OarChatAdapter))
+        else {}
+    )
     confirmed_model = requested_model
     if isinstance(adapter, AntigravityAdapter) and requested_model:
         from .antigravity_adapter import resolve_antigravity_model_placeholder
         confirmed_model, _ = resolve_antigravity_model_placeholder(requested_model, requested_effort)
-    if confirmed_model and isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter)) and adapter.current_model_id != confirmed_model:
+    if (
+        confirmed_model
+        and (
+            isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, AntigravityAdapter))
+            or (isinstance(adapter, OarChatAdapter) and adapter.runtime_id == "grok")
+        )
+        and adapter.current_model_id != confirmed_model
+    ):
         raise CodexChatAgentError("The Agent did not confirm the requested model; no message was sent.",
                                   error_code="unsupported_configuration", gate=None)
     if requested_effort and settings.get("agent_reasoning_effort") != requested_effort:

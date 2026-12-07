@@ -201,12 +201,49 @@ def test_real_capture_authoring_read_does_not_repeat_work_or_spend(tmp_path, mon
         "--decision-output-dir", str(capture), cwd=project)
     assert code == 0, result
     source = json.loads((capture / "decision.json").read_text())
-    authoring = deepcopy(source["replan_action_packet"]["writeback_contract"]["vision_authoring"])
+    assert source["replan_action_packet"]["writeback_contract"]["vision_authoring_ref"] == (
+        "$.interaction_contract.cli_channel.settlement_plan.ordered_steps[1].vision_authoring"
+    )
+    authoring = deepcopy(source["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]["vision_authoring"])
     authoring.pop("minimal_example", None)
     shared = shared_packet(source)
     before = state.read_bytes()
-    run = cli_writer(project, shared, source_digest(shared))
+    run = cli_writer(
+        project,
+        shared,
+        build_turn_envelope(shared)["action_signature"]["source_decision_hash"],
+    )
     assert run.returncode == 0, run.stdout + run.stderr
-    assert json.loads(run.stdout)["writeback_contract"]["vision_authoring"] == authoring
+    unsigned = json.loads(run.stdout)
+    assert unsigned["writeback_contract"]["vision_authoring"] == authoring
+
+    original = capture / "decision.json"
+    original_bytes = original.read_bytes()
+    original_digest = hashlib.sha256(original_bytes).hexdigest()
+    source_hash = build_turn_envelope(source)["action_signature"]["source_decision_hash"]
+    argv = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota", "replan-view",
+            "--decision-file", str(original), "--source-hash", source_hash,
+            "--capture-sha256", original_digest, "--replan-stage", "writeback"]
+    verified = subprocess.run(argv, cwd=project, capture_output=True, text=True)
+    assert verified.returncode == 0, verified.stdout + verified.stderr
+    staged = json.loads(verified.stdout)
+    assert staged["writeback_contract"]["vision_authoring_ref"] == (
+        "$.writeback.settlement_plan.ordered_steps[1].vision_authoring"
+    )
+    assert "vision_authoring" not in staged["writeback_contract"]
+    plan = staged["writeback"]["settlement_plan"]
+    assert plan["identity"] == result["heartbeat_receipt"]["settlement_identity"]
+    owner = deepcopy(plan["ordered_steps"][1]["vision_authoring"])
+    owner.pop("minimal_example", None)
+    assert owner == authoring
+    assert staged["writeback"]["settlement_plan"] == unsigned["writeback"]["settlement_plan"]
+    assert staged["settlement_command"] == unsigned["settlement_command"]
+
+    invalid = argv.copy()
+    invalid[invalid.index("--capture-sha256") + 1] = "0" * 64
+    refused = subprocess.run(invalid, cwd=project, capture_output=True, text=True)
+    assert refused.returncode == 1
+    assert "capture digest mismatch" in json.loads(refused.stdout)["reason"]
+    assert original.read_bytes() == original_bytes
     assert state.read_bytes() == before
     assert _spend_run_count(runtime) == 0

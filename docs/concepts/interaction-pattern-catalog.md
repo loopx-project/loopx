@@ -1212,10 +1212,14 @@ main blocker or keeps following a stale local-only benchmark staging todo.
 
 - a typed machine-configuration namespace is about to change; the built-in
   namespaces are `change_quality_qualification`, `codex_chat`, `context_delivery`,
-  `explore_harness`, `goal_storage`, `manager_runtime`, `periodic_report`, `pull_request_review`,
-  `steward_executor`, and `todo_replan_cadence`. The public catalog returned by
+  `explore_harness`, `goal_closeout`, `goal_storage`, `manager_runtime`,
+  `periodic_report`, `pull_request_review`, `steward_executor`, `steward_memory`,
+  and `todo_replan_cadence`. The public catalog returned by
   `loopx machine-config describe` is authoritative, so this inventory has to stay
   complete rather than approximate;
+- `goal_closeout` configures an optional command for terminal Goal transitions.
+  The local operator sets the command through the machine-config CLI. The
+  Dashboard shows whether a command is configured and can adjust its timeout.
 - `goal_storage` carries the storage target a newly created Goal is fixed to
   (`new_goal_provider`, canonical `sqlite` with hard leases by default; explicit
   `file` and soft-claim creation choices remain available).
@@ -1246,6 +1250,12 @@ main blocker or keeps following a stale local-only benchmark staging todo.
   authority, and it precedes the Chat service environment rather than replacing
   it, so a machine-local decision is editable in the Dashboard and readable from
   `loopx machine-config inspect`;
+- `steward_memory` carries the default-off isolated OpenViking memory setting
+  (`enabled`, `user_space`, `auto_recall`, and `recall_timeout_seconds` from `1`
+  to `15`) for verified owner private Steward conversations. It stores no
+  credentials (`OPENVIKING_*` stays in the Chat host environment and is scrubbed
+  from worker environments) and never leaks into group chats, project
+  conversations, or worker Agents;
 - `loopx machine-config preview` returns a `plan_revision` for the exact
   envelope, namespace patch, removal, or rollback that would be applied;
 - a Goal-level override and a live machine default may both be in scope.
@@ -1328,9 +1338,14 @@ reward signals, oracle information, or unbounded human hints.
 
 **Validation**
 
-- `examples/worker-bridge-active-user-after-start-observation-smoke.py`
-- `examples/worker-bridge-install-contract-smoke.py`
+- [`examples/worker-bridge-active-user-after-start-observation-smoke.py`](https://github.com/loopx-project/loopx/blob/0cd999ca0dd6290c9b48b84bc23c5f6b40630516/examples/worker-bridge-active-user-after-start-observation-smoke.py)
+- [`examples/worker-bridge-install-contract-smoke.py`](https://github.com/loopx-project/loopx/blob/0cd999ca0dd6290c9b48b84bc23c5f6b40630516/examples/worker-bridge-install-contract-smoke.py)
 - benchmark active-user protocol docs.
+
+The linked scripts are historical versions. They were removed from the current
+checkout in [#3267](https://github.com/loopx-project/loopx/pull/3267). Current
+checks include `examples/worker-bridge-active-user-feed-smoke.py` and
+`examples/cli-worker-bridge-command-modularization-smoke.py`.
 
 #### IP-033 Recorded Rejection Is Not Absent Authority
 

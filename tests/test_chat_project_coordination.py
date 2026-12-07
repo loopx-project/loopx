@@ -11,12 +11,13 @@ import pytest
 
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
 from loopx.chat_agent import CodexChatAgentSession, CodexChatAgentError
-from loopx.chat_manager_context import collect_manager_turn_context
+from loopx.chat.manager_context import collect_manager_turn_context
 from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.manager_context import pending
 from loopx.capabilities.manager_context.inspection import ManagerInspection, CONTEXT_TOOL_NAME
 from loopx.capabilities.manager_context.roundtrip import drain, reply_status
+from loopx.control_plane.collaboration.peers import read_inbox
 from tests.control_plane.canonical_authority_fixture import (
     empty_todo_display,
     initialize_canonical_source_fixture,
@@ -87,7 +88,7 @@ def test_stop_during_native_start_binds_current_turn_without_borrowing_previous_
     adapter = CodexAppServerAdapter(native)
     calls = []
 
-    def send(message, *, on_event):
+    def send(message, *, on_event, **_transport_options):
         starting.set()
         assert bind.wait(3)
         on_event("turn.started", {"upstream_turn_id": "current-native"})
@@ -106,7 +107,7 @@ def test_stop_during_native_start_binds_current_turn_without_borrowing_previous_
         turn, _ = controller.submit_turn(session_id=sid, client_turn_id="starting-stop", message="run",
             work_dir=tmp_path, objective="sample")
         tid = turn["turn_id"]
-        assert starting.wait(2)
+        assert starting.wait(2), store.load_turn(sid, tid)
         result, errors = [], []
         def stop():
             try:
@@ -159,7 +160,7 @@ def project(tmp_path, monkeypatch, request):
 
 def test_project_evidence_scopes_before_reads_and_rejects_remote_and_other_goal(project, monkeypatch):
     root, registry, _ = project
-    import loopx.chat_manager_context as context_module
+    import loopx.chat.manager_context as context_module
     original = context_module.build_goal_portfolio
     scopes = []
 
@@ -261,7 +262,9 @@ def test_project_chat_nested_cli_handoff_returns_once_after_restart(project, mon
         cli("reviewer", "acknowledge", "--request-id", cid, "--decision", "adopt", "--reason", "Independent source check")
         cli("reviewer", "report", "--request-id", cid, "--reply-text", "Corrected free cash flow is 25. Periods are not comparable.")
         assert "Corrected free cash flow is 25" in json.dumps(cli("coordinator", "read"))
-        cli("coordinator", "acknowledge-return", "--request-id", cid)
+        read_inbox(root, registry, "research", "coordinator", turn_instance_id="turn-peer")
+        cli("coordinator", "acknowledge-return", "--request-id", cid,
+            "--turn-instance-id", "turn-peer", "--disposition", "accepted")
         cli("coordinator", "report", "--request-id", request_id, "--reply-text",
             "Adopted the peer finding: corrected cash flow is 25; no growth inference across different periods.")
         assert not pending(root, "other", "unrelated")["items"]

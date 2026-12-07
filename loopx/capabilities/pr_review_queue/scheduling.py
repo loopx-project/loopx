@@ -168,12 +168,13 @@ def scheduling_sort_key(
     item: Mapping[str, Any],
     *,
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
-) -> tuple[int, float, float, int]:
+) -> tuple[int, float, float, int, str]:
     return (
         scheduling_tier(item, review_priority=review_priority),
         _timestamp_epoch(item.get("review_ready_at")),
         _timestamp_epoch(item.get("created_at")),
         int(item.get("number") or 0),
+        str(item.get("repository") or "").casefold(),
     )
 
 

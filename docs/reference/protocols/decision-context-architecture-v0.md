@@ -5,8 +5,11 @@ Status: experimental contract
 ## Position
 
 Decision Context is a built-in, default-off, goal-scoped LoopX capability. It
-runs above LoopX Core, consumes Core truth, and does not enter
-`loopx/control_plane/` or alter todo, gate, quota, or authority semantics.
+runs above LoopX Core, consumes Core truth, and does not alter Core todo, gate,
+quota eligibility, or authority semantics; its optional host-local turn-start
+hook binding uses the TypeScript capability-hook owner seam under
+`loopx/control_plane/capabilities/decision_context_hook.ts` without moving
+domain scoring, source adapters, or decision recommendations into Core.
 
 ```mermaid
 flowchart TD
@@ -75,11 +78,16 @@ packet fingerprint and requires authority confirmation. It is not Core truth.
 
 ### `decision_review_receipt_v0`
 
-The settlement layer records one of four dispositions:
+The settlement layer records one of five dispositions:
 
 - `approve`, `reject`, and `defer` exact-read an existing `user_gate` event whose
   scope is `direction:action:<proposal-packet-ref>`;
-- `no_change` requires an explicit semantic rebase receipt and creates no gate.
+- `no_change` requires an explicit no-material-change semantic rebase and creates no gate;
+- `observed` records reviewed material facts without proposing or authorizing an
+  action. It requires a material-change rebase and rejects proposal/gate references.
+
+An empty rebase cannot be settled. Reading or capturing source items alone does
+not prove semantic review; previews validate the same evidence chain before any write.
 
 The receipt proves that the evidence batch was reviewed or found immaterial. It
 allows private source cursors to advance after validated lifecycle writeback,
@@ -261,6 +269,14 @@ registering a private adapter in the public package. Activation projects only
 `runtime-bound`; the adapter name, config, locator, payload, and cursor remain
 private. Missing or mismatched runtime providers fail open without advancing a
 cursor.
+
+Host-local turn-start integration (`decision_context.turn_context`) follows the
+same default-off and read-only boundary: an explicit CAS-managed binding under
+`<runtime-root>/decision-context/agent-bindings/` opts one registered
+`(goal_id, agent_id)` into a public-safe `decision_context_hook_view_v1`
+observation on `quota should-run` and `turn run-once`, omitting private
+locators, cursors, and source bodies while leaving review settlement and cursor
+commits untouched.
 
 ### P1: first dogfood
 

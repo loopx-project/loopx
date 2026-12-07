@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .command_invocation import command_argv
-from .python_install_owner import installed_loopx_distribution
+from .python_install_owner import (
+    distribution_record_path,
+    installed_loopx_distribution,
+    verified_distribution_console,
+)
 from .release_manifest import release_runtime_identity
 
 
@@ -131,14 +135,15 @@ def _distribution_command_summary(command_path: Path | None) -> dict[str, Any]:
             "error": "distribution_missing",
         }
 
-    recorded_commands: list[Path] = []
+    recorded_commands: set[Path] = set()
+    verified_commands: set[Path] = set()
     recorded_module = False
     resolved_command = command_path.resolve()
     standalone_core = getattr(installed, "name", None) == "loopx-core"
     for item in installed.files or ():
         if standalone_core and str(item) == "loopx/entrypoint.py":
             recorded_module = (
-                Path(item.locate()).resolve() == resolved_command
+                distribution_record_path(item).resolve() == resolved_command
                 == Path(__file__).with_name("entrypoint.py").resolve()
             )
         if Path(str(item)).name.lower() not in {
@@ -147,20 +152,16 @@ def _distribution_command_summary(command_path: Path | None) -> dict[str, Any]:
             "loopx-script.py",
         }:
             continue
-        try:
-            resolved_path = Path(item.locate()).resolve()
-        except OSError:
-            continue
-        if resolved_path not in recorded_commands:
-            recorded_commands.append(resolved_path)
-    recorded_commands.sort(key=str)
+        recorded = distribution_record_path(item)
+        verified = verified_distribution_console(recorded)
+        recorded_commands.add(verified if verified is not None else recorded)
+        if verified is not None:
+            verified_commands.add(verified)
     return {
-        "ok": resolved_command in recorded_commands or (
-            recorded_module and any(path.is_file() for path in recorded_commands)
-        ),
+        "ok": resolved_command in verified_commands or (recorded_module and bool(verified_commands)),
         **({"distribution_name": "loopx-core"} if getattr(installed, "name", None) == "loopx-core" else {}),
         "command": str(resolved_command),
-        "recorded_commands": [str(path) for path in recorded_commands],
+        "recorded_commands": sorted(str(path) for path in recorded_commands),
         "error": None if recorded_commands else "console_script_not_recorded",
     }
 
@@ -236,14 +237,15 @@ def collect_python_distribution_checks(
     """Validate a wheel/sdist install without requiring source-only wrappers."""
 
     distribution_command = _distribution_command_summary(command_path)
+    verified_command = Path(distribution_command["command"]) if distribution_command["ok"] else None
     standalone_core = distribution_command.get("distribution_name") == "loopx-core"
     imports = _import_summary(CORE_CLI_IMPORTS) if standalone_core else _import_summary()
-    if standalone_core and command_path == Path(__file__).with_name("entrypoint.py").resolve():
+    if standalone_core and verified_command == Path(__file__).with_name("entrypoint.py").resolve():
         commands = _command_summary(
-            command_path, invocation_argv=[sys.executable, "-I", "-m", "loopx.entrypoint"],
+            verified_command, invocation_argv=[sys.executable, "-I", "-m", "loopx.entrypoint"],
         )
     else:
-        commands = _command_summary(command_path)
+        commands = _command_summary(verified_command)
     package_paths = _package_path_summary(
         package_root,
         CORE_DISTRIBUTION_PATHS if standalone_core else REPRESENTATIVE_DISTRIBUTION_PATHS,
@@ -302,6 +304,132 @@ def collect_deep_install_checks(
     )
 
 
+def collect_companion_distribution_diagnostics(
+    *,
+    runtime_identity: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Inspect installed optional companion wheels for standalone loopx-core."""
+    from importlib.util import find_spec
+
+    if find_spec("loopx.cli") is not None:
+        return [], [], None
+    try:
+        installed = installed_loopx_distribution(distribution)
+    except PackageNotFoundError:
+        return [], [], None
+    if getattr(installed, "name", None) != "loopx-core":
+        return [], [], None
+    from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution
+    from .capabilities.benchmark_toolkit.catalog_entry import inspect_benchmark_toolkit_distribution
+    from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
+    from .capabilities.issue_fix.catalog_entry import inspect_issue_fix_workflow_distribution
+    from .capabilities.pr_review_queue.catalog_entry import inspect_pull_request_review_distribution
+    from .cli_runtime import inspect_workspace_distribution
+
+    inspectors = (
+        inspect_workspace_distribution,
+        inspect_benchmark_toolkit_distribution,
+        inspect_agent_turn_recall_distribution,
+        inspect_pull_request_review_distribution,
+        inspect_issue_fix_workflow_distribution,
+        inspect_research_workflow_distribution,
+    )
+    companions = [
+        item
+        for item in (inspect_fn(builtin_cli_present=False) for inspect_fn in inspectors)
+        if item["installed"]
+    ]
+    checks: list[dict[str, Any]] = []
+    fix_parts: list[str] = []
+    if companions:
+        failing = [item for item in companions if not item["ready"]]
+        if failing:
+            details: list[str] = []
+            for item in failing:
+                missing = [
+                    *item["missing_modules"],
+                    *item["missing_resources"],
+                    *item["unowned_modules"],
+                    *item["unowned_resources"],
+                ]
+                installed_version = item["version"]
+                distribution_label = item["distribution"]
+                if installed_version is not None:
+                    distribution_label = f"{distribution_label}=={installed_version}"
+                summary = (
+                    f"{distribution_label} "
+                    f"(core=={item['core_version']}): {','.join(item['reasons'])}"
+                )
+                if missing:
+                    summary += f" [{', '.join(missing)}]"
+                details.append(summary)
+                if item["core_version"]:
+                    fix_parts.append(
+                        f"Reinstall matching `{item['distribution']}=={item['core_version']}` "
+                        f"or uninstall `{item['distribution']}`."
+                    )
+                else:
+                    fix_parts.append(
+                        f"Reinstall matching `{item['distribution']}` or uninstall `{item['distribution']}`."
+                    )
+            checks.append(
+                {
+                    "id": "companion_distributions_compatible",
+                    "required": True,
+                    "ok": False,
+                    "detail": "; ".join(details),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "id": "companion_distributions_compatible",
+                    "required": True,
+                    "ok": True,
+                    "detail": "; ".join(
+                        f"{item['distribution']}=={item['version']} (core=={item['core_version']})"
+                        for item in companions
+                    ),
+                }
+            )
+    else:
+        checks.append(
+            {
+                "id": "companion_distributions_compatible",
+                "required": False,
+                "ok": True,
+                "applicable": False,
+                "detail": "no optional companion distributions installed",
+            }
+        )
+    if runtime_identity is not None and not runtime_identity.get("release_id"):
+        fingerprint = runtime_identity.get("package_fingerprint")
+        fingerprint_ok = isinstance(fingerprint, str) and fingerprint.startswith("sha256:")
+        checks.append(
+            {
+                "id": "package_runtime_fingerprint",
+                "required": True,
+                "ok": fingerprint_ok,
+                "detail": (
+                    str(fingerprint)
+                    if fingerprint_ok
+                    else "runtime fingerprint unavailable (version mismatch, missing recorded files, or unowned files in package tree)"
+                ),
+            }
+        )
+        if not fingerprint_ok and not fix_parts:
+            companion_names = ", ".join(f"`{item['distribution']}`" for item in companions)
+            if companion_names:
+                fix_parts.append(
+                    f"Repair or reinstall `loopx-core` and installed companions ({companion_names}) at the exact Core version."
+                )
+            else:
+                fix_parts.append(
+                    "Repair or reinstall `loopx-core` and any optional companion wheel at the exact Core version."
+                )
+    return companions, checks, " ".join(fix_parts) if fix_parts else None
+
+
 def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
     """Validate the package/toolchain without opening registered user projects.
 
@@ -311,27 +439,36 @@ def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
     """
     from .control_plane.effect_runtime import collect_effect_runtime_readiness
     from .command_invocation import resolve_command_path
-    from .doctor import current_script_invocation_path, python_distribution_install
+    from .doctor import doctor_invocation_path, python_distribution_install
 
-    invocation = current_script_invocation_path()
-    command = invocation or resolve_command_path("loopx")
+    invocation, module_owns_route = doctor_invocation_path()
+    command = invocation if module_owns_route else invocation or resolve_command_path("loopx")
     package_root = Path(__file__).resolve().parents[1]
     selected = os.environ.get("LOOPX_RELEASE_ROOT")
     runtime = collect_effect_runtime_readiness(deep=deep)
+    runtime_identity = release_runtime_identity()
+    companions, companion_checks, companion_fix = collect_companion_distribution_diagnostics(
+        runtime_identity=runtime_identity,
+    )
     checks = [
         {"id": "command_available", "required": True, "ok": command is not None},
         {"id": "typescript_effect_runtime_ready", "required": True,
          "ok": bool(runtime.get("ready")), "detail": runtime.get("status")},
+        *companion_checks,
     ]
     payload: dict[str, Any] = {
         "mode": "deep" if deep else "standard",
         "scope": "installation_only",
-        "service_runtime_identity": release_runtime_identity(),
+        "service_runtime_identity": runtime_identity,
         "python": {"executable": sys.executable},
         "checks": checks,
         "typescript_control_plane": runtime,
         "path": {"loopx": str(command) if command else None},
     }
+    if companions:
+        payload["companion_distributions"] = companions
+    if companion_fix:
+        payload["fix"] = companion_fix
     if deep:
         candidate = collect_deep_install_checks(
             command_path=command,

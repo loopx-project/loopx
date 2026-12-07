@@ -15,19 +15,12 @@ from ...control_plane.capability_hooks import (
     TurnStartHookRegistration,
     TurnStartContextProjector,
     dispatch_turn_start_hooks,
+    merge_turn_start_dispatch,
 )
 from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...explore_graph import compact_explore_graph_policy
 from ...control_plane.todos.list_readback import list_goal_todos
-from .result_log import (
-    build_explore_result_projection,
-    explore_result_log_path,
-    load_explore_result_events_strict,
-)
-from .todo_branch_plan import (
-    build_explore_todo_branch_plan,
-    resolve_todo_branch_plan_gate,
-)
+from .harness_gate import resolve_todo_branch_plan_gate
 
 
 def _policy(registry_path: Path, goal_id: str, runtime_root: Path | None = None) -> tuple[dict[str, Any], Any, dict[str, Any]]:
@@ -81,6 +74,8 @@ def project_work_yardstick_sources(
     """
     if not enabled:
         return []
+    from .result_log import build_explore_result_projection
+
     requests = effect_runtime_result("work_item.yardstick.sources", {
         "yardstick_enabled": enabled, "work_todos": work_todos,
         "goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id, "result_node": result_node,
@@ -121,10 +116,22 @@ def explore_turn_context(
     )
     from ..todo_replan_cadence.machine_defaults import work_yardstick_enabled
     yardstick = work_yardstick_enabled(goal, runtime_root)
-    projection, plan, focus, todos = {}, {}, {}, {}
+    research_ready = True
+    if graph or gate["enabled"]:
+        from ..deep_research.catalog_entry import research_workflows_installed
+
+        research_ready = research_workflows_installed()
+    projection, focus, todos = {}, {}, {}
+    plan: Mapping[str, object] = {}
     page_tasks = {row["todo_id"] for row in review_pages
                   if isinstance(row, Mapping) and isinstance(row.get("todo_id"), str)} if isinstance(review_pages, list) else set()
     if graph or gate["enabled"]:
+        from .result_log import (
+            build_explore_result_projection,
+            explore_result_log_path,
+            load_explore_result_events_strict,
+        )
+
         events = load_explore_result_events_strict(
             explore_result_log_path(runtime_root, goal_id), goal_id=goal_id
         )
@@ -145,8 +152,11 @@ def explore_turn_context(
             status="open",
             agent_id=agent_id,
             runtime_root_arg=str(runtime_root),
+            include_acceptance=False,
         )
-    if gate["enabled"]:
+    if gate["enabled"] and research_ready:
+        from .todo_branch_plan import build_explore_todo_branch_plan
+
         plan = build_explore_todo_branch_plan(
             goal_id=goal_id,
             agent_id=agent_id,
@@ -170,6 +180,18 @@ def explore_turn_context(
         for row in todos.get("todos", [])] if yardstick else []
     sources = []
     if yardstick and graph:
+        if todo_id is not None and result_node is None and preferred_yardstick_todo_id is None:
+            from ...control_plane.work_items.replan_context_codec import todo_stride_meta_goal_index
+
+            # Carry binding facts only for a task with a question source. The
+            # opening matches the actual question from its captured decision.
+            try:
+                question_index = todo_stride_meta_goal_index(
+                    runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id, goal_ref=goal)
+            except OSError:
+                question_index = None
+            if question_index is not None:
+                preferred_yardstick_todo_id = todo_id
         sources = project_work_yardstick_sources(events=events, projection=projection,
             goal_id=goal_id, agent_id=agent_id, work_todos=work_todos, enabled=yardstick,
             todo_id=todo_id, result_node=result_node, preferred_yardstick_todo_id=preferred_yardstick_todo_id)
@@ -182,6 +204,7 @@ def explore_turn_context(
             "harness_gate": gate,
             "projection": projection,
             "plan": plan,
+            **({"research_workflows_ready": False} if not research_ready else {}),
             **({"yardstick_enabled": True, "work_todos": work_todos, "yardstick_sources": sources,
                 "preferred_yardstick_todo_id": preferred_yardstick_todo_id} if yardstick else {}),
             **focus,
@@ -296,21 +319,14 @@ def extend_turn_start_dispatch(
         },
     )
     extra = dispatch_turn_start_hooks((hook,))
-    result = dict(dispatch or {})
-    for key in ("results", "required_reads", "failures", "contexts"):
-        if key == "contexts" and not extra.get(key):
-            continue
-        result[key] = list(result.get(key) or []) + list(extra.get(key) or [])
-    for key in ("registered_count", "invoked_count"):
-        result[key] = int(result.get(key) or 0) + int(extra.get(key) or 0)
-    return result
+    return merge_turn_start_dispatch(dispatch, extra, include_contexts=True)
 
 
 def project_settlement_attachment(plan: dict[str, Any], *, registry_path: Path, runtime_root: Path | None = None) -> dict[str, Any]:
     """Compose the existing optional result option into a Todo-bound CLI plan.
 
     Registry access and hook dispatch are adapters. The typed Explore owner
-    supplies the guidance; neither the ordinary command nor obligations change.
+    supplies the guidance.
     """
     identity = plan.get("identity") or {}
     if not identity.get("todo_id") or not identity.get("agent_id"):
@@ -333,7 +349,12 @@ def project_settlement_attachment(plan: dict[str, Any], *, registry_path: Path, 
         projection_slots=("explore_result_attachment",),
         requested_read_scope=("goal.explore_policy",), producer=produce,
     ),))
-    attachment = dispatch["projections"].get("explore_result_attachment")
+    projections = dispatch.get("projections")
+    attachment = (
+        projections.get("explore_result_attachment")
+        if isinstance(projections, Mapping)
+        else None
+    )
     if attachment is None:
         return ({**plan, "capability_hook_failures": dispatch["failures"]}
                 if dispatch["failures"] else plan)

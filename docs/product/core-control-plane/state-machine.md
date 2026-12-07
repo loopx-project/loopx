@@ -5,26 +5,26 @@ cooperating machines that are projected from the same canonical state bodies:
 registry entries, active state, todo metadata, run history, quota events,
 operator gates, scheduler acknowledgements, and projection sinks.
 
-This document is not a new store and not a private incident narrative. It is a
+It is a
 public-safe map over the current repository contracts, especially:
 
 - [`state-definitions.md`](state-definitions.md) for source state bodies and
   derived runtime names;
 - [`interaction-catalog.md`](interaction-catalog.md) for reusable interaction
   patterns;
-- [`loopx/control_plane/todos/contract.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/control_plane/todos/contract.py) for todo status,
+- [`loopx/control_plane/todos/contract.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/contract.py) for todo status,
   task class, decision scope, resume, claim, and monitor metadata fields;
-- [`loopx/quota.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/quota.py) for `quota should-run`, runtime
+- [`loopx/quota.py`](https://github.com/loopx-project/loopx/blob/main/loopx/quota.py) for `quota should-run`, runtime
   states, `effective_action`, `interaction_contract`, spend, and monitor poll
   contracts;
-- [`loopx/control_plane/scheduler/scheduler_hint.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/control_plane/scheduler/scheduler_hint.py)
+- [`loopx/control_plane/scheduler/scheduler_hint.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/scheduler/scheduler_hint.py)
   for cadence/backoff/reset-token behavior;
 - [`goal_vision_replan_contract_v0`](../../reference/protocols/goal-vision-replan-contract-v0.md)
   for bounded per-agent vision, replan transitions, and goal-route projection;
 - cross-agent handoff gate states in
-  [`loopx/control_plane/todos/handoff_gate.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/control_plane/todos/handoff_gate.py);
-- [`loopx/project_map.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/project_map.py) and
-  [`loopx/bootstrap.py`](https://github.com/huangruiteng/loopx/blob/main/loopx/bootstrap.py) for project registration,
+  [`loopx/control_plane/todos/handoff_gate.py`](https://github.com/loopx-project/loopx/blob/main/loopx/control_plane/todos/handoff_gate.py);
+- [`loopx/project_map.py`](https://github.com/loopx-project/loopx/blob/main/loopx/project_map.py) and
+  [`loopx/bootstrap.py`](https://github.com/loopx-project/loopx/blob/main/loopx/bootstrap.py) for project registration,
   read-only-map opt-in, global sync, and host-loop activation.
 
 ## Composition Contract
@@ -41,10 +41,36 @@ settling a Turn and delivering its result have different commit points. A lost
 response or delayed display must not repeat an already committed effect.
 
 For changes crossing these machines, use the
-[composition verification contract](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md):
-name the causal receipts, safety invariants, conditional progress assumptions,
-fault sequences and affected real entrypoints. Preserve independent user and
-agent channels: a scoped user gate can coexist with runnable unrelated work.
+[Verify Tree and semantic state verification contract](../../architecture/rfcs/verify-tree-v0.md):
+name the user outcome, causal receipts, safety invariants, conditional progress
+assumptions, fault sequences and affected real entrypoints. Preserve independent
+user and agent channels: a scoped user gate can coexist with runnable unrelated
+work.
+
+The [Verify Tree architecture](../../architecture/rfcs/verify-tree-v0.md#verify-tree-for-semantic-transitions)
+records the user outcome, required behavior, deciding evidence, and replayable
+counterexamples together across task execution, verifier evolution, and
+subtractive refactoring. Use types for legal representations, model checking
+for relevant event orderings, and small proofs for stable pure rules. Affected
+entrypoints qualify the implementation through independent readback. The
+[PR review and context-folding branches](../../architecture/rfcs/verify-tree-v0.md#self-hosting-branches-and-transfer)
+show how usable local evidence can coexist with an unavailable aggregate result.
+
+### Example: Turn recovery and the next Todo
+
+A Turn can have a committed debit while the next Todo is still awaiting
+publication. After a restart, look up the original effect using its operation
+identity. Recover the committed receipt, retry an authoritatively absent effect
+under current authority, or keep an unknown result pending. The scheduler
+evaluates the next Todo from its current owner, dependencies, and gates. A later
+assignment, deferral, or lease change may invalidate earlier readiness evidence.
+Result delivery and receiver adoption have their own evidence.
+
+The [Verify Tree example](../../architecture/rfcs/verify-tree-v0.md#verify-tree-for-semantic-transitions)
+connects these transitions to behavior checks, the recovery model, and replay
+evidence. A local performance result belongs alongside the behavior it measures.
+Use production replay to qualify behavior and matched end-to-end measurement
+to substantiate cost claims.
 
 ## How The Machines Compose
 

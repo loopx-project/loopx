@@ -1,29 +1,45 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 from ..extensions.runtime import extension_catalog_entries
-from .benchmark_toolkit.catalog_entry import BENCHMARK_TOOLKIT_CATALOG_ENTRY
+from .benchmark_toolkit.catalog_entry import (
+    BENCHMARK_TOOLKIT_CATALOG_ENTRY,
+    BENCHMARK_TOOLKIT_INSTALL_HINT,
+    inspect_benchmark_toolkit_distribution,
+)
 from .integration_branch.catalog_entry import INTEGRATION_BRANCH_CATALOG_ENTRY
 from .repository_change_window.catalog_entry import (
     REPOSITORY_CHANGE_WINDOW_CATALOG_ENTRY,
 )
 from .change_quality.catalog_entry import CHANGE_QUALITY_CATALOG_ENTRY
-from .pr_review_queue.catalog_entry import PR_REVIEW_CATALOG_ENTRY
-from .issue_fix.catalog_entry import ISSUE_FIX_CATALOG_ENTRY
+from .pr_review_queue.catalog_entry import (
+    PR_REVIEW_CATALOG_ENTRY, PR_REVIEW_INSTALL_HINT, inspect_pull_request_review_distribution,
+)
+from .issue_fix.catalog_entry import (
+    ISSUE_FIX_CATALOG_ENTRY, ISSUE_FIX_CORE_CATALOG_ENTRY, ISSUE_FIX_INSTALL_HINT,
+    inspect_issue_fix_workflow_distribution,
+)
 from .decision_context.catalog_entry import DECISION_CONTEXT_CATALOG_ENTRY
 from .project_skill_delivery.catalog_entry import PROJECT_SKILL_DELIVERY_CATALOG_ENTRY
 from .material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_CATALOG_ENTRY
-from .agent_turn_recall.catalog_entry import AGENT_TURN_RECALL_CATALOG_ENTRY
+from .agent_turn_recall.catalog_entry import (
+    AGENT_TURN_RECALL_CATALOG_ENTRY, RECALL_INSTALL_HINT, inspect_agent_turn_recall_distribution,
+)
 from .semantic_preference.catalog_entry import SEMANTIC_PREFERENCE_CATALOG_ENTRY
 from .reward_memory.catalog_entry import REWARD_MEMORY_CATALOG_ENTRY
 from .periodic_report.catalog_entry import PERIODIC_REPORT_CATALOG_ENTRY
 from .content_ops.catalog_entry import CONTENT_OPS_CATALOG_ENTRY
 from .value_connectors.catalog_entry import VALUE_CONNECTORS_CATALOG_ENTRY
 from .explore.catalog_entry import EXPLORE_CATALOG_ENTRY
-from .deep_research.catalog_entry import DEEP_RESEARCH_CATALOG_ENTRY
+from .deep_research.catalog_entry import (
+    DEEP_RESEARCH_CATALOG_ENTRY,
+    RESEARCH_INSTALL_HINT,
+    inspect_research_workflow_distribution,
+)
 from .public_safe_outbound.catalog_entry import PUBLIC_SAFE_OUTBOUND_CATALOG_ENTRY
 from .connector_registry.catalog_entry import CONNECTOR_REGISTRY_CATALOG_ENTRY
 from .external_research.catalog_entry import EXTERNAL_RESEARCH_CATALOG_ENTRY
@@ -139,6 +155,63 @@ def _register_declared_implementation_providers(
         )
 
 
+def _register_companion_provider(registry: CapabilityRegistry, state: Mapping[str, Any]) -> str:
+    provider_id = str(state["distribution"])
+    registry.register_provider(
+        {
+            "id": provider_id,
+            "origin": "builtin",
+            "installed": state["installed"],
+            "ready": state["ready"],
+            **{
+                key: value for key, value in (
+                    ("version", state["version"]),
+                    ("core_version", state["core_version"]),
+                    ("unavailable_reason", state["reason"]),
+                ) if value is not None
+            },
+        }
+    )
+    return provider_id
+
+
+def _record_for_installed_capability(
+    registry: CapabilityRegistry,
+    record: Mapping[str, object],
+    *,
+    builtin_cli_present: bool,
+) -> Mapping[str, object]:
+    if builtin_cli_present:
+        return record
+    if record is BENCHMARK_TOOLKIT_CATALOG_ENTRY:
+        state = inspect_benchmark_toolkit_distribution(builtin_cli_present=False)
+        provider_id = _register_companion_provider(registry, state)
+        updated = dict(record) | {"provider_id": provider_id}
+        if not state["ready"]:
+            updated["next_real_step"] = BENCHMARK_TOOLKIT_INSTALL_HINT
+        return updated
+    if record is AGENT_TURN_RECALL_CATALOG_ENTRY:
+        state = inspect_agent_turn_recall_distribution(builtin_cli_present=False)
+        hint = RECALL_INSTALL_HINT
+    elif record is PR_REVIEW_CATALOG_ENTRY:
+        state = inspect_pull_request_review_distribution(builtin_cli_present=False)
+        hint = PR_REVIEW_INSTALL_HINT
+    elif record is ISSUE_FIX_CATALOG_ENTRY:
+        state = inspect_issue_fix_workflow_distribution(builtin_cli_present=False)
+        hint = ISSUE_FIX_INSTALL_HINT
+        record = ISSUE_FIX_CORE_CATALOG_ENTRY
+    else:
+        return record
+    if state["ready"]:
+        return record
+    if state["installed"]:
+        provider_id = _register_companion_provider(registry, state)
+        return dict(record) | {"provider_id": provider_id, "next_real_step": hint}
+    if not any(provider["id"] == "loopx" for provider in registry.providers()):
+        registry.register_provider({"id": "loopx", "origin": "builtin", "installed": False})
+    return dict(record) | {"provider_id": "loopx", "next_real_step": hint}
+
+
 def build_capability_registry(
     extension_manifest_paths: Iterable[str | Path] = (),
     *,
@@ -155,8 +228,27 @@ def build_capability_registry(
             "ready": True,
         }
     )
+    builtin_cli_present = find_spec("loopx.cli") is not None
+    research_state = (
+        inspect_research_workflow_distribution(builtin_cli_present=False)
+        if not builtin_cli_present
+        else None
+    )
+    research_provider = _register_companion_provider(registry, research_state) if research_state is not None else None
     for record in BUILTIN_CAPABILITIES:
-        registry.register_capability(record)
+        if research_provider is not None and research_state is not None and (
+            record is EXPLORE_CATALOG_ENTRY
+            or record is DEEP_RESEARCH_CATALOG_ENTRY
+            or record is EXTERNAL_RESEARCH_CATALOG_ENTRY
+        ):
+            adapted = dict(record) | {"provider_id": research_provider}
+            if not research_state["ready"]:
+                adapted["next_real_step"] = RESEARCH_INSTALL_HINT
+            registry.register_capability(adapted)
+        else:
+            registry.register_capability(_record_for_installed_capability(
+                registry, record, builtin_cli_present=builtin_cli_present,
+            ))
     for record in BUILTIN_CAPABILITIES:
         _register_declared_implementation_providers(registry, record)
     for manifest in extension_catalog_entries(

@@ -72,7 +72,7 @@ def _obligation() -> dict[str, object]:
     )
 
 
-def _quota_payload(*, include_legacy_receipt: bool = False, stride_strategy: str = "off") -> dict[str, object]:
+def _quota_payload(*, include_legacy_receipt: bool = False) -> dict[str, object]:
     obligation = _obligation()
     item_extra: dict[str, object] = {
         "autonomous_replan_obligation": obligation,
@@ -109,7 +109,7 @@ def _quota_payload(*, include_legacy_receipt: bool = False, stride_strategy: str
         ],
         item_extra=item_extra,
         project_asset_extra={"autonomous_replan_obligation": obligation,
-            **({"execution_profile": {"stride_strategy": stride_strategy, "replan_after_effective_turns": 6}} if stride_strategy != "off" else {})},
+            "execution_profile": {"replan_after_effective_turns": 6}},
     )
     return build_quota_should_run(
         status_payload,
@@ -223,19 +223,33 @@ def test_quota_delivers_coverage_context_and_minimal_replan_action() -> None:
     }
     assert context["coverage_ledger"][0]["surface_id"] == "surface-existing"
     assert 0 < len(action["planning_guidance"]) <= 3
-    assert {key: value for key, value in action.items() if key != "planning_guidance"} == {
+    assert action["stride_control"]["strategy_version"] == "evidence_conditioned_v1"
+    assert {
+        key: value for key, value in action.items()
+        if key not in {"planning_guidance", "writeback_contract", "stride_control"}
+    } == {
         "schema_version": "replan_action_packet_v0",
         "decision": "replan_required",
         "obligation_id": obligation["obligation_id"],
         "uncovered_frontier": context["uncovered_frontier"],
         "required_outcome": "semantic_delta",
-        "writeback_contract": {},
         "allowed_terminal": [
             "exploration_exhausted",
             "blocked",
             "no_followup",
         ],
     }
+    no_followup = action["writeback_contract"]["no_followup_requirements"]
+    assert no_followup["cli_args"] == [
+        "--progress-result-class", "no_followup",
+        "--progress-coverage-scope-id", "<coverage-scope-id>",
+        "--progress-evidence-id", "<evidence-id>",
+        "--agent-vision-json", "<file>",
+    ]
+    assert no_followup["vision_fields"] == {
+        "state": "no_followup", "path_delta.outcome": "stop",
+    }
+    assert no_followup["preserve"] == ["vision_patch"]
     assert payload["interaction_contract"]["agent_channel"][
         "primary_action"
     ] == "produce one typed outcome from the host-projected replan action packet"
@@ -334,8 +348,7 @@ def test_replan_guidance_survives_cli_and_host_compaction_without_new_authority(
     assert envelope["replan_action_packet"] == old_envelope["replan_action_packet"]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_outer_explore_reader_runs_only_for_enabled_replan_context(monkeypatch, enabled):
+def test_outer_explore_reader_runs_unconditionally_for_live_replan_context(monkeypatch):
     from loopx.capabilities.explore import turn_context
 
     calls = []
@@ -344,11 +357,8 @@ def test_outer_explore_reader_runs_only_for_enabled_replan_context(monkeypatch, 
         return {"ok": False, "goal_id": GOAL_ID, "agent_id": AGENT_ID}
 
     monkeypatch.setattr(turn_context, "read_replan_explore_context", read_source)
-    result = _quota_payload(stride_strategy="evidence_conditioned_v1" if enabled else "off")
+    result = _quota_payload()
     assert result["replan_action_packet"]
-    assert len(calls) == int(enabled)
-    if enabled:
-        assert calls[0]["goal_id"] == GOAL_ID and calls[0]["agent_id"] == AGENT_ID
-        assert result["replan_action_packet"]["stride_control"]["explore_basis"]["availability"] == "unavailable"
-    else:
-        assert "stride_control" not in result["replan_action_packet"]
+    assert len(calls) == 1
+    assert calls[0]["goal_id"] == GOAL_ID and calls[0]["agent_id"] == AGENT_ID
+    assert result["replan_action_packet"]["stride_control"]["explore_basis"]["availability"] == "unavailable"

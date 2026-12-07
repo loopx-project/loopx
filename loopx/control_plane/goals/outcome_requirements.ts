@@ -10,16 +10,17 @@ import {decodeOutcomeRecords, encodeOutcomeRecords, OUTCOME_RECORDS_SCHEMA} from
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 import {projectRelations, todoRef} from "../work_items/planning_relations.ts";
-import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "../todos/resume_condition.ts";
+import {evaluateTodoResumeConditions, normalizeTodoResumeWhen, todoResumeDependencyId,
+  TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "../todos/resume_condition.ts";
 import {appendTodoExploreReferences} from "../todos/work_requirements.ts";
 
 export const GOAL_OUTCOMES_SCHEMA = "loopx_goal_outcomes_v0";
 export const OUTCOME_CONTEXT_NAVIGATION_SCHEMA = "outcome_context_navigation_v1";
 interface Requirement extends JsonObject {id: string; description: string}
-interface ReviewItem extends JsonObject {id: string; conclusion: "met" | "unmet" | "uncertain"; evidence_refs: string[]; note: string; basis_digest?: string}
+interface ReviewItem extends JsonObject {id: string; conclusion: "met" | "unmet" | "uncertain"; evidence_refs: string[]; note: string; basis_digest?: string; recorded_for_agent_id?: string}
 interface OutcomeReview extends JsonObject {basis_digest: string; items: ReviewItem[]}
 interface Outcome extends JsonObject {
-  id: string; owner_agent_id: string; objective: string; revision: number;
+  id: string; owner_agent_id: string; declaration_owner_agent_id?: string; objective: string; revision: number;
   requirements: Requirement[]; todo_ids: string[];
   sources: {ref: string; summary: string}[];
   review?: OutcomeReview;
@@ -32,23 +33,62 @@ interface OutcomeState extends JsonObject {
  * Caller values and arbitrary provider/IO errors must never use this marker. */
 export class GoalOutcomeValidationError extends AuthorityStoreProtocolError {}
 
+const OPAQUE_ID_MAX = 128;
+const OPAQUE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:@-]*$/;
+const OPAQUE_ID_HINT = "ASCII letters/digits and . _ : @ -, no '/' paths or spaces";
+
 function requireValue(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new GoalOutcomeValidationError(reason);
 }
+function describeTextFailure(value: unknown, max: number): string {
+  if (typeof value !== "string") {
+    const kind = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+    return `expected string, got ${kind}; max ${max} UTF-16 code units`;
+  }
+  if (value.length === 0) return `must not be empty; max ${max} UTF-16 code units`;
+  if (value.includes("\0")) return `NUL characters are not allowed; max ${max} UTF-16 code units`;
+  if (value !== value.trim()) return `no leading/trailing whitespace; max ${max} UTF-16 code units`;
+  return `got ${value.length} UTF-16 code units, max ${max}`;
+}
 function text(value: unknown, label: string, max = 512): string {
-  requireValue(typeof value === "string" && value === value.trim() && !!value && value.length <= max && !value.includes("\0"), `${label} must be bounded nonempty text`);
+  if (typeof value !== "string" || value !== value.trim() || !value || value.length > max || value.includes("\0")) {
+    throw new GoalOutcomeValidationError(`${label} must be bounded nonempty text (${describeTextFailure(value, max)})`);
+  }
   return value;
 }
+export function isGoalOutcomeIdentifier(value: unknown): value is string {
+  return typeof value === "string" && value.length <= OPAQUE_ID_MAX && value === value.trim()
+    && OPAQUE_ID_PATTERN.test(value);
+}
 function id(value: unknown, label: string): string {
-  const result = text(value, label, 128);
-  requireValue(/^[A-Za-z0-9][A-Za-z0-9_.:@-]*$/.test(result), `${label} must be an opaque identifier`);
-  return result;
+  if (typeof value !== "string" || value !== value.trim() || !value || value.length > OPAQUE_ID_MAX || value.includes("\0")) {
+    const textDetail = describeTextFailure(value, OPAQUE_ID_MAX);
+    const idNote = typeof value === "string" && value.length > OPAQUE_ID_MAX
+      ? `; must also be an opaque identifier (${OPAQUE_ID_HINT})`
+      : "";
+    throw new GoalOutcomeValidationError(`${label} must be bounded nonempty text (${textDetail})${idNote}`);
+  }
+  requireValue(isGoalOutcomeIdentifier(value), `${label} must be an opaque identifier (${OPAQUE_ID_HINT})`);
+  return value;
 }
 function keys(row: JsonObject, required: string[], optional: string[] = []): void {
-  requireValue(required.every(key => Object.hasOwn(row, key)) && Object.keys(row).every(key => [...required, ...optional].includes(key)), "outcome fields are missing or unsupported");
+  const allowed = [...required, ...optional];
+  const missing = required.filter(key => !Object.hasOwn(row, key));
+  const unsupportedCount = Object.keys(row).filter(key => !allowed.includes(key)).length;
+  if (missing.length > 0 || unsupportedCount > 0) {
+    const details = [
+      ...(missing.length > 0 ? [`missing: ${missing.join(", ")}`] : []),
+      ...(unsupportedCount > 0 ? [`unsupported field count: ${unsupportedCount}`] : []),
+      `allowed: ${allowed.join(", ")}`,
+    ];
+    throw new GoalOutcomeValidationError(`outcome fields are missing or unsupported (${details.join("; ")})`);
+  }
 }
 function list(value: unknown, label: string, max: number): unknown[] {
-  requireValue(Array.isArray(value) && value.length <= max, `${label} exceeds its supported capacity`);
+  if (!Array.isArray(value)) {
+    throw new GoalOutcomeValidationError(`${label} must be an array (max ${max} items)`);
+  }
+  requireValue(value.length <= max, `${label} exceeds its supported capacity (got ${value.length} items, max ${max})`);
   return value;
 }
 function unique(values: string[], label: string): void {requireValue(new Set(values).size === values.length, `${label} contains duplicate ids`);}
@@ -68,16 +108,21 @@ function source(value: unknown): {ref: string; summary: string} {
   const row = canonicalAuthorityObject(value, "outcome source"); keys(row, ["ref", "summary"]);
   return {ref: id(row.ref, "source ref"), summary: text(row.summary, "source summary")};
 }
-function reviewItems(value: unknown, max = 32, stored = false): ReviewItem[] {
+function reviewItems(value: unknown, max = 32, storage?: "legacy" | "records"): ReviewItem[] {
   const items = list(value, "review items", max).map(value => {
-    const row = canonicalAuthorityObject(value, "Agent review"); keys(row, ["id", "conclusion", "evidence_refs", "note"], stored ? ["basis_digest"] : []);
+    const row = canonicalAuthorityObject(value, "Agent review");
+    const storedFields = storage === "records" ? ["recorded_for_agent_id", "basis_digest"] : ["recorded_for_agent_id"];
+    keys(row, ["id", "conclusion", "evidence_refs", "note"], storage ? storedFields : []);
     requireValue(row.basis_digest === undefined || typeof row.basis_digest === "string" && BARE_SHA256_PATTERN.test(row.basis_digest), "review basis digest is invalid");
     requireValue(["met", "unmet", "uncertain"].includes(String(row.conclusion)), "review conclusion must be met, unmet or uncertain");
     const evidence = list(row.evidence_refs, "review evidence", 8).map(ref => text(ref, "evidence reference", 1024));
     requireValue(row.conclusion !== "met" || evidence.length > 0, "a met self-assessment requires evidence references");
-    return {id: id(row.id, "review requirement"), conclusion: row.conclusion as ReviewItem["conclusion"], evidence_refs: evidence, note: text(row.note, "review reasoning"), ...(row.basis_digest === undefined ? {} : {basis_digest: String(row.basis_digest)})};
+    return {...(row.recorded_for_agent_id === undefined ? {} : {recorded_for_agent_id: id(row.recorded_for_agent_id, "review Agent")}), id: id(row.id, "review requirement"), conclusion: row.conclusion as ReviewItem["conclusion"], evidence_refs: evidence, note: text(row.note, "review reasoning"), ...(row.basis_digest === undefined ? {} : {basis_digest: String(row.basis_digest)})};
   });
   unique(items.map(row => row.id), "review items"); return items;
+}
+function isAdvancementClass(taskClass: unknown): boolean {
+  return taskClass == null || taskClass === "advancement_task";
 }
 function reviewBasis(outcome: Outcome, work: ReadonlyMap<string, JsonObject>): string {
   return canonicalAuthoritySha256({objective: outcome.objective, requirements: outcome.requirements,
@@ -95,17 +140,18 @@ function readState(head: JsonObject, goalId: string): OutcomeState | null {
   requireValue(goalRef === null || goalRef.goal_id === goalId, "outcome lifetime Goal mismatch");
   const outcomes = list(row.outcomes, "outcomes", capacity(24)).map(value => {
     const o = canonicalAuthorityObject(value, "outcome");
-    keys(o, ["id", "owner_agent_id", "objective", "revision", "requirements", "todo_ids", "sources"], ["review"]);
+    keys(o, ["id", "owner_agent_id", "objective", "revision", "requirements", "todo_ids", "sources"], ["review", "declaration_owner_agent_id"]);
     let review: OutcomeReview | undefined;
     if (o.review !== undefined) {
       const row = canonicalAuthorityObject(o.review, "outcome review"); keys(row, ["basis_digest", "items"]);
       requireValue(typeof row.basis_digest === "string" && BARE_SHA256_PATTERN.test(row.basis_digest), "review basis digest is invalid");
-      review = {basis_digest: row.basis_digest, items: reviewItems(row.items, capacity(32), records)};
+      review = {basis_digest: row.basis_digest, items: reviewItems(row.items, capacity(32), records ? "records" : "legacy")};
     }
     const todoIds = list(o.todo_ids, "outcome work", capacity(64)).map(v => id(v, "Todo id")); unique(todoIds, "outcome work");
     const sources = list(o.sources, "outcome sources", capacity(64)).map(source); unique(sources.map(s => s.ref), "sources");
     const reqs = requirements(o.requirements, capacity(32)); requireValue(reqs.length && sources.length, "outcome requirements and source are required");
-    return {id: id(o.id, "outcome id"), owner_agent_id: id(o.owner_agent_id, "outcome Agent"), objective: text(o.objective, "outcome objective", 1024),
+    return {...(o.declaration_owner_agent_id === undefined ? {} : {declaration_owner_agent_id: id(o.declaration_owner_agent_id, "declaration Agent")}),
+      id: id(o.id, "outcome id"), owner_agent_id: id(o.owner_agent_id, "outcome Agent"), objective: text(o.objective, "outcome objective", 1024),
       revision: revision(o.revision), requirements: reqs, todo_ids: todoIds, sources, ...(review ? {review} : {})};
   });
   unique(outcomes.map(o => o.id), "outcomes");
@@ -156,7 +202,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     }
   }
   const patch = canonicalAuthorityObject(value, "outcome refinement");
-  keys(patch, ["outcome_id"], ["source", "owner_agent_id", "objective", "requirements", "todo_ids", "review", "review_patch", "storage_format"]);
+  keys(patch, ["outcome_id"], ["source", "owner_agent_id", "objective", "requirements", "todo_ids", "review", "review_patch", "storage_format", "withdraw_requirements"]);
   requireValue(patch.storage_format === undefined || patch.storage_format === "records", "unsupported outcome storage format");
   const records = previous?.schema_version === OUTCOME_RECORDS_SCHEMA || patch.storage_format === "records";
   requireValue(patch.review_patch === undefined || records && patch.review === undefined, "review_patch requires record storage and cannot accompany a complete review");
@@ -173,7 +219,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   const links = list(patch.todo_ids === undefined ? [] : patch.todo_ids, "outcome work", 64).map(v => id(v, "Todo id")); unique(links, "outcome work");
   for (const key of links) {
     const todo = todos.get(key);
-    requireValue(todo && todo.role === "agent" && (todo.task_class == null || todo.task_class === "advancement_task"), "outcomes link existing Agent advancement Todos only");
+    requireValue(todo && todo.role === "agent" && isAdvancementClass(todo.task_class), "outcomes link existing Agent advancement Todos only");
     requireValue(actor === null || !todo.claimed_by || todo.claimed_by === actor, "an Agent cannot attach another Agent's claimed work");
   }
   const reqs = new Map((old?.requirements ?? []).map(row => [row.id, row]));
@@ -182,6 +228,18 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   for (const row of additions) {
     requireValue(!reqs.has(row.id) || reqs.get(row.id)!.description === row.description, "an existing requirement cannot be overwritten; reconcile conflicting intent explicitly");
     reqs.set(row.id, row);
+  }
+  if (patch.withdraw_requirements !== undefined) {
+    requireValue(actor === null && old && patch.source !== undefined,
+      "withdrawing a requirement needs an existing outcome, local owner and correction source");
+    requireValue(Object.keys(patch).every(key => ["outcome_id", "source", "withdraw_requirements"].includes(key)),
+      "withdrawal must be a separate owner correction");
+    const withdrawn = list(patch.withdraw_requirements, "withdrawn requirements", 32)
+      .map(value => id(value, "withdrawn requirement"));
+    unique(withdrawn, "withdrawn requirements");
+    requireValue(withdrawn.length > 0 && withdrawn.length < reqs.size && withdrawn.every(key => reqs.has(key)),
+      "name existing requirements and retain at least one requirement");
+    for (const key of withdrawn) reqs.delete(key);
   }
   const sources = new Map((old?.sources ?? []).map(row => [row.ref, row]));
   // Declaration origins survive progress reviews. Operation receipts and the
@@ -195,8 +253,12 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     sources.set(origin.ref, origin);
   }
   const outcome: Outcome = {id: outcomeId, owner_agent_id: owner, objective, revision: (old?.revision ?? 0) + 1,
+    ...(old?.declaration_owner_agent_id === undefined ? {} : {declaration_owner_agent_id: old.declaration_owner_agent_id}),
     requirements: [...reqs.values()], todo_ids: [...new Set([...(old?.todo_ids ?? []), ...links])], sources: [...sources.values()],
     ...(old?.review ? {review: old.review} : {})};
+  if (patch.withdraw_requirements !== undefined && outcome.review) {
+    outcome.review = {...outcome.review, items: outcome.review.items.filter(item => reqs.has(item.id))};
+  }
   let reviewedTodos = todos;
   if (reviewedWorkUpdate !== undefined) {
     // The host transports only the explicit same-batch additive effect. Hash
@@ -214,10 +276,14 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     // Validate the complete intent first; only linked work enters this basis.
     if (outcome.todo_ids.includes(todoId)) reviewedTodos = new Map(todos).set(todoId, prospectiveTodo);
   }
+  // Historical items without attribution belong to the original declaration's lane.
+  // An operator may also record a review for an Agent, so this is not an authorship claim.
+  const attributed = (items: ReviewItem[]): ReviewItem[] => outcome.declaration_owner_agent_id === undefined
+    ? items : items.map(item => ({...item, recorded_for_agent_id: owner}));
   if (patch.review !== undefined) {
     const items = reviewItems(patch.review, records ? Number.MAX_SAFE_INTEGER : 32);
     requireValue(items.length === outcome.requirements.length && items.every(row => reqs.has(row.id)), "review must address every retained requirement exactly once");
-    outcome.review = {basis_digest: reviewBasis(outcome, reviewedTodos), items};
+    outcome.review = {basis_digest: reviewBasis(outcome, reviewedTodos), items: attributed(items)};
   }
   if (patch.review_patch !== undefined) {
     const items = reviewItems(patch.review_patch);
@@ -225,7 +291,7 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     const basis = reviewBasis(outcome, reviewedTodos);
     const retained = new Map((old?.review?.items ?? []).map(item => [item.id,
       {...item, basis_digest: item.basis_digest ?? old!.review!.basis_digest}]));
-    for (const item of items) retained.set(item.id, {...item, basis_digest: basis});
+    for (const item of attributed(items)) retained.set(item.id, {...item, basis_digest: basis});
     outcome.review = {basis_digest: basis, items: [...retained.values()]};
   }
   // Refinement changes one outcome, not the positions of unrelated requirements
@@ -250,6 +316,46 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
   return readState({...head, goal_outcomes: serializeGoalOutcomes(state)}, goalId)!;
 }
 
+/** Only the trusted owner adapter can transfer explicitly selected orphaned outcomes.
+ * Source and destination registration are current host observations. All rows share
+ * one provider CAS. Refinement, independent verification and work ownership stay separate. */
+export function handoffGoalOutcomes(head: JsonObject, goalId: string, goalRef: WireExactGoalRef | null,
+  document: unknown, registeredAgents: unknown): OutcomeState {
+  const previous = readState(head, goalId);
+  requireValue(previous && canonicalAuthoritySha256(previous.goal_ref) === canonicalAuthoritySha256(goalRef),
+    "outcome Goal lifetime is unavailable or changed");
+  const transfer = canonicalAuthorityObject(document, "outcome handoff");
+  keys(transfer, ["from_agent_id", "to_agent_id", "outcomes"]);
+  const from = id(transfer.from_agent_id, "previous Agent"), to = id(transfer.to_agent_id, "receiving Agent");
+  requireValue(Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+    && !registeredAgents.includes(from) && registeredAgents.includes(to),
+    "handoff requires a retired source and registered receiver in this Goal");
+  const selected = new Map<string, number>();
+  for (const value of list(transfer.outcomes, "selected outcomes", 64)) {
+    const row = canonicalAuthorityObject(value, "selected outcome");
+    keys(row, ["id", "revision"]);
+    const key = id(row.id, "outcome id");
+    requireValue(!selected.has(key), "selected outcomes contain duplicates");
+    selected.set(key, revision(row.revision));
+  }
+  requireValue(selected.size > 0, "select at least one outcome");
+  const outcomes = previous.outcomes.map(outcome => {
+    if (!selected.has(outcome.id)) return outcome;
+    requireValue(outcome.owner_agent_id === from && outcome.revision === selected.get(outcome.id),
+      "selected outcome owner or revision changed");
+    selected.delete(outcome.id);
+    return {...outcome, owner_agent_id: to, declaration_owner_agent_id: outcome.declaration_owner_agent_id ?? from,
+      revision: outcome.revision + 1};
+  });
+  requireValue(selected.size === 0, "selected outcome missing from this Goal");
+  const state = {...previous, revision: previous.revision + 1, outcomes};
+  if (state.schema_version !== OUTCOME_RECORDS_SCHEMA) {
+    const bytes = outcomeBytes(state);
+    requireValue(bytes.declaration <= 131072 && bytes.review <= 131072, "handoff exceeds legacy storage capacity; migrate to record storage first");
+  }
+  return state;
+}
+
 /** Resolve check authoring from one current requirement source. Review/source
  * bookkeeping does not invalidate an otherwise unchanged prepared check. */
 export function goalOutcomeCheckBasis(head: JsonObject, goalId: string, outcomeId: unknown): JsonObject {
@@ -262,19 +368,82 @@ export function goalOutcomeCheckBasis(head: JsonObject, goalId: string, outcomeI
   return {outcome_id: outcome.id, objective: outcome.objective, requirements: outcome.requirements, todo_ids: outcome.todo_ids};
 }
 
+/** Only Todo-backed conditions can be observed from this authority snapshot. */
+function waitingForTodoDependency(todo: JsonObject, work: ReadonlyMap<string, JsonObject>): boolean {
+  const dependencyId = todoResumeDependencyId(todo.resume_when);
+  if (!dependencyId) return false;
+  const target = work.get(dependencyId);
+  const result = evaluateTodoResumeConditions({schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+    items: [todo], source_items: target ? [target] : [], kinds: ["todo_done", "monitor_changed"]});
+  const [row] = result.conditions as {condition: JsonObject}[];
+  return row.condition.satisfied !== true;
+}
+
+function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, JsonObject>,
+  waiting: (row: JsonObject) => boolean): boolean {
+  if (todo.status !== "open" || !isAdvancementClass(todo.task_class) || !waiting(todo)) return false;
+  const successors = Array.isArray(todo.successor_todo_ids) ? todo.successor_todo_ids : [];
+  return !successors.some(id => {
+    const next = work.get(id);
+    return next && next !== todo && next.role === "agent" && next.status === "open" && isAdvancementClass(next.task_class)
+      && !waiting(next);
+  });
+}
+
+// Only waiting work binds its evidence and reason to the scope ACK. Evidence
+// is opaque here; the review decides whether the new information changes work.
+function waitEvidence(todo: JsonObject): JsonObject {
+  return todo.evidence || todo.reason
+    ? {wait_evidence_digest: canonicalAuthoritySha256({evidence: todo.evidence ?? null, reason: todo.reason ?? null})}
+    : {};
+}
+
+/** Join rollout-backed PR readiness only after the full Agent Todo read. The
+ * authority snapshot alone has no merge evidence. A view filter must never
+ * hide an eligible successor and manufacture a coverage gap. */
+export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[]): JsonObject {
+  const declaration = acceptance.outcome_requirements as JsonObject | undefined;
+  if (declaration?.current_lifetime !== true) return acceptance;
+  const pending = new Set(items.filter(todo => todo.archive_state !== "archive" && todo.resume_ready === false &&
+    (todo.resume_condition as JsonObject | undefined)?.kind === "pr_merged").map(todo => todo.todo_id));
+  if (!pending.size) return acceptance;
+  const byId = new Map(items.filter(todo => todo.archive_state !== "archive").map(todo => [String(todo.todo_id), todo]));
+  const waiting = (row: JsonObject) => row.resume_ready === false || (row.goal_acceptance_guard as JsonObject | undefined)?.allowed === false;
+  let changed = false;
+  const outcomes = (declaration.outcomes as JsonObject[]).map(outcome => ({...outcome,
+    work: (outcome.work as JsonObject[]).map(row => {
+      const todo = byId.get(String(row.todo_id));
+      if (!todo || row.waiting_without_successor || todo.resume_ready !== false) return row;
+      const conditionalSuccessor = todoResumeDependencyId(todo.resume_when) && Array.isArray(todo.successor_todo_ids)
+        && todo.successor_todo_ids.some(id => pending.has(id));
+      if ((!pending.has(todo.todo_id) && !conditionalSuccessor) || !waitingWithoutSuccessor(todo, byId, waiting)) return row;
+      changed = true;
+      return {...row, waiting_without_successor: true, ...waitEvidence(todo)};
+    })}));
+  return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
+}
+
 /** Only the existing acceptance projection supplies check results. A matched
  * description alone is not evidence; work coverage and freshness also matter. */
-export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject): JsonObject | null {
+export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
   const state = readState(head, goalId); if (!state) return null;
   const lifecycle = readGoalAcceptanceLifecycle(head, goalId);
   const current = lifecycle === null ? state.goal_ref === null
     : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
+  // A receipt replay may lack a roster, and a later Goal lifetime has a different
+  // roster. Neither observation can establish that an outcome owner is missing.
+  const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+    ? new Set(registeredAgents) : null;
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
+  const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
   return observeOutcomeRequirements({schema_version: GOAL_OUTCOMES_SCHEMA, revision: state.revision, current_lifetime: current,
+    ...(roster && state.outcomes.some(outcome => !roster.has(outcome.owner_agent_id)) ? {handoff_receivers: [...roster]} : {}),
     outcomes: state.outcomes.map(o => {
       const basis = reviewBasis(o, work);
       return {...o,
+      ...(roster && !roster.has(o.owner_agent_id) ? {owner_registration_missing: true} : {}),
       ...(o.review ? {review: {...o.review, items: o.review.items.map(item => ({...item,
+        ...(o.declaration_owner_agent_id ? {recorded_for_agent_id: item.recorded_for_agent_id ?? o.declaration_owner_agent_id} : {}),
         basis_current: (item.basis_digest ?? o.review!.basis_digest) === basis}))}} : {}),
       review_basis_current: !!o.review && o.review.basis_digest === basis,
       // The source checkpoint includes current declared work and its completed
@@ -284,7 +453,16 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
         completions: o.todo_ids.map(key => ({todo_id: key, ...Object.fromEntries(
           ["completion_turn_key", "completion_receipt_id", "completion_validation_sha256", "completion_result"]
             .filter(field => work.get(key)?.[field] !== undefined).map(field => [field, work.get(key)![field]]))}))}),
-      work: o.todo_ids.map(key => ({todo_id: key, status: work.get(key)?.status ?? "missing"}))}; }),
+      work: o.todo_ids.map(key => {
+        const todo = work.get(key);
+        const awaiting = todo && waitingWithoutSuccessor(todo, work, waiting);
+        // Keep the ordinary work shape and its revision-bound acknowledgement stable.
+        return {todo_id: key, status: todo?.status ?? "missing",
+          ...(todo && !isAdvancementClass(todo.task_class) ? {task_class: todo.task_class} : {}),
+          ...(awaiting ? {waiting_without_successor: true} : {}),
+          ...(todo && isAdvancementClass(todo.task_class) && (awaiting || todo.status === "blocked" || todo.status === "deferred")
+            ? waitEvidence(todo) : {})};
+      })}; }),
     execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
 }
 
@@ -417,7 +595,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   const criteriaForOutcome = (outcomeId: string): JsonObject[] =>
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
-  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string}[]})[]).map(o => ({...o,
+  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[]})[]).map(o => ({...o,
     requirements: o.requirements.map(r => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
@@ -438,7 +616,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
     const unmet = outcome.requirements.filter(r => !r.planning_satisfied).map(r => r.id);
-    if (!unmet.length || outcome.work.some(w => !["done", "missing"].includes(String(w.status)))) return [];
+    const remaining = outcome.work.filter(w => isAdvancementClass(w.task_class) && w.status !== "done" && w.status !== "missing");
+    if (!unmet.length || remaining.some(w => w.status !== "blocked" && w.status !== "deferred" && !w.waiting_without_successor)) return [];
+    // A whole-outcome link does not establish that every unmet requirement
+    // shares a Todo's wait. The existing revision-bound ACK records that review.
+    const waitingOnLinkedWork = remaining.length > 0;
     const criteria = criteriaForOutcome(outcome.id)
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
@@ -452,7 +634,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
             .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
               Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
-    return [{outcome, unmet, basis}];
+    return [{outcome, unmet, basis, waitingOnLinkedWork}];
   }) : [];
   // One scoped source checkpoint covers the complete uncovered set, including
   // outcomes beyond the three detailed replan triggers. This remains an ACK
@@ -461,9 +643,11 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     canonicalAuthoritySha256(uncovered.filter(row => row.outcome.owner_agent_id === agent)
       .sort((left, right) => left.outcome.id < right.outcome.id ? -1 : left.outcome.id > right.outcome.id ? 1 : 0)
       .map(row => row.basis))]));
-  const gaps = uncovered.map(({outcome, unmet}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
+  const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
       outcome_id: outcome.id, requirement_ids: unmet, frontier_revision: revisions.get(outcome.owner_agent_id)!,
-      replan_trigger_summary: `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
+      replan_trigger_summary: waitingOnLinkedWork
+        ? `All remaining advancement work linked to outcome ${outcome.id} is waiting. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
+        : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
       acceptance_summary: outcome.objective, vision_todo_ids: [],
       resolution_hint: "Read goal-acceptance inspect; preserve its original objective and cumulative requirements. " +
         "Link concrete existing or successor work with goal-acceptance refine, or record the actual acceptance/owner blocker. " +

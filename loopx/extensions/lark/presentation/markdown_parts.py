@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .markdown_post import lark_markdown_post_content
@@ -95,7 +95,48 @@ def _protected_spans(text: str) -> list[tuple[int, int]]:
     ]
 
 
-def _large_block(block: str, fits, first_prefix: str = "") -> list[str]:
+def _split_table_rows(
+    header: str, rows: list[str], fits: Callable[[str], bool], first_prefix: str
+) -> list[str]:
+    for row in rows:
+        if not fits(header + row):
+            raise LarkOutboundTextError(
+                "one rich table row exceeds the provider message bound"
+            )
+
+    parts: list[str] = []
+    prefix = first_prefix + header
+    if first_prefix and not fits(prefix + rows[0]):
+        parts.append(first_prefix)
+        prefix = header
+
+    start = 0
+    while start < len(rows):
+        remaining = len(rows) - start
+        low, high = 1, min(2, remaining)
+        # Complete rows grow the encoded request monotonically. Bound the
+        # probes near the current part before bisecting.
+        while low < high:
+            if not fits(prefix + "".join(rows[start : start + high])):
+                high -= 1
+                break
+            low = high
+            high = min(2 * high, remaining)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(prefix + "".join(rows[start : start + middle])):
+                low = middle
+            else:
+                high = middle - 1
+        parts.append(prefix + "".join(rows[start : start + low]))
+        start += low
+        prefix = header
+    return parts
+
+
+def _large_block(
+    block: str, fits: Callable[[str], bool], first_prefix: str = ""
+) -> list[str]:
     """Repeat only presentation context for oversized code/table blocks."""
     lines = block.splitlines(keepends=True)
     prefix = suffix = ""
@@ -113,27 +154,7 @@ def _large_block(block: str, fits, first_prefix: str = "") -> list[str]:
             suffix = "\n" + fence[1]
     elif len(lines) >= 3 and "|" in lines[0] and re.fullmatch(r"[ |:\-]+\n?", lines[1]):
         # Each continuation repeats the column names, not the data rows.
-        prefix = "".join(lines[:2])
-        rows, current = [], ""
-
-        def row_fits(value):
-            return fits((first_prefix if not rows else "") + value)
-
-        for line in lines[2:]:
-            if not fits(prefix + line):
-                raise LarkOutboundTextError(
-                    "one rich table row exceeds the provider message bound"
-                )
-            if current and not row_fits(prefix + current + line):
-                rows.append((first_prefix if not rows else "") + prefix + current)
-                current = ""
-            if not current and not row_fits(prefix + line) and not rows:
-                rows.append(first_prefix)
-                first_prefix = ""
-            current += line
-        if current:
-            rows.append((first_prefix if not rows else "") + prefix + current)
-        return rows
+        return _split_table_rows("".join(lines[:2]), lines[2:], fits, first_prefix)
     else:
         body = block
         wrapped = re.fullmatch(r"(\*\*|__|`+)([\s\S]+)\1\s*", block)

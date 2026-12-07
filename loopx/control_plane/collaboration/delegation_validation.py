@@ -15,7 +15,10 @@ from pathlib import Path
 from ...agent_registry import load_goal_from_registry
 from ...materials import goal_state_path
 from ..agents.workspace_guard import capture_delivery_workspace
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRemoteError, EffectRuntimeStartupError,
+    effect_runtime_request_scope, effect_runtime_result,
+)
 from ..coordination.local_authority import local_authority_is_promoted
 from ..turn_driver.lane_fence import turn_lane_liveness
 from .inbox import _hash
@@ -29,6 +32,15 @@ from ..goals.acceptance import (
     validation_effect_files_current,
 )
 from ..todos.completion_validation import resolve_private_completion_validation_declaration
+
+
+class DelegationValidationRejected(ValueError):
+    def __init__(self, failure: dict):
+        self.failure = failure
+        super().__init__(
+            f"delegation task acceptance rejected: {failure['criterion_id']} "
+            f"({failure['validation_status']}). {failure['next_action']}"
+        )
 
 
 def _observe_bound_workspace(path: Path) -> tuple[str, tuple[int, int, Path] | None]:
@@ -56,6 +68,7 @@ def _observe_bound_workspace(path: Path) -> tuple[str, tuple[int, int, Path] | N
         return "unavailable", None
 
 
+@effect_runtime_request_scope()
 def inspect_binding(service, binding_id: str, *, source_request_id: str | None = None) -> dict[str, object]:
     binding = service.binding(binding_id, require_active=True)
     # Host filesystem facts only; the shared TS owner projects readiness.
@@ -194,6 +207,7 @@ def inspect_binding(service, binding_id: str, *, source_request_id: str | None =
 
 
 
+@effect_runtime_request_scope()
 def capture(service, binding: dict) -> dict:
     basis = inspect_goal_acceptance(
         registry_path=service.registry, runtime_root=str(service.root),
@@ -238,10 +252,12 @@ def capture(service, binding: dict) -> dict:
             "delivery_workspace": delivery_workspace}
 
 
+@effect_runtime_request_scope()
 def validate(service, binding: dict) -> dict:
     before = capture(service, binding)
     if before["plan"]["state"] != "ready" or not before["files_current"]:
         raise ValueError("delegation task acceptance rejected")
+    effects = before["plan"]["effects"]
     if binding["todo_id"] is None:
         from ..runtime.validation_command import run_caller_validation
         results = [run_caller_validation(Path(binding["workspace"]),
@@ -249,13 +265,13 @@ def validate(service, binding: dict) -> dict:
             validation_command=effect["validation_command"],
             validation_label=effect["validation_label"],
             timeout_seconds=effect["validation_timeout_seconds"])
-            for effect in before["plan"]["effects"]]
+            for effect in effects]
     else:
         results = [run_goal_acceptance_validation_effect(
             effect=effect, registry_path=service.registry, goal_id=service.goal_id,
             delivery_workspace=before["delivery_workspace"],
             validation_workspace_path=Path(binding["workspace"]),
-        ) for effect in before["plan"]["effects"]]
+        ) for effect in effects]
     after = capture(service, binding)
     # The TS plan binds this task's work, claim/lifecycle and current rules.
     # A whole-Goal provider revision may advance for unrelated peer progress.
@@ -263,10 +279,24 @@ def validate(service, binding: dict) -> dict:
             or after["delivery_workspace"] != before["delivery_workspace"]):
         raise ValueError("delegation task acceptance changed during validation")
     if not all(result["passed"] for result in results):
+        receipts = [
+            {"criterion_id": effect.get("criterion_id") or "task-validator",
+             "receipt": {key: result.get(key) for key in ("passed", "status", "exit_code")}}
+            for effect, result in zip(effects, results, strict=True)
+        ]
+        try:
+            failure = effect_runtime_result("collaboration.delegation.validation_failure", {
+                "receipts": receipts,
+            })
+        except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
+            failure = None
+        if failure is not None:
+            raise DelegationValidationRejected(failure)
         raise ValueError("delegation task acceptance rejected")
     return after
 
 
+@effect_runtime_request_scope()
 def task_failure(service, row, binding):
     turn_key = matching_turn_key(service, row, binding)
     if not turn_key:
@@ -295,6 +325,7 @@ def committed_revalidation_key(service, row, binding):
     return None
 
 
+@effect_runtime_request_scope()
 def record_revalidation_result(service, path, row, binding, result):
     from ..turn_driver.loop_controller import ValidatedTurnReceipt
     from ..effect_program import SettlementIdentity
@@ -433,6 +464,7 @@ def validated_turn_journal(service, row: dict, binding: dict) -> dict | None:
     return journal
 
 
+@effect_runtime_request_scope()
 def recover_validated_settlement(
     service, path: Path, row: dict, binding: dict
 ) -> bool:

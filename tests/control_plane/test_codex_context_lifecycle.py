@@ -43,6 +43,7 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "registry": str(tmp_path / "registry.json"),
         "runtime_root": str(tmp_path / "runtime"),
         "should_run": True,
+        "agent_identity": {"runtime_available_capabilities": []},
         "selected_todo": {"todo_id": "todo_fixture", "claimed_by": "agent"},
         "execution_preparation": {
             "schema_version": "execution_preparation_v0",
@@ -68,6 +69,10 @@ def test_native_journal_projects_one_host_execution_request(tmp_path, monkeypatc
         "goal_id": "fixture",
         "agent_id": "agent",
         "todo_id": "todo_fixture",
+        "runtime_available_capabilities": [],
+        "claim_workspace": {
+            "path": str(tmp_path.resolve()), "device": tmp_path.stat().st_dev, "inode": tmp_path.stat().st_ino,
+        },
         "claim_args": [
             *payload["execution_preparation"]["claim"]["cli_args"],
             "--claim-operation-id",
@@ -191,9 +196,12 @@ def test_native_configuration_cli_is_read_only_and_usable_without_registry(tmp_p
     assert "ROLLOUT_TRACE" not in json.dumps(payload)
     assert "--codex-context-root" in native["developer_instructions"]
     assert "context-read" in native["developer_instructions"]
-    assert native["config_overrides"] == {
+    expected_overrides = {
         "tool_output_token_limit": 20000,
         "shell_environment_policy.set.LOOPX_CONTEXT_PAGE_OUTPUT_BYTES": "64000"}
+    if os.name == "posix":
+        expected_overrides["shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT"] = "stdio"
+    assert native["config_overrides"] == expected_overrides
     assert "--max-page-output-bytes 64000" in native["developer_instructions"]
     assert "max_output_tokens=22000" in native["developer_instructions"]
     assert "max_output_tokens=24000" in native["developer_instructions"]
@@ -825,7 +833,7 @@ def test_primary_write_failure_preserves_small_recovery_and_does_not_create_ack(
 
 
 @pytest.mark.parametrize("event_name", ["SessionStart", "PreCompact", "PostCompact"])
-@pytest.mark.parametrize("failure", ["read", "reduction"])
+@pytest.mark.parametrize("failure", ["read", "reduction", "invalid_edits"])
 def test_hook_failure_under_lock_cannot_resurrect_a_completed_baseline(tmp_path, monkeypatch, event_name, failure):
     from loopx.cli_commands.quota_capture import read_context_capture
     from argparse import Namespace
@@ -844,10 +852,13 @@ def test_hook_failure_under_lock_cannot_resurrect_a_completed_baseline(tmp_path,
     with monkeypatch.context() as failed:
         if failure == "read":
             failed.setattr(context, "_state", unavailable)
+        elif failure == "invalid_edits":
+            failed.setattr("loopx.control_plane.quota.turn_envelope._turn_envelope_result",
+                           lambda *args, **kwargs: {"changes": [{"path": ["missing", "key"], "value": True}]})
         else:
             failed.setattr("loopx.control_plane.quota.turn_envelope.update_native_context_lifecycle", unavailable)
         result = context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": event_name, "source": "compact"})
-    if event_name == "SessionStart" and failure == "reduction":
+    if event_name == "SessionStart" and failure != "read":
         assert recovery["command"] in result["hookSpecificOutput"]["additionalContext"]
     else:
         assert result == {}
@@ -1091,6 +1102,47 @@ def test_real_hook_cli_handles_standalone_and_late_postcompact(tmp_path, monkeyp
     assert after_late["recovery"] == before_late["recovery"]
     assert json.loads(Path(current["recovery"]["path"]).read_bytes()) == payload
     # These public transport commands must not perform guard/admission/spend.
+    assert not registry.exists() and not runtime.exists()
+
+
+@pytest.mark.parametrize(
+    "prefetch_overrides",
+    [
+        pytest.param({"max_output_bytes": 127}, id="byte-cap-too-small"),
+        pytest.param({"max_output_bytes": 65537}, id="byte-cap-too-large"),
+        pytest.param({"reclaimed_turns": "unknown"}, id="invalid-reclaimed-turns"),
+        pytest.param({"open_obligations": 12}, id="invalid-obligations"),
+    ],
+)
+def test_real_hook_cli_retains_original_capture_when_prefetch_is_rejected(tmp_path, monkeypatch, prefetch_overrides):
+    event = setup(tmp_path, monkeypatch)
+    original, first = project(tmp_path)
+    deliver(tmp_path, event, read_pages(tmp_path, first))
+    registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
+    installed_cli = os.environ.get("LOOPX_NATIVE_CONTEXT_CLI")
+    cli = [installed_cli] if installed_cli else [sys.executable, "-m", "loopx.entrypoint"]
+    command = [*cli, "--registry", str(registry), "--runtime-root", str(runtime),
+        "quota", "context-hook", "--context-delivery", "on", "--codex-app",
+        "--codex-context-dir", str(tmp_path)]
+    event.update(source="compact", epoch_prefetch={
+        "enabled": True,
+        "initiator": "turn_driver",
+        "max_output_bytes": 256,
+        "prefetch_command": ["cat", first["recovery"]["path"]],
+        **prefetch_overrides,
+    })
+    for _ in range(2):
+        result = subprocess.run(command, input=json.dumps(event), capture_output=True, text=True, timeout=20,
+            cwd=Path(__file__).resolve().parents[2])
+        assert result.returncode == 0, result.stderr
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        assert first["recovery"]["sha256"] in output["additionalContext"]
+        assert "quota context-read" in output["additionalContext"]
+        assert "epochPrefetch" not in output
+    recovery = first["recovery"]
+    pages = capture_pages(recovery["path"], recovery["sha256"])
+    assert json.loads("".join(page["content"] for page in pages)) == original
+    assert not (tmp_path / "epoch_prefetch.sqlite").exists()
     assert not registry.exists() and not runtime.exists()
 
 
@@ -1385,3 +1437,40 @@ def test_numeric_subtree_cannot_relocate_a_float_into_an_integer_field(tmp_path,
     destination = result["changes"]["changed"]["destination"]
     assert "from" not in destination  # Whole-subtree reuse would copy 1.0.
     assert json.dumps(destination["changed"]["number"]["value"]) == "1"
+
+
+def test_codex_context_hook_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver import semantic_unit_hook
+
+    event = setup(tmp_path, monkeypatch)
+    project(tmp_path)
+
+    seen: list[object | None] = []
+    orig_update = turn_envelope.update_native_context_lifecycle
+    orig_semantic = semantic_unit_hook.run_locked_semantic_unit_hook
+    orig_resolve = context._resolve_codex_context_hook_output
+
+    def spy_update(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_update(*args, **kwargs)
+
+    def spy_semantic(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_semantic(*args, **kwargs)
+
+    def spy_resolve(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(turn_envelope, "update_native_context_lifecycle", spy_update)
+    monkeypatch.setattr(semantic_unit_hook, "run_locked_semantic_unit_hook", spy_semantic)
+    monkeypatch.setattr(context, "_resolve_codex_context_hook_output", spy_resolve)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    context.codex_context_hook(str(tmp_path), {**event, "hook_event_name": "SessionStart", "source": "compact"})
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 3
+    assert all(token is not None for token in seen)
+    assert len({id(token) for token in seen}) == 1

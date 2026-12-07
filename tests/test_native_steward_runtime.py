@@ -4,6 +4,7 @@ The real Core, configuration store and app-server RPC path are exercised with
 synthetic provider/model fixtures, not live credentials or model acceptance.
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -59,7 +60,14 @@ def test_private_steward_uses_machine_grant_and_continues_without_widening_other
         "danger-full-access", "read-only", "danger-full-access",
     ]
     prompts = [call["params"]["input"][0]["text"] for call in calls if call.get("method") == "turn/start"]
-    assert "normal tools and skills" in prompts[-1]
+    agents_text = (Path(starts[-1]["cwd"]) / "AGENTS.md").read_text(encoding="utf-8")
+    assert "normal tools and skills" in agents_text
+    assert "Do not inspect arbitrary repositories" not in agents_text
+    assert (
+        "Continue under the active LoopX Chat contract and authority boundaries established earlier in this session."
+        in prompts[-1]
+    )
+    assert len(prompts[-1]) < len(prompts[-2])
     injected = [call["params"]["items"] for call in calls
                 if call.get("method") == "thread/inject_items"]
     assert [len(items) for items in injected] == [2, 4]

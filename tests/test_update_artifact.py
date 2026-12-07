@@ -26,6 +26,18 @@ import json,runpy,sys
 module=runpy.run_path(sys.argv[1])
 value=json.load(sys.stdin)
 assert module['validate_manifest'](value)==value
+profile = module['PUBLIC_DEFAULT_CONTRACT']
+assert module['validate_manifest']({**value, 'default_contract':profile})['default_contract']==profile
+published = {**value, module['QUALIFIED_DEFAULT_CONTRACT_FIELD']: profile}
+assert module['validate_published_manifest'](published)=={**value, 'default_contract':profile}
+try:module['validate_manifest']({**published, 'default_contract':profile})
+except ValueError:pass
+else:raise AssertionError('ambiguous contract accepted by bootstrap')
+quota_packet = {'surface': 'quota_packet', 'schema_version': None, 'interaction_schema_version': 'loopx_interaction_contract_v0'}
+for invalid in [None, {}, quota_packet, {'surface':'complete_turn','schema_version':'loopx_turn_envelope_v1'}, {'surface':'unknown'}]:
+    try:module['validate_manifest']({**value,'default_contract':invalid})
+    except ValueError:pass
+    else:raise AssertionError('unqualified contract accepted by bootstrap')
 for invalid in ['A'*64,'a'*63,'a'*65,'sha256:'+('a'*64),'a'*63+'g']:
     try:module['validate_manifest']({**value,'sha256':invalid})
     except ValueError:pass
@@ -89,6 +101,63 @@ def server(body: bytes):
 def manifest(body: bytes, url: str):
     return {"schema_version": update.RUNTIME_ARTIFACT_SCHEMA_VERSION, "source_revision": "a" * 40,
         "package_version": "1.2.3", "channel": "main", "size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "urls": [url]}
+
+
+@pytest.mark.parametrize("profile", [None, {}, {"surface": "future"},
+    {"surface": "complete_turn", "schema_version": "loopx_turn_envelope_v0",
+     "interaction_schema_version": "loopx_interaction_contract_v0"}])
+def test_unqualified_default_stops_before_download_or_activation(monkeypatch, profile):
+    descriptor = {**manifest(b"runtime", "https://publisher.invalid/runtime"), "default_contract": profile}
+    calls = []
+    monkeypatch.setattr(update, "download_artifact", lambda *_a, **_kw: calls.append("download"))
+    monkeypatch.setattr(update, "run_installer", lambda *_a, **_kw: calls.append("activate"))
+    with pytest.raises(ValueError, match="unqualified for public adoption"):
+        update.install_artifact(descriptor, env={}, timeout_seconds=10)
+    assert calls == []
+
+
+def test_archive_metadata_accepts_an_omitted_or_current_contract():
+    unannotated = manifest(b"runtime", "https://publisher.invalid/runtime")
+    assert update.validate_manifest(unannotated) == unannotated
+    current = {**unannotated, "default_contract": {
+        "surface": "complete_turn", "schema_version": "loopx_turn_envelope_v1",
+        "interaction_schema_version": "loopx_interaction_contract_v0",
+    }}
+    assert update.validate_manifest(current) == current
+
+
+@pytest.mark.parametrize("ref", ["main", "stable"])
+@pytest.mark.parametrize("previous_profile", [False, True])
+def test_public_channel_requires_the_publisher_attestation(monkeypatch, ref, previous_profile):
+    descriptor = {**manifest(b"runtime", "https://publisher.invalid/runtime"), "channel": ref}
+    if previous_profile:
+        descriptor[update.QUALIFIED_DEFAULT_CONTRACT_FIELD] = {
+            "surface": "quota_packet", "schema_version": None,
+            "interaction_schema_version": "loopx_interaction_contract_v0",
+        }
+    monkeypatch.setattr(update, "read_json", lambda _url: descriptor)
+    with pytest.raises(ValueError, match="requires a qualified|unqualified for public adoption"):
+        update.resolve_artifact("example/loopx", ref)
+
+
+@pytest.mark.parametrize("contract_field", ["default_contract", update.QUALIFIED_DEFAULT_CONTRACT_FIELD])
+def test_archive_contract_mismatch_stops_before_installer(tmp_path, monkeypatch, contract_field):
+    archive = tmp_path / "runtime.tar.gz"
+    identity = json.dumps({"source_revision": "a" * 40, "package_version": "1.2.3",
+                           "default_contract": {"surface": "complete_turn"}}).encode()
+    with tarfile.open(archive, "w:gz") as target:
+        for name, content in [("runtime-artifact.json", identity), ("scripts/install-local.sh", b"exit 99\n")]:
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            target.addfile(member, io.BytesIO(content))
+    descriptor = {**manifest(archive.read_bytes(), "https://publisher.invalid/runtime"),
+                  contract_field: dict(update.PUBLIC_DEFAULT_CONTRACT)}
+    monkeypatch.setattr(update, "download_artifact", lambda *_a, **_kw: archive)
+    calls = []
+    monkeypatch.setattr(update, "run_installer", lambda *_a, **_kw: calls.append("activate"))
+    with pytest.raises(ValueError, match="default contract disagrees"):
+        update.install_artifact(descriptor, env={}, timeout_seconds=10)
+    assert calls == []
 
 
 def test_redirects_cannot_weaken_source_tls():
@@ -177,8 +246,10 @@ def test_pinned_metadata_does_not_fallback_from_invalid_or_unverified_sources(mo
 def test_channel_and_product_release_addresses_remain_unchanged(monkeypatch, ref, channel, suffix):
     descriptor = {**manifest(b"runtime", "https://publisher.invalid/runtime.tar.gz"), "channel": channel}
     calls = []
-    monkeypatch.setattr(update, "read_json", lambda url: calls.append(url) or descriptor)
-    assert update.resolve_artifact("example/loopx", ref) == descriptor
+    profile = dict(update.PUBLIC_DEFAULT_CONTRACT)
+    published = {**descriptor, update.QUALIFIED_DEFAULT_CONTRACT_FIELD: profile}
+    monkeypatch.setattr(update, "read_json", lambda url: calls.append(url) or published)
+    assert update.resolve_artifact("example/loopx", ref) == {**descriptor, "default_contract": profile}
     assert calls == ["https://github.com/example/loopx/releases/" + suffix]
 
 
@@ -290,6 +361,7 @@ def test_unsafe_archive_is_rejected_before_extraction(tmp_path, name, link):
 
 def test_resolution_pins_exact_artifact_and_never_falls_back_to_codeload(monkeypatch):
     descriptor = manifest(b"bytes", "https://example.com/runtime.tar.gz")
+    descriptor[update.QUALIFIED_DEFAULT_CONTRACT_FIELD] = dict(update.PUBLIC_DEFAULT_CONTRACT)
     calls = []
     monkeypatch.setattr(update, "read_json", lambda url: calls.append(url) or descriptor)
     assert update.resolve_artifact("loopx-project/loopx", "main")["source_revision"] == "a" * 40

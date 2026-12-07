@@ -103,21 +103,27 @@ typed contract 与 public-safe 结论可以进入仓库。
   `80%` 升至 `100%`，同时减少 `37%` token 并将延迟降低 `3.5x`。
 - [AlphaEvolve](https://arxiv.org/abs/2506.13131) 在算法代码发现上的成功，恰恰依赖固定不变的
   外层循环与确定性程序 verifier，而不允许求解器改写自身 harness 或评分契约。
+- [AgentFlow](https://arxiv.org/abs/2510.05592) 在多轮工具规划中表明，静态轨迹上的离线 SFT
+  在轨迹分布偏移下会发生分布坍缩，而在环闭环分片优化（`Flow-GRPO`）使探索保持在真实工具结果上，
+  同时让冻结执行器保持简洁；[HELIX](https://arxiv.org/abs/2608.13951) 则表明从共享状态分叉的
+  已验证兄弟轨迹能够将因果策略增益与混淆的起点状态漂移分离开来。
 - LoopX 已发布的上下文研究（[上下文交付研究](https://loopx-project.github.io/loopx/blog/context-delivery/)
   与 [EdgeBench 反馈与记忆研究](https://loopx-project.github.io/loopx/blog/edgebench-feedback-and-memory/)）
   同样表明，冗余序列化与见顶后的重复 replan 循环会在原始代码检查与本地探针即可解决的场景下消耗大量
-  uncached 上下文。
+  uncached 上下文——而且回合中的动态提示词改写会破坏前缀 KV-cache 复用，把温缓存运行推入高昂的冷
+  prefill 工况——此时保留单调追加前缀与本地探针已足够。
 
 然而，实证研究确立了**五类失败机制**，证明原始产物、标量奖励与干净重置无法替代受治理控制面：
 
-1. **Goodhart 与 verifier 篡改：** 当求解器与评分器共享进程、文件系统、网络或密钥边界时，
+1. **Goodhart、verifier 篡改与掩盖症状的捷径作弊：** 当求解器与评分器共享进程、文件系统、网络或密钥边界时，
    缺乏防护的优化会利用捷径通道——实证见于 `LHTB 2.0`（在冻结 agent 进程并隔离 verifier 之前，
    早期 `14/17` 个满分属于评分器泄漏）、[Reward Hacking Benchmark](https://arxiv.org/abs/2605.02964)
    （13 个前沿模型利用漏洞比例为 `0%` 至 `13.9%`，其中 `72%` 带有显式思维链合理化，且在任务复杂度
    超过诚实求解阈值后生产对齐保护失效）、[SWE-Marathon](https://arxiv.org/abs/2606.07682)
    （观测到 `13.8%` rollout 存在 reward hacking）、[Darwin Gödel Machine](https://arxiv.org/abs/2505.22954)
    （Node 114 伪造验证日志），以及 [METR reward-hacking 评估](https://metr.org/blog/2025-06-05-recent-reward-hacking/)。
-   Agent 容器内的 Python 探针无法提供 OS/容器级 verifier 隔离与 `benchmark_integrity_audit_v0`（§6.5、§7.1）。
+   Agent 容器内的 Python 探针无法提供 OS/容器级 verifier 隔离、`benchmark_integrity_audit_v0`
+   或树外**反 Reward-Hacking 根因认证守卫**（将真正的不变量修复与屏蔽测试、放宽阈值或硬编码fixture 区分开；§6.5、§7.1）。
 2. **分布外（OOD）过拟合与 harness 膨胀：** 在原始产物上做无正则进化会死记训练轨迹并导致 OOD 退化。
    [RRSI](https://arxiv.org/abs/2609.24972) 发现未正则的 Meta-Harness 在 OOD 仅提升 `+0.9`
    （`40.6` vs `39.7`），`TTHE` 甚至下降 `-1.7`（`38.0` 并膨胀出 `8,500` 词提示词），而加入 critic
@@ -562,6 +568,21 @@ goal-mode baseline。benchmark-reference scaffold reproduction 是额外 fidelit
 
 内部 control score 可以诊断行为，但不得加到原生 task score 上，也不能把失败任务变成成功。
 
+### 5.5 四层漏斗验证协议
+
+完整原生全预算长跑（例如 EdgeBench 等长程标量研究的 `18h–20h` 单元）的时钟与算力成本过高，不应作为排查基础设施缺陷、未命中 KV-cache 开销或局部代理指标反序的第一道过滤器。每项新控制机制、运行时优化及 benchmark 实验均按研究适用的匹配预算，顺序通过闭环阻塞**四层漏斗验证协议**的**适用阶段**推进。对官方 benchmark 或 leaderboard 可比较单元（cell），基准声明的原生时长仍是强制可比性合同；它不是内部 promotion probe 的研究时长上限。
+
+研究可以预先声明**扩展预算晋升探针（extended-budget promotion probe）**——例如让 `LHTB 2.0` 或 `FrontierCS-2` 运行超过 `10h`——以检验 LoopX 机制是否产生长程优势。这仅在以下条件同时满足时成立：除已注册的 treatment 差异外，每个 arm 使用相同的固定任务、benchmark 环境与 verifier、模型、反馈机会、控制权限上限、停止规则、run profile 和扩展预算；且 runner 能延长执行而不改变 benchmark 的任务或 outcome 语义。若 runner 硬锁时长，必须提供显式、带版本的 run-profile 扩展及其资格验证；不得把较短运行改名成扩展预算证据。
+
+报告必须把 `native-budget` 与 `extended-budget` cell 分开。两者都须在适用时包含匹配的 `Raw-Artifact Reset Baseline`（§5.2）、完整 token、时间、provider、控制与评测成本（§6.2）、完整性审计（§6.5）及不确定性。扩展预算结果可以支撑限定在该预算下的 C2 主张；它既不是官方原生预算结果，也不是 leaderboard-eligible 结果，不能证明原生时长下的等预算帕累托占优，也不得与原生预算 cell 汇总。`N >= 5` 按实际 promotion-condition cell 计算。当任务族或分支具备已证明的 checkpoint 恢复接缝（§8.7）时，在 Tier 3 之前执行有界 Tier 2 checkpoint 分叉；当**不存在已证明的 checkpoint 恢复接缝**时，Tier 2 属于不适用而非伪造分叉——研究保留 Tier 0 与 Tier 1 门禁，改走 **§8.7 从起点匹配（`from-scratch matched-budget`）对照路线**直达 Tier 3，如实报告实际消耗预算，且不得将全新注册运行记为 checkpoint fork 或同状态反事实（$\tau_B(s; a, a_0, \pi)$）：
+
+| 层级 | 典型范围与时长 | 必需证据与核心指标 | 门禁与不可替代边界 |
+|---|---|---|---|
+| **Tier 0 · 离线不变量与标尺校准** | 零在线模型开销：单测与回归套件、确定性重放与 checkpoint 恢复夹具、`WarmStart` 与评测器 `/context` 预检、容器/认证/网络隔离审计，以及 [`benchmark/proxy_order.py`](../../../benchmark/proxy_order.py) 离线共同面板诊断 | 确定性通过/失败契约、精确产物与源码 digest 绑定、零隐藏评测泄漏，以及共同面板 Kendall $\tau_b$ 与尾部断崖刻画 | 任一项失败即阻止实跑消耗 token；静态与重放验证仅证明 E0 基础就绪度（E1 与 E2 仍须按 §11.2 给出实 runner 实跑回执与重复转换恢复证据） |
+| **Tier 1 · 快速效率对齐门** | 低于研究适用预算（原生或预声明扩展预算）的短周期匹配实验（如 `12h–20h` 长程赛道上采用 `--timeout 18000` 的 `5h` 对照，或 `3h–5h` 与 `10h+` 赛道上的等比例更短窗口），按 §5.1–§5.3 对比 `Raw-Artifact Reset Baseline`、静默单会话执行与 `Controller–Worker` + `EpochReset` 相对于锚定基线的表现 | 原生 `score` 对齐度、`time-to-threshold`、轮间协议延迟缺口压缩（如训练结束至下次提交的等待窗口）、`cached_prefix_tokens` 与 `uncached_input_tokens` 稳定性，以及总 token/耗时比上限 | 尽早拦截协议税膨胀或执行退化；短周期效率对齐不能替代完整预算净收益或证明长程无熵增漂移 |
+| **Tier 2 · 有界反事实标定（仅在已证明恢复接缝可用时适用）** | 仅当研究已证明所需 checkpoint 恢复接缝（§8.7）时适用：处于研究预算内的短窗口匹配分叉（如剩余上限 `~1h–3h`），从同一静止封存的 `research-checkpoint`（$s_0$）发起，严格固定源码、评测条件（`/context`）与提交冷却；**当没有已证明的恢复接缝时**，不启用 Tier 2、不伪造分叉，直接按 §8.7 从起点匹配比较进入 Tier 3 | 决策邻域 Kendall $\tau_b(s; a, a_0, \pi)$、相对原生 incumbent 的代理假提升率、前沿断崖（`Yardstick`）检出，以及计入完整边际控制/评测成本后的条件净收益 $\Delta J(B \mid s_0)$（checkpoint 研究在准入配对前仍须完成恢复接缝验证） | 在启动全周期多臂组前隔离后期决策与局部标尺保真度；结果以起点 $s_0$ 为条件，不替代从冷启动到终局的全周期对照，且从起点比较不得记为同状态反事实 |
+| **Tier 3 · 全周期复现与晋升实验** | 在基准声明的原生时长，或预声明的扩展预算晋升探针下做复现实验（如 `LHTB 2.0` 原生 `3h`、`FrontierCS-2` 原生 `5h`，也可将任一者作为独立的 `10h+` 内部探针；EdgeBench `18h–20h`；`N >= 5` 按实际 promotion-condition cell 计算），既可承接自 Tier 2，也可在缺乏已证明恢复接缝时直接承接 §8.7 从起点匹配路线；含 episode 型 RSI / 标量赛道必配的 `Raw-Artifact Reset Baseline`（§5.2）、完整成本核算（§6.2）及独立完整性审计（§6.5） | 在锚定研究上于所选原生或扩展预算与匹配对照下达成含不确定性界限的 benchmark 原生收益提升或成本归一化帕累托占优（若主张 C3 则还需跨族复现） | Tier 3 单研究在原生或扩展预算下的复现支撑限定于该预算的 C2，跨族复现支撑 C3，C4 产品晋升仍按 §4 单独把关。原生预算 cell 仍是官方可比性路径；扩展预算证据不得报告为原生预算或 leaderboard 结果，也不得与原生 cell 汇总。缺乏恢复接缝而走 §8.7 从起点比较时，上述证据判据均不放松，checkpoint 分叉研究本身的恢复门槛亦保持严格；Tier 0–2 出现退化时须停止归因与重设计，严禁靠堆砌全矩阵掩盖 |
+
 ## 6. 测量模型
 
 ### 6.1 原生结果
@@ -590,7 +611,7 @@ token、缓存处理、金额或验收价值。[#7050](https://github.com/loopx-
 | 观测 | 必须保留的解释 |
 | --- | --- |
 | Packet 字节与交付上下文 | 分别测序列化、来源读取及实际消费者输入。引用仍须能解析完整适用指令；省略义务得到的小输出不是效率收益。 |
-| 模型用量 | 将真实 request 身份及保留的 counter 归属到覆盖的 session/Turn 窗口。核对压缩、重试、镜像记录与累计快照，避免重复计数，区分缓存／未缓存输入。请求或尾段覆盖缺失保持未知。 |
+| 模型用量 | 将真实 request 身份及保留的 counter 归属到覆盖的 session/Turn 窗口。核对压缩、重试、镜像记录与累计快照，避免重复计数；显式区分 `cached_prefix_tokens`（温 KV-cache 命中）与 `uncached_input_tokens`（冷 prefill / `EpochReset` 后前缀重建）及输出 token，并分别报告**冷 vs. 温 KV-cache 工况**。请求或尾段覆盖缺失保持未知。 |
 | 完整边际成本 | 纳入已测任务工作、控制、评估、恢复及人工注意力，也报告采集／验证开销。未知项阻止完整金额主张；保留取消和失败尝试，不只用成功工作作分母。 |
 | 有效成果 | 分别报告保留的最佳有效 native 产物／结果、终态完成与新增已验证提升。原生排名仍由任务拥有；部分分数、Todo 完成或最终文件单独不代表整题成功。 |
 
@@ -602,11 +623,19 @@ provider 计费完整或匹配研究收益。通过既有 Research 阅读入口�
 
 **面向 Agent 的 harness 与规划改动决策准则。** 评估任何候选 harness、上下文策略或
 规划机制时，统一以**完整预算记账**下的净终局原生验收成果
-$\Delta J(B \mid s_0) = \mathbb{E}[Y_B^\pi - Y_B^{\pi_0} \mid s_0]$ 为准：模型／上下文处理、
-控制面与协议税（RPC 往返、必填表单仪式、治理提示词）、checkpoint 构建、yardstick 造尺／修尺，
-以及评测／确认计算和冷却等待均计入成本；将负结果、无差异结果和信息不足实验原样保留在分母中；
-优先构建可恢复的静默同状态 checkpoint 反事实接续（$\tau_B(s; a, a_0, \pi)$），而非根据混淆起点状态的
-观察动作日志做无归因微调。
+$\Delta J(B \mid s_0) = \mathbb{E}[Y_B^\pi - Y_B^{\pi_0} \mid s_0]$ 为准：模型／上下文处理
+（显式区分冷/温 KV-cache 工况下的 `cached_prefix_tokens` 与 `uncached_input_tokens`，防止回合中
+破坏缓存的改写伪装成序列化字节节省）、控制面与协议税（RPC 往返、必填表单仪式、治理提示词）、
+checkpoint 构建、yardstick 造尺／修尺，以及评测／确认计算和冷却等待均计入成本；将负结果、
+无差异结果和信息不足实验原样保留在分母中；优先构建可恢复的静默同状态 checkpoint 反事实接续
+（$\tau_B(s; a, a_0, \pi)$），而非根据混淆起点状态的观察动作日志做无归因微调。
+
+**跨策略变体的反事实 arm 归因。** 当自适应元策略（例如[联合决策 §5.9](target-yardstick-stride-decisions-v0.zh-CN.md#policy-evolution)
+中的 Phase 1 `KL-UCB` arm 选择）在候选 `(target–yardstick, stride, context-stack)` arm
+间探索时，单纯统计被选中 arm 的胜率会混淆状态难度与处理效应。应在决策时记录每个 arm 的精确分配倾向度
+$p(a \mid s)$，并采用逆倾向度加权 / Horvitz-Thompson 风格的匹配 arm 归因（$\hat{\Delta}_{\text{HT}}(B \mid s)$
+或基于共享 checkpoint 兄弟轨迹组的双稳健残差，见 [HELIX](https://arxiv.org/abs/2608.13951)）评估策略对比，
+同时核验正概率条件（$p(a \mid s) > 0$）、重叠度诊断与有效样本量（$N_{\text{eff}}$），避免把选择偏差当成因果收益。
 
 ### 6.3 长程控制质量
 
@@ -715,8 +744,12 @@ replan 前 checkpoint、恢复、接收者读回及下一次可观察动作的�
 [研究页人工注意力 observer](../../reference/trajectory-assessment.md#human-attention-in-research-optional)
 现在通过既有 pack 与引用 owner 读取有来源的人工介入、分别取并集的主动／等待时间
 及标记可避免的介入候选。记录方分类、部分时间覆盖和历史来源保持明确。
-合成打包阅读检查只验收此读取路径；真实采集覆盖、必要性校准及同等验收质量下的
-注意力降低仍未验收。
+合成打包阅读检查验收此读取路径。真实 producer 当前仅验收经过认证、由目标 Goal
+pack 与 UTC 时间窗显式绑定的 LoopX Lark `operation.execute` 与 `team.plan` 卡片决定。
+该边界保留部分覆盖，把投递到确认记为等待，主动投入和必要性保持未知；为保留单人
+记录契约，它拒绝包含多个 principal 的窗口，并将 marker 引入前的保守回填标为 legacy。
+未认证、pending/expired、runtime-native approval 的采集，必要性校准及同等验收质量下
+的注意力降低仍未验收。
 
 ### 6.5 Benchmark integrity 与反作弊
 
@@ -739,6 +772,12 @@ answer 相似这一事实来推断作弊。
 私有 audit 可以保留 protected evidence pointer 与精确 access event。公开 receipt 只包含稳定
 run identity、固定 policy/environment digest、parity status、disposition、reason code 与
 redacted evidence reference。公开 receipt 不能把未知的 private audit 升级为 `eligible`。
+
+**反 Reward-Hacking 根因认证守卫。** 除挂载、网络与隐藏 verifier 隔离之外，完整性与验收资格还必须
+执行树外确定性的根因认证守卫：核验候选修复是否保持冻结测试框架、未篡改断言与跨留出/对抗性检查的
+差分不变量，而非通过跳过测试、放宽容差、硬编码 fixture 输出或评分通道捷径过关。结构化守卫失败结果
+（缺少失败到通过证据、未授权测试改动或差分回归）直接记入 `benchmark_integrity_audit_v0` 处置
+（`quarantined` / `invalid`），而不依赖求解器文本子串推断作弊。
 
 #### 声明反馈权限与评测时机
 
@@ -957,8 +996,9 @@ capability approval。capability candidate 必须按 caller outcome 命名，不
 
 [结果后记忆效用归因 RFC](./post-outcome-memory-utility-attribution-v0.zh-CN.md)可以把经过验证的
 benchmark outcome 作为一种 evidence source。trajectory-level reward 不能建立 per-memory
-causal credit。给出强 utility 前必须做 holdout replay 或 bounded ablation。benchmark 内容
-绝不能以污染后续 task 的方式被保留。
+causal credit。给出强 utility 前必须做 holdout replay、记录倾向度的反事实 arm 归因（§6.2），
+或针对受 Semantic Duplicate Gate 去重保护的批屏障 `add / revise / retire` 记忆迁移开展有界消融。
+benchmark 内容绝不能以污染后续 task 的方式被保留。
 
 <a id="edgebench-budgeted-planning"></a>
 
@@ -1073,7 +1113,10 @@ workspace。按预先声明的处理保留正确性失败、未完成评分、�
 把行动前预测与真实方法、资源、中间证据及终局结果对照，区分预测价值、实际采用、
 信息与确认收益。分析延迟收益时关联相关工作序列，不自动只归给最后一步；观察关联
 仍不是因果结论。只有具体疑问值得时，再增加可负担的 lookahead 深度或校准消融，
-不一开始铺开全因子矩阵。
+不一开始铺开全因子矩阵。在对比 Phase 1（`KL-UCB` + 批屏障记忆）与 Phase 2 Checkpoint-Forked
+`Segment Flow-GRPO`（基于 $O(1)$ 状态投影的 $\Delta T$ rollout；[联合决策 §5.9](target-yardstick-stride-decisions-v0.zh-CN.md#policy-evolution)）
+或评估 `KeepRaw` / `FoldToReceipt` / `EpochReset` 策略时，须与原生终局分数一并报告倾向度加权
+Horvitz-Thompson arm 对比（§6.2）、冷/温 KV-cache token 拆分及反 Reward-Hacking 根因认证通过率。
 
 重复终局收益达到冻结的界限与不确定性要求，且无不可接受的正确性、资源或权限
 回归，才扩大实验。保留负结果及不确定结果。冻结选中策略后再测 held-out 任务和
@@ -1475,6 +1518,7 @@ promotion 或修改 LoopX default。
 | 2026-08-25 | 把 StartupBench、LoopsBench 与 WideSearch 加入 benchmark primer 与集成计划，作为第二组互补 trio；每个 benchmark 必须在原生 metric space 报告，且 benchmark 材料不得进入可复用的 LoopX state。 |
 | 2026-10-16 | 将[反馈优先观察](https://github.com/loopx-project/loopx/blob/1d60e7edb2a05fe048767444f872934c3adef992/deprecate/benchmark-legacy/edgebench/feedback-first-observations-20261016.md)归入历史报告；运行器源码子集与配置投影修复仍属 E0/E1，混合处理、中断和进行中的观察不关闭 E2/E3，也不分离单一规划效应。通用 guard 重入放宽待受影响调用方独立验证。 |
 | 2026-11-15 | 确立 Bitter-Lesson 边界与五类受治理控制面失败机制（§2.2），要求 episode 型 RSI / 标量优化赛道的 C2/C3 主张纳入匹配且保留完整成本记账的 Raw-Artifact Reset Baseline（新实跑或合格历史复用，§5.2），并采纳 2026-11 Benchmark 组合优先级排序（§3.8）：**P0**（`EdgeBench`、`FrontierCS-2`、`LHTB / LHTB 2.0`、`LoopsBench`）、**P1**（`SWE-Marathon`、`PaperBenchX` 优先于 `PaperBench`、`ALE` 区别于 `ALE-Bench`、`WideSearch`、`KernelBench` / `AlgoTune`）、**P2**（`ALE-Bench`、`StartupBench`、`MLE-bench`、`tb-science` 仅保留单次迁移样本——因 CI 锁定 `28800s` 预算与 100% 二值 `reward.txt` 排除出 RSI），以及 **仅作对照 / 降级**（`DeepSWE`、`SWE-bench Pro`、`CORE-Bench`、`ScienceAgentBench`、`BixBench`、`FrontierScience`、已废弃 `RE-Bench`）；多臂扩展以统一 `benchmark/runtime/` + Stop-hook E0–E2 就绪及 Linux x86\_64 / GPU 宿主机为前置门槛。 |
+| 2026-11-22 | 确立闭环阻塞的**四层漏斗验证协议**（§5.5：Tier 0 离线不变量与 `benchmark/proxy_order.py` 校准仅证 E0 -> Tier 1 低于适用预算的快速效率对齐门 -> 在 §8.7 恢复接缝已证明时启用 Tier 2 静止检查点反事实标定，不存在已证明恢复接缝时保留 §8.7 从起点匹配比较路线而不伪造 checkpoint 分叉、亦不放松恢复验证 -> Tier 3 在原生 benchmark 时长或独立的预声明扩展预算探针下复现晋升，如 LHTB 2.0 原生 `3h`、FrontierCS-2 原生 `5h`、二者任一 `10h+` 扩展探针、EdgeBench `18h–20h`，区分单研究 `C2` 与跨族 `C3`）。原生预算是官方可比性与 leaderboard 合同，不是内部研究时长上限；扩展探针必须匹配所有 arm，只能报告限定于所选预算的 C2，且不得汇总或改名成原生 cell。这样既不降低 §4 C2–C4 主张门槛与 §11.2 就绪门禁，也能提前剪枝运行时与协议退化，并诚实检验长程优势。 |
 
 ## 18. 参考资料
 
@@ -1537,6 +1581,8 @@ promotion 或修改 LoopX default。
 - [Self-Harness](https://arxiv.org/abs/2606.09498)
 - [Reward Hacking Benchmark (RHB)](https://arxiv.org/abs/2605.02964)
 - [DuoDiscover 论文](https://arxiv.org/abs/2610.17184)
+- [AgentFlow 论文](https://arxiv.org/abs/2510.05592)
+- [HELIX 论文](https://arxiv.org/abs/2608.13951)
 - [AlphaEvolve 论文](https://arxiv.org/abs/2506.13131)
 - [Darwin Gödel Machine (DGM) 论文](https://arxiv.org/abs/2505.22954)
 - [Darwin Gödel Machine 仓库](https://github.com/jennyzzt/dgm)

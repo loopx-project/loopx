@@ -601,8 +601,9 @@ official feedback; best-only retains its strictly improving snapshot channel.
 
 Shared `loopx-planned` entry also drops the adapter's research-strategy prefix.
 The product planning packet, including Core first-delivery guidance, is unchanged
-and remains a separate experimental variable. Optional execution observations,
-stride settings and checkpoint storage guidance retain their explicit selection.
+and remains a separate experimental variable. Optional execution observations
+and checkpoint storage guidance retain their explicit selection; LoopX arms
+always run the `evidence_conditioned_v1` stride policy.
 Budgets and deadlines stay with the existing runner. Opted-in native Goal
 continuation retains the original task and evaluation rules without requiring a
 prior improvement claim before submission.
@@ -955,8 +956,8 @@ effective work Turns** by default. Use `--replan-after-turns N` to set a differe
 count (1–6); `--replan-after-turns 3` retains the previous benchmark default.
 Use `--replan-after-todos 3` for the previous completed-Todo cadence
 as an explicit ablation. The two options are mutually exclusive and require a
-heartbeat profile. This default is independent of `--task-entry`, feedback mode,
-and `--turn-envelope`. Official, single and native-goal profiles are unchanged.
+heartbeat profile. This default is independent of `--task-entry` and feedback mode.
+Official, single and native-goal profiles are unchanged.
 
 The shared control plane counts settled work Turns, not tool calls or idle wakes;
 other replan reasons may trigger sooner. Both runtime and worker-profile receipts
@@ -969,7 +970,7 @@ New `heartbeat-resume` and `heartbeat-explore` trials include the same-source
 original Goal and acceptance in preselection planning context by default.
 `--no-planning-horizon-goal` disables it for rollback or comparison;
 `--planning-horizon-goal` explicitly enables it. Plain and native-Goal workers reject
-this setting. It does not enable stride, Explore or TurnEnvelope.
+this setting. It does not change stride, Explore or TurnEnvelope.
 
 The adapter writes the shared `execution_profile.planning_horizon_goal` through
 `configure-goal`, checks the effective readback before work, and records an
@@ -984,17 +985,22 @@ Compare on/off from the same qualified pre-replan checkpoint with equal remainin
 budget, source and other settings. Input fidelity does not establish better
 research or scores. See the [shared Goal configuration and rollback](../../docs/reference/protocols/quota-planning-horizon-v0.md#enable-read-back-and-disable).
 
-### Optional structured stride strategy
+### Structured stride strategy (always on for LoopX arms)
 
-Add `--stride-strategy evidence_conditioned_v1` to a new `heartbeat-resume`
-or `heartbeat-explore` trial to opt into the existing Goal review strategy.
-The runner writes the option together with the resolved cadence and checks
-the real Goal configuration before planning or execution. The install,
-worker-profile and runtime receipts record an explicitly selected version.
-Omitting the option preserves ordinary off commands and receipt shapes;
-`--stride-strategy off` explicitly selects the disabled treatment. Plain and
-native-goal profiles reject this option before creating a trial. Unknown
-versions also fail before registration or execution.
+`evidence_conditioned_v1` is the only live LoopX stride policy. New
+`heartbeat-resume`, `heartbeat-explore` and `turn-resume` trials run it
+unconditionally; there is no on/off switch, and the former `--stride-strategy`
+option has been removed (passing it fails argument parsing before a trial is
+created). The runner no longer sends a stride setting to `configure-goal`.
+The install, worker-profile and runtime receipts of every new LoopX trial record
+`"stride_strategy": "evidence_conditioned_v1"`, and report export requires the
+worker profile and runtime receipt to agree. Plain and native-Goal workers do not
+run LoopX and keep their previous receipt shape without this field.
+
+Historical receipts remain readable as recorded: absence, `"off"` and
+`"evidence_conditioned_v1"` all validate in report export and causal
+attribution, so archived studies are not rewritten or relabeled. Comparisons
+with older off-treatment runs must pin their original product/runner revisions.
 
 The [Goal review contract](../../docs/reference/protocols/goal-vision-replan-contract-v0.md)
 defines structured proposals and the three independently controlled axes.
@@ -1003,30 +1009,18 @@ budget or submissions. Freeze it with exact sources under a new run ID; do not
 change live workers. Receipts qualify requested configuration, while actual
 review, proposal adoption and task gains require trajectory evidence.
 
-## Optional short-context treatment
+## Quota input and historical Short
 
-Add `--turn-envelope` to an otherwise identical `heartbeat-resume` or
-`heartbeat-explore` command to use the product's short normal packet and local
-same-invocation full detail. Other workers reject the option before creating a
-trial. The default remains off; the runtime and worker-profile receipts record
-it explicitly. Use a new run ID and freeze this as a separate context treatment,
-keeping objective guidance, task/scorer version, model and budgets matched.
-Omit the flag on the next run to disable it. No active experiment is changed by
-installing this code. Inspect wake receipts and the saved decisions before
-claiming adoption; score countability still requires the usual integrity review.
+Both heartbeat profiles use complete v1. Context delivery remains a separate
+setting. See the [Host protocol](../../docs/reference/protocols/turn-envelope-v0.md#complete-v1-host-entry--完整-v1-host-入口)
+for original captures, readback and settlement.
 
-For an explicitly complete v1 Host contract, choose `--complete-turn` instead
-on either heartbeat profile. The shared worker forwards that choice through
-the real heartbeat renderer and guard; it retains the original ready claim,
-receipt and single-command settlement. It cannot be combined with the legacy
-short-envelope option. Context delivery remains independent, and unselected
-runs keep their existing behavior. See the [Host protocol](../../docs/reference/protocols/turn-envelope-v0.md#explicit-complete-v1-host-entry--显式完整-v1-host-入口)
-for source readback, failure recovery and rollback. User task time requirements
-remain readable; private Host deadlines stay outside model context.
+Reproduce historical Short and explicit Complete treatments on their recorded
+product and runner revisions. Review the original decision, wake receipt and
+complete startup and wake costs before using the result in a comparison.
 
-中文：heartbeat profile 可显式选择 `--complete-turn` 以消费完整 v1，不能与旧短包
-选项同时启用；共用原 ready claim、回执和单条结算 owner，不改变未选择的运行。
-按原 source reader 核实采用与恢复；该开关不新增模型、子 worker、时钟或权限。
+中文：两种 heartbeat profile 默认使用完整 v1，交付传输单独配置。复现历史 Short
+或显式 Complete 组时按原产品和 runner 版本执行，并核对原决策、回执和完整成本。
 
 ## Close a managed native attempt
 

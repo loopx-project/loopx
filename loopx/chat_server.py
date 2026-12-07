@@ -9,7 +9,8 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 import webbrowser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
@@ -20,15 +21,10 @@ if TYPE_CHECKING:
     from .capabilities.native_chat.transports import ChatConversationTransports
 from .attached_session_api import AttachedSessionRequestMixin
 from .zcode_goal_mode.api import ZCodeGoalRequestMixin
-from .chat import (
-    TodoReviewPreviewConflict,
-    apply_todo_review_preview,
-    build_todo_review_preview,
-    redact_local_paths,
-)
+from .chat import TodoReviewPreviewConflict, redact_local_paths
 from .chat_agent import CodexChatAgentError
 from .capabilities.native_chat.project_context import ChatProjectContexts
-from .chat_attachments import (
+from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
     normalize_local_chat_attachments,
@@ -36,6 +32,7 @@ from .chat_attachments import (
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
 from .chat_action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from .chat.goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
@@ -45,6 +42,7 @@ from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from .chat.status_api import ChatStatusRequestMixin
+from .chat.todo_source import review_todo_create
 from .chat_runtime import (
     STEERING_NOT_DELIVERED_CODES,
     ChatRuntimeController,
@@ -52,18 +50,20 @@ from .chat_runtime import (
     ChatSessionConfigurationRejectedError,
 )
 from .chat_manager import (
-    MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, is_manager_channel,
+    MANAGER_AGENT_GOAL_ID, is_manager_channel,
+    is_private_global_manager_scope, manager_agent_objective,
     manager_capabilities_projection, manager_workspace,
 )
+from .control_plane.collaboration import conversation_scope
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
-from .chat_store import ChatSessionStore, TERMINAL_TURN_STATES
+from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
-from .chat_loopx_mode import DelegationWakeService, handle_loopx_request
+from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
 from .capabilities.manager_context.roundtrip import (
     ReturnService,
     parse_chat_history_selection,
@@ -77,7 +77,7 @@ from .control_plane.status.ssh_host_catalog import (
     SSH_HOST_CATALOG_PATH,
     ssh_host_catalog_payload,
 )
-from .chat_lark_api import (
+from .chat.lark_api import (
     LarkChatRequestMixin,
     build_goal_repository_contexts as build_goal_repository_contexts,
     build_lark_goal_topic_runtime_snapshot,
@@ -109,24 +109,39 @@ from .extensions.runtime import (
 from .chat.completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
 from .presentation.explore_results_api import ExploreResultsRequestMixin
 from .presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
-from .presentation.goal_source_routing import GOAL_SOURCE_LINKS_PATH, GOAL_SOURCE_STRATEGIES_PATH, GOAL_SOURCE_DOCUMENT_PATH, GoalSourceRequestMixin
+from .presentation.goal_source_routing import (
+    GOAL_SOURCE_DOCUMENT_PATH, GOAL_SOURCE_EXECUTION_PATH, GOAL_SOURCE_LINKS_PATH,
+    GOAL_SOURCE_STRATEGIES_PATH, GoalSourceRequestMixin,
+)
 from .chat.todo_detail import TodoDetailRequestMixin
-from .kiro_cli_goal_mode import KIRO_CLI_BIN
+from .chat.server_defaults import (
+    DEFAULT_CHAT_HOST as DEFAULT_CHAT_HOST,
+    DEFAULT_CHAT_PORT as DEFAULT_CHAT_PORT,
+)
+from .hosts.kiro_cli import KIRO_CLI_BIN
 from .paths import resolve_runtime_root
 from .release_manifest import release_runtime_identity
 from .control_plane.projects.registry_codec import load_registry
 from .registry import registry_goals, resolve_state_file
-from .state_projection import build_active_state_structured_projection
+from .thread_agent_binding import list_attached_session_bindings
 from .status_server import (
+    DEFAULT_CONFIGURE_GOAL_APPLY_PATH,
+    DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
     DEFAULT_EXTENSION_PROJECTION_PATH,
+    DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+    DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+    DEFAULT_REVIEW_MATERIAL_PATH,
+    DEFAULT_REWARD_APPEND_PATH,
+    DEFAULT_REWARD_DRY_RUN_PATH,
+    DisconnectSafeHTTPServer,
+    is_client_disconnect_error,
     is_loopback_host,
     parse_strict_json_object,
+    send_http_response,
 )
 
 
-DEFAULT_CHAT_HOST = "127.0.0.1"
-DEFAULT_CHAT_PORT = 8767
 DEFAULT_CHAT_PATH = "/chat/"
 DEFAULT_CHAT_STATUS_PATH = "/status.json"
 CHAT_CAPABILITIES_PATH = "/api/chat/capabilities"
@@ -189,6 +204,18 @@ def _compact_text(value: Any, *, limit: int = 600) -> str:
     return " ".join(str(value or "").split())[:limit].strip()
 
 
+def _query_text(query: Mapping[str, list[str]], key: str, *, limit: int) -> str | None:
+    return _compact_text((query.get(key) or [""])[0], limit=limit) or None
+
+
+def _load_registry_and_goal(registry_path: Path, goal_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    registry = load_registry(registry_path)
+    goal = next((item for item in registry_goals(registry) if str(item.get("id") or "") == goal_id), None)
+    if goal is None:
+        raise ValueError("goal_id was not found in the active LoopX registry")
+    return registry, goal
+
+
 def _goal_public_context(registry: dict[str, Any], goal: dict[str, Any]) -> dict[str, Any]:
     goal_id = str(goal.get("id") or "")
     project = Path(str(goal.get("repo") or ".")).expanduser().resolve()
@@ -216,203 +243,6 @@ def _goal_public_context(registry: dict[str, Any], goal: dict[str, Any]) -> dict
         "project": project,
         "runtime_root": resolve_runtime_root(registry),
     }
-
-
-def _compact_todo(item: dict[str, Any], *, protected_paths: list[Path]) -> dict[str, Any]:
-    return {
-        "todo_id": _compact_text(item.get("todo_id"), limit=100) or None,
-        "role": _compact_text(item.get("role"), limit=40) or None,
-        "status": _compact_text(item.get("status"), limit=40) or ("done" if item.get("done") else "open"),
-        "priority": _compact_text(item.get("priority"), limit=60) or None,
-        "text": _compact_text(
-            redact_local_paths(str(item.get("text") or item.get("title") or ""), protected_paths=protected_paths)
-        ),
-        "action_kind": _compact_text(item.get("action_kind"), limit=100) or None,
-        "task_class": _compact_text(item.get("task_class"), limit=100) or None,
-        "claimed_by": _compact_text(item.get("claimed_by"), limit=100) or None,
-        "evidence": _compact_text(
-            redact_local_paths(str(item.get("evidence") or item.get("note") or ""), protected_paths=protected_paths)
-        )
-        or None,
-    }
-
-
-def _goal_todos(queue_item: dict[str, Any], *, protected_paths: list[Path]) -> list[dict[str, Any]]:
-    project_asset = queue_item.get("project_asset")
-    asset = project_asset if isinstance(project_asset, dict) else {}
-    todos: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for role in ("user", "agent"):
-        group = queue_item.get(f"{role}_todos")
-        if not isinstance(group, dict):
-            group = asset.get(f"{role}_todos")
-        items = group.get("items") if isinstance(group, dict) else []
-        for raw in items if isinstance(items, list) else []:
-            if not isinstance(raw, dict):
-                continue
-            item = dict(raw)
-            item.setdefault("role", role)
-            compact = _compact_todo(item, protected_paths=protected_paths)
-            key = str(compact.get("todo_id") or compact.get("text") or "")
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            todos.append(compact)
-    return todos[:40]
-
-
-def build_chat_status_projection(
-    *,
-    registry: dict[str, Any],
-    status_payload: dict[str, Any],
-    selected_goal_id: str | None,
-) -> dict[str, Any]:
-    queue = status_payload.get("attention_queue")
-    queue_items = queue.get("items") if isinstance(queue, dict) else []
-    queue_by_goal = {
-        str(item.get("goal_id") or ""): item
-        for item in (queue_items if isinstance(queue_items, list) else []) if isinstance(item, dict)
-    }
-    goals: list[dict[str, Any]] = []
-    for raw_goal in registry_goals(registry):
-        goal_id = str(raw_goal.get("id") or "")
-        context = _goal_public_context(registry, raw_goal)
-        protected_paths = [context["project"], context["runtime_root"]]
-        item = queue_by_goal.get(goal_id, {})
-        asset_raw = item.get("project_asset") if isinstance(item, dict) else {}
-        asset = asset_raw if isinstance(asset_raw, dict) else {}
-        todos = _goal_todos(item, protected_paths=protected_paths) if isinstance(item, dict) else []
-        open_todos = [todo for todo in todos if todo.get("status") not in {"done", "completed", "closed"}]
-        top_todo = next((todo for todo in open_todos if todo.get("role") == "agent"), None)
-        if top_todo is None and open_todos:
-            top_todo = open_todos[0]
-        waiting_on = _compact_text(item.get("waiting_on"), limit=80) if isinstance(item, dict) else ""
-        raw_gate = asset.get("gate") or item.get("status") if isinstance(item, dict) else ""
-        raw_next_action = asset.get("next_action") or item.get("recommended_action") if isinstance(item, dict) else ""
-        evidence = [
-            str(todo.get("evidence"))
-            for todo in todos
-            if todo.get("evidence")
-        ][:4]
-        latest_validation = asset.get("latest_validation")
-        if isinstance(latest_validation, dict) and latest_validation.get("summary"):
-            evidence.insert(0, _compact_text(latest_validation.get("summary")))
-        raw_quota = item.get("quota") if isinstance(item, dict) else None
-        quota = raw_quota if isinstance(raw_quota, dict) else {}
-        goals.append(
-            {
-                "goal_id": goal_id,
-                "title": context["title"],
-                "objective": redact_local_paths(context["objective"], protected_paths=protected_paths),
-                "status": _compact_text(item.get("status"), limit=100)
-                if isinstance(item, dict)
-                else _compact_text(raw_goal.get("status"), limit=100),
-                "waiting_on": waiting_on or None,
-                "severity": _compact_text(item.get("severity"), limit=60)
-                if isinstance(item, dict)
-                else None,
-                "gate": _compact_text(
-                    redact_local_paths(str(raw_gate or "clear"), protected_paths=protected_paths),
-                    limit=240,
-                ),
-                "next_action": _compact_text(
-                    redact_local_paths(
-                        str(raw_next_action or "Review the next bounded proposal."),
-                        protected_paths=protected_paths,
-                    )
-                ),
-                "top_todo": top_todo,
-                "todos": todos,
-                "evidence": [
-                    _compact_text(redact_local_paths(value, protected_paths=protected_paths))
-                    for value in evidence
-                    if value
-                ],
-                "quota": {
-                    "state": _compact_text(quota.get("state"), limit=80) or None,
-                    "spent_slots": quota.get("spent_slots"),
-                    "allowed_slots": quota.get("allowed_slots"),
-                    "reason": _compact_text(quota.get("reason"), limit=240) or None,
-                },
-            }
-        )
-    effective_selected = selected_goal_id or (goals[0]["goal_id"] if len(goals) == 1 else None)
-    return {
-        "ok": bool(status_payload.get("ok", True)),
-        "schema_version": "loopx_chat_status_v0",
-        "selected_goal_id": effective_selected,
-        "goal_count": len(goals),
-        "goals": goals,
-    }
-
-
-def build_bounded_chat_status_projection(
-    *,
-    registry: dict[str, Any],
-    selected_goal_id: str | None,
-) -> dict[str, Any]:
-    """Build Chat's first-screen projection from bounded local state only."""
-
-    items: list[dict[str, Any]] = []
-    for raw_goal in registry_goals(registry):
-        goal_id = str(raw_goal.get("id") or "")
-        project = Path(str(raw_goal.get("repo") or ".")).expanduser().resolve()
-        state_path = resolve_state_file(project, raw_goal.get("state_file"))
-        state_text = ""
-        if state_path is not None and state_path.is_file():
-            try:
-                state_text = state_path.read_text(encoding="utf-8")
-            except OSError:
-                state_text = ""
-        structured = build_active_state_structured_projection(
-            state_text,
-            goal_id=goal_id,
-        )
-        frontmatter = structured.get("frontmatter")
-        frontmatter = frontmatter if isinstance(frontmatter, dict) else {}
-        todos = structured.get("todos")
-        todos = todos if isinstance(todos, dict) else {}
-        user_todos = todos.get("user")
-        user_todos = user_todos if isinstance(user_todos, dict) else {"items": [], "open_count": 0}
-        agent_todos = todos.get("agent")
-        agent_todos = agent_todos if isinstance(agent_todos, dict) else {"items": [], "open_count": 0}
-        user_open = int(user_todos.get("open_count") or 0)
-        agent_open = int(agent_todos.get("open_count") or 0)
-        next_action = structured.get("next_action")
-        next_action = next_action if isinstance(next_action, dict) else {}
-        next_action_text = _compact_text(next_action.get("first"))
-        waiting_on = _compact_text(frontmatter.get("waiting_on"), limit=80)
-        if not waiting_on:
-            if user_open:
-                waiting_on = "user_or_controller"
-            elif agent_open:
-                waiting_on = "codex"
-        gate = _compact_text(frontmatter.get("gate"), limit=120)
-        if not gate:
-            gate = "user_review_required" if user_open else "clear"
-        items.append(
-            {
-                "goal_id": goal_id,
-                "status": _compact_text(frontmatter.get("status"), limit=100)
-                or _compact_text(raw_goal.get("status"), limit=100),
-                "waiting_on": waiting_on or None,
-                "severity": "action" if user_open or agent_open else "info",
-                "recommended_action": next_action_text or "Review the next bounded proposal.",
-                "user_todos": user_todos,
-                "agent_todos": agent_todos,
-                "project_asset": {
-                    "gate": gate,
-                    "next_action": next_action_text or "Review the next bounded proposal.",
-                    "user_todos": user_todos,
-                    "agent_todos": agent_todos,
-                },
-            }
-        )
-    return build_chat_status_projection(
-        registry=registry,
-        status_payload={"ok": True, "attention_queue": {"items": items}},
-        selected_goal_id=selected_goal_id,
-    )
 
 
 def configured_lark_cli_bin(target_payload: Mapping[str, Any]) -> str | None:
@@ -450,7 +280,7 @@ def resolve_lark_cli_for_runtime(
     )
 
 
-class ChatHTTPServer(background_api.BackgroundServicesServerMixin, ThreadingHTTPServer):
+class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSafeHTTPServer):
     allow_reuse_address = True
 
     registry_path: Path
@@ -475,6 +305,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, ThreadingHTTP
     lark_private_conversations: LarkPrivateConversations
     ssh_config_path: Path | None
     goal_subagent_configuration_enabled: bool
+    reward_write_enabled: bool = False
+    control_plane_write_enabled: bool = False
     conversation_transports: ChatConversationTransports
     delegation_wake_service: DelegationWakeService
 
@@ -544,8 +376,7 @@ class ChatRequestHandler(
         self.send_header("X-Content-Type-Options", "nosniff")
         for key, value in chat_cors_response_headers(self._cors_origin).items():
             self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+        send_http_response(self, body)
 
     def _send_error(
         self,
@@ -607,18 +438,26 @@ class ChatRequestHandler(
         )
 
     def _registry_and_goal(self, goal_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        registry = load_registry(self.server.registry_path)
-        goal = next((item for item in registry_goals(registry) if str(item.get("id") or "") == goal_id), None)
-        if goal is None:
-            raise ValueError("goal_id was not found in the active LoopX registry")
-        return registry, goal
+        return _load_registry_and_goal(self.server.registry_path, goal_id)
 
     def _session_context(self, session: dict[str, object]) -> dict[str, object]:
         if session.get("project_context") is not None:
             return self.server.runtime_controller.project_contexts.session_context(session)
         if is_manager_channel(session.get("channel_id")):
-            return {"project": manager_workspace(self.server.chat_store.root, str(session["channel_id"])),
-                    "objective": MANAGER_AGENT_OBJECTIVE, "title": "LoopX global manager"}
+            channel_id = str(session["channel_id"])
+            raw_steward_ctx = session.get("steward_context")
+            steward_ctx = raw_steward_ctx if isinstance(raw_steward_ctx, dict) else None
+            private_global = is_private_global_manager_scope(conversation_scope(session))
+            return {
+                "project": manager_workspace(
+                    self.server.chat_store.root,
+                    channel_id,
+                    steward_context=steward_ctx,
+                    private_global_scope=private_global,
+                ),
+                "objective": manager_agent_objective(private_global_scope=private_global),
+                "title": "LoopX global manager",
+            }
         registry, goal = self._registry_and_goal(str(session["goal_id"]))
         return _goal_public_context(registry, goal)
 
@@ -646,8 +485,7 @@ class ChatRequestHandler(
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+        send_http_response(self, body)
 
     def _create_session(self) -> None:
         try:
@@ -954,15 +792,49 @@ class ChatRequestHandler(
             self._send_error("chat session was not found", status=404)
         except ValueError as exc:
             self._send_error(str(exc), status=400)
-        except OSError:
+        except OSError as exc:
+            if is_client_disconnect_error(exc):
+                self.close_connection = True
+                return
             self._send_error("Chat history is temporarily unavailable", status=503)
+
+    def _session_oar_status(self, session_id: str) -> None:
+        from .capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+        from .chat.oar_observation import conversation_oar_status
+        from .hosts.oar_client import OarHostError
+
+        try:
+            session = self.server.chat_store.load_session(session_id)
+            if session is None:
+                raise KeyError(session_id)
+            identity = {}
+            if session.get("managed_agent_id") is not None:
+                # The selection can outlive its registered Agent or Goal lifetime.
+                try:
+                    binding = registered_managed_session_identity(
+                        registry_path=self.server.registry_path, goal_id=session["goal_id"],
+                        agent_id=session["managed_agent_id"], session=session,
+                    )
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    self._send_error("The registered Agent's original managed conversation is unavailable.", status=409)
+                    return
+                identity = {"goal_id": session["goal_id"], "managed_agent_id": binding["managed_agent_id"],
+                            "goal_instance_id": binding["goal_instance_id"]}
+            else:
+                self._session_context(session)
+            observation = conversation_oar_status(self.server.runtime_controller, session_id)
+        except KeyError:
+            self._send_error("Chat session was not found.", status=404)
+            return
+        except (OarHostError, OSError, ValueError):
+            self._send_error("Runtime status is unavailable for this conversation.", status=503)
+            return
+        self._send_json({"ok": True, "session_id": session_id, **identity, "observation": observation})
 
     def _list_sessions(self) -> None:
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         if "managed_agent_id" in query:
-            # Agent registration is distinct from the executor's agent_id.
-            # Reuse Core's exact original identity admission; an older service
-            # ignoring this selector must not look like a successful discovery.
+            # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
             from .capabilities.native_chat.steward_managed_mode import StewardManagedMode, managed_session_identity
             if (set(query) != {"goal_id", "managed_agent_id"}
                     or any(len(values) != 1 or not values[0] for values in query.values())):
@@ -1011,17 +883,14 @@ class ChatRequestHandler(
             # response lets callers reject their ordinary, unfiltered result.
             return self._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
                                     "conversation_binding_id": query["conversation_binding_id"][0], **snapshot})
-        goal_id = _compact_text((query.get("goal_id") or [""])[0], limit=160) or None
-        agent_id = _compact_text((query.get("agent_id") or [""])[0], limit=80) or None
-        channel_id = _compact_text((query.get("channel_id") or [""])[0], limit=160) or None
         self._send_json(
             {
                 "ok": True,
                 "schema_version": "loopx_chat_session_list_v1",
                 "sessions": self.server.chat_store.list_sessions(
-                    goal_id=goal_id,
-                    agent_id=agent_id,
-                    channel_id=channel_id,
+                    goal_id=_query_text(query, "goal_id", limit=160),
+                    agent_id=_query_text(query, "agent_id", limit=80),
+                    channel_id=_query_text(query, "channel_id", limit=160),
                 ),
             }
         )
@@ -1030,19 +899,20 @@ class ChatRequestHandler(
         from .presentation.codex_activity import public_activity_event
 
         self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-        if self.server.chat_store.load_turn(session_id, turn_id) is None:
+        initial_turn = self.server.chat_store.load_turn(session_id, turn_id)
+        if initial_turn is None:
             self._send_error("chat turn was not found", status=404)
             return
         last_event_id = self.headers.get("Last-Event-ID")
         query = parse_qs(urlparse(self.path).query)
         if not last_event_id:
             last_event_id = (query.get("after") or [""])[0] or None
+        awaiting_terminal = bool(last_event_id) and query.get("recover") == ["terminal"]
         if str(last_event_id or "0") != "0":
-            prior_turn = self.server.chat_store.load_turn(session_id, turn_id) or {}
             self.server.chat_store.update_turn(
                 session_id,
                 turn_id,
-                sse_reconnect_count=int(prior_turn.get("sse_reconnect_count") or 0) + 1,
+                sse_reconnect_count=int(initial_turn.get("sse_reconnect_count") or 0) + 1,
             )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1051,12 +921,24 @@ class ChatRequestHandler(
         self.send_header("X-Accel-Buffering", "no")
         for key, value in chat_cors_response_headers(self._cors_origin).items():
             self.send_header(key, value)
-        self.end_headers()
+        if not send_http_response(self):
+            return
         cursor = str(last_event_id or "0")
         heartbeat_at = time.monotonic()
+        turn = initial_turn
+        recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
-                events = self.server.chat_store.events_after(session_id, turn_id, cursor)
+                terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
+                events = self.server.chat_store.events_after(
+                    session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                )
+                if terminal_kind and not events and not recovered_terminal:
+                    recovered_terminal = True
+                    self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
+                    events = self.server.chat_store.events_after(
+                        session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                    )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
@@ -1065,8 +947,14 @@ class ChatRequestHandler(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
                     )
                     self.wfile.flush()
+                    if awaiting_terminal and event["kind"] in TERMINAL_EVENT_KINDS:
+                        self.close_connection = True
+                        return
+                if terminal_kind and not events:
+                    self.close_connection = True
+                    break
                 turn = self.server.chat_store.load_turn(session_id, turn_id)
-                if turn is None or (turn.get("status") in TERMINAL_TURN_STATES and not events):
+                if turn is None:
                     self.close_connection = True
                     break
                 if time.monotonic() - heartbeat_at >= 15.0:
@@ -1075,8 +963,11 @@ class ChatRequestHandler(
                     self.wfile.flush()
                     heartbeat_at = time.monotonic()
                 time.sleep(0.05)
-        except (BrokenPipeError, ConnectionResetError):
-            return
+        except OSError as exc:
+            if is_client_disconnect_error(exc):
+                self.close_connection = True
+                return
+            raise
 
     def _steer_turn(self, session_id: str, turn_id: str) -> None:
         try:
@@ -1089,7 +980,12 @@ class ChatRequestHandler(
                 raise ValueError("a message of 1–12000 characters is required")
             if not isinstance(ingress_id, str) or not ingress_id.strip():
                 raise ValueError("client_ingress_id is required")
-            turn, created = self.server.runtime_controller.steer_active_turn(
+            controller = self.server.runtime_controller
+            steer = controller.steer_active_turn
+            if is_loopback_host(str(self.server.server_address[0])):
+                from .capabilities.native_chat.queued_admission import steer_web_turn
+                steer = partial(steer_web_turn, controller)
+            turn, created = steer(
                 session_id=session_id, expected_turn_id=turn_id,
                 client_ingress_id=ingress_id, message=message,
             )
@@ -1170,27 +1066,28 @@ class ChatRequestHandler(
     def _todo(self, *, apply: bool) -> None:
         try:
             body = self._read_json()
-            allowed = {"goal_id", "text", "preview_id"} if apply else {"goal_id", "text"}
+            base_fields = {"goal_id", "text", "role", "priority", "claimed_by", "resume_when", "unblocks_todo_id"}
+            allowed = base_fields | {"preview_id"} if apply else base_fields
             if set(body) - allowed:
                 raise ValueError("unknown Todo review field")
             goal_id = _compact_text(body.get("goal_id"), limit=160)
             text = str(body.get("text") or "")
             if not goal_id:
                 raise ValueError("goal_id is required")
+            role = _compact_text(body.get("role"), limit=20) or "agent"
+            if role not in {"agent", "user"}:
+                raise ValueError("role must be agent or user")
+            priority = _compact_text(body.get("priority"), limit=20) or None
+            claimed_by = _compact_text(body.get("claimed_by"), limit=120) or None
+            resume_when = _compact_text(body.get("resume_when"), limit=240) or None
+            unblocks_todo_id = _compact_text(body.get("unblocks_todo_id"), limit=120) or None
             self._registry_and_goal(goal_id)
-            if apply:
-                payload = apply_todo_review_preview(
-                    registry_path=self.server.registry_path,
-                    goal_id=goal_id,
-                    text=text,
-                    preview_id=str(body.get("preview_id") or ""),
-                )
-            else:
-                payload = build_todo_review_preview(
-                    registry_path=self.server.registry_path,
-                    goal_id=goal_id,
-                    text=text,
-                )
+            payload = review_todo_create(
+                self.server, goal_id=goal_id, text=text,
+                role=role, priority=priority, claimed_by=claimed_by,
+                resume_when=resume_when, unblocks_todo_id=unblocks_todo_id,
+                preview_id=str(body.get("preview_id") or "") if apply else None,
+            )
         except TodoReviewPreviewConflict as exc:
             self._send_error(str(exc), status=409, todo_receipt=exc.receipt)
             return
@@ -1229,6 +1126,11 @@ class ChatRequestHandler(
         items = details.get("items") if isinstance(details, dict) else None
         self._send_json({"ok": True, "targets": items if isinstance(items, list) else []})
 
+    def _send_goal_channel_packet(self, packet: dict[str, Any], default_error: str) -> None:
+        if not packet.get("ok"):
+            packet["error"] = _compact_text(packet.get("public_summary") or packet.get("blocker") or default_error)
+        self._send_json(packet, status=200 if packet.get("ok") else 400)
+
     def _goal_channel_setup(self) -> None:
         try:
             body = self._read_json()
@@ -1249,11 +1151,7 @@ class ChatRequestHandler(
                 target_name,
             )
             if provider_target is None:
-                self._send_error(
-                    "configure the named shared provider target first",
-                    status=400,
-                    error_code="provider_target_missing",
-                )
+                self._send_error("configure the named shared provider target first", status=400, error_code="provider_target_missing")
                 return
             packet = setup_lark_goal_channel(
                 registry=source_registry,
@@ -1268,26 +1166,14 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=400, error_code="invalid_goal_channel_setup")
             return
         except Exception:
-            self._send_error(
-                "the Goal Channel operation failed before a verified provider receipt",
-                status=400,
-                error_code="provider_api_failed",
-            )
+            self._send_error("the Goal Channel operation failed before a verified provider receipt", status=400, error_code="provider_api_failed")
             return
-        if not packet.get("ok"):
-            packet["error"] = _compact_text(
-                packet.get("public_summary") or packet.get("blocker") or "Goal Channel setup failed"
-            )
-        self._send_json(packet, status=200 if packet.get("ok") else 400)
+        self._send_goal_channel_packet(packet, "Goal Channel setup failed")
 
     def _goal_channel_configure(self) -> None:
         try:
             body = self._read_json()
-            if set(body) - {
-                "goal_id",
-                "auto_notify_human_gates",
-                "auto_notify_blocked_notices",
-            }:
+            if set(body) - {"goal_id", "auto_notify_human_gates", "auto_notify_blocked_notices"}:
                 raise ValueError("unknown Goal Channel configure field")
             goal_id = _compact_text(body.get("goal_id"), limit=160)
             auto_notify = body.get("auto_notify_human_gates")
@@ -1298,50 +1184,28 @@ class ChatRequestHandler(
                 or (auto_notify is not None and not isinstance(auto_notify, bool))
                 or (blocked_notify is not None and not isinstance(blocked_notify, bool))
             ):
-                raise ValueError(
-                    "goal_id and exactly one boolean notification setting are required"
-                )
+                raise ValueError("goal_id and exactly one boolean notification setting are required")
             source_registry, binding_path = self._goal_channel_context(goal_id)
             if auto_notify is True or blocked_notify is True:
                 extension_blocker = self._goal_channel_extension_ready()
                 if extension_blocker is not None:
-                    self._send_error(
-                        extension_blocker,
-                        status=400,
-                        error_code="extension_unavailable",
-                    )
+                    self._send_error(extension_blocker, status=400, error_code="extension_unavailable")
                     return
             packet = configure_lark_goal_channel_automation(
                 registry=source_registry,
                 goal_id=goal_id,
                 binding_path=binding_path,
-                human_gate_auto_notify=auto_notify
-                if isinstance(auto_notify, bool)
-                else None,
-                blocked_notice_auto_notify=blocked_notify
-                if isinstance(blocked_notify, bool)
-                else None,
+                human_gate_auto_notify=auto_notify if isinstance(auto_notify, bool) else None,
+                blocked_notice_auto_notify=blocked_notify if isinstance(blocked_notify, bool) else None,
                 execute=True,
             )
         except ValueError as exc:
-            self._send_error(
-                str(exc), status=400, error_code="invalid_goal_channel_configure"
-            )
+            self._send_error(str(exc), status=400, error_code="invalid_goal_channel_configure")
             return
         except Exception:
-            self._send_error(
-                "the Goal Channel automation setting could not be updated",
-                status=400,
-                error_code="provider_api_failed",
-            )
+            self._send_error("the Goal Channel automation setting could not be updated", status=400, error_code="provider_api_failed")
             return
-        if not packet.get("ok"):
-            packet["error"] = _compact_text(
-                packet.get("public_summary")
-                or packet.get("blocker")
-                or "Goal Channel configure failed"
-            )
-        self._send_json(packet, status=200 if packet.get("ok") else 400)
+        self._send_goal_channel_packet(packet, "Goal Channel configure failed")
 
     def _action_preview(self) -> None:
         try:
@@ -1358,6 +1222,9 @@ class ChatRequestHandler(
                 },
                 status=409,
             )
+            return
+        except OperationDeliveryJournalRouteConflict as exc:
+            self._send_error(str(exc), status=409, error_code=exc.blocker)
             return
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
@@ -1411,22 +1278,17 @@ class ChatRequestHandler(
             {
                 "ok": True,
                 "schema_version": "loopx_chat_action_v1",
-                "proposal": proposal,
+                "proposal": self.server.action_service.project_task_dispatch(proposal),
             }
         )
 
     def _action_list(self) -> None:
         query = parse_qs(urlparse(self.path).query)
-        goal_id = _compact_text((query.get("goal_id") or [""])[0], limit=200) or None
-        context_kind = _compact_text(
-            (query.get("context_kind") or [""])[0], limit=200
-        ) or None
-        status = _compact_text((query.get("status") or [""])[0], limit=80) or None
         try:
-            proposals = self.server.action_store.list(
-                goal_id=goal_id,
-                context_kind=context_kind,
-                status=status,
+            proposals = self.server.action_service.list_proposals(
+                goal_id=_query_text(query, "goal_id", limit=200),
+                context_kind=_query_text(query, "context_kind", limit=200),
+                status=_query_text(query, "status", limit=80),
             )
         except ValueError as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_query")
@@ -1435,16 +1297,31 @@ class ChatRequestHandler(
             {
                 "ok": True,
                 "schema_version": "loopx_chat_action_list_v1",
-                "proposals": proposals,
+                "proposals": [self.server.action_service.project_task_dispatch(item) for item in proposals],
             }
         )
 
-    def _action_cancel(self, proposal_id: str) -> None:
+    def _read_empty_action_body(self, action_name: str) -> None:
+        if self._read_json():
+            raise ValueError(f"action {action_name} request must be empty")
+
+    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
         try:
-            body = self._read_json()
-            if body:
-                raise ValueError("action cancel request must be empty")
-            proposal = self.server.action_service.cancel(proposal_id)
+            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
+        except (ActionConflictError, KeyError, ValueError, OSError):
+            return None
+
+    def _run_action_mutation(
+        self,
+        *,
+        action_name: str,
+        invalid_code: str,
+        schema_version: str,
+        mutate: Callable[[], tuple[dict[str, object], int]],
+    ) -> None:
+        try:
+            self._read_empty_action_body(action_name)
+            proposal, status = mutate()
         except KeyError:
             self._action_not_found()
             return
@@ -1452,56 +1329,43 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
         except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_cancel")
+            self._send_error(str(exc), status=400, error_code=invalid_code)
             return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_cancel_v1",
-                "proposal": proposal,
-            }
+        self._send_json({"ok": True, "schema_version": schema_version, "proposal": proposal}, status=status)
+
+    def _action_cancel(self, proposal_id: str) -> None:
+        self._run_action_mutation(
+            action_name="cancel",
+            invalid_code="invalid_action_cancel",
+            schema_version="loopx_chat_action_cancel_v1",
+            mutate=lambda: (self.server.action_service.cancel(proposal_id), 200),
         )
 
     def _action_transition(self, proposal_id: str, transition: str) -> None:
-        try:
-            body = self._read_json()
-            if body:
-                raise ValueError("action transition request must be empty")
-            if transition == "regenerate":
-                proposal = self.server.action_service.regenerate(proposal_id)
-                status = 201
-            elif transition == "reject":
-                proposal = self.server.action_service.reject(proposal_id)
-                status = 200
-            elif transition == "defer":
-                proposal = self.server.action_service.defer(proposal_id)
-                status = 200
-            else:
+        transitions: dict[str, tuple[Callable[[str], dict[str, object]], int]] = {
+            "regenerate": (self.server.action_service.regenerate, 201),
+            "reject": (self.server.action_service.reject, 200),
+            "defer": (self.server.action_service.defer, 200),
+        }
+
+        def mutate() -> tuple[dict[str, object], int]:
+            handler = transitions.get(transition)
+            if handler is None:
                 raise ValueError("unsupported action transition")
-        except KeyError:
-            self._action_not_found()
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_transition")
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_transition_v1",
-                "proposal": proposal,
-            },
-            status=status,
+            fn, status = handler
+            return fn(proposal_id), status
+
+        self._run_action_mutation(
+            action_name="transition",
+            invalid_code="invalid_action_transition",
+            schema_version="loopx_chat_action_transition_v1",
+            mutate=mutate,
         )
 
     def _action_apply(self, proposal_id: str) -> None:
         proposal: dict[str, object] | None
         try:
-            body = self._read_json()
-            if body:
-                raise ValueError("action apply request must be empty")
+            self._read_empty_action_body("apply")
             result = self.server.action_service.apply(proposal_id)
         except ProtectedActionGate as exc:
             try:
@@ -1528,30 +1392,22 @@ class ChatRequestHandler(
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
         except ValueError as exc:
-            try:
-                self.server.action_store.mark_failed(
-                    proposal_id,
-                    error_code="invalid_canonical_transition",
-                    message=str(exc),
-                )
-            except (ActionConflictError, KeyError, ValueError):
-                pass
+            self._mark_action_failed(proposal_id, "invalid_canonical_transition", str(exc))
             self._send_error(str(exc), status=400, error_code="invalid_action_apply")
             return
         except Exception:
-            try:
-                self.server.action_store.mark_failed(
-                    proposal_id,
-                    error_code="canonical_action_failed",
-                    message="Canonical LoopX service did not complete the transition.",
-                )
-            except (ActionConflictError, KeyError, ValueError):
-                pass
-            self._send_error(
-                "Typed action could not be applied through its canonical LoopX service.",
-                status=424,
-                error_code="canonical_action_failed",
-            )
+            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
+                "Canonical LoopX service did not complete the transition.")
+            payload: dict[str, object] = {
+                "ok": False,
+                "error": "Typed action could not be applied through its canonical LoopX service.",
+                "error_code": "canonical_action_failed",
+            }
+            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
+                # Present the original confirmation's durable facts, including
+                # when the first write succeeded and this acknowledgement failed.
+                payload["proposal"] = proposal
+            self._send_json(payload, status=424)
             return
         proposal = result["proposal"]
         if proposal.get("status") == "stale":
@@ -1606,15 +1462,21 @@ class ChatRequestHandler(
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        parts = path.strip("/").split("/")
         if self._dispatch_result_file_read(path):
             return
-        peer_parts = path.strip("/").split("/")
-        if len(peer_parts) == 5 and peer_parts[:3] == ["api", "chat", "sessions"] and peer_parts[4] == "collaboration":
-            return self._project_collaboration(peer_parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
+            return self._project_collaboration(parts[3])
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
             return self._handle_extension_projection(parse_qs(urlparse(self.path).query))
+        if path == DEFAULT_PERIODIC_REPORT_INDEX_PATH:
+            return self._handle_periodic_report_index(parse_qs(urlparse(self.path).query, keep_blank_values=True))
+        if path == DEFAULT_PERIODIC_REPORT_PROJECTION_PATH:
+            return self._handle_periodic_report_projection(parse_qs(urlparse(self.path).query, keep_blank_values=True))
+        if path == DEFAULT_REVIEW_MATERIAL_PATH:
+            return self._handle_review_material(parse_qs(urlparse(self.path).query, keep_blank_values=True))
         if self._dispatch_zcode_goal(path):
             return
         if path == "/api/chat/projects":
@@ -1641,6 +1503,15 @@ class ChatRequestHandler(
             return
         if path == "/healthz":
             self._send_json({"ok": True})
+            return
+        if path == "/api/attached-sessions":
+            # Read-only list of the external-session bindings the registry
+            # accepts (host, session id, Goal, Agent); it opens nothing.
+            try:
+                goals = registry_goals(load_registry(self.server.registry_path))
+            except (OSError, ValueError):
+                goals = []
+            self._send_json({"ok": True, "bindings": list_attached_session_bindings(goals)})
             return
         if path == CHAT_READINESS_PATH:
             # Readiness pairs the frontend with this loaded service artifact.
@@ -1691,6 +1562,7 @@ class ChatRequestHandler(
             GOAL_SOURCE_LINKS_PATH: self._goal_source_links,
             GOAL_SOURCE_STRATEGIES_PATH: self._goal_source_strategies,
             GOAL_SOURCE_DOCUMENT_PATH: self._goal_source_document,
+            GOAL_SOURCE_EXECUTION_PATH: self._goal_source_execution,
             "/api/chat/todo/detail": self._todo_detail,
             "/api/chat/completed-todos": self._completed_todos,
             "/api/chat/explore-results": self._explore_results,
@@ -1708,6 +1580,7 @@ class ChatRequestHandler(
             CHAT_GOAL_CHANNEL_TARGETS_PATH: self._goal_channel_targets,
             **self._configuration_get_routes(),
             DEFAULT_CHAT_STATUS_PATH: self._status,
+            "/api/chat/agent-decision": self._agent_decision,
             "/api/chat/delivery-review": self._delivery_review,
             "/api/chat/goal-acceptance": self._goal_acceptance_inspect,
             SSH_HOST_CATALOG_PATH: self._ssh_hosts,
@@ -1717,28 +1590,28 @@ class ChatRequestHandler(
                 return get_dispatch[path]()
         if self._dispatch_goal_result_read(path):
             return
-        setup_parts = path.strip("/").split("/")
-        if len(setup_parts) == 5 and setup_parts[:4] == ["api", "chat", "lark", "app-setups"]:
-            return self._lark_setup_snapshot(setup_parts[4])
-        action_parts = path.strip("/").split("/")
-        if len(action_parts) == 3 and action_parts[:2] == ["api", "actions"]:
-            return self._action_snapshot(action_parts[2])
-        session_parts = path.strip("/").split("/")
+        if len(parts) == 5 and parts[:4] == ["api", "chat", "lark", "app-setups"]:
+            return self._lark_setup_snapshot(parts[4])
+        if len(parts) == 3 and parts[:2] == ["api", "actions"]:
+            return self._action_snapshot(parts[2])
         with effect_runtime_request_scope():
             if self._dispatch_chat_queue(path, apply=False):
                 return
-        if len(session_parts) == 5 and session_parts[:3] == ["api", "chat", "sessions"] and session_parts[4] == "native-turn":
-            return self._managed_native_turn(session_parts[3])
-        if len(session_parts) == 5 and session_parts[:3] == ["api", "chat", "sessions"] and session_parts[4] == "loopx":
-            return handle_loopx_request(self, session_parts[3])
-        if len(session_parts) == 4 and session_parts[:3] == ["api", "chat", "sessions"]:
-            return self._session_snapshot(session_parts[3])
-        if len(session_parts) == 7 and session_parts[:3] == ["api", "chat", "sessions"] and session_parts[4] == "turns" and session_parts[6] == "events":
-            return self._turn_events(session_parts[3], session_parts[5])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "oar-status":
+            return self._session_oar_status(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
+            return self._managed_native_turn(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
+            return handle_loopx_request(self, parts[3])
+        if len(parts) == 4 and parts[:3] == ["api", "chat", "sessions"]:
+            return self._session_snapshot(parts[3])
+        if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "events":
+            return self._turn_events(parts[3], parts[5])
         if path == "/":
             self.send_response(302)
             self.send_header("Location", DEFAULT_CHAT_PATH)
-            return self.end_headers()
+            send_http_response(self)
+            return
         if path == "/chat" or path.startswith("/chat/"):
             return self._serve_asset(path)
         self._send_error("unknown path", status=404)
@@ -1748,13 +1621,13 @@ class ChatRequestHandler(
         if not self._require_loopback_origin():
             return
         path = urlparse(self.path).path
+        parts = path.strip("/").split("/")
         if path == "/api/chat/collaboration":
             return self._project_collaboration(apply=True)
-        peer_parts = path.strip("/").split("/")
         if self._dispatch_chat_queue(path, apply=True):
             return
-        if len(peer_parts) == 5 and peer_parts[:3] == ["api", "chat", "sessions"] and peer_parts[4] == "collaboration":
-            return self._project_collaboration(peer_parts[3], apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
+            return self._project_collaboration(parts[3], apply=True)
         if self._dispatch_zcode_goal(path, apply=True):
             return
         post_dispatch: dict[str, Callable[[], None]] = {
@@ -1770,10 +1643,15 @@ class ChatRequestHandler(
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
+            DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,
+            DEFAULT_REWARD_APPEND_PATH: self._handle_reward_append,
+            DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH: self._handle_configure_goal_dry_run,
+            DEFAULT_CONFIGURE_GOAL_APPLY_PATH: self._handle_configure_goal_apply,
             CHAT_GOAL_CHANNEL_SETUP_PATH: self._goal_channel_setup,
             CHAT_GOAL_CHANNEL_CONFIGURE_PATH: self._goal_channel_configure,
             CHAT_LARK_APP_SETUPS_PATH: self._lark_setup_start,
             CHAT_LARK_CONNECTIONS_PATH: self._lark_connect,
+            "/api/chat/lark/material-review/read": self._lark_material_read,
             PRIVATE_CONVERSATIONS_PATH: self._private_conversation_connect,
             "/api/chat/app-steward": self._select_app_steward,
             PRIVATE_CONVERSATIONS_PATH + "/agent-targets": self._private_conversation_agent_target,
@@ -1787,27 +1665,24 @@ class ChatRequestHandler(
         add_goal_subagent_routes(post_dispatch, handler=self)
         if path in post_dispatch:
             return post_dispatch[path]()
-        session_action_parts = path.strip("/").split("/")
-        if len(session_action_parts) == 5 and session_action_parts[:3] == ["api", "chat", "sessions"] and session_action_parts[4] == "native-turn":
-            return self._managed_native_turn(session_action_parts[3], execute=True)
-        if len(session_action_parts) == 5 and session_action_parts[:3] == ["api", "chat", "sessions"] and session_action_parts[4] == "loopx":
-            return handle_loopx_request(self, session_action_parts[3], apply=True)
-        if len(session_action_parts) == 5 and session_action_parts[:3] == ["api", "chat", "sessions"] and session_action_parts[4] == "resume":
-            return self._resume_session(session_action_parts[3])
-        if len(session_action_parts) == 5 and session_action_parts[:3] == ["api", "chat", "sessions"] and session_action_parts[4] == "model-settings":
-            return self._configure_session_model(session_action_parts[3])
-        action_parts = path.strip("/").split("/")
-        if len(action_parts) == 4 and action_parts[:2] == ["api", "actions"] and action_parts[3] in {"apply", "cancel", "regenerate", "reject", "defer"}:
-            if action_parts[3] == "apply":
-                return self._action_apply(action_parts[2])
-            if action_parts[3] == "cancel":
-                return self._action_cancel(action_parts[2])
-            return self._action_transition(action_parts[2], action_parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
+            return self._managed_native_turn(parts[3], execute=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
+            return handle_loopx_request(self, parts[3], apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "resume":
+            return self._resume_session(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "model-settings":
+            return self._configure_session_model(parts[3])
+        if len(parts) == 4 and parts[:2] == ["api", "actions"] and parts[3] in {"apply", "cancel", "regenerate", "reject", "defer"}:
+            if parts[3] == "apply":
+                return self._action_apply(parts[2])
+            if parts[3] == "cancel":
+                return self._action_cancel(parts[2])
+            return self._action_transition(parts[2], parts[3])
         prefix = f"{CHAT_SESSIONS_PATH}/"
         if path.startswith(prefix) and path.endswith("/turns"):
             session_id = path[len(prefix) : -len("/turns")].strip("/")
             return self._session_turn(session_id)
-        parts = path.strip("/").split("/")
         if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "steer":
             return self._steer_turn(parts[3], parts[5])
         if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "interrupt":
@@ -1818,7 +1693,7 @@ class ChatRequestHandler(
         self.send_response(204)
         for key, value in chat_cors_response_headers(self._cors_origin).items():
             self.send_header(key, value)
-        self.end_headers()
+        send_http_response(self)
 
     def do_DELETE(self) -> None:
         if not self._require_loopback_origin():
@@ -1847,6 +1722,7 @@ def serve_chat(
     registry_path: Path | None = None,
     runtime_root_override: str | Path | None = None,
     scan_roots: list[Path] | None = None,
+    scan_roots_file: Path | None = None,
     limit: int = 20,
     host: str = DEFAULT_CHAT_HOST,
     port: int = DEFAULT_CHAT_PORT,
@@ -1856,12 +1732,14 @@ def serve_chat(
     kiro_cli_bin: str = KIRO_CLI_BIN,
     lark_cli_bin: str | None = None,
     startup_timeout_sec: float | None = None,
-    idle_timeout_sec: float = 180.0,
+    idle_timeout_sec: float | None = None,
     hard_timeout_sec: float | None = None,
     assets_dir: Path | None = None,
     open_browser: bool = False,
     verbose: bool = False,
     enable_goal_subagent_configuration: bool = False,
+    enable_reward_write_api: bool = False,
+    enable_control_plane_write_api: bool = False,
     project_workspace_grant: str = "workspace_write",
     project_filesystem_scope: str = "host_default",
     private_reactions: bool = True,
@@ -1871,8 +1749,11 @@ def serve_chat(
         raise ValueError("loopx chat requires a loopback --host such as 127.0.0.1")
     resolved_assets = (assets_dir or default_chat_assets_dir()).expanduser().resolve()
     if assets_dir is None:
-        from .presentation.chat_bundle import validate_bundle
-        validate_bundle(resolved_assets, source_root=Path(__file__).resolve().parents[1])
+        from .presentation.chat_bundle import runtime_source_root, validate_bundle
+        validate_bundle(
+            resolved_assets,
+            source_root=runtime_source_root(Path(__file__).resolve().parents[1]),
+        )
     if not (resolved_assets / "index.html").is_file():
         raise FileNotFoundError("LoopX Chat web assets are unavailable; reinstall LoopX or rebuild the chat bundle")
     resolved_registry_path = registry_path or (Path.home() / ".loopx" / "registry.json")
@@ -1912,22 +1793,22 @@ def serve_chat(
     server.goal_subagent_configuration_enabled = (
         enable_goal_subagent_configuration
     )
+    server.reward_write_enabled = enable_reward_write_api
+    server.control_plane_write_enabled = enable_control_plane_write_api
     server.lark_cli_resolution = lark_cli_resolution
+    lark_cli_cmd = lark_cli_resolution.command or "lark-cli"
     server.lark_runner = build_lark_command_runner(server.lark_cli_resolution)
     server.lark_app_setup_manager = LarkAppSetupManager(
         cli_resolution=server.lark_cli_resolution,
         profile_verifier=lambda app_ref: any(
             app.get("app_ref") == app_ref and app.get("ready") is True
-            for app in list_lark_apps(
-                runner=server.lark_runner,
-                cli_bin=server.lark_cli_resolution.command or "lark-cli",
-            )
-        )
+            for app in list_lark_apps(runner=server.lark_runner, cli_bin=lark_cli_cmd)
+        ),
     )
-    server.chat_store = ChatSessionStore(runtime_root)
-    server.action_store = ChatActionStore(runtime_root / "chat" / "actions")
+    server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False)
+    server.action_store = ChatActionStore.for_runtime(runtime_root)
     from .presentation.request_control_api import bound_steward_inventory_scope
-    from .chat_lark_api import manager_source_scope_resolver
+    from .chat.lark_api import manager_source_scope_resolver
     manager_scope = manager_source_scope_resolver(server,
         registry_path=resolved_registry_path, executor_runtime_root=runtime_root)
 
@@ -1935,7 +1816,8 @@ def serve_chat(
         store=server.chat_store,
         registry_path=resolved_registry_path,
         project_contexts=ChatProjectContexts(resolved_scan_roots, workspace_grant=project_workspace_grant,
-                                            filesystem_scope=project_filesystem_scope),
+                                            filesystem_scope=project_filesystem_scope,
+                                            scan_roots_file=scan_roots_file),
         manager_scope_resolver=manager_scope,
         codex_bin=codex_bin,
         claude_bin=claude_bin,
@@ -1949,12 +1831,11 @@ def serve_chat(
     from .capabilities.native_chat.transports import install_conversation_transports
     install_conversation_transports(server, factories=external_conversation_factories,
         observe_group=lambda profile: observe_lark_conversation_identity(profile=profile, runner=server.lark_runner,
-            cli_bin=server.lark_cli_resolution.command or "lark-cli", audience="group"),
+            cli_bin=lark_cli_cmd, audience="group"),
         observe_default=lambda profile: observe_lark_conversation_identity(profile=profile, runner=server.lark_runner,
-            cli_bin=server.lark_cli_resolution.command or "lark-cli"))
+            cli_bin=lark_cli_cmd))
     private_transport = LarkPrivateConversations(controller=server.runtime_controller, runtime_root=runtime_root,
-        runner=server.lark_runner, cli_bin=server.lark_cli_resolution.command or "lark-cli",
-        reaction_feedback=private_reactions)
+        runner=server.lark_runner, cli_bin=lark_cli_cmd, reaction_feedback=private_reactions)
 
     server.lark_private_conversations = private_transport
 
@@ -1970,6 +1851,7 @@ def serve_chat(
         chat_store=server.chat_store,
         runtime_controller=server.runtime_controller,
         workspace_roots=resolved_scan_roots,
+        workspace_roots_file=scan_roots_file,
         runtime_root_override=server.runtime_root_override,
     )
     private_transport.core.actions = server.action_service
@@ -1999,20 +1881,12 @@ def serve_chat(
     )
 
     def _wake_goal_context(session: dict[str, object]) -> dict[str, object]:
-        registry = load_registry(server.registry_path)
-        goal = next(
-            (item for item in registry_goals(registry) if str(item.get("id") or "") == str(session["goal_id"])),
-            None,
-        )
-        if goal is None:
-            raise ValueError("goal_id was not found in the active LoopX registry")
-        return _goal_public_context(registry, goal)
+        return _goal_public_context(*_load_registry_and_goal(server.registry_path, str(session["goal_id"])))
 
     server.delegation_wake_service = DelegationWakeService(
         server.runtime_controller, goal_context=_wake_goal_context
     ).start()
-    # Resume only retained, explicitly confirmed creation requests through the
-    # existing Session queue. Its owner rechecks source, native work and gates.
+    # Resume confirmed creation requests via Session queue (rechecking gates).
     server.runtime_controller.resume_creation_requests()
     url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
     print(f"Serving LoopX Chat at {url}", flush=True)
@@ -2030,6 +1904,7 @@ def serve_chat(
             server.conversation_transports.start(server)
         background_api.register_chat_background_services(server)
         server.background_services.start()
+        server.chat_store.start_background_compaction()
         server.serve_forever()
     except KeyboardInterrupt:
         print("Stopping LoopX Chat", flush=True)

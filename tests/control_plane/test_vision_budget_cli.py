@@ -1,16 +1,159 @@
 """Real write/read/replan paths at the bounded vision authoring limits."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
 
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_loopx_cli_in_process(
+    argv: list[str], *, cwd: Path, check: bool
+) -> subprocess.CompletedProcess[str]:
+    out, err = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    completed = subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "loopx.cli", *argv],
+        returncode=rc,
+        stdout=out.getvalue(),
+        stderr=err.getvalue(),
+    )
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(
+            rc, completed.args, output=completed.stdout, stderr=completed.stderr
+        )
+    return completed
+
+
+def _load_fixture(name: str, *, via_subprocess: bool = False):
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "examples/project/goal-vision-refresh-state-budget-smoke.py"
+    )
+    spec = importlib.util.spec_from_file_location(name, source)
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    if via_subprocess:
+        return fixture
+
+    def _run_cli(
+        registry_path: Path,
+        runtime: Path,
+        *,
+        output_format: str = "json",
+        vision_path: Path | None = None,
+        inline_vision_args: list[str] | None = None,
+        check: bool,
+        extra_args: list[str] | None = None,
+        dry_run: bool = True,
+        include_agent_id: bool = True,
+        autonomous_replan_recorded: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        command = [
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            output_format,
+            "refresh-state",
+            "--goal-id",
+            fixture.GOAL_ID,
+            "--classification",
+            "goal_vision_patch_recorded",
+            "--delivery-batch-scale",
+            "single_surface",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--no-global-sync",
+        ]
+        if autonomous_replan_recorded:
+            command.append("--autonomous-replan-recorded")
+        if include_agent_id:
+            command.extend(["--agent-id", fixture.AGENT_ID])
+        if vision_path is not None:
+            command.extend(["--agent-vision-json", str(vision_path)])
+        if inline_vision_args:
+            command.extend(inline_vision_args)
+        if extra_args:
+            command.extend(extra_args)
+        if dry_run:
+            command.append("--dry-run")
+        return _run_loopx_cli_in_process(command, cwd=fixture.REPO_ROOT, check=check)
+
+    def _run_status(registry_path: Path, runtime: Path) -> dict:
+        return fixture.payload(
+            _run_loopx_cli_in_process(
+                [
+                    "--registry",
+                    str(registry_path),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    "status",
+                    "--goal-id",
+                    fixture.GOAL_ID,
+                ],
+                cwd=fixture.REPO_ROOT,
+                check=True,
+            )
+        )
+
+    def _run_quota(registry_path: Path, runtime: Path) -> dict:
+        return fixture.payload(
+            _run_loopx_cli_in_process(
+                [
+                    "--registry",
+                    str(registry_path),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    "quota",
+                    "should-run",
+                    "--context-delivery",
+                    "off",
+                    "--goal-id",
+                    fixture.GOAL_ID,
+                    "--agent-id",
+                    fixture.AGENT_ID,
+                ],
+                cwd=fixture.REPO_ROOT,
+                check=True,
+            )
+        )
+
+    fixture.run_cli = _run_cli
+    fixture.run_status = _run_status
+    fixture.run_quota = _run_quota
+    return fixture
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -19,10 +162,7 @@ def test_cli_collects_budget_diagnostics_before_writes_and_preserves_corrected_p
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("budget_diagnostics_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("budget_diagnostics_fixture")
     registry, runtime, project = fixture.write_fixture(tmp_path)
     import_fixture_authority(registry, fixture.GOAL_ID, provider=provider)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -69,10 +209,7 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("replan_authoring_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("replan_authoring_fixture")
     registry, runtime, project = fixture.write_fixture(tmp_path)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
     original_goal = "## Goal\n\nPreserve the original objective and verify each scoped result.\n\n"
@@ -96,7 +233,7 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
     guard = fixture.run_quota(registry, runtime)
     assert guard["effective_action"] == "autonomous_replan_required"
     assert guard["requires_user_action"] is False
-    assert guard["replan_action_packet"].get("stride_control") is None
+    stride = guard["replan_action_packet"]["stride_control"]["minimal_example"]
     contract = guard["replan_action_packet"]["writeback_contract"]["vision_authoring"]
     packet = copy.deepcopy(contract["minimal_example"])
     assert "JSON replaces the complete packet" in contract["authoring_hint"]
@@ -109,11 +246,17 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
         else:
             # Compact history is a public readback too. Its index retains null
             # for absent optional decisions, unlike the full status projection.
-            result = subprocess.run([
-                sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-                "--runtime-root", str(runtime), "--format", "json", "history",
-                "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
-            ], cwd=fixture.REPO_ROOT, capture_output=True, text=True, check=True)
+            history_argv = [
+                "--registry", str(registry), "--runtime-root", str(runtime),
+                "--format", "json", "history", "--goal-id", fixture.GOAL_ID,
+                "--agent-id", fixture.AGENT_ID,
+            ]
+            if provider == "file":
+                result = subprocess.run([
+                    sys.executable, "-m", "loopx.cli", *history_argv,
+                ], cwd=fixture.REPO_ROOT, capture_output=True, text=True, check=True)
+            else:
+                result = _run_loopx_cli_in_process(history_argv, cwd=fixture.REPO_ROOT, check=True)
             history = fixture.payload(result)
         goal = next(g for g in history["goals"] if g["id"] == fixture.GOAL_ID)
         current_packet = copy.deepcopy(goal["latest_runs"][0]["agent_vision"])
@@ -121,6 +264,7 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
         current_packet["vision_patch"].update(packet["vision_patch"])
         current_packet["path_delta"] = packet["path_delta"]
         packet = current_packet
+    packet["stride_decision"] = stride
     fixture.write_json(document, packet)
     result = fixture.run_cli(registry, runtime, vision_path=document,
         check=False, dry_run=False, autonomous_replan_recorded=True)
@@ -128,7 +272,7 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
     assert result.returncode == 0, accepted.get("error") or accepted
     assert accepted["ok"] and accepted["appended"]
     assert accepted["agent_vision"]["path_delta"]["outcome"] == "replan"
-    assert "stride_decision" not in accepted["agent_vision"]
+    assert accepted["agent_vision"]["stride_decision"] == stride
     assert original_goal in state.read_text()
 
     # A separate CLI read must preserve every existing field, not merely echo
@@ -159,9 +303,14 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
     packet["vision_patch"] = accepted["agent_vision"]["vision_patch"]
     for disposition in ("continue", "no_change"):
         packet["path_delta"]["outcome"] = disposition
+        current = fixture.run_quota(registry, runtime).get("replan_action_packet")
+        if current and current.get("stride_control"):
+            packet["stride_decision"] = current["stride_control"]["minimal_example"]
         fixture.write_json(document, packet)
-        retained = fixture.payload(fixture.run_cli(registry, runtime, vision_path=document,
-            check=True, dry_run=False, autonomous_replan_recorded=True))
+        result = fixture.run_cli(registry, runtime, vision_path=document,
+            check=False, dry_run=False, autonomous_replan_recorded=True)
+        retained = fixture.payload(result)
+        assert result.returncode == 0, retained.get("error") or retained
         assert retained["agent_vision"]["vision_patch"] == packet["vision_patch"]
         assert retained["agent_vision"]["path_delta"]["outcome"] == disposition
         assert original_goal in state.read_text()
@@ -183,10 +332,7 @@ def test_projected_autonomous_example_updates_evidence_without_changing_goal(
 
 @pytest.mark.parametrize("character", ["x", "界"])
 def test_full_budget_roundtrips_without_erasing_replan_or_partial_writes(tmp_path, character):
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("vision_budget_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("vision_budget_fixture")
     registry, runtime, project = fixture.write_fixture(tmp_path / "current")
     import_fixture_authority(registry, fixture.GOAL_ID, provider="file")
     packet = {
@@ -248,10 +394,7 @@ def test_full_budget_roundtrips_without_erasing_replan_or_partial_writes(tmp_pat
 
 
 def test_misplaced_delta_rejects_before_write_and_corrected_packet_roundtrips(tmp_path):
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("vision_packet_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("vision_packet_fixture", via_subprocess=True)
     registry, runtime, project = fixture.write_fixture(tmp_path)
     import_fixture_authority(registry, fixture.GOAL_ID, provider="file")
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -288,10 +431,7 @@ def test_authoring_example_material_closeout_has_no_missing_path_replan(tmp_path
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     from loopx.control_plane.work_items.progress_observation import replan_writeback_requirements
 
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("vision_closeout_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("vision_closeout_fixture")
     registry, runtime, _ = fixture.write_fixture(tmp_path)
     import_fixture_authority(registry, fixture.GOAL_ID, provider=provider)
     contract = replan_writeback_requirements({
@@ -312,7 +452,7 @@ def test_authoring_example_material_closeout_has_no_missing_path_replan(tmp_path
         registry, runtime, vision_path=path, check=True,
         dry_run=False, autonomous_replan_recorded=False,
     ))
-    assert result["vision_checkpoint"]["satisfied"] is True
+    assert result["vision_checkpoint"]["satisfied"] is (omitted != "wait")
     quota = fixture.run_quota(registry, runtime)
     gaps = quota["goal_frontier_projection"]["acceptance_gaps"]
     outcome_gaps = [g for g in gaps if g["kind"] == "vision_outcome_checkpoint_required"]
@@ -330,10 +470,7 @@ def test_authoring_example_material_closeout_has_no_missing_path_replan(tmp_path
 
 
 def test_historical_stride_probe_whitespace_roundtrips_with_strategy_off(tmp_path):
-    source = Path(__file__).resolve().parents[2] / "examples/project/goal-vision-refresh-state-budget-smoke.py"
-    spec = importlib.util.spec_from_file_location("historical_stride_fixture", source)
-    fixture = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fixture)
+    fixture = _load_fixture("historical_stride_fixture")
     registry, runtime, _ = fixture.write_fixture(tmp_path)
     import_fixture_authority(registry, fixture.GOAL_ID, provider="file")
     expected = {"scope": "One complete experiment.", "prediction": "Distinguish the remaining explanations.",

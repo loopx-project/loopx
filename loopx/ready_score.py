@@ -206,6 +206,10 @@ def build_ready_score_report(
     contract_summary = _as_dict(status_payload.get("contract_summary") or contract.get("summary"))
     contract_ok = bool(status_payload.get("ok")) and bool(contract.get("ok", True))
     contract_errors = _int(contract_summary.get("errors"))
+    status_error = str(status_payload.get("error") or "").strip() if not status_payload.get("ok") else ""
+    status_detail = f"status ok={bool(status_payload.get('ok'))}, contract_errors={contract_errors}"
+    if status_error:
+        status_detail = f"{status_detail}, error={status_error}"
     _check(
         checks,
         check_id="status_contract",
@@ -213,7 +217,7 @@ def build_ready_score_report(
         points=12 if contract_ok and contract_errors == 0 else 4 if status_payload.get("ok") else 0,
         max_points=12,
         status="pass" if contract_ok and contract_errors == 0 else "warn" if status_payload.get("ok") else "fail",
-        detail=f"status ok={bool(status_payload.get('ok'))}, contract_errors={contract_errors}",
+        detail=status_detail,
         action=None if contract_ok and contract_errors == 0 else "run loopx check and repair status/contract projection errors",
     )
 
@@ -262,19 +266,32 @@ def build_ready_score_report(
     normal_allowed = bool(quota.get("normal_delivery_allowed"))
     scheduler_apply_needed = _quota_scheduler_apply_needed(quota)
     quota_points = 0
-    if should_run and quota_state == "eligible":
-        quota_points += 8
-    elif should_run:
-        quota_points += 5
-    if normal_allowed or effective_action == EffectiveAction.NORMAL_RUN.value:
-        quota_points += 5
-    if scheduler_apply_needed is False:
-        quota_points += 4
-    elif scheduler_apply_needed is None:
-        quota_points += 2
-    if quota.get("recommended_action") or _as_dict(quota.get("interaction_contract")).get("primary_action"):
-        quota_points += 3
+    if quota.get("ok") is not False:
+        if should_run and quota_state == "eligible":
+            quota_points += 8
+        elif should_run:
+            quota_points += 5
+        if normal_allowed or effective_action == EffectiveAction.NORMAL_RUN.value:
+            quota_points += 5
+        if scheduler_apply_needed is False:
+            quota_points += 4
+        elif scheduler_apply_needed is None:
+            quota_points += 2
+        if quota.get("recommended_action") or _as_dict(quota.get("interaction_contract")).get("primary_action"):
+            quota_points += 3
     quota_status = "pass" if quota_points >= 18 else "warn" if quota_points > 0 else "fail"
+    quota_detail = (
+        f"should_run={should_run}, quota_state={quota_state}, "
+        f"effective_action={effective_action or 'unknown'}, scheduler_apply_needed={scheduler_apply_needed}"
+    )
+    if quota.get("ok") is False and quota.get("reason"):
+        quota_detail = f"{quota_detail}, reason={quota.get('reason')}"
+    quota_action = (
+        None
+        if quota_status == "pass"
+        else str(quota.get("recommended_action") or "")
+        or "rerun quota should-run with the registered agent id and apply scheduler ack if requested"
+    )
     _check(
         checks,
         check_id="quota_scheduler",
@@ -282,11 +299,8 @@ def build_ready_score_report(
         points=quota_points,
         max_points=20,
         status=quota_status,
-        detail=(
-            f"should_run={should_run}, quota_state={quota_state}, "
-            f"effective_action={effective_action or 'unknown'}, scheduler_apply_needed={scheduler_apply_needed}"
-        ),
-        action=None if quota_status == "pass" else "rerun quota should-run with the registered agent id and apply scheduler ack if requested",
+        detail=quota_detail,
+        action=quota_action,
     )
 
     run_count = _int(status_payload.get("run_count"))

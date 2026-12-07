@@ -18,5 +18,11 @@
 .report-review-actions .personal-compact-menu { flex: 0 0 auto; }
 .report-review-reader iframe { display: block; width: 100%; height: min(1000px, 80vh); min-height: 560px; border: 1px solid var(--pw-line); border-radius: 6px; background: var(--pw-card); }
 .report-review-prose { font-size: var(--text-lead); line-height: var(--leading-prose); }
+.report-review-note p { white-space: pre-wrap; }
 .report-review-reader > details { padding: 16px 0; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .report-review-masthead > div { flex-wrap: wrap; } .report-review-reader iframe { min-height: 640px; } .report-review-actions .personal-decision-bar { flex-basis: 100%; } }
+
+.report-review-search { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.report-review-search input { flex: 1; min-width: 140px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--pw-line); border-radius: 6px; background: var(--pw-card); color: var(--pw-text); font: inherit; }
+.report-review-search button { padding: 8px 12px; border: 1px solid var(--pw-line); border-radius: 6px; background: var(--pw-card); color: var(--pw-text); }
+.report-review-search [role="alert"] { flex-basis: 100%; margin: 0; }
