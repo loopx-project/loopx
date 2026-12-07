@@ -7,7 +7,23 @@ import sys
 
 import pytest
 
+from scripts import workbench_bundle
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/workbench_bundle.py"
+
+
+def test_output_digest_preserves_serial_order_across_batches(tmp_path, monkeypatch):
+    app = tmp_path / "workbench"
+    modules = app / "node_modules"
+    nested = modules / "package"
+    nested.mkdir(parents=True)
+    (app / "packages").mkdir()
+    for index in range(75):
+        (nested / f"{index:03}.txt").write_text(f"file {index}\n")
+
+    expected = workbench_bundle.digest(app, workbench_bundle.outputs(app))
+    monkeypatch.setattr(workbench_bundle.platform, "system", lambda: "Darwin")
+    assert workbench_bundle.output_digest(app) == expected
 
 
 @pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
