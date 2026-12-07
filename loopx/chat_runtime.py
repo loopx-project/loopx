@@ -66,6 +66,7 @@ from .chat_store import (
     CHAT_SESSION_MODE_ATTACHED,
     CHAT_SESSION_MODE_MANAGED,
     TERMINAL_TURN_STATES,
+    attached_live_steering_unavailable,
     ChatSessionStore,
     _opaque_id,
     utc_now,
@@ -577,11 +578,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             message=message,
             expected_turn_id=expected_turn_id,
         )
-        if session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED:
-            capabilities = session.get("attached_capabilities")
-            capabilities = capabilities if isinstance(capabilities, dict) else {}
-            if capabilities.get("live_steering") is not True:
-                fail_ingress("attached_session_live_steering_unavailable", record=created)
+        if attached_live_steering_unavailable(session):
+            fail_ingress("attached_session_live_steering_unavailable", record=created)
         if not created:
             if receipt.get("status") == "delivered":
                 delivered_turn_id = str(receipt.get("active_turn_id") or "")
