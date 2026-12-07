@@ -612,8 +612,6 @@ def _request_id(value):
 
 
 def _input_readiness_for_goal(
-    registry,
-    goal_id,
     goal,
     brief,
     *,
@@ -622,20 +620,13 @@ def _input_readiness_for_goal(
 ):
     goal_workspace = Path(goal["repo"]).resolve()
     selected = goal_workspace
-    if workspace is not None and Path(workspace).resolve() != goal_workspace:
-        if configured_workspace:
-            selected = Path(workspace).resolve()
-        else:
-            from ...project_alias import resolve_canonical_project_alias
+    if workspace is not None:
+        receiver_workspace = Path(workspace).resolve()
+        if receiver_workspace != goal_workspace:
+            from ...project_alias import worktree_shares_repository
 
-            alias = resolve_canonical_project_alias(
-                Path(workspace), goal_id=goal_id, global_registry=registry
-            )
-            if (
-                alias.get("applied")
-                and Path(alias["canonical_project"]).resolve() == goal_workspace
-            ):
-                selected = Path(workspace).resolve()
+            if configured_workspace or worktree_shares_repository(receiver_workspace, goal_workspace):
+                selected = receiver_workspace
     # Resolve native addresses before checking workspace confinement, including
     # deep Windows junctions that cross the workspace boundary.
     workspace = windows_extended_path(selected).resolve()
@@ -690,8 +681,6 @@ def input_readiness(
 ):
     """Check local input versions, without fetching or claiming agent comprehension."""
     return _input_readiness_for_goal(
-        registry,
-        goal_id,
         _goal(registry, goal_id),
         brief,
         workspace=workspace,
@@ -771,9 +760,7 @@ def read_inbox(
         # Input hashing remains outside Goal lifetime admission.
         for item in result["items"]:
             if item.get("brief"):
-                item["input_readiness"] = _input_readiness_for_goal(
-                    registry, goal_id, observed_goal, item["brief"], workspace=workspace,
-                )
+                item["input_readiness"] = _input_readiness_for_goal(observed_goal, item["brief"], workspace=workspace)
         work = receiver_work_observations(root, registry, result["items"])
         with collaboration_goal_scope(
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,

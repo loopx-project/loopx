@@ -852,10 +852,20 @@ def test_invalid_brief_retry_does_not_create_another_manager_request(scenario):
     assert len(pending(root, "delivery", "builder")["items"]) == 1
 
 
+@pytest.mark.parametrize("exact", [False, True], ids=["legacy", "goal-instance"])
 def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
-    scenario, tmp_path
+    scenario, tmp_path, exact,
 ):
     root, registry, brief, *_ = scenario
+    if exact:
+        from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
+
+        data = json.loads(registry.read_text())
+        data["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+        data.update(profile_id="source_session_v1", session_bindings=[], session_receipts=[], lifetime_receipts=[])
+        registry = root / "exact-source" / "registry.json"
+        with source_session_registry_transaction(registry, operation="test_create_exact_source", create=lambda: data) as transaction:
+            transaction.commit(transaction.payload_copy())
 
     def git(*args):
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
@@ -883,8 +893,11 @@ def test_input_versions_follow_receiver_worktree_and_reject_unrelated_workspace(
     outside.mkdir()
     result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
     assert result["status"] == "available" and result["basis"] == "goal_workspace"
+    subprocess.run(["git", "-C", str(outside), "init", "-b", "main"], check=True, capture_output=True)
     (outside / "inputs").mkdir()
     (outside / "inputs/demand.csv").write_text("configured delegation version")
+    result = input_readiness(registry, "delivery", brief, workspace=outside)[0]
+    assert result["status"] == "available" and result["basis"] == "goal_workspace"
     result = input_readiness(
         registry,
         "delivery",
