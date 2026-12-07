@@ -100,7 +100,11 @@ export function turnScopedCliSettlementPlanPayload(params: JsonObject): JsonObje
   const steps = plan.ordered_steps as JsonObject[];
   const cli = composedCliSettlementChannel({settlement_plan: plan,
     next_cli_actions: steps.filter(step => step.kind === "durable_writeback" || step.kind === "quota_spend")
-      .map(step => step.command_template)});
+      .map(step => step.command_template),
+    ...(params.execution_preparation === undefined ? {} : {
+      execution_preparation: requireJsonObject(params.execution_preparation, "execution_preparation"),
+    }),
+  });
   if (jsonObject(cli.settlement_plan)?.schema_version !== COMPOSED_CLI_SETTLEMENT_PLAN_SCHEMA_VERSION)
     throw new Error("current CLI continuation requires a composed settlement plan");
   return cli.settlement_plan as JsonObject;

@@ -263,7 +263,8 @@ def test_agent_input_projection_rejects_non_thin_generator_payload() -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native session journals require POSIX")
 @pytest.mark.parametrize("writer_version", ["0.162.0-alpha.2", "0.171.0-alpha.13.2"])
-def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version):
+@pytest.mark.parametrize("moved_workspace", [False, True])
+def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, writer_version, moved_workspace):
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook, codex_context_directory
 
     goal, agent, session = "sample-goal", "worker", "sample-session"
@@ -291,10 +292,23 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
         return json.loads(subprocess.check_output([*command, *extra]))
 
     transcript = tmp_path.resolve() / "session.jsonl"
+    initial_workspace = tmp_path / "initial" if moved_workspace else tmp_path
+    initial_workspace.mkdir(exist_ok=True)
     transcript.write_text(json.dumps({"type": "session_meta", "payload": {
-        "id": session, "cwd": str(tmp_path.resolve()), "history_mode": "paginated",
+        "id": session, "cwd": str(initial_workspace.resolve()), "history_mode": "paginated",
         "cli_version": writer_version,
     }}) + "\n")
+
+    def enter(*workspaces, root="turn", turn="turn"):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {
+                "type": "task_started", "turn_id": turn, "root_turn_id": root,
+            }}) + "\n")
+            for workspace in workspaces:
+                stream.write(json.dumps({"type": "turn_context", "payload": {
+                    "turn_id": turn, "root_turn_id": root, "cwd": str(workspace.resolve()),
+                    "model": "fixture",
+                }}) + "\n")
 
     def present(output):
         with transcript.open("a") as stream:
@@ -303,9 +317,9 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
                 "output": [{"type": "input_text", "text": output}],
             }}) + "\n")
 
-    def event(kind, *, cwd=None, session_id=session, **fields):
+    def event(kind, *, cwd=None, session_id=session, turn_id="turn", **fields):
         codex_context_hook(directory, dict(session_id=session_id, cwd=str(cwd or tmp_path.resolve()),
-                                           hook_event_name=kind, turn_id="turn", model="fixture",
+                                           hook_event_name=kind, turn_id=turn_id, model="fixture",
                                            permission_mode="default", transcript_path=str(transcript), **fields))
 
     def observe(packet, exit_code=0, **fields):
@@ -324,15 +338,50 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
           tool_response={"output": json.dumps(cold), "truncated": True})
     observe(cold, agent_id="subagent")
     assert load("--permission-rule", "Keep evidence private.") == cold
+    if moved_workspace:
+        for workspace, root_turn in ((initial_workspace, "turn"), (tmp_path, "unrelated-root")):
+            enter(workspace, root=root_turn)
+            observe(cold)
+            present(json.dumps(cold))
+            assert load("--permission-rule", "Keep evidence private.") == cold
+        # Contradictory records cannot qualify one root Turn in either order.
+        for workspaces in ((initial_workspace, tmp_path), (tmp_path, initial_workspace)):
+            enter(*workspaces)
+            observe(cold)
+            present(json.dumps(cold))
+            assert load("--permission-rule", "Keep evidence private.") == cold
+        enter(tmp_path, tmp_path)
+        observe(cold)
+        present(json.dumps(cold))
+        original = transcript.read_bytes()
+        # Rechecking the original prefix must detect a changed workspace even
+        # when the transcript metadata and presentation packet still match.
+        prior, workspace, after = original.rpartition(str(tmp_path.resolve()).encode())
+        assert workspace
+        transcript.write_bytes(prior + b"/" + b"x" * (len(workspace) - 1) + after)
+        assert load("--permission-rule", "Keep evidence private.") == cold
+        transcript.write_bytes(original)
+        enter(tmp_path)
     observe(cold)
     present("0")
     assert load("--permission-rule", "Keep evidence private.") == cold
+    for incomplete in (
+        {"exit_code": 1, "output": json.dumps(cold)},
+        {"truncated": True, "exit_code": 0, "output": json.dumps(cold)},
+        {"session_id": 5, "exit_code": None, "output": json.dumps(cold)},
+    ):
+        observe(cold)
+        present(json.dumps(incomplete))
+        assert load("--permission-rule", "Keep evidence private.") == cold
     observe(cold)
-    present(json.dumps(cold))
     present("x" * (128 * 1024))
+    present(json.dumps(cold))  # Exact bytes beyond the inspection window cannot qualify.
     assert load("--permission-rule", "Keep evidence private.") == cold
+    if moved_workspace:
+        enter(tmp_path)
     observe(cold)
-    present(json.dumps(cold))
+    present(json.dumps({"exit_code": 0, "output": json.dumps(cold)}))
+    present("x" * (128 * 1024))  # A later tool cannot erase earlier observed output.
     warm = load("--permission-rule", "Keep evidence private.")
     assert "wake_nonce" not in warm
     assert len(warm["task_body"].encode()) < len(cold["task_body"].encode()) * 0.6
@@ -351,6 +400,8 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     for transition, cwd in (("PostCompact", alias), ("PostCompact", tmp_path),
                             ("Interrupt", tmp_path), ("SessionStart", tmp_path)):
         event(transition, cwd=cwd, source="resume")
+        if moved_workspace:
+            enter(tmp_path)
         observe(cold)  # Late output from before invalidation cannot confirm the replacement.
         current = load("--permission-rule", "Keep evidence private.")
         assert current["task_body"] == cold["task_body"] and current["wake_nonce"] != cold["wake_nonce"]
@@ -370,8 +421,32 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(cold)
     assert load("--permission-rule", "Keep different evidence private.") == changed
 
+    moved = tmp_path / "moved-workspace"
+    moved.mkdir()
+    event("SessionStart", cwd=moved, source="resume", turn_id="moved-turn-1")
+    monkeypatch.chdir(moved)
+    moved_cold = load("--permission-rule", "Keep evidence private.")
+    assert moved_cold["task_body"] == cold["task_body"] and moved_cold["wake_nonce"] != cold["wake_nonce"]
+    observe(moved_cold, cwd=tmp_path, turn_id="moved-turn-1")
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    # Without native root Turn records confirming moved, presentation remains cold.
+    observe(moved_cold, cwd=moved, turn_id="moved-turn-1")
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    enter(moved, root="moved-turn-2", turn="moved-turn-2")
+    observe(moved_cold, cwd=moved, turn_id="moved-turn-2")
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    enter(moved, root="moved-turn-3", turn="moved-turn-3")
+    observe(moved_cold, cwd=moved, turn_id="moved-turn-3")
+    present(json.dumps(moved_cold))
+    assert load("--permission-rule", "Keep evidence private.") == warm
 
-def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
+
+def test_invalid_wake_anchor_skips_transcript_content(tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver import codex_context_history
     from loopx.control_plane.turn_driver.native_heartbeat_wake import _presented
 
@@ -380,7 +455,7 @@ def test_oversized_wake_tail_skips_transcript_content(tmp_path, monkeypatch):
         stream.truncate(128 * 1024 + 1)
 
     def unexpected_snapshot(*args, **kwargs):
-        pytest.fail("An out-of-window wake must fall back before reading transcript content")
+        pytest.fail("An invalid cursor must fall back before opening the transcript")
 
     monkeypatch.setattr(codex_context_history, "_snapshot", unexpected_snapshot)
     assert not _presented({"session_id": "sample", "cwd": str(tmp_path)},

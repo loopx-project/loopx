@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 718" width="1440" height="718" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <style>
+    .bg { fill: #FFFFFF; }
+    .rule { stroke: #E5E7EB; stroke-width: 1; }
+    .rule-soft { stroke: #F3F4F6; stroke-width: 1; }
+    .panel { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
+    .sec-hdr { fill: #374151; font-size: 13.5px; font-weight: 700; }
+
+    .title { fill: #111827; font-size: 21px; font-weight: 800; }
+    .subtitle { fill: #6B7280; font-size: 13px; }
+    .pill-muted { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
+    .pill-muted-t { fill: #374151; font-size: 12px; font-weight: 600; }
+
+    .p-title { fill: #111827; font-size: 14.5px; font-weight: 800; }
+    .p-sub { fill: #6B7280; font-size: 12px; }
+
+    .box { fill: #FFFFFF; stroke: #374151; stroke-width: 1.3; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.45; }
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.45; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.45; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.45; }
+    .box-a { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.45; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.45; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.2; }
+    .box-r { fill: #FEF2F2; stroke: #FCA5A5; stroke-width: 1.25; stroke-dasharray: 4 3; }
+
+    .bt { fill: #111827; font-size: 13px; font-weight: 700; }
+    .bs { fill: #4B5563; font-size: 11.8px; }
+    .bt-i { fill: #4338CA; font-size: 13px; font-weight: 700; }
+    .bt-b { fill: #1D4ED8; font-size: 13px; font-weight: 700; }
+    .bt-t { fill: #0F766E; font-size: 13px; font-weight: 700; }
+    .bt-g { fill: #047857; font-size: 13px; font-weight: 700; }
+    .bt-a { fill: #B45309; font-size: 13px; font-weight: 700; }
+    .bt-p { fill: #6D28D9; font-size: 13px; font-weight: 700; }
+    .bt-r { fill: #B91C1C; font-size: 13px; font-weight: 700; }
+    .bs-r { fill: #991B1B; font-size: 11.8px; }
+
+    .tag-i { fill: #EEF2FF; stroke: #C7D2FE; stroke-width: 1; }
+    .tag-b { fill: #EFF6FF; stroke: #BFDBFE; stroke-width: 1; }
+    .tag-t { fill: #F0FDFA; stroke: #99F6E4; stroke-width: 1; }
+    .tag-g { fill: #ECFDF5; stroke: #A7F3D0; stroke-width: 1; }
+    .tag-a { fill: #FFFBEB; stroke: #FDE68A; stroke-width: 1; }
+    .tag-p { fill: #F5F3FF; stroke: #DDD6FE; stroke-width: 1; }
+    .tag-r { fill: #FEF2F2; stroke: #FECACA; stroke-width: 1; }
+    .tag-t-s { font-size: 11.8px; font-weight: 700; }
+
+    .wire-k { fill: none; stroke: #4B5563; stroke-width: 1.45; }
+    .wire-i { fill: none; stroke: #4F46E5; stroke-width: 1.5; }
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.5; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.5; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.5; }
+    .wire-a { fill: none; stroke: #D97706; stroke-width: 1.5; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.5; }
+    .wire-r { fill: none; stroke: #DC2626; stroke-width: 1.4; stroke-dasharray: 4 3; }
+    .wire-t-d { fill: none; stroke: #0F766E; stroke-width: 1.4; stroke-dasharray: 4 3; }
+
+    .lbl { font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: #FFFFFF; stroke-width: 5px; stroke-linejoin: round; }
+    .lbl-i { fill: #4338CA; }
+    .lbl-b { fill: #1D4ED8; }
+    .lbl-t { fill: #0F766E; }
+    .lbl-g { fill: #047857; }
+    .lbl-a { fill: #B45309; }
+    .lbl-p { fill: #6D28D9; }
+    .lbl-r { fill: #B91C1C; }
+
+    .step-n { fill: #FFFFFF; font-size: 11.5px; font-weight: 800; }
+    .water-line { stroke: #94A3B8; stroke-width: 1.25; stroke-dasharray: 6 4; }
+    .water-pill { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1.1; }
+    .water-t { fill: #334155; font-size: 12.5px; font-weight: 700; }
+    .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.2; }
+    .foot-t { fill: #374151; font-size: 12.5px; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="ak" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4B5563" /></marker>
+    <marker id="ai" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#4F46E5" /></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#7C3AED" /></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
+    <marker id="aa-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#D97706" /></marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="718" class="bg" />
+  <text x="24" y="34" class="title">LoopX OAR 分层架构（2026 年 12 月 7 日 main 主干形态）</text>
+  <text x="24" y="57" class="subtitle">共享宿主（#9854）、多路复用直连（#10241）、旧路径清理（#10251）、LOOPX_NODE_BIN 直传（#10368）与生产加固（#10275–#10366）均已合入</text>
+  <rect x="1126" y="17" width="290" height="28" rx="6" class="pill-muted" />
+  <text x="1271.0" y="35.5" text-anchor="middle" class="pill-muted-t">多路复用 · Fail-Closed · Turn 写隔离</text>
+  <line x1="24" y1="71" x2="1416" y2="71" class="rule" />
+  <text x="24" y="95" class="sec-hdr">一、上层调用方与直连传输（已合入 main）</text>
+  <rect x="24" y="106" width="448" height="72" rx="8" class="box-i" />
+  <circle cx="46" cy="129" r="10" fill="#4F46E5" /><text x="46" y="133" text-anchor="middle" class="step-n">1</text>
+  <text x="64" y="133" class="bt-i">Python Core / CLI / Chat / Turn</text>
+  <text x="38" y="154" class="bs">loopx/hosts/oar_client.py · 单轨切换已落地（#10251）</text>
+  <rect x="496" y="106" width="448" height="72" rx="8" class="box-p" />
+  <circle cx="518" cy="129" r="10" fill="#7C3AED" /><text x="518" y="133" text-anchor="middle" class="step-n">2</text>
+  <text x="536" y="133" class="bt-p">Workbench Daemon (Node)</text>
+  <text x="510" y="154" class="bs">OarHostClient 纯 Node 多路复用直连（#10241 / #10334）</text>
+  <rect x="968" y="106" width="448" height="72" rx="8" class="box-a" />
+  <circle cx="990" cy="129" r="10" fill="#D97706" /><text x="990" y="133" text-anchor="middle" class="step-n">3</text>
+  <text x="1008" y="133" class="bt-a">opencode2_goal_worker.py</text>
+  <text x="982" y="154" class="bs">父进程 Loopback 长连接桥接 Python 配额权威（#10241）</text>
+  <line x1="248" y1="178" x2="248" y2="224" class="wire-i" marker-end="url(#ai)" />
+  <text x="260" y="206" class="lbl lbl-i">Loopback TCP NDJSON</text>
+  <line x1="720" y1="178" x2="720" y2="224" class="wire-p" marker-end="url(#ap)" />
+  <text x="732" y="206" class="lbl lbl-p">TCP 直连 · 0 Python 进程</text>
+  <line x1="1272" y1="178" x2="1272" y2="432" class="wire-a" marker-start="url(#aa-start)" marker-end="url(#aa)" />
+  <text x="1284" y="206" class="lbl lbl-a">父进程配额通道</text>
+  <rect x="24" y="226" width="1392" height="290" rx="10" class="panel" />
+  <rect x="24" y="226" width="4" height="40" rx="2" fill="#2563EB" />
+  <text x="40" y="252" class="p-title">二、共享常驻 TS OAR 会话宿主（#9854 + #10241 + #10275/#10336）</text>
+  <rect x="1270" y="235" width="132" height="24" rx="5" class="tag-b" />
+  <text x="1336.0" y="251" text-anchor="middle" class="tag-t-s" fill="#1D4ED8">22 OAR RPC</text>
+  <line x1="24" y1="268" x2="1416" y2="268" class="rule-soft" />
+  <rect x="44" y="280" width="1136" height="46" rx="8" class="box-b" />
+  <text x="58" y="308" class="bt-b">session_host_server.ts · 每连接 64 并发 · abort 保留控制槽 · 增量帧校验与防流水线走私</text>
+  <rect x="44" y="342" width="362" height="74" rx="8" class="box-i" />
+  <circle cx="66" cy="365" r="10" fill="#4F46E5" /><text x="66" y="369" text-anchor="middle" class="step-n">A</text>
+  <text x="84" y="369" class="bt-i">session_policy.ts · 安全网关</text>
+  <text x="58" y="390" class="bs">4 档权限 · Fail-Closed · MCP/插件/恢复拦截</text>
+  <rect x="430" y="342" width="366" height="74" rx="8" class="box-b" />
+  <circle cx="452" cy="365" r="10" fill="#2563EB" /><text x="452" y="369" text-anchor="middle" class="step-n">B</text>
+  <text x="470" y="369" class="bt-b">session_hub.ts · 会话中枢</text>
+  <text x="444" y="390" class="bs">O(1) 环形缓冲 · 先撤 Grant → abort → 5s dispose</text>
+  <rect x="820" y="342" width="360" height="74" rx="8" class="box-t" />
+  <circle cx="842" cy="365" r="10" fill="#0F766E" /><text x="842" y="369" text-anchor="middle" class="step-n">C</text>
+  <text x="860" y="369" class="bt-t">control_plane_mcp.ts · MCP 桥</text>
+  <text x="834" y="390" class="bs">6 个权威工具直连 SQLite · Turn 级写隔离</text>
+  <line x1="613" y1="326" x2="613" y2="340" class="wire-b" marker-end="url(#ab)" />
+  <line x1="430" y1="379" x2="408" y2="379" class="wire-i" marker-end="url(#ai)" />
+  <line x1="796" y1="379" x2="818" y2="379" class="wire-t" marker-end="url(#at)" />
+  <rect x="44" y="434" width="560" height="66" rx="8" class="box-n" />
+  <text x="58" y="461" class="bt">session_sqlite_store.ts（WAL 持久化 · #10336）</text>
+  <text x="58" y="482" class="bs">64 MiB WAL 上限 · 禁扩展 · 保 0400/0600 ｜ 后续迁 openVoyage</text>
+  <rect x="626" y="434" width="770" height="66" rx="8" class="box-a" />
+  <text x="640" y="461" class="bt-a">goal_worker.ts（长程 Goal 执行器）</text>
+  <text x="640" y="482" class="bs">父进程 _GoalQuotaLoopbackBridge · capability_context 前缀确定性（#10325）</text>
+  <line x1="510" y1="416" x2="510" y2="432" class="wire-k" marker-end="url(#ak)" />
+  <line x1="710" y1="416" x2="710" y2="432" class="wire-a" marker-end="url(#aa)" />
+  <line x1="460" y1="516" x2="460" y2="558" class="wire-g" marker-end="url(#ag)" />
+  <text x="472" y="542" class="lbl lbl-g">进程型运行时为每个会话启动独立进程</text>
+  <line x1="940" y1="558" x2="940" y2="516" class="wire-t-d" marker-end="url(#at)" />
+  <text x="952" y="542" class="lbl lbl-t">127.0.0.1 HTTP MCP（随机 Bearer 回调）</text>
+  <rect x="24" y="560" width="456" height="94" rx="8" class="box-g" />
+  <text x="38" y="587" class="bt-g">三、@botiverse/oar · 16 个内置运行时</text>
+  <text x="38" y="608" class="bs">Codex Turn · Claude/DSH Chat · 10+ Runtime</text>
+  <text x="38" y="627" class="bs">纯观测归约 SessionView · Codex Chat 暂 opt-in</text>
+  <text x="38" y="646" class="bs">Pi Durable SDK 使用宿主注册的 Harness，在宿主进程内执行</text>
+  <rect x="500" y="560" width="456" height="94" rx="8" class="box-r" />
+  <text x="514" y="587" class="bt-r">原生高隔离保底通道（显式拆分）</text>
+  <text x="514" y="608" class="bs-r">setpriv + dynamic_tools + config/read 审计</text>
+  <text x="514" y="627" class="bs-r">dsh_operation_host · 自定义 ACP · 桌面附着</text>
+  <rect x="976" y="560" width="440" height="94" rx="8" class="box-i" />
+  <text x="990" y="587" class="bt-i">上游 v0.145 与 Node 24 LOOPX_NODE_BIN</text>
+  <text x="990" y="608" class="bs">Core 0.144 / WB 0.142 · 升 0.145+ 后原子删 shim</text>
+  <text x="990" y="627" class="bs">Node 24.21+ 基线（#10244）· 随附 Sidecar（#10368）</text>
+  <text x="990" y="646" class="bs">Fail-Closed LOOPX_NODE_BIN · 告别 PATH[0] 劫持</text>
+  <rect x="24" y="670" width="1392" height="32" rx="7" class="foot-bar" />
+  <text x="720" y="690.5" text-anchor="middle" class="foot-t">main@6eddb0700（2026-12-07）· #9854、#10241、#10242、#10244、#10251 及加固波次 #10275–#10368 均已合入。</text>
+</svg>

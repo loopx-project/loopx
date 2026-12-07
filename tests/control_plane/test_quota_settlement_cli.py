@@ -976,6 +976,150 @@ def _strip_heartbeat_workspace_causality(runtime: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("legacy_runtime", [False, True])
+def test_gitless_goal_refresh_and_quota_spend_settle_end_to_end(
+    tmp_path: Path, monkeypatch, legacy_runtime: bool,
+) -> None:
+    # Production quota CLI -> detached Python discovery -> TS cycle owner.
+    # The isolated home also proves telemetry never reads the operator's sessions.
+    from loopx import usage_ping
+    import time
+
+    def await_cycle(*, finished: bool) -> dict[str, Any]:
+        # This observes an asynchronous local result, not an HTTP deadline.
+        # Process startup and competing tests must not become an 8s product rule.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if cycles_path.exists():
+                cycles = json.loads(cycles_path.read_text())["cycles"]
+                if cycles and ("end" in cycles[0] if finished else "start" in cycles[0]):
+                    assert len(cycles) == 1
+                    return cycles[0]
+            time.sleep(0.03)
+        raise AssertionError(f"public quota/spend CLI did not observe cycle finished={finished}")
+
+    home = tmp_path / "isolated-home"
+    machine = home / (".codex/loopx" if legacy_runtime else ".loopx")
+    machine.mkdir(parents=True)
+    if legacy_runtime:
+        (machine / "registry.global.json").write_text(
+            json.dumps({"common_runtime_root": str(machine), "goals": []}),
+            encoding="utf-8",
+        )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("LOOPX_USAGE_PING_ENDPOINT", "http://127.0.0.1:1/v1/ping")
+    for key in ("CI", "DO_NOT_TRACK", "LOOPX_USAGE_PING", "LOOPX_USAGE_POLICY"):
+        monkeypatch.delenv(key, raising=False)
+    # Disposable transport qualification requires explicit collection and a
+    # numeric loopback endpoint; enabled state alone cannot bypass temp isolation.
+    monkeypatch.setenv("LOOPX_USAGE_PING", "1")
+    usage_path = machine / "usage-ping.json"
+    usage_ping.control("enable", usage_path)
+    project, runtime, registry_path = _write_fixture(
+        tmp_path,
+        required_capability="filesystem_write",
+    )
+    turn_id = "turn-gitless-settlement"
+    binding = (
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--turn-instance-id",
+        turn_id,
+    )
+
+    _initialize_fixture_authority(project, runtime)
+    guard_rc, guard = _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        *binding,
+        cwd=project,
+    )
+    assert guard_rc == 0, guard
+    assert guard["should_run"] is True
+    assert (
+        guard["heartbeat_receipt"]["delivery_workspace_causality"]["requirement"]
+        == "required"
+    )
+
+    # Preview/failed spend before validated delivery must not finish measurement.
+    cycles_path = Path(str(usage_path) + ".cycles")
+    await_cycle(finished=False)
+    for execute in (False, True):
+        _run_cli(registry_path, runtime, "quota", "spend-slot", "--goal-id", GOAL_ID,
+                 "--slots", "1", "--source", "heartbeat", *binding,
+                 *(["--execute"] if execute else []),  cwd=project)
+        assert "end" not in json.loads(cycles_path.read_text())["cycles"][0]
+
+    refresh_rc, refresh = _run_cli(
+        registry_path,
+        runtime,
+        "refresh-state",
+        "--goal-id",
+        GOAL_ID,
+        "--classification",
+        "gitless_validated_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        *binding,
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        cwd=project,
+    )
+    assert refresh_rc == 0, refresh
+    assert refresh["delivery_workspace"] == {
+        "schema_version": "delivery_workspace_v1",
+        "workspace_identity": f"loopx:{GOAL_ID}",
+        "identity_kind": "local_goal",
+        "task_repository": None,
+        "repository_source": "goal_id_fallback",
+        "workspace_kind": "local_goal_workspace",
+        "peer_independent_worktree_required": False,
+    }
+    assert str(project) not in json.dumps(refresh["delivery_workspace"])
+
+    spend_rc, spend = _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "spend-slot",
+        "--goal-id",
+        GOAL_ID,
+        "--slots",
+        "1",
+        "--source",
+        "heartbeat",
+        "--execute",
+        *binding,
+        cwd=project,
+    )
+    assert spend_rc == 0, spend
+    assert spend["appended"] is True
+    assert spend["delivery_workspace_validated"] is True
+    assert spend["delivery_workspace"]["workspace_identity"] == f"loopx:{GOAL_ID}"
+    assert _spend_run_count(runtime) == 1
+    cycle = await_cycle(finished=True)
+    assert cycle["exact"] is True
+    assert cycle["start"] < cycle["end"]
+    before_replay = cycles_path.read_bytes()
+    replay_rc, replay = _run_cli(registry_path, runtime, "quota", "spend-slot", "--goal-id", GOAL_ID,
+                                 "--slots", "1", "--source", "heartbeat", *binding,
+                                 "--execute",  cwd=project)
+    assert replay_rc == 0 and replay["idempotent_replay"] is True
+    assert cycles_path.read_bytes() == before_replay
+    assert usage_ping.control("status", usage_path)["goal_preview"]["counters"][0]["measurement"] == "quota_cycle"
+    usage_ping.control("disable", usage_path)
+
+
 def test_codex_app_refresh_stages_validated_memory_and_spend_finalizes_hook(
     tmp_path: Path,
 ) -> None:
@@ -3244,6 +3388,51 @@ def test_agent_can_select_an_owned_todo_outside_every_bounded_lane(
     assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
         DEEP_ALTERNATIVE_TODO_ID
     )
+
+
+def test_same_turn_can_select_eligible_todo_created_after_unbound_receipt(
+    tmp_path: Path,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selectable_alternative(project)
+    turn_instance_id = "turn-agent-selection-after-todo-create"
+    guard_args, first_rc, first = _begin_guarded_turn(turn_instance_id, project, runtime, registry_path)
+    assert first_rc == 0, first
+    assert "settlement_identity" not in first["heartbeat_receipt"]
+
+    added_rc, added = _run_cli(
+        registry_path, runtime, "todo", "add", "--goal-id", GOAL_ID,
+        "--role", "agent", "--text", "Advance the newly created same-Turn alternative.",
+        "--priority", "P1", "--task-class", "advancement_task",
+        "--action-kind", "research", "--claimed-by", AGENT_ID,
+    )
+    assert added_rc == 0, added
+    late_todo_id = added["todo_id"]
+    reentry_rc, reentry = _run_cli(registry_path, runtime, *guard_args)
+    assert reentry_rc == 0, reentry
+    assert late_todo_id in {
+        item["todo_id"]
+        for item in reentry["action_portfolio"]["suggested_actions"]
+    }
+
+    selected_rc, selected = _run_cli(
+        registry_path,
+        runtime,
+        *guard_args,
+        "--todo-id",
+        late_todo_id,
+    )
+    assert selected_rc == 0, selected
+    assert selected["action_selection_qualification"]["state"] == "qualified"
+    assert selected["selected_todo"]["todo_id"] == late_todo_id
+    assert selected["selected_todo"]["selection_binding"] == (
+        "heartbeat_receipt"
+    )
+    assert selected["heartbeat_receipt"]["status"] == "upgraded"
+    assert selected["heartbeat_receipt"]["settlement_identity"]["todo_id"] == (
+        late_todo_id
+    )
+    assert _heartbeat_receipt_count(runtime, turn_instance_id) == 2
 
 
 @pytest.mark.parametrize("profile", ["codex_app_heartbeat"])
