@@ -159,6 +159,13 @@ def test_measured_host_reads_optional_explore_guidance_from_original_capture(
         assert rejected.returncode == 1 and not json.loads(rejected.stdout)["ok"]
     finally:
         path.write_bytes(original_bytes)
+
+    original_mode = path.stat().st_mode & 0o777
+    path.chmod(0o644)
+    try:
+        assert_inline_fallback()
+    finally:
+        path.chmod(original_mode)
     assert render()[1] == graph
 
 
