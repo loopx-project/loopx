@@ -378,22 +378,55 @@ class MacOSSigningCLITests(unittest.TestCase):
 
     def test_verify_cli_and_updater_tarball_contracts(self) -> None:
         app = self.root / "LoopX.app"
-        (app / "Contents").mkdir(parents=True)
+        sidecar = app / "Contents" / "MacOS" / "loopx-node"
+        sidecar.parent.mkdir(parents=True)
+        sidecar.write_bytes(b"#!/bin/sh\necho v24.23.0\n")
+        sidecar.chmod(0o755)
         dmg = self.root / "LoopX_2.4.0_aarch64.dmg"
         dmg.write_bytes(b"dmg")
         tar_gz = self.root / "LoopX.app.tar.gz"
         Path(f"{tar_gz}.sig").write_text("sig", encoding="utf-8")
 
-        def build_updater_tar(include_ticket: bool) -> None:
+        def build_updater_tar(
+            *,
+            include_ticket: bool = True,
+            include_sidecar: bool = True,
+            sidecar_mode: int = 0o755,
+            sidecar_bytes: bytes = b"#!/bin/sh\necho v24.23.0\n",
+            sidecar_as_symlink: bool = False,
+        ) -> None:
+            src_root = self.root / "src_tar"
+            if src_root.exists():
+                for existing in sorted(src_root.rglob("*"), reverse=True):
+                    if existing.is_dir() and not existing.is_symlink():
+                        existing.rmdir()
+                    else:
+                        existing.unlink()
             with tarfile.open(tar_gz, "w:gz") as archive:
-                for rel in (
-                    ["LoopX.app/Contents/Info.plist", "LoopX.app/Contents/_CodeSignature/CodeResources"]
-                    + (["LoopX.app/Contents/CodeResources"] if include_ticket else [])
-                ):
-                    file_path = self.root / "src_tar" / rel
+                files = [
+                    "LoopX.app/Contents/Info.plist",
+                    "LoopX.app/Contents/_CodeSignature/CodeResources",
+                ]
+                if include_ticket:
+                    files.append("LoopX.app/Contents/CodeResources")
+                for rel in files:
+                    file_path = src_root / rel
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     file_path.write_text("stub", encoding="utf-8")
                     archive.add(file_path, arcname=rel)
+                if include_sidecar:
+                    if sidecar_as_symlink:
+                        info = tarfile.TarInfo("LoopX.app/Contents/MacOS/loopx-node")
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "/usr/local/bin/node"
+                        info.mode = 0o755
+                        archive.addfile(info)
+                    else:
+                        sidecar_file = src_root / "LoopX.app/Contents/MacOS/loopx-node"
+                        sidecar_file.parent.mkdir(parents=True, exist_ok=True)
+                        sidecar_file.write_bytes(sidecar_bytes)
+                        sidecar_file.chmod(sidecar_mode)
+                        archive.add(sidecar_file, arcname="LoopX.app/Contents/MacOS/loopx-node")
 
         log_file = self.root / "verify.log"
         self._write_stub(
@@ -425,7 +458,65 @@ class MacOSSigningCLITests(unittest.TestCase):
         self.assertEqual(missing_ticket.returncode, 1)
         self.assertIn("LoopX.app/Contents/CodeResources", missing_ticket.stderr)
 
-        log_file.unlink()
+        # Missing, non-executable, empty, or symlinked loopx-node inside .app.tar.gz must fail closed.
+        for label, tar_kwargs in (
+            ("missing_sidecar", {"include_sidecar": False}),
+            ("non_exec_sidecar", {"sidecar_mode": 0o644}),
+            ("empty_sidecar", {"sidecar_bytes": b""}),
+            ("symlink_sidecar", {"sidecar_as_symlink": True}),
+        ):
+            with self.subTest(tar_case=label):
+                build_updater_tar(**tar_kwargs)
+                bad_tar = self._run_cli(
+                    [
+                        "verify",
+                        "--signing-mode",
+                        "developer_id",
+                        "--app",
+                        str(app),
+                        "--updater-tar-gz",
+                        str(tar_gz),
+                    ],
+                    {},
+                )
+                self.assertEqual(bad_tar.returncode, 1)
+                self.assertIn("loopx-node", bad_tar.stderr)
+
+        # Unsigned or wrong-authority loopx-node inside .app.tar.gz must fail closed.
+        self._write_stub(
+            "codesign",
+            'case "$*" in\n'
+            '  *loopx-verify-sidecar*) echo "Signature=adhoc"; exit 0 ;;\n'
+            'esac\n'
+            'if [ "$1" = "--display" ]; then\n'
+            '  echo "Authority=Developer ID Application: LoopX (ABCDE12345)"\n'
+            "fi",
+        )
+        build_updater_tar(include_ticket=True)
+        unsigned_tar_sidecar = self._run_cli(
+            [
+                "verify",
+                "--signing-mode",
+                "developer_id",
+                "--app",
+                str(app),
+                "--updater-tar-gz",
+                str(tar_gz),
+            ],
+            {},
+        )
+        self.assertEqual(unsigned_tar_sidecar.returncode, 1)
+
+        # Restore Developer ID stub and verify full happy-path check ordering.
+        self._write_stub(
+            "codesign",
+            f'printf "codesign %s\\n" "$*" >> {str(log_file)!r}\n'
+            'if [ "$1" = "--display" ]; then\n'
+            '  echo "Authority=Developer ID Application: LoopX (ABCDE12345)"\n'
+            "fi",
+        )
+        if log_file.exists():
+            log_file.unlink()
         build_updater_tar(include_ticket=True)
         dev_ok = self._run_cli(
             [
@@ -444,10 +535,12 @@ class MacOSSigningCLITests(unittest.TestCase):
         self.assertEqual(dev_ok.returncode, 0, dev_ok.stderr)
         dev_lines = log_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
-            dev_lines,
+            dev_lines[:10],
             [
                 f"codesign --verify --deep --strict --verbose=2 {app}",
                 f"codesign --display --verbose=4 {app}",
+                f"codesign --verify --strict --verbose=2 {sidecar}",
+                f"codesign --display --verbose=4 {sidecar}",
                 f"spctl --assess --type execute --verbose=4 {app}",
                 f"xcrun stapler validate {app}",
                 f"codesign --verify --verbose=2 {dmg}",
@@ -456,6 +549,29 @@ class MacOSSigningCLITests(unittest.TestCase):
                 f"hdiutil verify {dmg}",
             ],
         )
+        self.assertEqual(len(dev_lines), 12)
+        self.assertTrue(dev_lines[10].startswith("codesign --verify --strict --verbose=2 "))
+        self.assertTrue(dev_lines[10].endswith("/loopx-node"))
+        self.assertTrue(dev_lines[11].startswith("codesign --display --verbose=4 "))
+        self.assertTrue(dev_lines[11].endswith("/loopx-node"))
+
+        # Missing or non-executable Contents/MacOS/loopx-node inside LoopX.app fails closed.
+        sidecar.chmod(0o644)
+        non_exec_app = self._run_cli(
+            ["verify", "--signing-mode", "developer_id", "--app", str(app)],
+            {},
+        )
+        self.assertEqual(non_exec_app.returncode, 1)
+        self.assertIn("not executable", non_exec_app.stderr)
+        sidecar.unlink()
+        missing_app_sidecar = self._run_cli(
+            ["verify", "--signing-mode", "developer_id", "--app", str(app)],
+            {},
+        )
+        self.assertEqual(missing_app_sidecar.returncode, 1)
+        self.assertIn("loopx-node", missing_app_sidecar.stderr)
+        sidecar.write_bytes(b"#!/bin/sh\necho v24.23.0\n")
+        sidecar.chmod(0o755)
 
         # Ad-hoc verification rejects Developer ID display output and accepts Signature=adhoc.
         bad_adhoc = self._run_cli(
@@ -482,6 +598,8 @@ class MacOSSigningCLITests(unittest.TestCase):
             [
                 f"codesign --verify --deep --strict --verbose=2 {app}",
                 f"codesign --display --verbose=4 {app}",
+                f"codesign --verify --strict --verbose=2 {sidecar}",
+                f"codesign --display --verbose=4 {sidecar}",
                 f"hdiutil verify {dmg}",
             ],
         )
@@ -566,6 +684,56 @@ class WorkflowStructureTests(unittest.TestCase):
         for secret in signing.ALL_APPLE_VARS:
             self.assertIn(f"secrets.{secret}", by_name["Resolve macOS signing mode"])
             self.assertIn(f"secrets.{secret}", by_name["Build signed macOS App and exact bundled runtime"])
+
+        windows_tests_job = extract_job_block(text, "windows-desktop-tests")
+        self.assertIn("cargo test --locked --lib", windows_tests_job)
+        self.assertNotIn(
+            "-- service_lifecycle",
+            windows_tests_job,
+            "Windows CI must run sidecar/env unit tests instead of filtering to service_lifecycle",
+        )
+
+    def test_desktop_package_stage_node_and_prebuild_are_cross_platform(self) -> None:
+        pkg_path = REPO_ROOT / "apps" / "desktop" / "loopx-control-plane" / "package.json"
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        for script_name, target_rel in (
+            ("stage:node", "scripts/desktop_node_sidecar.py"),
+            ("prebuild", "scripts/desktop_runtime_bundle.py"),
+        ):
+            cmd = pkg["scripts"][script_name]
+            self.assertIn(target_rel, cmd)
+            self.assertFalse(
+                cmd.startswith("python3 "),
+                f"{script_name} must not hardcode Unix-only python3 on Windows: {cmd}",
+            )
+            self.assertIn("process.platform==='win32'", cmd)
+            self.assertIn("'python'", cmd)
+            self.assertIn("'py'", cmd)
+
+        # Execute the real stage:node script against a synthetic desktop layout with a stub sidecar script.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            desktop = root / "apps" / "desktop" / "loopx-control-plane"
+            desktop.mkdir(parents=True)
+            (desktop / "package.json").write_text(pkg_path.read_text(encoding="utf-8"), encoding="utf-8")
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            marker = root / "staged.txt"
+            (scripts_dir / "desktop_node_sidecar.py").write_text(
+                f"from pathlib import Path\nPath({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                pkg["scripts"]["stage:node"],
+                cwd=desktop,
+                shell=True,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from enum import StrEnum
 
 MINIMUM_NODE_VERSION = (24, 21, 0)
 MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in MINIMUM_NODE_VERSION)
+NODE_BIN_ENV_VAR = "LOOPX_NODE_BIN"
 # Compatibility aliases kept for callers referencing the legacy split names;
 # LoopX enforces one unified Node 24 baseline across Effect, OAR, Workbench, and Desktop.
 EFFECT_MIN_NODE = MINIMUM_NODE_VERSION
@@ -147,8 +148,40 @@ class NodeProbe:
         return node_probe_remediation(self.diagnostic_code or "")
 
 
+def _is_executable_file(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_explicit_node_executable(configured: str) -> str | None:
+    if "\x00" in configured or "\n" in configured or "\r" in configured:
+        return None
+    has_separator = os.path.sep in configured or (
+        os.path.altsep is not None and os.path.altsep in configured
+    )
+    if has_separator or os.path.dirname(configured):
+        return configured if _is_executable_file(configured) else None
+    if configured.startswith("-"):
+        return None
+    resolved = shutil.which(configured)
+    if resolved is not None and _is_executable_file(resolved):
+        return resolved
+    return None
+
+
 def resolve_node_executable() -> str | None:
-    """Find Node on PATH or among scripts installed for this Python interpreter."""
+    """Find Node via ``LOOPX_NODE_BIN``, on PATH, or in this Python's scripts directory.
+
+    When ``LOOPX_NODE_BIN`` is explicitly set to a non-blank value it is
+    authoritative and fails closed (returning ``None`` rather than falling back
+    to PATH) if missing, non-executable, or malformed.
+    """
+    configured = os.environ.get(NODE_BIN_ENV_VAR)
+    if configured is not None and configured.strip(" \t"):
+        return _resolve_explicit_node_executable(configured)
+
     executable = shutil.which("node")
     if executable is not None:
         return executable
@@ -159,7 +192,7 @@ def resolve_node_executable() -> str | None:
 
     name = "node.exe" if sys.platform == "win32" else "node"
     executable = os.path.join(get_path("scripts"), name)
-    if os.path.isfile(executable) and os.access(executable, os.X_OK):
+    if _is_executable_file(executable):
         return executable
     return None
 
