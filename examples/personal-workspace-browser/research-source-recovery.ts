@@ -11,6 +11,7 @@ import type {Browser} from "playwright";
 import {launchBrowser, loadPlaywright} from "../dashboard-browser-smoke-support.mjs";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {analysisReadback} from "./research-history.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const output = resolve(root, "output/playwright/research-source-recovery");
@@ -27,7 +28,6 @@ export const researchSourceRecoveryScenario = {
     assert.equal(captures[0].goal_id, captures[1].goal_id, "Physical sources can share one logical Goal id");
     const backend = spawn(resolveTestPython(), ["-u", "-c", `
 import json, pathlib, sys, threading
-import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 from loopx.presentation.runtime_workspace import RuntimeWorkspaceServer
 from loopx.presentation.chat_bundle import validate_bundle
 from loopx.control_plane.status.goal_source import GoalSource
