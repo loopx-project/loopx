@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
+from .control_plane.turn_driver.native_context_profile import (
+    NATIVE_CONTEXT_STDIO_CONFIG_KEY,
+    private_capture_supported,
+)
 from .presentation.codex_activity import CodexActivitySteps
 from .chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -725,6 +729,9 @@ class CodexChatAgentSession:
             session._backend_route = backend_route
             return session
         command = [resolved, "app-server"]
+        if requires_native_turn_options and private_capture_supported():
+            # Managed shell tools read LoopX state inside a read-only sandbox.
+            command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
         if permissions_profile or worker_identity is not None:
             # Keep this native store independent even when the account's
             # default credential backend is a shared OS keychain.
