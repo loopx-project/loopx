@@ -306,6 +306,30 @@ test("first read keeps decision rules and preserves nonstandard Vision obligatio
   }
 });
 
+test("staged replan opening includes only a settled Codex scheduler action", () => {
+  const idle = {host_surface: "codex_app", host_action: "none",
+    host_action_contract: "skip_automation_update_when_apply_needed_false",
+    stateful_backoff: {schema_version: "app_automation_stateful_backoff_v0", apply_needed: false, ack_needed: false}};
+  const current = {ok: true, should_run: true, schema_version: "loopx_turn_envelope_v1",
+    effective_action: "autonomous_replan_required",
+    replan_action_packet: {schema_version: "replan_action_packet_v0", decision: "replan_required", review: "read original review"},
+    interaction_contract: {schema_version: "loopx_interaction_contract_v0"}};
+  const address = "/scheduler_hint/app_automation/host_action";
+  const read = (app: object, overrides = {}) => initialContextReadPointers({
+    ...current, ...overrides, scheduler_hint: {app_automation: app},
+  }, []);
+  const projected = read(idle);
+  assert.deepEqual(projected.filter(path => path.startsWith("/scheduler_hint")), [address]);
+  assert.ok(projected.includes("/replan_action_packet/review"));
+  for (const app of [{...idle, host_action: "update_current_heartbeat_rrule"},
+    {...idle, host_action: "ack_observed_rrule_without_update"}, {...idle, host_surface: "other"},
+    {...idle, host_action_contract: "future_contract"}, {...idle, ack_hint: {}}, {...idle, failure_hint: {}},
+    {...idle, fallback_hint: {}}, {...idle, stateful_backoff: {...idle.stateful_backoff, ack_needed: true}}])
+    assert.ok(!read(app).includes(address));
+  assert.ok(!read(idle, {should_run: false}).includes(address));
+  assert.ok(!read(idle, {effective_action: "normal_run"}).includes(address));
+});
+
 test("ready work defers exact settlement authoring to the original capture", () => {
   const identity = {goal_id: "g", agent_id: "a", todo_id: "t", turn_instance_id: "turn", effect_id: "effect"};
   const vision = visionAuthoringContract(false);

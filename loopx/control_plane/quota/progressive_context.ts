@@ -396,6 +396,15 @@ function observedTextAppend(value: unknown, proof: unknown, identity: ReturnType
   return {prefixBytes, suffix: bytes.subarray(prefixBytes).toString("utf8")};
 }
 
+function hasSettledCodexSchedule(app: JsonObject | undefined): boolean {
+  const backoff = jsonObject(app?.stateful_backoff);
+  return app?.host_surface === "codex_app" && app.host_action === "none"
+    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
+    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
+    && backoff.apply_needed === false && backoff.ack_needed === false
+    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
+}
+
 /** Supplemental navigation after the required operator read, never an alternate work opening. */
 export function pendingInboxSettlementSelectors(context: JsonObject): string[] | undefined {
   const interaction = jsonObject(context.interaction_contract), plan = jsonObject(at(context, SETTLEMENT_PLAN_PATH));
@@ -414,12 +423,6 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
   const appPath = ["scheduler_hint", "app_automation"];
   const app = jsonObject(at(context, appPath)), ack = jsonObject(app?.ack_hint), args = jsonObject(ack?.args);
   const binding = jsonObject(ack?.route_binding), identity = jsonObject(plan.identity)!;
-  const backoff = jsonObject(app?.stateful_backoff);
-  const settledSchedule = app?.host_surface === "codex_app" && app.host_action === "none"
-    && app.host_action_contract === "skip_automation_update_when_apply_needed_false"
-    && backoff?.schema_version === "app_automation_stateful_backoff_v0"
-    && backoff.apply_needed === false && backoff.ack_needed === false
-    && app.ack_hint == null && app.failure_hint == null && app.fallback_hint == null;
   const boundAck = app?.host_action === "ack_observed_rrule_without_update"
     && app.host_action_contract === "quota_scheduler_ack_from_matching_host_observation"
     && ack?.schema_version === "app_automation_scheduler_ack_hint_v0" && ack.after === "matching_host_rrule_observed"
@@ -427,7 +430,7 @@ export function pendingInboxSettlementSelectors(context: JsonObject): string[] |
     && ack.execute === true && ack.no_spend === true && args?.host_match_observed === true
     && args.goal_id === identity.goal_id && args.agent_id === identity.agent_id
     && args.turn_instance_id === identity.turn_instance_id;
-  if (!settledSchedule && !boundAck) return undefined;
+  if (!hasSettledCodexSchedule(app) && !boundAck) return undefined;
   const attachmentsPath = [...vision.path.slice(0, -1), "optional_attachments"];
   const attachments = at(context, attachmentsPath);
   // The exact built-in optional attachment has its own supporting route.
@@ -1499,6 +1502,11 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   if (replanRequired && stagedReview) {
     include("replan_action_packet", "review");
     include("replan_action_packet", "guidance");
+    const schedulerPath = ["scheduler_hint", "app_automation"];
+    // The host can act on this complete no-action fact without a detail read.
+    // Actionable or unfamiliar scheduler hints keep their full recovery route.
+    if (context.ok === true && context.should_run === true && hasSettledCodexSchedule(object(at(context, schedulerPath))))
+      include(...schedulerPath, "host_action");
   } else if (inlineReplan) {
     if (inlineVision) {
       // An inline replan has no later writer read to supply these inputs.
