@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
-import {fileURLToPath, pathToFileURL} from "node:url";
+import {fileURLToPath} from "node:url";
 import {parseExploreHistoryPage, projectExploreHistory, layoutExploreHistory, groupUnlinkedHistoryQuestions} from "../../loopx/control_plane/presentation/explore_history.ts";
-import {legacyDashboardPath} from "./legacy_dashboard_paths.ts";
+import {importLegacyDashboardModule, legacyDashboardPath} from "./legacy_dashboard_paths.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
-const {researchRecordGroups} = await import(
-  pathToFileURL(legacyDashboardPath(repoRoot, "src/features/personal-workspace/research-record-search.ts")).href
-) as {
+const {researchRecordGroups} = await importLegacyDashboardModule<{
   researchRecordGroups: (
     events: readonly unknown[],
     nodes?: readonly unknown[],
   ) => Array<{events: Array<{event_id: string}>}>;
-};
+}>(repoRoot, "src/features/personal-workspace/research-record-search.ts");
 
 const goal = "history-fixture";
 const event = (extra: Record<string, unknown> = {}) => parseExploreHistoryPage({ok: true, goal_id: goal,

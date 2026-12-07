@@ -10,7 +10,6 @@ import subprocess
 import pytest
 
 from loopx.control_plane.runtime.time import parse_timestamp
-from tests.legacy_dashboard_paths import legacy_dashboard_relpath
 
 
 NODE = shutil.which("node")
@@ -37,12 +36,14 @@ def test_native_timestamp_grammar_and_research_date_policy() -> None:
     for source in ["20260230T0115+0200", "1900-02-29T12Z", "2026-03-02T24+02", "2026-03-02T1260+02", "2026-03-02T120060+02", "2026-03-02T12+24", "0001-01-01T00+01", "9999-12-31T23-01"]:
         assert parse_timestamp(source) is None, source
         cases.append({"source": source, "day": None})
-    search_module = f"./{legacy_dashboard_relpath(ROOT)}/src/features/personal-workspace/research-record-search.ts"
     program = r'''
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import {searchResearchRecords} from "__SEARCH_MODULE__";
-'''.replace("__SEARCH_MODULE__", search_module) + r'''
+import {importLegacyDashboardModule} from "./tests/control_plane_ts/legacy_dashboard_paths.ts";
+const {searchResearchRecords} = await importLegacyDashboardModule(
+  process.cwd(),
+  "src/features/personal-workspace/research-record-search.ts",
+);
 for (const {source, day} of JSON.parse(fs.readFileSync(0, "utf8"))) {
   const row = Object.freeze({recorded_at: source, status: "", title: "", summary: "", evidence_refs: []});
   const search = range => searchResearchRecords([row], "", "", undefined, range);
