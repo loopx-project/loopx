@@ -30,6 +30,11 @@ import {
   type DispatchPresetPatch,
   type DispatchPresetSettings,
 } from './dispatch-presets.js';
+import {
+  MainConversationWakeRelay,
+  type MainWakeSignal,
+  type SupervisionWakePolicy,
+} from './steward-main-wake.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
@@ -102,6 +107,8 @@ export interface StewardTaskRecord {
   promotedAt: string | null;
   supervisionFenced: boolean;
   pendingPromotionProposalId?: string | null;
+  mainWakeFingerprint?: string | null;
+  mainWokenAt?: string | null;
 }
 
 export interface StewardPromoteTaskOptions {
@@ -240,6 +247,8 @@ export interface StewardDispatchDeps {
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
+  wakeDebounceMs?: number;
 }
 
 interface StewardTaskRow {
@@ -279,6 +288,8 @@ interface StewardTaskRow {
   promoted_at: string | null;
   supervision_fenced: number;
   pending_promotion_json?: string | null;
+  main_wake_fingerprint?: string | null;
+  main_woken_at?: string | null;
 }
 
 const MAX_PLAN_TASKS = 8;
@@ -469,6 +480,8 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     promotedAt: row.promoted_at ?? null,
     supervisionFenced: row.supervision_fenced === 1,
     ...(pendingPromotion ? { pendingPromotionProposalId: pendingPromotion.proposalId } : {}),
+    ...(row.main_wake_fingerprint ? { mainWakeFingerprint: row.main_wake_fingerprint } : {}),
+    ...(row.main_woken_at ? { mainWokenAt: row.main_woken_at } : {}),
   };
 }
 
@@ -491,11 +504,22 @@ export class StewardDispatchService {
   private readonly inflightClientRequests = new Map<string, { fingerprint: string; promise: Promise<StewardSessionHandoffResult> }>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private taskDispatchedHook: ((task: StewardTaskRecord) => void) | null = null;
+  private supervisionWakePolicy: SupervisionWakePolicy | null = null;
+  readonly mainWake: MainConversationWakeRelay;
   private readonly unsubscribe: () => void;
   private disposed = false;
 
   constructor(private readonly deps: StewardDispatchDeps) {
     this.initSchema();
+    this.mainWake = new MainConversationWakeRelay({
+      store: deps.store,
+      manager: deps.manager,
+      loopx: deps.loopx,
+      getTask: (taskId) => this.getTask(taskId),
+      latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
+      markDelivered: (taskId, fingerprint, wokenAt) => this.markMainWakeDelivered(taskId, fingerprint, wokenAt),
+      debounceMs: deps.wakeDebounceMs,
+    });
     this.reconcileOnStart();
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
       this.onThreadEvent(ev);
@@ -511,7 +535,27 @@ export class StewardDispatchService {
     this.taskDispatchedHook = hook;
   }
 
-  markTaskCompleted(taskId: string): StewardTaskRecord | null {
+  /** Wire automatic supervision deferral/recheck policy for Main Conversation child-task wakes. */
+  setSupervisionWakePolicy(policy: SupervisionWakePolicy | null): void {
+    this.supervisionWakePolicy = policy;
+    this.mainWake.setSupervisionPolicy(policy);
+  }
+
+  /** Schedule a debounced Main Conversation wake for a task (no-op for non-main or ineligible tasks). */
+  notifyMainWake(taskId: string, signal: MainWakeSignal): boolean {
+    if (this.disposed) return false;
+    const task = this.getTask(taskId);
+    if (!task) return false;
+    return this.mainWake.schedule(task, signal);
+  }
+
+  private markMainWakeDelivered(taskId: string, fingerprint: string, wokenAt: string): void {
+    this.deps.store.db
+      .prepare(`UPDATE steward_tasks SET main_wake_fingerprint = ?, main_woken_at = ? WHERE id = ?`)
+      .run(fingerprint, wokenAt, taskId);
+  }
+
+  markTaskCompleted(taskId: string, opts: { summary?: string | null } = {}): StewardTaskRecord | null {
     const task = this.getTask(taskId);
     if (!task) return null;
     const now = new Date().toISOString();
@@ -519,6 +563,11 @@ export class StewardDispatchService {
     task.settledAt = now;
     task.updatedAt = now;
     this.updateTask(task);
+    this.mainWake.schedule(task, {
+      reason: 'completed',
+      turnId: task.lastTurnId,
+      reviewSummary: opts.summary ?? null,
+    });
     if (task.lockDir) {
       const lockDir = task.lockDir;
       queueMicrotask(() => {
@@ -537,11 +586,13 @@ export class StewardDispatchService {
     task.settledAt = null;
     task.updatedAt = now;
     this.updateTask(task);
+    this.mainWake.cancelPendingTask(taskId);
     return task;
   }
 
   dispose(): void {
     this.disposed = true;
+    this.mainWake.dispose();
     this.unsubscribe();
   }
 
@@ -583,7 +634,9 @@ export class StewardDispatchService {
         promoted_goal_id TEXT,
         promoted_at TEXT,
         supervision_fenced INTEGER NOT NULL DEFAULT 0,
-        pending_promotion_json TEXT
+        pending_promotion_json TEXT,
+        main_wake_fingerprint TEXT,
+        main_woken_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_plan ON steward_tasks(plan_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_thread ON steward_tasks(thread_id);
@@ -627,6 +680,24 @@ export class StewardDispatchService {
     }
     if (!cols.has('result_summary')) {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN result_summary TEXT`);
+    }
+    const migratedMainWake = !cols.has('main_wake_fingerprint');
+    if (migratedMainWake) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN main_wake_fingerprint TEXT`);
+    }
+    if (!cols.has('main_woken_at')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN main_woken_at TEXT`);
+    }
+    if (migratedMainWake) {
+      // Mark pre-migration settled tasks as already accounted for so upgrading never replays historical wakes.
+      this.deps.store.db.exec(`
+        UPDATE steward_tasks
+        SET
+          main_wake_fingerprint = status || ':' || COALESCE(last_turn_id, settled_at, updated_at),
+          main_woken_at = COALESCE(settled_at, updated_at)
+        WHERE status IN ('completed', 'idle', 'failed', 'cancelled', 'user_intervened')
+          AND main_wake_fingerprint IS NULL;
+      `);
     }
     this.deps.store.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
@@ -940,6 +1011,7 @@ export class StewardDispatchService {
   }
 
   private completePromotedTask(taskId: string, goalId: string, promotedAt = new Date().toISOString()): string {
+    this.mainWake?.cancelPendingTask(taskId);
     this.deps.store.db
       .prepare(
         `UPDATE steward_tasks
@@ -1802,7 +1874,12 @@ export class StewardDispatchService {
     return adapter?.capabilities.workModes?.includes('plan') ? 'plan' : 'execute';
   }
 
-  private failTaskLaunch(task: StewardTaskRecord, err: unknown, suppressAutoDrain: boolean): void {
+  private failTaskLaunch(
+    task: StewardTaskRecord,
+    err: unknown,
+    suppressAutoDrain: boolean,
+    opts: { wasQueued?: boolean } = {},
+  ): void {
     const now = new Date().toISOString();
     const userIntervened = err instanceof HttpError && err.status === 409 && err.message === 'user_intervened';
     task.status = userIntervened ? 'user_intervened' : 'failed';
@@ -1821,6 +1898,13 @@ export class StewardDispatchService {
       queuePosition: null,
     };
     this.updateTask(task);
+    if (task.status === 'failed' && (task.threadId !== null || opts.wasQueued === true)) {
+      if (!this.supervisionWakePolicy?.willAutoRetryFailedTask(task, task.errorMessage)) {
+        this.mainWake.schedule(task, { reason: 'failed', turnId: task.lastTurnId });
+      }
+    } else {
+      this.mainWake.cancelPendingTask(task.id);
+    }
     if (!suppressAutoDrain && task.lockDir) {
       const lockDir = task.lockDir;
       queueMicrotask(() => {
@@ -1837,6 +1921,7 @@ export class StewardDispatchService {
       promptOverride?: string;
       queueIfThreadBusy?: boolean;
       suppressAutoDrain?: boolean;
+      wasQueued?: boolean;
     },
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
     const now = new Date().toISOString();
@@ -1902,7 +1987,7 @@ export class StewardDispatchService {
       const origClientRequestId = task.clientRequestId ?? null;
       const neverStarted = task.threadId === null;
       task.startedAt = prevStartedAt;
-      this.failTaskLaunch(task, err, opts.suppressAutoDrain === true);
+      this.failTaskLaunch(task, err, opts.suppressAutoDrain === true, { wasQueued: opts.wasQueued === true });
       if (err instanceof HttpError) {
         throw err;
       }
@@ -2665,6 +2750,7 @@ export class StewardDispatchService {
         latest.settledAt = now;
         latest.updatedAt = now;
         this.updateTask(latest);
+        this.mainWake.cancelPendingTask(latest.id);
       }
       if (lockDir) {
         const next = await this.drainWorkspaceQueue(lockDir);
@@ -2694,6 +2780,56 @@ export class StewardDispatchService {
           this.deps.manager.notifyCoordination(parentId);
         }
       }
+      if (ev.type === 'turn.started') {
+        const rows = this.deps.store.db
+          .prepare(`SELECT id FROM steward_tasks WHERE thread_id = ?`)
+          .all(ev.threadId) as Array<{ id: string }>;
+        for (const r of rows) {
+          this.mainWake.cancelPendingTask(r.id);
+        }
+      } else if (ev.type === 'approval.request' || ev.type === 'input.request') {
+        const runningRows = this.deps.store.db
+          .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running'`)
+          .all(ev.threadId) as unknown as StewardTaskRow[];
+        const isApproval = ev.type === 'approval.request';
+        const interactionId = isApproval
+          ? (typeof ev.data?.approvalId === 'string' ? ev.data.approvalId : null)
+          : (typeof ev.data?.inputId === 'string' ? ev.data.inputId : null);
+        const interactionKind = isApproval
+          ? ('approval' as const)
+          : ev.data?.kind === 'plan'
+            ? ('plan' as const)
+            : ('question' as const);
+        const title = typeof ev.data?.title === 'string' ? ev.data.title.trim() : '';
+        const questions = Array.isArray(ev.data?.questions)
+          ? (ev.data.questions as Array<{ question?: unknown }>)
+              .map((q) => (typeof q?.question === 'string' ? q.question.trim() : ''))
+              .filter(Boolean)
+          : [];
+        const detail = [title, questions.join(' / ')].filter(Boolean).join('：') || null;
+        for (const row of runningRows) {
+          if (row.last_turn_id && ev.turnId && row.last_turn_id !== ev.turnId) continue;
+          const task = this.hydrateTask(rowToTask(row));
+          this.mainWake.schedule(task, {
+            reason: 'needs_user_interaction',
+            turnId: ev.turnId ?? task.lastTurnId,
+            interactionId,
+            interactionKind,
+            detail,
+          });
+        }
+      } else if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
+        const interactionId =
+          ev.type === 'approval.resolved'
+            ? (typeof ev.data?.approvalId === 'string' ? ev.data.approvalId : null)
+            : (typeof ev.data?.inputId === 'string' ? ev.data.inputId : null);
+        const rows = this.deps.store.db
+          .prepare(`SELECT id FROM steward_tasks WHERE thread_id = ?`)
+          .all(ev.threadId) as Array<{ id: string }>;
+        for (const r of rows) {
+          this.mainWake.cancelPendingInteraction(r.id, interactionId);
+        }
+      }
       return;
     }
     if (ev.type !== 'turn.done' && ev.type !== 'turn.error') return;
@@ -2711,6 +2847,7 @@ export class StewardDispatchService {
       : clipResultSummary(turnAnswer(this.deps.store.listEvents(ev.threadId), ev.turnId, 400));
     const lockDirs = new Set<string>();
     const notifyParents = new Set<string>();
+    const settledForWake: Array<{ id: string; nextStatus: StewardTaskStatus }> = [];
 
     for (const row of rows) {
       // Only settle and release directory occupancy on the SAME Turn's terminal event.
@@ -2747,6 +2884,7 @@ export class StewardDispatchService {
           now,
           row.id,
         );
+      settledForWake.push({ id: row.id, nextStatus });
       if (row.lock_dir) lockDirs.add(row.lock_dir);
       if (row.parent_thread_id && row.parent_thread_id !== ev.threadId) {
         notifyParents.add(row.parent_thread_id);
@@ -2755,6 +2893,30 @@ export class StewardDispatchService {
 
     for (const parentId of notifyParents) {
       this.deps.manager.notifyCoordination(parentId);
+    }
+
+    for (const settled of settledForWake) {
+      if (settled.nextStatus === 'cancelled') {
+        this.mainWake.cancelPendingTask(settled.id);
+        continue;
+      }
+      const updated = this.getTask(settled.id);
+      if (!updated) continue;
+      if (settled.nextStatus === 'idle') {
+        if (!this.supervisionWakePolicy?.willAutoReviewIdleTask(updated)) {
+          this.mainWake.schedule(updated, {
+            reason: 'idle',
+            turnId: ev.turnId ?? updated.lastTurnId,
+          });
+        }
+      } else if (settled.nextStatus === 'failed') {
+        if (!this.supervisionWakePolicy?.willAutoRetryFailedTask(updated, updated.errorMessage)) {
+          this.mainWake.schedule(updated, {
+            reason: 'failed',
+            turnId: ev.turnId ?? updated.lastTurnId,
+          });
+        }
+      }
     }
 
     for (const lockDir of lockDirs) {
@@ -2797,6 +2959,7 @@ export class StewardDispatchService {
           const res = await this.launchThreadTurn(nextTask, {
             useWorktree: false,
             suppressAutoDrain: true,
+            wasQueued: true,
           });
           return res.task;
         } catch {

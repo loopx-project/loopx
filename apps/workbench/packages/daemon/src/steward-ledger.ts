@@ -200,6 +200,7 @@ export interface StewardLedgerDeps {
   loopx?: LoopxService;
   coreUrl?: URL | null;
   dataDir: string;
+  wakeDebounceMs?: number;
   supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
@@ -436,6 +437,7 @@ export class StewardLedgerService {
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
+      wakeDebounceMs: deps.wakeDebounceMs,
     });
     this.supervision = new StewardSupervisionService({
       store: deps.store,
@@ -445,6 +447,7 @@ export class StewardLedgerService {
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
+    this.dispatch.setSupervisionWakePolicy(this.supervision);
     this.dispatch.setTaskDispatchedHook((task) => {
       this.supervision.autoGrantLoopTaskIfEligible(task);
     });
