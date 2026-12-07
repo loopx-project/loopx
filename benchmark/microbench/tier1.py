@@ -798,10 +798,25 @@ def run_tier1_dual_model_suite(
                                 comparison_kind="same_commit_mechanism_verification",
                                 production_hot_path_covered=m2_prod_ok,
                                 note=(
-                                    "Both M2 arms run same-commit mechanism helpers on the candidate "
-                                    "checkout; excluded from cross-commit claims and production "
-                                    "settlement hot-path claims unless an actual production settlement "
-                                    "entrypoint executes and reads back turn settlement."
+                                    (
+                                        "Same-commit M2 verification on the candidate checkout: the "
+                                        "base arm provides the unfolded baseline comparison (without "
+                                        "invoking todo_unit_settlement), while the head arm executes "
+                                        "and reads back live production todo_unit_settlement "
+                                        "(prepare_turn_semantic_unit_context -> "
+                                        "commit_turn_semantic_unit_fold_after_settlement -> Turn 2 "
+                                        "readback) with paired VerifierScopeReceipt FoldToReceipt "
+                                        "and plain-receipt KeepRaw (zero obs_next_cmd spawn) "
+                                        "checks; still excluded from cross-commit claims."
+                                    )
+                                    if m2_prod_ok
+                                    else (
+                                        "Same-commit M2 verification on the candidate checkout "
+                                        "(base arm unfolded baseline; head arm mechanism checks); "
+                                        "excluded from cross-commit claims and production "
+                                        "settlement hot-path claims unless the head arm executes "
+                                        "and reads back an actual production settlement entrypoint."
+                                    )
                                 ),
                             ),
                         }
