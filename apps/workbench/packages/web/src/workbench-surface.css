@@ -5300,3 +5300,96 @@
     align-items: flex-start;
   }
 }
+
+/* Standalone child thread back strip (aligned with reading column, flat 1px border, zero shadow) */
+.back-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  width: min(var(--content-w), calc(100% - 32px));
+  height: 40px;
+  margin: 8px auto 4px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.back-strip-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 11px 0 0 11px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.back-strip-main svg {
+  flex: none;
+}
+
+.back-strip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.back-strip-dismiss {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+@media (hover: hover) {
+  .back-strip-main:hover {
+    color: var(--text);
+  }
+  .back-strip-dismiss:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+.back-strip-main:focus-visible,
+.back-strip-dismiss:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+
+@media (min-width: 900px) {
+  .back-strip {
+    width: min(var(--content-w), calc(100% - 48px));
+  }
+}
+
+@media (max-width: 640px) {
+  .back-strip {
+    width: calc(100% - 24px);
+    margin: 6px auto 2px;
+  }
+}

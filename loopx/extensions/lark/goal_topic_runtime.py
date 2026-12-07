@@ -1266,11 +1266,12 @@ def _process_lark_goal_topic_event(
             target_ref=_str_field(route, "target_ref"), provider_runner=provider_runner,
         )
     message_id = str(route["message_id"])
-    projection = inspect_lark_event_inbox(project=root, config_path=config_path, limit=0)
     if manager:
         projection, retention = manager_context_projection(
             project=root, config_path=config_path, current_message_id=message_id,
         )
+    else:
+        projection = inspect_lark_event_inbox(project=root, config_path=config_path, limit=0)
     projection_items = _dict_list(projection.get("items"))
     if message_id not in {_str_field(item, "message_id") for item in projection_items}:
         return {"ok": True, "status": "already_acknowledged", "goal_id": goal_id, "inbox_config_ref": config_ref}

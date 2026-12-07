@@ -151,7 +151,15 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
         model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
     index = argv.index("--validation-command-json") + 1
     argv[index] = argv[index].replace(marker, "work/" + marker)
-    preview = ["--iteration-context", "fresh", "--codex-controller-worker-preview", "work"]
+    preview = ["--codex-controller-worker-preview", "work"]
+    if case == "accepted":
+        bad_code, invalid = smoke["_run_cli"]([*argv, *preview, "--iteration-context", "resume", "--execute"])
+        assert bad_code == 1 and "requires fresh context" in invalid["error"]
+        assert not (tmp_path / "native-actions.jsonl").exists()
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+    if case == "rejected":
+        preview += ["--iteration-context", "fresh"]
     if case == "recovered":
         run_host = executor._run_host_runner
 
@@ -196,6 +204,10 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     inspect_code, inspection = smoke["_run_cli"]([*argv[:6], "turn", "inspect-journal", "--goal-id", goal,
         "--agent-id", smoke["AGENT_ID"], "--turn-key", key, "--retry-failed-turn"])
     assert inspect_code == 0 and inspection["codex_role_preview"] == completed["codex_role_preview"]
+    assert inspection["codex_role_configuration"] == {
+        "host": "codex-cli", "execution_mode": "isolated-headless",
+        "iteration_context": "fresh", "operator_input": False,
+    }
     assert "host_attempt_usage" not in inspection and "host_attempt_usage" not in json.loads(first)
     calls = [json.loads(line) for line in activity.read_text().splitlines()]
     if case == "aliased_session":
@@ -224,6 +236,15 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     assert replay_code == exit_code and replay["status"] == status, replay
     assert not replay["effects"]["host_invoked"] and journal.read_bytes() == first
     assert [json.loads(line) for line in activity.read_text().splitlines()] == calls
+    if case == "accepted":
+        identical_code, identical = smoke["_run_cli"]([
+            *argv, *preview, "--iteration-context", "fresh", "--execute",
+        ])
+        assert identical_code == 1 and "already settled" in identical["error"], identical
+        assert key in identical["error"]
+        assert journal.read_bytes() == first
+        assert [json.loads(line) for line in activity.read_text().splitlines()] == calls
+        assert smoke["_quota_spend_count"](runtime) == 1
 
 
 @pytest.mark.parametrize("policy_source", ["cli", "goal"])
@@ -330,7 +351,9 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
         if resume_key is not None:
             index = argv.index("--turn-instance-id")
             argv[index:index + 2] = ["--resume-turn-key", resume_key]
-        return [*argv, "--iteration-context", context, "--codex-controller-worker-preview", "work", "--execute", *extra]
+        if context is not None:
+            argv += ["--iteration-context", context]
+        return [*argv, "--codex-controller-worker-preview", "work", "--execute", *extra]
 
     def run(instance, context, *extra, resume_key=None):
         return smoke["_run_cli"](arguments(instance, context, *extra, resume_key=resume_key))
@@ -412,7 +435,7 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
             "--match-codex-controller-session", session,
         ])
 
-    with subprocess.Popen([*invoker, *arguments("continued-role-pair", "resume", *continuation,
+    with subprocess.Popen([*invoker, *arguments("continued-role-pair", None, *continuation,
             "--codex-controller-input")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
         try:
             wait_for((probe / "worker-started").exists, "The original Worker never started")
@@ -431,6 +454,10 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
             assert code == 0, discovered
             assert discovered["controller_turn"] == {"goal_id": goal, "agent_id": agent, "turn_key": turn_key}
             assert discovered["controller_goal_activation"]["state"] == "active"
+            assert discovered["codex_role_configuration"] == {
+                "host": "codex-cli", "execution_mode": "isolated-headless",
+                "iteration_context": "resume", "operator_input": True,
+            }
             code, worker_readback = read_by_session("worker-session")
             assert code == 0 and worker_readback["controller_turn"] is None, worker_readback
             assert not (shared / "controller-sessions").exists()

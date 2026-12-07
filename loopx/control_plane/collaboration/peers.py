@@ -297,8 +297,11 @@ def request(
         )
         with _publication_lock(root, request_id, goal_scope, operation_path):
             legacy_operation = operation_path.exists()
-            prior_operation = _read(operation_path) if legacy_operation else peer_mailbox.operation(operation_path)
-            prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
+            prior_operation, prior_entry = peer_mailbox.publication_views(operation_path, path)
+            if prior_operation is None and legacy_operation:
+                prior_operation = _read_file(operation_path)
+            if prior_entry is None and path.exists():
+                prior_entry = _read_file(path)
             plan = plan_request_publication(row,
                 entry=prior_entry, operation=prior_operation)
             route = peer_mailbox.route_for_request(plan["operation"])

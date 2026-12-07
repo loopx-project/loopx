@@ -12,6 +12,7 @@ import {launchBrowser, loadPlaywright} from "../dashboard-browser-smoke-support.
 import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {analysisReadback} from "./research-history.mjs";
+import { legacyDashboardPath } from "../legacy-dashboard-paths.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const output = resolve(root, "output/playwright/research-source-recovery");
