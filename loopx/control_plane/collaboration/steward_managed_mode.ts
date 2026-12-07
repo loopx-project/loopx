@@ -1184,15 +1184,20 @@ function activeExactHeadReviewMap(
 ): { latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>; hasConflict: boolean } {
   const exactReviews = Array.isArray(reviewSummary.exact_head_reviews) ? reviewSummary.exact_head_reviews : [];
   const latestByActor = new Map<string, { verdict: string; declaration: string; review: JsonObject }>();
+  const formalVerdictByLogin = new Map<string, string>();
   let hasConflict = reviewSummary.has_review_conflict === true;
   for (const entry of exactReviews) {
     const review = jsonObject(entry);
     if (!review) continue;
     const actionable = actionableExactHeadReviewVerdict(review);
     if (actionable === null) continue;
-    const actorKey = `${String(review.author_login ?? "").trim().toLowerCase()}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
+    const loginKey = String(review.author_login ?? "").trim().toLowerCase();
+    const actorKey = `${loginKey}\0${String(review.reviewer_declaration ?? "").trim().toLowerCase()}`;
+    const state = String(review.state ?? "").trim().toUpperCase();
+    const isNonAuthor = review.author_is_pr_author !== true;
     if (actionable === "DISMISSED") {
       latestByActor.delete(actorKey);
+      if (isNonAuthor && loginKey) formalVerdictByLogin.delete(loginKey);
     } else if (actionable === "CONFLICT") {
       hasConflict = true;
       latestByActor.set(actorKey, {
@@ -1200,7 +1205,25 @@ function activeExactHeadReviewMap(
         declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
         review,
       });
+      if (isNonAuthor && loginKey && (state === "APPROVED" || state === "CHANGES_REQUESTED")) {
+        formalVerdictByLogin.set(loginKey, "REQUEST_CHANGES");
+      }
     } else {
+      // Align with pr_review_approval_closeout.ts effectiveOpinions:
+      // a non-author COMMENTED approval cannot displace that reviewer's
+      // still-active formal CHANGES_REQUESTED opinion on the same head.
+      if (
+        isNonAuthor
+        && state === "COMMENTED"
+        && actionable === "APPROVE"
+        && loginKey
+        && formalVerdictByLogin.get(loginKey) === "REQUEST_CHANGES"
+      ) {
+        continue;
+      }
+      if (isNonAuthor && loginKey && (state === "APPROVED" || state === "CHANGES_REQUESTED")) {
+        formalVerdictByLogin.set(loginKey, actionable);
+      }
       latestByActor.set(actorKey, {
         verdict: actionable,
         declaration: String(review.reviewer_declaration ?? "").toLowerCase(),
@@ -1211,13 +1234,17 @@ function activeExactHeadReviewMap(
   return { latestByActor, hasConflict };
 }
 
+function hasActiveRequestChanges(latestByActor: Map<string, { verdict: string; declaration: string; review: JsonObject }>): boolean {
+  return Array.from(latestByActor.values()).some((entry) => entry.verdict === "REQUEST_CHANGES");
+}
+
 function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens: string[]): boolean {
   const reviewSummary = jsonObject(item.review_summary);
   if (!reviewSummary || reviewSummary.effective_verdict !== "APPROVE" || reviewSummary.has_review_conflict === true) {
     return false;
   }
   const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
-  if (hasConflict) return false;
+  if (hasConflict || hasActiveRequestChanges(latestByActor)) return false;
   return Array.from(latestByActor.values()).some(
     (entry) => entry.verdict === "APPROVE" && requiredTokens.some((tok) => entry.declaration.includes(tok)),
   );
@@ -1229,7 +1256,7 @@ function collectApprovalSources(item: JsonObject): string[] {
     return [];
   }
   const { latestByActor, hasConflict } = activeExactHeadReviewMap(reviewSummary);
-  if (hasConflict) return [];
+  if (hasConflict || hasActiveRequestChanges(latestByActor)) return [];
   const sources = new Set<string>();
   for (const entry of latestByActor.values()) {
     if (entry.verdict === "APPROVE") {
@@ -1330,14 +1357,23 @@ function filterScopedRepositoryItems(
     if (hasIncompleteReviewCoverage(item, reviewSummary)) {
       return { items: [], observationIncomplete: true };
     }
+    const exactReviewState = reviewSummary !== null ? activeExactHeadReviewMap(reviewSummary) : null;
+    const activeExactRequestChanges = exactReviewState !== null
+      && (exactReviewState.hasConflict || hasActiveRequestChanges(exactReviewState.latestByActor));
     if (
       filter?.exclude_conflicting === true
-      && (String(item.mergeable ?? "").toUpperCase() === "CONFLICTING" || reviewSummary?.has_review_conflict === true)
+      && (
+        String(item.mergeable ?? "").toUpperCase() === "CONFLICTING"
+        || reviewSummary?.has_review_conflict === true
+        || exactReviewState?.hasConflict === true
+      )
     ) {
       continue;
     }
     if (effectiveVerdicts !== null) {
-      const verdict = String(reviewSummary?.effective_verdict ?? "NONE");
+      const verdict = activeExactRequestChanges
+        ? "REQUEST_CHANGES"
+        : String(reviewSummary?.effective_verdict ?? "NONE");
       if (!effectiveVerdicts.has(verdict)) continue;
     }
     if (requiredApprovers !== null && !hasMatchingApprovedReviewerDeclaration(item, requiredApprovers)) {

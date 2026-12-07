@@ -549,23 +549,44 @@ def summarize_github_pr_signal(row: Mapping[str, Any]) -> dict[str, Any]:
 
     latest_by_actor: dict[tuple[str, str], str | None] = {}
     latest_record_by_actor: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    formal_verdict_by_login: dict[str, str] = {}
     inconsistent_verdict = False
     for record in exact_reviews:
         actionable = _actor_actionable_verdict(record)
         if actionable is None:
             continue
+        login_key = (record["author_login"] or "").casefold()
         actor_key = (
-            (record["author_login"] or "").casefold(),
+            login_key,
             (record["reviewer_declaration"] or "").casefold(),
         )
+        state = str(record.get("state") or "").upper()
+        is_non_author = record.get("author_is_pr_author") is not True
         if actionable == "DISMISSED":
             latest_by_actor.pop(actor_key, None)
             latest_record_by_actor.pop(actor_key, None)
+            if is_non_author and login_key:
+                formal_verdict_by_login.pop(login_key, None)
         elif actionable == "CONFLICT":
             inconsistent_verdict = True
             latest_by_actor[actor_key] = "REQUEST_CHANGES"
             latest_record_by_actor[actor_key] = ("REQUEST_CHANGES", record)
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = "REQUEST_CHANGES"
         else:
+            # Align with pr_review_approval_closeout.ts effectiveOpinions:
+            # a non-author COMMENTED review cannot displace that reviewer's
+            # still-active formal CHANGES_REQUESTED opinion on the same head.
+            if (
+                is_non_author
+                and state == "COMMENTED"
+                and actionable == "APPROVE"
+                and login_key
+                and formal_verdict_by_login.get(login_key) == "REQUEST_CHANGES"
+            ):
+                continue
+            if is_non_author and login_key and state in {"APPROVED", "CHANGES_REQUESTED"}:
+                formal_verdict_by_login[login_key] = actionable
             latest_by_actor[actor_key] = actionable
             latest_record_by_actor[actor_key] = (actionable, record)
 
