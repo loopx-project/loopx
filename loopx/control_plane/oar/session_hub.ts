@@ -9,7 +9,7 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -738,9 +738,17 @@ function canonicalizeBoundaryPath(baseDir: string, target: string): string {
     try {
       const real = realpathSync(cursor);
       return tail.length === 0 ? real : path.join(real, ...tail.reverse());
-    } catch {
+    } catch (error) {
       const parent = path.dirname(cursor);
-      if (parent === cursor) return path.resolve(baseDir, target);
+      // Only a genuinely absent leaf can inherit its parent's resolved boundary.
+      // An existing, unresolvable directory entry has no verified physical target.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === cursor ||
+          lstatSync(cursor, { throwIfNoEntry: false })) {
+        throw new EffectRuntimeRequestError(
+          "Could not verify the writable directory reported by Codex resume",
+          "oar_unsupported_session_option",
+        );
+      }
       tail.push(path.basename(cursor));
       cursor = parent;
     }
