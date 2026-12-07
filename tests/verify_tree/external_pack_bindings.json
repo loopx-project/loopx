@@ -1,0 +1,13 @@
+{
+  "schema_version": "external_verify_tree_pack_bindings_v0",
+  "mount_env_var": "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+  "packs": [
+    {
+      "pack_id": "loopx-core-deep",
+      "repository": "loopx-project/loopx-verify-trees",
+      "tier": "L2_private_deep",
+      "mount_env_var": "LOOPX_PRIVATE_VERIFY_TREES_DIR",
+      "manifest_relpath": "packs/loopx-core-deep/manifest.json"
+    }
+  ]
+}

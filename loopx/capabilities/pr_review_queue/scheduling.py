@@ -168,12 +168,13 @@ def scheduling_sort_key(
     item: Mapping[str, Any],
     *,
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
-) -> tuple[int, float, float, int]:
+) -> tuple[int, float, float, int, str]:
     return (
         scheduling_tier(item, review_priority=review_priority),
         _timestamp_epoch(item.get("review_ready_at")),
         _timestamp_epoch(item.get("created_at")),
         int(item.get("number") or 0),
+        str(item.get("repository") or "").casefold(),
     )
 
 
@@ -183,9 +184,18 @@ def build_scheduling_policy(
     review_priority: object = DEFAULT_REVIEW_PRIORITY,
     review_order: str | None = None,
     owner_logins: Sequence[str] = (),
+    repositories: Sequence[str] = (),
 ) -> dict[str, Any]:
     login = str(authenticated_developer_login or "").strip() or None
     priority = normalize_review_priority(review_priority)
+    normalized_repositories = list(
+        dict.fromkeys(
+            str(repo).strip().lower()
+            for repo in repositories
+            if str(repo).strip()
+        )
+    )
+    multi_repo = len(normalized_repositories) > 1
     if priority is PullRequestReviewPriority.OWNER_FIRST:
         ordered_actionable_tiers = [
             {
@@ -250,7 +260,20 @@ def build_scheduling_policy(
         **({"owner_logins": list(owner_logins)} if owner_logins else {}),
         "authenticated_developer_login": login,
         "review_priority": "owner-first" if review_order == "reverse" else priority.value,
-        **({"review_order": review_order, "direction_rule": "reverse the complete forward actionable queue; retain inactive inventory order", "age_order": "newest-first" if review_order == "reverse" else "oldest-first"} if review_order is not None else {}),
+        **({"repository_priority_order": normalized_repositories} if multi_repo else {}),
+        **(
+            {
+                "review_order": review_order,
+                "direction_rule": (
+                    "preserve configured repository priority tiers; reverse the complete forward actionable queue within each repository tier and retain inactive inventory order"
+                    if multi_repo
+                    else "reverse the complete forward actionable queue; retain inactive inventory order"
+                ),
+                "age_order": "newest-first" if review_order == "reverse" else "oldest-first",
+            }
+            if review_order is not None
+            else {}
+        ),
         "owner_first_active": review_order == "reverse" if review_order is not None else priority is PullRequestReviewPriority.OWNER_FIRST,
         "other_developers_first_active": (
             review_order == "forward" if review_order is not None else priority is PullRequestReviewPriority.OTHER_DEVELOPERS_FIRST

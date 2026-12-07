@@ -4,7 +4,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { basename, join } from 'node:path';
 import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
@@ -219,8 +220,7 @@ let page;
 const shotDir = process.env.E2E_SHOT_DIR || '';
 
 before(async () => {
-  const workdir = join('/tmp', `loochat-main-e2e-${Date.now()}`);
-  mkdirSync(workdir, { recursive: true });
+  const workdir = mkdtempSync(join(tmpdir(), 'loopx-main-e2e-'));
   fakeCore = await startFakeCore(workdir);
   const fakeLoopxCli = join(workdir, '.fake-loopx-cli.mjs');
   writeFileSync(

@@ -610,7 +610,8 @@ def _result_schema(
 
 
 def normalize_codex_result(
-    request: Mapping[str, Any], result: Mapping[str, Any],
+    request: Mapping[str, Any], result: Mapping[str, Any], *,
+    native_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Translate strict-output null placeholders at both Codex boundaries."""
     normalized = dict(result)
@@ -625,7 +626,9 @@ def normalize_codex_result(
         if execution_profile_present(request) and any(
             normalized.get(field) is None for field in HOST_RESULT_EVIDENCE_LIMITS
         ):
-            raise BuiltInHostError("codex_material_result_missing_evidence")
+            raise BuiltInHostError(
+                "codex_material_result_missing_evidence", native_session_id=native_session_id,
+            )
     # Preserve non-null evidence, including malformed/empty arrays, for the
     # existing executor validator. Legacy material results may omit evidence.
     return normalized
@@ -1361,8 +1364,7 @@ def _run_codex_via_oar(
             failure_kind=failure_kind,
             native_session_id=stored_id if recovery == "resume_session" else None,
         )
-    if observed_session:
-        store_session(observed_session[0])
+    stored_id = store_session(native_id)
     if on_usage_observed is not None:
         observed_usage = _oar_codex_usage_observation(prompt_result, model=model)
         if observed_usage is not None:
@@ -1371,11 +1373,11 @@ def _run_codex_via_oar(
     raw_text = str(prompt_result.get("text") or "").strip()
     try:
         result = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    except (ValueError, RecursionError) as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing", native_session_id=stored_id) from exc
     if not isinstance(result, dict):
-        raise BuiltInHostError("codex_cli_final_result_not_object")
-    return finish_result(normalize_codex_result(request, result), native_id)
+        raise BuiltInHostError("codex_cli_final_result_not_object", native_session_id=stored_id)
+    return finish_result(normalize_codex_result(request, result, native_session_id=stored_id), native_id)
 
 
 def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
@@ -1422,6 +1424,7 @@ def run_codex_cli_host(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    epoch_binding_backup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
@@ -1459,6 +1462,8 @@ def run_codex_cli_host(
         runtime_root, lineage=lineage, session_scope=session_scope,
         goal_admission=goal_admission, fresh=fresh_iteration,
     )
+    if epoch_binding_backup is not None and selected_document != epoch_binding_backup.get("document"):
+        raise ValueError("native session binding changed before the EpochReset candidate launched")
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
         home=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser(),

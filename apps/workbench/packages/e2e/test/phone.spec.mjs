@@ -1,7 +1,7 @@
 // The phone layout: the thread list is a page of its own (Codex's way). The arrow in the top bar
 // slides the conversation off to show it; picking a thread or a swipe brings it back. Rows have
 // no "more" button: a long press opens their menu.
-import { test, before, after } from 'node:test';
+import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
 
@@ -11,13 +11,11 @@ let daemon;
 let browser;
 let page;
 let cdp;
+let context;
 
 before(async () => {
   daemon = await startDaemon();
   browser = await launchBrowser();
-  const ctx = await browser.newContext({ viewport: { width: WIDTH, height: 844 }, hasTouch: true, isMobile: true });
-  page = await ctx.newPage();
-  cdp = await ctx.newCDPSession(page);
 
   // Two threads with an answer each, made over the API.
   for (const text of ['first thread', 'second thread']) {
@@ -29,6 +27,17 @@ before(async () => {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+});
+
+beforeEach(async () => {
+  context = await browser.newContext({ viewport: { width: WIDTH, height: 844 }, hasTouch: true, isMobile: true });
+  page = await context.newPage();
+  cdp = await context.newCDPSession(page);
+  await openUi(page, daemon);
+});
+
+afterEach(async () => {
+  await context?.close();
 });
 
 after(async () => {
@@ -53,7 +62,6 @@ async function touch(from, to, holdMs = 0) {
 }
 
 test('the list is a page of its own; the arrow in the top bar goes to it, a swipe comes back', async () => {
-  await openUi(page, daemon);
   assert.equal(await listOpen(), false);
   assert.equal(await left('.main'), 0);
   assert.equal(await page.locator('.sidebar').isVisible(), false, 'the list is not on screen until it is opened');
@@ -74,11 +82,22 @@ test('the list is a page of its own; the arrow in the top bar goes to it, a swip
   assert.equal(await left('.main'), 0);
 });
 
-test('the list has its pages as rows, and search behind a button', async () => {
+test('the list has Chat, Loop and steward navigation, and search behind a button', async () => {
   await page.locator('.menu-btn').click();
   await settle();
   const list = page.locator('.sidebar');
-  for (const name of ['LoopX 管家', '新建', '搜索对话', '配置']) {
+  for (const id of ['sidebar-seg-chat', 'sidebar-seg-loop', 'sidebar-seg-steward']) {
+    assert.equal(await list.getByTestId(id).isVisible(), true, id);
+  }
+  await list.getByTestId('sidebar-seg-steward').tap();
+  await page.locator('.steward-page').waitFor();
+  assert.equal(await listOpen(), false, 'picking the steward closes the phone list');
+  await page.locator('.menu-btn').tap();
+  await settle();
+  assert.equal(await list.getByTestId('sidebar-seg-steward').getAttribute('aria-pressed'), 'true');
+  await list.getByTestId('sidebar-seg-chat').tap();
+  await page.locator('.steward-page').waitFor({ state: 'detached' });
+  for (const name of ['新建', '搜索对话', '配置']) {
     assert.equal(await list.getByRole('button', { name, exact: true }).isVisible(), true, name);
   }
   // What is not an everyday thing sits behind the settings button: the archive and signing out.
@@ -107,6 +126,8 @@ test('the list has its pages as rows, and search behind a button', async () => {
 });
 
 test('a long press on a row opens its menu, and is not a tap', async () => {
+  await page.locator('.menu-btn').tap();
+  await settle();
   const row = page.locator('.sidebar .thread-row', { hasText: 'first thread' });
   const box = await row.boundingBox();
   await touch({ x: box.x + 60, y: box.y + box.height / 2 }, null, 700);
@@ -118,12 +139,14 @@ test('a long press on a row opens its menu, and is not a tap', async () => {
 });
 
 test('a tap on a row opens the thread; the top bar says which agent and directory', async () => {
+  await page.locator('.menu-btn').tap();
+  await settle();
   await page.locator('.sidebar .thread-title', { hasText: 'first thread' }).tap();
   await page.getByText('hi there first thread').waitFor({ timeout: 10_000 });
   await settle();
   assert.equal(await listOpen(), false);
   assert.match(await page.locator('.topbar-title').innerText(), /first thread/);
-  await page.getByRole('button', { name: 'first thread', exact: true }).click();
+  await page.locator('.topbar-title-pill').getByRole('button', { name: 'first thread', exact: true }).click();
   assert.match(await page.locator('.place-panel').innerText(), /pi/);
   await page.keyboard.press('Escape');
   // So the composer does not say it again.
@@ -136,6 +159,11 @@ test('a tap on a row opens the thread; the top bar says which agent and director
 });
 
 test('swipes move the list: in from the left edge opens it, leftwards closes it', async () => {
+  await page.locator('.menu-btn').tap();
+  await settle();
+  await page.locator('.sidebar .thread-title', { hasText: 'first thread' }).tap();
+  await page.getByText('hi there first thread').waitFor({ timeout: 10_000 });
+  await settle();
   // A sideways swipe in the middle of the conversation is not for the list (it scrolls code and tables).
   await touch({ x: 200, y: 400 }, { x: 330, y: 400 });
   assert.equal(await listOpen(), false);
@@ -152,6 +180,11 @@ test('swipes move the list: in from the left edge opens it, leftwards closes it'
 });
 
 test('the new-thread button in the top bar starts a draft', async () => {
+  await page.locator('.menu-btn').tap();
+  await settle();
+  await page.locator('.sidebar .thread-title', { hasText: 'first thread' }).tap();
+  await page.getByText('hi there first thread').waitFor({ timeout: 10_000 });
+  await settle();
   await page.locator('.topbar-new').tap();
   assert.equal((await page.locator('.topbar-title').innerText()).trim(), '新对话');
   assert.equal(await page.locator('.topbar-sub').count(), 0);

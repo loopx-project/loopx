@@ -2734,9 +2734,11 @@ export class ThreadManager {
   /**
    * Run once when the daemon starts. A thread still marked running was cut off when the last
    * daemon stopped without ending its turn; nothing is running now. The open turn gets an ending,
-   * so the thread reads as interrupted instead of working forever.
+   * so the thread reads as interrupted instead of working forever. Returns every interrupted turn
+   * so StewardReplyRecoveryService can adopt upstream answers or dispatch bounded reply recovery.
    */
-  recoverInterrupted(): void {
+  recoverInterrupted(): Array<{ threadId: string; turnId: string }> {
+    const interrupted: Array<{ threadId: string; turnId: string }> = [];
     for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
       if (thread.status !== 'running') continue;
       const turnId = this.store.openTurn(thread.id);
@@ -2745,9 +2747,11 @@ export class ThreadManager {
           message: 'The hub restarted while this turn was running.',
           code: 'interrupted',
         });
+        interrupted.push({ threadId: thread.id, turnId });
       }
       this.store.updateThread(thread.id, { status: turnId ? 'error' : 'idle' });
     }
+    return interrupted;
   }
 
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */

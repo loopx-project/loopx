@@ -31,7 +31,11 @@ from .native_context_profile import (
     native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
-from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
+from .codex_execution_preparation import (
+    compact_execution_preparation_request,
+    native_claim_operation_id,
+    native_preparation_workspace,
+)
 
 # Native adapter activation reuses scheduler-owned host declarations. These
 # settings are presentation opt-ins, never host authentication or authority.
@@ -229,6 +233,9 @@ def _state(root: Path) -> dict[str, Any]:
 
 
 def _save(root: Path, state: dict[str, Any]) -> None:
+    if isinstance(prepared := state.get("host_execution_preparation"), dict):
+        prepared.pop("settlement_observed", None)  # Retire the old display journal field on its next save.
+        prepared.pop("ready_read_observed", None)  # Old observations did not identify the delivered section.
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
@@ -544,7 +551,7 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         checkpoint_native_read(read_state, updated, event, full_pages)
                         observe_completed_native_reread(read_state, updated, event, full_pages)
                         checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                        _mark_ready_read_observed(updated, pages)
+                        _mark_ready_capture_presented(updated, pages)
                     if updated != state:
                         _save(root, updated)
                     before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
@@ -576,15 +583,42 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         )
 
 
-def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
+def _mark_ready_capture_presented(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
     previous = updated.get("host_execution_preparation")
     ready = previous.get("ready_capture") if isinstance(previous, dict) else None
     ready_digest = ready.get("sha256") if isinstance(ready, dict) else None
-    if isinstance(previous, dict) and isinstance(ready_digest, str) and not previous.get("retired_context_readback") and any(
-        page.get("ok") is True and ready_digest in (page.get("sha256"), page.get("source_sha256"))
-        for page in pages
-    ):
-        updated["host_execution_preparation"] = {**previous, "ready_read_observed": True}
+    if not isinstance(previous, dict) or not isinstance(ready_digest, str) or previous.get("retired_context_readback"):
+        return
+    consumed = updated.get("consumed_pointers")
+    for page in pages:
+        if page.get("ok") is not True or ready_digest not in (page.get("sha256"), page.get("source_sha256")):
+            continue
+        if _ready_preparation_page_confirmed(page, consumed):
+            updated["host_execution_preparation"] = {**previous, "ready_presented_sha256": ready_digest}
+            return
+
+
+def _ready_preparation_page_confirmed(page: Mapping[str, Any], consumed: Any) -> bool:
+    sections = page.get("read_sections")
+    if sections is None:
+        return True  # Preserve the verified original-view reader behavior.
+    if not isinstance(sections, Mapping) or not isinstance(consumed, Mapping):
+        return False
+    readiness = (
+        "/execution_preparation",
+        "/interaction_contract/agent_channel/execution_preparation",
+        "/interaction_contract/cli_channel/execution_preparation",
+        "/heartbeat_receipt/settlement_identity",
+        "/interaction_contract/cli_channel/settlement_plan/identity",
+    )
+    # The lifecycle reducer records consumed sections only after all bytes of
+    # the selected view have been observed. A different section of the same
+    # capture or a partial readiness selection cannot retire the recovery tip.
+    return any(
+        isinstance(proof, str) and consumed.get(pointer) == proof
+        and any(path == pointer or path.startswith(pointer + "/") for path in readiness)
+        for pointer, proof in sections.items()
+    )
 
 
 def _resolve_codex_context_hook_output(
@@ -597,27 +631,32 @@ def _resolve_codex_context_hook_output(
     recovery_needed: bool,
     semantic_unit_output: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    from ..effect_runtime import EffectRuntimeRejected
     from .epoch_prefetch import resolve_codex_context_epoch_prefetch_hook, resolve_codex_context_quiet_turn_hook
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
-        prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
-            directory=directory,
-            hook_name=name,
-            state=state,
-            event=event,
-            recovery=recovery,
-            lock_ctx=_locked,
-            read_state_fn=_state,
-            save_state_fn=_save,
-            continuation_text=_context_continuation_instructions(recovery["command"]),
-            raw_guidance_text=(
-                CONTEXT_CAPTURE_SELECTION_GUIDANCE
-                + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
-                + "If you choose to read an entire file: "
-                + CONTEXT_CAPTURE_PAGE_GUIDANCE
-            ),
-        )
+        try:
+            prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
+                directory=directory,
+                hook_name=name,
+                state=state,
+                event=event,
+                recovery=recovery,
+                lock_ctx=_locked,
+                read_state_fn=_state,
+                save_state_fn=_save,
+                continuation_text=_context_continuation_instructions(recovery["command"]),
+                raw_guidance_text=(
+                    CONTEXT_CAPTURE_SELECTION_GUIDANCE
+                    + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+                    + "If you choose to read an entire file: "
+                    + CONTEXT_CAPTURE_PAGE_GUIDANCE
+                ),
+            )
+        except EffectRuntimeRejected:
+            # An invalid optional prefetch must leave raw recovery reachable.
+            prefetch_hook = None
         if prefetch_hook is not None:
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
         fallback_out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
@@ -637,13 +676,15 @@ def _resolve_codex_context_hook_output(
 
 def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
                           event_name: str) -> dict[str, Any] | None:
-    if event_name != "SessionStart" and previous.get("ready_read_observed") is True:
+    ready = previous.get("ready_capture")
+    shown = previous.get("ready_presented_sha256")
+    if event_name != "SessionStart" and isinstance(shown, str) and isinstance(ready, dict) and shown == ready.get("sha256"):
         return None
     readback = {**action, "readback_only": True}
     if isinstance(previous.get("claim_operation_id"), str) and previous["claim_operation_id"]:
         readback["claim_operation_id"] = previous["claim_operation_id"]
-    if isinstance(previous.get("ready_capture"), dict):
-        readback["ready_capture"] = dict(previous["ready_capture"])
+    if isinstance(ready, dict):
+        readback["ready_capture"] = dict(ready)
     return readback
 
 
@@ -752,6 +793,7 @@ def native_execution_preparation_request(
                 # exact provider receipt and current lease answer that question.
                 state["host_execution_preparation"] = {
                     "source_sha256": source_sha256,
+                    "journal_directory": native_preparation_workspace(root),
                     **(
                         {"claim_source_sha256": claim_source_sha256}
                         if isinstance(claim_source_sha256, str)
@@ -790,8 +832,12 @@ def record_native_execution_preparation(
             or recovery.get("sha256") != source_sha256
         ):
             raise ValueError("execution-preparation source moved before receipt publication")
+        previous = state.get("host_execution_preparation")
+        journal_directory = (previous.get("journal_directory")
+            if isinstance(previous, dict) and previous.get("source_sha256") == source_sha256 else None)
+        if journal_directory is not None and native_preparation_workspace(root) != journal_directory:
+            raise ValueError("execution-preparation journal moved before receipt publication")
         if receipt is None:
-            previous = state.get("host_execution_preparation")
             if (claim_rejected and isinstance(previous, dict) and previous.get("source_sha256") == source_sha256
                     and previous.get("state") == "attempted"):
                 previous["state"] = "rejected"
@@ -817,6 +863,7 @@ def record_native_execution_preparation(
             ready_capture = {"path": capture_path, "sha256": capture_sha256}
         state["host_execution_preparation"] = {
             "source_sha256": source_sha256,
+            **({"journal_directory": journal_directory} if journal_directory is not None else {}),
             **(
                 {"claim_source_sha256": claim_source_sha256}
                 if isinstance(claim_source_sha256, str)
@@ -909,7 +956,7 @@ def _verified_context_pages(state: dict[str, Any], pages: list[dict[str, Any]], 
             from .native_heartbeat_wake import verified_wake_receipt, wake_output_anchor
 
             if not selected_only and (receipt := verified_wake_receipt(state, page)):
-                if anchor := wake_output_anchor(event):
+                if anchor := wake_output_anchor(event, state):
                     result.append({**receipt, "output_anchor": anchor})
             continue
         # These observations originate only below, after byte/source checks.
@@ -1012,6 +1059,35 @@ class NativeContextPreparation:
 
     delivery: dict[str, Any]
     initial_read_plan: dict[str, Any] | None = None
+    published_natively: bool = False
+
+
+@dataclass(frozen=True)
+class NativePreparedSource:
+    """The original claim and physical source of a ready recovery."""
+
+    claim_operation_id: str
+    capture_path: Path
+
+    def matches(self, root: Path, state: dict[str, Any], session: str, *,
+                todo_id: object, turn_id: object, capture_id: str) -> bool:
+        previous = state.get("host_execution_preparation")
+        if (not isinstance(previous, dict)
+                or previous.get("state") not in {"attempted", "ready"}
+                or previous.get("todo_id") != todo_id or previous.get("turn_instance_id") != turn_id
+                or previous.get("journal_directory") != native_preparation_workspace(root)
+                or not _original_native_claim_source(root, session, previous.get("claim_source_sha256"))
+                or native_claim_operation_id(previous) != self.claim_operation_id):
+            return False
+        ready = previous.get("ready_capture")
+        if isinstance(ready, dict):
+            ready_path = ready.get("path")
+            return (ready.get("sha256") == capture_id and isinstance(ready_path, str)
+                    and Path(ready_path).resolve() == self.capture_path
+                    and self.capture_path.is_relative_to(root))
+        # The lost-result recovery template stages the capture directly
+        # beneath the journal that reserved the original claim.
+        return self.capture_path.parent.parent == root
 
 
 def _preserve_preparation_readback(state: dict[str, Any], recovery: dict[str, Any], *, capture_sha256: str) -> None:
@@ -1072,6 +1148,24 @@ def retire_rejected_saved_context(*, directory: str | None, context_root: str | 
         ) from exc
 
 
+def _prepared_inbox_workspace(
+    root: Path, state: Mapping[str, Any], *, session: str, capture_id: str,
+) -> dict[str, Any] | None:
+    """Recover the workdir of the live claim that produced this saved readiness."""
+    prepared = state.get("host_execution_preparation")
+    if not isinstance(prepared, dict) or prepared.get("state") != "ready":
+        return None
+    ready = prepared.get("ready_capture")
+    if not isinstance(ready, dict) or ready.get("sha256") != capture_id:
+        return None
+    claim_source = prepared.get("claim_source_sha256")
+    if not isinstance(claim_source, str) or prepared.get("claim_operation_id") != f"todo-claim:codex-capture:{claim_source}":
+        return None
+    marker = _original_native_claim_source(root, session, claim_source)
+    workspace = marker.get("workspace") if marker else None
+    return workspace if isinstance(workspace, dict) else None
+
+
 def _commit_native_context_recovery(
     root: Path, state: dict[str, Any], reference: dict[str, Any], *,
     scope: Mapping[str, str], source: dict[str, Any],
@@ -1100,9 +1194,14 @@ def _commit_native_context_recovery(
         "goal_id": scope["goal_id"], "agent_id": scope["agent_id"],
         "total_bytes": Path(reference["path"]).stat().st_size,
         **({"execution_preparation": preparation} if preparation else {})}
-    if not saved_capture and payload.get("normal_delivery_allowed") is True:
+    if payload.get("normal_delivery_allowed") is True:
         try:
-            state["recovery"]["inbox_workspace"] = native_preparation_workspace(Path.cwd())
+            workspace = (
+                _prepared_inbox_workspace(root, state, session=scope["session_id"], capture_id=capture_id)
+                if saved_capture else native_preparation_workspace(Path.cwd())
+            )
+            if workspace is not None:
+                state["recovery"]["inbox_workspace"] = workspace
         except (OSError, ValueError):
             pass  # An unavailable worktree witness leaves Inbox reads in preview.
     state["pending"] = {"path": reference["path"], "sha256": reference["sha256"],
@@ -1163,6 +1262,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           hook_session: str | None = None,
                           captured_file_session: str | None = None,
                           saved_capture: bool = False,
+                          prepared_source: NativePreparedSource | None = None,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
                           include_vision_detail: bool = False,
                           include_goal_acceptance_detail: bool = False,
@@ -1226,6 +1326,13 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     raise ValueError("context recovery requires the same native session and workspace")
                 if not isinstance(epoch, str) or not epoch:
                     raise ValueError("context recovery requires a native context epoch")
+                if prepared_source is not None:
+                    receipt = payload["heartbeat_receipt"]
+                    selected = payload["selected_todo"]
+                    if not prepared_source.matches(root, state, session,
+                            todo_id=selected["todo_id"], turn_id=receipt["turn_instance_id"],
+                            capture_id=capture_id):
+                        return NativeContextPreparation(payload)
                 scope = dict(goal_id=goal_id, agent_id=agent_id, session_id=session, context_epoch=epoch)
                 if continuity_generation is not None:
                     scope["continuity_generation"] = continuity_generation
@@ -1312,7 +1419,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                         directory=directory, progressive=progressive,
                         prefix_layout_output_bytes=first_read_output_bytes
                         if include_work_opening and not include_vision_detail else None)
-                return NativeContextPreparation(result, read_plan)
+                return NativeContextPreparation(result, read_plan, published_natively=True)
             except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
                 if check_saved_source:
                     raise QuotaDecisionTransportError(

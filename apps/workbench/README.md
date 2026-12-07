@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packages/web/public/loopx-icon.png" alt="LoopX：纯白圆角底上的 3D 莫比乌斯 ∞ 立体蓝环标志" width="160" />
+  <img src="packages/web/public/loopx-icon.png" alt="LoopX：浅底圆角方框上的蓝紫渐变无限轨道 ∞ 标志，带三颗轨道节点" width="160" />
 </p>
 
 <h1 align="center">LoopX Workbench</h1>
@@ -28,6 +28,18 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 用量与诊断：多 agent 的 token 用量、TPM 走势和费用估算。
 
 写作模式：在加号菜单里一点就开。你口述观点，agent 用你的原话记成初稿、标出【待补】、追问具体场景，再按二稿、三稿、配图、润色一稿一稿往下走。正文是 `writing/` 下的 Markdown，按文章排版，画出 Mermaid 图、显示配图；读和写是同一张纸，可以直接改（键盘或语音输入法都行），agent 同时改过时不会覆盖你的版本。在正文里选中一句，一点「删」「待补」「为什么」「改成…」就成了给 agent 的注释。说「复盘」，agent 把你反复改的地方提炼成写作习惯，记进 `~/.loopx/workbench/notes/writing.md` 等你确认，之后每篇都照着写。
+
+### 查看管家当前执行详情
+
+在管家对话等待回复时，如果 Core 提供了命令、工具、检索或文件变更步骤，可点击「执行详情」查看标题、结果和退出码；键盘聚焦后按 Enter 也能展开。失败数量在收起时仍可见。「已结束」仅表示宿主步骤结束，不代表任务验收通过。
+
+此面板只展示当前页面收到的实时步骤，最多保留最近 80 步。结束后以 Core 已存储的对话为准，重新打开不会恢复这份实时详情；网络中断时，尚未结束的步骤显示「结果未确认」。它不执行命令，不增加读取范围，也不展示原始推理。
+
+以下为打包 Workbench 使用合成数据的示例。桌面和手机使用同一个入口；长详情在面板内换行。
+
+![桌面管家实时执行详情](docs/images/steward-work-steps-1280.png)
+
+<img src="docs/images/steward-work-steps-390.png" alt="手机上的执行详情、失败状态和退出码" width="390" />
 
 ## 已支持
 

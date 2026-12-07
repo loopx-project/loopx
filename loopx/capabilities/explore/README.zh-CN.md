@@ -336,7 +336,9 @@ loopx todo add --goal-id <id> --role agent --text "Evaluate the rejected route" 
   --task-class advancement_task --explore-result-node-ref node_rejected_route
 ```
 
-`todo-branch-plan` 只解析这些显式链接。它的有界 `typed_evidence_audit` 报告链接节点的生命周期、finding 状态、相关 `supports`/`refutes` 边、未知 id、dead-end/refutation hazards。审计仅诊断（`score_delta=0`），不能 claim、lease、launch、写状态或 spend quota。未链接的 todo 保持原 planner 行为。修复过期链接：用另一个重复的 `--explore-result-node-ref` 替换，或用 `loopx todo update ... --clear-explore-result-node-refs` 全部移除。
+启用后的 Todo 和 worker 规划器只为显式链接到正在探索或受阻的节点添加 `explore_frontier_overlap` 加分。标题、摘要、标签和未链接的 Todo 均不产生这项加分。worker 优先按声明的写范围或所需能力分组，其次使用 Todo 的目标键、能力绑定、任务域、动作或仓库。缺少这些字段的 Todo 进入通用分组，描述措辞不影响分组。
+
+Todo 规划器的有界 `typed_evidence_audit` 报告链接节点的状态、finding 状态、相关 `supports`/`refutes` 边、未知 ID 和已证伪或走入死路的风险。审计仅提供诊断信息（`score_delta=0`）。两个规划器都只生成计划。修复过期链接时可用另一个 `--explore-result-node-ref` 替换，或用 `loopx todo update ... --clear-explore-result-node-refs` 移除全部链接。
 
 没有声明写作用域的 todo 默认视为投机性读取或协调工作，因为许多探索任务只读。当控制器希望未知作用域折叠回单分支执行时，使用 `--no-allow-unscoped-parallel`。
 

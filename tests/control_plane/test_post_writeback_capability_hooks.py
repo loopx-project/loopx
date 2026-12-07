@@ -1624,6 +1624,75 @@ def test_post_writeback_concurrent_exact_dispatch_lease_timeout_isolated(
     assert calls == 1
 
 
+def test_post_writeback_overlapping_batches_single_flight_shared_provider(
+    tmp_path: Path,
+) -> None:
+    counts = {"shared": 0, "a": 0, "b": 0}
+    count_lock = threading.Lock()
+
+    def counted(name: str, *, delay: float = 0.0) -> Callable[[], None]:
+        def record() -> None:
+            with count_lock:
+                counts[name] += 1
+            if delay:
+                time.sleep(delay)
+
+        return record
+
+    shared = _named_hook(
+        hook_id="periodic_report.shared",
+        key="periodic-report:shared",
+        payload={"stage_identity": "shared"},
+        before_return=counted("shared", delay=0.1),
+    )
+    hook_a = _named_hook(
+        hook_id="periodic_report.a",
+        key="periodic-report:a",
+        payload={"stage_identity": "a"},
+        before_return=counted("a"),
+    )
+    hook_b = _named_hook(
+        hook_id="periodic_report.b",
+        key="periodic-report:b",
+        payload={"stage_identity": "b"},
+        before_return=counted("b"),
+    )
+    barrier = threading.Barrier(2)
+    results: dict[str, dict[str, object]] = {}
+
+    def worker(label: str, hooks: list[PostWritebackHookRegistration]) -> None:
+        barrier.wait()
+        results[label] = dispatch_post_writeback_hooks(
+            hooks,
+            hook_input=_input(),
+            runtime_root=tmp_path,
+        )
+
+    first = threading.Thread(target=worker, args=("a", [shared, hook_a]))
+    second = threading.Thread(target=worker, args=("b", [shared, hook_b]))
+    first.start()
+    second.start()
+    first.join(timeout=10.0)
+    second.join(timeout=10.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert counts == {"shared": 1, "a": 1, "b": 1}
+    assert len(results) == 2
+    assert results["a"]["intent_count"] == 2
+    assert results["b"]["intent_count"] == 2
+    assert {intent["idempotency_key"] for intent in results["a"]["intents"]} == {
+        "periodic-report:shared",
+        "periodic-report:a",
+    }
+    assert {intent["idempotency_key"] for intent in results["b"]["intents"]} == {
+        "periodic-report:shared",
+        "periodic-report:b",
+    }
+    assert results["a"]["failures"] == []
+    assert results["b"]["failures"] == []
+
+
 
 def test_periodic_report_projection_drops_facts_a_peer_already_delivered(
     tmp_path,

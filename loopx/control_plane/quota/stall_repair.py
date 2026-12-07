@@ -11,6 +11,7 @@ from ..agents.capability_gate import (
 )
 from ..todos.contract import (
     normalize_required_capabilities,
+    normalize_todo_action_kind,
     normalize_todo_blocks_agent,
     normalize_todo_claimed_by,
     normalize_todo_decision_scope,
@@ -41,21 +42,6 @@ TODO_PROJECTION_REPAIR_TRIGGERS = frozenset(
         DECISION_SCOPE_REPAIR_TRIGGER,
         USER_GATE_SCOPE_REPAIR_TRIGGER,
         RUNTIME_CAPABILITY_USER_GATE_REPAIR_TRIGGER,
-    }
-)
-RUNTIME_RECOVERY_ACTION_TOKENS = frozenset(
-    {
-        "configure",
-        "execute",
-        "install",
-        "launch",
-        "materialize",
-        "rebuild",
-        "repair",
-        "restore",
-        "retry",
-        "run",
-        "start",
     }
 )
 
@@ -112,15 +98,6 @@ def _compact_health_items(
         if len(compact) >= limit:
             break
     return compact
-
-
-def _runtime_recovery_action(action_kind: Any) -> bool:
-    tokens = {
-        token
-        for token in str(action_kind or "").strip().lower().replace("-", "_").split("_")
-        if token
-    }
-    return bool(tokens & RUNTIME_RECOVERY_ACTION_TOKENS)
 
 
 def _source_todo_items(
@@ -187,7 +164,9 @@ def build_runtime_capability_user_gate_repair_hint(
             continue
         if normalize_todo_decision_scope(gate.get("decision_scope")):
             continue
-        if not _runtime_recovery_action(gate.get("action_kind")):
+        # The existing endpoint recovery action identifies a known repair path.
+        # Other user gates stay owner-gated even when their target has available tools.
+        if normalize_todo_action_kind(gate.get("action_kind")) != "restore_local_runtime_endpoint":
             continue
         target_todo_id = normalize_todo_id(gate.get("unblocks_todo_id"))
         target = agent_items_by_id.get(cast(str, target_todo_id))
@@ -223,7 +202,7 @@ def build_runtime_capability_user_gate_repair_hint(
             "allowed": True,
             "notify": "DONT_NOTIFY",
             "reason": (
-                "an execution-shaped user_gate without decision scope links to "
+                "a known runtime recovery user_gate without decision scope links to "
                 "this agent's capability-runnable todo"
             ),
             "repair_focus": (

@@ -15,6 +15,19 @@ function ownerLogins(value: unknown): string[] {
     return login.toLowerCase();
   }))];
 }
+function repositories(value: unknown): string[] {
+  if (!Array.isArray(value)) return fail("repositories must be an array of owner/repo GitHub slugs");
+  return [...new Set(value.map(slug => {
+    if (typeof slug !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,38})\/[A-Za-z0-9._-]+$/i.test(slug)) {
+      return fail("repositories requires strict owner/repo GitHub slugs without URLs, paths, or whitespace");
+    }
+    const repoPart = slug.split("/", 2)[1];
+    if (repoPart === "." || repoPart === "..") {
+      return fail("repositories requires strict owner/repo GitHub slugs without URLs, paths, or whitespace");
+    }
+    return slug.toLowerCase();
+  }))];
+}
 export function prReviewOrder(value: unknown): PrReviewOrder {
   if (value === "forward" || value === "reverse") return value;
   return fail("review_order must be forward or reverse");
@@ -22,10 +35,11 @@ export function prReviewOrder(value: unknown): PrReviewOrder {
 /** v0 persisted preferences remain readable; new writes use only review_order. */
 export function normalizePrReviewConfiguration(value: unknown, allowAgents: boolean): JsonObject {
   const raw = requireJsonObject(value, "PR review configuration");
-  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", ...(allowAgents ? ["agent_orders"] : [])]);
+  const allowed = new Set(["wait_for_ci", "review_order", "review_priority", "owner_logins", "repositories", ...(allowAgents ? ["agent_orders"] : [])]);
   for (const key of Object.keys(raw)) if (!allowed.has(key)) fail(`unsupported pull_request_review field: ${key}`);
   const result: JsonObject = {};
   if (Object.hasOwn(raw, "owner_logins")) result.owner_logins = ownerLogins(raw.owner_logins);
+  if (Object.hasOwn(raw, "repositories")) result.repositories = repositories(raw.repositories);
   if (Object.hasOwn(raw, "wait_for_ci")) {
     if (typeof raw.wait_for_ci !== "boolean") throw new EffectRuntimeRequestError("wait_for_ci must be a boolean", "pr_review_configuration_type");
     result.wait_for_ci = raw.wait_for_ci;
@@ -90,6 +104,9 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
   if (Object.hasOwn(goal ?? {}, "owner_logins") || Object.hasOwn(machine, "owner_logins")) {
     config.owner_logins = goal?.owner_logins ?? machine.owner_logins;
   }
+  if (Object.hasOwn(goal ?? {}, "repositories") || Object.hasOwn(machine, "repositories")) {
+    config.repositories = goal?.repositories ?? machine.repositories;
+  }
   const orders = requireJsonObject(config.agent_orders ?? {}, "agent_orders");
   if (!Array.isArray(request.registered_agents) || request.registered_agents.some(id => typeof id !== "string")) return fail("complete registered_agents required");
   const registered = new Set(request.registered_agents as string[]);
@@ -103,7 +120,9 @@ export function prReviewConfiguration(request: JsonObject): JsonObject {
     agent_id: agent ?? null};
 }
 
-/** Reverse the complete forward actionable queue, never its eligibility or depth. */
+/** Reverse the complete forward actionable queue, never its eligibility or depth.
+ * When multiple repositories are configured, declared repository order defines
+ * strict priority tiers and direction applies independently within each tier. */
 export function orderPrReviewQueue(request: JsonObject): JsonObject {
   const order = prReviewOrder(request.review_order);
   if (!Array.isArray(request.items)) return fail("PR review items must be a complete array");
@@ -111,9 +130,30 @@ export function orderPrReviewQueue(request: JsonObject): JsonObject {
   for (const [index, item] of items.entries()) {
     if (item.index !== index) fail("PR review indices must cover the complete queue in order");
     if (item.review_action_kind !== null && typeof item.review_action_kind !== "string") fail("PR review action kind must be a string or null");
+    if (item.repository !== undefined && item.repository !== null && typeof item.repository !== "string") fail("PR review item repository must be a string or null");
   }
-  if (order === "forward") return {indices: items.map(item => item.index)};
-  const actionable = items.filter(item => Boolean(item.review_action_kind)).reverse();
-  const inactive = items.filter(item => !item.review_action_kind);
-  return {indices: [...actionable, ...inactive].map(item => item.index)};
+  const configuredRepositories = request.repositories == null ? [] : repositories(request.repositories);
+  if (configuredRepositories.length <= 1) {
+    if (order === "forward") return {indices: items.map(item => item.index)};
+    const actionable = items.filter(item => Boolean(item.review_action_kind)).reverse();
+    const inactive = items.filter(item => !item.review_action_kind);
+    return {indices: [...actionable, ...inactive].map(item => item.index)};
+  }
+  const tierByRepo = new Map(configuredRepositories.map((slug, tier) => [slug, tier]));
+  const fallbackTier = configuredRepositories.length;
+  const tiers: JsonObject[][] = Array.from({length: fallbackTier + 1}, () => []);
+  for (const item of items) {
+    const repo = typeof item.repository === "string" ? item.repository.trim().toLowerCase() : "";
+    const tier = tierByRepo.get(repo) ?? fallbackTier;
+    tiers[tier]!.push(item);
+  }
+  const orderedActionable: JsonObject[] = [];
+  const orderedInactive: JsonObject[] = [];
+  for (const tierItems of tiers) {
+    const actionable = tierItems.filter(item => Boolean(item.review_action_kind));
+    if (order === "reverse") actionable.reverse();
+    orderedActionable.push(...actionable);
+    orderedInactive.push(...tierItems.filter(item => !item.review_action_kind));
+  }
+  return {indices: [...orderedActionable, ...orderedInactive].map(item => item.index)};
 }

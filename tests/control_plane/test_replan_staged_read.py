@@ -92,6 +92,7 @@ def test_staged_packet_budget_and_lossless_authority():
     control = writer["stride_control"]
     assert control["previous_decision_ref"] == source["replan_action_packet"]["stride_control"]["previous_decision_ref"]
     assert "decision_followthrough" not in control and "decision_value_review" not in control
+    assert "explore_basis" not in control
     assert control["minimal_example"] == source["replan_action_packet"]["stride_control"]["minimal_example"]
     assert control["basis_options"] == ["supported_progress", "unexplained_gap", "uncertain_evidence", "useful_new_route", "decision_failure"]
     assert {"basis", "action", "axes", "next_probe"} <= set(control["required_fields"])
@@ -549,6 +550,20 @@ def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, m
             *writer_args[:-2], "--capture-sha256", capture_sha256, *writer_args[-2:],
         ]
         expected_review = copy.deepcopy({key: value for key, value in review.items() if key != "next"})
+        captured_basis = original_source["autonomous_replan_obligation"]["replan_context"]["explore_basis"]
+        bound_writer = read("writeback", bind_capture=True)
+        explore_basis = bound_writer["stride_control"]["explore_basis"]
+        assert explore_basis == {
+            "availability": captured_basis["availability"],
+            "revision": captured_basis["revision"],
+            "read_action": bound_review["capabilities"]["explore"]["read_action"],
+        }
+        explore_args = shlex.split(explore_basis["read_action"])
+        assert explore_args[explore_args.index("--capture-sha256") + 1] == capture_sha256
+        assert explore_args[explore_args.index("--replan-stage") + 1] == "explore"
+        detail = subprocess.run(explore_args, cwd=fixture["project"], capture_output=True,
+            text=True, check=True, timeout=60)
+        assert json.loads(detail.stdout)["explore_basis"] == captured_basis
         explore_read = expected_review.get("capabilities", {}).get("explore", {}).pop("read_action", None)
         if explore_read is not None:
             explore_args = shlex.split(explore_read)
@@ -558,7 +573,9 @@ def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, m
         assert bound_review == expected_review
         # A valid next operation still reaches the existing writer and semantic gate.
         vision_path = tmp_path / "staged-vision.json"
-        vision_path.write_text(json.dumps({
+        stride = copy.deepcopy(bound_writer["stride_control"]["minimal_example"])
+        stride.pop("explore_review")
+        vision = {
             "schema_version": "goal_vision_replan_contract_v0",
             "state": "vision_patch_proposed",
             "vision_patch": {"acceptance_summary": "Retain the current validation acceptance and verify the next probe."},
@@ -569,10 +586,21 @@ def test_real_guard_capture_read_and_writeback_without_another_guard(tmp_path, m
                 "retained": ["Original validation acceptance criteria"],
                 "evidence_refs": ["evidence-current"],
             },
-            "stride_decision": writer["stride_control"]["minimal_example"],
-        }))
+            "stride_decision": stride,
+        }
         refresh = [arg for idx, arg in enumerate(fixture["refresh"])
             if arg != "--vision-unchanged-reason" and (idx == 0 or fixture["refresh"][idx - 1] != "--vision-unchanged-reason")]
+        vision_path.write_text(json.dumps(vision))
+        refused = call_progress_cli(fixture, *refresh, "--agent-vision-json", str(vision_path), expected_code=1)
+        assert refused["appended"] is False
+        assert "Explore review requires the delivered evidence revision" in refused["error"]
+        stride["explore_review"] = {
+            "revision": explore_basis["revision"],
+            "disposition": "no_applicable_evidence",
+            "considered_refs": [],
+            "reason": "No scoped comparison applies to this validation probe.",
+        }
+        vision_path.write_text(json.dumps(vision))
         result = call_progress_cli(fixture, *refresh, "--agent-vision-json", str(vision_path))
         assert result["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
     finally:
@@ -607,6 +635,129 @@ def test_complete_review_indexes_current_requirements_without_changing_historica
         detail = _turn_envelope_result("replan_view", **params, stage="acceptance", outcome_ref=row["outcome_ref"])
         assert detail["outcome"] == original
 
+
+def test_complete_review_shares_only_identical_acceptance_gap_hints(tmp_path):
+    from replan_packet_fixture import populated_replan_source
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    source = populated_replan_source(tmp_path, acceptance=True)
+    outcomes = source["autonomous_replan_obligation"]["replan_context"]["core_goal"][
+        "acceptance_contract"]["outcome_requirements"]
+    hint = "Verify the exact remaining criterion and preserve each approved outcome condition. " * 6
+    gaps = [{
+        "kind": "goal_outcome_uncovered", "outcome_id": f"outcome-{i}",
+        "requirement_ids": [f"criterion-{i}"], "acceptance_summary": f"Acceptance check {i}",
+        "resolution_hint": hint,
+    } for i in range(9)]
+    outcomes["acceptance_gaps"] = gaps
+    original = copy.deepcopy(source)
+
+    _, legacy, _ = _views(source)
+    assert legacy["core_goal"]["outcome_requirements_index"]["acceptance_gaps"] == gaps
+
+    complete = compose_turn_decision(source)
+    _, review, params = _views(complete)
+    index = review["core_goal"]["outcome_requirements_index"]
+    assert index["shared_resolution_hint"] == hint
+    assert [dict(row, resolution_hint=index["shared_resolution_hint"]) for row in index["acceptance_gaps"]] == gaps
+    assert all("resolution_hint" not in row for row in index["acceptance_gaps"])
+    assert index["outcome_refs"] == legacy["core_goal"]["outcome_requirements_index"]["outcome_refs"]
+    assert json_bytes(legacy["core_goal"]) - json_bytes(review["core_goal"]) > 3 * 1024
+    for ref, expected in zip(index["outcome_refs"], outcomes["outcomes"], strict=True):
+        assert _turn_envelope_result("replan_view", **params, stage="acceptance", outcome_ref=ref)["outcome"] == expected
+    assert source == original
+
+    for alternative in ("Keep this requirement waiting for its current dependency.", None):
+        if alternative is None:
+            gaps[-1].pop("resolution_hint")
+        else:
+            gaps[-1]["resolution_hint"] = alternative
+        _, mixed, _ = _views(compose_turn_decision(source))
+        mixed_index = mixed["core_goal"]["outcome_requirements_index"]
+        assert "shared_resolution_hint" not in mixed_index
+        assert mixed_index["acceptance_gaps"] == gaps
+def test_bound_periodic_review_defers_only_independent_outcome_detail(tmp_path):
+    from replan_packet_fixture import AGENT_ID, GOAL_ID, populated_replan_source
+    from loopx.control_plane.quota.turn_envelope import compose_turn_decision
+
+    source = populated_replan_source(tmp_path, acceptance=True)
+    obligation = source["autonomous_replan_obligation"]
+    obligation["triggers"] = [{"kind": "periodic_review_due"}]
+    contract = obligation["replan_context"]["core_goal"]["acceptance_contract"]
+    selected = source["planning_horizon"]["work_items"][0]
+    todo_id = selected["todo_id"]
+    source["selected_todo"] = selected
+    source["agent_id"] = AGENT_ID
+    cli = source["interaction_contract"]["cli_channel"]
+    cli["selection_required"] = False
+    source["heartbeat_receipt"] = {"settlement_identity": {"todo_id": todo_id}}
+    work = source["interaction_contract"]["agent_channel"].setdefault("work_context", {})
+    navigation = {
+        "schema_version": "outcome_context_navigation_v1",
+        "goal_id": GOAL_ID, "agent_id": AGENT_ID, "todo_id": todo_id,
+        "outcome_revision": contract["outcome_requirements"]["revision"],
+        "provider_revision": "provider:fixture:1", "coverage_complete": True,
+        "suggested_outcome_ids": ["outcome-0", "outcome-2"], "limitations": [],
+    }
+    work["sources"] = [{
+        "source": "goal_acceptance",
+        "content": {
+            "status": "loaded", "provider_revision": "provider:fixture:1",
+            "decision_read_from_provider": True, "legacy_fallback_used": False,
+            "outcome_context": navigation, "goal_acceptance_contract": copy.deepcopy(contract),
+        },
+    }]
+    _, scoped, params = _views(compose_turn_decision(source))
+    original_rows = contract["outcome_requirements"]["outcomes"]
+    scoped_rows = scoped["acceptance_index"]["outcomes"]
+    assert len(scoped_rows) == len(original_rows)
+    for row, original in zip(scoped_rows, original_rows, strict=True):
+        detail = _turn_envelope_result("replan_view", **params, stage="acceptance", outcome_ref=row["outcome_ref"])
+        assert detail["outcome"] == original
+        if row["id"] in navigation["suggested_outcome_ids"]:
+            assert row["work"] == original["work"]
+            assert [r["id"] for r in original["requirements"]] == row["requirement_states"][0]["requirement_ids"]
+        else:
+            assert "work" not in row and "requirement_states" not in row
+            assert row["requirement_state_counts"] == [{
+                "count": len(original["requirements"]), "status": "unverified", "planning_satisfied": False,
+                "agent_review": {"conclusion": "unmet", "basis_current": True, "independently_verified": False},
+            }]
+
+    navigation["coverage_complete"] = False
+    _, broad, _ = _views(compose_turn_decision(source))
+    assert scoped["core_goal"] == broad["core_goal"]
+    assert scoped["next"] != {"selection_required": True}
+    assert [r["outcome_ref"] for r in scoped_rows] == [
+        r["outcome_ref"] for r in broad["acceptance_index"]["outcomes"]]
+    assert all("requirement_states" in r for r in broad["acceptance_index"]["outcomes"])
+    assert json_bytes(scoped) < json_bytes(broad)
+
+    navigation["coverage_complete"] = True
+    navigation["provider_revision"] = "provider:fixture:stale"
+    _, stale, _ = _views(compose_turn_decision(source))
+    assert stale["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in stale["acceptance_index"]
+
+    navigation["provider_revision"] = "provider:fixture:1"
+    obligation["triggers"].append({"kind": "typed_progress_repeat"})
+    _, multiple, _ = _views(compose_turn_decision(source))
+    assert multiple["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in multiple["acceptance_index"]
+
+    obligation["triggers"].pop()
+    cli["selection_required"] = True
+    _, unbound, _ = _views(compose_turn_decision(source))
+    assert unbound["acceptance_index"]["outcomes"] == broad["acceptance_index"]["outcomes"]
+    assert "instruction" not in unbound["acceptance_index"]
+
+    cli["selection_required"] = False
+    alternate = source["planning_horizon"]["core_goal"]["acceptance_contract"]
+    alternate["outcome_requirements"]["outcomes"][1]["revision"] = 3
+    _, ambiguous, _ = _views(compose_turn_decision(source))
+    conflicts = [r for r in ambiguous["acceptance_index"]["outcomes"] if r["id"] == "outcome-1"]
+    assert len(conflicts) == 2
+    assert all("requirement_states" in r for r in ambiguous["acceptance_index"]["outcomes"])
 
 def test_populated_history_and_cumulative_acceptance_have_separate_budgets(tmp_path):
     from replan_packet_fixture import populated_replan_source
@@ -884,6 +1035,12 @@ def test_explore_uses_its_own_incremental_budget_and_real_result_log(tmp_path):
     assert {example["previous_review"][key] for key in ("adoption", "information_gain", "goal_gain")} == {"unknown"}
     assert set(example["explore_review"]) >= {"revision", "disposition", "considered_refs", "reason"}
     assert example["explore_review"]["revision"] == basis["revision"]
+    basis_ref = control["explore_basis"]
+    assert set(basis_ref) == {"availability", "revision", "read_action"}
+    assert basis_ref["availability"] == basis["availability"]
+    assert basis_ref["revision"] == basis["revision"]
+    explore_args = shlex.split(basis_ref["read_action"])
+    assert explore_args[explore_args.index("quota"):] == command[command.index("quota"):]
     assert example["explore_review"]["considered_refs"] == []
     assert json_bytes(writer) <= 16 * 1024
 

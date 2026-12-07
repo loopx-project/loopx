@@ -684,6 +684,19 @@ def test_saved_selection_transport_preserves_identity_and_rebinds_once(tmp_path,
     assert all(argv.count(option) == 1 for option in
         ("--decision-output-root", "--context-delivery", "--codex-context-dir",
          "--max-page-output-bytes"))
+    progressive_only_args = request(
+        None,
+        decision_output_root=explicit if root_source == "explicit" else None,
+        context_delivery="auto",
+        max_page_output_bytes=output_limit,
+    )
+    bind_capture_selection_transport(
+        payload,
+        progressive_only_args,
+        capture_root=fallback,
+        selection_output_limit_allowed=False,
+    )
+    assert "--max-page-output-bytes" not in shlex.split(selection["command_args_template"])
     assert not list(tmp_path.iterdir())
 
 

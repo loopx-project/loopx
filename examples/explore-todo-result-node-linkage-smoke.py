@@ -79,6 +79,7 @@ def write_fixture(root: Path, provider: str) -> tuple[Path, Path]:
                         "id": GOAL_ID,
                         "repo": str(project),
                         "state_file": str(state_file),
+                        "spawn_policy": ORCHESTRATION,
                     }
                 ],
             }
@@ -114,6 +115,8 @@ def check_todo_lifecycle(provider: str) -> None:
             "[P1] Follow explicit Explore evidence.",
             "--task-class",
             "advancement_task",
+            "--target-key",
+            "route-evidence",
             "--explore-result-node-ref",
             "node_live",
             "--explore-result-node-ref",
@@ -136,6 +139,24 @@ def check_todo_lifecycle(provider: str) -> None:
         item = listed["todo"]
         assert item["todo_id"] == todo_id, item
         assert item["explore_result_node_refs"] == ["node_live", "node_dead"], item
+
+        run_loopx(
+            registry, "explore", "node", "--goal-id", GOAL_ID,
+            "--node-id", "node_live", "--title", "核对证据", "--status", "exploring",
+        )
+        plan = run_loopx(registry, "explore", "todo-branch-plan", "--goal-id", GOAL_ID)
+        selected = plan["selected_branches"][0]
+        assert selected["todo_id"] == todo_id, plan
+        assert "explore_frontier_overlap" in selected["reason_codes"], selected
+        assert selected["typed_evidence_audit"]["score_delta"] == 0.0, selected
+        assert not selected["suggested_commands"], selected
+
+        plan = run_loopx(registry, "explore", "worker-branch-plan", "--goal-id", GOAL_ID)
+        branch = plan["selected_worker_branches"][0]
+        assert branch["todo_ids"] == [todo_id], branch
+        assert branch["affinity_key"] == "target:route-evidence", branch
+        assert "explore_frontier_overlap" in branch["todo_bundle"][0]["reason_codes"], branch
+        assert not branch["suggested_commands"], branch
 
         completed = run_loopx(
             registry,

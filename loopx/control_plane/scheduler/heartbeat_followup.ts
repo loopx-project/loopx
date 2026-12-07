@@ -292,9 +292,11 @@ function ackResult(
     before: outputBefore,
     after: alreadyApplied ? outputBefore : null,
     post_ack_contract: {
+      owner: "host",
       next_action: "wait_for_next_scheduler_tick_or_material_state_transition",
       do_not_apply_successor_rrule_from_ack_response: true,
       next_rrule_source: "future_quota_should-run_only",
+      current_turn_instruction: "Follow the original Turn contract for any work or settlement still due.",
     },
     reason: hostMatchAck
       ? `${execute ? "updated" : "dry-run preview"} scheduler state from matching host RRULE: ${facts.goal_id}/${facts.agent_id} observed ${appliedRrule}`
@@ -431,6 +433,7 @@ export function renderSchedulerHeartbeatFollowupMarkdown(
     return lines.join("\n");
   }
   const event = jsonObject(payload.scheduler_ack_event) ?? {};
+  const followup = jsonObject(payload.post_ack_contract);
   const state = jsonObject(event.scheduler_state) ?? {};
   const before = jsonObject(event.before) ?? {};
   const lines = [
@@ -452,6 +455,9 @@ export function renderSchedulerHeartbeatFollowupMarkdown(
     `- should_run: \`${pythonScalar(before.should_run)}\``,
     `- health_check: ${pythonScalar(payload.health_check ?? "scheduler ack state updated; no quota spend")}`,
   ];
+  if (followup?.owner === "host" && typeof followup.current_turn_instruction === "string") {
+    lines.push(`- current_turn: ${followup.current_turn_instruction}`);
+  }
   if (payload.scheduler_state_path) {
     lines.push(`- scheduler_state_path: \`${pythonScalar(payload.scheduler_state_path)}\``);
   }
