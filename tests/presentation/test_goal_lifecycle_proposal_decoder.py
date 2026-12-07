@@ -76,8 +76,56 @@ def test_real_lifecycle_previews_and_readback_decode(tmp_path):
     cache.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="goal-lifecycle-", dir=cache) as directory:
         bundle = Path(directory)
+        # Re-anchor depth-dependent `../../../.../(loopx|examples)/...` imports from
+        # inside the dashboard tree so Vite SSR resolves the enclosing repo root
+        # identically under both `apps/presentation/dashboard` and `deprecated/dashboard`.
+        ssr_config = bundle / "vite.ssr.config.mjs"
+        ssr_config.write_text(
+            "import fs from 'node:fs';\n"
+            "import path from 'node:path';\n"
+            f"const repoRoot = fs.realpathSync({json.dumps(str(ROOT))});\n"
+            f"const dashboardRoot = fs.realpathSync({json.dumps(str(DASHBOARD))});\n"
+            "const REPO_IMPORT_RE = /^(?:\\.\\.\\/)+(loopx|examples)\\/(.+)$/;\n"
+            "function isInside(baseDir, candidate) {\n"
+            "  const rel = path.relative(baseDir, candidate);\n"
+            "  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));\n"
+            "}\n"
+            "export default {\n"
+            "  plugins: [{\n"
+            "    name: 'legacy-dashboard-repo-root-anchor',\n"
+            "    enforce: 'pre',\n"
+            "    resolveId(source, importer) {\n"
+            "      if (!importer) return null;\n"
+            "      const cleanImporter = importer.split('?', 1)[0];\n"
+            "      if (!path.isAbsolute(cleanImporter)) return null;\n"
+            "      let realImporter = cleanImporter;\n"
+            "      try { realImporter = fs.realpathSync(cleanImporter); } catch {}\n"
+            "      if (!isInside(dashboardRoot, realImporter)) return null;\n"
+            "      const match = REPO_IMPORT_RE.exec(source);\n"
+            "      if (!match) return null;\n"
+            "      const target = path.resolve(repoRoot, match[1], match[2]);\n"
+            "      if (!isInside(repoRoot, target)) return null;\n"
+            "      const candidates = [target];\n"
+            "      if (target.endsWith('.js')) {\n"
+            "        const stem = target.slice(0, -3);\n"
+            "        candidates.push(stem + '.ts', stem + '.tsx');\n"
+            "      } else if (target.endsWith('.mjs')) {\n"
+            "        candidates.push(target.slice(0, -4) + '.mts');\n"
+            "      }\n"
+            "      for (const ext of ['.ts', '.tsx', '.mts', '.js', '.mjs', '.json']) {\n"
+            "        candidates.push(target + ext);\n"
+            "      }\n"
+            "      for (const cand of candidates) {\n"
+            "        if (isInside(repoRoot, cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;\n"
+            "      }\n"
+            "      return null;\n"
+            "    },\n"
+            "  }],\n"
+            "};\n",
+            encoding="utf-8",
+        )
         subprocess.run([
-            "node", str(vite), "build", "--ssr",
+            "node", str(vite), "build", "--config", str(ssr_config), "--ssr",
             "smoke/goal-lifecycle-proposal-smoke.ts", "--outDir", str(bundle), "--emptyOutDir",
         ], cwd=DASHBOARD, check=True, capture_output=True, text=True, timeout=60)
         (bundle / "package.json").write_text('{"type":"module"}')

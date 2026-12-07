@@ -56,7 +56,15 @@ def main():
     parser.add_argument("--workspace-directory", action="store_true",
         help="Serve the production directory for scoped Goal navigation tests.")
     args = parser.parse_args()
-    fixtures = Path(__file__).resolve().parents[2] / "apps/presentation/dashboard/src/data/fixtures"
+    repo_root = Path(__file__).resolve().parents[2]
+    fixtures = next(
+        (
+            repo_root / rel / "src/data/fixtures"
+            for rel in ("apps/presentation/dashboard", "deprecated/dashboard")
+            if (repo_root / rel / "src/data/fixtures").is_dir()
+        ),
+        repo_root / "apps/presentation/dashboard/src/data/fixtures",
+    )
     sources = args.fixture or [fixtures / "edgebench-grid-context-on-20261103-history.json"]
     captures = []
     original = {}
