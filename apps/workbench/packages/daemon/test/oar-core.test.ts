@@ -869,6 +869,10 @@ test('OarHostClient enforces pre-send MAX_REQUEST_BYTES, tears down on fatal req
 
   let triggerFatal = false;
   const mock = await createMockOarHost(dir, (req, reply, socket) => {
+    if (req.method === 'oar.boundary') {
+      reply({ ok: true, request_id: req.request_id, result: { requestBytes: Buffer.byteLength(JSON.stringify(req)) } });
+      return;
+    }
     if (req.method === 'oar.trigger_fatal') {
       triggerFatal = true;
       socket.write(JSON.stringify({ ok: false, request_id: null, error: { code: 'request_too_large', message: 'frame too large' } }) + '\n');
@@ -890,6 +894,15 @@ test('OarHostClient enforces pre-send MAX_REQUEST_BYTES, tears down on fatal req
   const sharedToken = baseline.connectionToken;
   await assert.rejects(
     client.request('oar.huge', { blob: 'x'.repeat(8 * 1024 * 1024 + 256) }),
+    err => err instanceof OarHostError && err.code === 'request_too_large',
+  );
+  const empty = await client.request('oar.boundary', { blob: '' });
+  const limit = 8 * 1024 * 1024;
+  const fill = limit - Number(empty.result.requestBytes);
+  const exact = await client.request('oar.boundary', { blob: 'x'.repeat(fill) });
+  assert.equal(exact.result.requestBytes, limit);
+  await assert.rejects(
+    client.request('oar.boundary', { blob: 'x'.repeat(fill + 1) }),
     err => err instanceof OarHostError && err.code === 'request_too_large',
   );
   const afterOversized = await client.request('oar.ping_after');

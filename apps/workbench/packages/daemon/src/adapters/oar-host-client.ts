@@ -902,14 +902,14 @@ export class OarHostClient {
     }
 
     const requestId = randomUUID();
-    const wire = JSON.stringify({
+    const frame = JSON.stringify({
       request_id: requestId,
       token: endpoint.token,
       method,
       params,
       keep_alive: options.keepAlive ?? method !== 'oar.shutdown',
-    }) + '\n';
-    if (Buffer.byteLength(wire, 'utf8') > MAX_REQUEST_BYTES) {
+    });
+    if (Buffer.byteLength(frame, 'utf8') > MAX_REQUEST_BYTES) {
       throw new OarHostError('request_too_large', `OAR request exceeded ${MAX_REQUEST_BYTES}-byte frame limit`);
     }
 
@@ -940,7 +940,7 @@ export class OarHostClient {
         if (socket.destroyed || !socket.writable) {
           throw new OarHostError('transport_lost', 'OAR Session Host socket is not writable');
         }
-        socket.write(wire);
+        socket.write(frame + '\n');
       } catch (error) {
         this.pending.delete(requestId);
         clearTimeout(entry.timer);
