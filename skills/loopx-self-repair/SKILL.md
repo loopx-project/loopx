@@ -28,7 +28,27 @@ not only an apology or a one-off explanation.
    fallback. Do not load the complete catalog, paginate it into context, or
    reread unchanged references already available in this task. If no pattern
    fits, diagnose from current facts and add one after the fix.
-4. **Assign the responsible layer.** Separate:
+4. **Assign the responsible layer (Control Plane Before Agent Prose).**
+   When the current repository or Goal mounts a `DomainVerifyTreePack` (public
+   VerifyTree pack plus optional mounted external L2/L3 packs), **NEVER stop at
+   blaming only an agent behavior mistake** before auditing the owning
+   control-plane invariant (`SYS-*` / `ownerContract`). Query the single TS
+   frontier owner (`verify_tree.frontier.project` with `trigger="self_repair"`
+   or `"workspace_guard_stall"`) to inspect:
+   - which `system_invariant` / `journey` node failed to fail-closed or prevent
+     the stall, ranked under Meta-Invariant `M1` (Behavior-Before-Efficiency);
+   - whether any mounted external pack carries `empty_pack_gap=true` or
+     unpinned adversarial coverage;
+   - the lane's `M3` write-boundary mode: ordinary delivery/solver lanes run as
+     `adjudicated_consumer` (`can_mutate_adjudicating_packs=false`; never read
+     or edit held-out L3 test sources — verify only via opaque public-safe
+     `held_out_verify_tree_attestation_v0`), whereas an explicitly authorized
+     `pack_maintainer` lane may evolve both public L0/L1 leaves and mounted
+     private L2/L3 packs while keeping public PRs free of private suite paths
+     or fixture snippets.
+   Separate:
+   - control-plane / VerifyTree invariant gap (fix the single TS owner AND pin
+     the counterexample leaf);
    - agent behavior mistake;
    - state projection or quota payload bug;
    - active-state authoring gap;

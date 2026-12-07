@@ -21,6 +21,7 @@ import {
   OarHostError,
   buildOarHostLaunchArgs,
   computeOarHostFingerprint,
+  readOarHostLocator,
   resolveOarHostLocatorPath,
 } from '../src/adapters/oar-host-client.js';
 import { type AgentSession, type TurnHooks, sessionEnvironment } from '../src/adapters/types.js';
@@ -33,6 +34,25 @@ const skip = !isSupportedOarNodeVersion(process.versions.node)
   : !existsSync(hostEntry) || !existsSync(join(root, 'node_modules/@botiverse/oar/package.json'))
     ? 'Full LoopX Core installation required'
     : false;
+
+test('Workbench accepts only complete loopback host locators shared with Core', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'oar-locator-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const infoPath = join(dir, 'host.json');
+  const base = {
+    schema_version: OAR_HOST_INFO_SCHEMA, fingerprint: 'fixture',
+    host: '127.0.0.1', port: 1234, token: 'fixture', pid: 42,
+  };
+  const read = (fields: Record<string, unknown>) => {
+    writeFileSync(infoPath, JSON.stringify({ ...base, ...fields }), { mode: 0o600 });
+    return readOarHostLocator(infoPath, base.fingerprint);
+  };
+  for (const host of ['127.0.0.1', '::1', 'localhost']) assert.equal(read({ host })?.host, host);
+  for (const invalid of [
+    { host: 'example.invalid' }, { host: '0.0.0.0' },
+    { token: '  ' }, { pid: 0 }, { pid: -1 }, { pid: true },
+  ]) assert.equal(read(invalid), null);
+});
 
 test('computeOarHostFingerprint matches Python OarSessionClient._source_fingerprint byte-for-byte', { skip }, () => {
   const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();

@@ -236,11 +236,11 @@ export function projectHeartbeatReceiptSelection(value: unknown): JsonObject {
 }
 
 /**
- * The first bound receipt for one Turn, used only as the admission clock.
+ * The first bound receipt for one Turn, used for immutable admission facts.
  *
  * `selectEffectiveHeartbeatReceipt` still returns the latest bound receipt so
  * review and work content stay current. A later same-Turn upgrade must not
- * move the historical-ACK admission time or log position. Callers pass the
+ * move the historical-ACK admission time, log position, or Inbox directory. Callers pass the
  * GoalRef-filtered receipt list; this reduction does not widen that scope.
  * Conflicting bindings fail closed, the same way the effective reduction does.
  */

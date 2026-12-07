@@ -312,6 +312,28 @@ def _operator_gate():
     }
 
 
+def test_notifications_only_uses_existing_group_and_deduplicates_real_gate(tmp_path: Path) -> None:
+    binding_path = tmp_path / ".loopx" / "goal-channel.json"
+    calls: list[list[str]] = []
+    runner = _fake_runner(calls)
+    args = dict(registry=_registry(tmp_path), registry_path=tmp_path / ".loopx" / "registry.json",
+                goal_id=GOAL_ID, binding_path=binding_path, provider_target=_provider_target(), runner=runner)
+    setup = dict(**args, target_name="loopx-dev", notifications_only=True)
+    assert setup_lark_goal_channel(**setup)["ok"] and not binding_path.exists()
+    assert setup_lark_goal_channel(**setup, execute=True)["readback_verified"]
+    assert doctor_lark_goal_channel(**args)["ok"]
+    raw = read_goal_channel_binding(binding_path)["bindings"][GOAL_ID]
+    assert raw["notifications_only"] and "kanban" not in raw
+    assert not any("base" in cmd or "+messages-send" in cmd or "pin" in cmd for cmd in calls)
+    gate = dict(args)
+    gate.pop("registry_path")
+    assert not notify_lark_goal_channel_gate(**gate, quota_packet={}, execute=True)["ok"]
+    notified = notify_lark_goal_channel_gate(**gate, quota_packet=_operator_gate(), execute=True)
+    assert notified["ok"] and notified["readback_verified"]
+    duplicate = notify_lark_goal_channel_gate(**gate, quota_packet=_operator_gate(), execute=True)
+    assert duplicate["ok"] and not duplicate["external_write_performed"]
+
+
 def test_target_setup_keeps_shared_provider_values_out_of_goal_binding(
     tmp_path: Path,
 ) -> None:

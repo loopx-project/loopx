@@ -11,7 +11,11 @@ from ..authority import validate_public_safe_text
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityRejection
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.goals.acceptance import GoalAcceptanceRejected
-from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
+from ..control_plane.quota.execution_preparation import (
+    RefreshTaskLeaseUnavailable,
+    matching_active_task_lease_preparation,
+    prepared_lease_receipt_fields,
+)
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.todos.completion_validation_accountability import AccountableCompletionPending
 from ..control_plane.todos.list_readback import list_goal_todos
@@ -36,6 +40,20 @@ from ..control_plane.work_items.progress_result import normalize_progress_identi
 from ..control_plane.work_items.replan_settlement import project_todo_lifecycle_settlement_reentry
 from ..control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
 from ..presentation.public_safety import redact_public_text
+
+
+def resolve_codex_completion_lease(
+    runtime_root: Path, identity: SettlementIdentity, proof: Mapping[str, Any], lease_epoch: int,
+) -> dict[str, Any]:
+    """Use the exact current version of the admitted generation for Todo completion."""
+    assert identity.todo_id is not None
+    current = matching_active_task_lease_preparation(
+        runtime_root=runtime_root, goal_id=identity.goal_id, todo_id=identity.todo_id,
+        agent_id=identity.agent_id, prepared_lease=prepared_lease_receipt_fields(proof, lease_epoch=lease_epoch),
+    )
+    if current is None:
+        raise RefreshTaskLeaseUnavailable("The original task lease could not be verified for Todo completion.")
+    return dict(current["lease_proof"])
 
 
 def write_turn_validated_completion(

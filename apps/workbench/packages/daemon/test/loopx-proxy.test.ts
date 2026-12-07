@@ -202,3 +202,59 @@ test('proxy blocks goal.create previews whose workspace_path or workspace_subpat
   assert.equal(okRes.status, 201);
   assert.equal(upstreamHits, 1);
 });
+
+test('proxyToCore forwards configuration-backup JSON and state-recovery binary octet-stream with exact Content-Length', async (t) => {
+  const seen: Array<{ path: string; contentType: string | undefined; contentLength: string | undefined; transferEncoding: string | undefined; bytes: Buffer }> = [];
+  const core = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const bytes = Buffer.concat(chunks);
+      seen.push({
+        path: req.url ?? '',
+        contentType: req.headers['content-type'],
+        contentLength: req.headers['content-length'],
+        transferEncoding: req.headers['transfer-encoding'],
+        bytes,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, received_bytes: bytes.length }));
+    });
+  });
+  await new Promise<void>((r) => core.listen(0, '127.0.0.1', r));
+  t.after(() => core.close());
+  const coreTarget = new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`);
+
+  const front = createServer((req, res) => {
+    const mapped = corePath(req.url ?? '');
+    if (!mapped) { res.writeHead(404); res.end(); return; }
+    void proxyToCore(req, res, mapped, '', coreTarget);
+  });
+  await new Promise<void>((r) => front.listen(0, '127.0.0.1', r));
+  t.after(() => front.close());
+  const frontBase = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
+
+  const exportRes = await fetch(`${frontBase}/api/loopx/api/chat/configuration-backup/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_ids: ['demo-goal'] }),
+  });
+  assert.equal(exportRes.status, 200);
+
+  const binaryPayload = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  const uploadRes = await fetch(`${frontBase}/api/loopx/api/chat/state-recovery/archive`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: binaryPayload,
+  });
+  assert.equal(uploadRes.status, 200);
+  assert.equal((await uploadRes.json()).received_bytes, binaryPayload.length);
+
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.path, '/api/chat/configuration-backup/export');
+  assert.equal(seen[1]!.path, '/api/chat/state-recovery/archive');
+  assert.equal(seen[1]!.contentType, 'application/octet-stream');
+  assert.equal(seen[1]!.contentLength, String(binaryPayload.length));
+  assert.equal(seen[1]!.transferEncoding, undefined);
+  assert.deepEqual(seen[1]!.bytes, binaryPayload);
+});

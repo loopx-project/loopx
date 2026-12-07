@@ -11,6 +11,7 @@ import { GoalFiles } from './GoalFiles';
 import { GoalAcceptance } from './GoalAcceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
+import { GoalGovernance } from './GoalGovernance';
 import { IconChevron } from './icons';
 
 /** Heavy readers mount only after their section is opened, and stop reading when it closes. */
@@ -129,6 +130,9 @@ export function GoalDetails({ token, goalId, goal, threads, refreshKey = 0, onBr
         }}
         onChanged={handleMutated}
       />
+    </GoalDetailSection>
+    <GoalDetailSection label={t('loopx.tabGovernance')} initiallyOpen={section === 'governance'}>
+      <GoalGovernance token={token} goalId={goalId} readOnly={!bound} onChanged={handleMutated} />
     </GoalDetailSection>
   </div>;
 }

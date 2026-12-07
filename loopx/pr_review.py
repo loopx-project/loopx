@@ -902,36 +902,21 @@ def _review_conclusion(
     ), None)
     if head_committed_at is not None:
         history["head_committed_at"] = head_committed_at
-    model_reports: list[tuple[str, str] | None] = []
     if include_model_coverage:
         from .capabilities.pr_review_queue.model_coverage import published_review_model
 
-        model_reports = [published_review_model(review.get("body")) for review in reviews]
         history["include_independent_coverage"] = True
-        for row, report in zip(review_rows, model_reports, strict=True):
-            row["review_model_family"] = report[0] if report else None
+        history["reviewer_model_family"] = reviewer_model_family
+        for row, review in zip(review_rows, reviews, strict=True):
+            report = published_review_model(review.get("body"))
+            if report is not None:
+                row["review_model_family"], row["review_model_declaration_source"] = report
     selection = select_review_history(history)
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = evaluations[index][0]
-    coverage_ids = selection.get("independent_coverage_review_ids")
-    activity_ids = selection.get("independent_review_activity_ids")
-    if (
-        reviewer_model_family
-        and isinstance(coverage_ids, list)
-        and isinstance(activity_ids, list)
-        and (conclusion["valid"] or independent)
-    ):
-        from .capabilities.pr_review_queue.model_coverage import needs_cross_model_review
-
-        if needs_cross_model_review(
-            family=reviewer_model_family,
-            history=history,
-            independent_coverage_ids=coverage_ids,
-            independent_activity_ids=activity_ids,
-            model_reports=model_reports,
-        ):
-            conclusion["cross_model_review_needed"] = True
+    if selection.get("cross_model_review_needed") is True:
+        conclusion["cross_model_review_needed"] = True
     return conclusion | ({"independent_review": independent} if independent else {})
 
 

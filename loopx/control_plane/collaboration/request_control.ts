@@ -7,7 +7,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
-import {CONVERSATION_ENTRY_SCHEMA, normalizeOriginalConversationRecipient, normalizeCollaborationBrief, planCollaborationRequestPublication, receiverDecision, sameRequest, type ReceiverDecision} from "./semantic_request.ts";
+import {CONVERSATION_ENTRY_SCHEMA, normalizeOriginalConversationRecipient, normalizeCollaborationBrief, planCollaborationRequestPublication, receiverDecision, sameRequest, legacyReceiverReadAt, type ReceiverDecision} from "./semantic_request.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {REQUEST_CONTROL_SCHEMA, REQUEST_AMENDMENT_RESULT_SCHEMA, REQUEST_AMENDMENT_OUTCOMES,
   type RequestAmendmentOutcome} from "./request_control_contract.ts";
@@ -263,8 +263,8 @@ export function requestControlView(entry: JsonObject, legacyAssessment: unknown 
   if (readAt === null && current.revision === 1) {
     if (legacyRead !== null) {
       const value = typeof legacyRead === "object" && !Array.isArray(legacyRead) ? legacyRead as JsonObject : null;
-      if (sameRequest(value, entry, false) && value.kind === "receiver_cli_read" && typeof value.read_at === "string") readAt = value.read_at;
-      else readUnavailable = true;
+      readAt = legacyReceiverReadAt(value, entry);
+      readUnavailable = readAt === null;
     }
     readUnavailable ||= legacyReadUnavailable;
   }
