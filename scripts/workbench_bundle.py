@@ -111,6 +111,33 @@ def copy_regular(src: str, dst: str) -> str:
     return shutil.copy2(src, dst)
 
 
+def clone_workbench_modules(src: Path, dst: Path) -> bool:
+    if src.stat().st_dev != dst.parent.stat().st_dev:
+        return False
+    workers = 4
+    entries = sorted(src.iterdir())
+    if len(entries) < workers:
+        return False
+    dst.mkdir()
+
+    def clone_group(group: list[Path]) -> bool:
+        command = ["cp", "-cRP", *map(str, group), str(dst)]
+        return subprocess.run(command, capture_output=True).returncode == 0
+
+    # Each worker owns different entries. Join them before removing a failed copy.
+    groups = [entries[index::workers] for index in range(workers)]
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            copied = all(pool.map(clone_group, groups))
+        if copied:
+            shutil.copystat(src, dst, follow_symlinks=False)
+            return True
+    except OSError:
+        pass
+    shutil.rmtree(dst)
+    return False
+
+
 def reuse(app: Path, previous: Path, inputs: dict) -> bool:
     copied = []
     created_parents = []
@@ -132,6 +159,8 @@ def reuse(app: Path, previous: Path, inputs: dict) -> bool:
             copied.append(dst)
             if platform.system() == "Darwin":
                 # Recursive physical copy preserves links; APFS clones are independent.
+                if src == previous / "node_modules" and clone_workbench_modules(src, dst):
+                    continue
                 if subprocess.run(["cp", "-cRP", str(src), str(dst)], capture_output=True).returncode == 0:
                     continue
                 if dst.exists():

@@ -26,6 +26,48 @@ def test_output_digest_preserves_serial_order_across_batches(tmp_path, monkeypat
     assert workbench_bundle.output_digest(app) == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symbolic links")
+@pytest.mark.parametrize("failure", [None, "exit", "oserror"])
+def test_parallel_module_copy_completes_or_removes_partial_staging(tmp_path, monkeypatch, failure):
+    src = tmp_path / "previous" / "node_modules"
+    dst = tmp_path / "staged" / "node_modules"
+    src.mkdir(parents=True)
+    dst.parent.mkdir()
+    for index in range(5):
+        package = src / f"package-{index}"
+        package.mkdir()
+        (package / "index.js").write_text(f"package {index}\n")
+    (src / "linked-package").symlink_to("package-0", target_is_directory=True)
+
+    def clone(command, *, capture_output):
+        assert command[:2] == ["cp", "-cRP"] and capture_output
+        destination = Path(command[-1])
+        assert destination == dst
+        group = [Path(entry) for entry in command[2:-1]]
+        for path in group:
+            target = destination / path.name
+            if path.is_symlink():
+                target.symlink_to(path.readlink(), target_is_directory=True)
+            else:
+                shutil.copytree(path, target)
+        if src / "package-0" in group:
+            if failure == "oserror":
+                raise OSError("clone failed after writing")
+            if failure == "exit":
+                return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(workbench_bundle.subprocess, "run", clone)
+    copied = workbench_bundle.clone_workbench_modules(src, dst)
+    if failure:
+        assert not copied and not dst.exists()
+    else:
+        assert copied
+        assert workbench_bundle.digest(dst, [dst]) == workbench_bundle.digest(src, [src])
+        (dst / "linked-package/index.js").write_text("independent output")
+    assert (src / "package-0/index.js").read_text() == "package 0\n"
+
+
 @pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
 def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output(tmp_path):
     source = tmp_path / "source"
@@ -39,6 +81,9 @@ def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output
     web.mkdir()
     (web / "package.json").write_text('{"name":"fixture-web","version":"1.0.0"}')
     (daemon / "package.json").write_text('{"name":"fixture-daemon","version":"1.0.0"}')
+    extension = source / "packages/ext-fixture"
+    extension.mkdir()
+    (extension / "package.json").write_text('{"name":"fixture-extension","version":"1.0.0"}')
     (source / "build.mjs").write_text("""
 import { mkdirSync, writeFileSync } from 'node:fs';
 writeFileSync(new URL('./node_modules/.loopx-web-inputs.json', import.meta.url), JSON.stringify(['shared.ts']));
@@ -63,6 +108,7 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/daemon-main.js', 'daemo
         message = subprocess.check_output(args, text=True)
         assert (dest / "node_modules/fixture-daemon").resolve() == dest / "packages/daemon"
         assert not (dest / "node_modules/fixture-web").exists()
+        assert (dest / "node_modules/fixture-extension").resolve() == dest / "packages/ext-fixture"
         for name in ("package.json", "package-lock.json"):
             assert (dest / name).read_bytes() == (source / name).read_bytes()
         return dest, message
