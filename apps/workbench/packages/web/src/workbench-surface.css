@@ -512,11 +512,70 @@
 
 .sidebar-surface-controls {
   padding: 2px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.compact .sidebar-surface-controls { padding: 2px 6px 8px; }
+.compact .sidebar-surface-controls {
+  padding: 2px 6px 8px;
+  gap: 10px;
+}
 
-/* Single-row scrollable filter strip: All · ∞ Loop [· Steward] · real project pills + pinned overflow trigger. */
+/* 2- or 3-segment mutually exclusive tabs: Chat | loop [| Steward] */
+.sidebar-segment {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--active) 68%, transparent);
+}
+
+.sidebar-segment.sidebar-segment-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.compact .sidebar-segment {
+  border-radius: 10px;
+}
+
+.sidebar-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.compact .sidebar-seg-btn {
+  height: 32px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.sidebar-seg-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+.sidebar-seg-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border);
+  font-weight: 550;
+}
+
+/* Single-row scrollable workspace strip: All · real project pills + pinned overflow trigger. */
 .sidebar-ws-block {
   display: flex;
   flex-direction: column;
@@ -597,9 +656,6 @@
 }
 
 .compact .sidebar-ws-chip.active { background: var(--text); color: var(--bg); border-color: var(--text); }
-.sidebar-ws-chip.is-loop.active, .compact .sidebar-ws-chip.is-loop.active {
-  background: var(--wb-accent-soft); color: var(--wb-accent); border-color: var(--wb-accent-border);
-}
 
 .sidebar-ws-dot {
   width: 5.5px;

@@ -2622,6 +2622,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setWorkerOverviewRequest(api);
     }
   });
+  // Leaves Steward back to the thread list without closing the mobile drawer, so tapping Chat or loop stays in the list.
+  const leaveSteward = () => navigate(() => {
+    if (view !== 'steward') return;
+    setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
+    setDraftMain(false);
+    setView('thread');
+  });
   const openGoalsBoard = () => navigate(() => {
     setExtTarget(goalsBoardTarget(extensionStorage('board')));
     setBoardEntry(value => value + 1);
@@ -3771,6 +3778,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onNew={() => newThread()}
           onNewMain={demo ? undefined : () => newMain()}
           mainDraftActive={!selected && !onPage && draftMain}
+          draftNav={
+            !selected && !onPage && (draftGeneration > 0 || (typeof start === 'object' && 'draft' in start))
+              ? { seq: draftGeneration > 0 ? draftGeneration : -1, kind: draftMain ? 'main' : 'ordinary' }
+              : null
+          }
           onNewIn={newThread}
           compact={compact}
           onSearch={api ? (q) => api.search(q) : undefined}
@@ -3802,6 +3814,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onSectionMenu={threadActions.openSectionMenu}
           onNewSection={threadActions.newSection}
           onOpenSteward={showcase ? undefined : openSteward}
+          onLeaveSteward={showcase ? undefined : leaveSteward}
           stewardActive={onSteward}
           needsYouGoals={loopxNeedsYou}
           onOpenSchedules={showcase ? undefined : openSchedules}
