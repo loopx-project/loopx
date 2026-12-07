@@ -30,60 +30,33 @@ _AGENTS_PREFILTER_TOKENS = (
     "%41", "%61", "%47", "%67", "%45", "%65", "%4e", "%6e",
     "%54", "%74", "%53", "%73", "%2e", "%4d", "%6d", "%44", "%64",
 )
-_BLOCKQUOTE_RE = re.compile(r"^(?:[ ]{0,3}>[ ]?)+")
-_LIST_ITEM_RE = re.compile(r"^([ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)")
-_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _MARKDOWN = MarkdownIt("commonmark").enable("table")
 
 
-def _strip_markdown_code_blocks(text: str) -> str:
-    """Strip CommonMark fenced and 4-space indented code blocks."""
-    kept: list[str] = []
-    open_fence: tuple[str, int, int] | None = None
-    in_indented, prev_blank = False, True
-    list_indent: int | None = None
-
-    for raw_line in text.splitlines():
-        line = _BLOCKQUOTE_RE.sub("", raw_line)
-        if not line.strip():
-            prev_blank = True
-            if open_fence is None:
-                kept.append("")
-            continue
-        expanded = line.expandtabs(4)
-        rest = expanded.lstrip(" ")
-        indent = len(expanded) - len(rest)
-
-        if open_fence is not None:
-            f_char, f_len, base = open_fence
-            stripped = rest.rstrip(" ")
-            if indent < base + 4 and len(stripped) >= f_len and stripped == f_char * len(stripped):
-                open_fence, prev_blank = None, False
-            continue
-
-        base = list_indent or 0
-        if in_indented:
-            if indent >= base + 4:
+def _heading_anchors(path: Path) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    tokens = _MARKDOWN.parse(path.read_text(encoding="utf-8"))
+    blockquote_depth = 0
+    for idx, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            blockquote_depth += 1
+        elif token.type == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
+        elif token.type == "heading_open" and blockquote_depth == 0:
+            inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
+            if inline is None or inline.type != "inline":
                 continue
-            in_indented = False
-        if prev_blank and indent >= base + 4:
-            in_indented = True
-            continue
-        if list_indent is not None and indent < list_indent:
-            list_indent, base = None, 0
-        if match := _LIST_ITEM_RE.match(line):
-            list_indent = base = len(match.group(1).expandtabs(4))
-        if (
-            indent < base + 4
-            and (fm := _FENCE_OPEN_RE.match(rest))
-            and not (fm.group(1)[0] == "`" and "`" in fm.group(2))
-        ):
-            open_fence, prev_blank = (fm.group(1)[0], len(fm.group(1)), base), False
-            continue
-
-        prev_blank = False
-        kept.append(line)
-    return "\n".join(kept)
+            raw = "".join(
+                child.content
+                for child in (inline.children or ())
+                if child.type in {"text", "code_inline"}
+            )
+            heading = re.sub(r"[^\w\- ]", "", raw.lower()).replace(" ", "-")
+            suffix = counts.get(heading, 0)
+            counts[heading] = suffix + 1
+            anchors.add(f"{heading}-{suffix}" if suffix else heading)
+    return anchors
 
 
 def _extract_markdown_link_targets(text: str) -> list[str]:
@@ -95,19 +68,6 @@ def _extract_markdown_link_targets(text: str) -> list[str]:
                 if isinstance(href, str):
                     targets.append(href)
     return targets
-
-
-def _heading_anchors(path: Path) -> set[str]:
-    anchors: set[str] = set()
-    counts: dict[str, int] = {}
-    for line in _strip_markdown_code_blocks(path.read_text(encoding="utf-8")).splitlines():
-        if match := re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line):
-            raw = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", match[1])
-            heading = re.sub(r"[^\w\- ]", "", raw.lower()).replace(" ", "-")
-            suffix = counts.get(heading, 0)
-            counts[heading] = suffix + 1
-            anchors.add(f"{heading}-{suffix}" if suffix else heading)
-    return anchors
 
 
 def _local_links(path: Path, *, root: Path = ROOT, anchors_only: bool = False) -> list[tuple[Path, str]]:
@@ -230,7 +190,7 @@ def _candidate_markdown_files_for_root_links(root: Path) -> list[Path]:
         grep_cmd = ["git", "grep", "-z", "-l", "-i", "-F"]
         for tok in (*_AGENTS_PREFILTER_TOKENS, *extra_tokens):
             grep_cmd.extend(["-e", tok])
-        grep_cmd.extend(["--", "*.md"])
+        grep_cmd.extend(["--", ":(icase)*.md"])
         res = subprocess.run(grep_cmd, cwd=root, capture_output=True, check=False)
         if res.returncode in (0, 1):
             hits = {root / raw.decode("utf-8", errors="surrogateescape") for raw in res.stdout.split(b"\0") if raw}
@@ -257,16 +217,84 @@ def _find_broken_inbound_anchors(root: Path = ROOT) -> list[str]:
     return broken
 
 
+def _render_inline_prose(token: object, *, collapse_breaks: bool = False) -> str:
+    children = getattr(token, "children", None) or ()
+    parts: list[str] = []
+    link_hrefs: list[str] = []
+    for child in children:
+        ctype = child.type
+        if ctype == "html_inline":
+            continue
+        if ctype == "text":
+            parts.append(child.content)
+        elif ctype == "code_inline":
+            parts.append(f"`{child.content}`")
+        elif ctype in {"softbreak", "hardbreak"}:
+            parts.append(" " if collapse_breaks else "\n")
+        elif ctype == "link_open":
+            link_hrefs.append(str(child.attrGet("href") or ""))
+            parts.append("[")
+        elif ctype == "link_close":
+            href = link_hrefs.pop() if link_hrefs else ""
+            parts.append(f"]({href})" if href else "]")
+    return "".join(parts)
+
+
 def _markdown_h2_sections(text: str) -> dict[str, str]:
+    tokens = _MARKDOWN.parse(text)
     sections: dict[str, list[str]] = {"": []}
     current = ""
-    for line in _strip_markdown_code_blocks(text).splitlines():
-        if match := re.match(r"^##\s+(.+?)\s*#*\s*$", line):
-            current = match.group(1).strip()
-            sections.setdefault(current, [])
+    blockquote_depth = 0
+    in_h2_heading = False
+    in_table_row = False
+    in_table_cell = False
+    row_cells: list[str] = []
+    cell_parts: list[str] = []
+
+    for idx, token in enumerate(tokens):
+        ttype = token.type
+        if ttype == "blockquote_open":
+            blockquote_depth += 1
+        elif ttype == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
+        elif ttype in {"fence", "code_block", "html_block"}:
             continue
-        sections[current].append(line)
-    return {heading: "\n".join(lines) for heading, lines in sections.items()}
+        elif ttype == "heading_open":
+            if token.tag == "h2" and blockquote_depth == 0:
+                in_h2_heading = True
+                inline = tokens[idx + 1] if idx + 1 < len(tokens) else None
+                heading = (
+                    _render_inline_prose(inline, collapse_breaks=True).strip()
+                    if inline is not None and inline.type == "inline"
+                    else ""
+                )
+                current = heading
+                sections.setdefault(current, [])
+        elif ttype == "heading_close":
+            in_h2_heading = False
+        elif ttype == "tr_open":
+            in_table_row = True
+            row_cells = []
+        elif ttype == "tr_close":
+            in_table_row = False
+            if any(cell.strip() for cell in row_cells):
+                sections[current].append("| " + " | ".join(row_cells) + " |")
+        elif ttype in {"td_open", "th_open"}:
+            in_table_cell = True
+            cell_parts = []
+        elif ttype in {"td_close", "th_close"}:
+            in_table_cell = False
+            row_cells.append(" ".join(cell_parts).strip())
+        elif ttype == "inline":
+            if in_h2_heading:
+                continue
+            rendered = _render_inline_prose(token, collapse_breaks=in_table_row)
+            if in_table_cell:
+                if rendered:
+                    cell_parts.append(rendered)
+            elif rendered.strip():
+                sections[current].append(rendered)
+    return {heading: "\n".join(body) for heading, body in sections.items()}
 
 
 def _missing_always_on_obligations(text: str) -> list[str]:
@@ -291,9 +319,12 @@ def _missing_always_on_obligations(text: str) -> list[str]:
         ),
         "protected-surface merge authority": lambda s: (
             bool(re.search(r"protected surfaces", s, re.IGNORECASE))
-            and bool(re.search(r"explicit maintainer merge\s+authorization", s, re.IGNORECASE))
+            and bool(re.search(r"(?<!never\s)(?<!not\s)\brequire\s+explicit\s+maintainer\s+merge\s+authorization\b", s, re.IGNORECASE))
         ),
-        "TypeScript-first single authority": lambda s: "TypeScript" in s and "parallel Python decision owner" in s,
+        "TypeScript-first single authority": lambda s: (
+            "TypeScript" in s
+            and bool(re.search(r"\bnever\s+create\s+a\s+parallel\s+python\s+decision\s+owner\b", s, re.IGNORECASE))
+        ),
         "source-checkout Python": lambda s: "uv run --extra test" in s and "sys.executable" in s,
         "complete right-sized delivery": lambda s: "Complete, right-sized delivery" in s and "readback" in s,
         "multi-agent and companion surfaces": lambda s: all(tok in s for tok in ("frontend", "Lark", "CLI")),
@@ -526,6 +557,8 @@ def test_instruction_budgets_measure_symlinked_file_at_checkout_location(tmp_pat
         (r"Inspect existing settings and capability editors", "Skip existing editors", 1, "pre-implementation product delivery and backend-only inspection"),
         (r",\s*fixture", "", 1, "fixture trigger in scope-fit routing row"),
         (r': "\$\{PR_BASE_REF:\?[^"]+\}" && ', "", 1, "verified base-ref guard for bilingual RFC gate"),
+        (r"never create a parallel Python decision owner", "always create a parallel Python decision owner", 1, "TypeScript-first single authority"),
+        (r"require explicit maintainer merge", "never require explicit maintainer merge", 1, "protected-surface merge authority"),
     ],
 )
 def test_obligation_check_detects_clause_deletions_and_modality_inversions(
@@ -535,3 +568,65 @@ def test_obligation_check_detects_clause_deletions_and_modality_inversions(
     mutated, count = re.subn(pattern, replacement, original, count=count_limit)
     assert count >= 1, f"Mutation pattern did not match AGENTS.md: {pattern}"
     assert expected_missing in _missing_always_on_obligations(mutated)
+
+
+def test_markdown_token_parser_ignores_html_comments_blockquotes_and_checks_uppercase_md(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "sample.md"
+    sample.write_text(
+        "<!--\n## Fake In Comment\n-->\n\n> ## Fake In Blockquote\n\n## Real Heading\n",
+        encoding="utf-8",
+    )
+    assert _heading_anchors(sample) == {"real-heading"}
+    assert list(_markdown_h2_sections(sample.read_text(encoding="utf-8")).keys()) == ["", "Real Heading"]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "AGENTS.md").write_text("# Root\n\n## Valid Anchor\n", encoding="utf-8")
+    (repo / "UPPER.MD").write_text("[Broken](AGENTS.md#missing-upper)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "AGENTS.md", "UPPER.MD"], cwd=repo, check=True)
+    broken = _find_broken_inbound_anchors(repo)
+    assert broken == ["UPPER.MD -> AGENTS.md#missing-upper"]
+
+
+def test_obligation_check_rejects_commented_fenced_and_indented_non_prose_bodies() -> None:
+    original = INSTRUCTIONS.read_text(encoding="utf-8")
+    start_marker = "## Precedence & Always-On Invariants\n"
+    end_marker = "\n## Task-Triggered Owner Routing\n"
+    start_idx = original.index(start_marker) + len(start_marker)
+    end_idx = original.index(end_marker)
+    invariants_body = original[start_idx:end_idx]
+
+    # 1. Enclosing the entire always-on invariants body in an HTML comment must fail closed.
+    html_commented = original[:start_idx] + f"\n<!--\n{invariants_body}\n-->\n" + original[end_idx:]
+    assert _missing_always_on_obligations(html_commented) == ["section: Precedence & Always-On Invariants"]
+
+    # 2. Wrapping the always-on invariants body in a fenced code block must also fail closed.
+    fenced_body = original[:start_idx] + f"\n```md\n{invariants_body}\n```\n" + original[end_idx:]
+    assert _missing_always_on_obligations(fenced_body) == ["section: Precedence & Always-On Invariants"]
+
+    # 3. Leaving a dummy paragraph while fencing or commenting all obligations reports all 12 missing.
+    fenced_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n```md\n{invariants_body}\n```\n" + original[end_idx:]
+    missing_fenced = _missing_always_on_obligations(fenced_with_filler)
+    assert len(missing_fenced) == 12
+
+    commented_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n<!--\n{invariants_body}\n-->\n" + original[end_idx:]
+    missing_commented = _missing_always_on_obligations(commented_with_filler)
+    assert len(missing_commented) == 12
+
+    # 4. Inline HTML comment hiding a single clause must also be caught.
+    inline_commented, count = re.subn(
+        r"never create a parallel Python decision owner",
+        "<!-- never create a parallel Python decision owner -->",
+        original,
+        count=1,
+    )
+    assert count == 1
+    assert "TypeScript-first single authority" in _missing_always_on_obligations(inline_commented)
+
+    # 5. Indented 4-space code block hiding an obligation must also be caught.
+    indented_body = "\n".join(f"    {line}" if line else "" for line in invariants_body.splitlines())
+    indented_with_filler = original[:start_idx] + f"\nPlaceholder prose.\n\n{indented_body}\n" + original[end_idx:]
+    assert len(_missing_always_on_obligations(indented_with_filler)) == 12

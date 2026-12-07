@@ -3,6 +3,8 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { open, readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+
 import {
   settlementIdentityFromPlan,
   settlementIdentityPayload,
@@ -152,7 +154,7 @@ export function readDispatchJournalEvidence(
   runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
   goalRefValue: unknown,
 ): JournalEvidence | null {
-  const digest = /^sha256:([a-f0-9]{64})$/u.exec(turnKey)?.[1];
+  const digest = ENVELOPED_SHA256_PATTERN.test(turnKey) ? turnKey.slice(7) : null;
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
       [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
   try {
