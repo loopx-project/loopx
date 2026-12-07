@@ -831,6 +831,8 @@ def read_inbox(
         "Finish the original request with return_result, including evidence and remaining gaps. "
         "Adoption, file hashes and returned opinions are not independent acceptance or Todo completion."
     )
+    if snapshot.get("peer_return_continuation"):
+        result["followthrough"] = "Review these peer results against the original work and actual evidence."
     if result.get("peer_returns", {}).get("items"):
         if turn_instance_id:
             result["followthrough"] += (
@@ -844,8 +846,8 @@ def read_inbox(
             )
     if result.get("peer_returns", {}).get("next_cursor"):
         result["followthrough"] += (
-            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
-            "to review later peer results."
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read"
+            + (" in this Turn" if turn_instance_id else "") + " to review later peer results."
         )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (
