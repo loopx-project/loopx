@@ -1871,4 +1871,41 @@ test("runOarGoalWorker handles external termination signal by closing session an
   assert.equal(sleepRes.kind, "paused");
   assert.equal(sleepRes.reason, "worker_terminated");
   assert.equal(notices.some((n) => n.kind === "lease_lost"), false, "termination during sleep must not emit lease_lost");
+
+  // Signal arriving during in-cycle lease refresh (2nd refreshLease call) must prevent starting
+  // an uncancelled quotaProbe, return paused/worker_terminated, and immediately release the lease.
+  const refreshAbortController = new AbortController();
+  const realRefreshStore = createGoalWorkerStateStore({ root: stateDir });
+  let refreshCount = 0;
+  let refreshProbeCalls = 0;
+  const wrappedRefreshStore = {
+    ...realRefreshStore,
+    async refreshLease(goalId: string, ownerId?: string): Promise<void> {
+      refreshCount += 1;
+      await realRefreshStore.refreshLease(goalId, ownerId);
+      if (refreshCount === 2) {
+        refreshAbortController.abort(new Error("Received SIGTERM during in-cycle lease refresh"));
+      }
+    },
+  };
+  const refreshRes = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-sigterm-during-lease-refresh",
+    directory: dir,
+    taskBody: "Must not start quotaProbe after SIGTERM during lease refresh",
+    stateStore: wrappedRefreshStore,
+    signal: refreshAbortController.signal,
+    quotaProbe: async () => {
+      refreshProbeCalls += 1;
+      return runNowDecision();
+    },
+  });
+  assert.equal(refreshCount, 2, "test must exercise the in-cycle (2nd) lease refresh");
+  assert.equal(refreshProbeCalls, 0, "stop during in-cycle lease refresh must not start a new quota probe");
+  assert.equal(refreshRes.kind, "paused");
+  assert.equal(refreshRes.reason, "worker_terminated");
+  const takeover = await realRefreshStore.acquireLease("goal-sigterm-during-lease-refresh", "takeover-owner");
+  assert.equal(takeover.acquired, true, "lease must be released immediately after stop during lease refresh");
+  await realRefreshStore.releaseLease("goal-sigterm-during-lease-refresh", "takeover-owner");
 });

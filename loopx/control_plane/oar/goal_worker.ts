@@ -1073,8 +1073,14 @@ export async function runOarGoalWorker(
       };
     }
 
+    if (terminatedBySignal) {
+      return terminatedResult(state);
+    }
     if (!(await refreshLeaseChecked())) {
       return leaseLostResult(state);
+    }
+    if (terminatedBySignal) {
+      return terminatedResult(state);
     }
     await store.write(state.goalId, state);
 
@@ -1115,6 +1121,9 @@ export async function runOarGoalWorker(
 
     const durationExceeded = new Error("Goal duration budget exhausted");
     const probeWithDeadline = async (remainingMs: number): Promise<GoalQuotaDecision> => {
+      if (leaseLost || terminatedBySignal) {
+        throw options.signal?.reason ?? new Error("Goal worker terminated");
+      }
       const controller = new AbortController();
       activeProbe = controller;
       const timeoutMs = Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs);
@@ -1193,6 +1202,9 @@ export async function runOarGoalWorker(
       if (!(await refreshLeaseChecked())) {
         return leaseLostResult(state);
       }
+      if (terminatedBySignal) {
+        return terminatedResult(state);
+      }
 
       // The old stream can settle work even if quota has closed the Goal or the
       // provider is offline. Older checkpoints can still reconcile after native resume.
@@ -1230,6 +1242,8 @@ export async function runOarGoalWorker(
         };
       }
 
+      if (leaseLost) return leaseLostResult(state);
+      if (terminatedBySignal) return terminatedResult(state);
       const remainingProbeMs = maxDurationMs - (now() - state.startedAt);
       if (remainingProbeMs <= 0) return await pauseAtDurationLimit();
 
