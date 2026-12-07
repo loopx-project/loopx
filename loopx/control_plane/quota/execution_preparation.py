@@ -361,19 +361,32 @@ def active_task_lease_matches_prepared_receipt(
     allow_same_generation_lease_renewal: bool = True,
 ) -> bool:
     """Check that the admitted generation still grants live execution."""
-    if not prepared_lease:
-        return False
-    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id) if prepared_lease else None
     if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
         return False
     current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
-    if current.get("state") != "ready":
-        return False
-    epoch = current.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
-    observed = prepared_lease_receipt_fields(current["lease_proof"], lease_epoch=epoch)
+    return prepared_task_lease_proof(
+        current, prepared_lease, allow_same_generation_lease_renewal=allow_same_generation_lease_renewal,
+    ) is not None
+
+
+def prepared_task_lease_proof(
+    preparation: Mapping[str, Any] | None,
+    prepared_lease: Mapping[str, Any] | None,
+    *,
+    allow_same_generation_lease_renewal: bool = True,
+) -> dict[str, Any] | None:
+    """Return the current proof only for the original admitted lease generation."""
+    if not prepared_lease or not preparation or preparation.get("state") != "ready":
+        return None
+    proof = preparation.get("lease_proof")
+    if not isinstance(proof, Mapping):
+        return None
+    epoch = preparation.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
+    observed = prepared_lease_receipt_fields(proof, lease_epoch=epoch)
     if allow_same_generation_lease_renewal:
         _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
-    return observed == prepared_lease
+    return dict(proof) if observed == prepared_lease else None
 
 
 def _recovery_lease_bound(

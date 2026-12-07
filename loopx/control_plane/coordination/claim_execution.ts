@@ -113,7 +113,7 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
 export async function prepareClaimExecution(head: JsonObject,
   input: ExecutionInput & {operation_id: string; claimed_by: string; ttl_seconds?: number},
   observeWorkspace?: ClaimWorkspaceObserver): Promise<{lease: LeaseRecord; changed: boolean; overlapAdvisories?: JsonObject[]} |
-    {conflict: string; holder?: string}> {
+    {conflict: string; holder?: string; ownConflictingLease?: {todo_id: string; owner: string}}> {
   const index = indexCoordinationProjection(head, input.goal_id);
   const facts = canonicalTaskLeaseAcquireFacts(index, input.goal_id, input.todo_id, input.registered_agents, input.now);
   const current = facts.current;
@@ -145,7 +145,11 @@ export async function prepareClaimExecution(head: JsonObject,
     todo: facts.todo === null ? null : {...facts.todo, claimed_by: input.claimed_by}, command});
   if (decision.outcome === "conflict") {
     const blocker = facts.other_leases[decision.conflict_indexes[0]];
-    return {conflict: decision.code, ...(typeof blocker?.owner === "string" ? {holder: blocker.owner} : {})};
+    const holder = blocker?.owner;
+    const ownConflictingLease = decision.code === "workspace_lease_conflict" && decision.conflict_indexes.length === 1 &&
+      holder === input.claimed_by && holder === input.actor_agent_id
+      ? {todo_id: blocker.todo_id, owner: holder} : undefined;
+    return {conflict: decision.code, holder, ownConflictingLease};
   }
   if (decision.outcome !== "apply") throw new AuthorityStoreProtocolError(`Task claim execution rejected: ${decision.code}`);
   const overlapAdvisories = (decision.overlap_advisory_indexes ?? []).map(index => ({

@@ -103,6 +103,8 @@ export async function startDaemon(env = {}, opts = {}) {
   const daemonEnv = {
     ...process.env,
     HOME: homeDir,
+    // A host Codex profile takes precedence over HOME for transcript discovery.
+    CODEX_HOME: join(env.HOME ?? homeDir, '.codex'),
     // The fake agents are shims in binDir, so that directory leads the PATH.
     PATH: `${binDir}:${process.env.PATH ?? ''}`,
     // A test hub's agents are the fakes it was given; the machine's real CLIs and accounts
