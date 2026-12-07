@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -706,13 +707,22 @@ def _result_history_observations(folder: Path, *, include_peer: bool = True) -> 
     return [observations[key] for key in sorted(observations, key=_result_sort_key)]
 
 
-def inspect_result_identity(reply, row, path, *, include_peer: bool = True, propagate_mailbox_busy: bool = False):
+def inspect_result_identity(
+    reply, row, path, *, include_peer: bool = True, propagate_mailbox_busy: bool = False,
+    observed_paths: Sequence[Path] | None = None,
+):
+    """Inspect a receipt against the request and the reader's observed result set."""
     from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
     try:
         observations = [_result_observation(path.stem, reply)]
         if reply.get("update_id") is not None or reply.get("phase") == "decision":
-            observations = _result_history_observations(path.parent, include_peer=include_peer)
+            if observed_paths is None:
+                observations = _result_history_observations(path.parent, include_peer=include_peer)
+            else:
+                read = _read if include_peer else _read_file
+                observations = [_result_observation(candidate.stem, read(candidate))
+                                for candidate in observed_paths]
         legacy = _observe_receipt(path.parent.parent.parent / "decisions" / (row["request_id"] + ".json"),
                                   include_peer=include_peer) if (
             "request_control" in row or "request_revision" in reply) else {}
