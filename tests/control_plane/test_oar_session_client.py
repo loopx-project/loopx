@@ -199,11 +199,14 @@ def test_bounded_codex_releases_native_session_when_open_acknowledgement_is_lost
             raise failure("dropped open acknowledgement")
 
         monkeypatch.setattr(client, "_read_line_from", lose_first_reply)
-        with pytest.raises(BuiltInHostError if failure is TimeoutError else ConnectionResetError) as caught:
+        with pytest.raises(BuiltInHostError) as caught:
             run_codex_cli_host(_request(), project=tmp_path, runtime_root=tmp_path / "runtime",
                                oar_client=client, oar_runtime_id="scripted", timeout_seconds=2)
         if failure is TimeoutError:
             assert caught.value.failure_kind == "executor_timeout"
+        else:
+            assert caught.value.failure_kind == "transport_lost"
+            assert isinstance(caught.value.__cause__, ConnectionResetError)
         assert client.list_sessions()["active_sessions"] == 0
     finally:
         client.shutdown()
