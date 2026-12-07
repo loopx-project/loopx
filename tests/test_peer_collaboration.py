@@ -1121,6 +1121,48 @@ def test_peer_updates_have_independent_read_and_consumption_receipts(scenario):
     assert returns(root, "delivery", "builder")["items"] == []
 
 
+def test_peer_update_batches_sqlite_history_and_keeps_legacy_results(scenario, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.inbox import _root
+    from loopx.control_plane.collaboration.peers import return_result
+
+    root, registry, brief, _, _, _, parent = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "mixed-history", brief, parent)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review accepted")
+    return_result(root, "delivery", "reviewer", rid, "First observation.")
+    update = return_result(root, "delivery", "reviewer", rid, "Second observation.", update_id="second")
+    folder = _root(root) / "replies" / rid
+    key = update["result_key"]
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as db, db:
+        original, = db.execute("SELECT body FROM results WHERE request_id=? AND result_key='conclusion'", (rid,)).fetchone()
+        db.execute("DELETE FROM results WHERE request_id=? AND result_key='conclusion'", (rid,))
+    (folder / "conclusion.json").write_text(original)
+    (folder / (key + ".json")).write_text("unreadable compatibility copy")
+
+    original_read = peer_mailbox._read
+    history_reads = []
+
+    def observe_read(root, query, args):
+        if "FROM results WHERE request_id=" in query and args[0] == rid:
+            history_reads.append(query)
+        return original_read(root, query, args)
+
+    monkeypatch.setattr(peer_mailbox, "_read", observe_read)
+    result = return_result(root, "delivery", "reviewer", rid, "Third observation.", update_id="third")
+    assert len(history_reads) == 1, history_reads
+    assert result["result_key"] != key
+    assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == [
+        "First observation.", "Second observation.", "Third observation.",
+    ]
+    (folder / "conclusion.json").write_text(json.dumps({**json.loads(original), "source_id": "wrong-source"}))
+    with pytest.raises(ValueError, match="result receipt identity"):
+        return_result(root, "delivery", "reviewer", rid, "Fourth observation.", update_id="fourth")
+
+
 def test_peer_update_rejects_another_results_read_and_consumption_receipts(scenario):
     from loopx.capabilities.manager_context import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
@@ -1135,14 +1177,97 @@ def test_peer_update_rejects_another_results_read_and_consumption_receipts(scena
     update = return_result(root, "delivery", "reviewer", rid, "Review complete.", update_id="reviewed")
     folder = root / ".local/manager-context/replies" / rid
     delivery = folder / (update["result_key"] + ".delivery.json")
-    delivery.write_bytes((folder / "conclusion.delivery.json").read_bytes())
-    with pytest.raises(ValueError, match="read the peer"):
-        consume_return(root, "delivery", "builder", rid, result_key=update["result_key"],
-            turn_instance_id="turn-first-update", disposition="accepted")
+    prior = json.loads((folder / "conclusion.delivery.json").read_text())
+    for wrong in (prior, {**prior, "result_key": update["result_key"], "request_id": "a" * 64}):
+        delivery.write_text(json.dumps(wrong))
+        with pytest.raises(ValueError, match="read the peer"):
+            consume_return(root, "delivery", "builder", rid, result_key=update["result_key"],
+                turn_instance_id="turn-first-update", disposition="accepted")
     consumed = folder / (update["result_key"] + ".consumed.json")
     consumed.write_bytes((folder / "conclusion.consumed.json").read_bytes())
     with pytest.raises(ValueError, match="receipt scope"):
         returns(root, "delivery", "builder")
+
+
+@pytest.mark.parametrize("during_backoff", ["release", "rebind", "keep_busy"])
+def test_peer_update_acknowledgement_retries_history_read_outside_goal_fence(
+    scenario, monkeypatch, during_backoff,
+):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "busy-update-ack", brief)["request_id"]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid, "--decision", "adopt",
+        "--reason", "Review accepted")
+    cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "First observation.")
+    update = cli(root, registry, "reviewer", "report", "--request-id", rid,
+                 "--reply-text", "Second observation.", "--update-id", "second")
+    key = update["result_key"]
+    turn = "busy-update-ack-turn"
+    observed = read_inbox(root, registry, "delivery", "builder", turn_instance_id=turn)["peer_returns"]["items"]
+    readback, = [item for item in observed if item.get("result_key") == key]
+    args = ("--request-id", rid, "--result-key", key, "--turn-instance-id", turn,
+            "--read-token", readback["read_token"], "--disposition", "accepted")
+    database = _root(root) / peer_mailbox.DATABASE
+    native_read = peer_mailbox._read
+    backoffs = []
+    history_locks = []
+    with closing(sqlite3.connect(database)) as blocker:
+        def contend(owner, query, args):
+            if query.startswith("SELECT result_key, body FROM results") and args[0] == rid and (
+                not history_locks or during_backoff == "keep_busy"
+            ):
+                blocker.execute("BEGIN EXCLUSIVE")
+                history_locks.append(True)
+            return native_read(owner, query, args)
+
+        def release(delay):
+            backoffs.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                assert blocker.execute(
+                    "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+                ).fetchone() == (None,)
+                if during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                blocker.rollback()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(peer_mailbox, "_read", contend)
+            fault.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+            fault.setattr(peer_mailbox, "sleep", release)
+            outcome = cli(root, registry, "builder", "acknowledge-return", *args, ok=during_backoff == "release")
+        blocker.rollback()
+        if during_backoff == "keep_busy":
+            assert len(history_locks) == 5 and len(backoffs) == 4
+            assert outcome["error"].startswith("io_busy: ") and "SQLITE_BUSY" in outcome["error"]
+            assert blocker.execute(
+                "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+            ).fetchone() == (None,)
+            outcome = cli(root, registry, "builder", "acknowledge-return", *args)
+        else:
+            assert len(history_locks) == len(backoffs) == 1
+        terminal, = blocker.execute(
+            "SELECT consumed FROM results WHERE request_id=? AND result_key=?", (rid, key),
+        ).fetchone()
+    if during_backoff == "rebind":
+        assert "Goal changed" in outcome["error"]
+        assert terminal is None
+    else:
+        assert outcome["status"] == "consumed"
+        saved = json.loads(terminal)
+        assert saved["turn_instance_id"] == turn and saved["disposition"] == "accepted"
+        assert cli(root, registry, "builder", "acknowledge-return", *args)["replay"] is True
 
 
 def test_a_failed_input_readiness_leaves_no_read_receipt(scenario, monkeypatch):
@@ -1373,7 +1498,354 @@ def test_cold_peer_roundtrip_preserves_result_at_extended_database_address(scena
     assert (result["request_id"], result["text"]) == (rid, "Demand verified")
 
 
-def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
+def test_mailbox_storage_full_preserves_error_code_and_rolls_back(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    database = tmp_path / "mailbox.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE messages (body BLOB NOT NULL)")
+        db.execute("INSERT INTO messages VALUES ('committed')")
+
+    with pytest.raises(OSError, match=r"\bSQLITE_FULL\b"):
+        with peer_mailbox._connection(database, write=True) as db:
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            db.execute(f"PRAGMA max_page_count={pages}")
+            db.execute("INSERT INTO messages VALUES ('uncommitted')")
+            db.execute("INSERT INTO messages VALUES (zeroblob(65536))")
+
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT body FROM messages").fetchall() == [("committed",)]
+
+
+def test_first_mailbox_request_can_retry_after_schema_write_fails(scenario, monkeypatch, capsys):
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.entrypoint import main
+
+    root, registry, brief, *_ = scenario
+    brief_path = root / "first-peer-request.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    send = ("--peer-agent-id", "reviewer", "--operation-id", "first-peer-request", "--brief-file", str(brief_path))
+    with monkeypatch.context() as exhausted:
+        exhausted.setattr(peer_mailbox, "_SCHEMA", "PRAGMA max_page_count=1;\n" + peer_mailbox._SCHEMA)
+        assert main([
+            "--runtime-root", str(root), "--registry", str(registry),
+            "manager-inbox", "request", "--goal-id", "delivery", "--agent-id", "builder", *send,
+        ]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["ok"] is False and "SQLITE_FULL" in failure["error"]
+    assert not (_root(root) / peer_mailbox.DATABASE).parent.exists()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+
+    committed = cli(root, registry, "builder", "request", *send)
+    assert committed["replayed"] is False
+    assert cli(root, registry, "builder", "request", *send) == {**committed, "replayed": True}
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [committed["request_id"]]
+
+
+def test_inbox_propagates_sqlite_contention_and_recovers(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    request_id = request(root, registry, "delivery", "builder", "reviewer", "busy-inbox", brief)["request_id"]
+    mailbox = _root(root)
+    receipt = mailbox / "reads" / f"{request_id}.json"
+
+    with closing(sqlite3.connect(mailbox / DATABASE)) as holder, holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        failure = cli(root, registry, "reviewer", "read", ok=False)
+        assert failure["ok"] is False and failure["error"].startswith("io_busy: ")
+        assert "SQLITE_BUSY" in failure["error"]
+        assert not receipt.exists()
+
+    recovered = cli(root, registry, "reviewer", "read")
+    assert [item["request_id"] for item in recovered["items"]] == [request_id]
+    assert receipt.is_file()
+
+
+@pytest.mark.parametrize("stage", ["receiver_read", "record_read", "returns"])
+@pytest.mark.parametrize("rebind", [False, True])
+def test_busy_inbox_retries_same_stage_outside_goal_fence(scenario, monkeypatch, stage, rebind):
+    import sqlite3
+    from collections import Counter
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import inbox, peer_mailbox
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "busy-read-stage", brief)["request_id"]
+    turn = "sha256:" + "b" * 64
+    if stage == "returns":
+        acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the source", registry=registry)
+        report(root, "delivery", "reviewer", rid, "conclusion", "Verified the source", registry=registry)
+
+        def read():
+            return read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                          caller_goal_ref=None, cursor=None)
+    else:
+        def read():
+            return read_inbox(root, registry, "delivery", "reviewer")
+
+    native_read = inbox.read_inbox_transaction
+    calls = Counter()
+    delays = []
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as blocker:
+        def contend(root_path, payload, *, scope):
+            operation = payload["operation"]
+            if stage == "record_read" and operation == "receiver_read":
+                payload = {**payload, "defer_recording": True}
+            calls[operation] += 1
+            if operation == stage and calls[operation] == 1:
+                blocker.execute("BEGIN EXCLUSIVE")
+            return native_read(root_path, payload, scope=scope)
+
+        def release(delay):
+            delays.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                if rebind:
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                blocker.rollback()
+
+        monkeypatch.setattr(inbox, "read_inbox_transaction", contend)
+        monkeypatch.setattr(peer_mailbox, "sleep", release)
+        if rebind:
+            with pytest.raises(ValueError, match="Goal changed"):
+                read()
+            assert calls[stage] == 1
+        else:
+            result = read()
+            assert [item["request_id"] for item in result["items"]] == [rid]
+            assert calls[stage] == 2
+            if stage == "returns":
+                assert read()["items"][0]["read_token"] == result["items"][0]["read_token"]
+        assert len(delays) == 1
+        if stage == "record_read":
+            assert calls["receiver_read"] == 1
+
+
+@pytest.mark.parametrize("during_backoff", ["release", "read_busy", "stop", "rebind", "keep_busy"])
+def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, monkeypatch, during_backoff):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.goals.activation import build_goal_activation
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    database = _root(root) / peer_mailbox.DATABASE
+    attempts = []
+    with closing(sqlite3.connect(database)) as blocker:
+        blocker.execute("BEGIN EXCLUSIVE" if during_backoff == "read_busy" else "BEGIN IMMEDIATE")
+
+        def release_before_retry(delay):
+            attempts.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                if during_backoff == "stop":
+                    document["goals"][0]["activation"] = build_goal_activation(
+                        state="stopped", updated_at="2025-01-01T00:00:00Z", reason="fixture")
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                elif during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                if during_backoff != "keep_busy":
+                    blocker.rollback()
+
+        monkeypatch.setattr(peer_mailbox, "sleep", release_before_retry)
+        monkeypatch.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+        payload = (root, registry, "delivery", "builder", "reviewer", "retry-publish", brief)
+        if during_backoff == "stop":
+            with pytest.raises(ValueError, match="stopped"):
+                request(*payload)
+        elif during_backoff == "rebind":
+            with pytest.raises(ValueError, match="Goal changed"):
+                request(*payload)
+        elif during_backoff == "keep_busy":
+            with pytest.raises(peer_mailbox.PeerMailboxBusyError, match="^io_busy:.*SQLITE_BUSY"):
+                request(*payload)
+        else:
+            first = request(*payload)
+            assert not first["replayed"]
+            assert request(*payload) == {**first, "replayed": True}
+        assert len(attempts) == (4 if during_backoff == "keep_busy" else 1)
+        published = during_backoff in {"release", "read_busy"}
+        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2 if published else 1,)
+
+
+def test_peer_publish_confirms_commit_without_reopening_busy_database(scenario, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox, peers
+
+    root, registry, brief, *_ = scenario
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    database = _root(root) / peer_mailbox.DATABASE
+    send = (root, registry, "delivery", "builder", "reviewer", "busy-readback", brief)
+    write = peers._write_file
+    with closing(sqlite3.connect(database)) as blocker:
+        def lock_after_projection(path, value):
+            write(path, value)
+            if path.parent.parent.name == "entries":
+                blocker.execute("BEGIN EXCLUSIVE")
+
+        with monkeypatch.context() as busy:
+            busy.setattr(peers, "_write_file", lock_after_projection)
+            busy.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+            busy.setattr(peer_mailbox, "sleep", lambda delay: pytest.fail("repeated a committed publication"))
+            sent = request(*send)
+            assert sent["ok"] and not sent["replayed"]
+        blocker.rollback()
+        assert request(*send) == {**sent, "replayed": True}
+        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("action", ["acknowledge", "report", "acknowledge-return"])
+@pytest.mark.parametrize("during_backoff", ["release", "read_busy", "rebind", "revoke_agent", "keep_busy"])
+def test_peer_receipt_cli_releases_fences_and_preserves_identity_on_busy(
+    scenario, monkeypatch, capsys, action, during_backoff,
+):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.entrypoint import main
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    request_id = request(root, registry, "delivery", "builder", "reviewer", "retry-return", brief)["request_id"]
+    agent = "reviewer"
+    if action != "acknowledge":
+        acknowledge(root, "delivery", agent, request_id, "adopt", "Review the input", registry=registry)
+    if action == "acknowledge":
+        options = ["--decision", "adopt", "--reason", "Review the input"]
+    elif action == "report":
+        options = ["--reply-text", "Independent review complete"]
+    else:
+        agent = "builder"
+        report(root, "delivery", "reviewer", request_id, "conclusion", "Independent review complete",
+               registry=registry)
+        turn = "sha256:" + "a" * 64
+        page = read_turn_peer_returns(root, registry, "delivery", agent, turn_instance_id=turn,
+                                      caller_goal_ref=None, cursor=None)
+        token = page["items"][0]["read_token"]
+        options = ["--turn-instance-id", turn, "--disposition", "accepted", "--read-token", token]
+
+    command = ["--runtime-root", str(root), "--registry", str(registry), "manager-inbox",
+               action, "--goal-id", "delivery", "--agent-id", agent, "--request-id", request_id, *options]
+    database = _root(root) / peer_mailbox.DATABASE
+    request_guard = _root(root) / "request-locks" / request_id
+    delays = []
+    failure = during_backoff in {"rebind", "revoke_agent", "keep_busy"}
+    with closing(sqlite3.connect(database)) as blocker:
+        blocks_reads = action == "acknowledge" or during_backoff == "read_busy"
+        blocker.execute("BEGIN EXCLUSIVE" if blocks_reads else "BEGIN IMMEDIATE")
+
+        def release_between_attempts(delay):
+            delays.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0), \
+                    exclusive_cross_runtime_file_lock(request_guard, timeout_seconds=0):
+                if during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                if during_backoff == "revoke_agent":
+                    document["goals"][0]["coordination"]["registered_agents"].remove(agent)
+                if during_backoff in {"rebind", "revoke_agent"}:
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                if during_backoff != "keep_busy":
+                    blocker.rollback()
+
+        monkeypatch.setattr(peer_mailbox, "sleep", release_between_attempts)
+        monkeypatch.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+        assert main(command) == int(failure)
+        outcome = json.loads(capsys.readouterr().out)
+        assert outcome["ok"] is not failure
+        if during_backoff == "rebind":
+            assert "Goal changed" in outcome["error"]
+        if during_backoff == "revoke_agent":
+            assert "requires registered Agents" in outcome["error"]
+        if during_backoff == "keep_busy":
+            assert "SQLITE_BUSY" in outcome["error"]
+            blocker.rollback()
+        assert len(delays) == (4 if during_backoff == "keep_busy" else 1)
+        if action == "acknowledge":
+            receipt_path = _root(root) / "decisions" / (request_id + ".json")
+            assert receipt_path.exists() is not failure
+            if not failure:
+                receipt = receipt_path.read_bytes()
+                assert json.loads(receipt)["decision"] == "adopt"
+        if not failure:
+            assert main(command) == 0
+            repeated = json.loads(capsys.readouterr().out)
+            if action == "acknowledge":
+                assert repeated == outcome and receipt_path.read_bytes() == receipt
+            elif action == "report":
+                assert repeated == outcome and repeated["request_id"] == request_id
+            else:
+                assert repeated["replay"] is True
+        result_keys = blocker.execute(
+            "SELECT result_key, consumed IS NOT NULL FROM results WHERE request_id=?", (request_id,),
+        ).fetchall()
+        if action == "acknowledge":
+            assert not result_keys
+        elif action == "report":
+            assert result_keys == ([] if failure else [("conclusion", False)])
+        else:
+            assert result_keys == [("conclusion", not failure)]
+
+
+def test_peer_publish_rolls_back_inconsistent_readback(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    with closing(sqlite3.connect(_root(root) / DATABASE)) as db, db:
+        db.execute("""
+            CREATE TRIGGER wrong_entry AFTER INSERT ON requests
+            BEGIN UPDATE requests SET receiver_override = '{}' WHERE request_id = NEW.request_id; END
+        """)
+        with pytest.raises(ValueError, match="peer request readback failed"):
+            request(root, registry, "delivery", "builder", "reviewer", "invalid-entry", brief)
+        assert db.execute("SELECT count(*) FROM requests").fetchone() == (1,)
+
+
+def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario, monkeypatch):
+    import sqlite3
+
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
     from loopx.control_plane.collaboration.peer_mailbox import DATABASE
@@ -1384,8 +1856,12 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact")
     return_result(root, "delivery", "reviewer", rid, "First result", registry=registry)
     return_result(root, "delivery", "reviewer", rid, "Updated result", update_id="revision", registry=registry)
+    # The archived decision remains available without its compatibility file.
+    decision_path = _root(root) / "decisions" / (rid + ".json")
+    decision_path.unlink()
     read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
     consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
+    (_root(root) / "replies" / rid / "conclusion.consumed.json").unlink()
     owner = _root(root)
     route_projection = owner / "roundtrips" / (rid + ".json")
     assert not route_projection.exists()
@@ -1401,6 +1877,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not (owner / DATABASE).exists()
     assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
+    assert json.loads(decision_path.read_text())["decision"] == "adopt"
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
     operation = next((legacy / "peer-operations").glob("*/*.json"))
@@ -1408,11 +1885,40 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     lock.touch()
     other = operation.with_name("unrelated.lock.lock")
     other.touch()
-    assert convert(legacy, owner, "sqlite") == (1, 2)
+    traces = []
+    connect = sqlite3.connect
+
+    def observe_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        statements = []
+        traces.append(statements)
+        db.set_trace_callback(statements.append)
+        return db
+
+    with monkeypatch.context() as observe:
+        observe.setattr(sqlite3, "connect", observe_connection)
+        assert convert(legacy, owner, "sqlite") == (1, 2)
+    [writes] = [
+        statements for statements in traces
+        if any(sql.lstrip().startswith(("INSERT INTO requests", "INSERT INTO results")) for sql in statements)
+    ]
+    assert writes.count("BEGIN IMMEDIATE") == writes.count("COMMIT") == 1
+    assert "PRAGMA synchronous=FULL" in writes and "PRAGMA foreign_keys=ON" in writes
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
+    receipt = legacy / "replies" / rid / "conclusion.consumed.json"
+    original_receipt = receipt.read_bytes()
+    wrong_receiver = {**json.loads(original_receipt), "agent_id": "reviewer"}
+    receipt.write_text(json.dumps(wrong_receiver))
+    rejected = owner.with_name("rejected-import")
+    with pytest.raises(ValueError, match="peer consumption identity conflict"):
+        convert(legacy, rejected, "sqlite")
+    assert not rejected.exists() and json.loads(receipt.read_text()) == wrong_receiver
+    receipt.write_bytes(original_receipt)
     route = legacy / "roundtrips" / (rid + ".json")
     copied = owner.with_name("sqlite-copy")
     assert convert(owner, copied, "sqlite") == (0, 0)
@@ -1455,6 +1961,438 @@ def test_cold_sqlite_import_rejects_stranded_peer_return_route(scenario, foreign
     assert not output.exists()
     assert {path: path.read_bytes() for path in source.rglob("*.json")} == before
     assert route in before and reply in before
+
+
+@pytest.mark.parametrize("damage", ["receiver_entry", "result_recipient", "consumption_requester"])
+def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "rollback-scope", brief)["request_id"]
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    if damage == "receiver_entry":
+        entry_path = next((owner / "entries").glob(f"*/{rid}.json"))
+        entry = peer_mailbox.receiver_entry(entry_path)
+        assert entry is not None
+        entry_path.unlink()
+    else:
+        acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check the artifact")
+        return_result(root, "delivery", "reviewer", rid, "Verified", registry=registry)
+    if damage == "consumption_requester":
+        read_inbox(root, registry, "delivery", "builder", turn_instance_id="rollback-turn")
+        consume_return(root, "delivery", "builder", rid, turn_instance_id="rollback-turn", disposition="accepted")
+        # Simulate a terminal transaction whose File projection was interrupted.
+        (owner / "replies" / rid / "conclusion.consumed.json").unlink()
+
+    with closing(sqlite3.connect(database)) as db, db:
+        if damage == "receiver_entry":
+            entry["agent_id"] = "analyst"
+            db.execute("UPDATE requests SET receiver_override=? WHERE request_id=?", (json.dumps(entry), rid))
+            failure = "peer receiver entry identity"
+        elif damage == "result_recipient":
+            body, = db.execute("SELECT body FROM results WHERE request_id=?", (rid,)).fetchone()
+            result = json.loads(body)
+            result["agent_id"] = "analyst"
+            db.execute("UPDATE results SET body=? WHERE request_id=?", (json.dumps(result), rid))
+            failure = "peer result.*identity"
+        else:
+            consumed, = db.execute("SELECT consumed FROM results WHERE request_id=?", (rid,)).fetchone()
+            receipt = json.loads(consumed)
+            receipt["agent_id"] = "analyst"
+            db.execute("UPDATE results SET consumed=? WHERE request_id=?", (json.dumps(receipt), rid))
+            failure = "peer consumption identity"
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+    before = database.read_bytes()
+    output = root / "converted"
+    with pytest.raises(ValueError, match=failure):
+        convert(owner, output, "file")
+    assert not output.exists()
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "file"])
+@pytest.mark.parametrize("field", ["recipient_scope", "sender_scope", "operation"])
+def test_cold_conversion_rejects_a_result_indexed_under_the_wrong_peer(scenario, backend, field):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "rollback-index", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check original evidence")
+    return_result(root, "delivery", "reviewer", rid, "Verified", registry=registry)
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(f"UPDATE results SET {field}=? WHERE request_id=?", ("f" * 64, rid))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    before = database.read_bytes()
+
+    output = root / "converted"
+    with pytest.raises(ValueError, match="peer result routing index disagrees with its request"):
+        convert(owner, output, backend)
+    assert not output.exists()
+    assert database.read_bytes() == before
+
+
+def test_cold_sqlite_copy_reindexes_the_archived_decision_without_a_file(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "archived-result", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    store = _root(root)
+    (store / "decisions" / (rid + ".json")).unlink()
+    with closing(sqlite3.connect(store / DATABASE)) as source, source:
+        [archived] = source.execute("SELECT receiver_decision FROM requests WHERE request_id=?", (rid,)).fetchone()
+        assert json.loads(archived)["decision"] == "adopt"
+        source.execute("UPDATE requests SET receiver_settled=0 WHERE request_id=?", (rid,))
+
+    snapshot = root / "reindexed-copy"
+    assert convert(store, snapshot, "sqlite") == (0, 0)
+    with closing(sqlite3.connect(snapshot / DATABASE)) as converted:
+        assert converted.execute(
+            "SELECT receiver_settled, receiver_decision FROM requests WHERE request_id=?", (rid,)
+        ).fetchone() == (1, archived)
+
+
+@pytest.mark.parametrize("invalid_text", ["", "x" * 20_001], ids=["blank", "over-limit"])
+def test_cold_reverse_export_rejects_unreadable_result_body(scenario, invalid_text):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "export-result-body", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact")
+    return_result(root, "delivery", "reviewer", rid, "The finding is ready", registry=registry)
+    owner = _root(root)
+    exported_root = root / "valid-export"
+    exported = _root(exported_root)
+    exported.parent.mkdir(parents=True)
+    assert convert(owner, exported, "file") == (1, 1)
+    [result] = returns(exported_root, "delivery", "builder")["items"]
+    assert (result["request_id"], result["text"]) == (rid, "The finding is ready")
+
+    database = owner / DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE results SET body=json_set(body, '$.text', ?) WHERE request_id=?", (invalid_text, rid))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchone()
+    before = database.read_bytes()
+    rejected = root / "rejected-result-export"
+    with pytest.raises(ValueError, match="unverified peer result in source snapshot"):
+        convert(owner, rejected, "file")
+    assert not rejected.exists()
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("damage", [None, "decision", "agent_id"])
+def test_cold_reverse_export_validates_sqlite_only_receiver_decision(scenario, damage):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration.inbox import _entry, _receipt, acknowledge
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "export-decision", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact", registry=registry)
+    return_result(root, "delivery", "reviewer", rid, "Verified the artifact", registry=registry)
+    owner = _root(root)
+    decision_path = owner / "decisions" / (rid + ".json")
+    decision_path.unlink()
+    row = _entry(root, "delivery", "reviewer", rid)
+    database = owner / DATABASE
+    with closing(sqlite3.connect(database)) as db, db:
+        archived, = db.execute("SELECT receiver_decision FROM requests WHERE request_id=?", (rid,)).fetchone()
+        decision = json.loads(archived)
+        if damage is not None:
+            db.execute("UPDATE requests SET receiver_decision=? WHERE request_id=?",
+                       (json.dumps({**decision, damage: "invalid"}), rid))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    original = database.read_bytes()
+    restored = root / "restore" / ".local" / "manager-context"
+    restored.parent.mkdir(parents=True)
+    if damage is None:
+        assert convert(owner, restored, "file") == (1, 1)
+        assert _receipt(restored.parents[1], "decisions", row) == (decision, None)
+    else:
+        assert _receipt(root, "decisions", row) == ({}, "decisions_unreadable_or_conflicting")
+        with pytest.raises(ValueError, match="invalid decision receipt|receipt identity conflict"):
+            convert(owner, restored, "file")
+        assert not restored.exists()
+    assert database.read_bytes() == original
+    assert not decision_path.exists()
+
+
+def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from scripts.convert_peer_mailbox import convert
+
+    source, output = tmp_path / "snapshot", tmp_path / "converted"
+    database = source / peer_mailbox.DATABASE
+    database.parent.mkdir(parents=True)
+    with pytest.raises(OSError, match="mailbox database is missing"):
+        convert(source, output, "sqlite")
+    assert not output.exists()
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(peer_mailbox._SCHEMA)
+        db.execute("INSERT INTO results VALUES (?, 'conclusion', ?, ?, ?, '{}', NULL)", ("a" * 64,) * 4)
+    with pytest.raises(ValueError, match="SQLite mailbox integrity check failed"):
+        convert(source, output, "sqlite")
+    assert not output.exists()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT request_id FROM results").fetchall() == [("a" * 64,)]
+
+
+def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scenario, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+
+    root, registry, brief, *_ = scenario
+    database = _root(root) / peer_mailbox.DATABASE
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(peer_mailbox._SCHEMA)
+    rid = request(root, registry, "delivery", "builder", "reviewer", "indexed", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact")
+
+    def final_result():
+        return return_result(root, "delivery", "reviewer", rid, "Reviewed", registry=registry)
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError("interrupted before commit")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(peer_mailbox, "_record_receiver_settlement", interrupt)
+        with pytest.raises(OSError, match="interrupted before commit"):
+            final_result()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+    assert [item["request_id"] for item in pending(root, "delivery", "reviewer")["items"]] == [rid]
+    assert returns(root, "delivery", "builder")["items"] == []
+
+    final_result()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    (_root(root) / "decisions" / (rid + ".json")).unlink()
+    exact = cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]
+    assert exact["inbox_state"] == "settled" and exact["recorded_decision"] == "adopt"
+
+    return_result(root, "delivery", "reviewer", rid, "More evidence needed", registry=registry,
+        update_id="more-review", remaining_work={"summary": "Check the second artifact", "resume_when": "Artifact arrives"})
+    reopened = cli(root, registry, "reviewer", "read")["items"]
+    assert [item["request_id"] for item in reopened] == [rid]
+    assert reopened[0]["remaining_work"]["summary"] == "Check the second artifact"
+
+    return_result(root, "delivery", "reviewer", rid, "Checked both artifacts", registry=registry, update_id="done")
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE results SET body='invalid' WHERE request_id=? AND result_key='conclusion'", (rid,))
+    damaged = pending(root, "delivery", "reviewer")["items"]
+    assert [item["inbox_state"] for item in damaged] == ["receipt_unavailable"]
+
+    pending_ids = [request(root, registry, "delivery", "builder", "reviewer", f"queued-{n}", brief)["request_id"]
+                   for n in range(23)]
+    # An earlier File request remains in the same cursor order as indexed peer mail.
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("DELETE FROM requests WHERE request_id=?", (pending_ids[0],))
+    first = cli(root, registry, "reviewer", "read")
+    second = cli(root, registry, "reviewer", "read", "--cursor", first["next_cursor"])
+    assert [item["request_id"] for item in first["items"] + second["items"]] == sorted([rid, *pending_ids])
+    assert not second["has_more"]
+
+
+@pytest.mark.parametrize("damage", ["result", "consumption", "linked_evidence"])
+def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scenario, damage, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.links import link
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "agenda-settlement", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review request", registry=registry)
+
+    def item(agent):
+        forced = turn_start_hook(root, registry, "delivery", agent)
+        assert forced.producer()["status"] != "unavailable"
+        agenda = forced.context_reader()["unfinished_delegations"]
+        assert agenda["scan_complete"]
+        return next((row for row in agenda["items"] if row["request_id"] == rid), None)
+
+    def publish(text, **kwargs):
+        return report(root, "delivery", "reviewer", rid, "conclusion", text, registry=registry, **kwargs)
+
+    def read_token(key, turn):
+        page = read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                      caller_goal_ref=None, cursor=None)
+        offer, = [row for row in page["items"] if row.get("result_key", "conclusion") == key]
+        assert offer["request_id"] == rid
+        return offer["read_token"]
+
+    def consume(key, turn, disposition="accepted", *, token=None):
+        consume_return(root, "delivery", "builder", rid, registry=registry, result_key=key,
+                       turn_instance_id=turn, disposition=disposition, read_token=token or read_token(key, turn))
+
+    publish("Verified review")
+    assert item("builder")["step"] == "consume_peer_result"
+    turn = "sha256:" + "b" * 64
+    consume("conclusion", turn, "deferred")
+    assert item("builder")["step"] == "consume_peer_result"
+    if damage == "result":
+        def fail_agenda_write(*_args, **_kwargs):
+            raise OSError("interrupted before agenda commit")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(peer_mailbox, "_record_agenda_settlement", fail_agenda_write)
+            with pytest.raises(OSError, match="interrupted before agenda commit"):
+                consume("conclusion", turn)
+        assert item("builder")["step"] == "consume_peer_result"
+    consume("conclusion", turn)
+    assert item("builder") is None and item("reviewer") is None
+    assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
+
+    update = publish("Another artifact must be checked", update_id="review-update",
+                     remaining_work={"summary": "Check the revised artifact", "resume_when": "Artifact arrives"})
+    row = item("reviewer")
+    assert row["remaining_work"]["summary"] == "Check the revised artifact"
+    consume(update["result_key"], "sha256:" + "c" * 64)
+    assert item("reviewer")["step"] == "review_request_work"
+    final = publish("Checked the revised artifact", update_id="final-update")
+    assert item("builder")["step"] == "consume_peer_result"
+    consume(final["result_key"], "sha256:" + "d" * 64)
+    assert item("builder") is None and item("reviewer") is None
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as db:
+        assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
+        if damage == "linked_evidence":
+            from shutil import copytree
+
+            from scripts.convert_peer_mailbox import convert
+
+            # Exercise the cold upgrade from the receiver-only SQLite schema.
+            older = root / "receiver-index-only"
+            copytree(_root(root), older)
+            older_db = older / peer_mailbox.DATABASE
+            with closing(sqlite3.connect(older_db)) as old, old:
+                old.executescript("""
+                    DROP TRIGGER peer_request_reopens_agenda;
+                    DROP TRIGGER peer_result_reopens_agenda;
+                    DROP INDEX receiver_agenda;
+                    DROP INDEX sender_agenda;
+                    ALTER TABLE requests DROP COLUMN agenda_settled;
+                    ALTER TABLE results DROP COLUMN delivery;
+                    PRAGMA user_version=1;
+                """)
+            upgraded = root / "with-agenda-index"
+            assert convert(older, upgraded, "sqlite") == (0, 0)
+            with closing(sqlite3.connect(older_db)) as old:
+                assert old.execute("PRAGMA user_version").fetchone() == (1,)
+            with closing(sqlite3.connect(upgraded / peer_mailbox.DATABASE)) as new:
+                assert new.execute("PRAGMA user_version").fetchone() == (3,)
+                assert new.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
+
+            link(root, registry, "delivery", "reviewer", rid, [], ["sha256:" + "e" * 64])
+            (_root(root) / "links" / (rid + ".json")).write_text("{broken", encoding="utf-8")
+        elif damage == "result":
+            with db:
+                db.execute("UPDATE results SET body='invalid' WHERE request_id=? AND result_key='conclusion'", (rid,))
+        else:
+            newer_key = publish("Another checked update", update_id="after-damage")["result_key"]
+            newer_turn = "sha256:" + "f" * 64
+            token = read_token(newer_key, newer_turn)
+            payload, = db.execute(
+                "SELECT consumed FROM results WHERE request_id=? AND result_key='conclusion'", (rid,),
+            ).fetchone()
+            invalid = json.loads(payload) | {"consumed_at": float("inf")}
+            with db:
+                db.execute("UPDATE results SET consumed=? WHERE request_id=? AND result_key='conclusion'",
+                           (json.dumps(invalid), rid))
+        assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (0,)
+    if damage == "consumption":
+        consume(newer_key, newer_turn, token=token)
+    assert item("builder")["step"] == "recover_evidence"
+    assert item("reviewer")["step"] == "recover_evidence"
+
+
+def test_peer_consumption_reuses_one_effect_revision(scenario, monkeypatch):
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "prepare-runtime", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check the fixture", registry=registry)
+    report(root, "delivery", "reviewer", rid, "conclusion", "Verified the fixture", registry=registry)
+    turn = "sha256:" + "b" * 64
+    turn_returns = read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                          caller_goal_ref=None, cursor=None)
+    offered, = turn_returns["items"]
+    assert offered["request_id"] == rid
+    resolve = effect_runtime._runtime_fingerprint
+    resolutions = []
+
+    def count_resolution():
+        fingerprint = resolve()
+        resolutions.append(fingerprint)
+        return fingerprint
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_resolution)
+    result = consume_return(root, "delivery", "builder", rid, registry=registry, turn_instance_id=turn,
+                            disposition="accepted", read_token=offered["read_token"])
+    assert result["status"] == "consumed"
+    assert len(resolutions) == 1
 
 
 def test_peer_request_and_read_inbox_share_effect_runtime_request_scope_and_unwind(

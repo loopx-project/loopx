@@ -1,4 +1,4 @@
-/** Read the same immutable peer messages that the publication adapter committed. */
+/** Read committed peer messages and record local delivery against their result rows. */
 import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
 import {lstatSync} from "node:fs";
@@ -14,11 +14,21 @@ import {
   validateSqliteFilePath,
   verifyOpenedSqliteTarget,
 } from "../coordination/sqlite_file_hardening.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {EffectRuntimeRequestError, EffectRuntimeTransientIOError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
-const readers = new AsyncLocalStorage<DatabaseSync | null>();
+type MailboxConnection = {db: DatabaseSync; version: number; writerConfigured: boolean};
+const readers = new AsyncLocalStorage<MailboxConnection | null>();
+const SQLITE_BUSY = 5;
+const CANDIDATE_BATCH_SIZE = 128;
+
+export function isPeerMailboxBusy(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const {code, errcode} = error as {code?: unknown; errcode?: unknown};
+  return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY;
+}
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const resolvedRoot = validateSqliteFilePath(root, "peer mailbox root");
@@ -41,57 +51,122 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   const openLocation = writable && process.platform !== "win32"
     ? sqliteNonCreatingWriteLocation(dbPath)
     : dbPath;
-  const db = new sqlite.DatabaseSync(openLocation, {readOnly: !writable, allowExtension: false});
   try {
-    const target = verifyOpenedSqliteTarget(db, dbPath, preOpen, "peer mailbox database");
-    if (writable) {
-      applyWritableSqlitePragmas(db);
-      ensurePrivateSqliteModes(target, "peer mailbox database");
-    } else {
-      applyReadOnlySqlitePragmas(db);
-    }
-    const result = await readers.run(db, read);
-    if (writable) {
-      ensurePrivateSqliteModes(target, "peer mailbox database", {allowSidecarCleanup: true});
-    }
-    return result;
+    const db = new sqlite.DatabaseSync(openLocation, {readOnly: !writable, allowExtension: false});
+    try {
+      const target = verifyOpenedSqliteTarget(db, dbPath, preOpen, "peer mailbox database");
+      if (writable) {
+        applyWritableSqlitePragmas(db, {deferFullSynchronization: true});
+        ensurePrivateSqliteModes(target, "peer mailbox database");
+      } else {
+        applyReadOnlySqlitePragmas(db);
+      }
+
+      // Fail promptly on this shared event loop. The caller retries outside the Goal fence.
+      db.exec("PRAGMA busy_timeout=0");
+      const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+      const result = await readers.run({db, version, writerConfigured: false}, read);
+      if (writable) {
+        ensurePrivateSqliteModes(target, "peer mailbox database", {allowSidecarCleanup: true});
+      }
+      return result;
+    } finally { db.close(); }
+  } catch (error) {
+    if (!isPeerMailboxBusy(error)) throw error;
+    throw new EffectRuntimeTransientIOError("Peer mailbox database is busy (SQLITE_BUSY). Retry the same Inbox operation.", "io_busy");
   }
-  finally { db.close(); }
 }
 
-export function peerMessageNames(folder: string, resultsAfter?: string): string[] {
-  const db = readers.getStore();
-  if (!db) return [];
-  const lane = basename(dirname(folder));
-  if (resultsAfter !== undefined && lane === "peer-operations") {
-    return db.prepare("SELECT DISTINCT operation FROM results WHERE recipient_scope=? AND operation>=? AND consumed IS NULL ORDER BY operation")
-      .all(basename(folder), resultsAfter).map(row => String(row.operation) + ".json");
+export function peerResultNames(folder: string): string[] {
+  const db = readers.getStore()?.db;
+  return db?.prepare(queries.resultKeys).all(basename(folder)).map(row => String(row.id) + ".json") ?? [];
+}
+
+function* mergeCandidatePages(fileIds: Iterable<string>, start: string,
+    fetch: (cursor: string, first: boolean) => string[]): Generator<string> {
+  const files = fileIds[Symbol.iterator]();
+  let file = files.next();
+  let cursor = start, first = true;
+  while (true) {
+    const page = fetch(cursor, first);
+    if (!page.length) break;
+    first = false;
+    for (const id of page) {
+      while (!file.done && file.value < id) { yield file.value; file = files.next(); }
+      if (!file.done && file.value === id) file = files.next();
+      yield id;
+      cursor = id;
+    }
   }
-  const sql = lane === "entries" ? "SELECT request_id AS id FROM requests WHERE receiver_scope=?"
-    : lane === "peer-operations" ? "SELECT operation AS id FROM requests WHERE sender_scope=?"
-    : lane === "replies" ? queries.resultKeys : null;
-  return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
+  while (!file.done) { yield file.value; file = files.next(); }
+}
+
+/** Read the cursor's own operation first because it may contain further results. */
+export function* peerReturnCandidates(folder: string, after: string, fileIds: string[]): Generator<string> {
+  const db = readers.getStore()?.db;
+  if (!db) { yield* fileIds; return; }
+  const scope = basename(folder);
+  const query = (bound: ">=" | ">") => db.prepare(`
+    SELECT DISTINCT operation AS id FROM results
+    WHERE recipient_scope=? AND operation ${bound} ? AND consumed IS NULL ORDER BY operation LIMIT ?`);
+  const initial = query(">="), following = query(">");
+  yield* mergeCandidatePages(fileIds, after, (cursor, first) =>
+    (first ? initial : following).all(scope, cursor, CANDIDATE_BATCH_SIZE).map(row => String(row.id)));
+}
+
+/** Merge unverified File addresses with a SQLite keyset scan of the requested view. */
+export function* peerRequestCandidates(folder: string, after: string, fileIds: string[],
+    view: "inbox" | "agenda"): Generator<string> {
+  const reader = readers.getStore();
+  if (!reader) { yield* fileIds; return; }
+  const {db, version} = reader;
+  const scope = basename(folder), outgoing = basename(dirname(folder)) === "peer-operations";
+  const key = outgoing ? "operation" : "request_id";
+  const address = outgoing ? "sender_scope" : "receiver_scope";
+  const settled = view === "agenda" ? (version >= 2 ? "agenda_settled" : null)
+    : version >= 1 ? "receiver_settled" : null;
+  const pending = db.prepare(`SELECT ${key} AS id FROM requests WHERE ${address}=? AND ${key}>?
+    ${settled ? `AND ${settled}=0` : ""} ORDER BY ${key} LIMIT ?`);
+  // Probe legacy filenames by their addresses. Repeatedly scanning the whole
+  // receiver/sender history here would defeat the pending index.
+  const hidden = settled ? db.prepare(`SELECT ${key} AS id FROM json_each(?) CROSS JOIN requests
+    ON ${key}=json_each.value WHERE ${address}=? AND ${settled}=1`) : null;
+
+  function* legacy(): Generator<string> {
+    for (let offset = 0; offset < fileIds.length; offset += CANDIDATE_BATCH_SIZE) {
+      const batch = fileIds.slice(offset, offset + CANDIDATE_BATCH_SIZE);
+      const archived = new Set(hidden?.all(JSON.stringify(batch), scope).map(row => row.id));
+      for (const id of batch) if (!archived.has(id)) yield id;
+    }
+  }
+
+  yield* mergeCandidatePages(legacy(), after, cursor =>
+    pending.all(scope, cursor, CANDIDATE_BATCH_SIZE).map(row => String(row.id)));
 }
 
 export function peerMessage(path: string): JsonObject | null {
-  const db = readers.getStore();
-  if (!db) return null;
+  const reader = readers.getStore();
+  if (!reader) return null;
+  const {db, version} = reader;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
-  const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
-  const sql = lane === "entries" ? queries.receiver
-    : consumed ? queries.consumption
+  const receipt = lane === "replies" && /^(conclusion(?:-[0-9]{8})?)\.(consumed|delivery)$/.exec(key);
+  const decision = version >= 1 && basename(folder) === "decisions" && BARE_SHA256_PATTERN.test(key);
+  const sql = decision ? queries.receiverDecision : lane === "entries" ? queries.receiver
+    : receipt ? (receipt[2] === "consumed" ? queries.consumption : version >= 3 ? queries.delivery : null)
     : lane === "peer-operations" ? queries.operation
     : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
       ? queries.result : null;
   if (!sql) return null;
-  const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
+  const statement = db.prepare(sql);
+  const row = decision ? statement.get(key)
+    : statement.get(basename(folder), receipt ? receipt[1] : key);
   if (!row) return null;
   const message = decodeMessage(row.body);
   return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
 }
 
 export function peerReturnRoute(id: string): JsonObject | null {
-  const row = readers.getStore()?.prepare(queries.requestById).get(id);
+  const row = readers.getStore()?.db.prepare(queries.requestById).get(id);
   if (!row) return null;
   const request = decodeMessage(row.body);
   return {kind: "peer", channel_id: "peer", ...Object.fromEntries(
@@ -110,10 +185,58 @@ function decodeMessage(body: unknown): JsonObject {
   return requireJsonObject(value, "peer message");
 }
 
+function configureWriter(connection: MailboxConnection): void {
+  if (!connection.writerConfigured) {
+    connection.db.exec("PRAGMA synchronous=FULL");
+    connection.writerConfigured = true;
+  }
+}
+
+type DeliveryAddress = {id: string; key: string};
+
+/** Commit the SQLite rows of a page together. The recorder must stay synchronous. */
+export function recordPeerDeliveryPage<T extends DeliveryAddress>(
+    candidates: T[], recipient: string, record: (item: T) => JsonObject | null): Set<T> {
+  const connection = readers.getStore();
+  if (!connection || connection.version < 3 || !candidates.length) return new Set();
+  const {db} = connection;
+  const lookup = db.prepare("SELECT recipient_scope, consumed, delivery FROM results WHERE request_id=? AND result_key=?");
+  const handled = new Set<T>();
+  const writes: {item: T; previous: string | null; body: string}[] = [];
+  for (const item of candidates) {
+    const row = lookup.get(item.id, item.key);
+    if (!row) continue;
+    if (row.recipient_scope !== recipient) throw new EffectRuntimeRequestError("peer return scope mismatch");
+    if (row.consumed !== null) throw new EffectRuntimeRequestError("peer result changed before read recording; repeat the Inbox read");
+    const receipt = record(item);
+    if (receipt) writes.push({item, previous: row.delivery as string | null, body: JSON.stringify(receipt)});
+    handled.add(item);
+  }
+  if (!writes.length) return handled;
+
+  // Prepare receipts outside the write lock. The Goal fence still covers this
+  // operation, and the conditional update rejects a changed or consumed row.
+  configureWriter(connection);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const write = db.prepare(`UPDATE results SET delivery=? WHERE request_id=? AND result_key=?
+      AND recipient_scope=? AND consumed IS NULL AND delivery IS ?`);
+    for (const {item, previous, body} of writes) {
+      if (write.run(body, item.id, item.key, recipient, previous).changes !== 1) {
+        throw new EffectRuntimeRequestError("peer result changed before read recording; repeat the Inbox read");
+      }
+    }
+    db.exec("COMMIT");
+    return handled;
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+  }
+}
+
 export function updatePeerReceiver(path: string, entry: JsonObject): void {
   const reader = readers.getStore();
   if (!reader) return;
+  configureWriter(reader);
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
-  reader.prepare(queries.updateReceiver)
-    .run(JSON.stringify(entry), receiver, id);
+  reader.db.prepare(queries.updateReceiver).run(JSON.stringify(entry), receiver, id);
 }

@@ -33,6 +33,7 @@ from ...control_plane.collaboration import conversation_scope
 from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
+    retry_mailbox_operation,
 )
 from ...control_plane.collaboration.source_policy_fence import source_policy_fence
 from ...control_plane.projects.registry_codec import (
@@ -194,6 +195,7 @@ def report(
     registry=None,
     caller_goal_ref=None,
     scope=None,
+    require_registered_agent: bool = False,
     update_id=None,
     attachment_refs=None,
     workspace=None,
@@ -202,16 +204,7 @@ def report(
 ):
     """Chat audience adapter; the shared Inbox owns result validation/persistence."""
     if scope is None and registry is not None:
-        from ...control_plane.collaboration.goal_instance_scope import (
-            collaboration_goal_scope,
-        )
-
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
+        def report_in_scope(goal_scope):
             return report(
                 root,
                 goal_id,
@@ -226,6 +219,15 @@ def report(
                 request_revision=request_revision,
                 remaining_work=remaining_work,
             )
+        agents = (agent_id,) if require_registered_agent else ()
+        if phase == "conclusion" and not attachment_refs:
+            return retry_mailbox_operation(
+                report_in_scope, registry, goal_id=goal_id, agents=agents, caller_goal_ref=caller_goal_ref,
+            )
+        with collaboration_goal_scope(
+            registry, goal_id=goal_id, agents=agents, caller_goal_ref=caller_goal_ref,
+        ) as goal_scope:
+            return report_in_scope(goal_scope)
     original_route = _registered_chat_route(root, request_id)
     row = _entry(root, goal_id, agent_id, request_id, scope=scope, include_peer=original_route is None)
     route = _route(root, row, scope=scope)

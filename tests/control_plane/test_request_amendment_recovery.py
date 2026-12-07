@@ -126,10 +126,11 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
             registry=registry, request_revision=2, update_id=update)["result_key"])
     returned = read_inbox(root, registry, goal, "agent-b",
         turn_instance_id="turn-corrected-results")["peer_returns"]["items"]
-    assert {item.get("result_key", "conclusion") for item in returned} == {"conclusion", *newer}
+    tokens = {item.get("result_key", "conclusion"): item["read_token"] for item in returned}
+    assert set(tokens) == {"conclusion", *newer}
     for key in newer:
         consume_return(root, goal, "agent-b", rid, registry=registry, result_key=key,
-            turn_instance_id="turn-corrected-results", disposition="accepted")
+            turn_instance_id="turn-corrected-results", disposition="accepted", read_token=tokens[key])
     before = {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")}
     # Consecutive native Inbox reads must retain the same original result
     # obligation without executing, re-delivering or consuming anything.
@@ -153,7 +154,7 @@ def test_native_inbox_preserves_unconsumed_results_across_corrections(source_goa
         assert old in attention["items"][0]["returns"]
     assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == before
     consume_return(root, goal, "agent-b", rid, registry=registry,
-        turn_instance_id="turn-corrected-results", disposition="accepted")
+        turn_instance_id="turn-corrected-results", disposition="accepted", read_token=tokens["conclusion"])
     for actor in ("agent-a", "agent-b"):
         agenda = read_delegation_turn_context(root, registry, goal, actor)["unfinished_delegations"]
         assert agenda["items"] == []
@@ -594,7 +595,7 @@ def test_source_correction_aborts_unknown_effect_and_next_revision_can_continue(
             assert returned["request_id"] == rid and returned["request_revision"] == 1
             assert returned["text"] == "Result from the original revision"
             consume_return(root, goal_id, "agent-b", rid, registry=registry,
-                turn_instance_id="turn-prior-revision-result", disposition="accepted")
+                turn_instance_id="turn-prior-revision-result", disposition="accepted", read_token=returned["read_token"])
             assert _control(f, rid, "inspect")["view"]["active_reservation"] == view["active_reservation"]
             code, packet = _inbox(f, capsys, "read", actor="agent-b")
             assert code == 0, packet
