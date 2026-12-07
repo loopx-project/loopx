@@ -116,6 +116,9 @@ export async function snapshotSqliteDatabase(source: string, destination: string
     } finally { copy.close(); }
     // Windows flush (FlushFileBuffers) requires write access; the snapshot bytes
     // are already complete, so update mode only permits the durability sync.
+    if (process.platform === "win32") {
+      assertRegularSqliteFile(resolvedDestination, "SQLite backup destination");
+    }
     const syncFlags = process.platform !== "win32" ? posixNoFollowReadWriteFlags() : "r+";
     const handle = await open(resolvedDestination, syncFlags);
     try {

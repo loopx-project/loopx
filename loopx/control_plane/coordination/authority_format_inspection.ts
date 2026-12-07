@@ -47,6 +47,13 @@ async function readRegularFileBytes(
   label: string,
   expectedId?: VerifiedFileId,
 ): Promise<Buffer> {
+  const preStat = await lstat(filePath, {bigint: true});
+  if (preStat.isSymbolicLink()) {
+    throw new SqliteHardeningError(`${label} must not be a symbolic link`, "symlink", "ELOOP");
+  }
+  if (!preStat.isFile()) {
+    throw new SqliteHardeningError(`${label} must be a regular file`, "symlink", "ENOTREGULAR");
+  }
   const flags = process.platform !== "win32" ? posixNoFollowReadFlags() : "r";
   const handle = await open(filePath, flags);
   try {
@@ -54,7 +61,8 @@ async function readRegularFileBytes(
     if (!st.isFile()) {
       throw new SqliteHardeningError(`${label} must be a regular file`, "symlink", "ENOTREGULAR");
     }
-    if (process.platform !== "win32" && expectedId && (st.dev !== expectedId.dev || st.ino !== expectedId.ino)) {
+    const checkId = expectedId ?? {dev: preStat.dev, ino: preStat.ino};
+    if (process.platform !== "win32" && (st.dev !== checkId.dev || st.ino !== checkId.ino)) {
       throw new SqliteHardeningError(
         `${label} changed during inspection (ETARGETCHANGED)`,
         "detached",

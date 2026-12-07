@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -63,6 +66,23 @@ async function tempDir(t: test.TestContext, prefix = "sqlite-siblings-harden-"):
     await rm(dir, { recursive: true, force: true });
   });
   return dir;
+}
+
+/**
+ * Returns true when the current OS process is actually denied write access to a
+ * read-only (`0o400`/`0o444`) file. Under root or `CAP_DAC_OVERRIDE` containers,
+ * POSIX DAC write denial is bypassed even though file modes are still preserved.
+ */
+function processEnforcesReadOnlyMode(filePath: string): boolean {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return false;
+  try {
+    const fd = openSync(filePath, fsConstants.O_RDWR);
+    closeSync(fd);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EACCES" || code === "EPERM" || code === "EROFS";
+  }
 }
 
 /**
@@ -393,26 +413,44 @@ test("POSIX migration hardening tightens loose DB + WAL/SHM + special bits, pres
     );
   }
 
-  // 3. 0400 and 0444 read-only V1 DBs preserve read-only status on failed execute (never promoted to 0600).
-  const roDir = join(dir, "ro400");
-  mkdirSync(roDir, { recursive: true, mode: 0o700 });
-  const roV1 = createSqliteAuthorityStoreV1(roDir, "ro-goal", [
+  // 3. 0400 and 0444 read-only V1 DBs preserve read-only status (never promoted to 0600).
+  //    Each mode uses its own fixture so root / CAP_DAC_OVERRIDE containers still exercise both paths.
+  const ro400Dir = join(dir, "ro400");
+  mkdirSync(ro400Dir, { recursive: true, mode: 0o700 });
+  const ro400V1 = createSqliteAuthorityStoreV1(ro400Dir, "ro-400-goal", [
     { operation_id: "ro-1", projection: { authority_revision: 1, todos: [] } },
   ]);
-  chmodSync(roV1.path, 0o400);
+  chmodSync(ro400V1.path, 0o400);
   try {
-    assert.equal(migrateSqliteAuthorityStoreV1ToV2(roDir, "ro-goal").status, "planned");
-    assert.equal(statSync(roV1.path).mode & 0o7777, 0o400);
-    const failed = migrateSqliteAuthorityStoreV1ToV2(roDir, "ro-goal", { execute: true });
-    assert.equal(failed.status, "failed");
-    assert.equal(statSync(roV1.path).mode & 0o7777, 0o400, "0400 read-only DB must never be made writable");
-
-    chmodSync(roV1.path, 0o444);
-    const failed444 = migrateSqliteAuthorityStoreV1ToV2(roDir, "ro-goal", { execute: true });
-    assert.equal(failed444.status, "failed");
-    assert.equal(statSync(roV1.path).mode & 0o200, 0, "0444 read-only DB must never gain write bit");
+    assert.equal(migrateSqliteAuthorityStoreV1ToV2(ro400Dir, "ro-400-goal").status, "planned");
+    assert.equal(statSync(ro400V1.path).mode & 0o7777, 0o400);
+    const deniesWrite400 = processEnforcesReadOnlyMode(ro400V1.path);
+    const attempt400 = migrateSqliteAuthorityStoreV1ToV2(ro400Dir, "ro-400-goal", { execute: true });
+    assert.equal(statSync(ro400V1.path).mode & 0o7777, 0o400, "0400 read-only DB must never be made writable");
+    if (deniesWrite400) {
+      assert.equal(attempt400.status, "failed");
+    }
   } finally {
-    chmodSync(roV1.path, 0o600);
+    chmodSync(ro400V1.path, 0o600);
+  }
+
+  const ro444Dir = join(dir, "ro444");
+  mkdirSync(ro444Dir, { recursive: true, mode: 0o700 });
+  const ro444V1 = createSqliteAuthorityStoreV1(ro444Dir, "ro-444-goal", [
+    { operation_id: "ro-444-1", projection: { authority_revision: 1, todos: [] } },
+  ]);
+  chmodSync(ro444V1.path, 0o444);
+  try {
+    const deniesWrite444 = processEnforcesReadOnlyMode(ro444V1.path);
+    const attempt444 = migrateSqliteAuthorityStoreV1ToV2(ro444Dir, "ro-444-goal", { execute: true });
+    assert.equal(statSync(ro444V1.path).mode & 0o200, 0, "0444 read-only DB must never gain write bit");
+    if (deniesWrite444) {
+      assert.equal(attempt444.status, "failed");
+    } else if (attempt444.status === "migrated") {
+      assert.equal(statSync(ro444V1.path).mode & 0o7777, 0o400, "privileged migration strips 0444 to 0400");
+    }
+  } finally {
+    chmodSync(ro444V1.path, 0o600);
   }
 
   // 4. Two-phase atomic tightening rejects multi-hardlink -wal WITHOUT mutating loose main DB.
@@ -567,13 +605,20 @@ test("POSIX inbox reader hardening preserves mode on RO, tightens loose/special 
     });
     assert.equal(statSync(roDb).mode & 0o7777, 0o400);
 
-    // Writable open on 0400 preserves 0400 (never adds write bit) and rejects write cleanly.
-    await assert.rejects(
-      withPeerMailbox(roRoot, true, async () => {
+    // Writable open on 0400 preserves 0400 (never adds write bit) and rejects write for non-privileged processes.
+    const deniesInboxWrite = processEnforcesReadOnlyMode(roDb);
+    if (deniesInboxWrite) {
+      await assert.rejects(
+        withPeerMailbox(roRoot, true, async () => {
+          updatePeerReceiver(join(roRoot, "entries", "receiver-a", "req-001.json"), { request_id: "req-001" });
+        }),
+        /readonly|read-only/i,
+      );
+    } else {
+      await withPeerMailbox(roRoot, true, async () => {
         updatePeerReceiver(join(roRoot, "entries", "receiver-a", "req-001.json"), { request_id: "req-001" });
-      }),
-      /readonly|read-only/i,
-    );
+      });
+    }
     assert.equal(statSync(roDb).mode & 0o7777, 0o400, "writable inbox open must preserve 0400 read-only mode");
   } finally {
     chmodSync(roDb, 0o600);
