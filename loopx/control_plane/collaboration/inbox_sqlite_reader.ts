@@ -6,6 +6,7 @@ import {basename, dirname, join} from "node:path";
 import sqlite, {type DatabaseSync} from "node:sqlite";
 import {
   SqliteHardeningError,
+  type VerifiedSqliteTarget,
   applyReadOnlySqlitePragmas,
   applyWritableSqlitePragmas,
   assertRegularSqliteFile,
@@ -14,20 +15,110 @@ import {
   validateSqliteFilePath,
   verifyOpenedSqliteTarget,
 } from "../coordination/sqlite_file_hardening.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {
+  EffectRuntimePermanentIOError,
+  EffectRuntimeRequestError,
+  EffectRuntimeTransientIOError,
+} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
+const SQLITE_BUSY = 5;
+const SQLITE_IOERR = 10;
+const SQLITE_CORRUPT = 11;
+const SQLITE_FULL = 13;
+const SQLITE_CANTOPEN = 14;
+const SQLITE_NOTADB = 26;
+const SQLITE_READONLY_ROLLBACK = 776;
+
+function sqliteErrorCode(error: unknown): number | null {
+  if (typeof error !== "object" || error === null) return null;
+  const {code, errcode} = error as {code?: unknown; errcode?: unknown};
+  return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" ? errcode : null;
+}
+
+function rethrowMailboxError(error: unknown, opening = false): never {
+  const code = (sqliteErrorCode(error) ?? 0) & 0xff;
+  if (code === SQLITE_CORRUPT || code === SQLITE_NOTADB) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox database is damaged. Restore the existing mailbox and retry the same operation.",
+      "io_failure",
+    );
+  }
+  if (opening && (code === SQLITE_CANTOPEN || (error instanceof SqliteHardeningError && error.code === "ENOENT"))) {
+    throw unavailableMailbox(error instanceof SqliteHardeningError ? " (ENOENT)" : "");
+  }
+  if (code === SQLITE_BUSY) {
+    throw new EffectRuntimeTransientIOError("Peer mailbox database is busy (SQLITE_BUSY). Retry the same Inbox operation.", "io_busy");
+  }
+  if (code === SQLITE_FULL) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox storage is full. Free disk space and retry the same Inbox operation.", "io_space_exhausted",
+    );
+  }
+  if (error instanceof SqliteHardeningError && error.code === "ENOTREGULAR") {
+    throw new EffectRuntimePermanentIOError(
+      `${error.message}. Check disk space and storage access, then retry.`, "io_failure",
+    );
+  }
+  if (code === SQLITE_CANTOPEN || code === SQLITE_IOERR) {
+    throw new EffectRuntimePermanentIOError(
+      "Peer mailbox storage could not complete this Inbox operation. Check disk space and storage access, then retry.",
+      "io_failure",
+    );
+  }
+  throw error;
+}
+
+function unavailableMailbox(detail = ""): EffectRuntimePermanentIOError {
+  return new EffectRuntimePermanentIOError(
+    `Peer mailbox database cannot be opened${detail}. Restore the existing database or its access and retry the same operation.`,
+    "io_failure",
+  );
+}
+
+function openMailbox(dbPath: string, writable: boolean): {db: DatabaseSync; target: VerifiedSqliteTarget} {
+  let db: DatabaseSync | undefined;
+  try {
+    const preOpen = assertRegularSqliteFile(dbPath, "peer mailbox database");
+    // Encode the native Windows path to preserve the extended-length prefix.
+    const location = !writable ? dbPath : process.platform === "win32"
+      ? `file:${encodeURIComponent(dbPath)}?mode=rw`
+      : sqliteNonCreatingWriteLocation(dbPath);
+    db = new sqlite.DatabaseSync(location, {readOnly: !writable, allowExtension: false});
+    const target = verifyOpenedSqliteTarget(db, dbPath, preOpen, "peer mailbox database");
+    return {db, target};
+  } catch (error) {
+    db?.close();
+    rethrowMailboxError(error, true);
+  }
+}
+
+function recoverBeforeRead(db: DatabaseSync, dbPath: string): void {
+  try {
+    db.prepare("PRAGMA user_version").get();
+  } catch (error) {
+    if (sqliteErrorCode(error) !== SQLITE_READONLY_ROLLBACK) throw error;
+    // Only journal recovery uses a writable handle. The caller's read stays read-only.
+    const {db: recovery, target} = openMailbox(dbPath, true);
+    try {
+      applyWritableSqlitePragmas(recovery);
+      recovery.exec("PRAGMA busy_timeout=0");
+      ensurePrivateSqliteModes(target, "peer mailbox database");
+      recovery.prepare("PRAGMA user_version").get();
+      ensurePrivateSqliteModes(target, "peer mailbox database", {allowSidecarCleanup: true});
+    } finally { recovery.close(); }
+  }
+}
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const resolvedRoot = validateSqliteFilePath(root, "peer mailbox root");
   const folder = join(resolvedRoot, "peer-mailbox-v1");
-  let folderStat;
-  try { folderStat = lstatSync(folder, {bigint: true}); }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
-    throw err;
+  const folderStat = lstatSync(folder, {bigint: true, throwIfNoEntry: false});
+  if (!folderStat) {
+    if (!lstatSync(`${folder}.initialized`, {throwIfNoEntry: false})) return readers.run(null, read);
+    throw unavailableMailbox();
   }
   if (folderStat.isSymbolicLink() || !folderStat.isDirectory()) {
     throw new SqliteHardeningError(
@@ -37,26 +128,23 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
     );
   }
   const dbPath = join(folder, "messages.sqlite3");
-  const preOpen = assertRegularSqliteFile(dbPath, "peer mailbox database");
-  const openLocation = writable && process.platform !== "win32"
-    ? sqliteNonCreatingWriteLocation(dbPath)
-    : dbPath;
-  const db = new sqlite.DatabaseSync(openLocation, {readOnly: !writable, allowExtension: false});
+  const {db, target} = openMailbox(dbPath, writable);
   try {
-    const target = verifyOpenedSqliteTarget(db, dbPath, preOpen, "peer mailbox database");
     if (writable) {
       applyWritableSqlitePragmas(db);
       ensurePrivateSqliteModes(target, "peer mailbox database");
     } else {
       applyReadOnlySqlitePragmas(db);
+      recoverBeforeRead(db, dbPath);
     }
     const result = await readers.run(db, read);
     if (writable) {
       ensurePrivateSqliteModes(target, "peer mailbox database", {allowSidecarCleanup: true});
     }
     return result;
-  }
-  finally { db.close(); }
+  } catch (error) {
+    rethrowMailboxError(error);
+  } finally { db.close(); }
 }
 
 export function peerMessageNames(folder: string, resultsAfter?: string): string[] {

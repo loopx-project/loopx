@@ -7,6 +7,8 @@ import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
   AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
+  parseMixedReviewCheckpoints,
+  readDelegationReviewFrontierRevision,
 } from "../work_items/replan_semantics.ts";
 import { normalizeHeartbeatReplanObligationId as normalizeReplanObligationId } from "./heartbeat_receipt_identity.ts";
 
@@ -54,6 +56,8 @@ export function projectSemanticReplanGuard(
     "semantic_replan_review_stop_condition",
     "semantic_replan_review_stop_condition_sha256",
     "semantic_replan_review_stop_contract_id",
+    "semantic_replan_review_frontier_revision",
+    "semantic_replan_review_trigger_checkpoints",
   ].some((field) => Object.hasOwn(receiptDetails, field));
   if (hasCapability && hasReview) {
     throw new EffectRuntimeRequestError(
@@ -113,6 +117,14 @@ export function projectSemanticReplanGuard(
         "receipt review kind",
       )
     : null;
+  const rawReviewRevision = receiptDetails.semantic_replan_review_frontier_revision;
+  const reviewRevision = readDelegationReviewFrontierRevision(reviewKind, rawReviewRevision);
+  if (Object.hasOwn(receiptDetails, "semantic_replan_review_frontier_revision") && reviewRevision === null) {
+    throw new EffectRuntimeRequestError(
+      "heartbeat receipt review frontier revision is malformed or mismatched",
+      "malformed_settlement_state",
+    );
+  }
   const stop = Object.hasOwn(
     receiptDetails,
     "semantic_replan_review_stop_condition",
@@ -182,6 +194,25 @@ export function projectSemanticReplanGuard(
       "malformed_settlement_state",
     );
   }
+  const mixedCheckpoints = receiptDetails.semantic_replan_review_trigger_checkpoints;
+  if (
+    Object.hasOwn(receiptDetails, "semantic_replan_review_frontier_revision") &&
+    Object.hasOwn(receiptDetails, "semantic_replan_review_trigger_checkpoints")
+  ) {
+    throw new EffectRuntimeRequestError(
+      "heartbeat receipt cannot combine solo and mixed delegation review checkpoints",
+      "malformed_settlement_state",
+    );
+  }
+  if (Object.hasOwn(receiptDetails, "semantic_replan_review_trigger_checkpoints") &&
+      (reviewKind !== "unlinked_incoming_delegation" ||
+       (stopContractId === null && (stop === null || stop === AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION)) ||
+       parseMixedReviewCheckpoints(mixedCheckpoints) === null)) {
+    throw new EffectRuntimeRequestError(
+      "heartbeat receipt mixed review checkpoints are malformed or mismatched",
+      "malformed_settlement_state",
+    );
+  }
   return {
     schema_version: SEMANTIC_REPLAN_GUARD_SCHEMA,
     scope: "turn_guard",
@@ -190,6 +221,8 @@ export function projectSemanticReplanGuard(
       ? {
           selected_review_source: {
             kind: reviewKind,
+            ...(mixedCheckpoints === undefined ? {} : { trigger_checkpoints: mixedCheckpoints }),
+            ...(reviewRevision === null ? {} : { frontier_revision: reviewRevision }),
             ...(stop === null ? {} : { stop_condition: stop }),
             ...(stopDigest === null
               ? {}

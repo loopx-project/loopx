@@ -1,6 +1,6 @@
 """One delegation automatically returns a conclusion without a second question."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import os
 import threading
@@ -1233,6 +1233,60 @@ def test_return_scan_isolates_invalid_address_from_valid_result(flow):
     assert not orphan.with_name("conclusion.delivery.json").exists()
 
 
+def test_return_scan_keeps_sqlite_peer_results_with_the_requester(flow):
+    import sqlite3
+
+    from loopx.control_plane.collaboration import inbox, peer_mailbox, peers
+
+    root, registry, store, create = flow
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append("requester")
+    registry.write_text(json.dumps(config))
+    session, turn, receipt = create()
+    rid = receipt["request_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
+    report(root, "research", "worker", rid, "conclusion", "Original conversation result")
+
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the result",
+             "context": "Independent review", "constraints": [], "inputs": [],
+             "acceptance": ["Check the result"], "return_requirement": "Respond to the requester"}
+    peer_id = peers.request(root, registry, "research", "requester", "worker", "review", brief)["request_id"]
+    acknowledge(root, "research", "worker", peer_id, "adopt", "Reviewing")
+    peer_entry = inbox._entry(root, "research", "worker", peer_id)
+    inbox.record_result(root, peer_entry, "decision", "Review is underway")
+    peers.return_result(root, "research", "worker", peer_id, "Review complete", registry=registry)
+
+    owner = _root(root)
+    folder = owner / "replies"
+    peer_route = owner / "roundtrips" / f"{peer_id}.json"
+    assert not peer_route.exists()
+    assert (folder / peer_id / "decision.json").is_file()
+    assert list(inbox.iter_result_paths(folder)) == [folder / rid / "conclusion.json"]
+    legacy_route = peer_mailbox.return_route(peer_route)
+    assert legacy_route is not None
+
+    route_less = folder / ("f" * 64) / "conclusion.json"
+    _write(route_less, {"text": "Peer compatibility history without a File route"})
+    assert not (owner / "roundtrips" / f"{route_less.parent.name}.json").exists()
+    database = owner / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as writer, writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        assert list(inbox.iter_result_paths(folder)) == [folder / rid / "conclusion.json"]
+
+        # A matching legacy route remains a discovery candidate during a lock.
+        _write(peer_route, legacy_route)
+        assert set(inbox.iter_result_paths(folder)) == {
+            folder / rid / "conclusion.json", folder / peer_id / "decision.json",
+        }
+
+    assert drain(root, registry, store, None) == 1
+    assert drain(root, registry, store, None) == 0
+    messages = [row for row in store.messages(session["session_id"]) if row.get("origin") == "manager_followup"]
+    assert len(messages) == 1 and messages[0]["turn_id"] == turn["turn_id"]
+    peer_returns = peers.read_inbox(root, registry, "research", "requester")["peer_returns"]["items"]
+    assert [(row["request_id"], row["text"]) for row in peer_returns] == [(peer_id, "Review complete")]
+
+
 def test_accepted_return_with_missing_original_route_terminates_without_resend(flow):
     root, registry, store, create = flow
     attempt = {
@@ -2159,6 +2213,48 @@ def test_return_service_can_close_before_start(flow):
 
     assert service.stop.is_set()
     assert not service.thread.is_alive()
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-service", "restarted-service"])
+def test_busy_return_service_reaches_later_requests_on_the_next_tick(flow, restart):
+    root, registry, store, create = flow
+    routes = {}
+    for _ in range(21):
+        session, turn, receipt = create()
+        rid = receipt["request_id"]
+        routes[rid] = (session["session_id"], turn["turn_id"])
+        acknowledge(root, "research", "worker", rid, "adopt", "Reviewed")
+        report(root, "research", "worker", rid, "conclusion", "Initial result.")
+    *busy, waiting = sorted(routes)
+
+    def returned(rid):
+        sid, tid = routes[rid]
+        return [
+            row for row in store.messages(sid)
+            if row.get("origin") == "manager_followup" and row["turn_id"] == tid
+        ]
+
+    def no_provider(*_):
+        pytest.fail("local results must not be dispatched through a provider")
+
+    with ExitStack() as services:
+        service = services.enter_context(closing(ReturnService(root, registry, store, no_provider)))
+        service._return_step()
+        assert all(len(returned(rid)) == 1 for rid in busy)
+        assert returned(waiting) == []
+        for rid in busy:
+            report(root, "research", "worker", rid, "conclusion", "A new update.", update_id="update-1")
+        if restart:
+            service.close()
+            store = ChatSessionStore(store.root.parent)
+            service = services.enter_context(closing(ReturnService(root, registry, store, no_provider)))
+
+        service._return_step()
+        assert len(returned(waiting)) == 1
+        service._return_step()
+        service._return_step()
+        assert all(len(returned(rid)) == 2 for rid in busy)
+        assert len(returned(waiting)) == 1
 
 
 def test_host_recovery_returns_the_original_result_once(flow, monkeypatch):
