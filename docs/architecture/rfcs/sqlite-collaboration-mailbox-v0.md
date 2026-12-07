@@ -358,7 +358,7 @@ The CLI and collaboration MCP tools surface the existing `lock_acquire_timeout` 
 
 ### Shared admission with 50 active pairs
 
-One installed Core 2.4.2 build included the receiver indexes, cold conversion, native receipt fence and [single-snapshot publication preflight](https://github.com/loopx-project/loopx/pull/10459). Two independent callers drove 40 and 10 active pairs in one hot Goal with 1,000 registered Agents. A separate quiet Goal shared the SQLite mailbox. Both trials offered 800 hot and 75 quiet exchanges over 75 seconds, with rollback journaling and FULL synchronization. The test-only shared policy allowed eight simultaneous hot mailbox calls and at most two new publications.
+One installed Core 2.4.2 build included the receiver indexes, cold conversion, native receipt fence and [single-snapshot publication preflight](https://github.com/loopx-project/loopx/pull/10459). Two independent callers drove 40 and 10 active pairs in one hot Goal with 1,000 registered Agents. A separate quiet Goal shared the SQLite mailbox. Both trials scheduled 800 hot and 75 quiet exchanges over 75 seconds, with rollback journaling and FULL synchronization. The test-only shared policy allowed eight simultaneous hot mailbox calls and at most two new publications.
 
 | Hot admission | Hot consumed before recovery | Hot committed and pending | Quiet consumed |
 |---|---:|---:|---:|
@@ -367,7 +367,11 @@ One installed Core 2.4.2 build included the receiver indexes, cold conversion, n
 
 Counts exclude warmup and 100 independently seeded pending requests. In the uncapped trial, 34 calls hit a Goal lifetime fence deadline. The affected pairs stopped offering further work. The shared-places trial reached the harness deadline while both callers were still waiting for admission. Its counts come from SQLite after shutdown. Both stores passed integrity and foreign-key checks. Fresh bound MCP clients recovered all 27 and 39 pending requests with their original operation keys. They reused three and five existing Turn read tokens and preserved all 518 and 849 earlier terminal receipts, including warmup. Each recovered request had one terminal receipt. The 100 independent pending requests remained intact in each store.
 
-Both policies left some offered work incomplete. Keep the eight-place policy experimental. Compare repeatable per-Goal completion and queue age, including time before publication, with caller startup outside the measurement deadline. Keep the existing SQLite durability profile and Goal fence while qualifying the next candidate.
+In a later instrumented eight-place trial, startup and warmup finished before the arrival timer began. All 800 hot and 75 quiet exchanges completed with matching terminal receipts, and the 100 independently seeded requests remained intact. Hot offer-to-consumption p95 was 30.2 seconds and the backlog drained 29.4 seconds after arrivals ended. Quiet p95 was 235 milliseconds. Hot admission wait p95 was 1.31 seconds for new publication calls and 1.15 seconds for existing work. Inside Core, hot Goal fence acquisition p95 was 417 milliseconds, time holding the fence was 24.7 milliseconds, and the observed Python SQLite commit p95 was 0.88 milliseconds. That commit span does not cover the native read-receipt transaction.
+
+A later trial with runtime instrumentation disabled completed all 800 hot and 75 quiet exchanges. Hot p95 was 96.3 seconds, drain took 96.3 seconds, and quiet p95 was 1611 milliseconds. Both completed trials used the same wheel and arrival schedule.
+
+Prioritize queuing and the number of hot Goal fence acquisitions in the next comparison. Repeat without runtime instrumentation, track oldest work including prepublication waits, and retain the earlier incomplete trial. Keep eight shared places experimental and preserve the current SQLite durability profile and Goal fence while qualifying the next candidate.
 
 ### Growth beyond a single runtime
 
