@@ -362,3 +362,24 @@ test("deferredVisibility retains claimant-fair resume candidates across multi-ag
   const topIds = (lanes.deferred_resume_candidates as JsonObject[]).map(row => row.todo_id);
   assert.ok(topIds.includes("todo_builder_ready"), `expected personal-bots-builder candidate in ${topIds}`);
 });
+
+test("overdue ready deferred rows stay visible alongside an open Todo even without pre-populated deferred_resume_candidates", () => {
+  const openRow = fact("todo_open_stalled", {
+    index: 1, status: "open", claim: "agent-a", resume: null, ready: null, ready_truthy: false,
+    payload: {todo_id: "todo_open_stalled", text: "Stalled open delivery task", task_class: "advancement_task", status: "open", claimed_by: "agent-a"},
+  });
+  const overdueDeferred = fact("todo_overdue_deferred", {
+    index: 2, status: "deferred", claim: "agent-a", resume: "resume_at:2026-01-01T00:00:00Z",
+    ready: true, ready_truthy: true,
+    payload: {todo_id: "todo_overdue_deferred", text: "Overdue deferred task", task_class: "advancement_task", status: "deferred", claimed_by: "agent-a", resume_when: "resume_at:2026-01-01T00:00:00Z", resume_ready: true},
+  });
+  const input = request({agent_id: "agent-a", item_limit: 5, available_capabilities: null});
+  (input.sources as JsonObject).items = [openRow, overdueDeferred];
+  (input.sources as JsonObject).first_open_items = [openRow];
+  const lanes = projectTodoResumePlanning(input).deferred_lanes as JsonObject;
+  assert.equal(lanes.current_agent_deferred_resume_count, 1);
+  assert.deepEqual(
+    (lanes.current_agent_deferred_resume_candidates as JsonObject[]).map(row => row.todo_id),
+    ["todo_overdue_deferred"],
+  );
+});
