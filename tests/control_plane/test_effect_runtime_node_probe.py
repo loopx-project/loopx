@@ -81,6 +81,13 @@ def test_deep_readiness_preserves_later_node_probe_recovery(tmp_path, monkeypatc
     assert action in result["recommended_action"]
     assert not list(tmp_path.glob("start-*.lock"))
 
+    from loopx.doctor import _oar_runtime_doctor_check, _oar_runtime_from_effect_readiness
+
+    oar_check = _oar_runtime_doctor_check(_oar_runtime_from_effect_readiness(result), result)
+    assert oar_check["ok"] is False
+    assert f"node probe_failed ({code})" in str(oar_check["detail"])
+    assert " < " not in str(oar_check["detail"])
+
 
 def test_deep_readiness_keeps_non_node_runtime_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr(effect_runtime, "_probe_node", lambda **_: node_probe.NodeProbe(

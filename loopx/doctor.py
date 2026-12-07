@@ -834,7 +834,9 @@ def _oar_runtime_from_effect_readiness(
     return result
 
 
-def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, object]:
+def _oar_runtime_doctor_check(
+    oar_runtime: Mapping[str, object], effect_readiness: Mapping[str, object],
+) -> dict[str, object]:
     if oar_runtime.get("ready"):
         detail = (
             f"ready (node={oar_runtime.get('detected_node_version')}, "
@@ -845,12 +847,17 @@ def _oar_runtime_doctor_check(oar_runtime: Mapping[str, object]) -> dict[str, ob
         from .control_plane.runtime.node_probe import MINIMUM_NODE_VERSION_TEXT
 
         min_node = str(oar_runtime.get("minimum_node_version") or MINIMUM_NODE_VERSION_TEXT)
-        if oar_runtime.get("node_status") != "ready":
+        node_status = oar_runtime.get("node_status")
+        if node_status != "ready":
             detected = oar_runtime.get("detected_node_version")
-            if detected:
-                parts.append(f"node {detected} < {min_node} ({oar_runtime.get('node_status')})")
+            if node_status == "unsupported" and detected:
+                parts.append(f"node {detected} < {min_node} (unsupported)")
+            elif node_status == "probe_failed":
+                lifecycle = effect_readiness.get("runtime_lifecycle")
+                code = lifecycle.get("diagnostic_code") if isinstance(lifecycle, Mapping) else None
+                parts.append(f"node probe_failed ({code})" if code else "node probe_failed")
             else:
-                parts.append(f"node {oar_runtime.get('node_status')} (requires >={min_node})")
+                parts.append(f"node {node_status} (requires >={min_node})")
         if not oar_runtime.get("oar_package_installed"):
             parts.append("@botiverse/oar not installed")
         legacy_error = oar_runtime.get("legacy_engine_error")
@@ -1356,7 +1363,7 @@ def collect_doctor(
             "detail": str(typescript_control_plane.get("status")),
         },
     ]
-    checks.append(_oar_runtime_doctor_check(oar_runtime))
+    checks.append(_oar_runtime_doctor_check(oar_runtime, typescript_control_plane))
     from .desktop_installation import desktop_installation_status
 
     desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))
