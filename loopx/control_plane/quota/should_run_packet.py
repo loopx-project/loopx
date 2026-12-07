@@ -788,7 +788,7 @@ def _resolve_quota_should_run_route(
         should_run=should_run,
         capability_gate=prepared.capability_gate,
         capability_monitor_fallback=prepared.capability_monitor_fallback,
-        workspace_guard=prepared.workspace_guard,
+        workspace_guard=(None if replan_decision_allowed else prepared.workspace_guard),
         automation_prompt_upgrade=prepared.automation_prompt_upgrade,
         automation_prompt_upgrade_required=prepared.automation_prompt_upgrade_required,
         blocked_priority_fallback=prepared.blocked_priority_fallback,
@@ -1271,6 +1271,7 @@ def _build_active_quota_payload(
         goal_route_hint=route.goal_route_hint,
         agent_scope_frontier=route.agent_scope_frontier,
         workspace_guard=prepared.workspace_guard,
+        workspace_guard_stall=prepared.workspace_guard_stall,
         automation_prompt_upgrade=prepared.automation_prompt_upgrade,
     )
     if prepared.agent_scoped_user_todo_override:

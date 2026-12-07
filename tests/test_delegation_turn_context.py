@@ -112,9 +112,19 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
         "host_surface": "codex-app", "thread_id": session, "agent_id": AGENT_ID,
     }]
     registry.write_text(json.dumps(configured))
+    repository_bound = location == "root"
+    origin = "https://github.com/example/inbox-fixture.git"
+    if repository_bound:
+        state = project / configured["goals"][0]["state_file"]
+        state.write_text(state.read_text().replace(
+            "action_kind=validate -->",
+            "action_kind=validate task_domain=code task_repository=git:github.com/example/inbox-fixture -->",
+        ))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     subprocess.run(["git", "init", "-q", str(project)], check=True)
+    if repository_bound:
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", origin], check=True)
     subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture",
         "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "Fixture"], check=True)
     workspace = tmp_path / "work"
@@ -215,6 +225,8 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
     assert opening["/interaction_contract/agent_channel/delivery_allowed"] is True
     if "remaining_read_command" in decision:
         read_capture(decision["remaining_read_command"])
+    journal = json.loads((Path(context) / "session.json").read_text())
+    assert "inbox_workspace" not in journal["recovery"]
 
     # Simulate the native transport's platform in the real CLI subprocess.
     # The File and SQLite backends retain their actual host environment.
@@ -267,6 +279,9 @@ raise SystemExit(main())
         return next(row for row in inbox_items(*extra, cwd=cwd) if row["request_id"] == request_id)
 
     assert "acknowledge_command" not in inbox(cwd=project)
+    child = workspace / "subdirectory"
+    child.mkdir()
+    assert "acknowledge_command" not in inbox(cwd=child)
     assert "acknowledge_command" not in inbox("--turn-instance-id", "another-turn")
     different_location = tmp_path / "unregistered native location"
     different_location.mkdir(mode=0o700)
@@ -284,10 +299,19 @@ raise SystemExit(main())
     registry.write_text(json.dumps(configured))
     assert "acknowledge_command" not in inbox()
     registry.write_bytes(original_registry)
+    current = lease("inspect")
+    assert bool(current.get("write_workspace")) is repository_bound
+    if repository_bound:
+        # The same physical directory can now describe a different repo.
+        remote = ["git", "-C", str(workspace), "remote", "set-url", "origin"]
+        subprocess.run([*remote, "https://github.com/example/other-fixture.git"], check=True)
+        try:
+            assert "acknowledge_command" not in inbox()
+        finally:
+            subprocess.run([*remote, origin], check=True)
     item = inbox()
     assert item["text"] == "The candidate passed."
     assert "acknowledge_command" in item
-    current = lease("inspect")
     owner = ("--owner", AGENT_ID, "--idempotency-key", current["idempotency_key"])
     renewed = lease("renew", *owner, "--expected-version", str(current["version"]))
     assert renewed["version"] > current["version"]

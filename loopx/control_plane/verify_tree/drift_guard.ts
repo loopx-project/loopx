@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {
   LOOPX_VERIFY_TREE_PACK,
   TRANSITIONAL_PYTHON_VERIFY_TREE_ALLOWLIST,
@@ -189,8 +190,6 @@ function isSafeRelativeSubpath(relPath: string): boolean {
   const parts = normalizeRelPath(relPath).split("/");
   return parts.every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
-
-const SHA256_LOWERCASE_HEX_RE = /^[0-9a-f]{64}$/;
 
 function sha256Hex(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
@@ -453,7 +452,7 @@ function evaluateSingleExternalPackBinding(
               declaredSuiteSha !== undefined &&
               declaredSuiteSha !== null &&
               (typeof declaredSuiteSha !== "string" ||
-                !SHA256_LOWERCASE_HEX_RE.test(declaredSuiteSha))
+                !BARE_SHA256_PATTERN.test(declaredSuiteSha))
             ) {
               failed = true;
               findings.push({

@@ -84,6 +84,9 @@ def event_ledger_event_class(
         return "evidence"
     if classification in state_classifications or classification.endswith("_refreshed"):
         return "state"
+    monitor_event = run.get("monitor_event")
+    if isinstance(monitor_event, dict) and monitor_event.get("event_type") == "quota_monitor_poll":
+        return "evidence"
     return "work"
 
 

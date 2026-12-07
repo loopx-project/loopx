@@ -257,7 +257,10 @@ function decodeSources(value: unknown, records: Item[] | null = null): Record<So
 function deferredPlan(sources: Record<SourceKey, Item[]>, capabilities: unknown, observed: Item[]) {
   let deferredItems = deferred(sources.deferred_items.length ? sources.deferred_items : sources.items);
   const projectedCandidates = deferred(sources.deferred_resume_candidates);
-  let candidates = projectedCandidates.filter((entry) => entry.payload.resume_ready === true);
+  let candidates = ordered(unique([
+    ...projectedCandidates,
+    ...deferredItems,
+  ])).filter((entry) => entry.payload.resume_ready === true);
   let capacityFields: JsonObject | null = null;
   let countSource = observed;
   if (capabilities !== null) {
