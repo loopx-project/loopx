@@ -1568,6 +1568,9 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not (owner / DATABASE).exists()
     assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert (original / PROVISIONED).is_file() and not (owner / PROVISIONED).exists()
+    replayed = request(root, registry, "delivery", "builder", "reviewer", "inspect", brief)
+    assert replayed["replayed"] and replayed["request_id"] == rid
+    assert not (owner / DATABASE).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
