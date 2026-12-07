@@ -75,6 +75,14 @@ _PAGED_HISTORY_MAX_BYTES = 256 * 1024 * 1024
 _PAGED_HISTORY_MAX_ROWS = 65536
 
 
+def attached_live_steering_unavailable(session: Mapping[str, object]) -> bool:
+    """Attached hosts must explicitly advertise active-Turn delivery."""
+    capabilities = session.get("attached_capabilities")
+    return session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED and (
+        not isinstance(capabilities, Mapping) or capabilities.get("live_steering") is not True
+    )
+
+
 def scheduled_task_completion_request(turn: Mapping[str, Any]) -> dict[str, Any] | None:
     """Find the original request for a reserved calendar result awaiting delivery."""
     request, response = turn.get("loopx_request"), turn.get("response")

@@ -787,6 +787,41 @@ def test_model_queue_reviews_another_familys_current_head(author_only):
     assert all("statusCheckRollup" not in command for command in after["evidence_commands"])
 
 
+@pytest.mark.parametrize("author_only", [True, False])
+@pytest.mark.parametrize("declaration", [
+    "",
+    "Reviewer: model_agent · antigravity (automation)\n\n",
+    "Reviewer: model_agent · GPT-6 · Anthropic · runtime_reported · max\n\n",
+])
+def test_model_queue_does_not_treat_unknown_approval_as_matching(author_only, declaration):
+    login = "shared-review-account" if author_only else "independent"
+    state = "COMMENTED" if author_only else "APPROVED"
+    review = _github_model_review(10, login=login, family="unknown", state=state)
+    review["body"] = declaration + str(review["body"]).split("\n\n", 1)[1]
+    pr = _github_model_pr([review])
+
+    ordinary = _model_queue_row(pr, family=None)
+    gpt = _model_queue_row(pr)
+    assert ordinary["review_action_kind"] == "qualify_pull_request_merge_readiness"
+    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert gpt["review_plan"] and gpt["evidence_commands"]
+    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
+    assert gpt.get("independent_review") == ordinary.get("independent_review")
+
+
+def test_matching_model_request_changes_does_not_count_as_approval():
+    gpt_dissent = _github_model_review(
+        10, login="independent", family="gpt-6.2-sol", state="CHANGES_REQUESTED",
+        source="runtime_reported",
+    )
+    pr = _github_model_pr([gpt_dissent], reviewDecision="CHANGES_REQUESTED")
+    ordinary = _model_queue_row(pr, family=None)
+    gpt = _model_queue_row(pr)
+    assert gpt["review_action_kind"] == "rereview_pull_request_exact_head"
+    assert gpt["review_conclusion"] == ordinary["review_conclusion"]
+    assert gpt["review_conclusion"]["verdict"] == "REQUEST_CHANGES"
+
+
 @pytest.mark.parametrize("shared_login", [True, False])
 @pytest.mark.parametrize(
     "declaration",
@@ -1044,8 +1079,6 @@ def test_cross_family_coverage_preserves_dissent_and_lifecycle_boundaries():
     for changes in ({"isDraft": True}, {"state": "MERGED"}, {"state": "CLOSED"}, {"reviews_complete": False}):
         updated = pr | changes
         assert _model_queue_row(updated) == _model_queue_row(updated, family=None)
-    unknown = _github_model_pr([_github_model_review(10, login="peer", family="unknown")])
-    assert _model_queue_row(unknown) == _model_queue_row(unknown, family=None)
 
 
 def test_model_queue_reads_complete_history_for_author_only_review_events():

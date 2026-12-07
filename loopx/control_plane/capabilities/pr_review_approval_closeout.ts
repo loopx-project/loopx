@@ -41,7 +41,7 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
  * Dismissal retires only that actor. */
 function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   complete: boolean, author: string | null, head: string, includeCoverage: boolean,
-  headCommitTime: number): JsonObject {
+  headCommitTime: number, reviewerFamily: string | null): JsonObject {
   if (!complete || !author) return {};
   const latest = new Map<string, ProviderOpinion>();
   const submitted: ProviderOpinion[] | null = includeCoverage ? [] : null;
@@ -107,9 +107,20 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
       formalReviewIds: number[];
       commentedReviewIds: Map<string, number>;
     }>();
+    let authorModelApproved = false;
     // Keep the latest qualified comment for each attributable family.
     // Process oldest first so an opinion change retires the prior coverage.
     for (const row of submitted.sort((a, b) => a.time - b.time || a.id - b.id)) {
+      if (row.login === author && reviewerFamily !== null) {
+        if (row.state === "DISMISSED") authorModelApproved = false;
+        else if (row.state === "COMMENTED" && row.conclusion.valid === true
+          && row.source.review_model_family === reviewerFamily
+          && row.source.review_model_declaration_source === "runtime_reported") {
+          // A shared author account can establish model coverage without
+          // establishing independent GitHub approval.
+          authorModelApproved = coversHead(row) && row.conclusion.verdict === "APPROVE";
+        }
+      }
       if (!logins.has(row.login)) continue;
       if (!coversHead(row) || row.state === "DISMISSED") {
         coverage.delete(row.login);
@@ -133,9 +144,16 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
       }
     }
     evidence.independent_review_activity_ids = active.map(row => row.id);
-    evidence.independent_coverage_review_ids = [...coverage.values()].flatMap(
+    const coverageIds = [...coverage.values()].flatMap(
       ({formalReviewIds, commentedReviewIds}) => [...formalReviewIds, ...commentedReviewIds.values()],
     );
+    evidence.independent_coverage_review_ids = coverageIds;
+    if (reviewerFamily !== null) {
+      const qualifiedIds = new Set(coverageIds);
+      evidence.model_family_approved = authorModelApproved || submitted.some(row =>
+        qualifiedIds.has(row.id) && row.source.review_model_family === reviewerFamily
+        && row.conclusion.verdict === "APPROVE");
+    }
   }
   return evidence;
 }
@@ -172,9 +190,17 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
     || conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES"))
     ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
     ?? effective[0] ?? reviews[0];
-  return {index: history.length - selected.id,
-    ...independentReviewEvidence(reviews, request.reviews_complete === true, author, head,
-      request.include_independent_coverage === true, headCommitTime)};
+  const reviewerFamily = typeof request.reviewer_model_family === "string" && request.reviewer_model_family
+    ? request.reviewer_model_family : null;
+  const complete = request.reviews_complete === true;
+  const {model_family_approved: modelApproved, ...evidence} = independentReviewEvidence(
+    reviews, complete, author, head, request.include_independent_coverage === true, headCommitTime, reviewerFamily);
+  // Queue coverage needs positive evidence. The existing opinion still
+  // governs dissent and merge readiness, even when attribution is unknown.
+  const crossModelReviewNeeded = reviewerFamily !== null && complete && modelApproved !== true
+    && (conclusions.get(selected.id)!.valid === true || evidence.independent_review !== undefined);
+  return {index: history.length - selected.id, ...evidence,
+    ...(crossModelReviewNeeded ? {cross_model_review_needed: true} : {})};
 }
 
 export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
