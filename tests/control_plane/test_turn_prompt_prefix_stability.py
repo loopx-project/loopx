@@ -605,6 +605,20 @@ def test_keep_raw_prompt_determinism_for_epoch_prefetch_and_semantic_unit_fold()
     assert '"a_obligation_id": "obl-001", "z_owner": "worker-1"' in generic_fold_a
 
 
+def test_result_schema_preserves_literal_arrays_named_like_keywords() -> None:
+    literal = {"required": ["z", "a"], "type": ["z", "a"]}
+    descriptor = {
+        "properties": {"const": {"type": ["string", "null"]}},
+        "const": literal, "enum": [literal], "default": literal,
+        "examples": [literal], "x-annotation": literal,
+    }
+    schema = codex_cli_result_schema({"capability_result_fields": {"custom": descriptor}})
+    projected = schema["properties"]["custom"]
+    assert projected["properties"]["const"]["type"] == ["null", "string"]
+    for keyword in ("const", "enum", "default", "examples", "x-annotation"):
+        assert projected[keyword] == descriptor[keyword]
+
+
 def test_property_nested_schema_permutations_and_tuples_are_byte_identical() -> None:
     """Property test: 120 random nested schema permutations yield byte-identical output schemas."""
     import random

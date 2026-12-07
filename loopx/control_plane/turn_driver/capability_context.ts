@@ -133,25 +133,6 @@ function compareCodepoint(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function canonicalizeSchemaValue(value: unknown, keyName?: string): unknown {
-  if (Array.isArray(value)) {
-    const items = value.map(item => canonicalizeSchemaValue(item));
-    if ((keyName === "required" || keyName === "type") && items.every(item => typeof item === "string")) {
-      return [...(items as string[])].sort(compareCodepoint);
-    }
-    return items;
-  }
-  if (value !== null && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const sorted: JsonObject = {};
-    for (const key of Object.keys(record).sort(compareCodepoint)) {
-      sorted[key] = canonicalizeSchemaValue(record[key], key) as JsonObject[string];
-    }
-    return sorted;
-  }
-  return value;
-}
-
 /** Project one Host's optional contributions against its one governing source. */
 export function projectTurnContext(input: JsonObject): JsonObject {
   if (!Array.isArray(input.contributions)) throw new Error("context contributions must be an array");
@@ -212,7 +193,9 @@ export function projectTurnContext(input: JsonObject): JsonObject {
   for (const key of sortedContextKeys) context[key] = rawContext[key];
   const resultFields: JsonObject = {};
   for (const key of sortedResultKeys) {
-    resultFields[key] = canonicalizeSchemaValue(rawResults[key]) as JsonObject[string];
+    // Validation permits one bounded text descriptor. Emit its two keys directly.
+    const schema = requireJsonObject(rawResults[key], "capability result schema");
+    resultFields[key] = {maxLength: schema.maxLength, type: schema.type};
   }
   return {...context, capability_context_fields: sortedContextKeys,
     capability_instructions: instructions, capability_result_fields: resultFields};

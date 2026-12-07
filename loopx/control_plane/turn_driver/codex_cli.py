@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from ...hosts.oar_client import (
     OAR_LEGACY_ENGINE_REMOVED_CODE,
     OarHostError,
     OarSessionClient,
+    _client_environment,
     default_oar_client,
     ensure_oar_execution_engine,
     run_guarded_oar_turn,
@@ -986,21 +988,19 @@ def _run_codex_exec(
     return observation
 
 
-_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int, int, int, tuple[tuple[str, str], ...]], bool] = {}
+_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int, int, int, bytes], bool] = {}
 _OAR_CODEX_BINARY_CACHE_MAX = 256
 _OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
 
 
 def _codex_binary_cache_key(
     resolved: str,
-    client_environment: Mapping[str, str] | None = None,
-) -> tuple[str, int, int, int, tuple[tuple[str, str], ...]]:
+    environment: dict[str, str],
+) -> tuple[str, int, int, int, bytes]:
     stat_result = Path(resolved).stat()
-    env_key = (
-        tuple(sorted((str(key), str(value)) for key, value in client_environment.items()))
-        if client_environment
-        else ()
-    )
+    # Keep only a digest of the exact environment sent to the probe in the cache.
+    env_bytes = json.dumps(environment, sort_keys=True, separators=(",", ":")).encode()
+    env_key = hashlib.sha256(env_bytes).digest()
     return (resolved, stat_result.st_mtime_ns, stat_result.st_size, stat_result.st_ino, env_key)
 
 
@@ -1014,8 +1014,9 @@ def _require_codex_oar_binary(
     """Require a supported binary while preserving probe failures for the Turn journal."""
     if deadline is not None:
         deadline.remaining()
+    environment = _client_environment(client_environment)
     try:
-        cache_key = _codex_binary_cache_key(resolved, client_environment)
+        cache_key = _codex_binary_cache_key(resolved, environment)
     except OSError as exc:
         raise OarHostError(
             "oar_runtime_unavailable", "Codex executable is unavailable", failure_kind="contract_rejected",
@@ -1025,7 +1026,7 @@ def _require_codex_oar_binary(
             return
     client = oar_client or default_oar_client()
     probe = client.probe_runtime(
-        "codex", executable_path=resolved, client_environment=client_environment,
+        "codex", executable_path=resolved, client_environment=environment,
         timeout=deadline.remaining() if deadline is not None else None,
     )
     if deadline is not None:

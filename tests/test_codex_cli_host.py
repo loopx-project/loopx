@@ -267,7 +267,7 @@ def test_run_codex_cli_host_normalizes_unrecognized_oar_failure_kind(tmp_path: P
     assert raised.value.failure_kind == "unknown"
 
 
-def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: Path) -> None:
+def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     codex_bin = tmp_path / "codex"
     codex_bin.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
     codex_bin.chmod(0o755)
@@ -302,6 +302,15 @@ def test_oar_codex_binary_cache_keys_on_environment_and_file_identity(tmp_path: 
         os.utime(codex_bin, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
         _require_codex_oar_binary(str(codex_bin), client_environment={"PATH": "/b"}, oar_client=client)  # type: ignore[arg-type]
         assert len(probes) == 3
+        monkeypatch.setenv("LANG", "first")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        monkeypatch.setenv("LANG", "second")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        _require_codex_oar_binary(str(codex_bin), client_environment={}, oar_client=client)  # type: ignore[arg-type]
+        assert [env.get("LANG") if env else None for env in probes[3:]] == ["first", "second", None]
+        monkeypatch.setenv("LOOPX_WORKBENCH_TOKEN", "excluded-from-runtime")
+        _require_codex_oar_binary(str(codex_bin), oar_client=client)  # type: ignore[arg-type]
+        assert len(probes) == 6
     finally:
         _OAR_CODEX_BINARY_CACHE.clear()
 
@@ -426,7 +435,7 @@ def test_codex_probe_error_kind_retry_and_cache_non_poisoning_matrix(
     codex = tmp_path / "codex-matrix"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = _codex_binary_cache_key(str(codex))
+    cache_key = _codex_binary_cache_key(str(codex), _client_environment())
     _OAR_CODEX_BINARY_CACHE.pop(cache_key, None)
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
 
@@ -476,7 +485,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
     codex = tmp_path / "codex-recover"
     codex.write_text(f"#!{sys.executable}\n", encoding="utf-8")
     codex.chmod(0o700)
-    cache_key = _codex_binary_cache_key(str(codex))
+    cache_key = _codex_binary_cache_key(str(codex), _client_environment())
     monkeypatch.delenv(OAR_EXECUTION_ENGINE_ENV, raising=False)
     # Even if a caller pre-seeds False, _require_codex_oar_binary must still re-probe.
     monkeypatch.setitem(_OAR_CODEX_BINARY_CACHE, cache_key, False)
@@ -507,7 +516,7 @@ def test_codex_binary_cache_recovers_after_failed_probe_and_ignores_false_entrie
         lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("probe hung")),
     )
     assert _codex_binary_supports_oar(str(codex_timeout)) is False
-    assert _codex_binary_cache_key(str(codex_timeout)) not in _OAR_CODEX_BINARY_CACHE
+    assert _codex_binary_cache_key(str(codex_timeout), _client_environment()) not in _OAR_CODEX_BINARY_CACHE
 
 
 @pytest.mark.parametrize(

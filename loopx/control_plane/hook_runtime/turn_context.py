@@ -241,25 +241,42 @@ def host_context_projection(request: Mapping[str, object]) -> dict[str, object]:
     return projection
 
 
-def _canonicalize_schema_value(value: object, *, key_name: str | None = None) -> object:
+# Only schema positions interpret "required" or "type" as unordered keywords.
+# Data in const, enum, defaults, examples and extension annotations is literal.
+_SUBSCHEMA_KEYWORDS = {
+    "additionalItems", "additionalProperties", "contains", "contentSchema", "else",
+    "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+}
+_SUBSCHEMA_COLLECTIONS = {
+    "$defs", "allOf", "anyOf", "definitions", "dependencies", "dependentSchemas",
+    "oneOf", "patternProperties", "prefixItems", "properties",
+}
+
+
+def _canonicalize_schema_value(value: object, *, position: str = "schema") -> object:
     if isinstance(value, Mapping):
-        return {
-            str(key): _canonicalize_schema_value(item, key_name=str(key))
-            for key, item in sorted(
-                value.items(),
-                key=lambda pair: (str(pair[0]), type(pair[0]).__name__),
-            )
-        }
-    if isinstance(value, (list, tuple)):
-        items = [_canonicalize_schema_value(item) for item in value]
-        if key_name in {"required", "type"} and all(
-            isinstance(item, str) for item in items
-        ):
-            return sorted(item for item in items if isinstance(item, str))
+        result: dict[str, object] = {}
+        for key, item in sorted(value.items(), key=lambda pair: (str(pair[0]), type(pair[0]).__name__)):
+            name = str(key)
+            if (
+                position == "schema" and name in {"required", "type"}
+                and isinstance(item, (list, tuple)) and all(isinstance(v, str) for v in item)
+            ):
+                result[name] = sorted(item)
+                continue
+            child = "data"
+            if position == "subschemas" or (position == "schema" and name in _SUBSCHEMA_KEYWORDS):
+                child = "schema"
+            elif position == "schema" and name in _SUBSCHEMA_COLLECTIONS:
+                child = "subschemas"
+            result[name] = _canonicalize_schema_value(item, position=child)
+        return result
+    if isinstance(value, (list, tuple, set, frozenset)):
+        child = "data" if position == "data" else "schema"
+        items = [_canonicalize_schema_value(item, position=child) for item in value]
+        if isinstance(value, (set, frozenset)):
+            items.sort(key=lambda item: (type(item).__name__, str(item)))
         return items
-    if isinstance(value, (set, frozenset)):
-        items = [_canonicalize_schema_value(item) for item in value]
-        return sorted(items, key=lambda item: (type(item).__name__, str(item)))
     return value
 
 
@@ -276,7 +293,7 @@ def capability_result_fields(
     if not isinstance(value, Mapping):
         return {}
     return {
-        str(key): _canonicalize_schema_value(item, key_name=str(key))
+        str(key): _canonicalize_schema_value(item)
         for key, item in sorted(
             value.items(),
             key=lambda pair: (str(pair[0]), type(pair[0]).__name__),
