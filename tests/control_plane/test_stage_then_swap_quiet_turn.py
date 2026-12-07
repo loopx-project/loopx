@@ -710,8 +710,9 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("fallback_reason", ["command_failed", "incomplete_receipt_facts"])
 def test_turn_run_once_fail_closed_keep_raw_preserves_obligations_in_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, fallback_reason: str,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -720,17 +721,25 @@ def test_turn_run_once_fail_closed_keep_raw_preserves_obligations_in_file_and_sq
     runner, validator = _write_generic_host_and_validator(tmp_path, seen_log)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
 
+    probe = tmp_path / "probe.txt"
+    failure_fact = "original failure fact must stay preserved"
+    last_obligation = "original obligation must stay preserved"
+    obligations = [last_obligation]
+    if fallback_reason == "incomplete_receipt_facts":
+        probe.write_text("observed next work", encoding="utf-8")
+        failure_fact = "f" * 512 + " full failure detail"
+        obligations = [*(f"obligation-{i}" for i in range(64)), last_obligation]
     cfg = {
         "enabled": True,
         "initiator": "turn_driver",
         "context_epoch": "epoch-fail-1",
-        "prefetch_command": ["cat", str(tmp_path / "missing-probe.txt")],
+        "prefetch_command": ["cat", str(probe)],
         "timeout_ms": 2000,
         "max_output_bytes": 1024,
         "reclaimed_turns": 5,
         "dropped_failures": 1,
-        "failure_facts": ["original failure fact must stay preserved"],
-        "open_obligations": ["original obligation must stay preserved"],
+        "failure_facts": [failure_fact],
+        "open_obligations": obligations,
         "baseline_bytes": 4096,
     }
     args = [
@@ -762,16 +771,17 @@ def test_turn_run_once_fail_closed_keep_raw_preserves_obligations_in_file_and_sq
     assert res["status"] == "committed"
     ep = res["epoch_prefetch"]
     assert ep["operator"] == "KeepRaw"
-    assert ep["fallback_reason"] == "command_failed"
+    assert ep["fallback_reason"] == fallback_reason
     assert ep["preserves_raw_state"] is True
-    assert ep["preserved_failure_facts"] == ["original failure fact must stay preserved"]
+    assert ep["preserved_failure_facts"] == [failure_fact]
     assert any("todo_fixture0001" in item for item in ep["preserved_open_obligations"])
-    assert "original obligation must stay preserved" in ep["preserved_open_obligations"]
+    assert ep["preserved_open_obligations"][:len(obligations)] == obligations
 
     seen = json.loads(seen_log.read_text(encoding="utf-8"))
     assert len(seen) == 1
     assert seen[0]["epoch_prefetch"]["operator"] == "KeepRaw"
-    assert seen[0]["epoch_prefetch"]["preserved_failure_facts"] == ["original failure fact must stay preserved"]
+    assert seen[0]["epoch_prefetch"]["preserved_failure_facts"] == [failure_fact]
+    assert last_obligation in seen[0]["epoch_prefetch"]["preserved_open_obligations"]
 
     sqlite_db = runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch_state.sqlite"
     with closing(sqlite3.connect(sqlite_db)) as conn:

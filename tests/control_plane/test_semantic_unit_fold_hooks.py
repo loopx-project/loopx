@@ -671,7 +671,10 @@ def test_run_loopx_turn_once_multi_todo_fold_and_next_turn_prompt_swap(
 
 @pytest.mark.parametrize(
     "failure_case",
-    ["progress_not_settled", "obs_command_error", "prefix_drift", "recovery_conflict", "negative_savings"],
+    [
+        "progress_not_settled", "obs_command_error", "prefix_drift", "recovery_conflict", "negative_savings",
+        "failure_facts_overflow", "obligations_overflow",
+    ],
 )
 def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     tmp_path: Path, failure_case: str,
@@ -700,6 +703,15 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
         "failure_facts": ["keep raw failure fact"],
         "open_obligations": ["keep raw open obligation"],
     }
+    long_failure = "f" * 512 + " exact failure suffix"
+    final_obligation = "the sixty-fifth obligation survives without inline context"
+    if failure_case == "failure_facts_overflow":
+        fold_cfg_1["failure_facts"] = ["keep raw failure fact", long_failure]
+    if failure_case == "obligations_overflow":
+        fold_cfg_1["open_obligations"] = [
+            "keep raw open obligation", *(f"obligation-{i}" for i in range(63)), final_obligation,
+        ]
+    overflow = failure_case in {"failure_facts_overflow", "obligations_overflow"}
     res1 = run_loopx_turn_once(
         plan1,
         project=project,
@@ -712,7 +724,7 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
     assert res1["ok"] is True
 
-    if failure_case in {"obs_command_error", "negative_savings"}:
+    if overflow or failure_case in {"obs_command_error", "negative_savings"}:
         assert res1["semantic_unit_fold"]["operator"] == "KeepRaw"
         assert res1["semantic_unit_fold"]["preserves_raw_state"] is True
     elif failure_case == "progress_not_settled":
@@ -737,6 +749,8 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
     )
 
     plan2 = _plan_turn(route, "turn-fail-2")
+    if overflow:
+        assert plan2["session"]["action"] == "start_new"
     if failure_case == "recovery_conflict":
         plan2["unsettled_host_turn_recovery"] = {"state": "attention_required"}
     seen2: list[dict] = []
@@ -753,15 +767,20 @@ def test_run_loopx_turn_once_todo_fold_fails_closed_keep_raw(
             "todo_id": todo2_id,
             "context_epoch": "epoch-fail-turn",
             "parent_prefix": {"goal_policy": "mutated Q!"} if failure_case == "prefix_drift" else parent_prefix,
-            "exploratory_context": turn1_exp,
+            **({} if overflow else {"exploratory_context": turn1_exp}),
         },
         **cb2,
     )
     assert res2["ok"] is True
     assert len(seen2) == 1
     delivered2 = seen2[0]
-    # Every fail-closed case MUST preserve raw exploratory_context intact!
-    assert delivered2["exploratory_context"] == turn1_exp
+    if overflow:
+        assert not delivered2.get("exploratory_context")
+        prompt = codex_cli_prompt(delivered2)
+        assert (long_failure if failure_case == "failure_facts_overflow" else final_obligation) in prompt
+        assert raw_bloat not in prompt
+    else:
+        assert delivered2["exploratory_context"] == turn1_exp
     if failure_case != "progress_not_settled":
         fold2 = delivered2["semantic_unit_fold"]
         assert fold2["operator"] == "KeepRaw"
