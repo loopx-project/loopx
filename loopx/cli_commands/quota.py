@@ -201,6 +201,7 @@ def _dispatch_quota_turn_start_hooks(
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
+    turn_instance_id: str | None,
 ) -> tuple[dict[str, object] | None, bool]:
     from .quota_should_run import dispatch_quota_turn_start_hooks
 
@@ -226,6 +227,7 @@ def _dispatch_quota_turn_start_hooks(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
         lark_turn_start_hook_dispatcher=_dispatch_lark,
+        turn_instance_id=turn_instance_id,
     )
 
 
@@ -240,11 +242,18 @@ def _prepare_quota_command_execution(
     QuotaCommandContext,
 ]:
     goal_ref = _quota_goal_ref(args, registry_path=registry_path)
-    turn_start_hook_dispatch, turn_start_mutated = _dispatch_quota_turn_start_hooks(
-        args,
-        registry_path=registry_path,
-        runtime_root_arg=runtime_root_arg,
-    )
+    turn_start_hook_dispatch: dict[str, object] | None = None
+
+    def observe_turn_start(turn_instance_id: str | None) -> bool:
+        nonlocal turn_start_hook_dispatch
+        turn_start_hook_dispatch, mutated = _dispatch_quota_turn_start_hooks(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            turn_instance_id=turn_instance_id,
+        )
+        return mutated
+
     context = _export("prepare_quota_command_context")(
         args,
         registry_path=registry_path,
@@ -253,7 +262,7 @@ def _prepare_quota_command_execution(
         operator_inbox_urgency_projector_factory=(
             _export("build_lark_operator_inbox_urgency_projector")
         ),
-        force_projection_refresh=turn_start_mutated,
+        before_status_collection=observe_turn_start,
     )
     return goal_ref, turn_start_hook_dispatch, context
 
