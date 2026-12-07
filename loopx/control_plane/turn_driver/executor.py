@@ -1547,7 +1547,6 @@ def _admit_host_start(
     )
 
 
-@single_executor_per_turn_lane(execution_payload)
 def _read_retained_turn_result(
     plan: Mapping[str, Any], journal: Mapping[str, Any], *,
     request: Mapping[str, Any],
@@ -1575,6 +1574,7 @@ def _read_retained_turn_result(
     return payload
 
 
+@single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
     *,
