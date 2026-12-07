@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -34,32 +37,53 @@ def outputs(app: Path) -> list[Path]:
     return [path for path in candidates if path.is_symlink() or path.exists()]
 
 
-def digest(root: Path, paths: list[Path], *, source: bool = False) -> str:
-    result = hashlib.sha256()
+def file_digest(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
 
-    def visit(path: Path) -> None:
+
+def digest(root: Path, paths: list[Path], *, source: bool = False, parallel_files: bool = False) -> str:
+    def visit(path: Path) -> Iterator[tuple[bytes, Path | None]]:
         relative = path.relative_to(root)
         mode = path.lstat().st_mode
-        result.update(os.fsencode(relative) + b"\0" + str(mode).encode() + b"\0")
+        metadata = os.fsencode(relative) + b"\0" + str(mode).encode() + b"\0"
         if stat.S_ISLNK(mode):
             target = path.readlink()
             if target.is_absolute() or not path.resolve().is_relative_to(root):
                 raise ValueError(f"Workbench link leaves staged application: {relative}")
-            result.update(os.fsencode(target) + b"\0")
+            yield metadata + os.fsencode(target) + b"\0", None
         elif stat.S_ISDIR(mode):
+            yield metadata, None
             for child in sorted(path.iterdir()):
                 if source and child.name in {"node_modules", "dist", RECEIPT}:
                     continue
-                visit(child)
+                yield from visit(child)
         elif stat.S_ISREG(mode):
-            with path.open("rb") as stream:
-                result.update(hashlib.file_digest(stream, "sha256").digest())
+            yield metadata, path
         else:
             raise ValueError(f"Unexpected Workbench file type: {relative}")
 
-    for path in paths:
-        visit(path)
+    result = hashlib.sha256()
+    entries = (entry for path in paths for entry in visit(path))
+    if parallel_files:
+        # Overlap file opens on macOS while keeping the digest in traversal order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            while batch := list(islice(entries, 64)):
+                contents = pool.map(file_digest, (path for _, path in batch if path is not None))
+                for metadata, path in batch:
+                    result.update(metadata)
+                    if path is not None:
+                        result.update(next(contents))
+    else:
+        for metadata, path in entries:
+            result.update(metadata)
+            if path is not None:
+                result.update(file_digest(path))
     return result.hexdigest()
+
+
+def output_digest(app: Path) -> str:
+    return digest(app, outputs(app), parallel_files=platform.system() == "Darwin")
 
 
 def shared_source_digest(app: Path, manifest_app: Path) -> str:
@@ -115,7 +139,7 @@ def reuse(app: Path, previous: Path, inputs: dict) -> bool:
             shutil.copytree(src, dst, symlinks=True, copy_function=copy_regular)
         # Verify the generation that will actually run, even if the old one changed during copy.
         if (not all((app / name).exists() for name in REQUIRED)
-                or receipt["outputs"] != digest(app, outputs(app))
+                or receipt["outputs"] != output_digest(app)
                 or receipt["shared_source"] != shared_source_digest(app, app)):
             raise ValueError("Copied Workbench runtime failed verification")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -177,7 +201,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     receipt = {
         "inputs": inputs,
         "shared_source": shared_source_digest(app, app),
-        "outputs": digest(app, outputs(app)),
+        "outputs": output_digest(app),
     }
     (app / RECEIPT).write_text(json.dumps(receipt) + "\n")
     print("Workbench runtime built and verified")
