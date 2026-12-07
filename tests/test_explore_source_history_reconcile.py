@@ -113,6 +113,35 @@ def test_expanded_persisted_reader_still_rejects_invalid_events(damage):
         validate_explore_result_event(event, expected_goal_id=GOAL_ID)
 
 
+@pytest.mark.parametrize("later_row", ["{broken", "[]"])
+def test_cli_reports_the_first_invalid_event_before_later_bad_rows(tmp_path, later_row):
+    from tests.capabilities.test_explore_turn_context import registry
+    from loopx.capabilities.explore.result_log import explore_result_log_path
+
+    registry_path = registry(tmp_path, graph=True)
+    runtime_root = tmp_path / "runtime"
+    log = explore_result_log_path(runtime_root, "research")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    node = build_explore_node_event(goal_id="research", node_id="scope", title="Scoped result")
+    invalid_event = {**node, "schema_version": "unknown"}
+    source = f"{json.dumps(node)}\n{json.dumps(invalid_event)}\n{later_row}\n".encode()
+    log.write_bytes(source)
+
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "loopx.cli", "--registry", str(registry_path),
+            "--runtime-root", str(runtime_root), "--format", "json",
+            "explore", "summary", "--goal-id", "research",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 1, result.stdout
+    assert "invalid Explore result event at line 2" in json.loads(result.stdout)["error"]
+    assert log.read_bytes() == source
+
+
 def test_long_persisted_result_survives_real_cli_readback(tmp_path):
     from tests.capabilities.test_explore_turn_context import registry
     from loopx.capabilities.explore.result_log import explore_result_log_path

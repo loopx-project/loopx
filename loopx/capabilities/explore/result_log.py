@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -762,26 +763,36 @@ def _append_validated_explore_result_events(
     }
 
 
+def _iter_result_rows(path: Path, *, strict: bool) -> Iterator[tuple[int, dict[str, object]]]:
+    """Yield each object before decoding the next row so callers can validate in order."""
+    log_path = path.expanduser()
+    if not log_path.exists():
+        return
+    for line_number, line in enumerate(log_path.read_text(encoding="utf-8").split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload: object = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(f"invalid Explore result JSON at line {line_number}") from exc
+            continue
+        if not isinstance(payload, dict):
+            if strict:
+                raise ValueError(f"Explore result row {line_number} is not an object")
+            continue
+        yield line_number, payload
+
+
 def load_explore_result_events(
     path: Path,
     *,
     goal_id: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    log_path = path.expanduser()
-    if not log_path.exists():
-        return []
     events: list[dict[str, Any]] = []
-    for line in log_path.read_text(encoding="utf-8").split("\n"):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
-            continue
+    for _, payload in _iter_result_rows(path, strict=False):
         if payload.get("schema_version") != EXPLORE_RESULT_EVENT_SCHEMA_VERSION:
             continue
         if payload.get("event_kind") not in EXPLORE_EVENT_KINDS:
@@ -801,20 +812,8 @@ def load_explore_result_events_strict(
 ) -> list[dict[str, Any]]:
     """Load a complete result log and reject malformed or unsafe rows."""
 
-    log_path = path.expanduser()
-    if not log_path.exists():
-        return []
     events: list[dict[str, Any]] = []
-    for line_number, line in enumerate(log_path.read_text(encoding="utf-8").split("\n"), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid Explore result JSON at line {line_number}") from exc
-        if not isinstance(payload, dict):
-            raise ValueError(f"Explore result row {line_number} is not an object")
+    for line_number, payload in _iter_result_rows(path, strict=True):
         try:
             events.append(validate_explore_result_event(payload, expected_goal_id=goal_id))
         except ValueError as exc:
