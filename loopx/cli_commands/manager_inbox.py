@@ -138,10 +138,14 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
     )
 
     limit = NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES
+    page_bytes, output_bytes = native_context_page_budget()
+    if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
+        page_bytes = output_bytes = limit
+
     view = _share_item_guidance(result)
     body = _render_read_markdown(view)
     size = len((body + os.linesep).encode("utf-8"))
-    if size <= limit:
+    if size <= output_bytes:
         return body, True
 
     from ..command_invocation import current_loopx_cli_argv
@@ -160,11 +164,6 @@ def _read_markdown(result: dict, *, runtime_root: Path) -> tuple[str, bool]:
             path = Path(reference["path"])
             digest = reference["sha256"]
             reader_argv = current_loopx_cli_argv()
-            page_bytes, output_bytes = native_context_page_budget()
-            # Use the generated host declaration only for the captured reader.
-            # The Markdown opening also has to fit when no tool budget is known.
-            if os.environ.get(NATIVE_CONTEXT_OUTPUT_ENV) != str(output_bytes):
-                page_bytes = output_bytes = limit
             direct_command = context_capture_read_command(path, digest,
                 page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=reader_argv)
             opening = {"ok": True, "read_complete": False, "sha256": digest, "command": direct_command,

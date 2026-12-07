@@ -609,11 +609,14 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
 
     cursor, seen, captured_pages, logical_pages = None, set(), 0, 0
     largest_reader_output = 0
+    captured_inbox_pages = 0
     while True:
-        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])])
+        stdout = invoke([*command, *(["--cursor", cursor] if cursor else [])], reader_output_bytes)
         page = json.loads(stdout.split("\n```json\n", 1)[1].removesuffix("\n```\n"))
         logical_pages += 1
         if "command" in page:
+            captured_inbox_pages += 1
+            assert len(stdout.encode("utf-8")) <= 5_000
             assert page["ok"] and not page["read_complete"] and "items" not in page
             reader = shlex.split(page["command"])
             assert reader[:3] == [str(console), "--cli-bin", str(console)] and "context-read" in reader
@@ -674,6 +677,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    assert captured_inbox_pages == (1 if reader_output_bytes == 64_000 else 2)
     if reader_output_bytes == 64_000:
         # The 23-request fixture fits in a handful of declared large pages.
         assert captured_pages <= 8

@@ -767,10 +767,11 @@ and are not paginated by this cursor. `status --offset/--limit` remains separate
 Large Markdown Inbox responses open with a reference to a private capture.
 The generated native context configuration declares
 `LOOPX_CONTEXT_PAGE_OUTPUT_BYTES=64000` for tools that can retain that size.
-The Inbox uses that profile for both capture reader commands. The Markdown
-response and capture opening stay within 5,000 serialized bytes. Without the
-declaration, both reader commands use the same 5,000-byte limit. Follow the
-capture's byte cursors and verify coverage before
+The Inbox returns complete Markdown inline when it fits the declared budget.
+For larger responses, the capture opening stays within 5,000 serialized bytes
+and both reader commands use the declared budget. Without the declaration,
+the inline response and both reader commands use the 5,000-byte limit. Follow
+the capture's byte cursors and verify coverage before
 using the Inbox cursor. If a reader output is truncated, reduce both page
 limits and recover the affected range of the same capture.
 
