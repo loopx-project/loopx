@@ -707,6 +707,61 @@ def test_install_launchd_uninstall_verifies_launchd_readback_across_all_paths(
     assert not plist_path.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="macOS LaunchAgents run POSIX executables")
+def test_launchd_preserves_the_explicit_node_for_a_cold_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = shutil.which("node")
+    assert node is not None
+    private_node = tmp_path / "bundled node"
+    private_node.symlink_to(node)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOOPX_NODE_BIN", "./bundled node")
+    repo = Path(__file__).resolve().parents[1]
+    options = {
+        "goal_id": "goal", "agent_id": "worker", "conversation_id": "thread",
+        "cli_bin": str(repo / "scripts" / "loopx"),
+    }
+    plist = launchd_watchdog.build_antigravity_launchd_plist(**options)
+    environment = plist["EnvironmentVariables"]
+    assert isinstance(environment, dict)
+    assert environment["LOOPX_NODE_BIN"] == str(private_node)
+    assert str(private_node.parent) not in environment["PATH"].split(os.pathsep)
+    probe = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from loopx.control_plane.runtime.node_probe import probe_node; "
+            "p = probe_node(); assert p.ready; print(p.executable)",
+            str(repo),
+        ],
+        env=environment, cwd=tmp_path.parent, capture_output=True, text=True, check=True,
+    )
+    assert probe.stdout.strip() == str(private_node)
+
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(tmp_path / "absent node"))
+    with pytest.raises(ValueError, match="LOOPX_NODE_BIN"):
+        launchd_watchdog.build_antigravity_launchd_plist(**options)
+    monkeypatch.setenv("PATH", str(tmp_path / "installer tools"))
+    template = launchd_watchdog.build_antigravity_launchd_plist(**options, resolve_local_executable=False)
+    assert isinstance(template["EnvironmentVariables"], dict)
+    assert "LOOPX_NODE_BIN" not in template["EnvironmentVariables"]
+    assert str(tmp_path) not in template["EnvironmentVariables"]["PATH"]
+    empty = launchd_watchdog.build_antigravity_launchd_plist(
+        **options, resolve_local_executable=False, env_path=""
+    )
+    assert empty["EnvironmentVariables"] == template["EnvironmentVariables"]
+    target = launchd_watchdog.build_antigravity_launchd_plist(
+        **options, resolve_local_executable=False, env_path="/target/bin"
+    )
+    assert isinstance(target["EnvironmentVariables"], dict)
+    assert target["EnvironmentVariables"]["PATH"] == "/target/bin"
+    monkeypatch.delenv("LOOPX_NODE_BIN")
+    host = launchd_watchdog.build_antigravity_launchd_plist(**options)
+    assert isinstance(host["EnvironmentVariables"], dict)
+    assert "LOOPX_NODE_BIN" not in host["EnvironmentVariables"]
+
+
 def test_launchd_plist_resolves_relative_paths_and_supports_cold_boot_from_root_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

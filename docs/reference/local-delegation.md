@@ -1606,6 +1606,8 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
+The explicit npm runtime uses the same Node executable for its frozen profile
+and SDK launch, honoring `LOOPX_NODE_BIN` or normal Node discovery.
 An absolute module path selects the native SDK for a new bounded operation.
 The `oar` selector identifies the original OAR transport. Existing OAR bindings
 retain their identity while bounded execution is unavailable.
@@ -1630,7 +1632,8 @@ Ordinary DSH and legacy Codex paths retain their existing behavior.
 
 中文：DSH 候选通过正常 CLI 显式加载绝对路径原生模块，并把相同参数保留在原
 delegation binding。保持原 runtime/home/patch、provider、模型/深度、token
-预算及 endpoint；不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
+预算及 endpoint。显式 npm runtime 会用同一个 Node 可执行文件计算指纹并启动 SDK，
+优先使用 `LOOPX_NODE_BIN`。不能换 session 绕过恢复失败。缺失/损坏历史在模型输入前拒绝。
 首次启动和确认后唤醒的 DSH 进程都会加载指定的原生模块，并应用传入的 Cordis 配置。
 配置可用不等于运行资格；夹具确认、派发、规范结果、原卡回传和真实交易分别验收。
 移除模块开关只关闭后续 Turn 的该 transport，不取消旧操作或解除未知结果；保留
