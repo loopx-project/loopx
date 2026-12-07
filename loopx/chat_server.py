@@ -1135,8 +1135,10 @@ class ChatRequestHandler(
     def _goal_channel_setup(self) -> None:
         try:
             body = self._read_json()
-            if set(body) - {"goal_id", "target", "execute"}:
+            if set(body) - {"goal_id", "target", "execute", "notifications_only"}:
                 raise ValueError("unknown Goal Channel setup field")
+            if "notifications_only" in body and not isinstance(body["notifications_only"], bool):
+                raise ValueError("notifications_only must be a boolean")
             goal_id = _compact_text(body.get("goal_id"), limit=160)
             target_name = _compact_text(body.get("target"), limit=120)
             execute = body.get("execute") is True
@@ -1161,6 +1163,7 @@ class ChatRequestHandler(
                 binding_path=binding_path,
                 target_name=target_name,
                 provider_target=provider_target,
+                notifications_only=body.get("notifications_only", False),
                 execute=execute,
             )
         except ValueError as exc:

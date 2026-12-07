@@ -1,6 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
-import {ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
+import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
@@ -138,6 +138,7 @@ interface ReadbackRequest {
   tolerate_malformed_history: boolean;
   refresh_retry: RefreshRetryRequest | null;
   heartbeat_reentry_guard: JsonObject | null;
+  inbox_observed_directory_sha256?: string | null;
   owner: QuotaProjectionScope;
 }
 
@@ -263,6 +264,10 @@ function decodeRequest(
   if (request.include_record_bodies !== undefined && typeof request.include_record_bodies !== "boolean") {
     throw new EffectRuntimeRequestError("include_record_bodies must be a boolean");
   }
+  const inboxDirectory = optionalRequestString(request.inbox_observed_directory_sha256, "inbox_observed_directory_sha256");
+  if (inboxDirectory !== null && !BARE_SHA256_PATTERN.test(inboxDirectory)) {
+    throw new EffectRuntimeRequestError("inbox_observed_directory_sha256 must be a SHA-256 digest");
+  }
   if (
     request.tolerate_malformed_history !== undefined &&
     typeof request.tolerate_malformed_history !== "boolean"
@@ -342,6 +347,7 @@ function decodeRequest(
     refresh_retry: decodeRefreshRetry(request.refresh_retry),
     heartbeat_reentry_guard: request.heartbeat_reentry_guard == null ? null
       : requireJsonObject(request.heartbeat_reentry_guard, "heartbeat_reentry_guard"),
+    inbox_observed_directory_sha256: inboxDirectory,
     owner,
   };
 }
@@ -1492,6 +1498,9 @@ function readQuotaSettlementFromRequest(
     );
   }
   const receiptDetails = details(heartbeatReceipt);
+  // Read the first bound admission. A same-Turn recheck or lease renewal
+  // must not make its current directory the original Inbox workspace.
+  const admittedDirectory = admissionReceipt === null ? undefined : details(admissionReceipt).admitted_directory_sha256;
   if (receiptDetails.takeover_original_event_id !== undefined && heartbeatValidationEvent(events, heartbeatReceipt, identity) === null) {
     throw new EffectRuntimeRequestError("lease takeover original admission is unavailable", "malformed_settlement_state");
   }
@@ -1732,6 +1741,8 @@ function readQuotaSettlementFromRequest(
     ...(nextActionBasis === undefined ? {} : {admission_next_action_basis: nextActionBasis}),
     ...(preparedLease === null ? {} : {prepared_lease: preparedLease}),
     ...(receiptDetails.prepared_lease_required === true ? {prepared_lease_required: true} : {}),
+    ...(request.inbox_observed_directory_sha256 && admittedDirectory !== undefined
+      ? {native_inbox_directory_matches: admittedDirectory === request.inbox_observed_directory_sha256} : {}),
     admission_recorded_at: typeof admissionReceipt?.recorded_at === "string"
       && admissionReceipt.recorded_at.trim() ? admissionReceipt.recorded_at : null,
     admission_event_id: typeof admissionReceipt?.event_id === "string"
