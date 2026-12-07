@@ -1485,6 +1485,9 @@ export const ja: Messages = {
   'lightbox.prev': '前の画像',
   'lightbox.next': '次の画像',
   'lightbox.galleryCount': (n: number) => `全 ${n} 枚の画像`,
+  'lightbox.moreImages': (n: number) => `ほかに ${n} 枚の画像`,
+  'lightbox.scrollRight': '右にスクロールして他の画像を表示',
+  'lightbox.scrollLeft': '左にスクロールして前の画像を表示',
 
   // Quota board
   'quota.remaining': (percent: number) => `残り ${percent}%`,

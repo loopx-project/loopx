@@ -979,7 +979,7 @@ export function usageSummary(usage: Usage): { percent: number; high: boolean; de
   return { percent, high: percent >= 80, detail: t('timeline.contextUsed', compactTokens(usage.used), compactTokens(usage.size)) + cost };
 }
 
-const MAX_IMAGE_PATHS = 6;
+const MAX_IMAGE_PATHS = 16;
 
 /**
  * Local image files an answer points at: Markdown images, and paths written out in the text.

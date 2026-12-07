@@ -1487,6 +1487,9 @@ export const zh = {
   'lightbox.prev': '上一张',
   'lightbox.next': '下一张',
   'lightbox.galleryCount': (n: number) => `共 ${n} 张图片`,
+  'lightbox.moreImages': (n: number) => `还有 ${n} 张图片`,
+  'lightbox.scrollRight': '向右查看更多图片',
+  'lightbox.scrollLeft': '向左查看前面的图片',
 
   // Quota board
   'quota.remaining': (percent: number) => `剩余 ${percent}%`,

@@ -4,7 +4,14 @@ import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { HTML_FILE, PREVIEWABLE_FILE } from '../src/paths.js';
 import { PreviewPanel } from '../src/components/PreviewPanel.js';
-import { ImageStrip } from '../src/components/ImageStrip.js';
+import {
+  answerGridLayout,
+  computeFoldTileWidth,
+  edgeMask,
+  FOLD_SINGLE_HEIGHT,
+  FOLD_TILE_HEIGHT,
+  ImageStrip,
+} from '../src/components/ImageStrip.js';
 import { Lightbox, type LightboxImage } from '../src/components/Lightbox.js';
 import { ComposerMenu } from '../src/components/ComposerMenu.js';
 import {
@@ -223,10 +230,10 @@ test('PreviewPanel docked renders Preview | Source toggle for HTML and switches 
 });
 
 // ---------------------------------------------------------------------------
-// 2. ImageStrip single vs compact strip & Lightbox multi-image gallery
+// 2. ImageStrip fold edge-fade strip, answer square grid & Lightbox gallery
 // ---------------------------------------------------------------------------
 
-test('ImageStrip switches between restrained single image and compact horizontal strip for 2+ images and opens gallery at clicked index', async () => {
+test('ImageStrip answer variant renders single image, 3-col / 2x2 / 6-cell +N square grids and passes all N images to Lightbox', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const prevCreateObjectURL = URL.createObjectURL;
   const prevRevokeObjectURL = URL.revokeObjectURL;
@@ -235,10 +242,18 @@ test('ImageStrip switches between restrained single image and compact horizontal
   URL.revokeObjectURL = () => undefined;
 
   try {
+    // Pure grid layout rules: 2 -> 2-col, 3 -> 3-col, 4 -> 2x2, 5..6 -> 3x2, 8 -> 6 shown +2.
+    assert.deepEqual(answerGridLayout(2), { columns: 2, shown: 2, more: 0, isFour: false });
+    assert.deepEqual(answerGridLayout(3), { columns: 3, shown: 3, more: 0, isFour: false });
+    assert.deepEqual(answerGridLayout(4), { columns: 2, shown: 4, more: 0, isFour: true });
+    assert.deepEqual(answerGridLayout(5), { columns: 3, shown: 5, more: 0, isFour: false });
+    assert.deepEqual(answerGridLayout(6), { columns: 3, shown: 6, more: 0, isFour: false });
+    assert.deepEqual(answerGridLayout(8), { columns: 3, shown: 6, more: 2, isFour: false });
+
     const load = async (_path: string) => new Blob(['img'], { type: 'image/png' });
     const opened: Array<{ count: number; index: number; names: Array<string | undefined> }> = [];
 
-    // Single image -> not strip mode.
+    // 1 image -> restrained single image (not grid, not strip).
     let single!: ReactTestRenderer;
     await act(async () => {
       single = create(
@@ -253,14 +268,21 @@ test('ImageStrip switches between restrained single image and compact horizontal
     });
     const singleContainer = single.root.findByProps({ 'data-testid': 'file-images' });
     assert.equal(singleContainer.props['data-image-count'], 1);
-    assert.ok(!String(singleContainer.props.className).includes('is-strip'));
+    assert.ok(String(singleContainer.props.className).includes('is-single'));
+    assert.ok(!String(singleContainer.props.className).includes('is-grid'));
+    const singleBtn = single.root.findByProps({ 'data-testid': 'image-single-btn' });
+    await act(async () => {
+      singleBtn.props.onClick();
+    });
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0]!.count, 1);
+    assert.equal(opened[0]!.index, 0);
     single.unmount();
 
-    // Multi image (3 images) -> compact horizontal strip (`is-strip`) without numeric badges
-    // or filename overlay bars; clicking 2nd thumbnail opens gallery at index 1.
-    let multi!: ReactTestRenderer;
+    // 3 images -> compact 3-column square grid with clean unadorned tiles (no badges/caps).
+    let three!: ReactTestRenderer;
     await act(async () => {
-      multi = create(
+      three = create(
         createElement(ImageStrip, {
           paths: ['captures/a.png', 'captures/b.png', 'captures/c.png'],
           roots: ['/work/demo'],
@@ -270,40 +292,140 @@ test('ImageStrip switches between restrained single image and compact horizontal
       );
       await new Promise((r) => setTimeout(r, 15));
     });
-    const multiContainer = multi.root.findByProps({ 'data-testid': 'file-images' });
-    assert.equal(multiContainer.props['data-image-count'], 3);
-    assert.ok(String(multiContainer.props.className).includes('is-strip'));
-    assert.equal(multi.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
-    assert.equal(multi.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
-    assert.equal(textOf(multiContainer).trim(), '');
-    const thumbs = multi.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
-    assert.equal(thumbs.length, 3);
+    const threeContainer = three.root.findByProps({ 'data-testid': 'file-images' });
+    assert.equal(threeContainer.props['data-image-count'], 3);
+    assert.equal(threeContainer.props['data-grid-columns'], 3);
+    assert.ok(String(threeContainer.props.className).includes('is-grid'));
+    const threeGrid = three.root.findByProps({ 'data-testid': 'image-grid' });
+    assert.ok(String(threeGrid.props.className).includes('is-cols-3'));
+    assert.equal(three.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
+    assert.equal(three.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
+    assert.equal(three.root.findAllByProps({ 'data-testid': 'image-grid-overflow' }).length, 0);
+    assert.equal(textOf(threeContainer).trim(), '');
+    const threeTiles = three.root.findAllByProps({ 'data-testid': 'image-grid-tile' });
+    assert.equal(threeTiles.length, 3);
     const expectedNames = ['a.png', 'b.png', 'c.png'];
     const expectedPaths = ['captures/a.png', 'captures/b.png', 'captures/c.png'];
-    for (let i = 0; i < thumbs.length; i += 1) {
-      const thumb = thumbs[i]!;
-      assert.equal(thumb.children.length, 1);
-      assert.equal(thumb.props.title, expectedPaths[i]);
-      assert.ok(String(thumb.props['aria-label'] ?? '').includes(expectedNames[i]!));
-      const img = thumb.findByType('img');
-      assert.equal(img.props.alt, expectedNames[i]);
-      assert.equal(textOf(thumb).trim(), '');
+    for (let i = 0; i < threeTiles.length; i += 1) {
+      const tile = threeTiles[i]!;
+      assert.equal(tile.props.title, expectedPaths[i]);
+      assert.ok(String(tile.props['aria-label'] ?? '').includes(expectedNames[i]!));
+      assert.equal(tile.findByType('img').props.alt, expectedNames[i]);
+      assert.equal(textOf(tile).trim(), '');
     }
     await act(async () => {
-      thumbs[1]!.props.onClick();
+      threeTiles[1]!.props.onClick();
     });
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0]!.count, 3);
-    assert.equal(opened[0]!.index, 1);
-    assert.deepEqual(opened[0]!.names, ['captures/a.png', 'captures/b.png', 'captures/c.png']);
-    multi.unmount();
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1]!.count, 3);
+    assert.equal(opened[1]!.index, 1);
+    assert.deepEqual(opened[1]!.names, expectedPaths);
+    three.unmount();
 
-    // Fold variant (`Fold.images`) also renders clean thumbnails without numeric badges or filename overlay bars.
-    let foldStrip!: ReactTestRenderer;
+    // 4 images -> compact 2x2 square grid without overflow badge.
+    let four!: ReactTestRenderer;
     await act(async () => {
-      foldStrip = create(
+      four = create(
         createElement(ImageStrip, {
-          paths: ['captures/fold-1.png', 'captures/fold-2.png'],
+          paths: ['captures/1.png', 'captures/2.png', 'captures/3.png', 'captures/4.png'],
+          roots: ['/work/demo'],
+          load,
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const fourContainer = four.root.findByProps({ 'data-testid': 'file-images' });
+    assert.equal(fourContainer.props['data-image-count'], 4);
+    assert.equal(fourContainer.props['data-grid-columns'], 2);
+    const fourGrid = four.root.findByProps({ 'data-testid': 'image-grid' });
+    assert.ok(String(fourGrid.props.className).includes('is-cols-2'));
+    assert.ok(String(fourGrid.props.className).includes('is-four'));
+    assert.equal(four.root.findAllByProps({ 'data-testid': 'image-grid-tile' }).length, 4);
+    assert.equal(four.root.findAllByProps({ 'data-testid': 'image-grid-overflow' }).length, 0);
+    four.unmount();
+
+    // 8 images -> renders strictly 6 square cells, only cell 6 shows centered `+2` overlay,
+    // and clicking any cell (including cell 6) passes all 8 images to onOpenGallery.
+    const eightPaths = Array.from({ length: 8 }, (_, idx) => `captures/reply-${idx + 1}.png`);
+    let eight!: ReactTestRenderer;
+    await act(async () => {
+      eight = create(
+        createElement(ImageStrip, {
+          paths: eightPaths,
+          roots: ['/work/demo'],
+          load,
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const eightContainer = eight.root.findByProps({ 'data-testid': 'file-images' });
+    assert.equal(eightContainer.props['data-image-count'], 8);
+    assert.equal(eightContainer.props['data-grid-columns'], 3);
+    const eightTiles = eight.root.findAllByProps({ 'data-testid': 'image-grid-tile' });
+    assert.equal(eightTiles.length, 6);
+    assert.equal(eight.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
+    assert.equal(eight.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(textOf(eightTiles[i]!).trim(), '');
+      assert.equal(eightTiles[i]!.findAllByProps({ 'data-testid': 'image-grid-overflow' }).length, 0);
+    }
+    const overflowOverlays = eight.root.findAllByProps({ 'data-testid': 'image-grid-overflow' });
+    assert.equal(overflowOverlays.length, 1);
+    assert.equal(textOf(overflowOverlays[0]!).trim(), '+2');
+    assert.equal(eightTiles[5]!.findAllByProps({ 'data-testid': 'image-grid-overflow' }).length, 1);
+
+    await act(async () => {
+      eightTiles[0]!.props.onClick();
+      eightTiles[5]!.props.onClick();
+    });
+    assert.equal(opened.length, 4);
+    assert.equal(opened[2]!.count, 8);
+    assert.equal(opened[2]!.index, 0);
+    assert.deepEqual(opened[2]!.names, eightPaths);
+    assert.equal(opened[3]!.count, 8);
+    assert.equal(opened[3]!.index, 5);
+    assert.deepEqual(opened[3]!.names, eightPaths);
+    eight.unmount();
+  } finally {
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+  }
+});
+
+test('ImageStrip fold variant computes natural aspect widths, applies dynamic edge-fade mask + single overflow cue, and hides cue at right end', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+  let seq = 0;
+  URL.createObjectURL = () => `blob:test-fold-${++seq}`;
+  URL.revokeObjectURL = () => undefined;
+
+  try {
+    // Pure fold ratio & edge-mask contracts.
+    assert.equal(computeFoldTileWidth(FOLD_TILE_HEIGHT), 85);
+    assert.equal(computeFoldTileWidth(FOLD_SINGLE_HEIGHT), 117);
+    assert.equal(computeFoldTileWidth(FOLD_TILE_HEIGHT, 0.5), 64);
+    assert.equal(computeFoldTileWidth(FOLD_TILE_HEIGHT, 16 / 9), 114);
+    assert.equal(computeFoldTileWidth(FOLD_TILE_HEIGHT, 3.2), 114);
+    assert.equal(edgeMask({ left: false, right: false }), undefined);
+    assert.equal(edgeMask({ left: false, right: true }), 'linear-gradient(90deg, #000 calc(100% - 44px), transparent)');
+    assert.equal(edgeMask({ left: true, right: false }), 'linear-gradient(90deg, transparent, #000 28px)');
+    assert.equal(
+      edgeMask({ left: true, right: true }),
+      'linear-gradient(90deg, transparent, #000 28px, #000 calc(100% - 44px), transparent)',
+    );
+
+    const load = async (_path: string) => new Blob(['img'], { type: 'image/png' });
+    const opened: Array<{ count: number; index: number; names: Array<string | undefined> }> = [];
+
+    // Single fold image -> restrained 88px height tile, clean without badges/caps.
+    let singleFold!: ReactTestRenderer;
+    await act(async () => {
+      singleFold = create(
+        createElement(ImageStrip, {
+          paths: ['captures/fold-solo.png'],
           roots: ['/work/demo'],
           load,
           variant: 'fold',
@@ -312,24 +434,117 @@ test('ImageStrip switches between restrained single image and compact horizontal
       );
       await new Promise((r) => setTimeout(r, 15));
     });
+    const soloContainer = singleFold.root.findByProps({ 'data-testid': 'fold-images' });
+    assert.ok(String(soloContainer.props.className).includes('is-single'));
+    assert.ok(String(soloContainer.props.className).includes('is-fold'));
+    const soloTile = singleFold.root.findByProps({ 'data-testid': 'image-strip-tile' });
+    assert.equal(soloTile.props.style.height, FOLD_SINGLE_HEIGHT);
+    assert.equal(soloTile.props.style.width, 117);
+    singleFold.unmount();
+
+    // 6 fold images with horizontal overflow on narrow viewport -> right 44px fade + single `+N ›` pill,
+    // zero per-tile `1/6` badges or filename overlay bars; scrolling to right end removes right pill and adds left fade + `‹`.
+    const foldPaths = Array.from({ length: 6 }, (_, idx) => `captures/fold-${idx + 1}.png`);
+    const scrollCalls: Array<{ left: number; behavior?: string }> = [];
+    const mockTrack = {
+      scrollLeft: 0,
+      clientWidth: 300,
+      scrollWidth: 550,
+      scrollBy(opts: { left: number; behavior?: string }) {
+        scrollCalls.push(opts);
+        const maxLeft = Math.max(0, this.scrollWidth - this.clientWidth);
+        this.scrollLeft = Math.max(0, Math.min(maxLeft, this.scrollLeft + opts.left));
+      },
+    };
+
+    let foldStrip!: ReactTestRenderer;
+    await act(async () => {
+      foldStrip = create(
+        createElement(ImageStrip, {
+          paths: foldPaths,
+          roots: ['/work/demo'],
+          load,
+          variant: 'fold',
+          onOpenGallery: (images, index) => opened.push({ count: images.length, index, names: images.map((i) => i.name) }),
+        }),
+        {
+          createNodeMock(el) {
+            if (el.props?.['data-testid'] === 'fold-images-track') return mockTrack;
+            return null;
+          },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
     const foldContainer = foldStrip.root.findByProps({ 'data-testid': 'fold-images' });
-    assert.equal(foldContainer.props['data-image-count'], 2);
+    assert.equal(foldContainer.props['data-image-count'], 6);
     assert.ok(String(foldContainer.props.className).includes('is-strip'));
     assert.ok(String(foldContainer.props.className).includes('is-fold'));
     assert.equal(foldStrip.root.findAllByProps({ className: 'file-image-tile-badge' }).length, 0);
     assert.equal(foldStrip.root.findAllByProps({ className: 'file-image-tile-cap' }).length, 0);
-    assert.equal(textOf(foldContainer).trim(), '');
+
+    const track = foldStrip.root.findByProps({ 'data-testid': 'fold-images-track' });
+    assert.equal(track.props.style?.maskImage, 'linear-gradient(90deg, #000 calc(100% - 44px), transparent)');
+    assert.equal(track.props.style?.WebkitMaskImage, 'linear-gradient(90deg, #000 calc(100% - 44px), transparent)');
+
+    // Every thumbnail tile stays completely clean (zero `1/6` badge or text inside).
     const foldThumbs = foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
-    assert.equal(foldThumbs.length, 2);
-    assert.equal(foldThumbs[0]!.props.title, 'captures/fold-1.png');
-    assert.equal(foldThumbs[0]!.findByType('img').props.alt, 'fold-1.png');
+    assert.equal(foldThumbs.length, 6);
+    for (let i = 0; i < foldThumbs.length; i += 1) {
+      assert.equal(foldThumbs[i]!.props.style.height, FOLD_TILE_HEIGHT);
+      assert.equal(foldThumbs[i]!.props.style.width, 85);
+      assert.equal(textOf(foldThumbs[i]!).trim(), '');
+      assert.equal(foldThumbs[i]!.props.title, foldPaths[i]);
+    }
+
+    // Single right-edge frosted pill shows `+3 ›`; no left button at scrollLeft=0.
+    const moreBtns = foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-more' });
+    assert.equal(moreBtns.length, 1);
+    assert.equal(textOf(moreBtns[0]!).trim(), '+3 ›');
+    assert.equal(foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-prev' }).length, 0);
+
+    // Loading natural image dimensions adjusts tile width within 1:1..1.78:1.
     await act(async () => {
-      foldThumbs[0]!.props.onClick();
+      foldThumbs[0]!.findByType('img').props.onLoad({ currentTarget: { naturalWidth: 1600, naturalHeight: 900 } });
+      foldThumbs[1]!.findByType('img').props.onLoad({ currentTarget: { naturalWidth: 600, naturalHeight: 1200 } });
     });
-    assert.equal(opened.length, 2);
-    assert.equal(opened[1]!.count, 2);
-    assert.equal(opened[1]!.index, 0);
-    assert.deepEqual(opened[1]!.names, ['captures/fold-1.png', 'captures/fold-2.png']);
+    const updatedThumbs = foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-tile' });
+    assert.equal(updatedThumbs[0]!.props.style.width, 114);
+    assert.equal(updatedThumbs[1]!.props.style.width, 64);
+
+    // Clicking `+N ›` smoothly scrolls right; reaching the right end hides `+N ›` and shows left fade + `‹`.
+    await act(async () => {
+      moreBtns[0]!.props.onClick();
+    });
+    assert.equal(scrollCalls.length, 1);
+    assert.ok(scrollCalls[0]!.left > 0);
+    assert.equal(scrollCalls[0]!.behavior, 'smooth');
+
+    // Scroll all the way to the right edge (`scrollLeft + clientWidth >= scrollWidth - 2`).
+    mockTrack.scrollLeft = mockTrack.scrollWidth - mockTrack.clientWidth;
+    await act(async () => {
+      track.props.onScroll();
+    });
+    const endTrack = foldStrip.root.findByProps({ 'data-testid': 'fold-images-track' });
+    assert.equal(endTrack.props.style?.maskImage, 'linear-gradient(90deg, transparent, #000 28px)');
+    assert.equal(foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-more' }).length, 0);
+    const prevBtns = foldStrip.root.findAllByProps({ 'data-testid': 'image-strip-prev' });
+    assert.equal(prevBtns.length, 1);
+    assert.equal(textOf(prevBtns[0]!).trim(), '‹');
+
+    // Clicking `‹` smoothly scrolls left, and clicking a thumbnail still opens the complete 6-image gallery.
+    await act(async () => {
+      prevBtns[0]!.props.onClick();
+      updatedThumbs[2]!.props.onClick();
+    });
+    assert.equal(scrollCalls.length, 2);
+    assert.ok(scrollCalls[1]!.left < 0);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0]!.count, 6);
+    assert.equal(opened[0]!.index, 2);
+    assert.deepEqual(opened[0]!.names, foldPaths);
+
     foldStrip.unmount();
   } finally {
     URL.createObjectURL = prevCreateObjectURL;

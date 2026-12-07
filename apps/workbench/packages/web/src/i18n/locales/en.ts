@@ -1487,6 +1487,9 @@ export const en: Messages = {
   'lightbox.prev': 'Previous image',
   'lightbox.next': 'Next image',
   'lightbox.galleryCount': (n: number) => `${n} ${n === 1 ? 'image' : 'images'}`,
+  'lightbox.moreImages': (n: number) => `${n} more ${n === 1 ? 'image' : 'images'}`,
+  'lightbox.scrollRight': 'Scroll right for more images',
+  'lightbox.scrollLeft': 'Scroll left for earlier images',
 
   // Quota board
   'quota.remaining': (percent: number) => `${percent}% left`,
